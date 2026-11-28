@@ -4,7 +4,7 @@
 
 **Game build:** Not involved; standalone D3D11 WARP test.
 
-**Status:** EXPERIMENTAL.
+**Status:** Historical prototype log (`2026-09-26`). **Superseded in production (`2026-11-28`)** by the multi-output compute `MotionPass`, `WeaponMotionTracker`, `CelestialMotionTracker`, `StationMotionTracker`, `ResidualFlowPass`, and `MotionClassDebugPass` — see [`docs/motion-pipeline-architecture.md`](motion-pipeline-architecture.md).
 
 ## Method and evidence
 

@@ -3,7 +3,7 @@
 **Date:** 2026-11-14  
 **Scope:** Phase 19 ([PLAN.md](../PLAN.md) §§1, 45; [README.md](../README.md#roadmap))  
 **Target Ecosystem:** **EDHM (Elite Dangerous HUD Mod / 3Dmigoto)**, **ReShade**, **Special K**, **RTSS (RivaTuner)**, **Steam / Discord / NVIDIA Overlays**  
-**Status:** RESEARCH COMPLETE — Ready for implementation hardening (`Phase 19`).
+**Status:** `PARTIALLY IMPLEMENTED` — `[Proxy] ChainDxgiDll` forwarding (`LoadChainedOrSystemDll` in `src/dxgi_proxy.cpp` & `src/config.h`) is implemented; EDHM Tier-1 context-gated HUD fallback, `RESHADE_DISABLE_LOADING_CHECK` automation, and runtime module status banner remain planned.
 
 ---
 

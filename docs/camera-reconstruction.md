@@ -4,7 +4,7 @@
 
 **Game executable:** Elite Dangerous Odyssey `332841`
 
-**Status:** MEASURED geometry; per-frame capture and full projection convention remain unverified.
+**Status:** Historical 2026-09-24..27 RE log (`MEASURED`). Camera reconstruction, planetary-surface `cb1[277..279]` fallback, ADS `cb1[35..38]` viewmodel disambiguation, Galaxy Map float32 cancellation mitigation, `CbMapBounce`, and upstream `CobraCameraInject` are now verified in production — see [`render-pipeline-observations.md`](render-pipeline-observations.md), [`map-jitter-analysis.md`](map-jitter-analysis.md), and [`runtime-subsystems-and-config.md`](runtime-subsystems-and-config.md).
 
 ## Method and evidence
 

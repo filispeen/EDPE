@@ -3,7 +3,7 @@
 **Date:** 2026-11-14  
 **Scope:** Phase 17 ([PLAN.md](../PLAN.md) §§15, 19, 34, 43, 45; `AGENTS.md` Latency & Low-Latency Framework)  
 **Prerequisites:** Phase 1 (`dxgi_observer.cpp`, `input_hook.cpp`); required **before** Phases 14 & 15 Frame Generation (`AGENTS.md`)  
-**Status:** RESEARCH COMPLETE — Ready for standalone D3D11 (`Phase 17A`) followed by FG-coupled D3D12 (`Phase 17B`).
+**Status:** `RESEARCH COMPLETE (Planned)` — Note: Asynchronous post-`Present` CPU-side Game FPS pacing (`FrameLimiter`, `src/frame_limiter.h/.cpp`, `[FrameLimiter] GameFpsLimit`) is already implemented and complements Phase 17 (including working around `AntiLag2-SDK#3` where `maxFPS` is ignored under FSR FG).
 
 ---
 

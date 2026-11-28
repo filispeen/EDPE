@@ -1,9 +1,9 @@
 # Uncompleted Roadmap Phases (13–19): Technical Research Overview & Synthesis
 
-**Date:** 2026-11-14  
+**Updated:** 2026-11-28 (initial research: 2026-11-14)  
 **Scope:** Phases 13–19 ([README.md](https://github.com/filispeen/EDPE/blob/master/README.md#roadmap), [PLAN.md](../PLAN.md))  
-**Target Baseline:** EDPE `v0.7.0` (`dxgi.dll` D3D11 proxy, `TemporalFrameInputs`, `IUpscalerBackend`, `UiLayer`, `UiCompositePass`)  
-**Status:** RESEARCH COMPLETE — Ready for milestone-gated implementation planning.
+**Target Baseline:** EDPE `v0.8.0` / `feat/TAAv2` (`dxgi.dll` D3D11 proxy + `[Proxy] ChainDxgiDll`, `TemporalFrameInputs`, `IUpscalerBackend` with DLSS/FSR 3.1.2/TAAv2, Compute `MotionPass` + `ResidualFlowPass`, `UiLayer`, `D3D11D3D12Bridge`, `D3D12ProxyPresenter`, `FgRuntime`, `FrameLimiter`, `SamplerBiasManager`)  
+**Status:** Phases 13 & 14 `VERIFIED IN-GAME`; Phase 15 `PROTOTYPE IMPLEMENTED (CAPABILITY-GATED)`; Phases 16–19 `RESEARCH COMPLETE / PARTIAL`.
 
 ---
 
@@ -13,13 +13,13 @@ This document synthesizes comprehensive SDK, reverse-engineering, and open-sourc
 
 | Phase | Milestone | Document | Current Status in `README.md` |
 |:---:|:---|:---|:---|
-| **13** | D3D11 / D3D12 Interoperability Research | [phase-13-d3d11-d3d12-interop-research.md](phase-13-d3d11-d3d12-interop-research.md) | `Not started` |
-| **14** | AMD FSR Frame Generation Prototype | [phase-14-amd-fsr-frame-generation-research.md](phase-14-amd-fsr-frame-generation-research.md) | `Not started` |
-| **15** | NVIDIA Streamline / DLSS Frame Generation | [phase-15-nvidia-streamline-dlssg-research.md](phase-15-nvidia-streamline-dlssg-research.md) | `Not started` |
-| **16** | Intel XeSS (Native AA & Super Resolution) | [phase-16-intel-xess-research.md](phase-16-intel-xess-research.md) | `Planned` |
-| **17** | Low-Latency Integration (Reflex & Anti-Lag 2) | [phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) | `Planned` |
-| **18** | NVIDIA DLSS-NR | [phase-18-nvidia-dlss-rr-research.md](phase-18-nvidia-dlss-rr-research.md) | `Research` |
-| **19** | Third-Party Mod Compatibility (ReShade, EDHM, 3Dmigoto, Overlays) | [phase-19-mod-compatibility-research.md](phase-19-mod-compatibility-research.md) | `Planned` |
+| **13** | D3D11 / D3D12 Interoperability (`D3D11D3D12Bridge` + `D3D12ProxyPresenter`) | [phase-13-d3d11-d3d12-interop-research.md](phase-13-d3d11-d3d12-interop-research.md) | `Verified in-game (v0.8.0)` |
+| **14** | AMD FSR Frame Generation (`AmdFsrFgBackend` + `FgUiPackPass` + `FgRuntime`) | [phase-14-amd-fsr-frame-generation-research.md](phase-14-amd-fsr-frame-generation-research.md) | `Verified in-game (v0.8.0)` |
+| **15** | NVIDIA Streamline / DLSS Frame Generation (`NvidiaStreamlineFgBackend`) | [phase-15-nvidia-streamline-dlssg-research.md](phase-15-nvidia-streamline-dlssg-research.md) | `Capability-gated prototype (awaiting RTX 40+/50+)` |
+| **16** | Intel XeSS, AMD FSR 4.1.2 & DittoSR (D3D12 Interop) | [phase-16-intel-xess-research.md](phase-16-intel-xess-research.md) | `Planned` |
+| **17** | Low-Latency Integration (Reflex & Anti-Lag 2; `FrameLimiter` shipped) | [phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) | `Planned (FrameLimiter implemented)` |
+| **18** | NVIDIA DLSS-NR (DLSS-RR / `dlssd`) | [phase-18-nvidia-dlss-rr-research.md](phase-18-nvidia-dlss-rr-research.md) | `Research` |
+| **19** | Third-Party Mod Compatibility (`[Proxy] ChainDxgiDll` shipped; EDHM hardening planned) | [phase-19-mod-compatibility-research.md](phase-19-mod-compatibility-research.md) | `Partial (DXGI chaining implemented)` |
 
 All technical assertions in these documents follow `PLAN.md` §50 and `AGENTS.md` classification tags:
 * **`VERIFIED`**: Directly confirmed in EDPE's `v0.7.0` source code, RenderDoc captures, or in-game verification (`STATUS.md`).

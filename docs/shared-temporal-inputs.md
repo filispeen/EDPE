@@ -1,94 +1,88 @@
-# Shared temporal input layer & upscaler backend architecture
+# Shared Temporal Input Layer & Upscaler Backend Architecture
 
-**Date:** 2026-10-15  
-**Scope:** Phase 7 (Roadmap PLAN.md section 4 and 27; AGENTS.md core architecture rule)  
-**Status:** IMPLEMENTED & TESTED (unit tests and WARP build passing).
+**Updated:** 2026-11-28 (initial implementation: 2026-10-15)  
+**Scope:** Phase 7 & production multi-backend reconstruction ([`PLAN.md`](../PLAN.md), [`AGENTS.md`](../AGENTS.md))  
+**Implementation:** [`src/temporal_inputs.h`](../src/temporal_inputs.h), [`src/upscaler_backend.h`](../src/upscaler_backend.h), [`src/upscaler_backend.cpp`](../src/upscaler_backend.cpp), [`src/ngx_context.cpp`](../src/ngx_context.cpp), [`src/taa_pass.cpp`](../src/taa_pass.cpp), [`src/sharpen_pass.cpp`](../src/sharpen_pass.cpp), [`src/sampler_bias_manager.cpp`](../src/sampler_bias_manager.cpp)  
+**Status:** `VERIFIED IN-GAME` — All four D3D11 backends (`None`, `NvidiaDlss`, `AmdFsr`, `Taa`) implemented, unit-tested, and verified in Elite Dangerous Odyssey.
 
 ---
 
-## 1. Architectural principle
+## 1. Architectural Principle
 
-Per `AGENTS.md` and `PLAN.md`:
+Per [`AGENTS.md`](../AGENTS.md) and [`PLAN.md`](../PLAN.md):
 
-```text
-Elite Dangerous / Cobra
-        │
-        ▼
-EDPE renderer observation (color, depth, camera)
-        │
-        ▼
-EDPE temporal input generation (jitter, motion vectors, reset detection)
-        │
-        ▼
-shared TemporalFrameInputs
-        │
-        ├──────────────────────┬──────────────────────┐
-        ▼                      ▼                      ▼
-NullUpscalerBackend    NvidiaUpscalerBackend   AmdUpscalerBackend
-     (Bypass)               (DLSS / DLAA)           (FSR SR / NativeAA)
+```mermaid
+flowchart TD
+    Game["Elite Dangerous / Cobra (D3D11)"] --> Obs["EDPE Renderer Observation<br/>(Pre-HUD Color, DSV #2 Depth, CB0 Camera, Stencil, Emissive)"]
+    Obs --> Gen["EDPE Temporal Input Generation<br/>(Halton Jitter, Compute MotionPass, Weapon/Celestial/Station Motion, ResidualFlow, Reset)"]
+    Gen --> Inputs["Shared TemporalFrameInputs"]
+
+    Inputs --> Null["NullUpscalerBackend<br/>(Native Bypass)"]
+    Inputs --> NV["NvidiaUpscalerBackend<br/>(NGX DLAA / DLSS SR)"]
+    Inputs --> AMD["AmdUpscalerBackend<br/>(FidelityFX FSR 3.1.2 D3D11)"]
+    Inputs --> TAA["TaaUpscalerBackend<br/>(Native D3D11 TAAv2 Compute)"]
+
+    NV & AMD & TAA --> Sharp["SharpenPass / UiLayer Post-Process"]
+    Sharp --> UI["UiLayer / UiCompositePass<br/>(Native-Res HUD & Menus)"]
 ```
 
-1. **EDPE owns temporal reconstruction inputs:**
-   - Depth discovery, projection jitter, camera matrices, motion vector generation, and reset detection belong exclusively to EDPE.
-2. **Vendors live behind backend abstractions:**
-   - Neither NGX nor FidelityFX types leak into high-level EDPE renderer hooks or swapchain presentation logic.
-   - Each backend translates EDPE's unified conventions into vendor-specific parameters and flags.
-3. **Fail-open contract:**
-   - If temporal evaluation fails or inputs are invalid, the upscaler coordinator disables temporal reconstruction and presents the untouched original frame. Elite never black-screens.
+1. **EDPE owns all temporal reconstruction inputs:** Depth discovery, projection jitter (D3D11 CB or upstream Cobra hook), camera matrices, multi-source motion vectors, pixel classification, reactive mask, and reset detection belong exclusively to EDPE.
+2. **Vendors live behind backend abstractions (`IUpscalerBackend`):** Neither NGX nor FidelityFX types leak into Cobra hooks or swapchain presentation logic.
+3. **Fail-open contract:** If temporal evaluation fails or inputs fail `TemporalFrameInputs::isValid()`, `UpscalerManager` stands down reconstruction, disables jitter, and presents the untouched original frame.
 
 ---
 
-## 2. Shared structures (`src/temporal_inputs.h`)
+## 2. Shared Structures (`src/temporal_inputs.h`)
+
+### `UpscalerBackend` & `UpscaleMode`
+- `UpscalerBackend`: `None = 0`, `NvidiaDlss = 1`, `AmdFsr = 2`, `Taa = 3` (Phase 16 will add `IntelXess`, `AmdFsr4`, `DittoSr`).
+- `UpscaleMode`: `Native (1.0×)`, `NativeAA (1.0×)`, `Quality (1.5×)`, `Balanced (1.7×)`, `Performance (2.0×)`, `UltraPerformance (3.0×)`.
+- `calculateRenderResolution()` computes even-aligned render dimensions capped to output dimensions.
+- `selectModeByRatio(renderWidth, outputWidth)` maps Cobra's actual `<SSAAMultiplier>` render ratio back to the matching `UpscaleMode` (`>=0.62` Quality, `>=0.54` Balanced, `>=0.42` Performance, else UltraPerformance).
+- `copyWithSubNativeEdgeClamp()` copies sub-native scene color while clamping the 1 px right column (`x = w - 1`) and bottom row (`y = h - 1`) from interior neighbors, preventing Cobra's 1 px unpopulated black atmosphere edge from ringing inside upscalers.
 
 ### `TemporalFrameInputs`
-* Resource pointers: `color`, `depth`, `motionVectors` (with optional `reactiveMask`, `transparencyMask`, `exposure`).
-* Dimension metadata: `renderWidth`, `renderHeight`, `outputWidth`, `outputHeight`.
-* Temporal offsets: `jitterX`, `jitterY` (in render pixel units, Halton base 2,3).
-* Frame pacing: `frameTimeMs`.
-* Camera & history state: `reset`, `cameraNow`, `cameraPrevious`.
-* Depth conventions: `depthInverted = true` (reversed-Z), `depthInfinite = true`.
-* Motion conventions: `motionJittered = false` (excludes jitter), `motionIsLowRes = true` (render resolution).
-
-### `calculateRenderResolution`
-Computes integer render dimensions for any target `UpscaleMode` (Quality = 1.5x, Balanced = 1.7x, Performance = 2.0x, UltraPerformance = 3.0x).  
-Enforces even-number dimensions (`(rw + 1) & ~1u`) and caps render dimensions so they never exceed presentation output dimensions.
+- **Primary resources:** `color` / `colorSrv`, `depth` / `depthSrv`, `prevDepthSrv`, `motionVectors` / `motionSrv`.
+- **Semantic & auxiliary masks:**
+  - `reactiveMask` / `reactiveMaskSrv` (`DXGI_FORMAT_R8_UNORM`, render resolution) from `MotionPass` (consumed by AMD FSR 3.1.2 and TAAv2).
+  - `motionClass` / `motionClassSrv` (`DXGI_FORMAT_R8_UINT`, render resolution) from `MotionPass` (consumed by TAAv2 and `ResidualFlowPass`).
+  - Optional `transparencyMask` / `exposure`.
+- **Dimensions & timing:** `renderWidth`, `renderHeight`, `outputWidth`, `outputHeight`, `frameTimeMs`, `sharpness`, `reset`.
+- **Temporal offsets:** `jitterX`, `jitterY`, `prevJitterX`, `prevJitterY` (Halton `(2,3)` render-pixel offsets).
+- **Camera & conventions:** `cameraNow`, `cameraPrevious`, `depthInverted = true`, `depthInfinite = true`, `motionJittered = false`, `motionIsLowRes = true`, `colorIsHdr = true`, `motionScaleX = 1.0f`, `motionScaleY = 1.0f`.
 
 ---
 
-## 3. Convention translation contracts
+## 3. Convention Translation Contracts
 
 ### NVIDIA DLSS / DLAA (`translateToNvidia`)
-* **Jitter:** Passed directly in render pixels (NGX evaluation helper expectation).
-* **Motion Vectors:** Scale set to `(1.0, 1.0)` (EDPE motion is in render pixels; NGX treats 0.0 or 1.0 as 1:1 pixel displacement).
-* **Depth:** Flag `NVSDK_NGX_DLSS_Feature_Flags_DepthInverted` set to `true`.
-* **Flags:** `MVLowRes = true`, `MVJittered = false`, `IsHDR = true`.
-* **Reset:** `InReset = 1` when `inputs.reset == true`.
+- **Jitter:** Passed directly in render pixels (`jitterX`, `jitterY`).
+- **Motion Vectors:** Render-pixel displacement with scale `(motionScaleX, motionScaleY)` (default `(1.0, 1.0)`).
+- **Flags:** `DepthInverted = depthInverted`, `MVLowRes = motionIsLowRes`, `MVJittered = motionJittered`, `IsHDR = colorIsHdr`, `InReset = reset`.
 
-### AMD FidelityFX FSR (`translateToAmd`)
-* **Jitter:** Render pixel offsets.
-* **Motion Vectors:** Scale set to `(1.0, 1.0)`.
-* **Depth:** Flags `FFX_FSR_ENABLE_DEPTH_INVERTED` and `FFX_FSR_ENABLE_DEPTH_INFINITE`.
-* **Reset:** `reset = true` on camera cuts.
+### AMD FidelityFX FSR 3.1.2 (`translateToAmd`)
+- **Jitter:** Render-pixel offsets (`jitterX`, `jitterY`).
+- **Motion Vectors:** Screen-pixel scale `(motionScaleX, motionScaleY)` (default `(1.0, 1.0)`).
+- **Flags:** `FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED`, `FFX_FSR3UPSCALER_ENABLE_DEPTH_INFINITE`, conditional `HIGH_DYNAMIC_RANGE | AUTO_EXPOSURE`, `reactiveMask` passed via `dispatchDesc.reactive`, `FVELOCITYFACTOR` configurable (`0.50` default), internal RCAS disabled (`enableSharpening = false`).
 
----
-
-## 4. Upscaler manager & backends (`src/upscaler_backend.h` / `.cpp`)
-
-* **`IUpscalerBackend`:** Pure virtual interface defining `initialize`, `shutdown`, `evaluate`, `isAvailable`, `isModeSupported`, `resetHistory`.
-* **`NullUpscalerBackend`:** Always available; bypass mode that leaves original frame intact.
-* **`NvidiaUpscalerBackend`:** Wraps `NgxContext`; enforces safety constraints (`nvidia-dlaa-input-contract.md`), translates conventions via `translateToNvidia`, and fails open.
-* **`AmdUpscalerBackend`:** Framework for FidelityFX FSR; currently reports unavailable with documented reason pending D3D11/D3D12 interop investigation.
-* **`UpscalerManager`:** Singleton coordinator managing active backend, mode, input validation, fail-open dispatch, and `UpscalerDiagnostics`.
-* **Dear ImGui integration ([src/ui.cpp](file:///F:/Code/С++/EDPE/src/ui.cpp)):**
-  - Displays current upscaler, mode, and diagnostics status message.
-  - Automatically queries and displays vendor unavailability reasons when features are disabled.
+### Native D3D11 TAAv2 (`TaaUpscalerBackend`)
+- Consumes `colorSrv`, `motionSrv`, `depthSrv`, `prevDepthSrv`, `reactiveMaskSrv`, `motionClassSrv`, `jitterX/Y`, `prevJitterX/Y`, `cameraNow`/`cameraPrevious`, and `TaaSettings`.
+- Recommends Halton phase count from a **16-phase base** scaled by resolution ratio (`recommendedJitterPhaseCount`). See [`docs/taa-v2-architecture.md`](taa-v2-architecture.md).
 
 ---
 
-## 5. Verification evidence
+## 4. Upscaler Manager, Sharpening & Sampler Bias (`src/upscaler_backend.h/.cpp`)
 
-Tested via `tests/temporal_inputs.cpp` (`ctest -R temporal_inputs`):
-1. **Resolution math:** Verified 1:1 for Native/NativeAA, 1708×960 for 1440p Quality, 1280×720 for 1440p Performance, 1920×1080 for 4K Performance, zero/null input rejection, and even-pixel rounding.
-2. **Input validation:** Verified rejection of missing color, depth, motion vectors, inverted dimension bounds, NaN/inf jitter, and negative frame times.
-3. **Convention translation:** Verified exact mapping of Halton jitter, motion vector 1.0 scale, reversed-Z depth flags, and reset propagation for both NVIDIA and AMD contracts.
-4. **Manager fail-open:** Verified safe bypass in None mode, rejected selection of unvalidated vendor backends, and guaranteed fallback to original frame upon evaluation failure.
+- **`IUpscalerBackend`:** Pure virtual interface (`initialize`, `shutdown`, `evaluate`, `isAvailable`, `isModeSupported`, `resetHistory`, `recommendedJitterPhaseCount`).
+- **`UpscalerManager`:** Singleton coordinator managing the four backends, `SharpenPass` post-sharpening, asynchronous disjoint GPU timestamp query ring (`timingRing_`), `UpscalerDiagnostics`, and fail-open fallback.
+- **Sampler Bias Coupling:** `SamplerBiasManager` (`src/sampler_bias_manager.h/.cpp`) automatically shifts eligible game texture samplers by `log2(renderWidth / outputWidth) + MipLodBiasOffset` (clamped `>= -0.25` for native 1.0× TAA) and optionally forces 16× anisotropic filtering.
+- **Dear ImGui integration ([`src/ui.cpp`](../src/ui.cpp)):** Exposes backend/mode/preset selectors, sharpness, FSR velocity factor, TAAv2 tuning sliders, live GPU timings, and vendor unavailability reasons.
+
+---
+
+## 5. Verification Evidence
+
+Tested via `ctest` (`tests/temporal_inputs.cpp`, `tests/upscaler_dejitter_test.cpp`, `tests/taa_motion_ghosting_test.cpp`, `tests/sharpen_pass_test.cpp`, `tests/sampler_bias_test.cpp`):
+1. **Resolution math:** Verified 1:1 for Native/NativeAA, 1708×960 for 1440p Quality, 1280×720 for 1440p Performance, 1920×1080 for 4K Performance, even-pixel rounding, and `selectModeByRatio`.
+2. **Input validation & convention translation:** Verified rejection of null/NaN/inverted inputs and exact `translateToNvidia` / `translateToAmd` parameter mapping.
+3. **De-jitter & fail-open behavior:** Verified subpixel de-jitter alignment, safe bypass in `None` mode, and automatic fallback on backend evaluation failure.
