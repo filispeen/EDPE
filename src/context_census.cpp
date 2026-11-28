@@ -1748,8 +1748,8 @@ std::atomic<bool> s_jitter_invert_x{false};
 std::atomic<bool> s_jitter_invert_y{false};
 std::atomic<bool> s_jitter_swap_xy{false};
 std::atomic<float> s_jitter_scale{1.0f};
-std::atomic<unsigned> s_jitter_phase_count{32};
-std::atomic<unsigned> s_active_jitter_phases{32};
+std::atomic<unsigned> s_jitter_phase_count{8};
+std::atomic<unsigned> s_active_jitter_phases{8};
 std::atomic<int> s_jitter_mode{0}; // 0=auto (upstream->d3d11), 1=d3d11, 2=upstream
 static std::atomic<bool> s_phase_count_changed_reset{false};
 

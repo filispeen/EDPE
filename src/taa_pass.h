@@ -3,7 +3,6 @@
 #include "temporal_math.h"
 
 #include <d3d11.h>
-#include <d3d11_1.h>
 #include <wrl/client.h>
 #include <cstdint>
 
@@ -51,7 +50,8 @@ public:
         const TaaSettings* settings = nullptr,
         bool colorIsHdr = false,
         const CameraProjection* cameraNow = nullptr,
-        const CameraProjection* cameraPrev = nullptr);
+        const CameraProjection* cameraPrev = nullptr,
+        bool callerRestoresState = true);
 
     void resetHistory() {
         resetRequested_ = true;
@@ -82,8 +82,6 @@ private:
     bool ensurePrevDepthTexture(uint32_t renderWidth, uint32_t renderHeight);
 
     ID3D11Device* device_ = nullptr;
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context_;
-    Microsoft::WRL::ComPtr<ID3DDeviceContextState> state_;
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> prepassCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> patchDivCs_;

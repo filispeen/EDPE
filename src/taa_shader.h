@@ -43,8 +43,11 @@ RWTexture2D<float4> g_OutPrepass  : register(u0);
 
 SamplerState g_PointClamp : register(s0);
 
+// Universal Peak-Karis luma compression (applied identically to LDR and HDR inputs for
+// consistent contrast scaling and zero LDR/HDR transition discontinuity).
 float TonemapLuma(float3 c, bool effectiveHdr) {
-    float l = dot(max(c, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+    c = any(isnan(c) || isinf(c)) ? float3(0.0f, 0.0f, 0.0f) : max(c, 0.0f);
+    float l = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
     return l / (1.0f + l);
 }
 
@@ -229,7 +232,8 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID) {
         disocclusion = allowStaticReactive ? reactive : 0.0f;
     }
 
-    // 3. Thin-Feature Detection (1px luma ridges across asymmetric horizon + 1px depth spikes)
+    // 3. Thin-Feature Detection (1px luma ridges across asymmetric horizon + 1px depth spikes,
+    // plus morphological 1px isolated sky-star impulse detection strictly gated on dark sky).
     float thinFeature = 0.0f;
     if (!centerIsSky) {
         float lC = TonemapLuma(centerRgb, effectiveHdr);
@@ -251,6 +255,39 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID) {
             ((centerDepthRaw > dL * 1.04f && centerDepthRaw > dR * 1.04f) ||
              (centerDepthRaw > dU * 1.04f && centerDepthRaw > dD * 1.04f))) ? 1.0f : 0.0f;
         thinFeature = max(lumaThin, depthThin) * (1.0f - disocclusion);
+    } else if ((!hasClass || centerClass == kClassSky) && !isDepthSilhouette &&
+               disocclusion < 0.10f && mvMag < 0.75f && reactive < 0.10f) {
+        // Isolated 1px star impulse on dark sky: bright center surrounded by 8 dark sky neighbors.
+        // Never fires on multi-pixel HDR emitters, geometry silhouettes, reactive VFX, or fast pans.
+        float starLumaC = TonemapLuma(centerRgb, effectiveHdr);
+        if (starLumaC > 0.12f) {
+            float maxNbrLuma = 0.0f;
+            bool allNeighborsSky = true;
+            [unroll]
+            for (int sdy = -1; sdy <= 1; ++sdy) {
+                [unroll]
+                for (int sdx = -1; sdx <= 1; ++sdx) {
+                    if (sdx == 0 && sdy == 0) continue;
+                    int2 starNp = clamp(px + int2(sdx, sdy), int2(0, 0), maxPx);
+                    if (hasDepth && g_CurrDepth.Load(int3(starNp, 0)) > 1e-6f) {
+                        allNeighborsSky = false;
+                    }
+                    if (hasClass && g_MotionClass.Load(int3(starNp, 0)) != kClassSky) {
+                        allNeighborsSky = false;
+                    }
+                    float starLumaN = TonemapLuma(g_CurrColor.Load(int3(starNp, 0)).rgb, effectiveHdr);
+                    maxNbrLuma = max(maxNbrLuma, starLumaN);
+                }
+            }
+            if (allNeighborsSky && maxNbrLuma < 0.25f) {
+                float starContrast = starLumaC - maxNbrLuma;
+                float starPeak = saturate((starContrast - 0.10f) * 5.0f);
+                float skyDarkGate = saturate((0.25f - maxNbrLuma) * 8.0f);
+                float mvGate = saturate((0.75f - mvMag) * 4.0f);
+                float reactGate = saturate((0.10f - reactive) * 15.0f);
+                thinFeature = 0.85f * starPeak * skyDarkGate * mvGate * reactGate * (1.0f - disocclusion);
+            }
+        }
     }
 
     g_OutPrepass[px] = float4(dilatedMvUV, disocclusion, thinFeature);
@@ -277,8 +314,9 @@ RWTexture2D<float2> g_OutPatchDiv : register(u0);
 
 SamplerState g_LinearClamp : register(s0);
 
+// Universal Peak-Karis compression (identical for LDR and HDR; sanitizes NaN/Inf/negatives).
 float3 TonemapForward(float3 rgb, bool effectiveHdr) {
-    rgb = max(rgb, 0.0f);
+    rgb = any(isnan(rgb) || isinf(rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
 }
@@ -371,6 +409,7 @@ void cs_taa_patch_div(uint3 dtid : SV_DispatchThreadID) {
 // Target: cs_5_0 (Direct3D 11, compiled with -O1 for Wine/Proton compatibility)
 // ============================================================================
 inline constexpr char kTaaResolveShader[] = R"(
+static const uint kClassSky           = 0u;
 static const uint kClassCockpitStatic = 2u;
 static const uint kClassOffscreenFG   = 6u;
 static const uint kClassReset         = 7u;
@@ -398,14 +437,16 @@ RWTexture2D<float4> g_OutAux     : register(u1); // Output-res R16G16B16A16_FLOA
 SamplerState g_LinearClamp : register(s0);
 SamplerState g_PointClamp  : register(s1);
 
+// Universal Peak-Karis forward/inverse tonemapping (applied identically to LDR and HDR
+// so highlight dynamics remain smooth and NaN/Inf/negative inputs are sanitized upfront).
 float3 TonemapForward(float3 rgb, bool effectiveHdr) {
-    rgb = max(rgb, 0.0f);
+    rgb = any(isnan(rgb) || isinf(rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
 }
 
 float3 TonemapInverse(float3 tm, bool effectiveHdr) {
-    tm = max(tm, 0.0f);
+    tm = any(isnan(tm) || isinf(tm)) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
     float peak = max(tm.r, max(tm.g, tm.b));
     float3 rgb = tm / max(1.0f - peak, 1.0f / 65504.0f);
     return min(rgb, float3(65024.0f, 65024.0f, 64512.0f));
@@ -680,8 +721,15 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID) {
         velShock = saturate((velDelta - 1.25f) * 0.25f);
     }
 
+    bool isSkyPixel = hasClass && (mClass == kClassSky);
     float stationaryWeight = saturate(1.0f - velMagPx * 4.0f);
-    float killLock = saturate(disocc + reactive * 1.5f + velShock + patchDiv * 1.5f);
+    float skyKillLock = isSkyPixel
+        ? saturate(smoothstep(0.65f, 0.85f, velMagPx) +
+                   smoothstep(0.05f, 0.12f, reactive) +
+                   smoothstep(0.05f, 0.12f, patchDiv) +
+                   smoothstep(0.05f, 0.15f, velShock))
+        : 0.0f;
+    float killLock = saturate(disocc + reactive * 1.5f + velShock + patchDiv * 1.5f + skyKillLock);
     float lockLife = max(prevLockLife * 0.90f, thin) * (1.0f - killLock);
 
     // 4. Variance Clipping + Clip-Toward-Curr + Motion-Gated Instability
@@ -861,11 +909,22 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID) {
         alpha = 1.0f;
     }
 
+    // Preserve isolated 1px sky-star impulses: avoid 3x3 Gaussian blur attenuation and
+    // replenish subpixel Catmull-Rom peak loss without affecting non-sky or multi-pixel HDR.
+    float skyStarProtect = isSkyPixel ? saturate(thin * (1.0f - killLock) * 1.25f) : 0.0f;
+    if (skyStarProtect > 0.0f) {
+        currForBlend = lerp(currForBlend, centerYCoCg, skyStarProtect);
+        if (centerYCoCg.x > clippedHist.x) {
+            alpha = max(alpha, 0.72f * skyStarProtect);
+        }
+    }
+
     float3 resolvedYCoCg = lerp(clippedHist, currForBlend, saturate(alpha));
     float3 outRgb = TonemapInverse(YCoCgToRGB(resolvedYCoCg), effectiveHdr);
 
     if (any(isnan(outRgb) || isinf(outRgb))) {
-        outRgb = max(g_CurrColor.Load(int3(renderPx, 0)).rgb, 0.0f);
+        float3 fallbackRgb = g_CurrColor.Load(int3(renderPx, 0)).rgb;
+        outRgb = any(isnan(fallbackRgb) || isinf(fallbackRgb)) ? float3(0.0f, 0.0f, 0.0f) : max(fallbackRgb, 0.0f);
     }
 
     g_OutColor[px] = float4(outRgb, centerAlpha);
@@ -888,14 +947,15 @@ Texture2D<float4>   g_TaaColor : register(t0);
 Texture2D<float4>   g_TaaAux   : register(t1); // R = sampleCount, G = lockLife, B = oscillation
 RWTexture2D<float4> g_OutFinal : register(u0);
 
+// Universal Peak-Karis compression for Post-RCAS (identical for LDR and HDR).
 float3 TonemapForward(float3 rgb, bool effectiveHdr) {
-    rgb = max(rgb, 0.0f);
+    rgb = any(isnan(rgb) || isinf(rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
 }
 
 float3 TonemapInverse(float3 tm, bool effectiveHdr) {
-    tm = max(tm, 0.0f);
+    tm = any(isnan(tm) || isinf(tm)) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
     float peak = max(tm.r, max(tm.g, tm.b));
     float3 rgb = tm / max(1.0f - peak, 1.0f / 65504.0f);
     return min(rgb, float3(65024.0f, 65024.0f, 64512.0f));
@@ -935,7 +995,7 @@ void cs_taa_post_rcas(uint3 dtid : SV_DispatchThreadID) {
     float3 sharpenedTm = saturate((cTm + (nTm + sTm + wTm + eTm) * weight) / max(1.0f + 4.0f * weight, 1e-4f));
     float3 outRgb = TonemapInverse(sharpenedTm, effectiveHdr);
     if (any(isnan(outRgb) || isinf(outRgb))) {
-        outRgb = max(center.rgb, 0.0f);
+        outRgb = any(isnan(center.rgb) || isinf(center.rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(center.rgb, 0.0f);
     }
     g_OutFinal[px] = float4(outRgb, center.a);
 }
@@ -973,14 +1033,15 @@ VSOut vs_taa_blit(uint id : SV_VertexID) {
     return o;
 }
 
+// Universal Peak-Karis compression for inline Post-RCAS in ps_taa_blit (identical for LDR and HDR).
 float3 TonemapForwardBlit(float3 rgb) {
-    rgb = max(rgb, 0.0f);
+    rgb = any(isnan(rgb) || isinf(rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
 }
 
 float3 TonemapInverseBlit(float3 tm) {
-    tm = max(tm, 0.0f);
+    tm = any(isnan(tm) || isinf(tm)) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
     float peak = max(tm.r, max(tm.g, tm.b));
     float3 rgb = tm / max(1.0f - peak, 1.0f / 65504.0f);
     return min(rgb, float3(65024.0f, 65024.0f, 64512.0f));
@@ -1007,7 +1068,7 @@ float4 applyInlinePostRcas(int2 px, int2 maxPx, float sharpness) {
     float3 sharpenedTm = saturate((cTm + (nTm + sTm + wTm + eTm) * weight) / max(1.0f + 4.0f * weight, 1e-4f));
     float3 outRgb = TonemapInverseBlit(sharpenedTm);
     if (any(isnan(outRgb) || isinf(outRgb))) {
-        outRgb = max(center.rgb, 0.0f);
+        outRgb = any(isnan(center.rgb) || isinf(center.rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(center.rgb, 0.0f);
     }
     return float4(outRgb, center.a);
 }

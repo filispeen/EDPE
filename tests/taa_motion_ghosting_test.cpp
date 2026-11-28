@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -659,6 +661,499 @@ int main() {
         return true;
     };
 
+    auto runSkyStarAndMovingHdrTest = [&]() -> bool {
+        constexpr uint32_t kSw = 512;
+        constexpr uint32_t kSh = 288;
+        struct Rgba32f { float r, g, b, a; };
+        auto luma32f = [](const Rgba32f& c) -> float {
+            return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+        };
+
+        ComPtr<ID3D11Texture2D> sColorTex, sDepthTex[2], sDepthStg, sOutTex, sReadback;
+        ComPtr<ID3D11ShaderResourceView> sColorSrv, sDepthSrv[2];
+        ComPtr<ID3D11RenderTargetView> sOutRtv;
+        auto mk = [&](DXGI_FORMAT fmt, UINT bind, D3D11_USAGE usage, UINT cpu, ComPtr<ID3D11Texture2D>& out) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = kSw; td.Height = kSh; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = fmt; td.SampleDesc.Count = 1; td.Usage = usage;
+            td.BindFlags = bind; td.CPUAccessFlags = cpu;
+            return SUCCEEDED(device->CreateTexture2D(&td, nullptr, &out));
+        };
+        if (!mk(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, sColorTex) ||
+            FAILED(device->CreateShaderResourceView(sColorTex.Get(), nullptr, &sColorSrv)) ||
+            !mk(DXGI_FORMAT_R32G8X24_TYPELESS, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_WRITE, sDepthStg) ||
+            !mk(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, sOutTex) ||
+            FAILED(device->CreateRenderTargetView(sOutTex.Get(), nullptr, &sOutRtv)) ||
+            !mk(DXGI_FORMAT_R32G32B32A32_FLOAT, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, sReadback)) {
+            return false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (!mk(DXGI_FORMAT_R32G8X24_TYPELESS, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, sDepthTex[i])) return false;
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MipLevels = 1;
+            if (FAILED(device->CreateShaderResourceView(sDepthTex[i].Get(), &sd, &sDepthSrv[i]))) return false;
+        }
+
+        auto uploadDepth = [&](const std::vector<float>& dep, int slot) -> bool {
+            D3D11_MAPPED_SUBRESOURCE dm{};
+            if (FAILED(ctx->Map(sDepthStg.Get(), 0, D3D11_MAP_WRITE, 0, &dm))) return false;
+            struct D32S32 { float d; uint32_t s; };
+            for (uint32_t y = 0; y < kSh; ++y) {
+                auto* row = reinterpret_cast<D32S32*>(static_cast<uint8_t*>(dm.pData) + static_cast<size_t>(y) * dm.RowPitch);
+                for (uint32_t x = 0; x < kSw; ++x) {
+                    row[x].d = dep[static_cast<size_t>(y) * kSw + x];
+                    row[x].s = 0u;
+                }
+            }
+            ctx->Unmap(sDepthStg.Get(), 0);
+            ctx->CopyResource(sDepthTex[slot].Get(), sDepthStg.Get());
+            return true;
+        };
+
+        edpe::TaaPass hdrTaa;
+        if (!hdrTaa.initialize(device.Get(), ctx.Get())) return false;
+
+        // (a) Isolated 1px HDR stars on dark sky during slow yaw (~0.41 px/frame)
+        struct StarDir { float x, y, z; };
+        std::vector<StarDir> stars;
+        const float starNdcX[3] = { -0.45f, 0.0f, 0.45f };
+        const float starNdcY[3] = { -0.40f, 0.0f, 0.40f };
+        for (float sy : starNdcY) {
+            for (float sx : starNdcX) {
+                const float vx = sx / kScaleX;
+                const float vy = sy / kScaleY;
+                const float vz = 1.0f;
+                const float invLen = 1.0f / std::sqrt(vx * vx + vy * vy + vz * vz);
+                stars.push_back({ vx * invLen, vy * invLen, vz * invLen });
+            }
+        }
+
+        constexpr int kStarFrames = 12;
+        constexpr float kSlowYawStep = 0.0018f; // ~0.41 px/frame at center (< 0.75 px threshold)
+        edpe::CameraProjection prevCam{};
+        edpe::ProjectionJitter prevJ{};
+        float minStarPeakY = 1e9f;
+        bool starAllFinite = true;
+        int cur = 0;
+
+        for (int t = 0; t < kStarFrames; ++t) {
+            const auto camNow = buildCamera(0.0f, 0.0f, 0.0f, kSlowYawStep * static_cast<float>(t), 0.0f, 0.0f);
+            const auto jit = edpe::projectionJitter(static_cast<uint64_t>(t), kSw, kSh, 16u);
+
+            std::vector<Rgba32f> col(static_cast<size_t>(kSw) * kSh, { 0.010f, 0.012f, 0.018f, 1.0f });
+            std::vector<float> dep(static_cast<size_t>(kSw) * kSh, 0.0f);
+
+            std::vector<std::pair<int, int>> unjitteredStarPx;
+            for (const auto& s : stars) {
+                const float vx = camNow.worldFromView[0] * s.x + camNow.worldFromView[4] * s.y + camNow.worldFromView[8]  * s.z;
+                const float vy = camNow.worldFromView[1] * s.x + camNow.worldFromView[5] * s.y + camNow.worldFromView[9]  * s.z;
+                const float vz = camNow.worldFromView[2] * s.x + camNow.worldFromView[6] * s.y + camNow.worldFromView[10] * s.z;
+                if (vz <= 1e-4f) continue;
+                const float ndcX = kScaleX * (vx / vz);
+                const float ndcY = kScaleY * (vy / vz);
+                const float ux = (ndcX * 0.5f + 0.5f) * static_cast<float>(kSw);
+                const float uy = (0.5f - ndcY * 0.5f) * static_cast<float>(kSh);
+                const int jx = static_cast<int>(std::floor(ux + jit.pixelX));
+                const int jy = static_cast<int>(std::floor(uy + jit.pixelY));
+                if (jx >= 2 && jx < static_cast<int>(kSw) - 2 && jy >= 2 && jy < static_cast<int>(kSh) - 2) {
+                    col[static_cast<size_t>(jy) * kSw + static_cast<size_t>(jx)] = { 8.0f, 8.0f, 8.0f, 1.0f };
+                    unjitteredStarPx.push_back({ static_cast<int>(std::floor(ux)), static_cast<int>(std::floor(uy)) });
+                }
+            }
+
+            ctx->UpdateSubresource(sColorTex.Get(), 0, nullptr, col.data(), kSw * sizeof(Rgba32f), 0);
+            if (!uploadDepth(dep, cur)) return false;
+
+            const bool isReset = (t == 0);
+            const auto& camPrev = isReset ? camNow : prevCam;
+            ID3D11ShaderResourceView* pDepth = isReset ? nullptr : sDepthSrv[cur ^ 1].Get();
+            if (!motionPass.render(sDepthSrv[cur].Get(), camNow, camPrev, kSw, kSh,
+                                   jit.pixelX, jit.pixelY,
+                                   isReset ? 0.0f : prevJ.pixelX,
+                                   isReset ? 0.0f : prevJ.pixelY,
+                                   isReset, pDepth, true, false, /*enableClassOutput=*/true,
+                                   nullptr, nullptr, nullptr, 0u, true, /*enableReactiveOutput=*/true, false)) {
+                return false;
+            }
+            if (!hdrTaa.render(ctx.Get(), sColorSrv.Get(), motionPass.output(), sDepthSrv[cur].Get(),
+                               sOutRtv.Get(), sOutTex.Get(), kSw, kSh,
+                               jit.pixelX, jit.pixelY, isReset, kSw, kSh,
+                               isReset ? 0.0f : prevJ.pixelX,
+                               isReset ? 0.0f : prevJ.pixelY,
+                               kDepthB, pDepth, DXGI_FORMAT_UNKNOWN,
+                               motionPass.reactiveMask(), motionPass.pixelClass(), nullptr, /*colorIsHdr=*/true,
+                               &camNow, &camPrev, /*callerRestoresState=*/false)) {
+                return false;
+            }
+
+            if (t >= 4) {
+                ctx->CopyResource(sReadback.Get(), sOutTex.Get());
+                D3D11_MAPPED_SUBRESOURCE rm{};
+                if (FAILED(ctx->Map(sReadback.Get(), 0, D3D11_MAP_READ, 0, &rm))) return false;
+                for (const auto& sp : unjitteredStarPx) {
+                    float peakY = 0.0f;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const auto* row = reinterpret_cast<const Rgba32f*>(
+                            static_cast<const uint8_t*>(rm.pData) + static_cast<size_t>(sp.second + dy) * rm.RowPitch);
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const Rgba32f& px = row[sp.first + dx];
+                            if (!std::isfinite(px.r) || !std::isfinite(px.g) || !std::isfinite(px.b) ||
+                                px.r < 0.0f || px.g < 0.0f || px.b < 0.0f) {
+                                starAllFinite = false;
+                            }
+                            peakY = std::max(peakY, luma32f(px));
+                        }
+                    }
+                    minStarPeakY = std::min(minStarPeakY, peakY);
+                }
+                ctx->Unmap(sReadback.Get(), 0);
+            }
+
+            prevCam = camNow;
+            prevJ = jit;
+            cur ^= 1;
+        }
+
+        // (b) Moving bright HDR objects (Y > 5.0) over dark background:
+        // upper half = depth-written HDR emitter (z=12m over z=24m wall),
+        // lower half = un-depth-written sky HDR bolt (z=0 over dark sky).
+        // Both must leave zero bright trails after vacating pixels.
+        hdrTaa.resetHistory();
+        constexpr int kHdrFrames = 10;
+        constexpr int kBoltSize = 6;
+        constexpr int kBoltStepX = 8;
+        const auto staticCam = buildCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        float maxGeoTrailY = 0.0f;
+        float maxSkyTrailY = 0.0f;
+        bool hdrAllFinite = true;
+
+        for (int t = 0; t < kHdrFrames; ++t) {
+            const auto jit = edpe::projectionJitter(static_cast<uint64_t>(t), kSw, kSh, 16u);
+            std::vector<Rgba32f> col(static_cast<size_t>(kSw) * kSh, { 0.015f, 0.015f, 0.020f, 1.0f });
+            std::vector<float> dep(static_cast<size_t>(kSw) * kSh, 0.0f);
+
+            // Upper half: dark wall at z = 24m; lower half: dark sky (z = 0)
+            for (uint32_t y = 0; y < kSh / 2; ++y) {
+                for (uint32_t x = 0; x < kSw; ++x) {
+                    dep[static_cast<size_t>(y) * kSw + x] = kDepthB / 24.0f;
+                }
+            }
+
+            const int boltX = 80 + t * kBoltStepX;
+            const int geoBoltY = static_cast<int>(kSh / 4);
+            const int skyBoltY = static_cast<int>((kSh * 3) / 4);
+            const Rgba32f hdrEmitter{ 10.0f, 9.0f, 8.0f, 1.0f }; // Y ~= 9.14 (> 5.0)
+            for (int dy = 0; dy < kBoltSize; ++dy) {
+                for (int dx = 0; dx < kBoltSize; ++dx) {
+                    const size_t gIdx = static_cast<size_t>(geoBoltY + dy) * kSw + static_cast<size_t>(boltX + dx);
+                    col[gIdx] = hdrEmitter;
+                    dep[gIdx] = kDepthB / 12.0f;
+                    const size_t sIdx = static_cast<size_t>(skyBoltY + dy) * kSw + static_cast<size_t>(boltX + dx);
+                    col[sIdx] = hdrEmitter;
+                }
+            }
+
+            ctx->UpdateSubresource(sColorTex.Get(), 0, nullptr, col.data(), kSw * sizeof(Rgba32f), 0);
+            if (!uploadDepth(dep, cur)) return false;
+
+            const bool isReset = (t == 0);
+            ID3D11ShaderResourceView* pDepth = isReset ? nullptr : sDepthSrv[cur ^ 1].Get();
+            if (!motionPass.render(sDepthSrv[cur].Get(), staticCam, staticCam, kSw, kSh,
+                                   jit.pixelX, jit.pixelY,
+                                   isReset ? 0.0f : prevJ.pixelX,
+                                   isReset ? 0.0f : prevJ.pixelY,
+                                   isReset, pDepth, true, false, /*enableClassOutput=*/true,
+                                   nullptr, nullptr, nullptr, 0u, true, /*enableReactiveOutput=*/true, false)) {
+                return false;
+            }
+            if (!hdrTaa.render(ctx.Get(), sColorSrv.Get(), motionPass.output(), sDepthSrv[cur].Get(),
+                               sOutRtv.Get(), sOutTex.Get(), kSw, kSh,
+                               jit.pixelX, jit.pixelY, isReset, kSw, kSh,
+                               isReset ? 0.0f : prevJ.pixelX,
+                               isReset ? 0.0f : prevJ.pixelY,
+                               kDepthB, pDepth, DXGI_FORMAT_UNKNOWN,
+                               motionPass.reactiveMask(), motionPass.pixelClass(), nullptr, /*colorIsHdr=*/true,
+                               &staticCam, &staticCam, /*callerRestoresState=*/false)) {
+                return false;
+            }
+
+            if (t == kHdrFrames - 1) {
+                ctx->CopyResource(sReadback.Get(), sOutTex.Get());
+                D3D11_MAPPED_SUBRESOURCE rm{};
+                if (FAILED(ctx->Map(sReadback.Get(), 0, D3D11_MAP_READ, 0, &rm))) return false;
+                // Sample vacated footprint from frame t-1 (2 px away from current bolt edge)
+                const int prevBoltX = boltX - kBoltStepX;
+                for (int dy = 1; dy < kBoltSize - 1; ++dy) {
+                    const auto* geoRow = reinterpret_cast<const Rgba32f*>(
+                        static_cast<const uint8_t*>(rm.pData) + static_cast<size_t>(geoBoltY + dy) * rm.RowPitch);
+                    const auto* skyRow = reinterpret_cast<const Rgba32f*>(
+                        static_cast<const uint8_t*>(rm.pData) + static_cast<size_t>(skyBoltY + dy) * rm.RowPitch);
+                    for (int dx = 0; dx < kBoltSize - 2; ++dx) {
+                        const Rgba32f& gp = geoRow[prevBoltX + dx];
+                        const Rgba32f& sp = skyRow[prevBoltX + dx];
+                        if (!std::isfinite(gp.r) || !std::isfinite(gp.g) || !std::isfinite(gp.b) ||
+                            !std::isfinite(sp.r) || !std::isfinite(sp.g) || !std::isfinite(sp.b) ||
+                            gp.r < 0.0f || gp.g < 0.0f || gp.b < 0.0f ||
+                            sp.r < 0.0f || sp.g < 0.0f || sp.b < 0.0f) {
+                            hdrAllFinite = false;
+                        }
+                        maxGeoTrailY = std::max(maxGeoTrailY, luma32f(gp));
+                        maxSkyTrailY = std::max(maxSkyTrailY, luma32f(sp));
+                    }
+                }
+                ctx->Unmap(sReadback.Get(), 0);
+            }
+
+            prevJ = jit;
+            cur ^= 1;
+        }
+
+        hdrTaa.shutdown();
+
+        std::printf("  [SkyStars+HDR ] minStarPeakY=%.3f maxGeoTrailY=%.4f maxSkyTrailY=%.4f finite=%d/%d\n",
+            minStarPeakY, maxGeoTrailY, maxSkyTrailY, starAllFinite ? 1 : 0, hdrAllFinite ? 1 : 0);
+
+        bool ok = true;
+        if (!starAllFinite || minStarPeakY < 1.50f) {
+            std::printf("    -> FAIL: isolated 1px HDR sky stars faded or non-finite (minPeakY=%.3f)\n", minStarPeakY);
+            ok = false;
+        }
+        if (!hdrAllFinite || maxGeoTrailY > 0.15f || maxSkyTrailY > 0.15f) {
+            std::printf("    -> FAIL: moving HDR object left ghosting trail (geo=%.4f sky=%.4f)\n",
+                maxGeoTrailY, maxSkyTrailY);
+            ok = false;
+        }
+        return ok;
+    };
+
+    auto runFormatAndNanHygieneTest = [&]() -> bool {
+        constexpr uint32_t kTw = 128;
+        constexpr uint32_t kTh = 128;
+        struct Rgba32f { float r, g, b, a; };
+
+        auto packUFloat = [](float v, uint32_t mantBits) -> uint32_t {
+            if (std::isnan(v)) return (31u << mantBits) | 1u;
+            if (v <= 0.0f) return 0u;
+            if (std::isinf(v)) return (31u << mantBits);
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(u));
+            const int exp32 = static_cast<int>((u >> 23) & 0xFFu) - 127;
+            const uint32_t mant32 = u & 0x7FFFFFu;
+            const int exp5 = exp32 + 15;
+            if (exp5 <= 0) return 0u;
+            if (exp5 >= 31) return (30u << mantBits) | ((1u << mantBits) - 1u);
+            const uint32_t mant = mant32 >> (23u - mantBits);
+            return (static_cast<uint32_t>(exp5) << mantBits) | mant;
+        };
+        auto packR11G11B10 = [&](float r, float g, float b) -> uint32_t {
+            return packUFloat(r, 6u) | (packUFloat(g, 6u) << 11u) | (packUFloat(b, 5u) << 22u);
+        };
+        auto unpackUFloat = [](uint32_t bits, uint32_t mantBits) -> float {
+            const uint32_t exp = (bits >> mantBits) & 0x1Fu;
+            const uint32_t mant = bits & ((1u << mantBits) - 1u);
+            if (exp == 31u) {
+                return (mant == 0u) ? std::numeric_limits<float>::infinity()
+                                    : std::numeric_limits<float>::quiet_NaN();
+            }
+            if (exp == 0u) {
+                return (mant == 0u) ? 0.0f : std::ldexp(static_cast<float>(mant), -14 - static_cast<int>(mantBits));
+            }
+            return std::ldexp(1.0f + static_cast<float>(mant) / static_cast<float>(1u << mantBits),
+                              static_cast<int>(exp) - 15);
+        };
+
+        auto mk = [&](DXGI_FORMAT fmt, UINT bind, D3D11_USAGE usage, UINT cpu, ComPtr<ID3D11Texture2D>& out) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = kTw; td.Height = kTh; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = fmt; td.SampleDesc.Count = 1; td.Usage = usage;
+            td.BindFlags = bind; td.CPUAccessFlags = cpu;
+            return SUCCEEDED(device->CreateTexture2D(&td, nullptr, &out));
+        };
+
+        ComPtr<ID3D11Texture2D> r11InTex, r11OutTex, r11Readback, rgba8OutTex, rgba8Readback;
+        ComPtr<ID3D11Texture2D> f32InTex, f32OutTex, f32Readback;
+        ComPtr<ID3D11ShaderResourceView> r11InSrv, f32InSrv;
+        ComPtr<ID3D11RenderTargetView> r11OutRtv, rgba8OutRtv, f32OutRtv;
+        if (!mk(DXGI_FORMAT_R11G11B10_FLOAT, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, r11InTex) ||
+            FAILED(device->CreateShaderResourceView(r11InTex.Get(), nullptr, &r11InSrv)) ||
+            !mk(DXGI_FORMAT_R11G11B10_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, r11OutTex) ||
+            FAILED(device->CreateRenderTargetView(r11OutTex.Get(), nullptr, &r11OutRtv)) ||
+            !mk(DXGI_FORMAT_R11G11B10_FLOAT, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, r11Readback) ||
+            !mk(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, rgba8OutTex) ||
+            FAILED(device->CreateRenderTargetView(rgba8OutTex.Get(), nullptr, &rgba8OutRtv)) ||
+            !mk(DXGI_FORMAT_R8G8B8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, rgba8Readback) ||
+            !mk(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, f32InTex) ||
+            FAILED(device->CreateShaderResourceView(f32InTex.Get(), nullptr, &f32InSrv)) ||
+            !mk(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, f32OutTex) ||
+            FAILED(device->CreateRenderTargetView(f32OutTex.Get(), nullptr, &f32OutRtv)) ||
+            !mk(DXGI_FORMAT_R32G32B32A32_FLOAT, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, f32Readback)) {
+            return false;
+        }
+
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+
+        // Populate R11G11B10_FLOAT input with normal contrast pattern + 65000.0 + NaN + Inf
+        std::vector<uint32_t> r11Pixels(static_cast<size_t>(kTw) * kTh, packR11G11B10(0.35f, 0.40f, 0.45f));
+        for (uint32_t y = 0; y < kTh; ++y) {
+            for (uint32_t x = 0; x < kTw; ++x) {
+                if (((x / 8u) + (y / 8u)) % 2u == 0u) {
+                    r11Pixels[static_cast<size_t>(y) * kTw + x] = packR11G11B10(0.65f, 0.55f, 0.45f);
+                }
+            }
+        }
+        r11Pixels[static_cast<size_t>(32) * kTw + 32] = packR11G11B10(65000.0f, 65000.0f, 64500.0f);
+        r11Pixels[static_cast<size_t>(32) * kTw + 48] = packR11G11B10(kNan, 0.5f, 0.5f);
+        r11Pixels[static_cast<size_t>(48) * kTw + 32] = packR11G11B10(kNan, kNan, kNan);
+        r11Pixels[static_cast<size_t>(48) * kTw + 48] = packR11G11B10(kInf, 0.25f, 0.25f);
+        ctx->UpdateSubresource(r11InTex.Get(), 0, nullptr, r11Pixels.data(), kTw * sizeof(uint32_t), 0);
+
+        // Populate R32G32B32A32_FLOAT input with normal contrast + 65000.0 + negatives (-1.0) + NaN + Inf
+        std::vector<Rgba32f> f32Pixels(static_cast<size_t>(kTw) * kTh, { 0.35f, 0.40f, 0.45f, 1.0f });
+        for (uint32_t y = 0; y < kTh; ++y) {
+            for (uint32_t x = 0; x < kTw; ++x) {
+                if (((x / 8u) + (y / 8u)) % 2u == 0u) {
+                    f32Pixels[static_cast<size_t>(y) * kTw + x] = { 0.65f, 0.55f, 0.45f, 1.0f };
+                }
+            }
+        }
+        f32Pixels[static_cast<size_t>(32) * kTw + 32] = { 65000.0f, 65000.0f, 64500.0f, 1.0f };
+        f32Pixels[static_cast<size_t>(32) * kTw + 48] = { -1.0f, -5.0f, -0.5f, 1.0f };
+        f32Pixels[static_cast<size_t>(48) * kTw + 32] = { kNan, kNan, kNan, 1.0f };
+        f32Pixels[static_cast<size_t>(48) * kTw + 48] = { kNan, 0.5f, kInf, 1.0f };
+        ctx->UpdateSubresource(f32InTex.Get(), 0, nullptr, f32Pixels.data(), kTw * sizeof(Rgba32f), 0);
+
+        edpe::TaaPass fmtTaa;
+        if (!fmtTaa.initialize(device.Get(), ctx.Get())) return false;
+        edpe::TaaSettings rcasSettings{};
+        rcasSettings.rcasSharpness = 0.35f;
+
+        // 1) R11G11B10_FLOAT -> R8G8B8A8_UNORM (cross-format blit + inline Post-RCAS)
+        for (int t = 0; t < 4; ++t) {
+            if (!fmtTaa.render(ctx.Get(), r11InSrv.Get(), nullptr, nullptr,
+                               rgba8OutRtv.Get(), rgba8OutTex.Get(), kTw, kTh,
+                               0.0f, 0.0f, t == 0, kTw, kTh, 0.0f, 0.0f, kDepthB, nullptr,
+                               DXGI_FORMAT_UNKNOWN, nullptr, nullptr, &rcasSettings, true,
+                               nullptr, nullptr, /*callerRestoresState=*/false)) {
+                fmtTaa.shutdown();
+                return false;
+            }
+        }
+        ctx->CopyResource(rgba8Readback.Get(), rgba8OutTex.Get());
+        D3D11_MAPPED_SUBRESOURCE rm8{};
+        if (FAILED(ctx->Map(rgba8Readback.Get(), 0, D3D11_MAP_READ, 0, &rm8))) {
+            fmtTaa.shutdown();
+            return false;
+        }
+        const auto* row8 = reinterpret_cast<const uint32_t*>(
+            static_cast<const uint8_t*>(rm8.pData) + static_cast<size_t>(80) * rm8.RowPitch);
+        const float normalRgba8Luma = unpackLuma(row8[80]);
+        ctx->Unmap(rgba8Readback.Get(), 0);
+
+        // 2) R11G11B10_FLOAT -> R11G11B10_FLOAT (cross-format wrt internal R16G16B16A16_FLOAT history)
+        fmtTaa.resetHistory();
+        for (int t = 0; t < 4; ++t) {
+            if (!fmtTaa.render(ctx.Get(), r11InSrv.Get(), nullptr, nullptr,
+                               r11OutRtv.Get(), r11OutTex.Get(), kTw, kTh,
+                               0.0f, 0.0f, t == 0, kTw, kTh, 0.0f, 0.0f, kDepthB, nullptr,
+                               DXGI_FORMAT_UNKNOWN, nullptr, nullptr, &rcasSettings, true,
+                               nullptr, nullptr, /*callerRestoresState=*/false)) {
+                fmtTaa.shutdown();
+                return false;
+            }
+        }
+        ctx->CopyResource(r11Readback.Get(), r11OutTex.Get());
+        D3D11_MAPPED_SUBRESOURCE rm11{};
+        if (FAILED(ctx->Map(r11Readback.Get(), 0, D3D11_MAP_READ, 0, &rm11))) {
+            fmtTaa.shutdown();
+            return false;
+        }
+        uint32_t r11BadCount = 0;
+        float r11NormalR = 0.0f;
+        for (uint32_t y = 0; y < kTh; ++y) {
+            const auto* row = reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(rm11.pData) + static_cast<size_t>(y) * rm11.RowPitch);
+            for (uint32_t x = 0; x < kTw; ++x) {
+                const uint32_t p = row[x];
+                const float r = unpackUFloat(p & 0x7FFu, 6u);
+                const float g = unpackUFloat((p >> 11u) & 0x7FFu, 6u);
+                const float b = unpackUFloat((p >> 22u) & 0x3FFu, 5u);
+                if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) ||
+                    r < 0.0f || g < 0.0f || b < 0.0f) {
+                    ++r11BadCount;
+                }
+                if (x == 80 && y == 80) r11NormalR = r;
+            }
+        }
+        ctx->Unmap(r11Readback.Get(), 0);
+
+        // 3) Extreme HDR (65000, -1, NaN, Inf) in R32G32B32A32_FLOAT -> inline Post-RCAS + zero-copy cs_taa_post_rcas
+        fmtTaa.resetHistory();
+        for (int t = 0; t < 4; ++t) {
+            if (!fmtTaa.render(ctx.Get(), f32InSrv.Get(), nullptr, nullptr,
+                               f32OutRtv.Get(), f32OutTex.Get(), kTw, kTh,
+                               0.0f, 0.0f, t == 0, kTw, kTh, 0.0f, 0.0f, kDepthB, nullptr,
+                               DXGI_FORMAT_UNKNOWN, nullptr, nullptr, &rcasSettings, true,
+                               nullptr, nullptr, /*callerRestoresState=*/false)) {
+                fmtTaa.shutdown();
+                return false;
+            }
+        }
+        ctx->CopyResource(f32Readback.Get(), f32OutTex.Get());
+        D3D11_MAPPED_SUBRESOURCE rm32{};
+        if (FAILED(ctx->Map(f32Readback.Get(), 0, D3D11_MAP_READ, 0, &rm32))) {
+            fmtTaa.shutdown();
+            return false;
+        }
+        uint32_t f32BadCount = 0;
+        float f32NormalR = 0.0f;
+        for (uint32_t y = 0; y < kTh; ++y) {
+            const auto* row = reinterpret_cast<const Rgba32f*>(
+                static_cast<const uint8_t*>(rm32.pData) + static_cast<size_t>(y) * rm32.RowPitch);
+            for (uint32_t x = 0; x < kTw; ++x) {
+                const Rgba32f& px = row[x];
+                if (!std::isfinite(px.r) || !std::isfinite(px.g) || !std::isfinite(px.b) ||
+                    px.r < 0.0f || px.g < 0.0f || px.b < 0.0f) {
+                    ++f32BadCount;
+                }
+                if (x == 80 && y == 80) f32NormalR = px.r;
+            }
+        }
+        ctx->Unmap(f32Readback.Get(), 0);
+
+        // Zero-copy Post-RCAS separation check: postTex_ must be distinct from historyTexture_
+        const bool zeroCopyOk = fmtTaa.render(ctx.Get(), f32InSrv.Get(), nullptr, nullptr,
+            nullptr, nullptr, kTw, kTh, 0.0f, 0.0f, false, kTw, kTh, 0.0f, 0.0f, kDepthB, nullptr,
+            DXGI_FORMAT_UNKNOWN, nullptr, nullptr, &rcasSettings, true,
+            nullptr, nullptr, /*callerRestoresState=*/false);
+        const bool postSeparated = zeroCopyOk &&
+            fmtTaa.latestDisplayTexture() != nullptr &&
+            fmtTaa.latestOutputTexture() != nullptr &&
+            (fmtTaa.latestDisplayTexture() != fmtTaa.latestOutputTexture());
+        fmtTaa.shutdown();
+
+        std::printf("  [Fmt+NaNHygiene] rgba8L=%.3f r11Bad=%u r11R=%.3f f32Bad=%u f32R=%.3f postSep=%d\n",
+            normalRgba8Luma, r11BadCount, r11NormalR, f32BadCount, f32NormalR, postSeparated ? 1 : 0);
+
+        bool ok = true;
+        if (normalRgba8Luma < 0.25f || normalRgba8Luma > 0.75f) {
+            std::printf("    -> FAIL: R11G11B10->RGBA8 output out of expected range (%.3f)\n", normalRgba8Luma);
+            ok = false;
+        }
+        if (r11BadCount != 0 || r11NormalR < 0.25f || r11NormalR > 0.75f) {
+            std::printf("    -> FAIL: R11G11B10->R11G11B10 hygiene failed (bad=%u normalR=%.3f)\n", r11BadCount, r11NormalR);
+            ok = false;
+        }
+        if (f32BadCount != 0 || f32NormalR < 0.25f || f32NormalR > 0.75f || !postSeparated) {
+            std::printf("    -> FAIL: extreme HDR/NaN hygiene or Post-RCAS separation failed (bad=%u normalR=%.3f postSep=%d)\n",
+                f32BadCount, f32NormalR, postSeparated ? 1 : 0);
+            ok = false;
+        }
+        return ok;
+    };
+
     std::printf("[TAA_Motion_Ghosting_And_Smearing_Suite 3840x2160]\n");
     ID3D11Texture2D* dTexRaw[2] = { depthTex[0].Get(), depthTex[1].Get() };
     ID3D11ShaderResourceView* dSrvRaw[2] = { depthSrv[0].Get(), depthSrv[1].Get() };
@@ -670,6 +1165,8 @@ int main() {
             outTex.Get(), outRtv.Get(), readbackStaging.Get(), prof);
     }
     allOk &= runFarSilhouette150mTest();
+    allOk &= runSkyStarAndMovingHdrTest();
+    allOk &= runFormatAndNanHygieneTest();
 
     taaPass.shutdown();
     return allOk ? 0 : 10;

@@ -97,6 +97,121 @@ bool compileTaaShaderBlob(const char* source, size_t sourceLen,
     return true;
 }
 
+struct ScopedTaaPipelineState {
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    ID3D11DepthStencilView* dsv = nullptr;
+    ID3D11VertexShader* vs = nullptr;
+    ID3D11PixelShader* ps = nullptr;
+    ID3D11GeometryShader* gs = nullptr;
+    ID3D11HullShader* hs = nullptr;
+    ID3D11DomainShader* dsShader = nullptr;
+    ID3D11ComputeShader* cs = nullptr;
+    ID3D11Buffer* psCbs[1]{};
+    ID3D11Buffer* csCbs[1]{};
+    ID3D11ShaderResourceView* psSrvs[3]{};
+    ID3D11ShaderResourceView* csSrvs[8]{};
+    ID3D11UnorderedAccessView* csUavs[2]{};
+    ID3D11SamplerState* psSamps[1]{};
+    ID3D11SamplerState* csSamps[2]{};
+    ID3D11InputLayout* inputLayout = nullptr;
+    D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    ID3D11RasterizerState* rs = nullptr;
+    UINT numVps = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    UINT numScissors = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    D3D11_RECT scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    ID3D11BlendState* blend = nullptr;
+    FLOAT blendFactor[4]{};
+    UINT sampleMask = 0xFFFFFFFF;
+    ID3D11DepthStencilState* ds = nullptr;
+    UINT stencilRef = 0;
+
+    explicit ScopedTaaPipelineState(ID3D11DeviceContext* c) : ctx(c) {
+        if (!ctx) return;
+        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+        ctx->VSGetShader(&vs, nullptr, nullptr);
+        ctx->PSGetShader(&ps, nullptr, nullptr);
+        ctx->GSGetShader(&gs, nullptr, nullptr);
+        ctx->HSGetShader(&hs, nullptr, nullptr);
+        ctx->DSGetShader(&dsShader, nullptr, nullptr);
+        ctx->CSGetShader(&cs, nullptr, nullptr);
+        ctx->PSGetConstantBuffers(0, 1, psCbs);
+        ctx->CSGetConstantBuffers(0, 1, csCbs);
+        ctx->PSGetShaderResources(0, 3, psSrvs);
+        ctx->CSGetShaderResources(0, 8, csSrvs);
+        ctx->CSGetUnorderedAccessViews(0, 2, csUavs);
+        ctx->PSGetSamplers(0, 1, psSamps);
+        ctx->CSGetSamplers(0, 2, csSamps);
+        ctx->IAGetInputLayout(&inputLayout);
+        ctx->IAGetPrimitiveTopology(&topo);
+        ctx->RSGetState(&rs);
+        ctx->RSGetViewports(&numVps, vps);
+        ctx->RSGetScissorRects(&numScissors, scissors);
+        ctx->OMGetBlendState(&blend, blendFactor, &sampleMask);
+        ctx->OMGetDepthStencilState(&ds, &stencilRef);
+
+        ID3D11RenderTargetView* nullRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+        ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, nullRtvs, nullptr);
+        if (hs) ctx->HSSetShader(nullptr, nullptr, 0);
+        if (dsShader) ctx->DSSetShader(nullptr, nullptr, 0);
+    }
+
+    ~ScopedTaaPipelineState() {
+        if (!ctx) return;
+        ID3D11ShaderResourceView* nullPsSrvs[3]{};
+        ID3D11ShaderResourceView* nullCsSrvs[8]{};
+        ID3D11UnorderedAccessView* nullCsUavs[2]{};
+        ctx->PSSetShaderResources(0, 3, nullPsSrvs);
+        ctx->CSSetShaderResources(0, 8, nullCsSrvs);
+        ctx->CSSetUnorderedAccessViews(0, 2, nullCsUavs, nullptr);
+        ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
+        ctx->VSSetShader(vs, nullptr, 0);
+        ctx->PSSetShader(ps, nullptr, 0);
+        ctx->GSSetShader(gs, nullptr, 0);
+        if (hs) ctx->HSSetShader(hs, nullptr, 0);
+        if (dsShader) ctx->DSSetShader(dsShader, nullptr, 0);
+        ctx->CSSetShader(cs, nullptr, 0);
+        ctx->PSSetConstantBuffers(0, 1, psCbs);
+        ctx->CSSetConstantBuffers(0, 1, csCbs);
+        ctx->PSSetShaderResources(0, 3, psSrvs);
+        ctx->CSSetShaderResources(0, 8, csSrvs);
+        ctx->CSSetUnorderedAccessViews(0, 2, csUavs, nullptr);
+        ctx->PSSetSamplers(0, 1, psSamps);
+        ctx->CSSetSamplers(0, 2, csSamps);
+        ctx->IASetInputLayout(inputLayout);
+        ctx->IASetPrimitiveTopology(topo);
+        ctx->RSSetState(rs);
+        ctx->RSSetViewports(numVps, numVps > 0 ? vps : nullptr);
+        if (numScissors > 0) ctx->RSSetScissorRects(numScissors, scissors);
+        ctx->OMSetBlendState(blend, blendFactor, sampleMask);
+        ctx->OMSetDepthStencilState(ds, stencilRef);
+
+        for (auto* p : rtvs) if (p) p->Release();
+        if (dsv) dsv->Release();
+        if (vs) vs->Release();
+        if (ps) ps->Release();
+        if (gs) gs->Release();
+        if (hs) hs->Release();
+        if (dsShader) dsShader->Release();
+        if (cs) cs->Release();
+        for (auto* p : psCbs) if (p) p->Release();
+        for (auto* p : csCbs) if (p) p->Release();
+        for (auto* p : psSrvs) if (p) p->Release();
+        for (auto* p : csSrvs) if (p) p->Release();
+        for (auto* p : csUavs) if (p) p->Release();
+        for (auto* p : psSamps) if (p) p->Release();
+        for (auto* p : csSamps) if (p) p->Release();
+        if (inputLayout) inputLayout->Release();
+        if (rs) rs->Release();
+        if (blend) blend->Release();
+        if (ds) ds->Release();
+    }
+
+    ScopedTaaPipelineState(const ScopedTaaPipelineState&) = delete;
+    ScopedTaaPipelineState& operator=(const ScopedTaaPipelineState&) = delete;
+};
+
 } // namespace
 
 bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
@@ -104,20 +219,6 @@ bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
         device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0 ||
         context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
         return false;
-    }
-
-    Microsoft::WRL::ComPtr<ID3D11Device1> device1;
-    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device1))) ||
-        FAILED(context->QueryInterface(IID_PPV_ARGS(&context_)))) {
-        return false;
-    }
-
-    const auto level = device->GetFeatureLevel();
-    const UINT flags = (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
-        ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED : 0;
-    if (FAILED(device1->CreateDeviceContextState(flags, &level, 1, D3D11_SDK_VERSION,
-            __uuidof(ID3D11Device1), nullptr, &state_))) {
-        state_.Reset();
     }
 
     Microsoft::WRL::ComPtr<ID3DBlob> preBlob, divBlob, resBlob, rcasBlob, dbgBlob, vsBlob, psBlob;
@@ -184,7 +285,6 @@ bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
 }
 
 void TaaPass::shutdown() {
-    state_.Reset();
     prepassCs_.Reset();
     patchDivCs_.Reset();
     resolveCs_.Reset();
@@ -230,7 +330,6 @@ void TaaPass::shutdown() {
     hasPrevPrepass_ = false;
     cachedDestRtv_.Reset();
     cachedDestTexture_ = nullptr;
-    context_.Reset();
     device_ = nullptr;
     renderWidth_ = 0;
     renderHeight_ = 0;
@@ -477,7 +576,8 @@ bool TaaPass::render(ID3D11DeviceContext* context,
     const TaaSettings* settings,
     bool colorIsHdr,
     const CameraProjection* cameraNow,
-    const CameraProjection* cameraPrev) {
+    const CameraProjection* cameraPrev,
+    bool callerRestoresState) {
     if (!device_ || !context || !currentFrameSrv || width == 0 || height == 0) {
         return false;
     }
@@ -544,6 +644,8 @@ bool TaaPass::render(ID3D11DeviceContext* context,
         (!performReset)
             ? ((hasPrevDepthCopy_ && prevDepthSrv_) ? prevDepthSrv_.Get() : prevDepthSrv)
             : nullptr;
+
+    ScopedTaaPipelineState stateGuard(callerRestoresState ? nullptr : context);
 
     // -------------------------------------------------------------------------
     // Pass 1: cs_taa_prepass (renderWidth x renderHeight)

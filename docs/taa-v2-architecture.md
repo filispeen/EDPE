@@ -14,7 +14,7 @@ EDPE TAAv2 replaces the earlier single-pass VS/PS TAA prototype with a **multi-p
 
 Key architectural invariants (`VERIFIED` in `src/taa_pass.h/.cpp` and `src/taa_shader.h`):
 1. **Strict History-Loop Isolation:** Temporal history (`historyTexture_[2]`, `DXGI_FORMAT_R16G16B16A16_FLOAT`) is **never mutated** by post-sharpening (`PostRCAS`) or diagnostic visualizations (`DebugView`). `latestOutputTexture()` always exposes the pristine temporal history, while `latestDisplayTexture()` exposes the post-processed or debug surface.
-2. **State Isolation:** `TaaPass` executes inside a dedicated `ID3DDeviceContextState` (`SwapDeviceContextState`), preserving Cobra's D3D11 pipeline state across dispatches.
+2. **State Isolation:** In-game, `TaaPass` executes inside `tryTemporalUpscale`'s `ScopedD3D11PipelineState` (`callerRestoresState = true`). Standalone callers can pass `callerRestoresState = false` so `TaaPass::render()` saves and restores OM RTVs/DSV, VS/PS/GS/HS/DS/CS, CB, SRV, UAV, Samplers, IA, RS, Blend, and Depth-Stencil state manually (`SwapDeviceContextState` is never used mid-frame because it strips D3D11 context vtable hooks).
 3. **Wine / Proton Shader Hygiene:** Shaders are compiled with `D3DCOMPILE_OPTIMIZATION_LEVEL1` under Wine/Proton (`D3DCOMPILE_OPTIMIZATION_LEVEL3` on native Windows) to avoid `vkd3d-shader` / DXVK optimizer miscompilations.
 4. **Adaptive Halton Period & Sampler Guard:** `TaaUpscalerBackend::recommendedJitterPhaseCount()` scales from a **16-phase base** according to the render-to-output ratio (`computeEffectiveJitterPhaseCount(..., 16u)`). In `SamplerBiasManager`, native 1.0x TAA clamps `MipLODBias >= -0.25` to prevent grazing-angle mip aliasing and optionally forces 16x anisotropic filtering (`[TAA] ForceAniso16x=1`).
 
