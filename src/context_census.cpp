@@ -9,6 +9,7 @@
 #include "motion_pass.h"
 #include "weapon_motion.h"
 #include "celestial_motion.h"
+#include "station_motion.h"
 #include "shader_probe.h"
 #include "temporal_math.h"
 #include "upscaler_backend.h"
@@ -6682,6 +6683,7 @@ void STDMETHODCALLTYPE observedDraw(ID3D11DeviceContext* context, UINT count, UI
 
 static edpe::WeaponMotionTracker s_weapon_motion;
 static edpe::CelestialMotionTracker s_celestial_motion;
+static edpe::StationMotionTracker s_station_motion;
 static unsigned long long s_weapon_motion_frame = ~0ull;
 static bool s_weapon_motion_on_foot = false;
 static bool s_weapon_motion_logged_active = false;
@@ -7492,6 +7494,7 @@ struct DotCbResourceSet {
 
 static RejectedResourceSet s_rejected_map_cache[kResourceCacheSets]{};
 static DotCbResourceSet s_accepted_dot_cb_cache[kResourceCacheSets]{};
+static DotCbResourceSet s_instance_pool_cache[kResourceCacheSets]{};
 
 inline size_t resourceCacheSetIndex(ID3D11Resource* res) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(res);
@@ -7549,12 +7552,41 @@ inline void cacheDotCbResource(ID3D11Resource* res, UINT byteWidth) {
     set.ways[targetWay].store(res, std::memory_order_relaxed);
 }
 
+inline UINT getCachedInstancePoolByteWidth(ID3D11Resource* res) {
+    const auto& set = s_instance_pool_cache[resourceCacheSetIndex(res)];
+    if (set.ways[0].load(std::memory_order_relaxed) == res) {
+        return set.bytes[0].load(std::memory_order_relaxed);
+    }
+    if (set.ways[1].load(std::memory_order_relaxed) == res) {
+        return set.bytes[1].load(std::memory_order_relaxed);
+    }
+    return 0;
+}
+
+inline void cacheInstancePoolResource(ID3D11Resource* res, UINT byteWidth) {
+    auto& set = s_instance_pool_cache[resourceCacheSetIndex(res)];
+    size_t targetWay = kResourceCacheWays;
+    if (set.ways[0].load(std::memory_order_relaxed) == res ||
+        set.ways[0].load(std::memory_order_relaxed) == nullptr) {
+        targetWay = 0;
+    } else if (set.ways[1].load(std::memory_order_relaxed) == res ||
+               set.ways[1].load(std::memory_order_relaxed) == nullptr) {
+        targetWay = 1;
+    } else {
+        targetWay = set.nextVictim.fetch_add(1, std::memory_order_relaxed) & 1u;
+    }
+    set.bytes[targetWay].store(byteWidth, std::memory_order_relaxed);
+    set.ways[targetWay].store(res, std::memory_order_relaxed);
+}
+
 inline void clearRejectedResourceCache() {
     for (size_t i = 0; i < kResourceCacheSets; ++i) {
         for (size_t w = 0; w < kResourceCacheWays; ++w) {
             s_rejected_map_cache[i].ways[w].store(nullptr, std::memory_order_relaxed);
             s_accepted_dot_cb_cache[i].ways[w].store(nullptr, std::memory_order_relaxed);
             s_accepted_dot_cb_cache[i].bytes[w].store(0, std::memory_order_relaxed);
+            s_instance_pool_cache[i].ways[w].store(nullptr, std::memory_order_relaxed);
+            s_instance_pool_cache[i].bytes[w].store(0, std::memory_order_relaxed);
         }
     }
 }
@@ -7819,12 +7851,14 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
     ID3D11Resource* target = scene_map_target.load(std::memory_order_acquire);
     bool is_scene_cb = (resource == target);
     const bool jitterActive = ContextCensusIsJitterActive();
-    if (!is_scene_cb && !jitterActive && target != nullptr &&
+    const bool stationMotionWanted = jitterActive || edpe::FgRuntime::instance().isMotionNeeded();
+    if (!is_scene_cb && !stationMotionWanted && target != nullptr &&
         !vs_buffer_probe_active.load(std::memory_order_relaxed)) {
         return result;
     }
     UINT dot_cb_bytes = (is_scene_cb || !jitterActive) ? 0u : getCachedDotCbByteWidth(resource);
-    if (!is_scene_cb && dot_cb_bytes == 0) {
+    UINT pool_bytes = (is_scene_cb || dot_cb_bytes > 0 || !stationMotionWanted) ? 0u : getCachedInstancePoolByteWidth(resource);
+    if (!is_scene_cb && dot_cb_bytes == 0 && pool_bytes == 0) {
         if (isResourceCachedRejected(resource)) {
             return result;
         }
@@ -7857,6 +7891,14 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
                            (desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)) {
                     cacheDotCbResource(resource, desc.ByteWidth);
                     dot_cb_bytes = desc.ByteWidth;
+                } else if (stationMotionWanted &&
+                           desc.Usage == D3D11_USAGE_DYNAMIC &&
+                           (desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) &&
+                           desc.StructureByteStride == edpe::kInstancePoolStrideBytes &&
+                           desc.ByteWidth >= edpe::kInstancePoolStrideBytes * edpe::kMinInstancePoolRecords &&
+                           desc.ByteWidth <= edpe::kInstancePoolStrideBytes * edpe::kMaxInstancePoolRecords) {
+                    cacheInstancePoolResource(resource, desc.ByteWidth);
+                    pool_bytes = desc.ByteWidth;
                 } else {
                     cacheRejectedResource(resource);
                 }
@@ -7902,6 +7944,9 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
             }
             trackMappedBuffer(resource, effectivePtr, dot_cb_bytes);
         }
+    } else if (pool_bytes > 0 && type == D3D11_MAP_WRITE_DISCARD && subresource == 0 &&
+               mapped && mapped->pData && stationMotionWanted) {
+        mapped->pData = s_station_motion.onMapDiscard(resource, context, mapped->pData, pool_bytes);
     }
     return result;
 }
@@ -7909,14 +7954,20 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
 void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resource* resource,
     UINT subresource) {
     const UnmapFn forward = resolveOriginalUnmap(context);
+    const auto unmap_frame = last_present_frame.load(std::memory_order_relaxed);
     auto forwardUnmap = [&]() {
+        uint64_t stationLeaseToken = 0;
         if (resource) {
             s_cb_map_bounce.onUnmap(
                 reinterpret_cast<uintptr_t>(resource),
                 reinterpret_cast<uintptr_t>(context));
             logCbMapBounceEvents();
+            s_station_motion.flushBeforeUnmap(resource, context, &stationLeaseToken);
         }
         if (forward) forward(context, resource, subresource);
+        if (stationLeaseToken != 0) {
+            s_station_motion.extractAfterUnmap(stationLeaseToken, unmap_frame);
+        }
     };
     if (!s_in_edpe_present.load(std::memory_order_acquire) &&
         unmap_hook_active.load(std::memory_order_acquire) &&
@@ -7936,7 +7987,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 return;
             }
         }
-        if (resource != target && isResourceCachedRejected(resource)) {
+        if (resource != target && (isResourceCachedRejected(resource) || getCachedInstancePoolByteWidth(resource) > 0)) {
             forwardUnmap();
             rearmHudDrawProbeFast(context);
             return;
@@ -10437,6 +10488,7 @@ void tryMotionPair(ID3D11DeviceContext* fallback_context, unsigned long long fra
         motion_pass.reset();
         s_weapon_motion.shutdown();
         s_celestial_motion.shutdown();
+        s_station_motion.shutdown();
         s_weapon_motion_frame = ~0ull;
     }
     if (!motion_pass) {
@@ -11395,6 +11447,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_motion_pass_failed_device = nullptr;
         s_weapon_motion.shutdown();
         s_celestial_motion.shutdown();
+        s_station_motion.shutdown();
         s_weapon_motion_frame = ~0ull;
         s_dlss_output_texture.Reset();
         s_dlss_output_srv.Reset();
@@ -11808,6 +11861,17 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         celestialRecordsSrv = s_celestial_motion.recordsSrv();
                         celestialCount = s_celestial_motion.recordCount();
                     }
+                }
+                if (!eval_reset && !onFootActive && !s_celestial_motion.isSupercruise() &&
+                    celestialCount == 0u) {
+                    if (s_station_motion.solveAndUpload(context, device.Get(),
+                            s_camera_now, s_camera_previous,
+                            depthDesc.Width, depthDesc.Height, origin_reanchor)) {
+                        celestialRecordsSrv = s_station_motion.recordsSrv();
+                        celestialCount = s_station_motion.recordCount();
+                    }
+                } else {
+                    s_station_motion.commitFrameWithoutSolve(eval_reset || origin_reanchor);
                 }
                 motion_pass->render(motion_depth_view.Get(),
                     s_camera_now, s_camera_previous, depthDesc.Width, depthDesc.Height,
@@ -15474,6 +15538,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_motion_pass_failed_device = nullptr;
         s_weapon_motion.shutdown();
         s_celestial_motion.shutdown();
+        s_station_motion.shutdown();
         s_weapon_motion_frame = ~0ull;
         motion_camera_frames = {~0ull, ~0ull};
         camera_pair_sample_frames = {~0ull, ~0ull};
