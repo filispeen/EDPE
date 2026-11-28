@@ -1,45 +1,43 @@
-# AMD FSR temporal input contract
+# AMD FSR Temporal Input Contract
 
-Date: 2026-09-27. Target: Elite Dangerous Odyssey 2D, observed build
-`2026.09.03.332841`. Method: inspect AMD's current
-[FSR 3.1.5 upscaler guide](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/main/Kits/FidelityFX/docs/techniques/super-resolution-upscaler.md)
-and [FSR API guide](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/main/Kits/FidelityFX/docs/getting-started/ffx-api.md).
-No FidelityFX evaluation was run in Elite.
+**Updated:** 2026-11-28 (original research: 2026-09-27)  
+**Target:** Elite Dangerous Odyssey 2D (Direct3D 11)  
+**Implementation:** [`src/temporal_inputs.h`](../src/temporal_inputs.h) (`translateToAmd`), [`src/upscaler_backend.cpp`](../src/upscaler_backend.cpp) (`AmdUpscalerBackend`), [`tools/fetch_ffx_dx11.py`](../tools/fetch_ffx_dx11.py)  
+**Status:** `VERIFIED IN-GAME` — Native D3D11 FidelityFX FSR 3.1.2 (Native AA & Super Resolution) active in production; AMD FSR 3.1.6 Frame Generation active over D3D12 interop (see [`phase-14-amd-fsr-frame-generation-research.md`](phase-14-amd-fsr-frame-generation-research.md)); AMD FSR 4.1.2 planned via D3D12 interop (Phase 16B).
 
-## SDK-documented inputs and boundary
+---
 
-- FSR 3.1.5 receives current-frame color and single-component depth at
-  render resolution, 2D motion at render resolution by default, and an
-  output at presentation resolution. Motion describes a current pixel's
-  position in the previous frame in screen pixels. `motionVectorScale`
-  converts other stored units into that convention.
-- Render-resolution color and depth should reflect the applied subpixel
-  jitter; motion normally excludes jitter. AMD provides a Halton 2,3
-  jitter query in pixel units and requires the applied offset to be passed
-  at dispatch. A camera cut uses `reset=true` for its first frame.
-- Creation flags describe inverted and infinite depth independently.
-  Exposure may be provided as a 1x1 value or calculated automatically.
-  Reactive and transparency/composition masks are optional inputs with
-  distinct meanings; absence has a documented fallback but may reduce
-  quality on blended or animated content. Frame delta is in milliseconds.
-- Native AA uses equal render and presentation dimensions in
-  [AMD's quality table](https://gpuopen.com/amd-fsr-upscaling/).
-  The current signed FSR API effect DLLs expose a DirectX 12 backend;
-  its guide does not provide a D3D11 backend. A community D3D11 route
-  remains a separate provenance, quality, and overhead decision.
+## 1. SDK-Documented Inputs and Boundary
 
-## EDPE mapping and limits
+- FSR 3.1 receives current-frame color and single-component depth at render resolution, 2D motion at render resolution by default, and an output at presentation resolution. Motion describes a current pixel's position in the previous frame in screen pixels (`prev - cur`). `motionVectorScale` converts stored units into that convention.
+- Render-resolution color and depth reflect the applied subpixel Halton `(2,3)` jitter; motion excludes jitter. The applied jitter offset is passed at dispatch in render-pixel units. A camera cut or teleport sets `reset = true` for its first frame.
+- Creation flags describe inverted and infinite depth independently (`FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED`, `FFX_FSR3UPSCALER_ENABLE_DEPTH_INFINITE`), along with HDR and auto-exposure (`FFX_FSR3UPSCALER_ENABLE_HIGH_DYNAMIC_RANGE`, `FFX_FSR3UPSCALER_ENABLE_AUTO_EXPOSURE`).
+- Reactive and transparency/composition masks are optional inputs with distinct meanings; supplying a reactive mask reduces ghosting on emissive and disoccluded regions. Frame delta is passed in milliseconds.
+- Official AMD FidelityFX SDK 2.x signed DLLs (`ffx_api`) target DirectX 12 (used by EDPE for Phase 14 Frame Generation and planned Phase 16B FSR 4.1.2). For zero-interop D3D11 upscaling, EDPE uses the pinned native D3D11 FidelityFX FSR 3.1.2 backend (`external/ffx-dx11`, fetched and built by `tools/fetch_ffx_dx11.py`).
 
-- **VERIFIED / MEASURED:** EDPE's experimental GPU motion output is
-  current-to-previous in render pixels and its DSV preview supports
-  inverted depth. A one-shot HDR color copy, depth copy, and motion pass
-  share an observed `Present` interval. The HDR copy includes HUD graphics.
-- **EXPERIMENTAL:** Exact depth far-plane behavior, moving-object motion,
-  color/depth pixel correspondence, exposure, reactive regions, and camera
-  cuts remain unverified. EDPE's Halton math has no verified raster write
-  point or fail-open removal path. Do not enable FSR with these diagnostic
-  resources yet.
-- **IMPLICATION:** Keep EDPE motion in its measured pixel convention and
-  translate only at the selected backend boundary. Compare the community
-  D3D11 route with official D3D12 interoperability using measured quality,
-  copies, cost, compatibility, and license before choosing production FSR.
+---
+
+## 2. Verified Production Mapping in EDPE (`VERIFIED`)
+
+Implemented in `AmdUpscalerBackend` (`src/upscaler_backend.cpp`) behind PIMPL isolation so FidelityFX host headers never leak into Cobra hooks:
+
+| EDPE `TemporalFrameInputs` | `AmdFsrInputParams` / `FfxFsr3Upscaler` Field | Verified Production Configuration |
+| :--- | :--- | :--- |
+| `color` (pre-HUD scene) | `dispatchDesc.color` | Sub-native inputs copied with `copyWithSubNativeEdgeClamp` (clamping 1 px right/bottom border to prevent Cobra atmosphere edge ringing). |
+| `depth` (`DSV #2` / canonical `R32_FLOAT`) | `dispatchDesc.depth` + creation flags | `FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED \| FFX_FSR3UPSCALER_ENABLE_DEPTH_INFINITE` (matches reversed-Z, $B = 0.025$, clear `0.0`). |
+| `motionVectors` (`R16G16_FLOAT`) | `dispatchDesc.motionVectors`, `motionVectorScale` | Current-to-previous render pixels (`+Y` down, unjittered) from compute `MotionPass` + optional `ResidualFlowPass`. Scale defaults to `(1.0, 1.0)`. |
+| `reactiveMask` (`R8_UNORM`) | `dispatchDesc.reactive` | Supplied from `MotionPass` `OutReactive` (disocclusion + emissive RTV3 scaled by `[Motion] EmissiveReactiveScale`, default `0.85`). |
+| `colorIsHdr` | Creation flags | When `colorIsHdr == true`, enables `FFX_FSR3UPSCALER_ENABLE_HIGH_DYNAMIC_RANGE \| FFX_FSR3UPSCALER_ENABLE_AUTO_EXPOSURE`. |
+| `jitterX`, `jitterY` | `dispatchDesc.jitterOffset` | Halton `(2,3)` render-pixel offsets via `translateToAmd()`. |
+| `frameTimeMs`, `reset` | `dispatchDesc.frameTimeDelta`, `dispatchDesc.reset` | Frame delta in ms; `reset = true` on camera cuts / scene transitions. |
+| `FsrVelocityFactor` (`edpe.ini`) | `FFX_FSR3UPSCALER_CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR` | Configurable via `[Upscaler] FsrVelocityFactor` (clamped `[0.0, 1.0]`, default `0.50`). |
+| Post-sharpening | `dispatchDesc.enableSharpening = false` | FSR internal RCAS is disabled; EDPE applies unified post-upscale sharpening via `SharpenPass` / `UiLayer` (`[Upscaler] Sharpness`). |
+| Texture Mip LOD Bias | `SamplerBiasManager` | Automatic `log2(renderWidth / outputWidth) + MipLodBiasOffset` remapped lock-free in `PSSetSamplers`. |
+
+---
+
+## 3. Lifecycle & Fail-Open Guarantees
+
+- **Scratch & Context Management:** Managed via `ffxGetScratchMemorySizeDX11(FFX_FSR3UPSCALER_CONTEXT_COUNT)` and `ffxGetInterfaceDX11`. Contexts are cleanly destroyed and recreated on render/output dimension or HDR-flag changes.
+- **Native UI Separation:** Clean pre-HUD scene color is upscaled first; cockpit holographic HUD and 2D menus are composited post-upscale at native resolution via `UiLayer` / `UiCompositePass`.
+- **Fail-Open:** If FidelityFX initialization or `ffxFsr3UpscalerContextDispatch` fails, `UpscalerManager` stands down reconstruction, disables jitter, restores the original game frame, and presents normally. Verified in `tests/temporal_inputs.cpp` and `tests/upscaler_dejitter_test.cpp`.

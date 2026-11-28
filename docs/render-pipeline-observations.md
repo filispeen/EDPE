@@ -1,6 +1,8 @@
 # EDPE render-pipeline observations
 
-Date: 2026-10-05. Target: Elite Dangerous 2D; installed Odyssey build `2026.09.03.332841`.
+Original Date: 2026-10-05 (continuously updated through 2026-11-28). Target: Elite Dangerous 2D Odyssey.
+
+> **Current Production Status (2026-11-28):** The early 2026-10-05 `UNVERIFIED` / `BLOCKED FOR RUNTIME DLAA` notes in the opening sections below are historical milestones that have since been **resolved and verified in-game** (NVIDIA DLAA/DLSS SR, AMD FSR 3.1.2, Native TAAv2, Cobra `<SSAAMultiplier>` scaling, native 3-layer `UiLayer` HUD separation, D3D11↔D3D12 interop, and AMD FSR Frame Generation). See [`STATUS.md`](../STATUS.md), [`render-passes.md`](render-passes.md), [`taa-v2-architecture.md`](taa-v2-architecture.md), and [`motion-pipeline-architecture.md`](motion-pipeline-architecture.md) for current production state.
 
 ## Repository state
 
@@ -138,7 +140,7 @@ Following the nvidia-dlaa-input-contract.md implications and PLAN.md expected or
 
 
 ## On-foot Helmet Visor Fullscreen Pass (`EID 18188`, `edo(issue11).rdc`, 2026-11-16)
-- **Method:** RenderDoc pipeline inspection, `pixel_history`, and DXBC disassembly of `F:\Code\C++\EDPE\edo(issue11).rdc` (`2560x1440`, Odyssey on-foot settle).
+- **Method:** RenderDoc pipeline inspection, `pixel_history`, and DXBC disassembly of ``edo(issue11).rdc`` (`2560x1440`, Odyssey on-foot settle).
 - **Evidence:**
   - `EID 18098`: `CopySubresourceRegion` copies clean pre-visor HDR `8728` (`R11G11B10_FLOAT`) into `8731`.
   - `EID 18120..18162`: `DrawInstanced(3, 1)` builds downsampled blurred HDR `8698` (`320x180`).
@@ -189,7 +191,7 @@ Following the nvidia-dlaa-input-contract.md implications and PLAN.md expected or
 
 ## Cockpit Frosted HUD Panel Backdrops (Issue #34, `gameplay.rdc`, 2026-11-25)
 
-- **Date:** 2026-11-25. Sources: `F:\Code\C++\EDPE\gameplay.rdc` (`2560x1440`, Pass 50 EIDs `3999..4125, 4236`) and GitHub issue #34 video capture (`2026-11-24 15-50-19.mp4`, `3440x1440`, 75% DLSS SR).
+- **Date:** 2026-11-25. Sources: ``gameplay.rdc`` (`2560x1440`, Pass 50 EIDs `3999..4125, 4236`) and GitHub issue #34 video capture (`2026-11-24 15-50-19.mp4`, `3440x1440`, 75% DLSS SR).
 - **Method:** 2 fps video frame-by-frame inspection, RenderDoc pass/shader/binding/buffer inspection (`disassemble_shader`, `get_shader_bindings`, `get_buffer_data`, `save_render_target`), and Pass 52 filmic tonemap simulation.
 - **VERIFIED (`VS 0x2CECEC3065EF0D4A / PS 0xA4D03619D631B186` renders frosted blurred-scene HUD backdrops, not just stencil setup):**
   - Across 16 draws (`EID 3999..4125, 4236`), `PS 17b40209` (`0xA4D03619D631B186`, `cb1[333]`, `cb2[5]`, `t0..t3`, `SV_Position`) renders the translucent frosted-glass backdrops behind all cockpit HUD panels (Comms, Info, Target Info, Target Hologram base, Radar/Starport Services, Own-Ship Shield `100%`, Fuel/Mass Locked).

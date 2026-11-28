@@ -200,15 +200,15 @@ A 10-step downsample/upsample Kawase pyramid executed in `R11G11B10_FLOAT`:
 
 ## 3. Verified Architectural Decisions for EDPE
 
-1. **Reactive Mask Construction (Phase 12 Roadmap)**:
+1. **Reactive Mask Construction (Implemented in `MotionPass` `OutReactive`):**
    - **Component A**: G-Buffer `RTV3` (`Tex#6888` at Pass 10 exit) isolates ship thrusters, external lamps, laser fire, and glowing cockpit instruments.
    - **Component B**: Cockpit HUD draws at Pass 35 isolate holographic flight instruments.
    - Combining Component A and Component B yields a 100% accurate, ghost-free `TemporalFrameInputs::reactiveMask` for both DLSS and FSR.
 
-2. **Temporal Upscaling Point of Evaluation**:
+2. **Temporal Upscaling Point of Evaluation (Implemented via `UiLayer` live native-res redirection & `s_clean_hdr_scene_texture`):**
    - The ideal point for temporal evaluation inside the Cobra pipeline is **between Pass 30 (post-lighting & canopy glass) and Pass 35 (pre-cockpit HUD)**.
    - If evaluation remains at `Present` (EDPE's current non-invasive path), the native UI composite pass (`UiCompositePass`) must continue separating the native-resolution UI from the pre-upscale backbuffer copy.
 
 3. **Sub-Camera Jitter Immunity**:
    - Passes 25–26 confirm that auxiliary 3D scenes (the `512×512` radar scanner) are rendered in the middle of the frame.
-   - Preserving the `isReflectionOrAuxiliaryCamera()` filter in [src/context_census.cpp](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp) is mandatory to prevent subpixel jitter from causing radar jitter.
+   - Preserving the `isReflectionOrAuxiliaryCamera()` filter in [`src/context_census.cpp`](../src/context_census.cpp) is mandatory to prevent subpixel jitter from causing radar jitter.
