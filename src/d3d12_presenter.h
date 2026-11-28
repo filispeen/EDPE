@@ -226,6 +226,7 @@ private:
     PresentMarkerCallback postPresentMarkerCb_ = nullptr;
     void* presentMarkerUserCtx_ = nullptr;
     uint64_t lastPresentDoneFence_ = 0;
+    UINT lastLoggedSyncInterval_ = ~0u;
 };
 
 } // namespace edpe

@@ -182,8 +182,8 @@ struct AmdFsrFgBackend::Impl {
         hudlessDesc.header.pNext = &verDesc.header;
         hudlessDesc.hudlessBackBufferFormat = ffxApiGetSurfaceFormatDX12(hudlessFmt);
 
-        const uint32_t maxRenW = (inputs.renderWidth > 0) ? inputs.renderWidth : inputs.outputWidth;
-        const uint32_t maxRenH = (inputs.renderHeight > 0) ? inputs.renderHeight : inputs.outputHeight;
+        const uint32_t maxRenW = inputs.outputWidth;
+        const uint32_t maxRenH = inputs.outputHeight;
 
         ffxCreateContextDescFrameGeneration fgDesc{};
         fgDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
@@ -197,15 +197,11 @@ struct AmdFsrFgBackend::Impl {
             (!lowResMv ? FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS : 0u) |
             (inputs.isHdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0u);
 
-        bool tryAsync = true;
-        fgDesc.flags = baseFlags | FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
-        ffxReturnCode_t rc = ffx.CreateContext(&fgCtx, &fgDesc.header, nullptr);
-        if (rc != FFX_API_RETURN_OK || !fgCtx) {
-            fgCtx = nullptr;
-            tryAsync = false;
-            fgDesc.flags = baseFlags;
-            rc = ffx.CreateContext(&fgCtx, &fgDesc.header, nullptr);
-        }
+        // Keep FSR FG synchronous on the bridge's Direct queue to avoid WDDM cross-API
+        // preemption spikes against D3D11 and ensure slotPresentFence_ covers FG reads.
+        const bool tryAsync = false;
+        fgDesc.flags = baseFlags;
+        const ffxReturnCode_t rc = ffx.CreateContext(&fgCtx, &fgDesc.header, nullptr);
         if (rc != FFX_API_RETURN_OK || !fgCtx) {
             logFfxError(L"ffxCreateContext(FrameGeneration)", rc);
             fgCtx = nullptr;
@@ -352,6 +348,31 @@ bool AmdFsrFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
 #if defined(EDPE_ENABLE_FFX_FG) && EDPE_ENABLE_FFX_FG
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->initialized || !impl_->presenter || !cmdList) return false;
+    if (!enabled) {
+        if (!impl_->fgCtx) {
+            return true;
+        }
+        ffxConfigureDescFrameGeneration cfg{};
+        cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+        cfg.swapChain = impl_->presenter->swapChain();
+        cfg.presentCallback = nullptr;
+        cfg.presentCallbackUserContext = nullptr;
+        cfg.frameGenerationCallback = nullptr;
+        cfg.frameGenerationCallbackUserContext = nullptr;
+        cfg.frameGenerationEnabled = false;
+        cfg.allowAsyncWorkloads = false;
+        cfg.HUDLessColor = FfxApiResource{};
+        cfg.flags = 0;
+        cfg.onlyPresentGenerated = false;
+        cfg.generationRect = {0, 0, static_cast<int32_t>(inputs.outputWidth), static_cast<int32_t>(inputs.outputHeight)};
+        cfg.frameID = inputs.frameIndex;
+        const ffxReturnCode_t cfgRc = impl_->ffx.Configure(&impl_->fgCtx, &cfg.header);
+        if (cfgRc != FFX_API_RETURN_OK) {
+            logFfxError(L"ffxConfigure(FrameGeneration/StandDown)", cfgRc);
+            return false;
+        }
+        return true;
+    }
     if (!impl_->ensureFgContext(inputs)) return false;
 
     // HUDLessColor and RegisterUiResourceDX12 are mutually exclusive UI paths in FSR FG.

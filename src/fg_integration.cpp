@@ -525,6 +525,9 @@ void FgRuntime::shutdownLocked(bool keepBridge) {
     cachedCtx4_.Reset();
     cachedScHwnd_ = nullptr;
     monotonicFrameIndex_ = 0;
+    lastValidRenderW_ = 0;
+    lastValidRenderH_ = 0;
+    missedSnapLogCount_ = 0;
 
     telemetry_.active = false;
     telemetry_.activeBackend = FrameGenerationBackend::Off;
@@ -798,8 +801,30 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     FgSceneSnapshot snap{};
     const bool hasSnap = ContextCensusGetFgSnapshot(&snap) && snap.valid;
 
-    const uint32_t renderW = (hasSnap && snap.renderWidth > 0) ? snap.renderWidth : bbDesc.Width;
-    const uint32_t renderH = (hasSnap && snap.renderHeight > 0) ? snap.renderHeight : bbDesc.Height;
+    if (hasSnap && snap.renderWidth > 0 && snap.renderHeight > 0) {
+        lastValidRenderW_ = snap.renderWidth;
+        lastValidRenderH_ = snap.renderHeight;
+    } else if (lastValidRenderW_ > 0 && lastValidRenderH_ > 0) {
+        ++missedSnapLogCount_;
+        if (missedSnapLogCount_ <= 4 || (missedSnapLogCount_ % 120) == 0) {
+            wchar_t msg[192]{};
+            std::swprintf(msg, 192,
+                          L"EDPE FgRuntime: missed FG snapshot #%llu (preserving render %ux%u)",
+                          static_cast<unsigned long long>(missedSnapLogCount_),
+                          lastValidRenderW_, lastValidRenderH_);
+            EdpeLog(msg);
+        }
+    }
+
+    const bool hasCachedRender =
+        lastValidRenderW_ > 0 && lastValidRenderH_ > 0 &&
+        lastValidRenderW_ <= bbDesc.Width && lastValidRenderH_ <= bbDesc.Height;
+    const uint32_t renderW = (hasSnap && snap.renderWidth > 0)
+                                 ? snap.renderWidth
+                                 : (hasCachedRender ? lastValidRenderW_ : bbDesc.Width);
+    const uint32_t renderH = (hasSnap && snap.renderHeight > 0)
+                                 ? snap.renderHeight
+                                 : (hasCachedRender ? lastValidRenderH_ : bbDesc.Height);
 
     if (!ensureBridgeResources(dev11.Get(), ctx11.Get(), renderW, renderH, bbDesc.Width, bbDesc.Height, cleanFormat)) {
         return;

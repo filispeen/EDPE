@@ -229,6 +229,7 @@ void D3D12ProxyPresenter::shutdownInternal(bool keepBridge) {
     swapChainFlags_ = 0;
     tearingSupported_ = false;
     lastPresentDoneFence_ = 0;
+    lastLoggedSyncInterval_ = ~0u;
     initialized_ = false;
 }
 
@@ -556,6 +557,15 @@ bool D3D12ProxyPresenter::presentFromD3D11Texture(ID3D11DeviceContext4* ctx4,
         presentFlags |= DXGI_PRESENT_ALLOW_TEARING;
     } else if (!tearingSupported_) {
         presentFlags &= ~DXGI_PRESENT_ALLOW_TEARING;
+    }
+
+    if (lastLoggedSyncInterval_ != syncInterval) {
+        lastLoggedSyncInterval_ = syncInterval;
+        wchar_t pmsg[192]{};
+        std::swprintf(pmsg, 192,
+                      L"EDPE D3D12Presenter: Present mode syncInterval=%u tearing=%d flags=0x%X buffers=%u",
+                      syncInterval, tearingSupported_ ? 1 : 0, presentFlags, bufferCount_);
+        EdpeLog(pmsg);
     }
 
     if (prePresentMarkerCb_) {
