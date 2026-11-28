@@ -93,6 +93,8 @@ void ContextCensusSetMotionScale(float scale);
 float ContextCensusGetMotionScale();
 void ContextCensusSetPreserveNativeUi(bool preserve);
 bool ContextCensusGetPreserveNativeUi();
+void ContextCensusSetPreserveCockpitHud(bool preserve);
+bool ContextCensusGetPreserveCockpitHud();
 void ContextCensusSetSharpness(float sharpness);
 float ContextCensusGetSharpness();
 void ContextCensusRefreshMipLodBias();

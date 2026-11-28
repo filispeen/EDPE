@@ -144,6 +144,8 @@ int main() {
         saved.dlssPreset = 11;
         saved.autoSyncEliteConfig = false;
         saved.preserveNativeUi = true;
+        if (!saved.preserveCockpitHud) return fail(56, "preserveCockpitHud default must be true");
+        saved.preserveCockpitHud = false;
         saved.hdrInput = true;
         saved.sharpness = 0.65f;
         saved.fsrVelocityFactor = 0.35f;
@@ -201,6 +203,7 @@ int main() {
         if (loaded.dlssPreset != saved.dlssPreset) return fail(26, "dlssPreset mismatch");
         if (loaded.autoSyncEliteConfig != saved.autoSyncEliteConfig) return fail(27, "autoSyncEliteConfig mismatch");
         if (loaded.preserveNativeUi != saved.preserveNativeUi) return fail(28, "preserveNativeUi mismatch");
+        if (loaded.preserveCockpitHud != saved.preserveCockpitHud) return fail(57, "preserveCockpitHud mismatch");
         if (loaded.hdrInput != saved.hdrInput) return fail(29, "hdrInput mismatch");
         if (std::fabs(loaded.sharpness - saved.sharpness) > 0.01f) return fail(30, "sharpness mismatch");
         if (std::fabs(loaded.fsrVelocityFactor - saved.fsrVelocityFactor) > 0.01f) return fail(38, "fsrVelocityFactor mismatch");

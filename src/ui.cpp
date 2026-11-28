@@ -2060,6 +2060,17 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 edpe::Config::instance().save();
             }
             TextDisabledWrapped("Composites native-resolution cockpit HUD & UI over reconstructed scene");
+
+            ImGui::Indent(16.0f);
+            if (!preserve_ui) ImGui::BeginDisabled();
+            bool preserve_cockpit_hud = ContextCensusGetPreserveCockpitHud();
+            if (ImGui::Checkbox("Cockpit HUD Preservation", &preserve_cockpit_hud)) {
+                ContextCensusSetPreserveCockpitHud(preserve_cockpit_hud);
+                edpe::Config::instance().save();
+            }
+            TextDisabledWrapped("Separates Pass 35 ship cockpit holographic HUD from the upscaled scene");
+            if (!preserve_ui) ImGui::EndDisabled();
+            ImGui::Unindent(16.0f);
         }
 
         // 2b. Frame Generation (Independent subsystem: Phases 13-15)

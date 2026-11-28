@@ -1350,6 +1350,17 @@ UINT s_hud_mask_width = 0;
 UINT s_hud_mask_height = 0;
 bool s_hud_mask_cleared_for_frame = false;
 bool s_hud_mask_active_pass = false;
+static bool s_visor_separation_active_pass = false;
+static bool s_holo_motion_mask_pass = false;
+static ID3D11Device* s_holo_motion_mask_device = nullptr;
+static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_holo_motion_mask_tex;
+static Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_holo_motion_mask_rtv;
+static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_holo_motion_mask_srv;
+static Microsoft::WRL::ComPtr<ID3D11BlendState> s_holo_motion_mask_blend;
+static UINT s_holo_motion_mask_w = 0;
+static UINT s_holo_motion_mask_h = 0;
+static unsigned long long s_holo_motion_mask_frame = ~0ull;
+static unsigned s_holo_motion_mask_draws = 0;
 unsigned long long s_hud_mask_active_frame = ~0ull;
 unsigned s_hud_draws_replayed_frame = 0;
 unsigned long long s_hud_mask_last_valid_frame = ~0ull;
@@ -1772,6 +1783,11 @@ static inline void recordPhaseAuditLocked(const float* jitteredProj16, const edp
     }
 }
 std::atomic<bool> s_preserve_native_ui{true};
+std::atomic<bool> s_preserve_cockpit_hud{true};
+static inline bool isCockpitHudPreservationActive() {
+    return s_preserve_native_ui.load(std::memory_order_relaxed) &&
+           s_preserve_cockpit_hud.load(std::memory_order_relaxed);
+}
 std::atomic<float> s_sharpness{0.0f};
 
 std::atomic<bool> s_jitter_debug_view{false};
@@ -2246,7 +2262,8 @@ void probeWorldShaderFanout(ID3D11DeviceContext* context,
 enum class HudDrawResult {
     None,
     GlassReplay,
-    HudReplay
+    HudReplay,
+    HoloMotionMask
 };
 
 bool isConfirmedShipCockpitHudPair(std::uint64_t vs_hash, std::uint64_t ps_hash) {
@@ -2548,6 +2565,17 @@ static void resetHudMaskResources(ID3D11Device* newDevice = nullptr) {
     s_hud_mask_staging_height = 0;
     s_hud_mask_cleared_for_frame = false;
     s_hud_mask_active_pass = false;
+    s_visor_separation_active_pass = false;
+    s_holo_motion_mask_pass = false;
+    s_holo_motion_mask_device = nullptr;
+    s_holo_motion_mask_tex.Reset();
+    s_holo_motion_mask_rtv.Reset();
+    s_holo_motion_mask_srv.Reset();
+    s_holo_motion_mask_blend.Reset();
+    s_holo_motion_mask_w = 0;
+    s_holo_motion_mask_h = 0;
+    s_holo_motion_mask_frame = ~0ull;
+    s_holo_motion_mask_draws = 0;
     s_hud_mask_active_frame = ~0ull;
     s_hud_draws_replayed_frame = 0;
     s_clean_camera_substitutions.store(0, std::memory_order_relaxed);
@@ -3716,11 +3744,162 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
     return HudReplayResult::Redirected;
 }
 
+static bool ensureHoloMotionMaskResources(ID3D11Device* device, UINT width, UINT height) {
+    if (!device || !width || !height) return false;
+    if (!s_holo_motion_mask_blend || s_holo_motion_mask_device != device) {
+        s_holo_motion_mask_blend.Reset();
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device->CreateBlendState(&bd, &s_holo_motion_mask_blend))) {
+            return false;
+        }
+    }
+    if (s_holo_motion_mask_tex && s_holo_motion_mask_rtv && s_holo_motion_mask_srv &&
+        s_holo_motion_mask_device == device && s_holo_motion_mask_w == width && s_holo_motion_mask_h == height) {
+        return true;
+    }
+    s_holo_motion_mask_tex.Reset();
+    s_holo_motion_mask_rtv.Reset();
+    s_holo_motion_mask_srv.Reset();
+    s_holo_motion_mask_device = device;
+    s_holo_motion_mask_w = 0;
+    s_holo_motion_mask_h = 0;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = width;
+    td.Height = height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device->CreateTexture2D(&td, nullptr, &s_holo_motion_mask_tex)) ||
+        FAILED(device->CreateRenderTargetView(s_holo_motion_mask_tex.Get(), nullptr, &s_holo_motion_mask_rtv)) ||
+        FAILED(device->CreateShaderResourceView(s_holo_motion_mask_tex.Get(), nullptr, &s_holo_motion_mask_srv))) {
+        s_holo_motion_mask_tex.Reset();
+        s_holo_motion_mask_rtv.Reset();
+        s_holo_motion_mask_srv.Reset();
+        return false;
+    }
+    s_holo_motion_mask_w = width;
+    s_holo_motion_mask_h = height;
+    return true;
+}
+
+static void recordHoloMotionMaskDraw(ID3D11DeviceContext* context, char kind, UINT count,
+                                     UINT instances, UINT start, INT base, UINT start_inst) {
+    if (!context || !motion_color_source) return;
+    const OMSetRenderTargetsFn set_targets = resolveOriginalOM(context);
+    if (!set_targets) return;
+
+    Microsoft::WRL::ComPtr<ID3D11Resource> rtRes;
+    motion_color_source->GetResource(&rtRes);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> rtTex;
+    if (!rtRes || FAILED(rtRes.As(&rtTex))) return;
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    rtTex->GetDesc(&srcDesc);
+    if (!srcDesc.Width || !srcDesc.Height) return;
+
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    context->GetDevice(&dev);
+    if (!dev || !ensureHoloMotionMaskResources(dev.Get(), srcDesc.Width, srcDesc.Height)) {
+        return;
+    }
+
+    if (s_holo_motion_mask_frame != motion_color_frame) {
+        const float clearZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        context->ClearRenderTargetView(s_holo_motion_mask_rtv.Get(), clearZero);
+        s_holo_motion_mask_frame = motion_color_frame;
+        s_holo_motion_mask_draws = 0;
+    }
+
+    ID3D11RenderTargetView* origRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> origDsv;
+    context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, origRtvs, origDsv.GetAddressOf());
+
+    Microsoft::WRL::ComPtr<ID3D11BlendState> origBlend;
+    FLOAT origBlendFactor[4]{};
+    UINT origSampleMask = 0xFFFFFFFF;
+    context->OMGetBlendState(origBlend.GetAddressOf(), origBlendFactor, &origSampleMask);
+
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> origDs;
+    UINT origStencilRef = 0;
+    context->OMGetDepthStencilState(origDs.GetAddressOf(), &origStencilRef);
+
+    D3D11_DEPTH_STENCIL_DESC origDsDesc{};
+    ID3D11DepthStencilState* roDs = nullptr;
+    if (origDs) {
+        origDs->GetDesc(&origDsDesc);
+        roDs = getHudReadOnlyDepthState(context, origDs.Get(), origDsDesc, false);
+    }
+
+    ID3D11RenderTargetView* maskRtv = s_holo_motion_mask_rtv.Get();
+    set_targets(context, 1, &maskRtv, origDsv.Get());
+    const float oneFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    context->OMSetBlendState(s_holo_motion_mask_blend.Get(), oneFactor, 0xFFFFFFFF);
+    if (roDs && roDs != origDs.Get()) {
+        context->OMSetDepthStencilState(roDs, origStencilRef);
+    }
+
+    switch (kind) {
+    case 'I':
+        if (auto* fn = resolveOriginalDrawIndexed(context))
+            fn(context, count, start, base);
+        break;
+    case 'X':
+        if (auto* fn = resolveOriginalDrawIndexedInstanced(context))
+            fn(context, count, instances, start, base, start_inst);
+        break;
+    case 'N':
+        if (auto* fn = resolveOriginalDrawInstanced(context))
+            fn(context, count, instances, start, start_inst);
+        break;
+    case 'D':
+        if (auto* fn = resolveOriginalDraw(context))
+            fn(context, count, start);
+        break;
+    }
+
+    ++s_holo_motion_mask_draws;
+
+    if (roDs && roDs != origDs.Get()) {
+        context->OMSetDepthStencilState(origDs.Get(), origStencilRef);
+    }
+    context->OMSetBlendState(origBlend.Get(), origBlendFactor, origSampleMask);
+    UINT numOrigRtvs = 0;
+    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+        if (origRtvs[i]) numOrigRtvs = i + 1;
+    }
+    set_targets(context, numOrigRtvs, numOrigRtvs ? origRtvs : nullptr, origDsv.Get());
+    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+        if (origRtvs[i]) origRtvs[i]->Release();
+    }
+}
+
 HudDrawResult observeHudDrawImpl(ID3D11DeviceContext* context, char kind, UINT instances) {
     if (!hud_draw_probe_active.load(std::memory_order_relaxed) ||
-        (!s_hud_mask_active_pass && !motion_pair_active) ||
+        (!s_hud_mask_active_pass && !s_holo_motion_mask_pass && !motion_pair_active) ||
         !motion_color_source ||
         (!motion_color_bound && !motion_pair_active)) return HudDrawResult::None;
+
+    if (!s_hud_mask_active_pass && !motion_pair_active) {
+        const std::uint64_t vs = getFastBoundVsHash(context);
+        if (vs == 0x5559BD94B6852E83ull) {
+            const std::uint64_t ps = getFastBoundPsHash(context);
+            if (ps == 0xEA02FAC2BD6C643Cull || ps == 0xE95634B0F61D218Full) {
+                return HudDrawResult::HoloMotionMask;
+            }
+        }
+        return HudDrawResult::None;
+    }
 
     struct DrawProbeTimer {
         LARGE_INTEGER start{};
@@ -5558,6 +5737,8 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
     // pyramid HUD-free ensures that Pass 54 modal menus and their frosted blur backdrop never suffer
     // from Cockpit HUD bleed-through.
     s_hud_mask_active_pass = false;
+    s_visor_separation_active_pass = false;
+    s_holo_motion_mask_pass = false;
 
     // 1. Execute the game's Pass 52 Tonemap draw for the HUD-free 3D scene + HUD-inclusive Bloom halo
     issueDraw();
@@ -5972,7 +6153,7 @@ bool tryVisorJitterAlignDraw(ID3D11DeviceContext* context, UINT vertex_count, UI
         edpe::UpscalerManager::instance().isReconstructionActive() ||
         s_jitter_debug_view.load(std::memory_order_relaxed);
     const bool separateVisor =
-        s_hud_mask_active_pass &&
+        s_visor_separation_active_pass &&
         s_preserve_native_ui.load(std::memory_order_relaxed) &&
         !edpe::Config::instance().hdrInput &&
         !isPauseOrModalMenuActive(motion_color_frame) &&
@@ -6546,7 +6727,7 @@ static inline bool isHudDrawInterceptWindowActive() {
 
 static inline bool shouldInspectHudOrTonemapDraw(UINT count, UINT instances) {
     const auto cur = last_present_frame.load(std::memory_order_relaxed);
-    if ((s_hud_mask_active_pass && motion_color_bound) ||
+    if (((s_hud_mask_active_pass || s_visor_separation_active_pass || s_holo_motion_mask_pass) && motion_color_bound) ||
         (s_visor_diverted_frame == cur && motion_color_bound) ||
         (motion_color_bound &&
          ((count == 3 && instances == 1) || (count == 6 && instances >= 1) || (count == 4 && instances > 1)) &&
@@ -6628,6 +6809,9 @@ void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT co
             DeferredCb0ViewportJitterScope cb0VpScope(context);
             forward(context, count, start, base);
         }
+        if (hudResult == HudDrawResult::HoloMotionMask) {
+            recordHoloMotionMaskDraw(context, 'I', count, 1, start, base, 0);
+        }
         abandonAmortizedAndRearmHudProbe(context);
     }
 }
@@ -6676,6 +6860,9 @@ void STDMETHODCALLTYPE observedDraw(ID3D11DeviceContext* context, UINT count, UI
         if (const auto forward = resolveOriginalDraw(context)) {
             DeferredCb0ViewportJitterScope cb0VpScope(context);
             forward(context, count, start);
+        }
+        if (hudResult == HudDrawResult::HoloMotionMask) {
+            recordHoloMotionMaskDraw(context, 'D', count, 1, start, 0, 0);
         }
         abandonAmortizedAndRearmHudProbe(context);
     }
@@ -6803,6 +6990,9 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
         if (const auto forward = resolveOriginalDrawIndexedInstanced(context)) {
             DeferredCb0ViewportJitterScope cb0VpScope(context);
             forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
+        }
+        if (hudResult == HudDrawResult::HoloMotionMask) {
+            recordHoloMotionMaskDraw(context, 'X', index_count, instance_count, start_index, base_vertex, start_instance);
         }
         abandonAmortizedAndRearmHudProbe(context);
         if (hudResult == HudDrawResult::GlassReplay) {
@@ -7079,6 +7269,9 @@ void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
             if (const auto forward = resolveOriginalDrawInstanced(context)) {
                 DeferredCb0ViewportJitterScope cb0VpScope(context, flareUnjittered);
                 forward(context, vertex_count, instance_count, start_vertex, start_instance);
+            }
+            if (hudResult == HudDrawResult::HoloMotionMask) {
+                recordHoloMotionMaskDraw(context, 'N', vertex_count, instance_count, start_vertex, 0, start_instance);
             }
         }
         if (flareUnjittered) {
@@ -11241,8 +11434,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 
     ID3D11Texture2D* rawColorChoice = nullptr;
     const bool preserveUi = s_preserve_native_ui.load(std::memory_order_relaxed);
+    const bool preserveCockpitHud = isCockpitHudPreservationActive();
     if (hdrInput) {
-        if (preserveUi && s_clean_hdr_scene_texture && s_clean_hdr_scene_frame == rendered) {
+        if (preserveCockpitHud && s_clean_hdr_scene_texture && s_clean_hdr_scene_frame == rendered) {
             rawColorChoice = s_clean_hdr_scene_texture.Get();
         } else if (isSubNative && scene_hdr_color_source && scene_hdr_color_frame == rendered) {
             rawColorChoice = scene_hdr_color_source.Get();
@@ -11873,6 +12067,16 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 } else {
                     s_station_motion.commitFrameWithoutSolve(eval_reset || origin_reanchor);
                 }
+                ID3D11ShaderResourceView* holoMaskSrv =
+                    (!isCockpitHudPreservationActive() &&
+                     s_holo_motion_mask_srv &&
+                     s_holo_motion_mask_frame == rendered &&
+                     s_holo_motion_mask_draws > 0u &&
+                     s_holo_motion_mask_w == depthDesc.Width &&
+                     s_holo_motion_mask_h == depthDesc.Height &&
+                     s_holo_motion_mask_device == device.Get())
+                        ? s_holo_motion_mask_srv.Get()
+                        : nullptr;
                 motion_pass->render(motion_depth_view.Get(),
                     s_camera_now, s_camera_previous, depthDesc.Width, depthDesc.Height,
                     jx, jy, prev_jx, prev_jy, eval_reset, prevDepthSrv,
@@ -11885,7 +12089,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     /*celestialCount=*/celestialCount,
                     /*clampCockpit=*/clampCockpit,
                     /*enableReactiveOutput=*/wantReactiveMask,
-                    /*inSrv=*/inSrvActive);
+                    /*inSrv=*/inSrvActive,
+                    /*holoMask=*/holoMaskSrv);
                 if (s_celestial_motion.isInitialized()) {
                     s_celestial_motion.beginFrame();
                 }
@@ -11941,7 +12146,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     inputs.depthInverted = true;
     inputs.depthInfinite = false;
     inputs.motionIsLowRes = true;
-    const bool isHdrColor = (hdrInput || (preserveUi && rawColorChoice == s_clean_hdr_scene_texture.Get())) &&
+    const bool isHdrColor = (hdrInput || (preserveCockpitHud && rawColorChoice == s_clean_hdr_scene_texture.Get())) &&
                             (srcColorDesc.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
                              srcColorDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
                              srcColorDesc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS);
@@ -12972,6 +13177,8 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
         if (s_hud_mask_active_frame != current_frame) {
             s_hud_mask_active_frame = current_frame;
             s_hud_mask_active_pass = false;
+            s_visor_separation_active_pass = false;
+            s_holo_motion_mask_pass = false;
             s_hud_mask_cleared_for_frame = false;
             s_hud_draws_replayed_frame = 0;
             s_hud_merged_into_hdr_this_frame = false;
@@ -13121,6 +13328,8 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
             // Main scene G-buffer or Pass 35 HDR pass has completed and unbound!
             s_inside_main_scene.store(false, std::memory_order_release);
             s_hud_mask_active_pass = false;
+            s_visor_separation_active_pass = false;
+            s_holo_motion_mask_pass = false;
             if (motion_pair_active && !motion_color_first_exit_logged) {
                 motion_color_first_exit_logged = true;
                 wchar_t message[160];
@@ -13153,10 +13362,15 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                 (lastOffscreenOk != ~0ull &&
                  current_frame >= lastOffscreenOk &&
                  (current_frame - lastOffscreenOk) <= hudWindowMaxAge);
-            s_hud_mask_active_pass =
+            s_visor_separation_active_pass =
                 (upscale_active && s_preserve_native_ui.load(std::memory_order_relaxed) && hudDoorOpen) ||
                 s_hud_debug_view.load(std::memory_order_relaxed) ||
                 s_jitter_debug_view.load(std::memory_order_relaxed);
+            s_hud_mask_active_pass =
+                (upscale_active && isCockpitHudPreservationActive() && hudDoorOpen) ||
+                s_hud_debug_view.load(std::memory_order_relaxed) ||
+                s_jitter_debug_view.load(std::memory_order_relaxed);
+            s_holo_motion_mask_pass = upscale_active && !s_hud_mask_active_pass;
 
             if (reconstruction_active || s_jitter_debug_view.load(std::memory_order_relaxed)) {
                 if (!hud_draw_hook_mask) {
@@ -13267,6 +13481,8 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                                     // setups where the scene device's final LDR output is not the swapchain
                                     // backbuffer): never overwrite the pre-UI Pass 52 scene_ldr_source.
                                     s_hud_mask_active_pass = false;
+                                    s_visor_separation_active_pass = false;
+                                    s_holo_motion_mask_pass = false;
                                     hud_first_match_seen = false;
                                     s_ldr_tonemap_candidate_bound = false;
                                     s_pass53_blit_seen_frame = current_frame;
@@ -13296,6 +13512,8 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                         }
                     } else if (isBackbuffer) {
                         s_hud_mask_active_pass = false;
+                        s_visor_separation_active_pass = false;
+                        s_holo_motion_mask_pass = false;
                         hud_first_match_seen = false;
                         if (scene_ldr_frame == current_frame && scene_ldr_source) {
                             s_pass53_blit_seen_frame = current_frame;
@@ -13310,6 +13528,8 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                         ensureRtvTexMeta(meta0);
                         if (meta0.hasTex && meta0.sampleCount == 1 && isLdrSceneColorFormat(meta0.format)) {
                             s_hud_mask_active_pass = false;
+                            s_visor_separation_active_pass = false;
+                            s_holo_motion_mask_pass = false;
                             hud_first_match_seen = false;
                             s_post_ldr_backbuffer_bound = true;
                             s_post_ldr_backbuffer_no_dsv = false;
@@ -14268,6 +14488,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         s_jitter_phase_count.store(cfg.jitterPhaseCount, std::memory_order_relaxed);
         s_jitter_mode.store(cfg.jitterMode, std::memory_order_relaxed);
         s_preserve_native_ui.store(cfg.preserveNativeUi, std::memory_order_relaxed);
+        s_preserve_cockpit_hud.store(cfg.preserveCockpitHud, std::memory_order_relaxed);
         s_sharpness.store(cfg.sharpness, std::memory_order_relaxed);
         s_jitter_debug_view.store(false, std::memory_order_relaxed);
         s_jitter_debug_sensitivity.store(cfg.jitterDebugSensitivity, std::memory_order_relaxed);
@@ -14755,6 +14976,8 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         s_jitter_injected_frame = ~0ull;
         s_hud_mask_cleared_for_frame = false;
         s_hud_mask_active_pass = false;
+        s_visor_separation_active_pass = false;
+        s_holo_motion_mask_pass = false;
         hud_first_match_seen = false;
         s_hud_draws_replayed_frame = 0;
         s_visor_diverted_frame = ~0ull;
@@ -15820,10 +16043,24 @@ void ContextCensusSetPreserveNativeUi(bool preserve) {
     edpe::Config::instance().preserveNativeUi = preserve;
     if (!preserve) {
         s_hud_mask_cleared_for_frame = false;
+        s_hud_mask_last_valid_frame = ~0ull;
+        s_hud_mask_last_valid_draws = 0;
     }
 }
 bool ContextCensusGetPreserveNativeUi() {
     return s_preserve_native_ui.load(std::memory_order_relaxed);
+}
+void ContextCensusSetPreserveCockpitHud(bool preserve) {
+    s_preserve_cockpit_hud.store(preserve, std::memory_order_relaxed);
+    edpe::Config::instance().preserveCockpitHud = preserve;
+    if (!preserve) {
+        s_hud_mask_cleared_for_frame = false;
+        s_hud_mask_last_valid_frame = ~0ull;
+        s_hud_mask_last_valid_draws = 0;
+    }
+}
+bool ContextCensusGetPreserveCockpitHud() {
+    return s_preserve_cockpit_hud.load(std::memory_order_relaxed);
 }
 
 void ContextCensusSetSharpness(float sharpness) {

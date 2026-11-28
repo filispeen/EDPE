@@ -50,7 +50,7 @@ cbuffer Camera : register(b0) {
     float4 now0, now1, now2;
     float4 prev0, prev1, prev2; // prev0.x=translationStep, prev0.y=celestialDepthThresh, prev0.z=celestialCount
     float4 scales;     // current X/Y, previous X/Y
-    float4 info;       // depthB, width, height, flags (bit0=hasPrevDepth, bit2=writeClass, bit3=reset, bit4=hasWeapon, bit5=hasCelestial, bit6=clampCockpit, bit8=hasCockpitTiles, bit9=writeReactive, bit10=inSrv)
+    float4 info;       // depthB, width, height, flags (bit0=hasPrevDepth, bit2=writeClass, bit3=reset, bit4=hasWeapon, bit5=hasCelestial, bit6=clampCockpit, bit8=hasCockpitTiles, bit9=writeReactive, bit10=inSrv, bit11=hasHoloMask)
     float4 jitterInfo; // jitterX, jitterY, prevJitterX, prevJitterY (render pixels)
 };
 Texture2D<float> sceneDepth : register(t0);
@@ -103,6 +103,7 @@ void cs_cockpit_tiles(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, u
 }
 #else
 Texture2D<float4> cockpitTileTex : register(t5);
+Texture2D<float4> holoMaskTex : register(t6);
 SamplerState pointSampler : register(s0);
 
 RWTexture2D<float2> OutMotion : register(u0);
@@ -633,6 +634,7 @@ MotionResult reprojectRel(float2 pixelCenter, int2 pixCoord,
     bool hasCelestial = (modeFlags & 32) != 0;
     bool hasSceneStencil = (modeFlags & 128) != 0;
     bool inSrv = (modeFlags & 1024) != 0;
+    bool hasHoloMask = (modeFlags & 2048) != 0;
 
     // 0. First-person weapon / viewmodel override (stencil 0x10 + valid WeaponMotion):
 #if EDPE_MOTION_HAS_WEAPON
@@ -680,6 +682,27 @@ MotionResult reprojectRel(float2 pixelCenter, int2 pixCoord,
                 res.pixelClass = isReset ? kClassReset : kClassWeapon;
                 return res;
             }
+        }
+    }
+
+    // 0c. Cockpit 3D schematic holograms (Target & Own-Ship billboards, Pass 35) when Cockpit HUD
+    //     Preservation is OFF: these quads write no depth or stencil, so over open space/world they
+    //     otherwise inherit sky/world camera motion and jitter during ship movement/rotation.
+    if (clampCockpit && hasHoloMask) {
+        float4 hm = holoMaskTex.Load(int3(pixCoord, 0));
+        if (max(max(hm.r, hm.g), max(hm.b, hm.a)) > 0.01) {
+            float2 fillMv = float2(0.0, 0.0);
+#if EDPE_MOTION_HAS_WEAPON
+            int2 maxCoord = int2(info.y - 1.0, info.z - 1.0);
+            bool filled = hasWeapon && sampleCockpitNeighborMotion(pixCoord, maxCoord, fillMv);
+#else
+            bool filled = false;
+#endif
+            res.mv = fillMv;
+            float holoDepth = (depthB > 0.0) ? min(1.0, depthB / 0.85) : 0.03;
+            res.canonicalDepth = max(depth, holoDepth);
+            res.pixelClass = isReset ? kClassReset : (filled ? kClassWeapon : kClassCockpitStatic);
+            return res;
         }
     }
 
