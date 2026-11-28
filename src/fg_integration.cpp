@@ -507,7 +507,7 @@ void FgRuntime::releaseBridgeResources() {
     uiPackPassInitialized_ = false;
 }
 
-void FgRuntime::shutdownLocked() {
+void FgRuntime::shutdownLocked(bool keepBridge) {
     nvidiaFgActive_.store(false, std::memory_order_relaxed);
     reflexLimiterActive_.store(false, std::memory_order_relaxed);
     presenter_.setPrePresentCallback(nullptr, nullptr);
@@ -516,7 +516,7 @@ void FgRuntime::shutdownLocked() {
     }
     manager_.shutdown();
     releaseBridgeResources();
-    presenter_.shutdown();
+    presenter_.shutdown(keepBridge);
     destroyOverlayWindow();
     trackedSwapChain_ = nullptr;
     gameHwnd_ = nullptr;
@@ -525,6 +525,9 @@ void FgRuntime::shutdownLocked() {
     cachedCtx4_.Reset();
     cachedScHwnd_ = nullptr;
     monotonicFrameIndex_ = 0;
+    lastValidRenderW_ = 0;
+    lastValidRenderH_ = 0;
+    missedSnapLogCount_ = 0;
 
     telemetry_.active = false;
     telemetry_.activeBackend = FrameGenerationBackend::Off;
@@ -538,21 +541,22 @@ void FgRuntime::shutdownLocked() {
 void FgRuntime::shutdown() {
     joinProbeThread();
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    shutdownLocked();
+    shutdownLocked(false);
 }
 
 void FgRuntime::onResize(IDXGISwapChain* gameSwapChain) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!trackedSwapChain_ || trackedSwapChain_ == gameSwapChain) {
         // Turn off & release FG + proxy swapchain before DXGI ResizeBuffers per SL/FSR docs.
-        shutdownLocked();
+        // Keep the D3D12 bridge device alive so Streamline never sees a second slSetD3DDevice().
+        shutdownLocked(true);
     }
 }
 
 void FgRuntime::onSwapChainRelease(IUnknown* object) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (trackedSwapChain_ && static_cast<IUnknown*>(trackedSwapChain_) == object) {
-        shutdownLocked();
+        shutdownLocked(false);
     }
 }
 
@@ -671,7 +675,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
 
     if (configuredBackend_ == FrameGenerationBackend::Off || telemetry_.renderDocBlocked) {
         if (presenter_.isInitialized()) {
-            shutdownLocked();
+            shutdownLocked(true);
         }
         if (telemetry_.renderDocBlocked && configuredBackend_ != FrameGenerationBackend::Off) {
             std::wcsncpy(telemetry_.statusMessage,
@@ -695,7 +699,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     BOOL isFullscreen = FALSE;
     if (SUCCEEDED(gameSwapChain->GetFullscreenState(&isFullscreen, nullptr)) && isFullscreen) {
         if (presenter_.isInitialized()) {
-            shutdownLocked();
+            shutdownLocked(true);
         }
         telemetry_.exclusiveFullscreenBlocked = true;
         std::wcsncpy(telemetry_.statusMessage,
@@ -737,7 +741,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
          presenter_.width() != bbDesc.Width ||
          presenter_.height() != bbDesc.Height ||
          presenter_.format() != cleanFormat)) {
-        shutdownLocked();
+        shutdownLocked(true);
     }
 
     if (!presenter_.isInitialized()) {
@@ -787,7 +791,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
             telemetry_.initFailed = true;
             std::wcsncpy(telemetry_.statusMessage,
                          (reason && reason[0]) ? reason : L"FG backend init failed", 255);
-            shutdownLocked();
+            shutdownLocked(true);
             return;
         }
     }
@@ -797,8 +801,30 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     FgSceneSnapshot snap{};
     const bool hasSnap = ContextCensusGetFgSnapshot(&snap) && snap.valid;
 
-    const uint32_t renderW = (hasSnap && snap.renderWidth > 0) ? snap.renderWidth : bbDesc.Width;
-    const uint32_t renderH = (hasSnap && snap.renderHeight > 0) ? snap.renderHeight : bbDesc.Height;
+    if (hasSnap && snap.renderWidth > 0 && snap.renderHeight > 0) {
+        lastValidRenderW_ = snap.renderWidth;
+        lastValidRenderH_ = snap.renderHeight;
+    } else if (lastValidRenderW_ > 0 && lastValidRenderH_ > 0) {
+        ++missedSnapLogCount_;
+        if (missedSnapLogCount_ <= 4 || (missedSnapLogCount_ % 120) == 0) {
+            wchar_t msg[192]{};
+            std::swprintf(msg, 192,
+                          L"EDPE FgRuntime: missed FG snapshot #%llu (preserving render %ux%u)",
+                          static_cast<unsigned long long>(missedSnapLogCount_),
+                          lastValidRenderW_, lastValidRenderH_);
+            EdpeLog(msg);
+        }
+    }
+
+    const bool hasCachedRender =
+        lastValidRenderW_ > 0 && lastValidRenderH_ > 0 &&
+        lastValidRenderW_ <= bbDesc.Width && lastValidRenderH_ <= bbDesc.Height;
+    const uint32_t renderW = (hasSnap && snap.renderWidth > 0)
+                                 ? snap.renderWidth
+                                 : (hasCachedRender ? lastValidRenderW_ : bbDesc.Width);
+    const uint32_t renderH = (hasSnap && snap.renderHeight > 0)
+                                 ? snap.renderHeight
+                                 : (hasCachedRender ? lastValidRenderH_ : bbDesc.Height);
 
     if (!ensureBridgeResources(dev11.Get(), ctx11.Get(), renderW, renderH, bbDesc.Width, bbDesc.Height, cleanFormat)) {
         return;

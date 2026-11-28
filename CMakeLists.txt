@@ -107,6 +107,7 @@ add_library(EDPE_DXGI SHARED
     src/residual_flow_pass.cpp
     src/weapon_motion.cpp
     src/celestial_motion.cpp
+    src/station_motion.cpp
     src/ui_layer.cpp
     src/ui_layer.h
     src/shaders/ui_layer_composite_cs.hlsl
@@ -232,6 +233,11 @@ target_compile_features(motion_stage2_test PRIVATE cxx_std_20)
 target_compile_definitions(motion_stage2_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(motion_stage2_test PRIVATE src)
 add_test(NAME motion_stage2 COMMAND motion_stage2_test)
+add_executable(station_motion_test tests/station_motion_test.cpp)
+target_compile_features(station_motion_test PRIVATE cxx_std_20)
+target_compile_definitions(station_motion_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(station_motion_test PRIVATE src)
+add_test(NAME station_motion COMMAND station_motion_test)
 add_executable(capture_format_test tests/capture_format.cpp)
 target_compile_features(capture_format_test PRIVATE cxx_std_20)
 target_include_directories(capture_format_test PRIVATE src)

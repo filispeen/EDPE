@@ -113,16 +113,12 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device) {
 
     D3D12_COMMAND_QUEUE_DESC qDesc{};
     qDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    qDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+        qDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
     hr = device12_->CreateCommandQueue(&qDesc, IID_PPV_ARGS(&queue_));
     if (FAILED(hr)) {
-        qDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-        hr = device12_->CreateCommandQueue(&qDesc, IID_PPV_ARGS(&queue_));
-        if (FAILED(hr)) {
-            logBridgeFailure(L"CreateCommandQueue", hr);
-            shutdown();
-            return false;
-        }
+        logBridgeFailure(L"CreateCommandQueue", hr);
+        shutdown();
+        return false;
     }
 
     queue_->GetTimestampFrequency(&timestampFrequency_);

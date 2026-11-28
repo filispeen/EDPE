@@ -143,7 +143,7 @@ private:
                               uint32_t renderH,
                               uint32_t slot);
     void releaseBridgeResources();
-    void shutdownLocked();
+    void shutdownLocked(bool keepBridge = false);
     void joinProbeThread();
     const wchar_t* backendUnavailableReasonLocked(FrameGenerationBackend backend) const;
 
@@ -188,6 +188,9 @@ private:
     std::atomic<float> frameLimitFps_{0.0f};
 
     uint64_t monotonicFrameIndex_ = 0;
+    uint32_t lastValidRenderW_ = 0;
+    uint32_t lastValidRenderH_ = 0;
+    uint64_t missedSnapLogCount_ = 0;
     double lastCopyMs_ = 0.0;
     bool capabilitiesProbed_ = false;
     bool uiPackPassInitialized_ = false;

@@ -1165,5 +1165,15 @@ int main() {
     if (edpe::computeEffectiveJitterPhaseCount(8, 1280, 720, 2560, 1440, 16u) != 32u) return 171;
     if (edpe::computeEffectiveJitterPhaseCount(8, 1280, 720, 3840, 2160, 16u) != 72u) return 172;
 
+    // Issue #30: Deferred CB0 viewport jitter must apply only to full-resolution viewports.
+    if (!edpe::shouldApplyDeferredViewportJitter(2560.0f, 1080.0f, 2560u, 1080u)) return 173;
+    if (!edpe::shouldApplyDeferredViewportJitter(2559.5f, 1080.5f, 2560u, 1080u)) return 174;
+    if (edpe::shouldApplyDeferredViewportJitter(320.0f, 135.0f, 2560u, 1080u)) return 175;
+    if (edpe::shouldApplyDeferredViewportJitter(640.0f, 270.0f, 2560u, 1080u)) return 176;
+    if (edpe::shouldApplyDeferredViewportJitter(1280.0f, 540.0f, 2560u, 1080u)) return 177;
+    if (edpe::shouldApplyDeferredViewportJitter(32.0f, 32.0f, 2560u, 1080u)) return 178;
+    if (edpe::shouldApplyDeferredViewportJitter(2560.0f, 1080.0f, 0u, 1080u)) return 179;
+    if (edpe::shouldApplyDeferredViewportJitter(std::numeric_limits<float>::quiet_NaN(), 1080.0f, 2560u, 1080u)) return 180;
+
     return 0; // All temporal math tests passed
 }

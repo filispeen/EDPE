@@ -100,6 +100,8 @@ float ContextCensusGetEmissiveReactiveScale();
 void ContextCensusGetMotionEnhancementStatus(bool* outResidualFlowRan, bool* outEmissiveCaptured, uint32_t* outCelestialCount);
 void ContextCensusSetPreserveNativeUi(bool preserve);
 bool ContextCensusGetPreserveNativeUi();
+void ContextCensusSetPreserveCockpitHud(bool preserve);
+bool ContextCensusGetPreserveCockpitHud();
 void ContextCensusSetSharpness(float sharpness);
 float ContextCensusGetSharpness();
 void ContextCensusRefreshMipLodBias();

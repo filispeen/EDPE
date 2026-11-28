@@ -43,7 +43,8 @@ public:
         bool enableReactiveOutput = false,
         bool inSrv = false,
         ID3D11ShaderResourceView* emissiveColor = nullptr,
-        float emissiveReactiveScale = 0.85f);
+        float emissiveReactiveScale = 0.85f,
+        ID3D11ShaderResourceView* holoMask = nullptr);
     bool renderGpuCameras(ID3D11ShaderResourceView* depth, ID3D11Buffer* now,
         ID3D11Buffer* previous, UINT width, UINT height,
         float jitterX = 0.0f, float jitterY = 0.0f,
@@ -74,6 +75,7 @@ private:
         ID3D11ShaderResourceView* sceneStencil,
         ID3D11ShaderResourceView* celestialRecords,
         ID3D11ShaderResourceView* emissiveColor,
+        ID3D11ShaderResourceView* holoMask,
         const float (&values)[36],
         ID3D11Buffer* now, ID3D11Buffer* previous, UINT width, UINT height,
         bool preserveContextState, bool enableClassOutput, bool enableReactiveOutput);
