@@ -519,7 +519,8 @@ void queueComparisonItemInternal(ID3D11DeviceContext* context, const wchar_t* na
                 float upscalerMs = 0.0f;
                 if (backendId > 0) {
                     const auto backend = (backendId == 1) ? edpe::UpscalerBackend::NvidiaDlss :
-                                         (backendId == 2) ? edpe::UpscalerBackend::AmdFsr : edpe::UpscalerBackend::Taa;
+                                         (backendId == 2) ? edpe::UpscalerBackend::AmdFsr :
+                                         (backendId == 4) ? edpe::UpscalerBackend::BasicTaa : edpe::UpscalerBackend::Taa;
                     upscalerMs = edpe::UpscalerManager::instance().getBackendGpuTimeMs(backend);
                 }
                 ui.overlay_items.push_back({copy, rtv, name ? name : L"", now, backendId, upscalerMs});
@@ -1525,6 +1526,10 @@ bool initializeUi(IDXGISwapChain* swap_chain) {
             edpe::UpscalerManager::instance().isBackendAvailable(edpe::UpscalerBackend::Taa)) {
             edpe::UpscalerManager::instance().setBackend(edpe::UpscalerBackend::Taa);
             edpe::UpscalerManager::instance().setMode(edpe::UpscaleMode::NativeAA);
+        } else if (cfg.upscalerBackend == 4 &&
+            edpe::UpscalerManager::instance().isBackendAvailable(edpe::UpscalerBackend::BasicTaa)) {
+            edpe::UpscalerManager::instance().setBackend(edpe::UpscalerBackend::BasicTaa);
+            edpe::UpscalerManager::instance().setMode(edpe::UpscaleMode::NativeAA);
         }
         ContextCensusRefreshMipLodBias();
         edpe::FgRuntime::instance().startCapabilitiesProbeAsync(ui.device);
@@ -1872,6 +1877,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
         bool nvidia_active = (upscaler.getBackend() == edpe::UpscalerBackend::NvidiaDlss);
         bool amd_active = (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr);
         bool taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::Taa);
+        bool basic_taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa);
 
         if (ImGui::CollapsingHeader("Upscaler & Image Quality", ImGuiTreeNodeFlags_DefaultOpen)) {
             const auto& cached_tel = edpe::PerfTracker::instance().getCachedTelemetry();
@@ -1888,11 +1894,13 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 "Native (Bypass)",
                 nvidia_available ? "NVIDIA DLSS / DLAA" : "NVIDIA DLSS / DLAA (unavailable)",
                 amd_available ? "AMD FSR (Native AA / SR)" : "AMD FSR (unavailable)",
-                "TAA (Temporal Anti-Aliasing)"
+                "TAA",
+                "Modded TAA"
             };
             int current_backend_idx = (upscaler.getBackend() == edpe::UpscalerBackend::NvidiaDlss) ? 1 :
                                       (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr) ? 2 :
-                                      (upscaler.getBackend() == edpe::UpscalerBackend::Taa) ? 3 : 0;
+                                      (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa) ? 3 :
+                                      (upscaler.getBackend() == edpe::UpscalerBackend::Taa) ? 4 : 0;
 
             if (ImGui::Combo("Upscaler Backend", &current_backend_idx, upscaler_items, IM_ARRAYSIZE(upscaler_items))) {
                 if (current_backend_idx == 1) {
@@ -1910,6 +1918,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         cfg.save();
                     }
                 } else if (current_backend_idx == 3) {
+                    upscaler.setBackend(edpe::UpscalerBackend::BasicTaa);
+                    upscaler.setMode(edpe::UpscaleMode::NativeAA);
+                    cfg.upscalerBackend = 4;
+                    cfg.save();
+                } else if (current_backend_idx == 4) {
                     upscaler.setBackend(edpe::UpscalerBackend::Taa);
                     upscaler.setMode(edpe::UpscaleMode::NativeAA);
                     cfg.upscalerBackend = 3;
@@ -1924,6 +1937,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 nvidia_active = (upscaler.getBackend() == edpe::UpscalerBackend::NvidiaDlss);
                 amd_active = (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr);
                 taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::Taa);
+                basic_taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa);
                 ContextCensusRefreshMipLodBias();
                 edpe::PerfTracker::instance().updateCachedStats();
             }
@@ -1993,7 +2007,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if (!backend_active) ImGui::BeginDisabled();
             if (taa_active) {
                 float curRcas = cfg.taaRcasSharpness;
-                if (ImGui::SliderFloat("TAA RCAS Sharpness", &curRcas, 0.0f, 1.0f, "%.2f")) {
+                if (ImGui::SliderFloat("Modded TAA RCAS Sharpness", &curRcas, 0.0f, 1.0f, "%.2f")) {
                     cfg.taaRcasSharpness = std::clamp(curRcas, 0.0f, 1.0f);
                     ContextCensusApplyTaaSettings();
                 }
@@ -2027,8 +2041,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if (!backend_active) {
                 ImGui::EndDisabled();
                 ImGui::TextDisabled("Sharpening requires an active upscaler backend");
+            } else if (basic_taa_active) {
+                TextDisabledWrapped("(Classic single-pass TAA: 8-phase jitter, bilinear history, 3x3 YCoCg variance clamp, no thin-feature lock or PostRCAS)");
             } else if (taa_active) {
-                TextDisabledWrapped("(TAAv2 uses 5-tap Catmull-Rom, plane-predicted disocclusion, thin-feature lock, and instability-aware PostRCAS outside history)");
+                TextDisabledWrapped("(Modded TAA / TAAv2: 16-phase jitter, 5-tap Catmull-Rom, plane-predicted disocclusion, thin-feature & star lock, PostRCAS outside history)");
                 const auto gfxWarn = edpe::Config::readEliteGraphicsWarnings();
                 if (!cfg.hdrInput && gfxWarn.aaMode > 0) {
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.80f, 0.25f, 1.0f));

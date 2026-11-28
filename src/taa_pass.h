@@ -53,6 +53,20 @@ public:
         const CameraProjection* cameraPrev = nullptr,
         bool callerRestoresState = true);
 
+    bool renderBasic(ID3D11DeviceContext* context,
+        ID3D11ShaderResourceView* currentFrameSrv,
+        ID3D11ShaderResourceView* motionVectorsSrv,
+        ID3D11RenderTargetView* destinationRtv,
+        ID3D11Texture2D* destinationTexture,
+        uint32_t width,
+        uint32_t height,
+        float jitterX,
+        float jitterY,
+        bool reset,
+        uint32_t renderWidth = 0,
+        uint32_t renderHeight = 0,
+        bool callerRestoresState = true);
+
     void resetHistory() {
         resetRequested_ = true;
         hasPrevDepthCopy_ = false;
@@ -88,6 +102,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> resolveCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> postRcasCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> debugCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> basicResolveCs_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> blitVs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> blitPs_;
 
@@ -98,6 +113,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> resolveCb_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> postRcasCb_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> blitCb_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> basicResolveCb_;
 
     // Render-resolution buffers (ping-ponged prepass + half-res patch divergence)
     Microsoft::WRL::ComPtr<ID3D11Texture2D> prepassTex_[2];

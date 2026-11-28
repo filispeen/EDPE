@@ -46,6 +46,12 @@ struct TaaBlitCB {
     float rcasParams[4]; // x: rcasSharpness, y: effectiveHdr, z/w: unused
 };
 
+struct BasicTaaCB {
+    float outputRes[4];
+    float renderRes[4];
+    float params[4]; // x: jitterX, y: jitterY, z: resetFlag, w: hasMotion
+};
+
 bool isFloatColorFormat(DXGI_FORMAT fmt) {
     switch (fmt) {
     case DXGI_FORMAT_R11G11B10_FLOAT:
@@ -221,12 +227,13 @@ bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
         return false;
     }
 
-    Microsoft::WRL::ComPtr<ID3DBlob> preBlob, divBlob, resBlob, rcasBlob, dbgBlob, vsBlob, psBlob;
+    Microsoft::WRL::ComPtr<ID3DBlob> preBlob, divBlob, resBlob, rcasBlob, dbgBlob, basicBlob, vsBlob, psBlob;
     if (!compileTaaShaderBlob(kTaaPrepassShader, sizeof(kTaaPrepassShader) - 1, "cs_taa_prepass", "cs_5_0", preBlob) ||
         !compileTaaShaderBlob(kTaaPatchDivShader, sizeof(kTaaPatchDivShader) - 1, "cs_taa_patch_div", "cs_5_0", divBlob) ||
         !compileTaaShaderBlob(kTaaResolveShader, sizeof(kTaaResolveShader) - 1, "cs_taa_resolve", "cs_5_0", resBlob) ||
         !compileTaaShaderBlob(kTaaPostRcasShader, sizeof(kTaaPostRcasShader) - 1, "cs_taa_post_rcas", "cs_5_0", rcasBlob) ||
         !compileTaaShaderBlob(kTaaBlitShader, sizeof(kTaaBlitShader) - 1, "cs_taa_debug", "cs_5_0", dbgBlob) ||
+        !compileTaaShaderBlob(kBasicTaaResolveShader, sizeof(kBasicTaaResolveShader) - 1, "cs_basic_taa_resolve", "cs_5_0", basicBlob) ||
         !compileTaaShaderBlob(kTaaBlitShader, sizeof(kTaaBlitShader) - 1, "vs_taa_blit", "vs_5_0", vsBlob) ||
         !compileTaaShaderBlob(kTaaBlitShader, sizeof(kTaaBlitShader) - 1, "ps_taa_blit", "ps_5_0", psBlob)) {
         return false;
@@ -237,6 +244,7 @@ bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
         FAILED(device->CreateComputeShader(resBlob->GetBufferPointer(), resBlob->GetBufferSize(), nullptr, &resolveCs_)) ||
         FAILED(device->CreateComputeShader(rcasBlob->GetBufferPointer(), rcasBlob->GetBufferSize(), nullptr, &postRcasCs_)) ||
         FAILED(device->CreateComputeShader(dbgBlob->GetBufferPointer(), dbgBlob->GetBufferSize(), nullptr, &debugCs_)) ||
+        FAILED(device->CreateComputeShader(basicBlob->GetBufferPointer(), basicBlob->GetBufferSize(), nullptr, &basicResolveCs_)) ||
         FAILED(device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &blitVs_)) ||
         FAILED(device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &blitPs_))) {
         return false;
@@ -271,7 +279,8 @@ bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
         !makeCb(sizeof(TaaPatchDivCB), patchDivCb_) ||
         !makeCb(sizeof(TaaResolveCB), resolveCb_) ||
         !makeCb(sizeof(TaaPostRcasCB), postRcasCb_) ||
-        !makeCb(sizeof(TaaBlitCB), blitCb_)) {
+        !makeCb(sizeof(TaaBlitCB), blitCb_) ||
+        !makeCb(sizeof(BasicTaaCB), basicResolveCb_)) {
         return false;
     }
 
@@ -290,6 +299,7 @@ void TaaPass::shutdown() {
     resolveCs_.Reset();
     postRcasCs_.Reset();
     debugCs_.Reset();
+    basicResolveCs_.Reset();
     blitVs_.Reset();
     blitPs_.Reset();
     linearSampler_.Reset();
@@ -299,6 +309,7 @@ void TaaPass::shutdown() {
     resolveCb_.Reset();
     postRcasCb_.Reset();
     blitCb_.Reset();
+    basicResolveCb_.Reset();
 
     for (int i = 0; i < 2; ++i) {
         prepassTex_[i].Reset();
@@ -997,6 +1008,145 @@ bool TaaPass::render(ID3D11DeviceContext* context,
         ++framesSinceReset_;
     }
 
+    return true;
+}
+
+bool TaaPass::renderBasic(ID3D11DeviceContext* context,
+    ID3D11ShaderResourceView* currentFrameSrv,
+    ID3D11ShaderResourceView* motionVectorsSrv,
+    ID3D11RenderTargetView* destinationRtv,
+    ID3D11Texture2D* destinationTexture,
+    uint32_t width,
+    uint32_t height,
+    float jitterX,
+    float jitterY,
+    bool reset,
+    uint32_t renderWidth,
+    uint32_t renderHeight,
+    bool callerRestoresState) {
+    if (!device_ || !context || !currentFrameSrv || !basicResolveCs_ || width == 0 || height == 0) {
+        return false;
+    }
+
+    const uint32_t rW = (renderWidth > 0) ? renderWidth : width;
+    const uint32_t rH = (renderHeight > 0) ? renderHeight : height;
+
+    if (!ensureOutputResources(width, height, kHistoryFormat)) {
+        return false;
+    }
+
+    const bool zeroCopyPingPong = (destinationTexture == nullptr && destinationRtv == nullptr);
+    ID3D11RenderTargetView* targetRtv = destinationRtv;
+    if (!zeroCopyPingPong && !targetRtv && destinationTexture) {
+        if (cachedDestTexture_ != destinationTexture || !cachedDestRtv_) {
+            cachedDestRtv_.Reset();
+            cachedDestTexture_ = nullptr;
+            if (FAILED(device_->CreateRenderTargetView(destinationTexture, nullptr, &cachedDestRtv_))) {
+                return false;
+            }
+            cachedDestTexture_ = destinationTexture;
+        }
+        targetRtv = cachedDestRtv_.Get();
+    }
+    if (!zeroCopyPingPong && !targetRtv) return false;
+
+    const bool performReset = reset || resetRequested_;
+    resetRequested_ = false;
+    if (performReset) {
+        framesSinceReset_ = 0;
+    }
+
+    const uint32_t readIdx = historyReadIdx_;
+    const uint32_t writeIdx = readIdx ^ 1u;
+
+    ScopedTaaPipelineState stateGuard(callerRestoresState ? nullptr : context);
+
+    BasicTaaCB bcb{};
+    bcb.outputRes[0] = static_cast<float>(width);
+    bcb.outputRes[1] = static_cast<float>(height);
+    bcb.outputRes[2] = 1.0f / static_cast<float>(width);
+    bcb.outputRes[3] = 1.0f / static_cast<float>(height);
+    bcb.renderRes[0] = static_cast<float>(rW);
+    bcb.renderRes[1] = static_cast<float>(rH);
+    bcb.renderRes[2] = 1.0f / static_cast<float>(rW);
+    bcb.renderRes[3] = 1.0f / static_cast<float>(rH);
+    bcb.params[0] = jitterX;
+    bcb.params[1] = jitterY;
+    bcb.params[2] = performReset ? 1.0f : 0.0f;
+    bcb.params[3] = motionVectorsSrv ? 1.0f : 0.0f;
+    context->UpdateSubresource(basicResolveCb_.Get(), 0, nullptr, &bcb, 0, 0);
+
+    ID3D11Buffer* cb = basicResolveCb_.Get();
+    ID3D11SamplerState* smp = linearSampler_.Get();
+    ID3D11ShaderResourceView* srvs[3] = {
+        currentFrameSrv,
+        historySrv_[readIdx].Get(),
+        motionVectorsSrv
+    };
+    ID3D11UnorderedAccessView* uav = historyUav_[writeIdx].Get();
+
+    context->CSSetShader(basicResolveCs_.Get(), nullptr, 0);
+    context->CSSetConstantBuffers(0, 1, &cb);
+    context->CSSetSamplers(0, 1, &smp);
+    context->CSSetShaderResources(0, 3, srvs);
+    context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+    context->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+
+    ID3D11UnorderedAccessView* nullUav = nullptr;
+    ID3D11ShaderResourceView* nullSrvs[3]{};
+    ID3D11SamplerState* nullSmp = nullptr;
+    ID3D11Buffer* nullCb = nullptr;
+    context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    context->CSSetShaderResources(0, 3, nullSrvs);
+    context->CSSetSamplers(0, 1, &nullSmp);
+    context->CSSetConstantBuffers(0, 1, &nullCb);
+    context->CSSetShader(nullptr, nullptr, 0);
+
+    historyReadIdx_ = writeIdx;
+    displayTexture_ = historyTexture_[historyReadIdx_].Get();
+    displaySrv_ = historySrv_[historyReadIdx_].Get();
+
+    if (!zeroCopyPingPong) {
+        TaaBlitCB blitCb{};
+        blitCb.outputRes[0] = static_cast<float>(width);
+        blitCb.outputRes[1] = static_cast<float>(height);
+        blitCb.outputRes[2] = 1.0f / static_cast<float>(width);
+        blitCb.outputRes[3] = 1.0f / static_cast<float>(height);
+        blitCb.debugInfo[0] = 0u;
+        blitCb.rcasParams[0] = 0.0f;
+        blitCb.rcasParams[1] = 0.0f;
+        context->UpdateSubresource(blitCb_.Get(), 0, nullptr, &blitCb, 0, 0);
+
+        const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+        context->RSSetViewports(1, &vp);
+        context->RSSetState(nullptr);
+        context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+        context->OMSetDepthStencilState(nullptr, 0);
+        context->OMSetRenderTargets(1, &targetRtv, nullptr);
+        context->IASetInputLayout(nullptr);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->VSSetShader(blitVs_.Get(), nullptr, 0);
+        context->PSSetShader(blitPs_.Get(), nullptr, 0);
+        context->GSSetShader(nullptr, nullptr, 0);
+
+        ID3D11Buffer* psCb = blitCb_.Get();
+        ID3D11SamplerState* psSmp = pointSampler_.Get();
+        ID3D11ShaderResourceView* psSrvs[3] = { displaySrv_, nullptr, nullptr };
+        context->PSSetConstantBuffers(0, 1, &psCb);
+        context->PSSetSamplers(0, 1, &psSmp);
+        context->PSSetShaderResources(0, 3, psSrvs);
+
+        context->Draw(3, 0);
+
+        ID3D11ShaderResourceView* nullPsSrvs[3]{};
+        ID3D11RenderTargetView* nullRtv = nullptr;
+        context->PSSetShaderResources(0, 3, nullPsSrvs);
+        context->OMSetRenderTargets(1, &nullRtv, nullptr);
+    }
+
+    if (framesSinceReset_ < 1000u) {
+        ++framesSinceReset_;
+    }
     return true;
 }
 

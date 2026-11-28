@@ -166,7 +166,7 @@ private:
 class TaaUpscalerBackend : public IUpscalerBackend {
 public:
     UpscalerBackend backendType() const override { return UpscalerBackend::Taa; }
-    const wchar_t* name() const override { return L"TAA"; }
+    const wchar_t* name() const override { return L"Modded TAA"; }
 
     bool isAvailable() const override;
     const wchar_t* unavailableReason() const override;
@@ -214,6 +214,52 @@ private:
     uint32_t cachedDepthW_ = 0;
     uint32_t cachedDepthH_ = 0;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cachedDepthSrv_;
+};
+
+// Classic single-pass Direct3D 11 Temporal Anti-Aliasing ("TAA") backend.
+// Lightweight baseline: 8-phase Halton jitter, bilinear history, 3x3 YCoCg variance clamp.
+class BasicTaaUpscalerBackend : public IUpscalerBackend {
+public:
+    UpscalerBackend backendType() const override { return UpscalerBackend::BasicTaa; }
+    const wchar_t* name() const override { return L"TAA"; }
+
+    bool isAvailable() const override;
+    const wchar_t* unavailableReason() const override;
+
+    bool isModeSupported(UpscaleMode mode) const override {
+        return mode == UpscaleMode::Native || mode == UpscaleMode::NativeAA;
+    }
+
+    bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
+    void shutdown() override;
+
+    bool evaluate(ID3D11DeviceContext* context,
+        const TemporalFrameInputs& inputs,
+        ID3D11RenderTargetView* destinationRtv,
+        ID3D11Texture2D* destinationTexture) override;
+
+    void resetHistory() override;
+
+    unsigned recommendedJitterPhaseCount(unsigned configuredBasePhases,
+        uint32_t renderWidth, uint32_t renderHeight,
+        uint32_t outputWidth, uint32_t outputHeight) const override;
+
+    ID3D11Texture2D* latestOutputTexture() const { return pass_.latestOutputTexture(); }
+    ID3D11ShaderResourceView* latestOutputSrv() const { return pass_.latestOutputSrv(); }
+    ID3D11Texture2D* latestDisplayTexture() const { return pass_.latestDisplayTexture(); }
+    ID3D11ShaderResourceView* latestDisplaySrv() const { return pass_.latestDisplaySrv(); }
+
+private:
+    TaaPass pass_;
+    ID3D11Device* device_ = nullptr;
+    ID3D11Texture2D* cachedColorTex_ = nullptr;
+    uint32_t cachedColorW_ = 0;
+    uint32_t cachedColorH_ = 0;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cachedColorSrv_;
+    ID3D11Texture2D* cachedMotionTex_ = nullptr;
+    uint32_t cachedMotionW_ = 0;
+    uint32_t cachedMotionH_ = 0;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cachedMotionSrv_;
 };
 
 // Central coordinator for temporal upscaling in EDPE.
@@ -272,10 +318,22 @@ public:
     void setTaaOutputFormat(DXGI_FORMAT fmt) { taaBackend_.setPreferredOutputFormat(fmt); }
     void setTaaSettings(const TaaSettings& settings) { taaBackend_.setSettings(settings); }
     const TaaSettings& getTaaSettings() const { return taaBackend_.getSettings(); }
-    ID3D11Texture2D* getTaaLatestOutputTexture() const { return taaBackend_.latestOutputTexture(); }
-    ID3D11ShaderResourceView* getTaaLatestOutputSrv() const { return taaBackend_.latestOutputSrv(); }
-    ID3D11Texture2D* getTaaLatestDisplayTexture() const { return taaBackend_.latestDisplayTexture(); }
-    ID3D11ShaderResourceView* getTaaLatestDisplaySrv() const { return taaBackend_.latestDisplaySrv(); }
+    ID3D11Texture2D* getTaaLatestOutputTexture() const {
+        return (currentBackendType_ == UpscalerBackend::BasicTaa)
+            ? basicTaaBackend_.latestOutputTexture() : taaBackend_.latestOutputTexture();
+    }
+    ID3D11ShaderResourceView* getTaaLatestOutputSrv() const {
+        return (currentBackendType_ == UpscalerBackend::BasicTaa)
+            ? basicTaaBackend_.latestOutputSrv() : taaBackend_.latestOutputSrv();
+    }
+    ID3D11Texture2D* getTaaLatestDisplayTexture() const {
+        return (currentBackendType_ == UpscalerBackend::BasicTaa)
+            ? basicTaaBackend_.latestDisplayTexture() : taaBackend_.latestDisplayTexture();
+    }
+    ID3D11ShaderResourceView* getTaaLatestDisplaySrv() const {
+        return (currentBackendType_ == UpscalerBackend::BasicTaa)
+            ? basicTaaBackend_.latestDisplaySrv() : taaBackend_.latestDisplaySrv();
+    }
 
     void requestReset() { pendingReset_ = true; }
 
@@ -312,6 +370,7 @@ private:
     NvidiaUpscalerBackend nvidiaBackend_;
     AmdUpscalerBackend amdBackend_;
     TaaUpscalerBackend taaBackend_;
+    BasicTaaUpscalerBackend basicTaaBackend_;
     SharpenPass sharpenPass_;
 
     struct GpuTimingSlot {
@@ -329,7 +388,7 @@ private:
     std::atomic<bool> telemetryStatusEnabled_{false};
 
     // Per-backend async GPU timing for evaluateBackend (indexed by UpscalerBackend value).
-    static constexpr size_t kBackendCount = 4;
+    static constexpr size_t kBackendCount = 5;
     struct BackendTiming {
         GpuTimingSlot slot;
         float lastMs = 0.0f;

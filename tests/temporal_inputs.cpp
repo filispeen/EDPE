@@ -245,17 +245,27 @@ int main() {
     // -------------------------------------------------------------------------
     edpe::TaaUpscalerBackend taaBackend;
     if (taaBackend.backendType() != edpe::UpscalerBackend::Taa) return 72;
-    if (std::wcscmp(taaBackend.name(), L"TAA") != 0) return 73;
+    if (std::wcscmp(taaBackend.name(), L"Modded TAA") != 0) return 73;
     if (!taaBackend.isModeSupported(edpe::UpscaleMode::NativeAA)) return 74;
     if (taaBackend.isModeSupported(edpe::UpscaleMode::Quality)) return 75; // TAA is strictly NativeAA
     if (taaBackend.evaluate(nullptr, inputs, nullptr, nullptr)) return 76; // Uninitialized fails open safely
 
-    if (std::wcscmp(edpe::getUpscalerBackendName(edpe::UpscalerBackend::Taa), L"TAA") != 0) return 77;
+    if (std::wcscmp(edpe::getUpscalerBackendName(edpe::UpscalerBackend::Taa), L"Modded TAA") != 0) return 77;
     if (std::fabs(edpe::Config::getTargetSsaaMultiplier(3, 1) - 1.0f) > 1e-5f) return 78;
 
-    // Manager should know about TAA
+    edpe::BasicTaaUpscalerBackend basicTaaBackend;
+    if (basicTaaBackend.backendType() != edpe::UpscalerBackend::BasicTaa) return 79;
+    if (std::wcscmp(basicTaaBackend.name(), L"TAA") != 0) return 80;
+    if (!basicTaaBackend.isModeSupported(edpe::UpscaleMode::NativeAA)) return 81;
+    if (basicTaaBackend.isModeSupported(edpe::UpscaleMode::Quality)) return 81;
+    if (basicTaaBackend.evaluate(nullptr, inputs, nullptr, nullptr)) return 81;
+    if (std::wcscmp(edpe::getUpscalerBackendName(edpe::UpscalerBackend::BasicTaa), L"TAA") != 0) return 81;
+    if (std::fabs(edpe::Config::getTargetSsaaMultiplier(4, 1) - 1.0f) > 1e-5f) return 81;
+
+    // Manager should know about both Modded TAA and classic TAA
     const wchar_t* taaReason = manager.getBackendUnavailableReason(edpe::UpscalerBackend::Taa);
-    if (!taaReason) return 79;
+    const wchar_t* basicTaaReason = manager.getBackendUnavailableReason(edpe::UpscalerBackend::BasicTaa);
+    if (!taaReason || !basicTaaReason) return 79;
 
     // -------------------------------------------------------------------------
     // Test 10: TemporalFrameInputs fail-open validation

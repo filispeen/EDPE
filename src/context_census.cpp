@@ -10896,13 +10896,15 @@ constexpr auto kCmpWarmupTimeout = std::chrono::seconds(8);
 const wchar_t* cmpBackendName(edpe::UpscalerBackend b) {
     return b == edpe::UpscalerBackend::NvidiaDlss ? L"DLSS" :
            b == edpe::UpscalerBackend::AmdFsr ? L"FSR" :
-           b == edpe::UpscalerBackend::Taa ? L"TAA" : L"None";
+           b == edpe::UpscalerBackend::Taa ? L"Modded TAA" :
+           b == edpe::UpscalerBackend::BasicTaa ? L"TAA" : L"None";
 }
 
 int cmpBackendId(edpe::UpscalerBackend b) {
     return b == edpe::UpscalerBackend::NvidiaDlss ? 1 :
            b == edpe::UpscalerBackend::AmdFsr ? 2 :
-           b == edpe::UpscalerBackend::Taa ? 3 : 0;
+           b == edpe::UpscalerBackend::Taa ? 3 :
+           b == edpe::UpscalerBackend::BasicTaa ? 4 : 0;
 }
 
 void cmpFinish(edpe::UpscalerManager& up) {
@@ -10925,7 +10927,7 @@ static void advanceComparisonSequence() {
         if (!s_comparison_capture_requested.load(std::memory_order_acquire)) return;
         s.list.clear();
         if (up.isReconstructionActive()) {
-            for (auto b : { edpe::UpscalerBackend::NvidiaDlss, edpe::UpscalerBackend::AmdFsr, edpe::UpscalerBackend::Taa }) {
+            for (auto b : { edpe::UpscalerBackend::NvidiaDlss, edpe::UpscalerBackend::AmdFsr, edpe::UpscalerBackend::BasicTaa, edpe::UpscalerBackend::Taa }) {
                 if (up.isBackendAvailable(b)) s.list.push_back(b);
             }
         }
@@ -11392,7 +11394,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     // so dragging maps and orbit lines stays sharp without temporal smearing or shimmer.
     const bool mapGuiFocusActive = edpe::cobra_camera::MapFocusPoller::isMapGuiFocusActive();
     edpe::cobra_camera::frameWindow().mapModeActive.store(mapGuiFocusActive, std::memory_order_relaxed);
-    if (mapGuiFocusActive && upscaler.getBackend() == edpe::UpscalerBackend::Taa) {
+    if (mapGuiFocusActive && (upscaler.getBackend() == edpe::UpscalerBackend::Taa ||
+                              upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa)) {
         s_camera_reset = true;
         return;
     }
@@ -11478,7 +11481,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 
     const bool isSubNative = (depthDesc.Width < backbufferDesc.Width ||
                               depthDesc.Height < backbufferDesc.Height);
-    const auto desiredMode = (isSubNative && upscaler.getBackend() != edpe::UpscalerBackend::Taa)
+    const auto desiredMode = (isSubNative &&
+                              upscaler.getBackend() != edpe::UpscalerBackend::Taa &&
+                              upscaler.getBackend() != edpe::UpscalerBackend::BasicTaa)
         ? edpe::selectModeByRatio(depthDesc.Width, backbufferDesc.Width)
         : edpe::UpscaleMode::NativeAA;
     upscaler.setMode(desiredMode);
@@ -11818,6 +11823,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     const auto activeBackend = upscaler.getBackend();
     const bool backendSupportsDirectColor =
         (activeBackend == edpe::UpscalerBackend::Taa) ||
+        (activeBackend == edpe::UpscalerBackend::BasicTaa) ||
         ((activeBackend == edpe::UpscalerBackend::NvidiaDlss ||
           activeBackend == edpe::UpscalerBackend::AmdFsr) &&
          srcColorDesc.Format == inputFormat &&
@@ -12222,7 +12228,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         activeMotionSrv = motion_pass->output();
         bool residualFlowRan = false;
         if (!s_zero_motion_vectors.load(std::memory_order_relaxed) &&
-            s_residual_flow_enabled.load(std::memory_order_relaxed)) {
+            s_residual_flow_enabled.load(std::memory_order_relaxed) &&
+            activeBackend != edpe::UpscalerBackend::BasicTaa) {
             if (!s_residual_flow_pass && s_residual_flow_failed_device != device.Get()) {
                 auto candidate = std::make_unique<edpe::ResidualFlowPass>();
                 if (candidate->initialize(device.Get())) {
@@ -12448,7 +12455,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             }
         }
         const bool useTaaZeroCopy =
-            (activeBackend == edpe::UpscalerBackend::Taa) &&
+            (activeBackend == edpe::UpscalerBackend::Taa || activeBackend == edpe::UpscalerBackend::BasicTaa) &&
             !isHdrColor &&
             (outFormat == edpe::TaaPass::kHistoryFormat) &&
             !s_cmp_seq.active &&
@@ -14676,6 +14683,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             auto& upscaler = edpe::UpscalerManager::instance();
             const auto targetBackend = (cfg.upscalerBackend == 1) ? edpe::UpscalerBackend::NvidiaDlss :
                                        (cfg.upscalerBackend == 2) ? edpe::UpscalerBackend::AmdFsr :
+                                       (cfg.upscalerBackend == 4) ? edpe::UpscalerBackend::BasicTaa :
                                                                     edpe::UpscalerBackend::Taa;
             if (upscaler.isBackendAvailable(targetBackend)) {
                 upscaler.setBackend(targetBackend);

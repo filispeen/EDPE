@@ -350,7 +350,10 @@ void PerfTracker::updateCachedStats() {
     if (upscalerActive) {
         const bool isAmd = (shownBackend == UpscalerBackend::AmdFsr);
         const bool isTaa = (shownBackend == UpscalerBackend::Taa);
+        const bool isBasicTaa = (shownBackend == UpscalerBackend::BasicTaa);
         if (isTaa) {
+            snprintf(cachedStats_.upscalerInfoLine, sizeof(cachedStats_.upscalerInfoLine), "Modded TAA (%.1f%%)", scalePct);
+        } else if (isBasicTaa) {
             snprintf(cachedStats_.upscalerInfoLine, sizeof(cachedStats_.upscalerInfoLine), "TAA (%.1f%%)", scalePct);
         } else if (isAmd) {
             snprintf(cachedStats_.upscalerInfoLine, sizeof(cachedStats_.upscalerInfoLine), "%s (%.1f%%)",
@@ -403,16 +406,19 @@ void PerfTracker::updateCachedStats() {
     const bool nvidia_active = (shownBackend == UpscalerBackend::NvidiaDlss);
     const bool amd_active = (shownBackend == UpscalerBackend::AmdFsr);
     const bool taa_active = (shownBackend == UpscalerBackend::Taa);
+    const bool basic_taa_active = (shownBackend == UpscalerBackend::BasicTaa);
     const uint32_t dsvBinds = ContextCensusGetDsvBinds();
     const bool isReconActive = nvidia_active ? edpe::NgxContext::has_evaluated()
                                             : (upscaler.isReconstructionActive() && upscaler.hasEvaluated());
 
     if (backend_active) {
-        const char* backendName = taa_active ? "Native D3D11" : (amd_active ? "AMD" : "NVIDIA");
+        const char* backendName = (taa_active || basic_taa_active) ? "Native D3D11" : (amd_active ? "AMD" : "NVIDIA");
         const char* techName = taa_active
-            ? (isSr ? "TAA Super Resolution" : "TAA Native AA")
-            : (amd_active ? (isSr ? "FSR Super Resolution" : "FSR Native AA")
-                          : (isSr ? "DLSS Super Resolution" : "DLAA"));
+            ? (isSr ? "Modded TAA Super Resolution" : "Modded TAA Native AA")
+            : (basic_taa_active
+                ? (isSr ? "TAA Super Resolution" : "TAA Native AA")
+                : (amd_active ? (isSr ? "FSR Super Resolution" : "FSR Native AA")
+                              : (isSr ? "DLSS Super Resolution" : "DLAA")));
         if (isReconActive) {
             cachedStats_.reconStatusColor = ImVec4(0.2f, 1.0f, 0.2f, 1.0f);
             snprintf(cachedStats_.reconStatusLine, sizeof(cachedStats_.reconStatusLine),

@@ -607,9 +607,9 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID) {
     float3 centerYCoCg  = 0.0f;
     float  centerAlpha  = 1.0f;
 
-    float  yTL = 0.0f, yTR = 0.0f, yBL = 0.0f, yBR = 0.0f;
+    float3 cTL = 0.0f, cTR = 0.0f, cBL = 0.0f, cBR = 0.0f;
     float3 cT  = 0.0f, cB  = 0.0f, cL  = 0.0f, cR  = 0.0f;
-    float filterSigma = lerp(0.47f, 0.36f, saturate(velMagPx * 0.25f + disocc + patchDiv));
+    float filterSigma = lerp(0.47f, 0.44f, saturate(velMagPx * 0.25f + disocc + patchDiv));
 
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
@@ -623,17 +623,17 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID) {
             float3 ycc = RGBToYCoCg(TonemapForward(rawSample.rgb, effectiveHdr));
 
             if (dy == -1) {
-                if (dx == -1) yTL = ycc.x;
+                if (dx == -1) cTL = ycc;
                 else if (dx == 0) cT = ycc;
-                else yTR = ycc.x;
+                else cTR = ycc;
             } else if (dy == 0) {
                 if (dx == -1) cL = ycc;
                 else if (dx == 0) centerYCoCg = ycc;
                 else cR = ycc;
             } else {
-                if (dx == -1) yBL = ycc.x;
+                if (dx == -1) cBL = ycc;
                 else if (dx == 0) cB = ycc;
-                else yBR = ycc.x;
+                else cBR = ycc;
             }
 
             m1 += ycc;
@@ -653,7 +653,21 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
+    float yTL = cTL.x, yTR = cTR.x, yBL = cBL.x, yBR = cBR.x;
+    float3 dejitX = (fracOffset.x >= 0.0f) ? cR : cL;
+    float3 dejitY = (fracOffset.y >= 0.0f) ? cB : cT;
+    float3 dejitXY = (fracOffset.y >= 0.0f)
+        ? ((fracOffset.x >= 0.0f) ? cBR : cBL)
+        : ((fracOffset.x >= 0.0f) ? cTR : cTL);
+    float dejitFx = abs(fracOffset.x);
+    float dejitFy = abs(fracOffset.y);
+    float3 dejitBilinear = lerp(lerp(centerYCoCg, dejitX, dejitFx), lerp(dejitY, dejitXY, dejitFx), dejitFy);
+
     filteredCurr = clamp(filteredCurr / max(filterWsum, 1e-5f), min3x3, max3x3);
+    // Under disocclusion/motion/patchDiv (high alpha), enforce exact bilinear subpixel dejitter
+    // so current-frame Halton offset never leaks as visible edge wobble.
+    float exactDejitW = saturate(disocc + patchDiv + saturate((velMagPx - 0.35f) * 0.25f));
+    filteredCurr = lerp(filteredCurr, dejitBilinear, exactDejitW);
 
     // Global reset (scene_cut / teleport / resize / phase change / GuiFocus 6..9)
     if (gammaAndReset.z > 0.5f) {
@@ -701,7 +715,7 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID) {
 
     // Gate patchDiv by pixel mismatch and stationary emissive reactive by distance outside
     // the 3x3 spatial envelope so static AA edges & slow edges in mixed blocks stay smooth.
-    float patchPixelDiff = abs(histYCoCg.x - centerYCoCg.x) + 0.5f * length(histYCoCg.yz - centerYCoCg.yz);
+    float patchPixelDiff = abs(histYCoCg.x - filteredCurr.x) + 0.5f * length(histYCoCg.yz - filteredCurr.yz);
     patchDiv *= smoothstep(0.045f, 0.14f, patchPixelDiff);
     if (velMagPx < 0.25f && disocc < 0.05f && reactive < 0.96f &&
         !(hasClass && (mClass == kClassOffscreenFG || mClass == kClassReset))) {
@@ -890,7 +904,7 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID) {
                       max(minAlphaEff * flickerDamp, resampleBlur * 0.16f));
 
     // Zero-fetch Edge-Aware Spatial AA fallback when history is thin (disocclusion / fast motion)
-    float3 currForBlend = (newSamples < 2.0f) ? lerp(centerYCoCg, filteredCurr, 0.85f) : filteredCurr;
+    float3 currForBlend = filteredCurr;
     if (newSamples < 2.5f) {
         float gx = (yTR + 2.0f * cR.x + yBR) - (yTL + 2.0f * cL.x + yBL);
         float gy = (yBL + 2.0f * cB.x + yBR) - (yTL + 2.0f * cT.x + yTR);
@@ -1125,6 +1139,146 @@ void cs_taa_debug(uint3 dtid : SV_DispatchThreadID) {
     }
     float2 uv = (float2(px) + 0.5f) * outputRes.zw;
     g_OutDebug[px] = float4(computeDebugColor(px, uv), 1.0f);
+}
+)";
+
+// ============================================================================
+// EDPE Classic Single-Pass TAA ("TAA")
+// Lightweight baseline: 1 compute pass, bilinear history reprojection,
+// 3x3 YCoCg variance clamp (gamma=1.0), fixed alpha blend, universal Peak-Karis
+// with NaN/Inf/negative sanitization. No prepass, patchDiv, thin-feature lock,
+// sky-star protection, reactive mask, or PostRCAS.
+// Target: cs_5_0 (Direct3D 11, compiled with -O1 on Wine/Proton, -O3 on Windows)
+// ============================================================================
+inline constexpr char kBasicTaaResolveShader[] = R"(
+cbuffer BasicTaaCB : register(b0) {
+    float4 outputRes; // x: outW, y: outH, z: 1/outW, w: 1/outH
+    float4 renderRes; // x: renW, y: renH, z: 1/renW, w: 1/renH
+    float4 params;    // x: jitterX, y: jitterY, z: resetFlag, w: hasMotion
+};
+
+Texture2D<float4>   g_CurrColor     : register(t0);
+Texture2D<float4>   g_HistoryColor  : register(t1);
+Texture2D<float2>   g_MotionVectors : register(t2);
+RWTexture2D<float4> g_OutColor      : register(u0);
+
+SamplerState g_LinearClamp : register(s0);
+
+float3 BasicTonemapForward(float3 rgb) {
+    rgb = any(isnan(rgb) || isinf(rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    return rgb / (1.0f + peak);
+}
+
+float3 BasicTonemapInverse(float3 tm) {
+    tm = any(isnan(tm) || isinf(tm)) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
+    float peak = max(tm.r, max(tm.g, tm.b));
+    float3 rgb = tm / max(1.0f - peak, 1.0f / 65504.0f);
+    return min(rgb, float3(65024.0f, 65024.0f, 64512.0f));
+}
+
+float3 BasicRGBToYCoCg(float3 rgb) {
+    float Y  =  0.25f * rgb.r + 0.5f * rgb.g + 0.25f * rgb.b;
+    float Co =  0.50f * rgb.r                - 0.50f * rgb.b;
+    float Cg = -0.25f * rgb.r + 0.5f * rgb.g - 0.25f * rgb.b;
+    return float3(Y, Co, Cg);
+}
+
+float3 BasicYCoCgToRGB(float3 ycc) {
+    float tmp = ycc.x - ycc.z;
+    float r   = tmp + ycc.y;
+    float g   = ycc.x + ycc.z;
+    float b   = tmp - ycc.y;
+    return max(float3(r, g, b), 0.0f);
+}
+
+[numthreads(8, 8, 1)]
+void cs_basic_taa_resolve(uint3 dtid : SV_DispatchThreadID) {
+    int2 px = int2(dtid.xy);
+    int2 maxOutPx = int2(outputRes.xy) - 1;
+    if (px.x > maxOutPx.x || px.y > maxOutPx.y) {
+        return;
+    }
+
+    int2 maxRenderPx = int2(renderRes.xy) - 1;
+    float2 currUV = (float2(px) + 0.5f) * outputRes.zw;
+    // EDPE projection shifts geometry by +jitterPx in render pixels; sample at +jitterPx to dejitter.
+    float2 renderPos = currUV * renderRes.xy + params.xy;
+    float2 baseRenderTexel = floor(renderPos) + 0.5f;
+    float2 fracOffset = renderPos - baseRenderTexel;
+    int2 baseRenderPx = clamp(int2(floor(renderPos)), int2(0, 0), maxRenderPx);
+
+    float4 centerRaw = g_CurrColor.Load(int3(baseRenderPx, 0));
+
+    float3 m1 = 0.0f;
+    float3 m2 = 0.0f;
+    float3 min3x3 =  1e9f;
+    float3 max3x3 = -1e9f;
+    float3 cTL = 0.0f, cT = 0.0f, cTR = 0.0f;
+    float3 cL  = 0.0f, cC = 0.0f, cR  = 0.0f;
+    float3 cBL = 0.0f, cB = 0.0f, cBR = 0.0f;
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy) {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx) {
+            int2 sp = clamp(baseRenderPx + int2(dx, dy), int2(0, 0), maxRenderPx);
+            float3 ycc = BasicRGBToYCoCg(BasicTonemapForward(g_CurrColor.Load(int3(sp, 0)).rgb));
+            if (dy == -1) {
+                if (dx == -1) cTL = ycc;
+                else if (dx == 0) cT = ycc;
+                else cTR = ycc;
+            } else if (dy == 0) {
+                if (dx == -1) cL = ycc;
+                else if (dx == 0) cC = ycc;
+                else cR = ycc;
+            } else {
+                if (dx == -1) cBL = ycc;
+                else if (dx == 0) cB = ycc;
+                else cBR = ycc;
+            }
+            m1 += ycc;
+            m2 += ycc * ycc;
+            min3x3 = min(min3x3, ycc);
+            max3x3 = max(max3x3, ycc);
+        }
+    }
+
+    float3 dejitX = (fracOffset.x >= 0.0f) ? cR : cL;
+    float3 dejitY = (fracOffset.y >= 0.0f) ? cB : cT;
+    float3 dejitXY = (fracOffset.y >= 0.0f)
+        ? ((fracOffset.x >= 0.0f) ? cBR : cBL)
+        : ((fracOffset.x >= 0.0f) ? cTR : cTL);
+    float dejitFx = abs(fracOffset.x);
+    float dejitFy = abs(fracOffset.y);
+    float3 dejitCurr = lerp(lerp(cC, dejitX, dejitFx), lerp(dejitY, dejitXY, dejitFx), dejitFy);
+
+    if (params.z > 0.5f) {
+        float3 outReset = BasicTonemapInverse(BasicYCoCgToRGB(dejitCurr));
+        g_OutColor[px] = float4(outReset, centerRaw.a);
+        return;
+    }
+
+    float2 mvPx = (params.w > 0.5f) ? g_MotionVectors.Load(int3(baseRenderPx, 0)) : float2(0.0f, 0.0f);
+    float2 prevUV = currUV + mvPx * renderRes.zw;
+    bool offscreen = any(prevUV < 0.0f) || any(prevUV > 1.0f);
+
+    float3 resolvedYcc = dejitCurr;
+    if (!offscreen) {
+        float3 histYcc = BasicRGBToYCoCg(BasicTonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, prevUV, 0.0f).rgb));
+        float3 mean  = m1 / 9.0f;
+        float3 sigma = sqrt(max(m2 / 9.0f - mean * mean, 0.0f));
+        float3 clipMin = max(mean - sigma, min3x3);
+        float3 clipMax = min(mean + sigma, max3x3);
+        float3 clampedHist = clamp(histYcc, clipMin, clipMax);
+        float alpha = (length(mvPx) > 0.5f) ? 0.12f : 0.08f;
+        resolvedYcc = lerp(clampedHist, dejitCurr, alpha);
+    }
+
+    float3 outRgb = BasicTonemapInverse(BasicYCoCgToRGB(resolvedYcc));
+    if (any(isnan(outRgb) || isinf(outRgb))) {
+        outRgb = any(isnan(centerRaw.rgb) || isinf(centerRaw.rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(centerRaw.rgb, 0.0f);
+    }
+    g_OutColor[px] = float4(outRgb, centerRaw.a);
 }
 )";
 

@@ -899,6 +899,106 @@ unsigned TaaUpscalerBackend::recommendedJitterPhaseCount(unsigned configuredBase
 }
 
 // -------------------------------------------------------------------------
+// BasicTaaUpscalerBackend ("TAA" - classic single-pass TAA)
+// -------------------------------------------------------------------------
+
+bool BasicTaaUpscalerBackend::isAvailable() const {
+    return pass_.isInitialized();
+}
+
+const wchar_t* BasicTaaUpscalerBackend::unavailableReason() const {
+    return pass_.isInitialized() ? L"" : L"D3D11 TAA pass not initialized";
+}
+
+bool BasicTaaUpscalerBackend::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
+    device_ = device;
+    return pass_.initialize(device, context);
+}
+
+void BasicTaaUpscalerBackend::shutdown() {
+    cachedColorSrv_.Reset();
+    cachedColorTex_ = nullptr;
+    cachedColorW_ = cachedColorH_ = 0;
+    cachedMotionSrv_.Reset();
+    cachedMotionTex_ = nullptr;
+    cachedMotionW_ = cachedMotionH_ = 0;
+    device_ = nullptr;
+    pass_.shutdown();
+}
+
+bool BasicTaaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
+    const TemporalFrameInputs& inputs,
+    ID3D11RenderTargetView* destinationRtv,
+    ID3D11Texture2D* destinationTexture) {
+    if (!pass_.isInitialized() || !context || !inputs.color) {
+        return false;
+    }
+
+    ID3D11Device* device = device_;
+    Microsoft::WRL::ComPtr<ID3D11Device> localDevice;
+    if (!device) {
+        context->GetDevice(&localDevice);
+        device = localDevice.Get();
+    }
+    if (!device) return false;
+
+    ID3D11ShaderResourceView* colorSrv = inputs.colorSrv;
+    if (!colorSrv && inputs.color) {
+        if (cachedColorTex_ != inputs.color || cachedColorW_ != inputs.renderWidth ||
+            cachedColorH_ != inputs.renderHeight || !cachedColorSrv_) {
+            cachedColorSrv_.Reset();
+            cachedColorTex_ = nullptr;
+            if (FAILED(device->CreateShaderResourceView(inputs.color, nullptr, &cachedColorSrv_))) {
+                return false;
+            }
+            cachedColorTex_ = inputs.color;
+            cachedColorW_ = inputs.renderWidth;
+            cachedColorH_ = inputs.renderHeight;
+        }
+        colorSrv = cachedColorSrv_.Get();
+    }
+
+    ID3D11ShaderResourceView* motionSrv = inputs.motionSrv;
+    if (!motionSrv && inputs.motionVectors) {
+        if (cachedMotionTex_ != inputs.motionVectors || cachedMotionW_ != inputs.renderWidth ||
+            cachedMotionH_ != inputs.renderHeight || !cachedMotionSrv_) {
+            cachedMotionSrv_.Reset();
+            cachedMotionTex_ = nullptr;
+            if (SUCCEEDED(device->CreateShaderResourceView(inputs.motionVectors, nullptr, &cachedMotionSrv_))) {
+                cachedMotionTex_ = inputs.motionVectors;
+                cachedMotionW_ = inputs.renderWidth;
+                cachedMotionH_ = inputs.renderHeight;
+            }
+        }
+        motionSrv = cachedMotionSrv_.Get();
+    }
+
+    return pass_.renderBasic(context,
+        colorSrv,
+        motionSrv,
+        destinationRtv,
+        destinationTexture,
+        inputs.outputWidth,
+        inputs.outputHeight,
+        inputs.jitterX,
+        inputs.jitterY,
+        inputs.reset,
+        inputs.renderWidth,
+        inputs.renderHeight);
+}
+
+void BasicTaaUpscalerBackend::resetHistory() {
+    pass_.resetHistory();
+}
+
+unsigned BasicTaaUpscalerBackend::recommendedJitterPhaseCount(unsigned configuredBasePhases,
+    uint32_t renderWidth, uint32_t renderHeight,
+    uint32_t outputWidth, uint32_t outputHeight) const {
+    return computeEffectiveJitterPhaseCount(
+        configuredBasePhases, renderWidth, renderHeight, outputWidth, outputHeight, 8u);
+}
+
+// -------------------------------------------------------------------------
 // UpscalerManager
 // -------------------------------------------------------------------------
 
@@ -921,6 +1021,7 @@ bool UpscalerManager::initialize(ID3D11Device* device, ID3D11DeviceContext* cont
     nvidiaBackend_.initialize(device, context);
     amdBackend_.initialize(device, context);
     taaBackend_.initialize(device, context);
+    basicTaaBackend_.initialize(device, context);
     sharpenPass_.initialize(device, context);
 
     if (device) {
@@ -943,6 +1044,7 @@ void UpscalerManager::shutdown() {
     nvidiaBackend_.shutdown();
     amdBackend_.shutdown();
     taaBackend_.shutdown();
+    basicTaaBackend_.shutdown();
     sharpenPass_.shutdown();
 
     for (auto& slot : timingRing_) {
@@ -973,6 +1075,8 @@ IUpscalerBackend* UpscalerManager::getBackendInstance(UpscalerBackend backend) {
         return &amdBackend_;
     case UpscalerBackend::Taa:
         return &taaBackend_;
+    case UpscalerBackend::BasicTaa:
+        return &basicTaaBackend_;
     default:
         return &nullBackend_;
     }
@@ -988,6 +1092,8 @@ const IUpscalerBackend* UpscalerManager::getBackendInstance(UpscalerBackend back
         return &amdBackend_;
     case UpscalerBackend::Taa:
         return &taaBackend_;
+    case UpscalerBackend::BasicTaa:
+        return &basicTaaBackend_;
     default:
         return &nullBackend_;
     }
@@ -1003,6 +1109,8 @@ bool UpscalerManager::isBackendAvailable(UpscalerBackend backend) const {
         return amdBackend_.isAvailable();
     case UpscalerBackend::Taa:
         return taaBackend_.isAvailable();
+    case UpscalerBackend::BasicTaa:
+        return basicTaaBackend_.isAvailable();
     default:
         return false;
     }
@@ -1018,6 +1126,8 @@ const wchar_t* UpscalerManager::getBackendUnavailableReason(UpscalerBackend back
         return amdBackend_.unavailableReason();
     case UpscalerBackend::Taa:
         return taaBackend_.unavailableReason();
+    case UpscalerBackend::BasicTaa:
+        return basicTaaBackend_.unavailableReason();
     default:
         return L"Unknown backend";
     }
@@ -1318,6 +1428,8 @@ bool UpscalerManager::isBackendModeSupported(UpscalerBackend backendType) const 
         return amdBackend_.isModeSupported(currentMode_);
     case UpscalerBackend::Taa:
         return taaBackend_.isModeSupported(currentMode_);
+    case UpscalerBackend::BasicTaa:
+        return basicTaaBackend_.isModeSupported(currentMode_);
     default:
         return false;
     }
