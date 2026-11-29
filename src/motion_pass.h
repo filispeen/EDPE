@@ -53,10 +53,32 @@ public:
         ID3D11ShaderResourceView* prevDepth = nullptr,
         bool enableClassOutput = false);
 
-    ID3D11ShaderResourceView* output() const { return output_srv_.Get(); }
-    ID3D11Texture2D* outputTexture() const { return output_texture_.Get(); }
-    ID3D11ShaderResourceView* canonicalDepth() const { return depth_output_srv_.Get(); }
-    ID3D11Texture2D* canonicalDepthTexture() const { return depth_output_texture_.Get(); }
+    void setExternalOutputTargets(ID3D11Texture2D* mvecTex,
+                                  ID3D11ShaderResourceView* mvecSrv,
+                                  ID3D11UnorderedAccessView* mvecUav,
+                                  ID3D11Texture2D* depthTex,
+                                  ID3D11ShaderResourceView* depthSrv,
+                                  ID3D11UnorderedAccessView* depthUav) {
+        ext_output_tex_ = mvecTex;
+        ext_output_srv_ = mvecSrv;
+        ext_output_uav_ = mvecUav;
+        ext_depth_output_tex_ = depthTex;
+        ext_depth_output_srv_ = depthSrv;
+        ext_depth_output_uav_ = depthUav;
+    }
+    void clearExternalOutputTargets() {
+        ext_output_tex_ = nullptr;
+        ext_output_srv_ = nullptr;
+        ext_output_uav_ = nullptr;
+        ext_depth_output_tex_ = nullptr;
+        ext_depth_output_srv_ = nullptr;
+        ext_depth_output_uav_ = nullptr;
+    }
+
+    ID3D11ShaderResourceView* output() const { return ext_output_srv_ ? ext_output_srv_ : output_srv_.Get(); }
+    ID3D11Texture2D* outputTexture() const { return ext_output_tex_ ? ext_output_tex_ : output_texture_.Get(); }
+    ID3D11ShaderResourceView* canonicalDepth() const { return ext_depth_output_srv_ ? ext_depth_output_srv_ : depth_output_srv_.Get(); }
+    ID3D11Texture2D* canonicalDepthTexture() const { return ext_depth_output_tex_ ? ext_depth_output_tex_ : depth_output_texture_.Get(); }
     ID3D11ShaderResourceView* pixelClass() const { return class_output_srv_.Get(); }
     ID3D11Texture2D* pixelClassTexture() const { return class_output_texture_.Get(); }
     ID3D11ShaderResourceView* reactiveMask() const { return reactive_output_srv_.Get(); }
@@ -117,6 +139,13 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cached_stencil_srv_[2];
     int cached_stencil_next_ = 0;
+
+    ID3D11Texture2D* ext_output_tex_ = nullptr;
+    ID3D11ShaderResourceView* ext_output_srv_ = nullptr;
+    ID3D11UnorderedAccessView* ext_output_uav_ = nullptr;
+    ID3D11Texture2D* ext_depth_output_tex_ = nullptr;
+    ID3D11ShaderResourceView* ext_depth_output_srv_ = nullptr;
+    ID3D11UnorderedAccessView* ext_depth_output_uav_ = nullptr;
 
     UINT width_ = 0;
     UINT height_ = 0;

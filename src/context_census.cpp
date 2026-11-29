@@ -12125,6 +12125,30 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             s_motion_pass_failed_device = nullptr;
         }
 
+        const bool wantResidualFlow =
+            !s_zero_motion_vectors.load(std::memory_order_relaxed) &&
+            s_residual_flow_enabled.load(std::memory_order_relaxed) &&
+            activeBackend != edpe::UpscalerBackend::BasicTaa;
+        edpe::FgRuntime::DirectWriteTargets fgDirect{};
+        const bool useFgDirectWrite =
+            fg_active &&
+            !crossDevice &&
+            !s_zero_motion_vectors.load(std::memory_order_relaxed) &&
+            edpe::FgRuntime::instance().acquireDirectWriteTargets(
+                device.Get(), depthDesc.Width, depthDesc.Height, fgDirect);
+        if (useFgDirectWrite) {
+            if (wantResidualFlow) {
+                motion_pass->setExternalOutputTargets(
+                    nullptr, nullptr, nullptr,
+                    fgDirect.depthTex, fgDirect.depthSrv, fgDirect.depthUav);
+            } else {
+                motion_pass->setExternalOutputTargets(
+                    fgDirect.mvecTex, fgDirect.mvecSrv, fgDirect.mvecUav,
+                    fgDirect.depthTex, fgDirect.depthSrv, fgDirect.depthUav);
+            }
+        } else {
+            motion_pass->clearExternalOutputTargets();
+        }
         {
             edpe::ScopedRenderDocEvent rdocEvent(context, L"EDPE: MotionPass");
             s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::MotionPass);
@@ -12243,9 +12267,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 
         activeMotionSrv = motion_pass->output();
         bool residualFlowRan = false;
-        if (!s_zero_motion_vectors.load(std::memory_order_relaxed) &&
-            s_residual_flow_enabled.load(std::memory_order_relaxed) &&
-            activeBackend != edpe::UpscalerBackend::BasicTaa) {
+        if (wantResidualFlow) {
             if (!s_residual_flow_pass && s_residual_flow_failed_device != device.Get()) {
                 auto candidate = std::make_unique<edpe::ResidualFlowPass>();
                 if (candidate->initialize(device.Get())) {
@@ -12259,6 +12281,12 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 edpe::ScopedRenderDocEvent rdocRFlow(context, L"EDPE: ResidualFlowPass");
                 s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::ResidualFlow);
                 const bool rflowReset = eval_reset || s_residual_flow_reset_pending.exchange(false, std::memory_order_acq_rel);
+                if (useFgDirectWrite) {
+                    s_residual_flow_pass->setExternalOutputTarget(
+                        fgDirect.mvecTex, fgDirect.mvecSrv, fgDirect.mvecUav);
+                } else {
+                    s_residual_flow_pass->clearExternalOutputTarget();
+                }
                 ID3D11ShaderResourceView* depthForFlow =
                     (motion_pass->canonicalDepth() != nullptr) ? motion_pass->canonicalDepth() : motion_depth_view.Get();
                 if (s_residual_flow_pass->render(
