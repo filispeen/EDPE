@@ -19,6 +19,9 @@ public:
         ID3D11Device*, const D3D11_SAMPLER_DESC*, ID3D11SamplerState**);
 
     static constexpr uint32_t kMaxTrackedSamplers = 512;
+    static constexpr uint32_t kHashTableSize = 1024;
+    static constexpr uint32_t kHashMask = kHashTableSize - 1;
+    static constexpr uint32_t kEmptySlot = 0xFFFFFFFFu;
 
     static SamplerBiasManager& instance();
 
@@ -53,6 +56,15 @@ private:
     ~SamplerBiasManager() = default;
 
     static uint64_t makeVariantKey(int biasQ, bool forceAniso16x, bool nativeBiasGuard);
+    static uint32_t hashPtr(ID3D11SamplerState* p) {
+        const uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+        return static_cast<uint32_t>(((x >> 4) * 11400714819323198485ull) >> 54) & kHashMask;
+    }
+
+    struct HashSlot {
+        std::atomic<ID3D11SamplerState*> key{nullptr};
+        std::atomic<uint32_t> index{kEmptySlot};
+    };
 
     struct Entry {
         ID3D11SamplerState* origSampler = nullptr;
@@ -75,7 +87,7 @@ private:
     std::atomic<bool> nativeTaaBiasGuard_{false};
     std::atomic<uint32_t> remappedCallCount_{0};
 
-    std::array<std::atomic<ID3D11SamplerState*>, kMaxTrackedSamplers> fastOrigPtrs_{};
+    std::array<HashSlot, kHashTableSize> hashTable_{};
     std::array<Entry, kMaxTrackedSamplers> entries_{};
 };
 

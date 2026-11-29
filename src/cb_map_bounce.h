@@ -106,6 +106,7 @@ public:
         sampleNs_.store(0, std::memory_order_relaxed);
         bouncedMaps_.store(0, std::memory_order_relaxed);
         flushedUnmaps_.store(0, std::memory_order_relaxed);
+        activeSlots_.store(0, std::memory_order_relaxed);
     }
 
     MapBounceMode mode() const { return mode_.load(std::memory_order_acquire); }
@@ -164,10 +165,12 @@ public:
         if (resource == 0 || resource == kBusyKey || !realPtr) return realPtr;
 
         // Invariant check: if this resource is already open in the bounce pool, trip Remap.
-        for (auto& slot : slots_) {
-            if (slot.key.load(std::memory_order_acquire) == resource) {
-                tripAndFlushAll(MapBounceTrip::Remap);
-                return realPtr;
+        if (activeSlots_.load(std::memory_order_acquire) != 0) {
+            for (auto& slot : slots_) {
+                if (slot.key.load(std::memory_order_acquire) == resource) {
+                    tripAndFlushAll(MapBounceTrip::Remap);
+                    return realPtr;
+                }
             }
         }
 
@@ -177,12 +180,14 @@ public:
         }
 
         for (auto& slot : slots_) {
+            if (slot.key.load(std::memory_order_relaxed) != 0) continue;
             uintptr_t expected = 0;
             if (slot.key.compare_exchange_strong(expected, kBusyKey, std::memory_order_acq_rel)) {
                 slot.context = context;
                 slot.realPtr = realPtr;
                 slot.byteWidth = byteWidth;
                 slot.frame = frame;
+                activeSlots_.fetch_add(1, std::memory_order_release);
                 slot.key.store(resource, std::memory_order_release);
                 bouncedMaps_.fetch_add(1, std::memory_order_relaxed);
                 return slot.data;
@@ -198,7 +203,9 @@ public:
     // Returns true if the resource was bounced and flushed, false otherwise.
     bool onUnmap(uintptr_t resource, uintptr_t context) {
         if (resource == 0 || resource == kBusyKey) return false;
+        if (activeSlots_.load(std::memory_order_acquire) == 0) return false;
         for (auto& slot : slots_) {
+            if (slot.key.load(std::memory_order_relaxed) != resource) continue;
             uintptr_t expected = resource;
             if (slot.key.compare_exchange_strong(expected, kBusyKey, std::memory_order_acq_rel)) {
                 const bool contextMismatch = (slot.context != context);
@@ -212,6 +219,7 @@ public:
                 slot.byteWidth = 0;
                 slot.frame = 0;
                 slot.key.store(0, std::memory_order_release);
+                activeSlots_.fetch_sub(1, std::memory_order_release);
                 flushedUnmaps_.fetch_add(1, std::memory_order_relaxed);
                 if (contextMismatch) {
                     tripAndFlushAll(MapBounceTrip::Context);
@@ -225,6 +233,7 @@ public:
     // Called at Present: any slot still open indicates a missed Unmap -> trip Present.
     // Returns true if clean (no open slots), false if tripped.
     bool onPresent(uint64_t /*frame*/) {
+        if (activeSlots_.load(std::memory_order_acquire) == 0) return true;
         bool anyOpen = false;
         for (auto& slot : slots_) {
             const uintptr_t k = slot.key.load(std::memory_order_acquire);
@@ -294,11 +303,13 @@ private:
                 slot.byteWidth = 0;
                 slot.frame = 0;
                 slot.key.store(0, std::memory_order_release);
+                activeSlots_.fetch_sub(1, std::memory_order_release);
             }
         }
     }
 
     std::array<Slot, kSlotCount> slots_{};
+    std::atomic<uint32_t> activeSlots_{0};
     std::atomic<MapBounceMode> mode_{MapBounceMode::Auto};
     std::atomic<bool> isWine_{false};
     std::atomic<AutoState> autoState_{AutoState::Probing};

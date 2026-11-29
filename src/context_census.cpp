@@ -6775,21 +6775,20 @@ static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
 
 void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT count,
     UINT start, INT base) {
+    const auto forward = resolveOriginalDrawIndexed(context);
     const bool immediate = isObservedImmediateContext(context);
-    if (immediate) {
-        if (const auto forward = resolveOriginalDrawIndexed(context)) {
-            tryCaptureDynamicViewmodelDrawIndexed(context, count, start, base, forward);
-        }
+    if (immediate && forward) {
+        tryCaptureDynamicViewmodelDrawIndexed(context, count, start, base, forward);
     }
     if (!immediate || !isHudDrawInterceptWindowActive()) {
-        if (const auto forward = resolveOriginalDrawIndexed(context)) {
+        if (forward) {
             DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
             forward(context, count, start, base);
         }
         return;
     }
     if (!shouldInspectHudOrTonemapDraw(count, 1)) {
-        if (const auto forward = resolveOriginalDrawIndexed(context)) {
+        if (forward) {
             DeferredCb0ViewportJitterScope cb0VpScope(context);
             forward(context, count, start, base);
         }
@@ -6832,16 +6831,17 @@ void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT co
 }
 
 void STDMETHODCALLTYPE observedDraw(ID3D11DeviceContext* context, UINT count, UINT start) {
+    const auto forward = resolveOriginalDraw(context);
     const bool immediate = isObservedImmediateContext(context);
     if (!immediate || !isHudDrawInterceptWindowActive()) {
-        if (const auto forward = resolveOriginalDraw(context)) {
+        if (forward) {
             DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
             forward(context, count, start);
         }
         return;
     }
     if (!shouldInspectHudOrTonemapDraw(count, 1)) {
-        if (const auto forward = resolveOriginalDraw(context)) {
+        if (forward) {
             DeferredCb0ViewportJitterScope cb0VpScope(context);
             forward(context, count, start);
         }
@@ -6889,6 +6889,12 @@ static edpe::StationMotionTracker s_station_motion;
 static unsigned long long s_weapon_motion_frame = ~0ull;
 static bool s_weapon_motion_on_foot = false;
 static bool s_weapon_motion_logged_active = false;
+static std::atomic<bool> s_scene_depth_bound{false};
+static ID3D11DepthStencilView* s_scene_depth_dsv_ptr = nullptr;
+
+static inline void incContextCounterRelaxed(std::atomic<unsigned long long>& counter) {
+    counter.store(counter.load(std::memory_order_relaxed) + 1ull, std::memory_order_relaxed);
+}
 
 static void beginWeaponMotionFrameIfNeeded(ID3D11DeviceContext* context, unsigned long long cur) {
     if (!s_weapon_motion.isInitialized()) {
@@ -6914,7 +6920,8 @@ static void beginWeaponMotionFrameIfNeeded(ID3D11DeviceContext* context, unsigne
 static void tryCaptureDynamicViewmodelDrawInstanced(ID3D11DeviceContext* context,
     UINT index_count, UINT instance_count, UINT start_index, INT base_vertex,
     UINT start_instance, DrawIndexedInstancedFn forward) {
-    if (!context || !forward || g_is_evaluating_upscaler.load(std::memory_order_relaxed)) return;
+    if (!context || !forward || !s_scene_depth_bound.load(std::memory_order_relaxed) ||
+        g_is_evaluating_upscaler.load(std::memory_order_relaxed)) return;
     if (s_upscale_evaluated_this_frame || instance_count != 1u || index_count < 3u || index_count > 250000u) return;
     if (!edpe::UpscalerManager::instance().isReconstructionActive() &&
         !edpe::FgRuntime::instance().isMotionNeeded()) return;
@@ -6931,7 +6938,8 @@ static void tryCaptureDynamicViewmodelDrawInstanced(ID3D11DeviceContext* context
 
 static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     UINT index_count, UINT start_index, INT base_vertex, DrawIndexedFn forward) {
-    if (!context || !forward || g_is_evaluating_upscaler.load(std::memory_order_relaxed)) return;
+    if (!context || !forward || !s_scene_depth_bound.load(std::memory_order_relaxed) ||
+        g_is_evaluating_upscaler.load(std::memory_order_relaxed)) return;
     if (s_upscale_evaluated_this_frame || index_count < 3u || index_count > 250000u) return;
     if (!edpe::UpscalerManager::instance().isReconstructionActive() &&
         !edpe::FgRuntime::instance().isMotionNeeded()) return;
@@ -6948,28 +6956,27 @@ static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
 void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context,
     UINT index_count, UINT instance_count, UINT start_index, INT base_vertex,
     UINT start_instance) {
-    if (const auto forward = resolveOriginalDrawIndexedInstanced(context)) {
+    const auto forward = resolveOriginalDrawIndexedInstanced(context);
+    if (forward) {
         if (edpe::LoadingMeshReplacer::instance().tryReplaceDrawIndexedInstanced(
                 context, index_count, instance_count, start_index, base_vertex, start_instance, forward)) {
             return;
         }
     }
     const bool immediate = isObservedImmediateContext(context);
-    if (immediate) {
-        if (const auto forward = resolveOriginalDrawIndexedInstanced(context)) {
-            tryCaptureDynamicViewmodelDrawInstanced(context, index_count, instance_count,
-                start_index, base_vertex, start_instance, forward);
-        }
+    if (immediate && forward) {
+        tryCaptureDynamicViewmodelDrawInstanced(context, index_count, instance_count,
+            start_index, base_vertex, start_instance, forward);
     }
     if (!immediate || !isHudDrawInterceptWindowActive()) {
-        if (const auto forward = resolveOriginalDrawIndexedInstanced(context)) {
+        if (forward) {
             DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
             forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
         }
         return;
     }
     if (!shouldInspectHudOrTonemapDraw(index_count, instance_count)) {
-        if (const auto forward = resolveOriginalDrawIndexedInstanced(context)) {
+        if (forward) {
             DeferredCb0ViewportJitterScope cb0VpScope(context);
             forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
         }
@@ -7120,19 +7127,20 @@ static bool tryBlockBuiltinAntiAliasingDraw(ID3D11DeviceContext* context,
 
 void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
     UINT vertex_count, UINT instance_count, UINT start_vertex, UINT start_instance) {
+    const auto forward = resolveOriginalDrawInstanced(context);
     const bool immediate = isObservedImmediateContext(context);
     if (immediate && tryBlockBuiltinAntiAliasingDraw(context, vertex_count, instance_count)) {
         return;
     }
     if (!immediate || !isHudDrawInterceptWindowActive()) {
-        if (const auto forward = resolveOriginalDrawInstanced(context)) {
+        if (forward) {
             DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
             forward(context, vertex_count, instance_count, start_vertex, start_instance);
         }
         return;
     }
     if (!shouldInspectHudOrTonemapDraw(vertex_count, instance_count)) {
-        if (const auto forward = resolveOriginalDrawInstanced(context)) {
+        if (forward) {
             DeferredCb0ViewportJitterScope cb0VpScope(context);
             forward(context, vertex_count, instance_count, start_vertex, start_instance);
         }
@@ -9682,12 +9690,20 @@ void STDMETHODCALLTYPE observedUpdateSubresource(ID3D11DeviceContext* context,
                                           static_cast<size_t>(cbBytes) / sizeof(float)))) {
                 std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
                 if (isInSceneWindowLocked(cur_frame)) {
-                    alignas(16) uint8_t patchedBuf[4096];
-                    std::memcpy(patchedBuf, pSrcData, cbBytes);
+                    const size_t headerBytes = std::min<size_t>(cbBytes, 68u * sizeof(float));
+                    alignas(16) float headerWords[68]{};
+                    std::memcpy(headerWords, pSrcData, headerBytes);
                     if (repairAuxiliarySceneConstantBuffer(
-                            reinterpret_cast<float*>(patchedBuf),
-                            static_cast<size_t>(cbBytes) / sizeof(float),
+                            headerWords,
+                            headerBytes / sizeof(float),
                             cur_frame)) {
+                        alignas(16) uint8_t patchedBuf[4096];
+                        std::memcpy(patchedBuf, headerWords, headerBytes);
+                        if (cbBytes > headerBytes) {
+                            std::memcpy(patchedBuf + headerBytes,
+                                static_cast<const uint8_t*>(pSrcData) + headerBytes,
+                                cbBytes - headerBytes);
+                        }
                         if (forward) {
                             forward(context, pDstResource, DstSubresource, pDstBox, patchedBuf, SrcRowPitch, SrcDepthPitch);
                         }
@@ -13709,7 +13725,11 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
     PerContextData* ctxData = getOrCreateContextData(context);
     if (!ctxData) return;
 
+    const bool isImmediateCtx = isObservedImmediateContext(context);
     if (!dsv) {
+        if (isImmediateCtx) {
+            s_scene_depth_bound.store(false, std::memory_order_release);
+        }
         if (sequence_active.load(std::memory_order_acquire)) {
             std::lock_guard lock(seen_mutex);
             recordBind(ctxData, -1);
@@ -13763,6 +13783,8 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                 if (isMainSceneMrtDepth(dd, outW, outH, same_frame)) {
                     is_main_scene = true;
                     scene_depth_source = depthTex;
+                    s_scene_depth_dsv_ptr = dsv;
+                    s_scene_depth_bound.store(true, std::memory_order_release);
                     s_observed_scene_width.store(dd.Width, std::memory_order_relaxed);
                     s_observed_scene_height.store(dd.Height, std::memory_order_relaxed);
                     s_observed_scene_frame = current_frame;
@@ -13834,6 +13856,23 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
         }
     }
 
+    if (isImmediateCtx && !is_main_scene) {
+        if (!scene_depth_source) {
+            s_scene_depth_bound.store(false, std::memory_order_release);
+        } else if (dsv == s_scene_depth_dsv_ptr) {
+            s_scene_depth_bound.store(true, std::memory_order_release);
+        } else {
+            ID3D11Resource* curDsvRes = nullptr;
+            dsv->GetResource(&curDsvRes);
+            const bool matchesSceneDepth =
+                (curDsvRes != nullptr && curDsvRes == static_cast<ID3D11Resource*>(scene_depth_source.Get()));
+            if (curDsvRes) curDsvRes->Release();
+            if (matchesSceneDepth) {
+                s_scene_depth_dsv_ptr = dsv;
+            }
+            s_scene_depth_bound.store(matchesSceneDepth, std::memory_order_release);
+        }
+    }
 
     size_t index = 0;
     bool first_bind = false;
@@ -14175,19 +14214,11 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
 
     PerContextData* ctxData = getOrCreateContextData(context);
     if (ctxData) {
-        ctxData->omCalls.fetch_add(1, std::memory_order_relaxed);
-        if (in_edpe) {
-            ctxData->edpeOmCalls.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            ctxData->gameOmCalls.fetch_add(1, std::memory_order_relaxed);
-        }
+        incContextCounterRelaxed(ctxData->omCalls);
+        incContextCounterRelaxed(in_edpe ? ctxData->edpeOmCalls : ctxData->gameOmCalls);
         if (dsv) {
-            ctxData->nonNullDsvCalls.fetch_add(1, std::memory_order_relaxed);
-            if (in_edpe) {
-                ctxData->edpeNonNullDsvCalls.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                ctxData->gameNonNullDsvCalls.fetch_add(1, std::memory_order_relaxed);
-            }
+            incContextCounterRelaxed(ctxData->nonNullDsvCalls);
+            incContextCounterRelaxed(in_edpe ? ctxData->edpeNonNullDsvCalls : ctxData->gameNonNullDsvCalls);
         }
     }
 
@@ -14243,19 +14274,11 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
 
     PerContextData* ctxData = getOrCreateContextData(context);
     if (ctxData) {
-        ctxData->omUavCalls.fetch_add(1, std::memory_order_relaxed);
-        if (in_edpe) {
-            ctxData->edpeOmUavCalls.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            ctxData->gameOmUavCalls.fetch_add(1, std::memory_order_relaxed);
-        }
+        incContextCounterRelaxed(ctxData->omUavCalls);
+        incContextCounterRelaxed(in_edpe ? ctxData->edpeOmUavCalls : ctxData->gameOmUavCalls);
         if (dsv) {
-            ctxData->nonNullDsvCalls.fetch_add(1, std::memory_order_relaxed);
-            if (in_edpe) {
-                ctxData->edpeNonNullDsvCalls.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                ctxData->gameNonNullDsvCalls.fetch_add(1, std::memory_order_relaxed);
-            }
+            incContextCounterRelaxed(ctxData->nonNullDsvCalls);
+            incContextCounterRelaxed(in_edpe ? ctxData->edpeNonNullDsvCalls : ctxData->gameNonNullDsvCalls);
         }
     }
 
@@ -15525,6 +15548,8 @@ void ContextCensusAfterOverlay(IDXGISwapChain* swap_chain, UINT flags) {
             motion_depth.Reset();
             motion_depth_view.Reset();
             scene_depth_source.Reset();
+            s_scene_depth_dsv_ptr = nullptr;
+            s_scene_depth_bound.store(false, std::memory_order_release);
             armed_pair = camera_pair_target;
         }
     }
@@ -15823,6 +15848,8 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_has_motion_prev_depth = false;
         s_cached_hdr_rtv0 = nullptr;
         scene_depth_source.Reset();
+        s_scene_depth_dsv_ptr = nullptr;
+        s_scene_depth_bound.store(false, std::memory_order_release);
         scene_ldr_source.Reset();
         scene_ldr_frame = ~0ull;
         s_recent_scene_ldr_source.Reset();

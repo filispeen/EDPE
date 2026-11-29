@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -637,6 +638,7 @@ private:
     static constexpr size_t kMaxLeases = 4;
 
     std::mutex mutex_;
+    std::atomic<uint32_t> activeLeaseCount_{0};
     std::array<BounceLease, kMaxLeases> leases_{};
     uint64_t nextToken_ = 1;
 
@@ -644,6 +646,7 @@ private:
     uint64_t curSnapshotFrame_ = ~0ull;
     std::vector<InstancePose> curPoses_;
     std::vector<InstancePose> prevPoses_;
+    std::vector<InstancePose> scratchPoses_;
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> buffer_;

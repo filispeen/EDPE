@@ -52,10 +52,12 @@ void StationMotionTracker::shutdown() {
         lease.ramBuffer.clear();
         lease.ramBuffer.shrink_to_fit();
     }
+    activeLeaseCount_.store(0, std::memory_order_release);
     activePoolRes_ = nullptr;
     curSnapshotFrame_ = ~0ull;
     curPoses_.clear();
     prevPoses_.clear();
+    scratchPoses_.clear();
     srv_.Reset();
     buffer_.Reset();
     device_.Reset();
@@ -69,6 +71,7 @@ void StationMotionTracker::resetHistory() {
     std::lock_guard<std::mutex> lock(mutex_);
     prevPoses_.clear();
     curPoses_.clear();
+    scratchPoses_.clear();
     activePoolRes_ = nullptr;
     curSnapshotFrame_ = ~0ull;
     active_ = false;
@@ -118,6 +121,7 @@ void* StationMotionTracker::onMapDiscard(ID3D11Resource* resource,
     freeSlot->byteWidth = byteWidth;
     freeSlot->token = nextToken_++;
     freeSlot->active = true;
+    activeLeaseCount_.fetch_add(1, std::memory_order_release);
     return freeSlot->ramBuffer.data();
 }
 
@@ -126,6 +130,7 @@ bool StationMotionTracker::flushBeforeUnmap(ID3D11Resource* resource,
                                             uint64_t* outLeaseToken) {
     if (outLeaseToken) *outLeaseToken = 0;
     if (!resource || !context) return false;
+    if (activeLeaseCount_.load(std::memory_order_acquire) == 0) return false;
 
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& lease : leases_) {
@@ -147,18 +152,18 @@ void StationMotionTracker::extractAfterUnmap(uint64_t leaseToken, uint64_t frame
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& lease : leases_) {
         if (lease.active && lease.token == leaseToken) {
-            std::vector<InstancePose> extracted;
-            extractRigidInstancePoses(lease.ramBuffer.data(), lease.byteWidth, extracted);
+            scratchPoses_.clear();
+            extractRigidInstancePoses(lease.ramBuffer.data(), lease.byteWidth, scratchPoses_);
 
             // Track the largest active 336-byte pool written this frame; if the pool
             // pointer switches, reset previous history so two pools never cross-match.
-            if (curSnapshotFrame_ != frame || extracted.size() >= curPoses_.size()) {
+            if (curSnapshotFrame_ != frame || scratchPoses_.size() >= curPoses_.size()) {
                 if (activePoolRes_ != nullptr && activePoolRes_ != lease.resource) {
                     prevPoses_.clear();
                 }
                 activePoolRes_ = lease.resource;
                 curSnapshotFrame_ = frame;
-                curPoses_ = std::move(extracted);
+                curPoses_.swap(scratchPoses_);
             }
 
             lease.resource = nullptr;
@@ -166,6 +171,7 @@ void StationMotionTracker::extractAfterUnmap(uint64_t leaseToken, uint64_t frame
             lease.byteWidth = 0;
             lease.token = 0;
             lease.active = false;
+            activeLeaseCount_.fetch_sub(1, std::memory_order_release);
             return;
         }
     }

@@ -60,10 +60,18 @@ void SamplerBiasManager::registerSampler(
 
     std::lock_guard<std::mutex> lock(mutex_);
     const uint32_t n = count_.load(std::memory_order_relaxed);
-    for (uint32_t i = 0; i < n; ++i) {
-        if (entries_[i].origSampler == origSampler) {
-            if (entries_[i].device != device ||
-                std::memcmp(&entries_[i].origDesc, &origDesc, sizeof(D3D11_SAMPLER_DESC)) != 0) {
+    uint32_t slot = hashPtr(origSampler);
+    uint32_t insertSlot = kHashTableSize;
+    for (uint32_t probe = 0; probe < kHashTableSize; ++probe) {
+        ID3D11SamplerState* k = hashTable_[slot].key.load(std::memory_order_relaxed);
+        if (!k) {
+            insertSlot = slot;
+            break;
+        }
+        if (k == origSampler) {
+            const uint32_t i = hashTable_[slot].index.load(std::memory_order_relaxed);
+            if (i < n && (entries_[i].device != device ||
+                std::memcmp(&entries_[i].origDesc, &origDesc, sizeof(D3D11_SAMPLER_DESC)) != 0)) {
                 entries_[i].activeKey.store(0ull, std::memory_order_release);
                 entries_[i].activeSampler.store(nullptr, std::memory_order_release);
                 entries_[i].variants.clear();
@@ -72,9 +80,10 @@ void SamplerBiasManager::registerSampler(
             }
             return;
         }
+        slot = (slot + 1u) & kHashMask;
     }
 
-    if (n >= kMaxTrackedSamplers) return;
+    if (n >= kMaxTrackedSamplers || insertSlot >= kHashTableSize) return;
 
     Entry& e = entries_[n];
     e.origSampler = origSampler;
@@ -83,7 +92,8 @@ void SamplerBiasManager::registerSampler(
     e.activeKey.store(0ull, std::memory_order_relaxed);
     e.activeSampler.store(nullptr, std::memory_order_relaxed);
     e.variants.clear();
-    fastOrigPtrs_[n].store(origSampler, std::memory_order_relaxed);
+    hashTable_[insertSlot].index.store(n, std::memory_order_relaxed);
+    hashTable_[insertSlot].key.store(origSampler, std::memory_order_release);
     count_.store(n + 1, std::memory_order_release);
 }
 
@@ -202,22 +212,29 @@ bool SamplerBiasManager::remapSamplers(
         outSamplers[i] = s;
         if (!s) continue;
 
-        for (uint32_t j = 0; j < n; ++j) {
-            if (fastOrigPtrs_[j].load(std::memory_order_relaxed) != s) continue;
-
-            Entry& entry = entries_[j];
-            ID3D11SamplerState* biased = nullptr;
-            if (entry.activeKey.load(std::memory_order_acquire) == key) {
-                biased = entry.activeSampler.load(std::memory_order_acquire);
+        uint32_t slot = hashPtr(s);
+        for (uint32_t probe = 0; probe < kHashTableSize; ++probe) {
+            ID3D11SamplerState* k = hashTable_[slot].key.load(std::memory_order_acquire);
+            if (!k) break;
+            if (k == s) {
+                const uint32_t j = hashTable_[slot].index.load(std::memory_order_relaxed);
+                if (j < n) {
+                    Entry& entry = entries_[j];
+                    ID3D11SamplerState* biased = nullptr;
+                    if (entry.activeKey.load(std::memory_order_acquire) == key) {
+                        biased = entry.activeSampler.load(std::memory_order_acquire);
+                    }
+                    if (!biased) {
+                        biased = getOrCreateVariantLocked(j, q, forceAniso, nativeGuard);
+                    }
+                    if (biased && biased != s) {
+                        outSamplers[i] = biased;
+                        replaced = true;
+                    }
+                }
+                break;
             }
-            if (!biased) {
-                biased = getOrCreateVariantLocked(j, q, forceAniso, nativeGuard);
-            }
-            if (biased && biased != s) {
-                outSamplers[i] = biased;
-                replaced = true;
-            }
-            break;
+            slot = (slot + 1u) & kHashMask;
         }
     }
 
@@ -245,7 +262,10 @@ void SamplerBiasManager::resetForTests() {
         entries_[i].origSampler = nullptr;
         entries_[i].device = nullptr;
         entries_[i].origDesc = {};
-        fastOrigPtrs_[i].store(nullptr, std::memory_order_relaxed);
+    }
+    for (auto& h : hashTable_) {
+        h.key.store(nullptr, std::memory_order_relaxed);
+        h.index.store(kEmptySlot, std::memory_order_relaxed);
     }
     count_.store(0, std::memory_order_release);
     targetBiasQ_.store(0, std::memory_order_release);
