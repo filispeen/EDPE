@@ -409,16 +409,20 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                     if (!shipMatches) {
                         int2 scShip = clamp(int2(floor(shipPrevPx)), 0, maxCoord);
                         float shipTol = max(1e-5, 0.025 * depth);
-                        // Ring 1: 3x3 (-1..1)
-                        [unroll]
-                        for (int oy = -1; oy <= 1; ++oy) {
-                            [unroll]
-                            for (int ox = -1; ox <= 1; ++ox) {
-                                float pd = prevSceneDepth.Load(int3(clamp(scShip + int2(ox, oy), 0, maxCoord), 0));
-                                if (pd > 0.0 && pd <= 1.0 && isfinite(pd)) {
-                                    shipErr = min(shipErr, abs(pd - depth));
-                                }
-                            }
+                        // Ring 1: 3x3 (-1..1) via 4x GatherRed
+                        {
+                            float2 invDim = float2(1.0 / info.y, 1.0 / info.z);
+                            float2 gBase = float2(scShip);
+                            float4 g0 = prevSceneDepth.GatherRed(pointSampler, gBase * invDim);
+                            float4 g1 = prevSceneDepth.GatherRed(pointSampler, (gBase + float2(1.0, 0.0)) * invDim);
+                            float4 g2 = prevSceneDepth.GatherRed(pointSampler, (gBase + float2(0.0, 1.0)) * invDim);
+                            float4 g3 = prevSceneDepth.GatherRed(pointSampler, (gBase + float2(1.0, 1.0)) * invDim);
+                            float4 e0 = (g0 > 0.0) ? ((g0 <= 1.0) ? (isfinite(g0) ? abs(g0 - depth) : 1e30) : 1e30) : 1e30;
+                            float4 e1 = (g1 > 0.0) ? ((g1 <= 1.0) ? (isfinite(g1) ? abs(g1 - depth) : 1e30) : 1e30) : 1e30;
+                            float4 e2 = (g2 > 0.0) ? ((g2 <= 1.0) ? (isfinite(g2) ? abs(g2 - depth) : 1e30) : 1e30) : 1e30;
+                            float4 e3 = (g3 > 0.0) ? ((g3 <= 1.0) ? (isfinite(g3) ? abs(g3 - depth) : 1e30) : 1e30) : 1e30;
+                            float4 em = min(min(e0, e1), min(e2, e3));
+                            shipErr = min(shipErr, min(min(em.x, em.y), min(em.z, em.w)));
                         }
                         // Ring 2: 8 perimeter taps at radius 2
                         if (shipErr > shipTol) {
@@ -473,15 +477,19 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
             // behind moving foreground silhouettes and turns disoccluded background into mv=(0,0).
             if (!staticMatches && !wasOccludedByCloser && z < 1.5) {
                 float staticTol = max(1e-5, 0.0175 * depth);
-                [unroll]
-                for (int oy = -1; oy <= 1; ++oy) {
-                    [unroll]
-                    for (int ox = -1; ox <= 1; ++ox) {
-                        float pd = prevSceneDepth.Load(int3(clamp(sc + int2(ox, oy), 0, maxCoord), 0));
-                        if (pd > 0.0 && pd <= 1.0 && isfinite(pd)) {
-                            staticErr = min(staticErr, abs(pd - depth));
-                        }
-                    }
+                {
+                    float2 invDim = float2(1.0 / info.y, 1.0 / info.z);
+                    float2 gBase = float2(sc);
+                    float4 g0 = prevSceneDepth.GatherRed(pointSampler, gBase * invDim);
+                    float4 g1 = prevSceneDepth.GatherRed(pointSampler, (gBase + float2(1.0, 0.0)) * invDim);
+                    float4 g2 = prevSceneDepth.GatherRed(pointSampler, (gBase + float2(0.0, 1.0)) * invDim);
+                    float4 g3 = prevSceneDepth.GatherRed(pointSampler, (gBase + float2(1.0, 1.0)) * invDim);
+                    float4 e0 = (g0 > 0.0) ? ((g0 <= 1.0) ? (isfinite(g0) ? abs(g0 - depth) : 1e30) : 1e30) : 1e30;
+                    float4 e1 = (g1 > 0.0) ? ((g1 <= 1.0) ? (isfinite(g1) ? abs(g1 - depth) : 1e30) : 1e30) : 1e30;
+                    float4 e2 = (g2 > 0.0) ? ((g2 <= 1.0) ? (isfinite(g2) ? abs(g2 - depth) : 1e30) : 1e30) : 1e30;
+                    float4 e3 = (g3 > 0.0) ? ((g3 <= 1.0) ? (isfinite(g3) ? abs(g3 - depth) : 1e30) : 1e30) : 1e30;
+                    float4 em = min(min(e0, e1), min(e2, e3));
+                    staticErr = min(staticErr, min(min(em.x, em.y), min(em.z, em.w)));
                 }
                 // Inside close cockpit (z < 1.5m), also check +-2px cardinal neighbors to survive
                 // 1-2px cockpit jolt / head-sway at elevator start/stop without leaking world MVs.

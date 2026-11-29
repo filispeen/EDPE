@@ -70,21 +70,24 @@ cbuffer CompositeParams : register(b0) {
     float  _pad;
 };
 
-float4 loadWorldSharpened(int2 p) {
+groupshared float4 gsUiWorld[340];
+
+float4 loadWorldSharpenedLds(int2 p, int2 gtid) {
     if (sharpenStrength <= 1e-4) {
         return tWorld.Load(int3(p, 0));
     }
-    int2 hi = max(int2(outputSize) - int2(1, 1), int2(0, 0));
-    float4 center = tWorld.Load(int3(clamp(p, int2(0, 0), hi), 0));
-    float3 a = saturate(tWorld.Load(int3(clamp(p + int2(-1, -1), int2(0, 0), hi), 0)).rgb);
-    float3 b = saturate(tWorld.Load(int3(clamp(p + int2( 0, -1), int2(0, 0), hi), 0)).rgb);
-    float3 c = saturate(tWorld.Load(int3(clamp(p + int2( 1, -1), int2(0, 0), hi), 0)).rgb);
-    float3 d = saturate(tWorld.Load(int3(clamp(p + int2(-1,  0), int2(0, 0), hi), 0)).rgb);
-    float3 e = saturate(center.rgb);
-    float3 f = saturate(tWorld.Load(int3(clamp(p + int2( 1,  0), int2(0, 0), hi), 0)).rgb);
-    float3 g = saturate(tWorld.Load(int3(clamp(p + int2(-1,  1), int2(0, 0), hi), 0)).rgb);
-    float3 h = saturate(tWorld.Load(int3(clamp(p + int2( 0,  1), int2(0, 0), hi), 0)).rgb);
-    float3 k = saturate(tWorld.Load(int3(clamp(p + int2( 1,  1), int2(0, 0), hi), 0)).rgb);
+    int lx = gtid.x + 1;
+    int ly = gtid.y + 1;
+    float4 center = gsUiWorld[ly * 34 + lx];
+    float3 a = gsUiWorld[(ly - 1) * 34 + (lx - 1)].rgb;
+    float3 b = gsUiWorld[(ly - 1) * 34 +  lx     ].rgb;
+    float3 c = gsUiWorld[(ly - 1) * 34 + (lx + 1)].rgb;
+    float3 d = gsUiWorld[ ly      * 34 + (lx - 1)].rgb;
+    float3 e = center.rgb;
+    float3 f = gsUiWorld[ ly      * 34 + (lx + 1)].rgb;
+    float3 g = gsUiWorld[(ly + 1) * 34 + (lx - 1)].rgb;
+    float3 h = gsUiWorld[(ly + 1) * 34 +  lx     ].rgb;
+    float3 k = gsUiWorld[(ly + 1) * 34 + (lx + 1)].rgb;
 
     float3 mn = min(min(min(d, e), min(f, b)), h);
     float3 mn2 = min(min(a, c), min(g, k));
@@ -102,7 +105,19 @@ float4 loadWorldSharpened(int2 p) {
 }
 
 [numthreads(32, 8, 1)]
-void cs_main(uint3 id : SV_DispatchThreadID) {
+void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    if (sharpenStrength > 1e-4 && debugView == 0) {
+        int2 hi = max(int2(outputSize) - int2(1, 1), int2(0, 0));
+        int2 tileOrigin = int2(gid.x * 32u, gid.y * 8u) - int2(1, 1);
+        [unroll]
+        for (uint li = gi; li < 340u; li += 256u) {
+            int2 lp = clamp(tileOrigin + int2(li % 34u, li / 34u), int2(0, 0), hi);
+            float4 s = tWorld.Load(int3(lp, 0));
+            gsUiWorld[li] = float4(saturate(s.rgb), s.a);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     if (id.x >= outputSize.x || id.y >= outputSize.y) return;
     int3 p = int3(id.xy, 0);
 
@@ -119,7 +134,7 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     // Якщо піксель не містить ні емісійного UI, ні напівпрозорої підкладки (transmittance == 1),
     // повертаємо піксель 3D-світу (плюс дельта шолома, якщо активна) без читання tUi:
     if (debugView == 0 && all(hdrUi.rgb <= 1e-5) && transmittance >= 0.999 && all(mult >= 0.999)) {
-        float4 worldOnly = loadWorldSharpened(p.xy);
+        float4 worldOnly = loadWorldSharpenedLds(p.xy, int2(gtid.xy));
         if (hasVisorDelta != 0) {
             worldOnly.rgb = saturate(worldOnly.rgb + visorDelta);
         }
@@ -149,23 +164,35 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
         return;
     }
 
-    float4 world = loadWorldSharpened(p.xy);
+    float4 world = loadWorldSharpenedLds(p.xy, int2(gtid.xy));
     float3 cleanMult = all(mult >= 0.999) ? float3(1.0, 1.0, 1.0) : mult;
     float3 atten = transmittance * cleanMult;
     float  minAtten = min(atten.r, min(atten.g, atten.b));
+    float  backdropWeight = (minAtten < 0.999) ? saturate((1.0 - minAtten) * 4.0) : 0.0;
 
-    float3 attenWorld = all(atten >= 0.999)
-        ? world.rgb
-        : pow(max(pow(max(world.rgb, 0.0), g) * atten, 0.0), 1.0 / g);
-    float backdropWeight = (minAtten < 0.999) ? saturate((1.0 - minAtten) * 4.0) : 0.0;
-    float3 worldAndBackdrop = attenWorld;
-    if (backdropWeight > 1e-4) {
-        float3 backdropPos = max(attenWorld, 0.0);
-        float3 backdropBase = (abs(effBgGamma - 1.0) > 1e-4)
-            ? pow(backdropPos, max(effBgGamma, 0.1))
-            : backdropPos;
-        float3 backdropTuned = backdropBase * effBgBrightness;
-        worldAndBackdrop = lerp(attenWorld, backdropTuned, backdropWeight);
+    float3 worldAndBackdropLin;
+    if (abs(g - 2.2) <= 1e-4 && abs(effBgGamma - 1.0) <= 1e-4) {
+        float3 attenWorldLin = pow(max(world.rgb, 0.0), 2.2) * atten;
+        if (backdropWeight > 1e-4 && abs(effBgBrightness - 1.0) > 1e-4) {
+            float bgScale = lerp(1.0, effBgBrightness, backdropWeight);
+            worldAndBackdropLin = attenWorldLin * pow(max(bgScale, 0.0), 2.2);
+        } else {
+            worldAndBackdropLin = attenWorldLin;
+        }
+    } else {
+        float3 attenWorld = all(atten >= 0.999)
+            ? world.rgb
+            : pow(max(pow(max(world.rgb, 0.0), g) * atten, 0.0), 1.0 / g);
+        float3 worldAndBackdrop = attenWorld;
+        if (backdropWeight > 1e-4) {
+            float3 backdropPos = max(attenWorld, 0.0);
+            float3 backdropBase = (abs(effBgGamma - 1.0) > 1e-4)
+                ? pow(backdropPos, max(effBgGamma, 0.1))
+                : backdropPos;
+            float3 backdropTuned = backdropBase * effBgBrightness;
+            worldAndBackdrop = lerp(attenWorld, backdropTuned, backdropWeight);
+        }
+        worldAndBackdropLin = pow(max(worldAndBackdrop, 0.0), 2.2);
     }
 
     float3 uiLin = pow(max(uiPart, 0.0), 2.2);
@@ -178,7 +205,6 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
         float  toeMix      = 1.0 - smoothstep(0.15, 0.32, uiRawPeak);
         uiLin = lerp(uiLin, uiChromaLin, toeMix);
     }
-    float3 worldAndBackdropLin = pow(max(worldAndBackdrop, 0.0), 2.2);
     float3 sumLin = uiLin + worldAndBackdropLin;
     float  sumPeak = max(sumLin.r, max(sumLin.g, sumLin.b));
     if (sumPeak > 1.0) {
@@ -302,19 +328,31 @@ float4 ps_main(VSOut pin) : SV_Target {
     float3 cleanMult = all(mult >= 0.999) ? float3(1.0, 1.0, 1.0) : mult;
     float3 atten = transmittance * cleanMult;
     float  minAtten = min(atten.r, min(atten.g, atten.b));
+    float  backdropWeight = (minAtten < 0.999) ? saturate((1.0 - minAtten) * 4.0) : 0.0;
 
-    float3 attenWorld = all(atten >= 0.999)
-        ? world.rgb
-        : pow(max(pow(max(world.rgb, 0.0), g) * atten, 0.0), 1.0 / g);
-    float backdropWeight = (minAtten < 0.999) ? saturate((1.0 - minAtten) * 4.0) : 0.0;
-    float3 worldAndBackdrop = attenWorld;
-    if (backdropWeight > 1e-4) {
-        float3 backdropPos = max(attenWorld, 0.0);
-        float3 backdropBase = (abs(effBgGamma - 1.0) > 1e-4)
-            ? pow(backdropPos, max(effBgGamma, 0.1))
-            : backdropPos;
-        float3 backdropTuned = backdropBase * effBgBrightness;
-        worldAndBackdrop = lerp(attenWorld, backdropTuned, backdropWeight);
+    float3 worldAndBackdropLin;
+    if (abs(g - 2.2) <= 1e-4 && abs(effBgGamma - 1.0) <= 1e-4) {
+        float3 attenWorldLin = pow(max(world.rgb, 0.0), 2.2) * atten;
+        if (backdropWeight > 1e-4 && abs(effBgBrightness - 1.0) > 1e-4) {
+            float bgScale = lerp(1.0, effBgBrightness, backdropWeight);
+            worldAndBackdropLin = attenWorldLin * pow(max(bgScale, 0.0), 2.2);
+        } else {
+            worldAndBackdropLin = attenWorldLin;
+        }
+    } else {
+        float3 attenWorld = all(atten >= 0.999)
+            ? world.rgb
+            : pow(max(pow(max(world.rgb, 0.0), g) * atten, 0.0), 1.0 / g);
+        float3 worldAndBackdrop = attenWorld;
+        if (backdropWeight > 1e-4) {
+            float3 backdropPos = max(attenWorld, 0.0);
+            float3 backdropBase = (abs(effBgGamma - 1.0) > 1e-4)
+                ? pow(backdropPos, max(effBgGamma, 0.1))
+                : backdropPos;
+            float3 backdropTuned = backdropBase * effBgBrightness;
+            worldAndBackdrop = lerp(attenWorld, backdropTuned, backdropWeight);
+        }
+        worldAndBackdropLin = pow(max(worldAndBackdrop, 0.0), 2.2);
     }
 
     float3 uiLin = pow(max(uiPart, 0.0), 2.2);
@@ -327,7 +365,6 @@ float4 ps_main(VSOut pin) : SV_Target {
         float  toeMix      = 1.0 - smoothstep(0.15, 0.32, uiRawPeak);
         uiLin = lerp(uiLin, uiChromaLin, toeMix);
     }
-    float3 worldAndBackdropLin = pow(max(worldAndBackdrop, 0.0), 2.2);
     float3 sumLin = uiLin + worldAndBackdropLin;
     float  sumPeak = max(sumLin.r, max(sumLin.g, sumLin.b));
     if (sumPeak > 1.0) {

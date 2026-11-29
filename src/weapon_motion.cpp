@@ -1,4 +1,5 @@
 #include "weapon_motion.h"
+#include <cstring>
 #include "weapon_motion_shader.h"
 #include "renderdoc_support.h"
 #include "shader_probe.h"
@@ -82,8 +83,9 @@ bool WeaponMotionTracker::initialize(ID3D11Device* device) {
 
     D3D11_BUFFER_DESC cbDesc{};
     cbDesc.ByteWidth = 8 * sizeof(float);
-    cbDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbDesc.Usage = D3D11_USAGE_DYNAMIC;
     cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &constants_))) {
         shutdown();
         return false;
@@ -510,7 +512,13 @@ bool WeaponMotionTracker::resolve(ID3D11DeviceContext* context,
         viewmodelJittered ? 1.0f : 0.0f,
         (sceneDepthSrv != nullptr) ? 1.0f : 0.0f
     };
-    context->UpdateSubresource(constants_.Get(), 0, nullptr, cb, 0, 0);
+    {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
+            std::memcpy(mapped.pData, cb, sizeof(cb));
+            context->Unmap(constants_.Get(), 0);
+        }
+    }
 
     ID3D11RenderTargetView* rtv = motionRtv_.Get();
     const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};

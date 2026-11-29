@@ -270,8 +270,9 @@ bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
     auto makeCb = [&](UINT byteWidth, Microsoft::WRL::ComPtr<ID3D11Buffer>& outBuf) {
         D3D11_BUFFER_DESC bd{};
         bd.ByteWidth = byteWidth;
-        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.Usage = D3D11_USAGE_DYNAMIC;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         return SUCCEEDED(device->CreateBuffer(&bd, nullptr, &outBuf));
     };
 
@@ -723,7 +724,13 @@ bool TaaPass::render(ID3D11DeviceContext* context,
         if (hasRelCamZ) pFlags |= 32u;
         pcb.flags[0] = pFlags;
 
-        context->UpdateSubresource(prepassCb_.Get(), 0, nullptr, &pcb, 0, 0);
+        {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (SUCCEEDED(context->Map(prepassCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
+                std::memcpy(m.pData, &pcb, sizeof(pcb));
+                context->Unmap(prepassCb_.Get(), 0);
+            }
+        }
 
         ID3D11Buffer* cb = prepassCb_.Get();
         ID3D11SamplerState* smp = pointSampler_.Get();
@@ -765,7 +772,13 @@ bool TaaPass::render(ID3D11DeviceContext* context,
         dcb.patchRes[2] = jitterX;
         dcb.patchRes[3] = jitterY;
         dcb.flags[0] = effectiveHdr ? 1.0f : 0.0f;
-        context->UpdateSubresource(patchDivCb_.Get(), 0, nullptr, &dcb, 0, 0);
+        {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (SUCCEEDED(context->Map(patchDivCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
+                std::memcpy(m.pData, &dcb, sizeof(dcb));
+                context->Unmap(patchDivCb_.Get(), 0);
+            }
+        }
 
         ID3D11Buffer* cb = patchDivCb_.Get();
         ID3D11SamplerState* smp = linearSampler_.Get();
@@ -817,7 +830,13 @@ bool TaaPass::render(ID3D11DeviceContext* context,
         rcb.extraParams[1] = (!performReset && hasPrevPrepass_) ? 1.0f : 0.0f;
         rcb.extraParams[2] = runPatchDiv ? 1.0f : 0.0f;
 
-        context->UpdateSubresource(resolveCb_.Get(), 0, nullptr, &rcb, 0, 0);
+        {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (SUCCEEDED(context->Map(resolveCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
+                std::memcpy(m.pData, &rcb, sizeof(rcb));
+                context->Unmap(resolveCb_.Get(), 0);
+            }
+        }
 
         ID3D11Buffer* cb = resolveCb_.Get();
         ID3D11SamplerState* smps[2] = { linearSampler_.Get(), pointSampler_.Get() };
@@ -895,7 +914,13 @@ bool TaaPass::render(ID3D11DeviceContext* context,
         rcasCb.resolution[1] = static_cast<float>(height);
         rcasCb.sharpness = rcasSharpness;
         rcasCb.effectiveHdr = effectiveHdr ? 1.0f : 0.0f;
-        context->UpdateSubresource(postRcasCb_.Get(), 0, nullptr, &rcasCb, 0, 0);
+        {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (SUCCEEDED(context->Map(postRcasCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
+                std::memcpy(m.pData, &rcasCb, sizeof(rcasCb));
+                context->Unmap(postRcasCb_.Get(), 0);
+            }
+        }
 
         ID3D11Buffer* cb = postRcasCb_.Get();
         ID3D11ShaderResourceView* srvs[2] = {
@@ -930,7 +955,13 @@ bool TaaPass::render(ID3D11DeviceContext* context,
             bcb.outputRes[2] = 1.0f / static_cast<float>(width);
             bcb.outputRes[3] = 1.0f / static_cast<float>(height);
             bcb.debugInfo[0] = static_cast<uint32_t>(debugView);
-            context->UpdateSubresource(blitCb_.Get(), 0, nullptr, &bcb, 0, 0);
+            {
+                D3D11_MAPPED_SUBRESOURCE m{};
+                if (SUCCEEDED(context->Map(blitCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
+                    std::memcpy(m.pData, &bcb, sizeof(bcb));
+                    context->Unmap(blitCb_.Get(), 0);
+                }
+            }
 
             ID3D11Buffer* cb = blitCb_.Get();
             ID3D11SamplerState* smp = pointSampler_.Get();
@@ -971,7 +1002,13 @@ bool TaaPass::render(ID3D11DeviceContext* context,
         bcb.debugInfo[0] = static_cast<uint32_t>(debugView);
         bcb.rcasParams[0] = (debugView == 0) ? rcasSharpness : 0.0f;
         bcb.rcasParams[1] = effectiveHdr ? 1.0f : 0.0f;
-        context->UpdateSubresource(blitCb_.Get(), 0, nullptr, &bcb, 0, 0);
+        {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (SUCCEEDED(context->Map(blitCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
+                std::memcpy(m.pData, &bcb, sizeof(bcb));
+                context->Unmap(blitCb_.Get(), 0);
+            }
+        }
 
         const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
         context->RSSetViewports(1, &vp);
@@ -1074,7 +1111,13 @@ bool TaaPass::renderBasic(ID3D11DeviceContext* context,
     bcb.params[1] = jitterY;
     bcb.params[2] = performReset ? 1.0f : 0.0f;
     bcb.params[3] = motionVectorsSrv ? 1.0f : 0.0f;
-    context->UpdateSubresource(basicResolveCb_.Get(), 0, nullptr, &bcb, 0, 0);
+    {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(context->Map(basicResolveCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
+            std::memcpy(m.pData, &bcb, sizeof(bcb));
+            context->Unmap(basicResolveCb_.Get(), 0);
+        }
+    }
 
     ID3D11Buffer* cb = basicResolveCb_.Get();
     ID3D11SamplerState* smp = linearSampler_.Get();
@@ -1115,7 +1158,13 @@ bool TaaPass::renderBasic(ID3D11DeviceContext* context,
         blitCb.debugInfo[0] = 0u;
         blitCb.rcasParams[0] = 0.0f;
         blitCb.rcasParams[1] = 0.0f;
-        context->UpdateSubresource(blitCb_.Get(), 0, nullptr, &blitCb, 0, 0);
+        {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(context->Map(blitCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
+            std::memcpy(m.pData, &blitCb, sizeof(blitCb));
+            context->Unmap(blitCb_.Get(), 0);
+        }
+    }
 
         const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
         context->RSSetViewports(1, &vp);

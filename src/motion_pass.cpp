@@ -1,4 +1,5 @@
 #include "motion_pass.h"
+#include <cstring>
 #include "motion_shader.h"
 #include "renderdoc_support.h"
 #include "log.h"
@@ -112,8 +113,9 @@ bool MotionPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) 
 
     D3D11_BUFFER_DESC desc{};
     desc.ByteWidth = 36 * sizeof(float);
-    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.Usage = D3D11_USAGE_DYNAMIC;
     desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(device->CreateBuffer(&desc, nullptr, &constants_))) return false;
     device_ = device;
     wchar_t initMsg[160]{};
@@ -533,7 +535,13 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     }
 
     patched[31] = static_cast<float>(flags);
-    context_->UpdateSubresource(constants_.Get(), 0, nullptr, patched, 0, 0);
+    {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
+            std::memcpy(mapped.pData, patched, sizeof(patched));
+            context_->Unmap(constants_.Get(), 0);
+        }
+    }
 
     if (now && !ensureGpuComputeShader()) {
         return false;

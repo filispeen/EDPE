@@ -2666,9 +2666,9 @@ void ensureHudSharedUtilityStates(ID3D11Device* device) {
     if (!s_hud_hdr_merge_vs || !s_hud_hdr_merge_ps) {
         Microsoft::WRL::ComPtr<ID3DBlob> vsBlob, psBlob;
         if (SUCCEEDED(D3DCompile(kHudHdrMergeShader, sizeof(kHudHdrMergeShader) - 1, nullptr, nullptr,
-                nullptr, "vs_main", "vs_5_0", 0, 0, &vsBlob, nullptr)) &&
+                nullptr, "vs_main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vsBlob, nullptr)) &&
             SUCCEEDED(D3DCompile(kHudHdrMergeShader, sizeof(kHudHdrMergeShader) - 1, nullptr, nullptr,
-                nullptr, "ps_main", "ps_5_0", 0, 0, &psBlob, nullptr))) {
+                nullptr, "ps_main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psBlob, nullptr))) {
             device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &s_hud_hdr_merge_vs);
             device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &s_hud_hdr_merge_ps);
         }
@@ -2813,7 +2813,7 @@ void ensureHudMaskResources(ID3D11Device* device, UINT width, UINT height) {
     if (!s_hud_depth_seed_ps) {
         Microsoft::WRL::ComPtr<ID3DBlob> depthPsBlob;
         if (SUCCEEDED(D3DCompile(kHudDepthStencilSeedShader, sizeof(kHudDepthStencilSeedShader) - 1, nullptr, nullptr,
-                nullptr, "ps_depth", "ps_5_0", 0, 0, &depthPsBlob, nullptr))) {
+                nullptr, "ps_depth", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &depthPsBlob, nullptr))) {
             device->CreatePixelShader(depthPsBlob->GetBufferPointer(), depthPsBlob->GetBufferSize(), nullptr, &s_hud_depth_seed_ps);
         }
         static constexpr const char* kStencilEntries[8] = {
@@ -2822,7 +2822,7 @@ void ensureHudMaskResources(ID3D11Device* device, UINT width, UINT height) {
         for (int i = 0; i < 8; ++i) {
             Microsoft::WRL::ComPtr<ID3DBlob> sBlob;
             if (SUCCEEDED(D3DCompile(kHudDepthStencilSeedShader, sizeof(kHudDepthStencilSeedShader) - 1, nullptr, nullptr,
-                    nullptr, kStencilEntries[i], "ps_5_0", 0, 0, &sBlob, nullptr))) {
+                    nullptr, kStencilEntries[i], "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &sBlob, nullptr))) {
                 device->CreatePixelShader(sBlob->GetBufferPointer(), sBlob->GetBufferSize(), nullptr, &s_hud_stencil_seed_ps[i]);
             }
         }
@@ -4490,7 +4490,7 @@ bool ensureComputeShaderAndCb(ID3D11Device* device,
         Microsoft::WRL::ComPtr<ID3DBlob> csBlob;
         Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
         const HRESULT hrC = D3DCompile(hlsl, hlslLen, nullptr, nullptr, nullptr, "cs_main",
-                                       "cs_5_0", 0, 0, &csBlob, &errBlob);
+                                       "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &csBlob, &errBlob);
         if (FAILED(hrC) || !csBlob ||
             FAILED(device->CreateComputeShader(csBlob->GetBufferPointer(), csBlob->GetBufferSize(),
                                                nullptr, &cs))) {

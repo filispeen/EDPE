@@ -1,4 +1,5 @@
 #include "residual_flow_pass.h"
+#include <cstring>
 #include "residual_flow_shader.h"
 #include "renderdoc_support.h"
 #include "log.h"
@@ -108,8 +109,9 @@ bool ResidualFlowPass::initialize(ID3D11Device* device) {
 
     D3D11_BUFFER_DESC cbDesc{};
     cbDesc.ByteWidth = 16u * sizeof(float); // 4 x float4 (covers all 5 shaders)
-    cbDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbDesc.Usage = D3D11_USAGE_DYNAMIC;
     cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &cb_))) {
         shutdown();
         return false;
@@ -262,6 +264,14 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
     const float jDeltaX = prevJitterPxX - jitterPxX;
     const float jDeltaY = prevJitterPxY - jitterPxY;
 
+    auto uploadCb = [&](const float (&data)[16]) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
+            std::memcpy(mapped.pData, data, sizeof(data));
+            context->Unmap(cb_.Get(), 0);
+        }
+    };
+
     // Pass 0: Quarter-res pyramid (4x4 render pixels -> LumaQ)
     {
         const float cbData[16] = {
@@ -270,7 +280,7 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
             motionClassSrv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f,
             0.0f, 0.0f, 0.0f, 0.0f
         };
-        context->UpdateSubresource(cb_.Get(), 0, nullptr, cbData, 0, 0);
+        uploadCb(cbData);
         ID3D11ShaderResourceView* srvs[3] = {currColorSrv, currDepthSrv, motionClassSrv};
         ID3D11UnorderedAccessView* uavs[1] = {lumaQUav_[curSlot_].Get()};
         context->CSSetShader(pyr0Cs_.Get(), nullptr, 0);
@@ -290,7 +300,7 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
             0.0f, 0.0f, 0.0f, 0.0f,
             0.0f, 0.0f, 0.0f, 0.0f
         };
-        context->UpdateSubresource(cb_.Get(), 0, nullptr, cbData, 0, 0);
+        uploadCb(cbData);
         ID3D11ShaderResourceView* srvs[1] = {lumaQSrv_[curSlot_].Get()};
         ID3D11UnorderedAccessView* uavs[1] = {lumaEUav_[curSlot_].Get()};
         context->CSSetShader(pyr1Cs_.Get(), nullptr, 0);
@@ -310,7 +320,7 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
             0.0f, 0.0f, jDeltaX, jDeltaY,
             usePrev ? 1.0f : 0.0f, reset ? 1.0f : 0.0f, 0.0f, 0.0f
         };
-        context->UpdateSubresource(cb_.Get(), 0, nullptr, cbData, 0, 0);
+        uploadCb(cbData);
         ID3D11ShaderResourceView* srvs[3] = {lumaESrv_[curSlot_].Get(), lumaESrv_[prevSlot].Get(), baseMotionSrv};
         ID3D11UnorderedAccessView* uavs[1] = {coarseUav_.Get()};
         context->CSSetShader(coarseCs_.Get(), nullptr, 0);
@@ -331,7 +341,7 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
             eW, eH, jDeltaX, jDeltaY,
             usePrev ? 1.0f : 0.0f, reset ? 1.0f : 0.0f, 0.0f, 0.0f
         };
-        context->UpdateSubresource(cb_.Get(), 0, nullptr, cbData, 0, 0);
+        uploadCb(cbData);
         ID3D11ShaderResourceView* srvs[4] = {
             lumaQSrv_[curSlot_].Get(), lumaQSrv_[prevSlot].Get(), baseMotionSrv, coarseSrv_.Get()
         };
@@ -354,7 +364,7 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
             usePrev ? 1.0f : 0.0f, reset ? 1.0f : 0.0f, motionClassSrv ? 1.0f : 0.0f, 0.0f,
             0.0f, 0.0f, 0.0f, 0.0f
         };
-        context->UpdateSubresource(cb_.Get(), 0, nullptr, cbData, 0, 0);
+        uploadCb(cbData);
         ID3D11ShaderResourceView* srvs[4] = {
             baseMotionSrv, currDepthSrv, motionClassSrv, usePrev ? refineSrv_.Get() : nullptr
         };

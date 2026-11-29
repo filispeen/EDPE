@@ -1,4 +1,5 @@
 #include "fg_ui_pack_pass.h"
+#include <cstring>
 
 #include "renderdoc_support.h"
 
@@ -141,8 +142,9 @@ bool FgUiPackPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context
 
     D3D11_BUFFER_DESC cbDesc{};
     cbDesc.ByteWidth = sizeof(PackParams);
-    cbDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbDesc.Usage = D3D11_USAGE_DYNAMIC;
     cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &constants_))) {
         return false;
     }
@@ -238,7 +240,13 @@ bool FgUiPackPass::pack(ID3D11ShaderResourceView* hdrUiSrv,
     context_->SwapDeviceContextState(state_.Get(), &priorState);
     {
         ScopedRenderDocEvent rdocEvent(context_.Get(), L"EDPE: FgUiPack");
-        context_->UpdateSubresource(constants_.Get(), 0, nullptr, &params, 0, 0);
+        {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
+                std::memcpy(mapped.pData, &params, sizeof(params));
+                context_->Unmap(constants_.Get(), 0);
+            }
+        }
         ID3D11Buffer* cbs[] = {constants_.Get()};
         ID3D11ShaderResourceView* srvs[] = {ldrUiSrv, multUiSrv, hdrUiSrv, nullptr};
         ID3D11UnorderedAccessView* bfUav[] = {blackFloorUav_.Get()};

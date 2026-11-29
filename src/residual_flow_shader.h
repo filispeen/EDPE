@@ -189,36 +189,33 @@ SamplerState g_LinearClamp : register(s0);
 
 float evalSadE(int2 ep, int2 eMax, float2 baseMv, float2 deltaRenderPx,
                float currY[9], float currD[9]) {
-    static const int2 kOff[9] = {
-        int2(-1, -1), int2(0, -1), int2(1, -1),
-        int2(-1,  0), int2(0,  0), int2(1,  0),
-        int2(-1,  1), int2(0,  1), int2(1,  1)
+    static const int kIdx[5] = { 1, 3, 4, 5, 7 };
+    static const int2 kOff[5] = {
+        int2( 0, -1), int2(-1,  0), int2( 0,  0), int2( 1,  0), int2( 0,  1)
     };
-    static const float kW[9] = {
-        0.25f, 0.50f, 0.25f,
-        0.50f, 1.00f, 0.50f,
-        0.25f, 0.50f, 0.25f
+    static const float kW[5] = {
+        0.50f, 0.50f, 1.00f, 0.50f, 0.50f
     };
 
-    float2 jDelta = extraRes.zw;
+    float2 shiftPx = baseMv + deltaRenderPx + extraRes.zw;
+    float2 invScale = 0.125f * gridRes.zw;
     float sad = 0.0f;
     [unroll]
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 5; ++i) {
+        int ci = kIdx[i];
         int2 tep = clamp(ep + kOff[i], int2(0, 0), eMax);
-        float2 currCenterPx = float2(tep) * 8.0f + 4.0f;
-        float2 prevPx = currCenterPx + baseMv + deltaRenderPx + jDelta;
-        float2 prevUv = prevPx * 0.125f * gridRes.zw;
+        float2 prevUv = (float2(tep) * 8.0f + 4.0f + shiftPx) * invScale;
         float pSad = 0.25f;
         if (!any(prevUv < 0.0f) && !any(prevUv > 1.0f)) {
             float4 prevSample = g_PrevLumaE.SampleLevel(g_LinearClamp, prevUv, 0.0f);
-            pSad = abs(currY[i] - prevSample.x);
-            if (currD[i] > 1e-6f && prevSample.z <= 1e-6f) {
+            pSad = abs(currY[ci] - prevSample.x);
+            if (currD[ci] > 1e-6f && prevSample.z <= 1e-6f) {
                 pSad += 0.15f;
             }
         }
         sad += kW[i] * pSad;
     }
-    return sad * 0.25f; // sum(kW) == 4.0
+    return sad * (1.0f / 3.0f); // sum(kW) == 3.0
 }
 
 [numthreads(8, 8, 1)]
