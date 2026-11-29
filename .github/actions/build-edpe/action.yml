@@ -22,74 +22,47 @@ runs:
       with:
         arch: x64
 
-    - name: Cache NVIDIA DLSS SDK
-      id: cache-dlss
+    - name: Cache External SDKs
+      id: cache-sdks
       uses: actions/cache@v4
       with:
-        path: external/DLSS
-        key: dlss-sdk-${{ runner.os }}-v310.9.16
-
-    - name: Clone NVIDIA DLSS SDK
-      if: steps.cache-dlss.outputs.cache-hit != 'true'
-      shell: pwsh
-      run: |
-        Remove-Item -Recurse -Force external/DLSS -ErrorAction SilentlyContinue
-        Write-Host "Cloning official NVIDIA DLSS SDK v310.9.16 (sparse)..."
-        git clone --depth 1 --branch v310.9.16 --filter=blob:none --sparse https://github.com/NVIDIA/DLSS.git external/DLSS
-        Push-Location external/DLSS
-        git sparse-checkout set include lib/Windows_x86_64
-        Pop-Location
-        Remove-Item -Recurse -Force external/DLSS/.git
-
-    - name: Cache FidelityFX DX11 SDK
-      id: cache-ffx
-      uses: actions/cache@v4
-      with:
-        path: external/ffx-dx11
-        key: ffx-sdk-${{ runner.os }}-${{ hashFiles('tools/fetch_ffx_dx11.py') }}
+        path: |
+          external/DLSS
+          external/ffx-dx11
+          external/ffx-sdk
+          external/streamline
+        key: edpe-sdks-${{ runner.os }}-dlss-v310.9.16-ffxfg-v2.4.0-sl-v2.14.16-bin-v2-${{ hashFiles('tools/fetch_ffx_dx11.py') }}
         restore-keys: |
-          ffx-sdk-${{ runner.os }}-
+          edpe-sdks-${{ runner.os }}-
 
-    - name: Fetch FidelityFX DX11 SDK
-      if: steps.cache-ffx.outputs.cache-hit != 'true'
+    - name: Fetch Missing External SDKs
+      if: steps.cache-sdks.outputs.cache-hit != 'true'
       shell: pwsh
       run: |
-        python tools/fetch_ffx_dx11.py
+        if (-not (Test-Path "external/DLSS/include/nvsdk_ngx.h")) {
+          Remove-Item -Recurse -Force external/DLSS -ErrorAction SilentlyContinue
+          Write-Host "Cloning official NVIDIA DLSS SDK v310.9.16 (sparse)..."
+          git clone --depth 1 --branch v310.9.16 --filter=blob:none --sparse https://github.com/NVIDIA/DLSS.git external/DLSS
+          Push-Location external/DLSS
+          git sparse-checkout set include lib/Windows_x86_64
+          Pop-Location
+          Remove-Item -Recurse -Force external/DLSS/.git
+        }
 
-    - name: Cache FidelityFX FG SDK
-      id: cache-ffx-fg
-      uses: actions/cache@v4
-      with:
-        path: external/ffx-sdk
-        key: ffx-fg-sdk-${{ runner.os }}-v2.4.0
-        restore-keys: |
-          ffx-fg-sdk-${{ runner.os }}-
+        if (-not (Test-Path "external/ffx-dx11/include/FidelityFX/host/ffx_fsr3upscaler.h")) {
+          python tools/fetch_ffx_dx11.py
+        }
 
-    - name: Clone FidelityFX FG SDK
-      if: steps.cache-ffx-fg.outputs.cache-hit != 'true'
-      shell: pwsh
-      run: |
         if (-not (Test-Path "external/ffx-sdk/Kits/FidelityFX/framegeneration/include/ffx_framegeneration.h")) {
+          Remove-Item -Recurse -Force external/ffx-sdk -ErrorAction SilentlyContinue
           Write-Host "Cloning official AMD FidelityFX SDK v2.4.0 (sparse)..."
           git clone --depth 1 --branch v2.4.0 --filter=blob:none --sparse https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git external/ffx-sdk
           Push-Location external/ffx-sdk
           git sparse-checkout set Kits/FidelityFX/api Kits/FidelityFX/framegeneration Kits/FidelityFX/signedbin LICENSE.txt
           Pop-Location
           Remove-Item -Recurse -Force external/ffx-sdk/.git
-        } else {
-          Write-Host "FidelityFX FG SDK found in cache."
         }
 
-    - name: Cache NVIDIA Streamline SDK
-      id: cache-streamline
-      uses: actions/cache@v4
-      with:
-        path: external/streamline
-        key: streamline-sdk-${{ runner.os }}-v2.14.16-bin-v2
-
-    - name: Fetch NVIDIA Streamline SDK
-      shell: pwsh
-      run: |
         if (-not (Test-Path "external/streamline/include/sl_dlss_g.h") -or -not (Test-Path "external/streamline/bin/x64/sl.interposer.dll")) {
           Write-Host "Downloading official NVIDIA Streamline SDK v2.14.16..."
           $tmpZip = Join-Path $env:RUNNER_TEMP "streamline-sdk-v2.14.16.zip"
@@ -109,25 +82,17 @@ runs:
           }
           Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
           Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
-        } else {
-          Write-Host "NVIDIA Streamline SDK found in cache."
         }
 
     - name: Set up sccache
       uses: hendrikmuhs/ccache-action@v1
       with:
         variant: sccache
-        key: ${{ runner.os }}-sccache-${{ github.ref_name }}
+        key: ${{ runner.os }}-${{ github.ref_name }}
         restore-keys: |
-          sccache-${{ runner.os }}-sccache-${{ github.event.repository.default_branch }}-
-          sccache-${{ runner.os }}-sccache-
+          sccache-${{ runner.os }}-${{ github.event.repository.default_branch }}-
+          sccache-${{ runner.os }}-
         max-size: 2G
-
-    - name: Bake Loading Screen Character Mesh
-      if: hashFiles('src/assets/loading_character.fbx') != ''
-      shell: pwsh
-      run: |
-        python tools/bake_loading_mesh.py --input src/assets/loading_character.fbx --output src/assets/loading_dancer.bin
 
     - name: Configure CMake
       shell: pwsh
@@ -151,4 +116,4 @@ runs:
       if: inputs.run-tests == 'true'
       shell: pwsh
       run: |
-        ctest --test-dir build --verbose --output-on-failure
+        ctest --test-dir build --parallel --output-on-failure
