@@ -15,6 +15,8 @@ inline constexpr char kRFlowPyr0Shader[] = R"(
 static const uint kClassSky           = 0u;
 static const uint kClassCockpitStatic = 2u;
 static const uint kClassWeapon        = 4u;
+static const uint kClassCelestial     = 5u;
+static const uint kClassOffscreenFG   = 6u;
 static const uint kClassReset         = 7u;
 
 cbuffer RFlowPyr0CB : register(b0) {
@@ -27,7 +29,8 @@ Texture2D<float4> g_CurrColor   : register(t0);
 Texture2D<float>  g_CurrDepth   : register(t1);
 Texture2D<uint>   g_MotionClass : register(t2);
 
-RWTexture2D<float4> g_OutLumaQ  : register(u0); // x: meanY, y: maxY-minY, z: repDepth, w: eligible (0/1)
+RWTexture2D<float4>      g_OutLumaQ    : register(u0); // x: meanY, y: maxY-minY, z: repDepth, w: eligible (0/1)
+RWTexture2D<unorm float> g_OutLumaFull : register(u1); // full-res Karis luma for per-pixel verification
 
 float KarisLuma(float3 rgb) {
     rgb = max(rgb, 0.0f);
@@ -68,6 +71,7 @@ void cs_rflow_pyr0(uint3 dtid : SV_DispatchThreadID) {
                 d = g_CurrDepth.Load(int3(rp, 0));
                 if (!isfinite(y)) y = 0.0f;
                 if (!isfinite(d)) d = 0.0f;
+                g_OutLumaFull[rp] = saturate(y);
                 sumY += y;
                 minY = min(minY, y);
                 maxY = max(maxY, y);
@@ -79,7 +83,8 @@ void cs_rflow_pyr0(uint3 dtid : SV_DispatchThreadID) {
                 if (hasClass && ok) {
                     uint cls = g_MotionClass.Load(int3(rp, 0));
                     if (cls == kClassSky || cls == kClassCockpitStatic ||
-                        cls == kClassWeapon || cls == kClassReset) {
+                        cls == kClassWeapon || cls == kClassCelestial ||
+                        cls == kClassOffscreenFG || cls == kClassReset) {
                         ok = false;
                     }
                 }
@@ -93,6 +98,7 @@ void cs_rflow_pyr0(uint3 dtid : SV_DispatchThreadID) {
 
     float repDepth = maxDepth;
     bool isThinSpike = false;
+    bool isMixedDepth = false;
     if (validCount > 0 && maxDepth > max(minDepth * 1.35f, 1e-5f)) {
         int nearMaxCount = 0;
         float bgSum = 0.0f;
@@ -108,18 +114,21 @@ void cs_rflow_pyr0(uint3 dtid : SV_DispatchThreadID) {
             }
         }
         // Reject isolated <=1.25px thin wires/spikes (<6 of 16 pixels at foreground depth)
-        // so Halton jitter crossing a 4x4 boundary never induces fake 4px flow.
+        // and mixed foreground/background depth-silhouette blocks (<14 of 16 at foreground depth)
+        // so camera parallax across a depth edge never mixes luma or induces fake flow.
         if (nearMaxCount * 16 < validCount * 6) {
             isThinSpike = true;
             repDepth = (bgCount > 0) ? (bgSum / float(bgCount)) : minDepth;
+        } else if (nearMaxCount * 16 < validCount * 14) {
+            isMixedDepth = true;
         }
     }
 
     float invN = (validCount > 0) ? (1.0f / float(validCount)) : 0.0f;
     float meanY = sumY * invN;
-    float contrast = (!isThinSpike && validCount > 0) ? max(maxY - minY, 0.0f) : 0.0f;
+    float contrast = (!isThinSpike && !isMixedDepth && validCount > 0) ? max(maxY - minY, 0.0f) : 0.0f;
     int minElig = hasClass ? ((validCount + 1) / 2) : 1;
-    float eligible = (!isThinSpike && repDepth > 1e-6f && eligCount >= minElig) ? 1.0f : 0.0f;
+    float eligible = (!isThinSpike && !isMixedDepth && repDepth > 1e-6f && eligCount >= minElig) ? 1.0f : 0.0f;
 
     g_OutLumaQ[qp] = float4(meanY, contrast, repDepth, eligible);
 }
@@ -188,13 +197,10 @@ RWTexture2D<float4> g_OutCoarseFlow : register(u0); // xy: bestDeltaRenderPx, z:
 SamplerState g_LinearClamp : register(s0);
 
 float evalSadE(int2 ep, int2 eMax, float2 baseMv, float2 deltaRenderPx,
-               float currY[9], float currD[9]) {
+               float currY[9], float currD[9], float tapW[5], float invSumW) {
     static const int kIdx[5] = { 1, 3, 4, 5, 7 };
     static const int2 kOff[5] = {
         int2( 0, -1), int2(-1,  0), int2( 0,  0), int2( 1,  0), int2( 0,  1)
-    };
-    static const float kW[5] = {
-        0.50f, 0.50f, 1.00f, 0.50f, 0.50f
     };
 
     float2 shiftPx = baseMv + deltaRenderPx + extraRes.zw;
@@ -202,6 +208,7 @@ float evalSadE(int2 ep, int2 eMax, float2 baseMv, float2 deltaRenderPx,
     float sad = 0.0f;
     [unroll]
     for (int i = 0; i < 5; ++i) {
+        if (tapW[i] <= 0.0f) continue;
         int ci = kIdx[i];
         int2 tep = clamp(ep + kOff[i], int2(0, 0), eMax);
         float2 prevUv = (float2(tep) * 8.0f + 4.0f + shiftPx) * invScale;
@@ -213,9 +220,9 @@ float evalSadE(int2 ep, int2 eMax, float2 baseMv, float2 deltaRenderPx,
                 pSad += 0.15f;
             }
         }
-        sad += kW[i] * pSad;
+        sad += tapW[i] * pSad;
     }
-    return sad * (1.0f / 3.0f); // sum(kW) == 3.0
+    return sad * invSumW;
 }
 
 [numthreads(8, 8, 1)]
@@ -240,9 +247,11 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
     int2 eMax = max(eDims - 1, int2(0, 0));
     float currY[9];
     float currD[9];
+    float currOk[9];
     float minY = centerE.x;
     float maxY = centerE.x;
     float maxC = centerE.y;
+    float eDepthTol = max(centerE.z * 0.25f, 1e-5f);
 
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
@@ -253,7 +262,9 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
             float4 s = g_CurrLumaE.Load(int3(tep, 0));
             currY[idx] = s.x;
             currD[idx] = s.z;
-            if (s.w > 0.5f && abs(s.z - centerE.z) <= max(centerE.z * 0.35f, 1e-5f)) {
+            bool compat = (s.w > 0.5f && abs(s.z - centerE.z) <= eDepthTol);
+            currOk[idx] = compat ? 1.0f : 0.0f;
+            if (compat) {
                 minY = min(minY, s.x);
                 maxY = max(maxY, s.x);
                 maxC = max(maxC, s.y);
@@ -267,6 +278,21 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
+    static const int kTapIdx[5] = { 1, 3, 4, 5, 7 };
+    static const float kTapBaseW[5] = { 0.50f, 0.50f, 1.00f, 0.50f, 0.50f };
+    float tapW[5];
+    float sumTapW = 0.0f;
+    [unroll]
+    for (int ti = 0; ti < 5; ++ti) {
+        tapW[ti] = kTapBaseW[ti] * currOk[kTapIdx[ti]];
+        sumTapW += tapW[ti];
+    }
+    if (sumTapW < 1.5f) {
+        g_OutCoarseFlow[ep] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    float invSumW = 1.0f / sumTapW;
+
     int2 maxRenderPx = max(int2(renderRes.xy) - 1, int2(0, 0));
     int2 centerRenderPx = clamp(ep * 8 + int2(4, 4), int2(0, 0), maxRenderPx);
     float2 baseMv = g_BaseMotion.Load(int3(centerRenderPx, 0));
@@ -274,8 +300,8 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
         baseMv = float2(0.0f, 0.0f);
     }
 
-    float baseSadJ   = evalSadE(ep, eMax, baseMv, float2(0.0f, 0.0f), currY, currD);
-    float baseSadNoJ = evalSadE(ep, eMax, baseMv, -extraRes.zw,       currY, currD);
+    float baseSadJ   = evalSadE(ep, eMax, baseMv, float2(0.0f, 0.0f), currY, currD, tapW, invSumW);
+    float baseSadNoJ = evalSadE(ep, eMax, baseMv, -extraRes.zw,       currY, currD, tapW, invSumW);
     float baseSad    = min(baseSadJ, baseSadNoJ);
     if (baseSad < 0.048f) {
         g_OutCoarseFlow[ep] = float4(0.0f, 0.0f, baseSad, baseSad);
@@ -293,7 +319,7 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
         for (int gx = -2; gx <= 2; ++gx) {
             if (gx == 0 && gy == 0) continue;
             float2 cand = float2(float(gx * 8), float(gy * 8));
-            float sad = evalSadE(ep, eMax, baseMv, cand, currY, currD);
+            float sad = evalSadE(ep, eMax, baseMv, cand, currY, currD, tapW, invSumW);
             float cost = sad + 0.0005f * length(cand);
             if (cost < bestCost) {
                 bestCost = cost;
@@ -312,7 +338,7 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
     [unroll]
     for (int oi = 0; oi < 8; ++oi) {
         float2 cand = kOuter8[oi];
-        float sad = evalSadE(ep, eMax, baseMv, cand, currY, currD);
+        float sad = evalSadE(ep, eMax, baseMv, cand, currY, currD, tapW, invSumW);
         float cost = sad + 0.0005f * length(cand);
         if (cost < bestCost) {
             bestCost = cost;
@@ -332,7 +358,7 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
     [unroll]
     for (int si = 0; si < 8; ++si) {
         float2 cand = stage1Delta + kStep4[si];
-        float sad = evalSadE(ep, eMax, baseMv, cand, currY, currD);
+        float sad = evalSadE(ep, eMax, baseMv, cand, currY, currD, tapW, invSumW);
         float cost = sad + 0.0005f * length(cand);
         if (cost < bestCost) {
             bestCost = cost;
@@ -363,22 +389,18 @@ RWTexture2D<float4> g_OutRefineFlow : register(u0); // xy: deltaRenderPx, z: con
 SamplerState g_LinearClamp : register(s0);
 
 float evalSadQ(int2 qp, int2 qMax, float2 baseMv, float2 deltaRenderPx,
-               float currY[9], float currD[9]) {
+               float currY[9], float currD[9], float tapW[9], float invSumW) {
     static const int2 kOff[9] = {
         int2(-1, -1), int2(0, -1), int2(1, -1),
         int2(-1,  0), int2(0,  0), int2(1,  0),
         int2(-1,  1), int2(0,  1), int2(1,  1)
-    };
-    static const float kW[9] = {
-        0.25f, 0.50f, 0.25f,
-        0.50f, 1.00f, 0.50f,
-        0.25f, 0.50f, 0.25f
     };
 
     float2 jDelta = extraRes.zw;
     float sad = 0.0f;
     [unroll]
     for (int i = 0; i < 9; ++i) {
+        if (tapW[i] <= 0.0f) continue;
         int2 tqp = clamp(qp + kOff[i], int2(0, 0), qMax);
         float2 currCenterPx = float2(tqp) * 4.0f + 2.0f;
         float2 prevPx = currCenterPx + baseMv + deltaRenderPx + jDelta;
@@ -396,9 +418,9 @@ float evalSadQ(int2 qp, int2 qMax, float2 baseMv, float2 deltaRenderPx,
                 }
             }
         }
-        sad += kW[i] * pSad;
+        sad += tapW[i] * pSad;
     }
-    return sad * 0.25f;
+    return sad * invSumW;
 }
 
 [numthreads(8, 8, 1)]
@@ -415,13 +437,21 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
+    static const float kBaseW[9] = {
+        0.25f, 0.50f, 0.25f,
+        0.50f, 1.00f, 0.50f,
+        0.25f, 0.50f, 0.25f
+    };
+
     int2 qMax = max(qDims - 1, int2(0, 0));
     float currY[9];
     float currD[9];
+    float tapW[9];
+    float sumTapW = 0.0f;
     float minY = centerQ.x;
     float maxY = centerQ.x;
     float maxC = centerQ.y;
-    float centerDepthTol = max(centerQ.z * 0.35f, 1e-5f);
+    float centerDepthTol = max(centerQ.z * 0.20f, 1e-5f);
 
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
@@ -432,7 +462,10 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
             float4 s = g_CurrLumaQ.Load(int3(tqp, 0));
             currY[idx] = s.x;
             currD[idx] = s.z;
-            if (s.w > 0.5f && abs(s.z - centerQ.z) <= centerDepthTol) {
+            bool compat = (s.w > 0.5f && abs(s.z - centerQ.z) <= centerDepthTol);
+            tapW[idx] = compat ? kBaseW[idx] : 0.0f;
+            sumTapW += tapW[idx];
+            if (compat) {
                 minY = min(minY, s.x);
                 maxY = max(maxY, s.x);
                 maxC = max(maxC, s.y);
@@ -441,20 +474,69 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
     }
 
     float patchContrast = max(maxC, maxY - minY);
-    if (patchContrast < 0.025f) {
+    if (patchContrast < 0.025f || sumTapW < 2.25f) {
         g_OutRefineFlow[qp] = float4(0.0f, 0.0f, 0.0f, centerQ.z);
         return;
     }
 
+    // 2D Structure Tensor gate over depth-compatible 2x2 sub-cells:
+    // Rejects 1D straight edges/seams/light-bars at any orientation (aperture ambiguity).
+    float jxx = 0.0f;
+    float jyy = 0.0f;
+    float jxy = 0.0f;
+    int validCells = 0;
+    [unroll]
+    for (int r = 0; r < 2; ++r) {
+        [unroll]
+        for (int c = 0; c < 2; ++c) {
+            int i00 = r * 3 + c;
+            int i01 = i00 + 1;
+            int i10 = i00 + 3;
+            int i11 = i10 + 1;
+            if (tapW[i00] > 0.0f && tapW[i01] > 0.0f && tapW[i10] > 0.0f && tapW[i11] > 0.0f) {
+                float gx = 0.5f * ((currY[i01] - currY[i00]) + (currY[i11] - currY[i10]));
+                float gy = 0.5f * ((currY[i10] - currY[i00]) + (currY[i11] - currY[i01]));
+                jxx += gx * gx;
+                jyy += gy * gy;
+                jxy += gx * gy;
+                ++validCells;
+            }
+        }
+    }
+    float stTrace = jxx + jyy;
+    float stDet   = max(0.0f, jxx * jyy - jxy * jxy);
+    float stDisc  = sqrt(max(0.0f, stTrace * stTrace - 4.0f * stDet));
+    float stLmin  = 0.5f * (stTrace - stDisc);
+    float stLmax  = 0.5f * (stTrace + stDisc);
+    if (validCells == 0 || stLmin < 0.00015f || stLmin < 0.04f * stLmax) {
+        g_OutRefineFlow[qp] = float4(0.0f, 0.0f, 0.0f, centerQ.z);
+        return;
+    }
+
+    float invSumW = 1.0f / sumTapW;
+
     int2 maxRenderPx = max(int2(renderRes.xy) - 1, int2(0, 0));
-    int2 centerRenderPx = clamp(qp * 4 + int2(2, 2), int2(0, 0), maxRenderPx);
+    int2 basePx = qp * 4;
+    int2 centerRenderPx = clamp(basePx + int2(2, 2), int2(0, 0), maxRenderPx);
     float2 baseMv = g_BaseMotion.Load(int3(centerRenderPx, 0));
     if (!all(isfinite(baseMv))) {
         baseMv = float2(0.0f, 0.0f);
     }
 
-    float baseSadJ   = evalSadQ(qp, qMax, baseMv, float2(0.0f, 0.0f), currY, currD);
-    float baseSadNoJ = evalSadQ(qp, qMax, baseMv, -extraRes.zw,       currY, currD);
+    // Reject 4x4 blocks straddling a base-motion (parallax) discontinuity
+    float2 mv00 = g_BaseMotion.Load(int3(clamp(basePx + int2(0, 0), int2(0, 0), maxRenderPx), 0));
+    float2 mv30 = g_BaseMotion.Load(int3(clamp(basePx + int2(3, 0), int2(0, 0), maxRenderPx), 0));
+    float2 mv03 = g_BaseMotion.Load(int3(clamp(basePx + int2(0, 3), int2(0, 0), maxRenderPx), 0));
+    float2 mv33 = g_BaseMotion.Load(int3(clamp(basePx + int2(3, 3), int2(0, 0), maxRenderPx), 0));
+    if (!all(isfinite(mv00)) || !all(isfinite(mv30)) || !all(isfinite(mv03)) || !all(isfinite(mv33)) ||
+        length(mv00 - baseMv) > 1.5f || length(mv30 - baseMv) > 1.5f ||
+        length(mv03 - baseMv) > 1.5f || length(mv33 - baseMv) > 1.5f) {
+        g_OutRefineFlow[qp] = float4(0.0f, 0.0f, 0.0f, centerQ.z);
+        return;
+    }
+
+    float baseSadJ   = evalSadQ(qp, qMax, baseMv, float2(0.0f, 0.0f), currY, currD, tapW, invSumW);
+    float baseSadNoJ = evalSadQ(qp, qMax, baseMv, -extraRes.zw,       currY, currD, tapW, invSumW);
     float baseSad    = min(baseSadJ, baseSadNoJ);
 
     // Gather starting candidates: (0,0) + center and 4 cardinal coarse neighbors
@@ -473,7 +555,7 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
     for (int ci = 0; ci < 5; ++ci) {
         float2 cand = g_CoarseFlow.Load(int3(clamp(ep + kCoarseOff[ci], int2(0, 0), eMax), 0)).xy;
         if (dot(cand, cand) > 0.01f && all(isfinite(cand))) {
-            float sad = evalSadQ(qp, qMax, baseMv, cand, currY, currD);
+            float sad = evalSadQ(qp, qMax, baseMv, cand, currY, currD, tapW, invSumW);
             float cost = sad + 0.0005f * length(cand);
             if (cost < bestCost) {
                 bestCost = cost;
@@ -496,7 +578,7 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
         for (int dx4 = -1; dx4 <= 1; ++dx4) {
             if (dx4 == 0 && dy4 == 0) continue;
             float2 cand = initDelta + float2(float(dx4 * 4), float(dy4 * 4));
-            float sad = evalSadQ(qp, qMax, baseMv, cand, currY, currD);
+            float sad = evalSadQ(qp, qMax, baseMv, cand, currY, currD, tapW, invSumW);
             float cost = sad + 0.0005f * length(cand);
             if (cost < bestCost) {
                 bestCost = cost;
@@ -517,7 +599,7 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
     [unroll]
     for (int s2 = 0; s2 < 8; ++s2) {
         float2 cand = step1Delta + kStep2[s2];
-        float sad = evalSadQ(qp, qMax, baseMv, cand, currY, currD);
+        float sad = evalSadQ(qp, qMax, baseMv, cand, currY, currD, tapW, invSumW);
         float cost = sad + 0.0005f * length(cand);
         if (cost < bestCost) {
             bestCost = cost;
@@ -528,10 +610,10 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
 
     // Fine Step 3: +-1 px 4-cardinal + parabolic sub-pixel refinement
     float2 step2Delta = bestDelta;
-    float sL = evalSadQ(qp, qMax, baseMv, step2Delta + float2(-1.0f,  0.0f), currY, currD);
-    float sR = evalSadQ(qp, qMax, baseMv, step2Delta + float2( 1.0f,  0.0f), currY, currD);
-    float sU = evalSadQ(qp, qMax, baseMv, step2Delta + float2( 0.0f, -1.0f), currY, currD);
-    float sD = evalSadQ(qp, qMax, baseMv, step2Delta + float2( 0.0f,  1.0f), currY, currD);
+    float sL = evalSadQ(qp, qMax, baseMv, step2Delta + float2(-1.0f,  0.0f), currY, currD, tapW, invSumW);
+    float sR = evalSadQ(qp, qMax, baseMv, step2Delta + float2( 1.0f,  0.0f), currY, currD, tapW, invSumW);
+    float sU = evalSadQ(qp, qMax, baseMv, step2Delta + float2( 0.0f, -1.0f), currY, currD, tapW, invSumW);
+    float sD = evalSadQ(qp, qMax, baseMv, step2Delta + float2( 0.0f,  1.0f), currY, currD, tapW, invSumW);
     float sC = bestSad;
 
     float2 cand1[4] = {
@@ -558,7 +640,7 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
         float subX = (denomX > 1e-4f) ? clamp(0.5f * (sL - sR) / denomX, -0.5f, 0.5f) : 0.0f;
         float subY = (denomY > 1e-4f) ? clamp(0.5f * (sU - sD) / denomY, -0.5f, 0.5f) : 0.0f;
         float2 subCand = step2Delta + float2(subX, subY);
-        float subSad = evalSadQ(qp, qMax, baseMv, subCand, currY, currD);
+        float subSad = evalSadQ(qp, qMax, baseMv, subCand, currY, currD, tapW, invSumW);
         if (subSad < bestSad) {
             bestSad = subSad;
             bestDelta = subCand;
@@ -568,21 +650,24 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
     // Strict Confidence Gate:
     //   1) Meaningful SAD improvement (< 40% of baseSad) & low absolute residual error (< 0.055)
     //   2) Residual speed in [1.75, 32.0] px (immune to <= +-0.5 px Halton jitter & 4x4 blur shift)
-    //   3) Directional uniqueness (+-4 px along winner direction is noticeably worse)
-    //   4) Target prev pixel must not map foreground onto sky
+    //   3) 2D uniqueness (both +-4 px along dir AND perpendicular to dir are noticeably worse)
+    //   4) Target prev block must be eligible and depth-compatible with centerQ
     float dMag = length(bestDelta);
     float conf = 0.0f;
     if (bestSad < baseSad * 0.40f && bestSad < 0.055f && dMag >= 1.75f && dMag <= 32.0f) {
-        float2 dir = bestDelta / max(dMag, 1e-4f);
-        float sadPlus  = evalSadQ(qp, qMax, baseMv, bestDelta + dir * 4.0f, currY, currD);
-        float sadMinus = evalSadQ(qp, qMax, baseMv, bestDelta - dir * 4.0f, currY, currD);
-        if (max(sadPlus, sadMinus) > bestSad + 0.018f) {
+        float2 dir  = bestDelta / max(dMag, 1e-4f);
+        float2 perp = float2(-dir.y, dir.x);
+        float sadDirP  = evalSadQ(qp, qMax, baseMv, bestDelta + dir  * 4.0f, currY, currD, tapW, invSumW);
+        float sadDirM  = evalSadQ(qp, qMax, baseMv, bestDelta - dir  * 4.0f, currY, currD, tapW, invSumW);
+        float sadPerpP = evalSadQ(qp, qMax, baseMv, bestDelta + perp * 4.0f, currY, currD, tapW, invSumW);
+        float sadPerpM = evalSadQ(qp, qMax, baseMv, bestDelta - perp * 4.0f, currY, currD, tapW, invSumW);
+        if (min(sadDirP, sadDirM) > bestSad + 0.012f && max(sadPerpP, sadPerpM) > bestSad + 0.015f) {
             float2 prevCenterPx = float2(qp) * 4.0f + 2.0f + baseMv + bestDelta + extraRes.zw;
             float2 prevCenterUv = prevCenterPx * 0.25f * gridRes.zw;
             if (!any(prevCenterUv < 0.0f) && !any(prevCenterUv > 1.0f)) {
                 float4 prevCenter = g_PrevLumaQ.SampleLevel(g_LinearClamp, prevCenterUv, 0.0f);
-                if (prevCenter.z > 1e-6f &&
-                    abs(prevCenter.z - centerQ.z) <= max(centerQ.z * 0.45f, 1e-5f)) {
+                if (prevCenter.w > 0.5f && prevCenter.z > 1e-6f &&
+                    abs(prevCenter.z - centerQ.z) <= max(centerQ.z * 0.25f, 1e-5f)) {
                     conf = saturate((0.40f - bestSad / max(baseSad, 1e-4f)) * 4.5f) *
                            saturate((0.058f - bestSad) * 25.0f);
                 }
@@ -598,20 +683,51 @@ inline constexpr char kRFlowApplyShader[] = R"(
 static const uint kClassSky           = 0u;
 static const uint kClassCockpitStatic = 2u;
 static const uint kClassWeapon        = 4u;
+static const uint kClassCelestial     = 5u;
+static const uint kClassOffscreenFG   = 6u;
 static const uint kClassReset         = 7u;
 
 cbuffer RFlowApplyCB : register(b0) {
-    float4 renderRes; // x: rW, y: rH, z: 1/rW, w: 1/rH
-    float4 qRes;      // x: qW, y: qH, z: 1/qW, w: 1/qH
-    float4 flags;     // x: hasPrev (0/1), y: reset (0/1), z: hasClass (0/1), w: unused
+    float4 renderRes;   // x: rW, y: rH, z: 1/rW, w: 1/rH
+    float4 qRes;        // x: qW, y: qH, z: 1/qW, w: 1/qH
+    float4 flags;       // x: hasPrev (0/1), y: reset (0/1), z: hasClass (0/1), w: unused
+    float4 jitterDelta; // x: prevJ.x - currJ.x, y: prevJ.y - currJ.y, zw: unused
 };
 
-Texture2D<float2> g_BaseMotion  : register(t0);
-Texture2D<float>  g_CurrDepth   : register(t1);
-Texture2D<uint>   g_MotionClass : register(t2);
-Texture2D<float4> g_RefineFlow  : register(t3);
+Texture2D<float2> g_BaseMotion   : register(t0);
+Texture2D<float>  g_CurrDepth    : register(t1);
+Texture2D<uint>   g_MotionClass  : register(t2);
+Texture2D<float4> g_RefineFlow   : register(t3);
+Texture2D<float>  g_CurrLumaFull : register(t4);
+Texture2D<float>  g_PrevLumaFull : register(t5);
 
-RWTexture2D<float2> g_OutMotion : register(u0);
+RWTexture2D<float2> g_OutMotion  : register(u0);
+
+SamplerState g_LinearClamp : register(s0);
+
+float evalFullSad(int2 px, int2 rMax, float2 mv, float2 jDelta) {
+    static const int2 kCross[5] = {
+        int2( 0,  0), int2(-1,  0), int2( 1,  0), int2( 0, -1), int2( 0,  1)
+    };
+    static const float kCrossW[5] = {
+        1.00f, 0.50f, 0.50f, 0.50f, 0.50f
+    };
+
+    float sad = 0.0f;
+    [unroll]
+    for (int i = 0; i < 5; ++i) {
+        int2 tp = clamp(px + kCross[i], int2(0, 0), rMax);
+        float cY = g_CurrLumaFull.Load(int3(tp, 0));
+        float2 prevUv = (float2(tp) + 0.5f + mv + jDelta) * renderRes.zw;
+        float pSad = 0.25f;
+        if (!any(prevUv < 0.0f) && !any(prevUv > 1.0f)) {
+            float pY = g_PrevLumaFull.SampleLevel(g_LinearClamp, prevUv, 0.0f);
+            pSad = abs(cY - pY);
+        }
+        sad += kCrossW[i] * pSad;
+    }
+    return sad * (1.0f / 3.0f);
+}
 
 [numthreads(8, 8, 1)]
 void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
@@ -641,7 +757,8 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
     if (hasClass) {
         uint cls = g_MotionClass.Load(int3(px, 0));
         if (cls == kClassSky || cls == kClassCockpitStatic ||
-            cls == kClassWeapon || cls == kClassReset) {
+            cls == kClassWeapon || cls == kClassCelestial ||
+            cls == kClassOffscreenFG || cls == kClassReset) {
             g_OutMotion[px] = clamp(baseMv, -65504.0f, 65504.0f);
             return;
         }
@@ -695,7 +812,17 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
     float2 outMv = baseMv;
     if (agreeCount >= 3 && sumW > 1.0f) {
         float2 resMv = sumMv / sumW;
-        outMv = baseMv + resMv;
+        int2 rMax = max(rDims - 1, int2(0, 0));
+        float fullBaseJ   = evalFullSad(px, rMax, baseMv, jitterDelta.xy);
+        float fullBaseNoJ = evalFullSad(px, rMax, baseMv, float2(0.0f, 0.0f));
+        float fullBaseSad = min(fullBaseJ, fullBaseNoJ);
+        float fullResSad  = evalFullSad(px, rMax, baseMv + resMv, jitterDelta.xy);
+        bool photoBetter  = (fullResSad < fullBaseSad * 0.60f && fullResSad < 0.060f);
+        bool flatInterior = (fullBaseSad < 0.025f && fullResSad < 0.025f &&
+                             agreeCount >= 4 && cand[4].z > 0.45f);
+        if (photoBetter || flatInterior) {
+            outMv = baseMv + resMv;
+        }
     }
     if (!all(isfinite(outMv))) {
         outMv = baseMv;

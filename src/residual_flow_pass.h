@@ -41,6 +41,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> cb_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> linearSampler_;
 
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> lumaFullTex_[2];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> lumaFullSrv_[2];
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> lumaFullUav_[2];
+
     Microsoft::WRL::ComPtr<ID3D11Texture2D> lumaQTex_[2];
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> lumaQSrv_[2];
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> lumaQUav_[2];

@@ -136,6 +136,9 @@ bool ResidualFlowPass::initialize(ID3D11Device* device) {
 
 void ResidualFlowPass::shutdown() {
     for (int i = 0; i < 2; ++i) {
+        lumaFullTex_[i].Reset();
+        lumaFullSrv_[i].Reset();
+        lumaFullUav_[i].Reset();
         lumaQTex_[i].Reset();
         lumaQSrv_[i].Reset();
         lumaQUav_[i].Reset();
@@ -180,6 +183,9 @@ bool ResidualFlowPass::ensureTargets(uint32_t width, uint32_t height) {
     const uint32_t eH = (qH + 1u) / 2u;
 
     for (int i = 0; i < 2; ++i) {
+        lumaFullTex_[i].Reset();
+        lumaFullSrv_[i].Reset();
+        lumaFullUav_[i].Reset();
         lumaQTex_[i].Reset();
         lumaQSrv_[i].Reset();
         lumaQUav_[i].Reset();
@@ -198,7 +204,9 @@ bool ResidualFlowPass::ensureTargets(uint32_t width, uint32_t height) {
     outMotionUav_.Reset();
 
     for (int i = 0; i < 2; ++i) {
-        if (!createRwTex2D(device_.Get(), qW, qH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        if (!createRwTex2D(device_.Get(), width, height, DXGI_FORMAT_R8_UNORM,
+                "EDPE_RFlowLumaFull", lumaFullTex_[i], lumaFullSrv_[i], lumaFullUav_[i]) ||
+            !createRwTex2D(device_.Get(), qW, qH, DXGI_FORMAT_R16G16B16A16_FLOAT,
                 "EDPE_RFlowLumaQ", lumaQTex_[i], lumaQSrv_[i], lumaQUav_[i]) ||
             !createRwTex2D(device_.Get(), eW, eH, DXGI_FORMAT_R16G16B16A16_FLOAT,
                 "EDPE_RFlowLumaE", lumaETex_[i], lumaESrv_[i], lumaEUav_[i])) {
@@ -248,8 +256,8 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
     const uint32_t prevSlot = curSlot_ ^ 1u;
     const bool usePrev = hasPrev_ && !reset;
 
-    ID3D11ShaderResourceView* const emptySrvs[4] = {nullptr, nullptr, nullptr, nullptr};
-    ID3D11UnorderedAccessView* const emptyUavs[1] = {nullptr};
+    ID3D11ShaderResourceView* const emptySrvs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    ID3D11UnorderedAccessView* const emptyUavs[2] = {nullptr, nullptr};
     ID3D11Buffer* const cbPtr = cb_.Get();
     ID3D11SamplerState* const smpPtr = linearSampler_.Get();
     ID3D11SamplerState* const nullSmp = nullptr;
@@ -282,13 +290,13 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
         };
         uploadCb(cbData);
         ID3D11ShaderResourceView* srvs[3] = {currColorSrv, currDepthSrv, motionClassSrv};
-        ID3D11UnorderedAccessView* uavs[1] = {lumaQUav_[curSlot_].Get()};
+        ID3D11UnorderedAccessView* uavs[2] = {lumaQUav_[curSlot_].Get(), lumaFullUav_[curSlot_].Get()};
         context->CSSetShader(pyr0Cs_.Get(), nullptr, 0);
         context->CSSetConstantBuffers(0, 1, &cbPtr);
         context->CSSetShaderResources(0, 3, srvs);
-        context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
         context->Dispatch((qWidth_ + 7u) / 8u, (qHeight_ + 7u) / 8u, 1u);
-        context->CSSetUnorderedAccessViews(0, 1, emptyUavs, nullptr);
+        context->CSSetUnorderedAccessViews(0, 2, emptyUavs, nullptr);
         context->CSSetShaderResources(0, 3, emptySrvs);
     }
 
@@ -356,26 +364,28 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
         context->CSSetShaderResources(0, 4, emptySrvs);
     }
 
-    // Pass 4: Full-res bilateral + consensus application
+    // Pass 4: Full-res bilateral + consensus + photometric verification application
     {
         const float cbData[16] = {
             rW, rH, 1.0f / rW, 1.0f / rH,
             qW, qH, 1.0f / qW, 1.0f / qH,
             usePrev ? 1.0f : 0.0f, reset ? 1.0f : 0.0f, motionClassSrv ? 1.0f : 0.0f, 0.0f,
-            0.0f, 0.0f, 0.0f, 0.0f
+            jDeltaX, jDeltaY, 0.0f, 0.0f
         };
         uploadCb(cbData);
-        ID3D11ShaderResourceView* srvs[4] = {
-            baseMotionSrv, currDepthSrv, motionClassSrv, usePrev ? refineSrv_.Get() : nullptr
+        ID3D11ShaderResourceView* srvs[6] = {
+            baseMotionSrv, currDepthSrv, motionClassSrv, usePrev ? refineSrv_.Get() : nullptr,
+            lumaFullSrv_[curSlot_].Get(), usePrev ? lumaFullSrv_[prevSlot].Get() : nullptr
         };
         ID3D11UnorderedAccessView* uavs[1] = {outMotionUav_.Get()};
         context->CSSetShader(applyCs_.Get(), nullptr, 0);
         context->CSSetConstantBuffers(0, 1, &cbPtr);
-        context->CSSetShaderResources(0, 4, srvs);
+        context->CSSetSamplers(0, 1, &smpPtr);
+        context->CSSetShaderResources(0, 6, srvs);
         context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
         context->Dispatch((width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
         context->CSSetUnorderedAccessViews(0, 1, emptyUavs, nullptr);
-        context->CSSetShaderResources(0, 4, emptySrvs);
+        context->CSSetShaderResources(0, 6, emptySrvs);
     }
 
     context->CSSetSamplers(0, 1, &nullSmp);

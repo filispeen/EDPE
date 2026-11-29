@@ -503,5 +503,88 @@ int main() {
     std::printf("[ResidualFlow] CameraPan16Halton(base=-1.5,+0.75): maxErr=%.4f\n", panErrMax);
     if (panErrMax > 0.05f) return 16;
 
+    // Test 10: Static flat-depth 2px horizontal bright seam crossing 4x4 boundary under 16-phase Halton jitter
+    // Must stay strictly < 0.05 px residual MV (no 4x4 box-filter aliasing or 1D aperture false positives).
+    float flatSeamMaxMag = 0.0f;
+    prevJ = {};
+    std::fill(baseMv.begin(), baseMv.end(), packHalf2(0.0f, 0.0f));
+    std::fill(cls.begin(), cls.end(), 1u);
+    for (int t = 0; t < 16; ++t) {
+        const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), kW, kH, 16u);
+        std::fill(color.begin(), color.end(), packRgba8(0.05f, 0.05f, 0.05f));
+        std::fill(depth.begin(), depth.end(), 0.10f);
+        for (uint32_t y = 0; y < kH; ++y) {
+            const float uy = static_cast<float>(y) + 0.5f - j.pixelY;
+            if (std::fabs(uy - 64.0f) <= 1.0f) {
+                for (uint32_t x = 8; x < kW - 8; ++x) {
+                    color[static_cast<size_t>(y) * kW + x] = packRgba8(0.95f, 0.95f, 0.95f);
+                }
+            }
+        }
+        if (t == 0) prevDepth = depth;
+        gpu.upload(color, depth, prevDepth, baseMv, cls);
+        rflow.render(gpu.context.Get(), gpu.colorSrv.Get(), gpu.mvSrv.Get(),
+            gpu.depthSrv.Get(), gpu.clsSrv.Get(), kW, kH,
+            j.pixelX, j.pixelY, prevJ.pixelX, prevJ.pixelY, t == 0);
+        prevDepth = depth;
+        prevJ = j;
+        if (t >= 4) {
+            auto outMv = gpu.readMotion(rflow.outputTexture());
+            for (const auto& [mx, my] : outMv) {
+                flatSeamMaxMag = std::max(flatSeamMaxMag, std::hypot(mx, my));
+            }
+        }
+    }
+    std::printf("[ResidualFlow] StaticFlatSeam16Halton: maxMag=%.4f\n", flatSeamMaxMag);
+    if (flatSeamMaxMag > 0.05f) return 17;
+
+    // Test 11: Static vertical pillar with depth discontinuity & horizontal camera parallax
+    // (fg baseMv=(-6,0) at depth 0.20, bg wall baseMv=(-2,0) at depth 0.04) -> zero false residual MV.
+    float parallaxErrMax = 0.0f;
+    prevJ = {};
+    for (int t = 0; t < 6; ++t) {
+        const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), kW, kH, 16u);
+        const float fgEdge = 44.0f + 6.0f * static_cast<float>(t);
+        const float bgShift = 2.0f * static_cast<float>(t);
+        for (uint32_t y = 0; y < kH; ++y) {
+            for (uint32_t x = 0; x < kW; ++x) {
+                const float ux = static_cast<float>(x) + 0.5f - j.pixelX;
+                const size_t idx = static_cast<size_t>(y) * kW + x;
+                if (ux < fgEdge) {
+                    const float stripe = (std::fabs(ux - (fgEdge - 2.0f)) < 1.5f) ? 0.85f : 0.35f;
+                    color[idx] = packRgba8(stripe, stripe * 0.85f, stripe * 0.25f);
+                    depth[idx] = 0.20f;
+                    baseMv[idx] = packHalf2(-6.0f, 0.0f);
+                } else {
+                    const float bx = ux - bgShift;
+                    const float wall = (std::fabs(bx - 68.0f) < 1.5f) ? 0.45f : 0.16f;
+                    color[idx] = packRgba8(wall * 0.85f, wall, wall * 0.80f);
+                    depth[idx] = 0.04f;
+                    baseMv[idx] = packHalf2(-2.0f, 0.0f);
+                }
+            }
+        }
+        if (t == 0) prevDepth = depth;
+        gpu.upload(color, depth, prevDepth, baseMv, cls);
+        rflow.render(gpu.context.Get(), gpu.colorSrv.Get(), gpu.mvSrv.Get(),
+            gpu.depthSrv.Get(), gpu.clsSrv.Get(), kW, kH,
+            j.pixelX, j.pixelY, prevJ.pixelX, prevJ.pixelY, t == 0);
+        prevDepth = depth;
+        prevJ = j;
+        if (t >= 2) {
+            auto outMv = gpu.readMotion(rflow.outputTexture());
+            for (uint32_t y = 0; y < kH; ++y) {
+                for (uint32_t x = 0; x < kW; ++x) {
+                    const size_t idx = static_cast<size_t>(y) * kW + x;
+                    const float expX = (depth[idx] > 0.10f) ? -6.0f : -2.0f;
+                    const auto [mx, my] = outMv[idx];
+                    parallaxErrMax = std::max(parallaxErrMax, std::hypot(mx - expX, my));
+                }
+            }
+        }
+    }
+    std::printf("[ResidualFlow] ParallaxPillarEdge: maxErr=%.4f\n", parallaxErrMax);
+    if (parallaxErrMax > 0.05f) return 18;
+
     return 0;
 }
