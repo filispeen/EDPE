@@ -3,6 +3,7 @@
 
 #include "renderdoc_support.h"
 
+#include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
 
 namespace edpe {
@@ -113,12 +114,13 @@ bool FgUiPackPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context
     }
 
     Microsoft::WRL::ComPtr<ID3DBlob> csBlob, bfBlob;
+    const UINT compileFlags = d3dCompileOptFlags();
     if (FAILED(D3DCompile(kFgUiPackCs, sizeof(kFgUiPackCs) - 1, nullptr, nullptr, nullptr,
-                          "cs_main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &csBlob, nullptr)) ||
+                          "cs_main", "cs_5_0", compileFlags, 0, &csBlob, nullptr)) ||
         FAILED(device->CreateComputeShader(
             csBlob->GetBufferPointer(), csBlob->GetBufferSize(), nullptr, &compute_)) ||
         FAILED(D3DCompile(kFgUiBlackFloorCs, sizeof(kFgUiBlackFloorCs) - 1, nullptr, nullptr, nullptr,
-                          "cs_black_floor", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bfBlob, nullptr)) ||
+                          "cs_black_floor", "cs_5_0", compileFlags, 0, &bfBlob, nullptr)) ||
         FAILED(device->CreateComputeShader(
             bfBlob->GetBufferPointer(), bfBlob->GetBufferSize(), nullptr, &blackFloorCs_))) {
         return false;

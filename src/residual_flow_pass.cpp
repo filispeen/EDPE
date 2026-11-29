@@ -131,6 +131,11 @@ bool ResidualFlowPass::initialize(ID3D11Device* device) {
 
     device_ = device;
     initialized_ = true;
+    wchar_t initMsg[160]{};
+    swprintf_s(initMsg, L"EDPE: ResidualFlowPass initialized (wine=%d flags=0x%X)",
+        isWineRuntimeRFlow() ? 1 : 0,
+        isWineRuntimeRFlow() ? D3DCOMPILE_OPTIMIZATION_LEVEL1 : D3DCOMPILE_OPTIMIZATION_LEVEL3);
+    EdpeLog(initMsg);
     return true;
 }
 

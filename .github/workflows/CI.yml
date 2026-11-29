@@ -96,11 +96,12 @@ jobs:
           edpe-version: ${{ steps.meta.outputs.edpe_version }}
           run-tests: 'true'
 
-      - name: Run CI Script Unit Tests
+      - name: Run CI Script & Linux Shader Compat Tests
         shell: pwsh
         run: |
           python .github/scripts/test_experimental_issue_status.py
           python .github/scripts/test_parse_issue_logs.py
+          python tests/check_linux_shaders.py
 
       - name: Upload Staged Binaries
         if: (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || inputs.publish_test_build == true
@@ -109,6 +110,21 @@ jobs:
           name: edpe-stage-binaries
           path: build/stage/
           retention-days: 1
+
+  linux-shader-compat:
+    name: Linux / Proton Shader Compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install vkd3d-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y vkd3d-compiler
+
+      - name: Validate HLSL Shaders for Wine / vkd3d-shader
+        run: python3 tests/check_linux_shaders.py --vkd3d --timeout 20
 
   release:
     name: Publish Release

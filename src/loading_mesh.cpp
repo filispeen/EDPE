@@ -3,6 +3,7 @@
 #include "log.h"
 #include "shader_probe.h"
 
+#include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
 #include <windows.h>
 
@@ -283,7 +284,7 @@ bool LoadingMeshReplacer::compileVertexShader(ID3DBlob** outBytecode, std::strin
         nullptr,
         "main",
         "vs_5_0",
-        D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        d3dCompileOptFlags(),
         0,
         outBytecode,
         errBlob.GetAddressOf());

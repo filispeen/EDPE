@@ -41,6 +41,11 @@
 - **Prefer**: persistent/pooled GPU resources, compute passes, asynchronous timestamp queries (`D3D11_QUERY_TIMESTAMP_DISJOINT`), small focused modules, RAII for COM objects, explicit ownership/formats/states, enums over magic numbers, minimal global state.
 - **Math documentation**: matrix and reprojection code must document row/column-major layout, handedness, clip-space convention, multiplication order, motion-vector direction, and jitter convention.
 - **Diagnostics**: every subsystem must expose/log whether it ran, active backend, resources/dimensions/formats, temporal conventions, GPU timing cost, and exact failure/fallback reasons.
+- **Linux / Proton (`vkd3d-shader`) shader rules (Issue #33)**:
+  - Never pass raw `D3DCOMPILE_OPTIMIZATION_LEVEL3` to `D3DCompile`; always use `edpe::d3dCompileOptFlags()` (`src/d3d_compile_flags.h`), which selects `-O1` under Wine/Proton and `-O3` on native Windows.
+  - Never call `isfinite(...)`, `isnan(...)`, or `isinf(...)` in HLSL without a local `#define` or `abs(x) <= 3.402823e38` check (`vkd3d-shader` lacks SM4/SM5 `isfinite`/`isnan`/`isinf`).
+  - Never place `[unroll]` on loops with runtime-initialized `SV_GroupIndex` bounds (use explicit 2-step loads instead) or around heavy array-by-value helper calls (e.g. `evalSadE`/`evalSadQ` in `ResidualFlowPass`) that explode `vkd3d-shader` IR and hang compilation.
+  - Run `python tests/check_linux_shaders.py` before committing shader or `D3DCompile` changes (Linux CI also runs `tests/check_linux_shaders.py --vkd3d`).
 
 ## References, Dependencies & Licensing
 - **Vendor sources of truth**: official NVIDIA (NGX/DLSS, Streamline, Reflex), AMD (FidelityFX/GPUOpen, Anti-Lag 2), and Intel (XeSS / `libxess`) SDKs and documentation.

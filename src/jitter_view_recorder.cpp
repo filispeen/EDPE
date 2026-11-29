@@ -7,6 +7,7 @@
 #include "config.h"
 #include "log.h"
 
+#include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
 #include <ctime>
 #include <cwchar>
@@ -190,7 +191,7 @@ bool JitterViewRecorder::ensureResources(ID3D11Device* device, ID3D11DeviceConte
 
         Microsoft::WRL::ComPtr<ID3DBlob> csBlob, errBlob;
         if (FAILED(D3DCompile(kJitterViewStatsShader, sizeof(kJitterViewStatsShader) - 1,
-                nullptr, nullptr, nullptr, "cs_main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &csBlob, &errBlob))) {
+                nullptr, nullptr, nullptr, "cs_main", "cs_5_0", d3dCompileOptFlags(), 0, &csBlob, &errBlob))) {
             releaseResources();
             return false;
         }

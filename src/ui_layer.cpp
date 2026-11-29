@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
 #include <vector>
 
@@ -109,11 +110,17 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     if (sharpenStrength > 1e-4 && debugView == 0) {
         int2 hi = max(int2(outputSize) - int2(1, 1), int2(0, 0));
         int2 tileOrigin = int2(gid.x * 32u, gid.y * 8u) - int2(1, 1);
-        [unroll]
-        for (uint li = gi; li < 340u; li += 256u) {
-            int2 lp = clamp(tileOrigin + int2(li % 34u, li / 34u), int2(0, 0), hi);
-            float4 s = tWorld.Load(int3(lp, 0));
-            gsUiWorld[li] = float4(saturate(s.rgb), s.a);
+        // Explicit 2-step LDS load avoids [unroll] on runtime SV_GroupIndex bounds (Issue #33).
+        {
+            int2 lp0 = clamp(tileOrigin + int2(gi % 34u, gi / 34u), int2(0, 0), hi);
+            float4 s0 = tWorld.Load(int3(lp0, 0));
+            gsUiWorld[gi] = float4(saturate(s0.rgb), s0.a);
+            uint li1 = gi + 256u;
+            if (li1 < 340u) {
+                int2 lp1 = clamp(tileOrigin + int2(li1 % 34u, li1 / 34u), int2(0, 0), hi);
+                float4 s1 = tWorld.Load(int3(lp1, 0));
+                gsUiWorld[li1] = float4(saturate(s1.rgb), s1.a);
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -452,13 +459,14 @@ bool UiLayer::initialize(ID3D11Device* device) {
     device_ = device;
 
     // Компіляція вбудованих обчислювальних шейдерів (рівень чорного + композитинг)
+    const UINT compileFlags = d3dCompileOptFlags();
     Microsoft::WRL::ComPtr<ID3DBlob> csBlob, bfBlob;
     if (FAILED(D3DCompile(kUiLayerCompositeCsHlsl, sizeof(kUiLayerCompositeCsHlsl) - 1,
-            nullptr, nullptr, nullptr, "cs_main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &csBlob, nullptr)) ||
+            nullptr, nullptr, nullptr, "cs_main", "cs_5_0", compileFlags, 0, &csBlob, nullptr)) ||
         FAILED(device_->CreateComputeShader(
             csBlob->GetBufferPointer(), csBlob->GetBufferSize(), nullptr, &compositeCs_)) ||
         FAILED(D3DCompile(kUiLayerBlackFloorCsHlsl, sizeof(kUiLayerBlackFloorCsHlsl) - 1,
-            nullptr, nullptr, nullptr, "cs_black_floor", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bfBlob, nullptr)) ||
+            nullptr, nullptr, nullptr, "cs_black_floor", "cs_5_0", compileFlags, 0, &bfBlob, nullptr)) ||
         FAILED(device_->CreateComputeShader(
             bfBlob->GetBufferPointer(), bfBlob->GetBufferSize(), nullptr, &blackFloorCs_))) {
         return false;
@@ -486,9 +494,9 @@ bool UiLayer::initialize(ID3D11Device* device) {
     // Компіляція вершинного та піксельного шейдерів прямого RTV-композитингу
     Microsoft::WRL::ComPtr<ID3DBlob> compVsBlob, compPsBlob;
     if (FAILED(D3DCompile(kUiLayerCompositePsHlsl, sizeof(kUiLayerCompositePsHlsl) - 1,
-            nullptr, nullptr, nullptr, "vs_main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compVsBlob, nullptr)) ||
+            nullptr, nullptr, nullptr, "vs_main", "vs_5_0", compileFlags, 0, &compVsBlob, nullptr)) ||
         FAILED(D3DCompile(kUiLayerCompositePsHlsl, sizeof(kUiLayerCompositePsHlsl) - 1,
-            nullptr, nullptr, nullptr, "ps_main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compPsBlob, nullptr)) ||
+            nullptr, nullptr, nullptr, "ps_main", "ps_5_0", compileFlags, 0, &compPsBlob, nullptr)) ||
         FAILED(device_->CreateVertexShader(
             compVsBlob->GetBufferPointer(), compVsBlob->GetBufferSize(), nullptr, &coverageVs_)) ||
         FAILED(device_->CreatePixelShader(
@@ -499,7 +507,7 @@ bool UiLayer::initialize(ID3D11Device* device) {
     // Компіляція Geometry Shader для смуг суперкруїзу (A47A3315 / 869FFF43)
     Microsoft::WRL::ComPtr<ID3DBlob> barsGsBlob;
     if (SUCCEEDED(D3DCompile(kSupercruiseBarsGsHlsl, sizeof(kSupercruiseBarsGsHlsl) - 1,
-            nullptr, nullptr, nullptr, "gs_main", "gs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &barsGsBlob, nullptr))) {
+            nullptr, nullptr, nullptr, "gs_main", "gs_5_0", compileFlags, 0, &barsGsBlob, nullptr))) {
         device_->CreateGeometryShader(
             barsGsBlob->GetBufferPointer(), barsGsBlob->GetBufferSize(), nullptr, &supercruiseBarsGs_);
     }

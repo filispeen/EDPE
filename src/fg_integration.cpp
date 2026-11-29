@@ -6,6 +6,7 @@
 #include "nvidia_sl_fg_backend.h"
 #include "renderdoc_support.h"
 
+#include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
 
 #include <algorithm>
@@ -365,7 +366,7 @@ bool FgRuntime::ensureDepthExtractCs(ID3D11Device* dev11) {
     if (FAILED(D3DCompile(
             kDepthExtractCsHlsl, sizeof(kDepthExtractCsHlsl) - 1,
             "FgDepthExtract.hlsl", nullptr, nullptr, "main", "cs_5_0",
-            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &csBlob, &errBlob))) {
+            d3dCompileOptFlags(), 0, &csBlob, &errBlob))) {
         return false;
     }
     return SUCCEEDED(dev11->CreateComputeShader(

@@ -19,6 +19,7 @@
 
 
 #include <d3d11_1.h>
+#include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
@@ -1048,7 +1049,7 @@ void ensureMotionPreviewShader() {
     )";
     ID3DBlob* bytecode = nullptr;
     HRESULT result = D3DCompile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
-        "main", "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bytecode, nullptr);
+        "main", "ps_4_0", edpe::d3dCompileOptFlags(), 0, &bytecode, nullptr);
     if (SUCCEEDED(result)) result = ui.device->CreatePixelShader(bytecode->GetBufferPointer(),
         bytecode->GetBufferSize(), nullptr, &ui.motion_preview_shader);
     if (bytecode) bytecode->Release();
@@ -1085,7 +1086,7 @@ void ensureDepthContrastShader() {
     )";
     ID3DBlob* bytecode = nullptr;
     HRESULT result = D3DCompile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
-        "main", "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bytecode, nullptr);
+        "main", "ps_4_0", edpe::d3dCompileOptFlags(), 0, &bytecode, nullptr);
     if (SUCCEEDED(result)) {
         result = ui.device->CreatePixelShader(bytecode->GetBufferPointer(),
             bytecode->GetBufferSize(), nullptr, &ui.depth_contrast_shader);

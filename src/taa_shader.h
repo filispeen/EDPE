@@ -45,8 +45,10 @@ SamplerState g_PointClamp : register(s0);
 
 // Universal Peak-Karis luma compression (applied identically to LDR and HDR inputs for
 // consistent contrast scaling and zero LDR/HDR transition discontinuity).
+// vkd3d-shader (Wine/Proton) lacks SM4/SM5 isnan/isinf; !all(abs(x) <= FLT_MAX)
+// catches both NaN and Inf across scalars/vectors (Issue #33).
 float TonemapLuma(float3 c, bool effectiveHdr) {
-    c = any(isnan(c) || isinf(c)) ? float3(0.0f, 0.0f, 0.0f) : max(c, 0.0f);
+    c = !all(abs(c) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(c, 0.0f);
     float l = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
     return l / (1.0f + l);
 }
@@ -69,18 +71,25 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     bool effectiveHdr = (depthParams.w > 0.5f);
 
     int2 tileOrigin = int2(gid.xy * 8u) - int2(1, 1);
+    // Explicit 2-step LDS load instead of [unroll] for (li = gi; ...) — runtime
+    // SV_GroupIndex bounds under [unroll] can stall or fail vkd3d-shader (Issue #33).
     if (hasDepth) {
-        [unroll]
-        for (uint li = gi; li < 100u; li += 64u) {
-            int2 lp = clamp(tileOrigin + int2(li % 10u, li / 10u), int2(0, 0), maxPx);
-            gsPreDepth[li] = g_CurrDepth.Load(int3(lp, 0));
-            gsPreClass[li] = hasClass ? g_MotionClass.Load(int3(lp, 0)) : kClassWorld;
+        int2 lp0 = clamp(tileOrigin + int2(gi % 10u, gi / 10u), int2(0, 0), maxPx);
+        gsPreDepth[gi] = g_CurrDepth.Load(int3(lp0, 0));
+        gsPreClass[gi] = hasClass ? g_MotionClass.Load(int3(lp0, 0)) : kClassWorld;
+        uint li1 = gi + 64u;
+        if (li1 < 100u) {
+            int2 lp1 = clamp(tileOrigin + int2(li1 % 10u, li1 / 10u), int2(0, 0), maxPx);
+            gsPreDepth[li1] = g_CurrDepth.Load(int3(lp1, 0));
+            gsPreClass[li1] = hasClass ? g_MotionClass.Load(int3(lp1, 0)) : kClassWorld;
         }
     } else if (hasClass) {
-        [unroll]
-        for (uint li = gi; li < 100u; li += 64u) {
-            int2 lp = clamp(tileOrigin + int2(li % 10u, li / 10u), int2(0, 0), maxPx);
-            gsPreClass[li] = g_MotionClass.Load(int3(lp, 0));
+        int2 lp0 = clamp(tileOrigin + int2(gi % 10u, gi / 10u), int2(0, 0), maxPx);
+        gsPreClass[gi] = g_MotionClass.Load(int3(lp0, 0));
+        uint li1 = gi + 64u;
+        if (li1 < 100u) {
+            int2 lp1 = clamp(tileOrigin + int2(li1 % 10u, li1 / 10u), int2(0, 0), maxPx);
+            gsPreClass[li1] = g_MotionClass.Load(int3(lp1, 0));
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -146,6 +155,7 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     }
     float2 dilatedMvUV = dilatedMvPx * renderRes.zw;
 
+)" R"(
     // 2. Plane-Predicted Depth Disocclusion (with camera Z-translation compensation)
     float2 currUV = (float2(px) + 0.5f) * renderRes.zw;
     float2 prevUV = currUV + dilatedMvUV;
@@ -341,7 +351,7 @@ SamplerState g_LinearClamp : register(s0);
 
 // Universal Peak-Karis compression (identical for LDR and HDR; sanitizes NaN/Inf/negatives).
 float3 TonemapForward(float3 rgb, bool effectiveHdr) {
-    rgb = any(isnan(rgb) || isinf(rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
+    rgb = !all(abs(rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
 }
@@ -465,13 +475,13 @@ SamplerState g_PointClamp  : register(s1);
 // Universal Peak-Karis forward/inverse tonemapping (applied identically to LDR and HDR
 // so highlight dynamics remain smooth and NaN/Inf/negative inputs are sanitized upfront).
 float3 TonemapForward(float3 rgb, bool effectiveHdr) {
-    rgb = any(isnan(rgb) || isinf(rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
+    rgb = !all(abs(rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
 }
 
 float3 TonemapInverse(float3 tm, bool effectiveHdr) {
-    tm = any(isnan(tm) || isinf(tm)) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
+    tm = !all(abs(tm) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
     float peak = max(tm.r, max(tm.g, tm.b));
     float3 rgb = tm / max(1.0f - peak, 1.0f / 65504.0f);
     return min(rgb, float3(65024.0f, 65024.0f, 64512.0f));
@@ -583,13 +593,18 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     int2 grpMinRenderPx = clamp(int2(floor(grpMinUV * renderRes.xy + jitterAndAlpha.xy)), int2(0, 0), maxRenderPx);
     int2 ldsTileOrigin = grpMinRenderPx - int2(1, 1);
 
+    // Explicit 2-step LDS load avoids [unroll] on runtime SV_GroupIndex bounds (Issue #33).
     if (useLds) {
-        [unroll]
-        for (uint li = gi; li < 100u; li += 64u) {
-            int2 lp = clamp(ldsTileOrigin + int2(li % 10u, li / 10u), int2(0, 0), maxRenderPx);
-            float4 rawS = g_CurrColor.Load(int3(lp, 0));
-            gsResYcc[li] = RGBToYCoCg(TonemapForward(rawS.rgb, effectiveHdr));
-            gsResAlpha[li] = rawS.a;
+        int2 lp0 = clamp(ldsTileOrigin + int2(gi % 10u, gi / 10u), int2(0, 0), maxRenderPx);
+        float4 rawS0 = g_CurrColor.Load(int3(lp0, 0));
+        gsResYcc[gi] = RGBToYCoCg(TonemapForward(rawS0.rgb, effectiveHdr));
+        gsResAlpha[gi] = rawS0.a;
+        uint li1 = gi + 64u;
+        if (li1 < 100u) {
+            int2 lp1 = clamp(ldsTileOrigin + int2(li1 % 10u, li1 / 10u), int2(0, 0), maxRenderPx);
+            float4 rawS1 = g_CurrColor.Load(int3(lp1, 0));
+            gsResYcc[li1] = RGBToYCoCg(TonemapForward(rawS1.rgb, effectiveHdr));
+            gsResAlpha[li1] = rawS1.a;
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -993,9 +1008,9 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     float3 resolvedYCoCg = lerp(clippedHist, currForBlend, saturate(alpha));
     float3 outRgb = TonemapInverse(YCoCgToRGB(resolvedYCoCg), effectiveHdr);
 
-    if (any(isnan(outRgb) || isinf(outRgb))) {
+    if (!all(abs(outRgb) <= 3.402823e38f)) {
         float3 fallbackRgb = g_CurrColor.Load(int3(renderPx, 0)).rgb;
-        outRgb = any(isnan(fallbackRgb) || isinf(fallbackRgb)) ? float3(0.0f, 0.0f, 0.0f) : max(fallbackRgb, 0.0f);
+        outRgb = !all(abs(fallbackRgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(fallbackRgb, 0.0f);
     }
 
     g_OutColor[px] = float4(outRgb, centerAlpha);
@@ -1020,13 +1035,13 @@ RWTexture2D<float4> g_OutFinal : register(u0);
 
 // Universal Peak-Karis compression for Post-RCAS (identical for LDR and HDR).
 float3 TonemapForward(float3 rgb, bool effectiveHdr) {
-    rgb = any(isnan(rgb) || isinf(rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
+    rgb = !all(abs(rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
 }
 
 float3 TonemapInverse(float3 tm, bool effectiveHdr) {
-    tm = any(isnan(tm) || isinf(tm)) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
+    tm = !all(abs(tm) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
     float peak = max(tm.r, max(tm.g, tm.b));
     float3 rgb = tm / max(1.0f - peak, 1.0f / 65504.0f);
     return min(rgb, float3(65024.0f, 65024.0f, 64512.0f));
@@ -1048,11 +1063,17 @@ void cs_taa_post_rcas(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThr
     }
 
     int2 tileOrigin = int2(gid.xy * 8u) - int2(1, 1);
-    [unroll]
-    for (uint li = gi; li < 100u; li += 64u) {
-        int2 lp = clamp(tileOrigin + int2(li % 10u, li / 10u), int2(0, 0), maxPx);
-        float4 raw = g_TaaColor.Load(int3(lp, 0));
-        gsRcasTmA[li] = float4(TonemapForward(raw.rgb, effectiveHdr), raw.a);
+    // Explicit 2-step LDS load avoids [unroll] on runtime SV_GroupIndex bounds (Issue #33).
+    {
+        int2 lp0 = clamp(tileOrigin + int2(gi % 10u, gi / 10u), int2(0, 0), maxPx);
+        float4 raw0 = g_TaaColor.Load(int3(lp0, 0));
+        gsRcasTmA[gi] = float4(TonemapForward(raw0.rgb, effectiveHdr), raw0.a);
+        uint li1 = gi + 64u;
+        if (li1 < 100u) {
+            int2 lp1 = clamp(tileOrigin + int2(li1 % 10u, li1 / 10u), int2(0, 0), maxPx);
+            float4 raw1 = g_TaaColor.Load(int3(lp1, 0));
+            gsRcasTmA[li1] = float4(TonemapForward(raw1.rgb, effectiveHdr), raw1.a);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -1082,8 +1103,8 @@ void cs_taa_post_rcas(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThr
 
     float3 sharpenedTm = saturate((cTm + (nTm + sTm + wTm + eTm) * weight) / max(1.0f + 4.0f * weight, 1e-4f));
     float3 outRgb = TonemapInverse(sharpenedTm, effectiveHdr);
-    if (any(isnan(outRgb) || isinf(outRgb))) {
-        outRgb = any(isnan(center.rgb) || isinf(center.rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(center.rgb, 0.0f);
+    if (!all(abs(outRgb) <= 3.402823e38f)) {
+        outRgb = !all(abs(center.rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(center.rgb, 0.0f);
     }
     g_OutFinal[px] = float4(outRgb, center.a);
 }
@@ -1123,13 +1144,13 @@ VSOut vs_taa_blit(uint id : SV_VertexID) {
 
 // Universal Peak-Karis compression for inline Post-RCAS in ps_taa_blit (identical for LDR and HDR).
 float3 TonemapForwardBlit(float3 rgb) {
-    rgb = any(isnan(rgb) || isinf(rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
+    rgb = !all(abs(rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
 }
 
 float3 TonemapInverseBlit(float3 tm) {
-    tm = any(isnan(tm) || isinf(tm)) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
+    tm = !all(abs(tm) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
     float peak = max(tm.r, max(tm.g, tm.b));
     float3 rgb = tm / max(1.0f - peak, 1.0f / 65504.0f);
     return min(rgb, float3(65024.0f, 65024.0f, 64512.0f));
@@ -1155,8 +1176,8 @@ float4 applyInlinePostRcas(int2 px, int2 maxPx, float sharpness) {
 
     float3 sharpenedTm = saturate((cTm + (nTm + sTm + wTm + eTm) * weight) / max(1.0f + 4.0f * weight, 1e-4f));
     float3 outRgb = TonemapInverseBlit(sharpenedTm);
-    if (any(isnan(outRgb) || isinf(outRgb))) {
-        outRgb = any(isnan(center.rgb) || isinf(center.rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(center.rgb, 0.0f);
+    if (!all(abs(outRgb) <= 3.402823e38f)) {
+        outRgb = !all(abs(center.rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(center.rgb, 0.0f);
     }
     return float4(outRgb, center.a);
 }
@@ -1239,13 +1260,13 @@ RWTexture2D<float4> g_OutColor      : register(u0);
 SamplerState g_LinearClamp : register(s0);
 
 float3 BasicTonemapForward(float3 rgb) {
-    rgb = any(isnan(rgb) || isinf(rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
+    rgb = !all(abs(rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
 }
 
 float3 BasicTonemapInverse(float3 tm) {
-    tm = any(isnan(tm) || isinf(tm)) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
+    tm = !all(abs(tm) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
     float peak = max(tm.r, max(tm.g, tm.b));
     float3 rgb = tm / max(1.0f - peak, 1.0f / 65504.0f);
     return min(rgb, float3(65024.0f, 65024.0f, 64512.0f));
@@ -1349,8 +1370,8 @@ void cs_basic_taa_resolve(uint3 dtid : SV_DispatchThreadID) {
     }
 
     float3 outRgb = BasicTonemapInverse(BasicYCoCgToRGB(resolvedYcc));
-    if (any(isnan(outRgb) || isinf(outRgb))) {
-        outRgb = any(isnan(centerRaw.rgb) || isinf(centerRaw.rgb)) ? float3(0.0f, 0.0f, 0.0f) : max(centerRaw.rgb, 0.0f);
+    if (!all(abs(outRgb) <= 3.402823e38f)) {
+        outRgb = !all(abs(centerRaw.rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(centerRaw.rgb, 0.0f);
     }
     g_OutColor[px] = float4(outRgb, centerRaw.a);
 }

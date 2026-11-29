@@ -12,6 +12,8 @@ namespace edpe {
 // ============================================================================
 
 inline constexpr char kRFlowPyr0Shader[] = R"(
+// vkd3d-shader (Wine/Proton) lacks SM4 isfinite; NaN/Inf fail this compare. Works for scalars and vectors.
+#define isfinite(x) (abs(x) <= 3.402823e38)
 static const uint kClassSky           = 0u;
 static const uint kClassCockpitStatic = 2u;
 static const uint kClassWeapon        = 4u;
@@ -181,6 +183,8 @@ void cs_rflow_pyr1(uint3 dtid : SV_DispatchThreadID) {
 )";
 
 inline constexpr char kRFlowCoarseShader[] = R"(
+// vkd3d-shader (Wine/Proton) lacks SM4 isfinite; NaN/Inf fail this compare. Works for scalars and vectors.
+#define isfinite(x) (abs(x) <= 3.402823e38)
 cbuffer RFlowSearchCB : register(b0) {
     float4 renderRes;  // x: rW, y: rH, z: 1/rW, w: 1/rH
     float4 gridRes;    // x: gW, y: gH, z: 1/gW, w: 1/gH (eighthRes here)
@@ -335,7 +339,9 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
         float2(-24.0f, -24.0f), float2( 24.0f, -24.0f),
         float2(-24.0f,  24.0f), float2( 24.0f,  24.0f)
     };
-    [unroll]
+    // Keep [loop] (not [unroll]) so vkd3d-shader (Wine/Proton) does not stall
+    // inlining evalSadE() with array-by-value arguments across 16+ unrolled sites (Issue #33).
+    [loop]
     for (int oi = 0; oi < 8; ++oi) {
         float2 cand = kOuter8[oi];
         float sad = evalSadE(ep, eMax, baseMv, cand, currY, currD, tapW, invSumW);
@@ -355,7 +361,7 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
         float2(-4.0f, -4.0f), float2( 4.0f, -4.0f),
         float2(-4.0f,  4.0f), float2( 4.0f,  4.0f)
     };
-    [unroll]
+    [loop]
     for (int si = 0; si < 8; ++si) {
         float2 cand = stage1Delta + kStep4[si];
         float sad = evalSadE(ep, eMax, baseMv, cand, currY, currD, tapW, invSumW);
@@ -372,6 +378,8 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
 )";
 
 inline constexpr char kRFlowRefineShader[] = R"(
+// vkd3d-shader (Wine/Proton) lacks SM4 isfinite; NaN/Inf fail this compare. Works for scalars and vectors.
+#define isfinite(x) (abs(x) <= 3.402823e38)
 cbuffer RFlowRefineCB : register(b0) {
     float4 renderRes;  // x: rW, y: rH, z: 1/rW, w: 1/rH
     float4 gridRes;    // x: qW, y: qH, z: 1/qW, w: 1/qH (quarterRes)
@@ -551,7 +559,9 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
     float bestCost = baseSad;
     float bestSad = baseSad;
 
-    [unroll]
+    // Keep candidate-search loops as [loop] (not [unroll]) so evalSadQ() is inlined
+    // at 7 sites instead of 32; prevents vkd3d-shader IR explosion/hang on Linux (Issue #33).
+    [loop]
     for (int ci = 0; ci < 5; ++ci) {
         float2 cand = g_CoarseFlow.Load(int3(clamp(ep + kCoarseOff[ci], int2(0, 0), eMax), 0)).xy;
         if (dot(cand, cand) > 0.01f && all(isfinite(cand))) {
@@ -572,9 +582,9 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
 
     // Fine Step 1: +-4 px 3x3 around initDelta
     float2 bestDelta = initDelta;
-    [unroll]
+    [loop]
     for (int dy4 = -1; dy4 <= 1; ++dy4) {
-        [unroll]
+        [loop]
         for (int dx4 = -1; dx4 <= 1; ++dx4) {
             if (dx4 == 0 && dy4 == 0) continue;
             float2 cand = initDelta + float2(float(dx4 * 4), float(dy4 * 4));
@@ -596,7 +606,7 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
         float2(-2.0f, -2.0f), float2( 2.0f, -2.0f),
         float2(-2.0f,  2.0f), float2( 2.0f,  2.0f)
     };
-    [unroll]
+    [loop]
     for (int s2 = 0; s2 < 8; ++s2) {
         float2 cand = step1Delta + kStep2[s2];
         float sad = evalSadQ(qp, qMax, baseMv, cand, currY, currD, tapW, invSumW);
@@ -610,26 +620,27 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
 
     // Fine Step 3: +-1 px 4-cardinal + parabolic sub-pixel refinement
     float2 step2Delta = bestDelta;
-    float sL = evalSadQ(qp, qMax, baseMv, step2Delta + float2(-1.0f,  0.0f), currY, currD, tapW, invSumW);
-    float sR = evalSadQ(qp, qMax, baseMv, step2Delta + float2( 1.0f,  0.0f), currY, currD, tapW, invSumW);
-    float sU = evalSadQ(qp, qMax, baseMv, step2Delta + float2( 0.0f, -1.0f), currY, currD, tapW, invSumW);
-    float sD = evalSadQ(qp, qMax, baseMv, step2Delta + float2( 0.0f,  1.0f), currY, currD, tapW, invSumW);
     float sC = bestSad;
-
-    float2 cand1[4] = {
-        step2Delta + float2(-1.0f,  0.0f),
-        step2Delta + float2( 1.0f,  0.0f),
-        step2Delta + float2( 0.0f, -1.0f),
-        step2Delta + float2( 0.0f,  1.0f)
-    };
-    float sad1[4] = { sL, sR, sU, sD };
-    [unroll]
+    float sL = 0.0f;
+    float sR = 0.0f;
+    float sU = 0.0f;
+    float sD = 0.0f;
+    [loop]
     for (int s1 = 0; s1 < 4; ++s1) {
-        float cost = sad1[s1] + 0.0005f * length(cand1[s1]);
+        float2 off1 = (s1 == 0) ? float2(-1.0f,  0.0f) :
+                      (s1 == 1) ? float2( 1.0f,  0.0f) :
+                      (s1 == 2) ? float2( 0.0f, -1.0f) : float2(0.0f, 1.0f);
+        float2 cand = step2Delta + off1;
+        float sad = evalSadQ(qp, qMax, baseMv, cand, currY, currD, tapW, invSumW);
+        if (s1 == 0) sL = sad;
+        else if (s1 == 1) sR = sad;
+        else if (s1 == 2) sU = sad;
+        else sD = sad;
+        float cost = sad + 0.0005f * length(cand);
         if (cost < bestCost) {
             bestCost = cost;
-            bestSad = sad1[s1];
-            bestDelta = cand1[s1];
+            bestSad = sad;
+            bestDelta = cand;
         }
     }
 
@@ -657,10 +668,21 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
     if (bestSad < baseSad * 0.40f && bestSad < 0.055f && dMag >= 1.75f && dMag <= 32.0f) {
         float2 dir  = bestDelta / max(dMag, 1e-4f);
         float2 perp = float2(-dir.y, dir.x);
-        float sadDirP  = evalSadQ(qp, qMax, baseMv, bestDelta + dir  * 4.0f, currY, currD, tapW, invSumW);
-        float sadDirM  = evalSadQ(qp, qMax, baseMv, bestDelta - dir  * 4.0f, currY, currD, tapW, invSumW);
-        float sadPerpP = evalSadQ(qp, qMax, baseMv, bestDelta + perp * 4.0f, currY, currD, tapW, invSumW);
-        float sadPerpM = evalSadQ(qp, qMax, baseMv, bestDelta - perp * 4.0f, currY, currD, tapW, invSumW);
+        float sadDirP = 0.0f;
+        float sadDirM = 0.0f;
+        float sadPerpP = 0.0f;
+        float sadPerpM = 0.0f;
+        [loop]
+        for (int ui = 0; ui < 4; ++ui) {
+            float2 uOff = (ui == 0) ? ( dir  * 4.0f) :
+                          (ui == 1) ? (-dir  * 4.0f) :
+                          (ui == 2) ? ( perp * 4.0f) : (-perp * 4.0f);
+            float uSad = evalSadQ(qp, qMax, baseMv, bestDelta + uOff, currY, currD, tapW, invSumW);
+            if (ui == 0) sadDirP = uSad;
+            else if (ui == 1) sadDirM = uSad;
+            else if (ui == 2) sadPerpP = uSad;
+            else sadPerpM = uSad;
+        }
         if (min(sadDirP, sadDirM) > bestSad + 0.012f && max(sadPerpP, sadPerpM) > bestSad + 0.015f) {
             float2 prevCenterPx = float2(qp) * 4.0f + 2.0f + baseMv + bestDelta + extraRes.zw;
             float2 prevCenterUv = prevCenterPx * 0.25f * gridRes.zw;
@@ -680,6 +702,8 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
 )";
 
 inline constexpr char kRFlowApplyShader[] = R"(
+// vkd3d-shader (Wine/Proton) lacks SM4 isfinite; NaN/Inf fail this compare. Works for scalars and vectors.
+#define isfinite(x) (abs(x) <= 3.402823e38)
 static const uint kClassSky           = 0u;
 static const uint kClassCockpitStatic = 2u;
 static const uint kClassWeapon        = 4u;
