@@ -464,8 +464,8 @@ int main() {
     }
     gFastMode = usedWarp || isFastTestEnv();
     if (gFastMode) {
-        gWidth = 960;
-        gHeight = 540;
+        gWidth = 1280;
+        gHeight = 720;
         gRailHalfW = 0.015f * (3840.0f / static_cast<float>(gWidth));
     }
     if (FAILED(hr) || !device || !ctx) {
