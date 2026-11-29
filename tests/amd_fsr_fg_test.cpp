@@ -115,8 +115,12 @@ int main() {
     ComPtr<ID3D11DeviceContext4> ctx4;
     if (FAILED(d3d11Ctx.As(&ctx4))) return fail("QueryInterface(ID3D11DeviceContext4) failed");
 
-    constexpr uint32_t W = 2560;
-    constexpr uint32_t H = 1440;
+    wchar_t envBuf[16]{};
+    const bool fastMode = GetEnvironmentVariableW(L"EDPE_FAST_TESTS", envBuf, 16) > 0 ||
+                          GetEnvironmentVariableW(L"CI", envBuf, 16) > 0 ||
+                          GetEnvironmentVariableW(L"GITHUB_ACTIONS", envBuf, 16) > 0;
+    const uint32_t W = fastMode ? 640u : 2560u;
+    const uint32_t H = fastMode ? 360u : 1440u;
 
     WNDCLASSW wc{};
     wc.lpfnWndProc = fsrFgTestWndProc;
@@ -222,7 +226,7 @@ int main() {
     QueryPerformanceFrequency(&qpcFreq);
     QueryPerformanceCounter(&tStart);
 
-    constexpr uint32_t kFrames = 30;
+    const uint32_t kFrames = fastMode ? 8u : 30u;
     for (uint32_t f = 1; f <= kFrames; ++f) {
         const float t = static_cast<float>(f) / static_cast<float>(kFrames);
         const float bg[4] = {0.1f + 0.6f * t, 0.25f, 0.7f - 0.5f * t, 1.0f};

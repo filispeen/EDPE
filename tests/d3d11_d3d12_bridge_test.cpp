@@ -805,10 +805,15 @@ int main() {
     }
     std::printf("Correctness test PASSED on %ls.\n", adapterName.c_str());
 
-    if (isHardware) {
+    wchar_t envBuf[16]{};
+    const bool fastMode = GetEnvironmentVariableW(L"EDPE_FAST_TESTS", envBuf, 16) > 0 ||
+                          GetEnvironmentVariableW(L"CI", envBuf, 16) > 0 ||
+                          GetEnvironmentVariableW(L"GITHUB_ACTIONS", envBuf, 16) > 0;
+    if (isHardware && !fastMode) {
         runBenchmark1440p(d3d11Dev.Get(), d3d11Ctx.Get(), adapter3.Get(), adapterName);
     } else {
-        std::printf("Hardware D3D12 adapter unavailable; 1440p hardware benchmark skipped.\n");
+        std::printf("1440p hardware benchmark skipped (%s).\n",
+                    fastMode ? "fast/CI mode" : "hardware D3D12 adapter unavailable");
     }
 
     return 0;

@@ -115,5 +115,7 @@ runs:
     - name: Run Tests
       if: inputs.run-tests == 'true'
       shell: pwsh
+      env:
+        EDPE_FAST_TESTS: '1'
       run: |
         ctest --test-dir build --parallel --output-on-failure

@@ -18,8 +18,16 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-constexpr uint32_t kWidth = 3840;
-constexpr uint32_t kHeight = 2160;
+uint32_t gWidth = 3840;
+uint32_t gHeight = 2160;
+bool gFastMode = false;
+
+bool isFastTestEnv() {
+    wchar_t buf[16]{};
+    return GetEnvironmentVariableW(L"EDPE_FAST_TESTS", buf, 16) > 0 ||
+           GetEnvironmentVariableW(L"CI", buf, 16) > 0 ||
+           GetEnvironmentVariableW(L"GITHUB_ACTIONS", buf, 16) > 0;
+}
 constexpr float kScaleX = 0.9f;
 constexpr float kScaleY = 1.6f;
 constexpr float kDepthB = 0.025f;
@@ -31,7 +39,7 @@ constexpr float kPillarMinY = -2.0f;
 constexpr float kPillarMaxY = 2.5f;
 // Distant thin vertical railing bars at z = 21.5m (~2.5 px wide at 3840x2160)
 constexpr float kRailZ = 21.5f;
-constexpr float kRailHalfW = 0.015f; // ~2.4 px wide on 4K screen at z=21.5m
+float gRailHalfW = 0.015f; // ~2.4 px wide on 4K screen at z=21.5m (scaled with gWidth)
 constexpr float kRailMinY = -2.0f;
 constexpr float kRailMaxY = 1.6f;
 
@@ -105,7 +113,7 @@ float unpackLuma(uint32_t rgba) {
 // with exact subpixel Halton jitter offset applied in screen space.
 RenderedScene renderScene(const edpe::CameraProjection& cam, float jitterX, float jitterY) {
     RenderedScene out;
-    const size_t n = static_cast<size_t>(kWidth) * kHeight;
+    const size_t n = static_cast<size_t>(gWidth) * gHeight;
     out.color.assign(n, packRgba(0.06f, 0.06f, 0.07f));
     out.depth.assign(n, 0.0f);
     out.surface.assign(n, SurfaceKind::BackWall);
@@ -115,13 +123,13 @@ RenderedScene renderScene(const edpe::CameraProjection& cam, float jitterX, floa
     const float cy = cam.worldFromView[7];
     const float cz = cam.worldFromView[11];
 
-    for (uint32_t iy = 0; iy < kHeight; ++iy) {
-        for (uint32_t ix = 0; ix < kWidth; ++ix) {
+    for (uint32_t iy = 0; iy < gHeight; ++iy) {
+        for (uint32_t ix = 0; ix < gWidth; ++ix) {
             // Unjittered pixel center corresponding to rasterized sample (ix + 0.5, iy + 0.5)
             const float ux = (static_cast<float>(ix) + 0.5f) - jitterX;
             const float uy = (static_cast<float>(iy) + 0.5f) - jitterY;
-            const float ndcX = 2.0f * ux / static_cast<float>(kWidth) - 1.0f;
-            const float ndcY = 1.0f - 2.0f * uy / static_cast<float>(kHeight);
+            const float ndcX = 2.0f * ux / static_cast<float>(gWidth) - 1.0f;
+            const float ndcY = 1.0f - 2.0f * uy / static_cast<float>(gHeight);
 
             const float vx = ndcX / cam.scaleX;
             const float vy = ndcY / cam.scaleY;
@@ -171,7 +179,7 @@ RenderedScene renderScene(const edpe::CameraProjection& cam, float jitterX, floa
                     if (wx >= -4.8f && wx <= -1.8f && wy >= kRailMinY && wy <= kRailMaxY) {
                         const float cell = std::fmod(std::fabs(wx + 10.0f), 0.45f);
                         const float distToBar = (std::min)(cell, 0.45f - cell);
-                        if (distToBar <= kRailHalfW) {
+                        if (distToBar <= gRailHalfW) {
                             bestZ = t;
                             kind = SurfaceKind::DistantRail;
                             r = 0.88f; g = 0.82f; b = 0.45f;
@@ -194,7 +202,7 @@ RenderedScene renderScene(const edpe::CameraProjection& cam, float jitterX, floa
                 }
             }
 
-            const size_t idx = static_cast<size_t>(iy) * kWidth + ix;
+            const size_t idx = static_cast<size_t>(iy) * gWidth + ix;
             out.color[idx] = packRgba(r, g, b);
             out.depth[idx] = (bestZ < 1e8f) ? std::clamp(cam.depthB / bestZ, 0.0f, 1.0f) : 0.0f;
             out.surface[idx] = kind;
@@ -210,10 +218,10 @@ bool uploadDepth32G8(ID3D11DeviceContext* ctx, ID3D11Texture2D* dst, ID3D11Textu
     if (FAILED(ctx->Map(staging, 0, D3D11_MAP_WRITE, 0, &m))) return false;
     struct D32S32 { float d; uint32_t s; };
     auto* bytes = static_cast<uint8_t*>(m.pData);
-    for (uint32_t y = 0; y < kHeight; ++y) {
+    for (uint32_t y = 0; y < gHeight; ++y) {
         auto* row = reinterpret_cast<D32S32*>(bytes + static_cast<size_t>(y) * m.RowPitch);
-        const float* src = depth.data() + static_cast<size_t>(y) * kWidth;
-        for (uint32_t x = 0; x < kWidth; ++x) {
+        const float* src = depth.data() + static_cast<size_t>(y) * gWidth;
+        for (uint32_t x = 0; x < gWidth; ++x) {
             row[x].d = src[x];
             row[x].s = 0u;
         }
@@ -265,14 +273,14 @@ bool runMotionProfile(ID3D11Device* device, ID3D11DeviceContext* ctx,
         }
 
         const auto camNow = buildCamera(px, py, pz, yaw, pitch, roll);
-        const auto jit = edpe::projectionJitter(static_cast<uint64_t>(t), kWidth, kHeight, 8u);
+        const auto jit = edpe::projectionJitter(static_cast<uint64_t>(t), gWidth, gHeight, 8u);
         const auto scene = renderScene(camNow, jit.pixelX, jit.pixelY);
         RenderedScene refUnjittered;
         if (t >= kEvalStart - 1) {
             refUnjittered = renderScene(camNow, 0.0f, 0.0f);
         }
 
-        ctx->UpdateSubresource(colorTex, 0, nullptr, scene.color.data(), kWidth * sizeof(uint32_t), 0);
+        ctx->UpdateSubresource(colorTex, 0, nullptr, scene.color.data(), gWidth * sizeof(uint32_t), 0);
         if (!uploadDepth32G8(ctx, depthTex[curIdx], depthStaging, scene.depth)) {
             return false;
         }
@@ -283,7 +291,7 @@ bool runMotionProfile(ID3D11Device* device, ID3D11DeviceContext* ctx,
 
         // Enable clampCockpit=true + enableReactiveOutput=true to validate both hangar floor
         // world-motion preservation and MotionPass -> TaaPass disocclusion rejection.
-        if (!motionPass.render(depthSrv[curIdx], camNow, camPrev, kWidth, kHeight,
+        if (!motionPass.render(depthSrv[curIdx], camNow, camPrev, gWidth, gHeight,
                                jit.pixelX, jit.pixelY,
                                isReset ? 0.0f : prevJ.pixelX,
                                isReset ? 0.0f : prevJ.pixelY,
@@ -303,8 +311,8 @@ bool runMotionProfile(ID3D11Device* device, ID3D11DeviceContext* ctx,
         }
 
         if (!taaPass.render(ctx, colorSrv, motionPass.output(), depthSrv[curIdx],
-                            outRtv, outTex, kWidth, kHeight,
-                            jit.pixelX, jit.pixelY, isReset, kWidth, kHeight,
+                            outRtv, outTex, gWidth, gHeight,
+                            jit.pixelX, jit.pixelY, isReset, gWidth, gHeight,
                             isReset ? 0.0f : prevJ.pixelX,
                             isReset ? 0.0f : prevJ.pixelY,
                             kDepthB, prevDepthSrv, DXGI_FORMAT_UNKNOWN,
@@ -320,10 +328,10 @@ bool runMotionProfile(ID3D11Device* device, ID3D11DeviceContext* ctx,
             if (FAILED(ctx->Map(readbackStaging, 0, D3D11_MAP_READ, 0, &mapped))) return false;
             const auto* base = static_cast<const uint8_t*>(mapped.pData);
 
-            for (uint32_t y = 4; y < kHeight - 4; ++y) {
+            for (uint32_t y = 4; y < gHeight - 4; ++y) {
                 const auto* row = reinterpret_cast<const uint32_t*>(base + static_cast<size_t>(y) * mapped.RowPitch);
-                for (uint32_t x = 4; x < kWidth - 4; ++x) {
-                    const size_t idx = static_cast<size_t>(y) * kWidth + x;
+                for (uint32_t x = 4; x < gWidth - 4; ++x) {
+                    const size_t idx = static_cast<size_t>(y) * gWidth + x;
                     const float outL = unpackLuma(row[x]);
 
                     // 1. Newly disoccluded dark back-wall pixels that were covered by the bright pillar last frame
@@ -333,7 +341,7 @@ bool runMotionProfile(ID3D11Device* device, ID3D11DeviceContext* ctx,
                         bool nearOtherSurface = false;
                         for (int oy = -1; oy <= 1 && !nearOtherSurface; ++oy) {
                             for (int ox = -1; ox <= 1; ++ox) {
-                                if (refUnjittered.surface[static_cast<size_t>(y + oy) * kWidth + (x + ox)] != SurfaceKind::BackWall) {
+                                if (refUnjittered.surface[static_cast<size_t>(y + oy) * gWidth + (x + ox)] != SurfaceKind::BackWall) {
                                     nearOtherSurface = true;
                                     break;
                                 }
@@ -352,7 +360,7 @@ bool runMotionProfile(ID3D11Device* device, ID3D11DeviceContext* ctx,
                         bool uniformPatch = true;
                         for (int oy = -1; oy <= 1 && uniformPatch; ++oy) {
                             for (int ox = -1; ox <= 1; ++ox) {
-                                if (std::fabs(refUnjittered.luma[static_cast<size_t>(y + oy) * kWidth + (x + ox)] - refL) >= 0.02f) {
+                                if (std::fabs(refUnjittered.luma[static_cast<size_t>(y + oy) * gWidth + (x + ox)] - refL) >= 0.02f) {
                                     uniformPatch = false;
                                     break;
                                 }
@@ -367,13 +375,13 @@ bool runMotionProfile(ID3D11Device* device, ID3D11DeviceContext* ctx,
             }
             // 3. Distant 2-3px thin railing visibility & temporal flicker stability
             std::vector<float> curRowPeaks;
-            curRowPeaks.reserve(kHeight / 2);
-            for (uint32_t y = kHeight / 4; y < (kHeight * 5) / 8; y += 2) {
+            curRowPeaks.reserve(gHeight / 2);
+            for (uint32_t y = gHeight / 4; y < (gHeight * 5) / 8; y += 2) {
                 const auto* row = reinterpret_cast<const uint32_t*>(base + static_cast<size_t>(y) * mapped.RowPitch);
                 float rowMaxRail = 0.0f;
                 bool hasRail = false;
-                for (uint32_t x = 4; x < kWidth / 2; ++x) {
-                    if (refUnjittered.surface[static_cast<size_t>(y) * kWidth + x] == SurfaceKind::DistantRail) {
+                for (uint32_t x = 4; x < gWidth / 2; ++x) {
+                    if (refUnjittered.surface[static_cast<size_t>(y) * gWidth + x] == SurfaceKind::DistantRail) {
                         hasRail = true;
                         for (int ox = -1; ox <= 1; ++ox) {
                             rowMaxRail = (std::max)(rowMaxRail, unpackLuma(row[x + ox]));
@@ -446,11 +454,19 @@ int main() {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
     const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    bool usedWarp = false;
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
         levels, 2, D3D11_SDK_VERSION, &device, nullptr, &ctx);
     if (FAILED(hr)) {
+        usedWarp = true;
         hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
             levels, 2, D3D11_SDK_VERSION, &device, nullptr, &ctx);
+    }
+    gFastMode = usedWarp || isFastTestEnv();
+    if (gFastMode) {
+        gWidth = 960;
+        gHeight = 540;
+        gRailHalfW = 0.015f * (3840.0f / static_cast<float>(gWidth));
     }
     if (FAILED(hr) || !device || !ctx) {
         std::printf("Failed to initialize D3D11 device\n");
@@ -467,8 +483,8 @@ int main() {
 
     auto makeTex = [&](DXGI_FORMAT fmt, UINT bind, D3D11_USAGE usage, UINT cpu, ComPtr<ID3D11Texture2D>& out) {
         D3D11_TEXTURE2D_DESC td{};
-        td.Width = kWidth;
-        td.Height = kHeight;
+        td.Width = gWidth;
+        td.Height = gHeight;
         td.MipLevels = 1;
         td.ArraySize = 1;
         td.Format = fmt;
@@ -522,8 +538,8 @@ int main() {
     };
 
     auto runFarSilhouette150mTest = [&]() -> bool {
-        constexpr uint32_t kFw = 1280;
-        constexpr uint32_t kFh = 720;
+        const uint32_t kFw = gFastMode ? 640u : 1280u;
+        const uint32_t kFh = gFastMode ? 360u : 720u;
         constexpr float kFarZ = 150.0f;
         constexpr float kSlabHalfW = 12.0f;
 
@@ -1154,7 +1170,7 @@ int main() {
         return ok;
     };
 
-    std::printf("[TAA_Motion_Ghosting_And_Smearing_Suite 3840x2160]\n");
+    std::printf("[TAA_Motion_Ghosting_And_Smearing_Suite %ux%u%s]\n", gWidth, gHeight, gFastMode ? " fast" : "");
     ID3D11Texture2D* dTexRaw[2] = { depthTex[0].Get(), depthTex[1].Get() };
     ID3D11ShaderResourceView* dSrvRaw[2] = { depthSrv[0].Get(), depthSrv[1].Get() };
 

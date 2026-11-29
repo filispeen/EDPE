@@ -470,6 +470,18 @@ add_test(NAME proxy_alias_smoke COMMAND "${EDPE_STAGE}/proxy_smoke.exe"
     "${EDPE_STAGE}/dxgi.dll" "${EDPE_STAGE}/edpe.log")
 set_tests_properties(proxy_alias_smoke PROPERTIES RUN_SERIAL TRUE)
 
+# Limit concurrent multi-threaded WARP GPU tests to prevent CPU oversubscription
+# and schedule the longest tests first under `ctest --parallel`.
+set_tests_properties(upscaler_dejitter PROPERTIES COST 100 PROCESSORS 2)
+set_tests_properties(residual_flow PROPERTIES COST 95 PROCESSORS 2)
+set_tests_properties(taa_motion_ghosting PROPERTIES COST 90 PROCESSORS 2)
+set_tests_properties(amd_fsr_fg PROPERTIES COST 80 PROCESSORS 2)
+set_tests_properties(fg_integration PROPERTIES COST 60 PROCESSORS 2)
+set_tests_properties(d3d11_d3d12_bridge PROPERTIES COST 50 PROCESSORS 2)
+set_tests_properties(nvidia_sl_fg PROPERTIES COST 30 PROCESSORS 2)
+set_tests_properties(d3d12_presenter PROPERTIES COST 20 PROCESSORS 2)
+set_tests_properties(motion_gpu PROPERTIES COST 15 PROCESSORS 2)
+
 # === NGX PROBE (standalone, never part of EDPE.dll or the proxy) ===
 # ngx_probe       child: real NGX SDK calls on a hardware adapter, one log line per stage
 # ngx_probe_host  parent: runs the child with a 30 s wall-clock timeout and kills it on hang
