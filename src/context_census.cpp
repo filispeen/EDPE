@@ -6922,7 +6922,8 @@ static void tryCaptureDynamicViewmodelDrawInstanced(ID3D11DeviceContext* context
     UINT start_instance, DrawIndexedInstancedFn forward) {
     if (!context || !forward || !s_scene_depth_bound.load(std::memory_order_relaxed) ||
         g_is_evaluating_upscaler.load(std::memory_order_relaxed)) return;
-    if (s_upscale_evaluated_this_frame || instance_count != 1u || index_count < 3u || index_count > 250000u) return;
+    if (s_upscale_evaluated_this_frame || instance_count == 0u || instance_count > edpe::kSkinnedNpcMaxInstancesPerDraw ||
+        index_count < 3u || index_count > 250000u) return;
     if (!edpe::UpscalerManager::instance().isReconstructionActive() &&
         !edpe::FgRuntime::instance().isMotionNeeded()) return;
 
@@ -12158,8 +12159,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         if (!s_weapon_motion_logged_active) {
                             s_weapon_motion_logged_active = true;
                             wchar_t wmLog[160];
-                            swprintf_s(wmLog, L"EDPE: WeaponMotion active matched=%u captured=%u",
-                                s_weapon_motion.matchedDrawCount(), s_weapon_motion.capturedDrawCount());
+                            swprintf_s(wmLog, L"EDPE: WeaponMotion active matched=%u npcMatched=%u captured=%u",
+                                s_weapon_motion.matchedDrawCount(), s_weapon_motion.matchedNpcDrawCount(),
+                                s_weapon_motion.capturedDrawCount());
                             EdpeLog(wmLog);
                         }
                     }

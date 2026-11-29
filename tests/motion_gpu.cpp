@@ -1274,5 +1274,80 @@ int main() {
         return 189;
     }
 
+    // Skinned NPC Stream-Output motion override test:
+    // 1) Verify known skinned NPC VS hash classification.
+    if (!edpe::isSkinnedNpcVertexShader(0xD99AFDC250D19A3Full) ||
+        !edpe::isSkinnedNpcVertexShader(0xA6A39338C06E03A1ull) ||
+        !edpe::isSkinnedNpcVertexShader(0x33A5025C48FC8259ull) ||
+        edpe::isSkinnedNpcVertexShader(0x123456789ABCDEF0ull)) {
+        return 190;
+    }
+    // 2) Verify WeaponMotionTracker::resolve tags isSkinnedNpc=true draws with w=2.0
+    //    and MotionPass applies exact NPC MV (class=Weapon, reactive=0) on world pixels.
+    {
+        edpe::WeaponMotionTracker npc_tracker;
+        if (!npc_tracker.initialize(device.Get())) return 191;
+        const edpe::WeaponDrawIdentity npc_id{1u, 0x12340056u, 6u, 1u};
+        const float npc_d = 0.01f;
+        const std::array<float, 24> prev_quad = {
+            -1.0f,  1.0f, npc_d, 1.0f,
+             1.0f,  1.0f, npc_d, 1.0f,
+            -1.0f, -1.0f, npc_d, 1.0f,
+             1.0f,  1.0f, npc_d, 1.0f,
+             1.0f, -1.0f, npc_d, 1.0f,
+            -1.0f, -1.0f, npc_d, 1.0f,
+        };
+        // Shift current quad +1.0 px in X (NDC +0.5 on 4x4 target) -> expected MV = (-1.0, 0.0)
+        const std::array<float, 24> cur_quad = {
+            -0.5f,  1.0f, npc_d, 1.0f,
+             1.5f,  1.0f, npc_d, 1.0f,
+            -0.5f, -1.0f, npc_d, 1.0f,
+             1.5f,  1.0f, npc_d, 1.0f,
+             1.5f, -1.0f, npc_d, 1.0f,
+            -0.5f, -1.0f, npc_d, 1.0f,
+        };
+        const D3D11_BOX quad_box{0u, 0u, 0u, static_cast<UINT>(sizeof(prev_quad)), 1u, 1u};
+        npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
+        uint32_t off0 = 0;
+        if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off0, true)) return 192;
+        context->UpdateSubresource(npc_tracker.currentSoBuffer(), 0, &quad_box, prev_quad.data(), 0, 0);
+
+        npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
+        uint32_t off1 = 0;
+        if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off1, true)) return 193;
+        context->UpdateSubresource(npc_tracker.currentSoBuffer(), 0, &quad_box, cur_quad.data(), 0, 0);
+
+        if (!npc_tracker.resolve(context.Get(), 0.0f, 0.0f, 0.0f, 0.0f, false, em_depth_srv.Get()) ||
+            npc_tracker.matchedNpcDrawCount() != 1u || !npc_tracker.weaponMotionSrv()) {
+            return 194;
+        }
+        if (!pass.render(em_depth_srv.Get(), walkPrev, walkPrev, 4, 4,
+                0.0f, 0.0f, 0.0f, 0.0f, false, nullptr,
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, npc_tracker.weaponMotionSrv(), nullptr, nullptr, 0u,
+                /*clampCockpit=*/false, /*enableReactiveOutput=*/true, /*inSrv=*/false,
+                nullptr) ||
+            !pass.outputTexture() || !pass.pixelClassTexture()) {
+            return 195;
+        }
+        context->CopyResource(readback.Get(), pass.outputTexture());
+        if (FAILED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 196;
+        const auto* npc_row = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch);
+        const float npc_mvx = DirectX::PackedVector::XMConvertHalfToFloat(npc_row[1 * 2 + 0]);
+        const float npc_mvy = DirectX::PackedVector::XMConvertHalfToFloat(npc_row[1 * 2 + 1]);
+        context->Unmap(readback.Get(), 0);
+        if (std::fabs(npc_mvx - (-1.0f)) > 0.05f || std::fabs(npc_mvy) > 0.05f) {
+            return 197;
+        }
+        context->CopyResource(cls_rb.Get(), pass.pixelClassTexture());
+        if (FAILED(context->Map(cls_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 198;
+        const std::uint8_t npc_cls = (static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch)[1];
+        context->Unmap(cls_rb.Get(), 0);
+        if (npc_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
+            return 199;
+        }
+    }
+
     return 0;
 }

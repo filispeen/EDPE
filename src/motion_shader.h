@@ -72,7 +72,7 @@ void cs_cockpit_tiles(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, u
         uint st = sceneStencil.Load(int3(tid.xy, 0)).g;
         if ((st & kCockpitStencilBit) != 0u) {
             float4 nwm = weaponMotion.Load(int3(tid.xy, 0));
-            if (nwm.w > 0.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= 90000.0) {
+            if (nwm.w > 0.5 && nwm.w < 1.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= 90000.0) {
                 val = float3(nwm.xy, 1.0);
             }
         }
@@ -221,7 +221,7 @@ bool sampleCockpitNeighborMotion(int2 pixCoord, int2 maxCoord, out float2 outMv)
             uint st = sceneStencil.Load(int3(sc, 0)).g;
             if ((st & kCockpitStencilBit) == 0u) continue;
             float4 nwm = weaponMotion.Load(int3(sc, 0));
-            if (nwm.w > 0.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= 90000.0) {
+            if (nwm.w > 0.5 && nwm.w < 1.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= 90000.0) {
                 sum += nwm.xy;
                 ++count;
             }
@@ -264,7 +264,7 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
                 int2 sc = clamp(pixCoord + kProbe[i], int2(0, 0), maxCoord);
                 if ((sceneStencil.Load(int3(sc, 0)).g & kCockpitStencilBit) == 0u) continue;
                 float4 nwm = weaponMotion.Load(int3(sc, 0));
-                if (nwm.w > 0.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= 90000.0) {
+                if (nwm.w > 0.5 && nwm.w < 1.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= 90000.0) {
                     if (length(wm.xy - nwm.xy) <= 25.0) {
                         localAgreed = true;
                         break;
@@ -295,7 +295,7 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
             float nd = sceneDepth.Load(int3(sc, 0));
             if (!(nd > 0.0 && nd <= 1.0) || (depthB > 0.0 && (depthB / nd) >= 0.60)) continue;
             float4 nwm = weaponMotion.Load(int3(sc, 0));
-            if (nwm.w > 0.5 && all(isfinite(nwm.xyz)) && dot(nwm.xy, nwm.xy) <= 90000.0) {
+            if (nwm.w > 0.5 && nwm.w < 1.5 && all(isfinite(nwm.xyz)) && dot(nwm.xy, nwm.xy) <= 90000.0) {
                 nSamples[nCount] = nwm.xy;
                 nSum += nwm.xy;
                 nCount++;
@@ -379,6 +379,30 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
             prevFootprintHasOccluder = (maxPrevD > max(expectedPriorDepth * 1.35, 1e-5));
         }
     }
+
+#if EDPE_MOTION_HAS_WEAPON
+    // Per-vertex skinned NPC motion override (coverageTag == 2.0 from Stream-Output capture):
+    // Depth-verified against sceneDepth in WeaponMotionTracker::resolve; object-space residual
+    // is sanity-checked against worldMv (<= 96 px/f) to stay immune to culled-instance swaps.
+    if (hasWeapon) {
+        float4 npcWm = weaponMotion.Load(int3(pixCoord, 0));
+        if (npcWm.w > 1.5 && all(isfinite(npcWm.xy))) {
+            float2 relObjMv = npcWm.xy - worldMv;
+            if (dot(relObjMv, relObjMv) <= 9216.0) {
+                res.mv = npcWm.xy;
+                res.canonicalDepth = depth;
+                res.pixelClass = isReset ? kClassReset : kClassWeapon;
+                res.reactive = 0.0;
+                return res;
+            }
+            res.mv = worldMv;
+            res.canonicalDepth = depth;
+            res.pixelClass = isReset ? kClassReset : kClassDisoccluded;
+            res.reactive = 1.0;
+            return res;
+        }
+    }
+#endif
 
     // Depth-validated cockpit & exterior ship hull (z < 150m) vs. world geometry disambiguation.
     // - Inside cockpit (z < 1.5m), static depth match always wins so vertical struts moving
@@ -516,6 +540,7 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
         }
     }
 
+)" R"(
     // Preserve real physical off-screen motion vectors for newly-revealed edges (FG policy).
     res.mv = worldMv;
     bool movingPx = dot(worldMv, worldMv) > 0.25;
