@@ -565,7 +565,7 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
-    if (baseSad < 0.045f && length(initDelta) < 1.0f) {
+    if (baseSad < 0.025f && length(initDelta) < 1.0f) {
         g_OutRefineFlow[qp] = float4(0.0f, 0.0f, 0.0f, centerQ.z);
         return;
     }
