@@ -79,25 +79,8 @@ public:
                      float dynamicTargetFps,
                      bool reflexBoost);
 
-    struct DirectWriteTargets {
-        uint32_t slot = 0;
-        ID3D11Texture2D* mvecTex = nullptr;
-        ID3D11ShaderResourceView* mvecSrv = nullptr;
-        ID3D11UnorderedAccessView* mvecUav = nullptr;
-        ID3D11Texture2D* depthTex = nullptr;
-        ID3D11ShaderResourceView* depthSrv = nullptr;
-        ID3D11UnorderedAccessView* depthUav = nullptr;
-    };
-
     // True when ContextCensus must generate depth + camera motion vectors even if SR is Bypass.
     bool isMotionNeeded() const;
-
-    // Acquires the next FG ring slot's shared D3D11 motion+depth targets for direct UAV writes
-    // from MotionPass / ResidualFlowPass, eliminating two full-res CopyResource calls per frame.
-    bool acquireDirectWriteTargets(ID3D11Device* dev11,
-                                   uint32_t renderW,
-                                   uint32_t renderH,
-                                   DirectWriteTargets& out);
 
     // Called from observedPresent after UiOnPresent(). If *outPresentedViaProxy is true,
     // observedPresent must skip original(gameSwapChain->Present) for this frame.
@@ -197,12 +180,8 @@ private:
     std::array<SharedBridgeTexture, kSharedSlotCount> sharedDepth_{};
     std::array<SharedBridgeTexture, kSharedSlotCount> sharedMvec_{};
     std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, kSharedSlotCount> sharedUiUav_{};
-    std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, kSharedSlotCount> sharedDepthSrv_{};
     std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, kSharedSlotCount> sharedDepthUav_{};
-    std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, kSharedSlotCount> sharedMvecSrv_{};
-    std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, kSharedSlotCount> sharedMvecUav_{};
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> depthExtractCs_;
-    uint32_t directWriteWaitedSlot_ = ~0u;
 
     std::atomic<bool> nvidiaFgActive_{false};
     std::atomic<bool> reflexLimiterActive_{false};

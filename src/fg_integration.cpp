@@ -427,20 +427,12 @@ bool FgRuntime::ensureBridgeResources(ID3D11Device* dev11,
         }
 
         if (!sharedDepth_[i].isValid() || sharedDepth_[i].width != renderW || sharedDepth_[i].height != renderH) {
-            sharedDepthSrv_[i].Reset();
             sharedDepthUav_[i].Reset();
             sharedDepth_[i].reset();
             if (!bridge.createSharedTexture(
                     renderW, renderH, DXGI_FORMAT_R32_FLOAT,
                     D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
                     sharedDepth_[i])) {
-                return false;
-            }
-            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-            srvDesc.Format = DXGI_FORMAT_R32_FLOAT;
-            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-            srvDesc.Texture2D.MipLevels = 1;
-            if (FAILED(dev11->CreateShaderResourceView(sharedDepth_[i].d3d11.Get(), &srvDesc, &sharedDepthSrv_[i]))) {
                 return false;
             }
             D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
@@ -458,26 +450,11 @@ bool FgRuntime::ensureBridgeResources(ID3D11Device* dev11,
         }
 
         if (!sharedMvec_[i].isValid() || sharedMvec_[i].width != renderW || sharedMvec_[i].height != renderH) {
-            sharedMvecSrv_[i].Reset();
-            sharedMvecUav_[i].Reset();
             sharedMvec_[i].reset();
             if (!bridge.createSharedTexture(
                     renderW, renderH, DXGI_FORMAT_R16G16_FLOAT,
-                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+                    D3D11_BIND_SHADER_RESOURCE,
                     sharedMvec_[i])) {
-                return false;
-            }
-            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-            srvDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
-            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-            srvDesc.Texture2D.MipLevels = 1;
-            if (FAILED(dev11->CreateShaderResourceView(sharedMvec_[i].d3d11.Get(), &srvDesc, &sharedMvecSrv_[i]))) {
-                return false;
-            }
-            D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-            uavDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
-            uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-            if (FAILED(dev11->CreateUnorderedAccessView(sharedMvec_[i].d3d11.Get(), &uavDesc, &sharedMvecUav_[i]))) {
                 return false;
             }
             char n11[64]{};
@@ -518,51 +495,9 @@ bool FgRuntime::extractDepthToShared(ID3D11DeviceContext* ctx,
     return true;
 }
 
-bool FgRuntime::acquireDirectWriteTargets(ID3D11Device* dev11,
-                                          uint32_t renderW,
-                                          uint32_t renderH,
-                                          DirectWriteTargets& out) {
-    out = {};
-    if (!dev11 || !renderW || !renderH) return false;
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (configuredBackend_ == FrameGenerationBackend::Off ||
-        !presenter_.isInitialized() ||
-        cachedDev11_.Get() != dev11 ||
-        !cachedCtx4_) {
-        return false;
-    }
-    const uint32_t slot = presenter_.nextSharedSlot();
-    if (slot >= kSharedSlotCount) return false;
-    if (!sharedMvec_[slot].isValid() ||
-        sharedMvec_[slot].width != renderW || sharedMvec_[slot].height != renderH ||
-        !sharedMvecSrv_[slot] || !sharedMvecUav_[slot]) {
-        return false;
-    }
-    if (!sharedDepth_[slot].isValid() ||
-        sharedDepth_[slot].width != renderW || sharedDepth_[slot].height != renderH ||
-        !sharedDepthSrv_[slot] || !sharedDepthUav_[slot]) {
-        return false;
-    }
-    if (directWriteWaitedSlot_ != slot) {
-        presenter_.waitForSharedSlotOnD3D11(cachedCtx4_.Get(), slot);
-        directWriteWaitedSlot_ = slot;
-    }
-    out.slot = slot;
-    out.mvecTex = sharedMvec_[slot].d3d11.Get();
-    out.mvecSrv = sharedMvecSrv_[slot].Get();
-    out.mvecUav = sharedMvecUav_[slot].Get();
-    out.depthTex = sharedDepth_[slot].d3d11.Get();
-    out.depthSrv = sharedDepthSrv_[slot].Get();
-    out.depthUav = sharedDepthUav_[slot].Get();
-    return true;
-}
-
 void FgRuntime::releaseBridgeResources() {
     for (auto& u : sharedUiUav_) u.Reset();
-    for (auto& s : sharedDepthSrv_) s.Reset();
     for (auto& u : sharedDepthUav_) u.Reset();
-    for (auto& s : sharedMvecSrv_) s.Reset();
-    for (auto& u : sharedMvecUav_) u.Reset();
     for (auto& s : sharedHudless_) s.reset();
     for (auto& s : sharedUi_) s.reset();
     for (auto& s : sharedDepth_) s.reset();
@@ -570,7 +505,6 @@ void FgRuntime::releaseBridgeResources() {
     depthExtractCs_.Reset();
     uiPackPass_.shutdown();
     uiPackPassInitialized_ = false;
-    directWriteWaitedSlot_ = ~0u;
 }
 
 void FgRuntime::shutdownLocked(bool keepBridge) {
@@ -916,31 +850,20 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     in.isPauseOrMenu = !canGenerateThisFrame;
 
     const uint32_t slot = presenter_.nextSharedSlot();
-    const bool alreadyWaitedSlot = (directWriteWaitedSlot_ == slot);
-    directWriteWaitedSlot_ = ~0u;
     if (canGenerateThisFrame) {
         // Ensure D3D12 (PrepareV2 + FG Present) from the previous use of this ring slot
         // has finished reading shared bridge textures before D3D11 overwrites them.
-        if (!alreadyWaitedSlot) {
-            presenter_.waitForSharedSlotOnD3D11(ctx4.Get(), slot);
-        }
+        presenter_.waitForSharedSlotOnD3D11(ctx4.Get(), slot);
 
-        if (snap.motionVectorsTex == sharedMvec_[slot].d3d11.Get()) {
+        D3D11_TEXTURE2D_DESC mvDesc{};
+        snap.motionVectorsTex->GetDesc(&mvDesc);
+        if (mvDesc.Width == renderW && mvDesc.Height == renderH &&
+            mvDesc.Format == DXGI_FORMAT_R16G16_FLOAT) {
+            ctx11->CopyResource(sharedMvec_[slot].d3d11.Get(), snap.motionVectorsTex);
             in.motionVectors = sharedMvec_[slot].d3d12.Get();
-        } else {
-            D3D11_TEXTURE2D_DESC mvDesc{};
-            snap.motionVectorsTex->GetDesc(&mvDesc);
-            if (mvDesc.Width == renderW && mvDesc.Height == renderH &&
-                mvDesc.Format == DXGI_FORMAT_R16G16_FLOAT) {
-                ctx11->CopyResource(sharedMvec_[slot].d3d11.Get(), snap.motionVectorsTex);
-                in.motionVectors = sharedMvec_[slot].d3d12.Get();
-            }
         }
         bool depthCopied = false;
-        if (snap.depthTex == sharedDepth_[slot].d3d11.Get()) {
-            in.depth = sharedDepth_[slot].d3d12.Get();
-            depthCopied = true;
-        } else if (snap.depthTex) {
+        if (snap.depthTex) {
             D3D11_TEXTURE2D_DESC dDesc{};
             snap.depthTex->GetDesc(&dDesc);
             if (dDesc.Width == renderW && dDesc.Height == renderH &&

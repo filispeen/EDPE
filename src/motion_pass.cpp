@@ -576,8 +576,8 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
         ((flags & 4096) != 0) ? holoMask : nullptr
     };
     ID3D11UnorderedAccessView* uavs[4] = {
-        ext_output_uav_ ? ext_output_uav_ : output_uav_.Get(),
-        ext_depth_output_uav_ ? ext_depth_output_uav_ : depth_output_uav_.Get(),
+        output_uav_.Get(),
+        depth_output_uav_.Get(),
         (enableClassOutput && class_output_uav_) ? class_output_uav_.Get() : nullptr,
         (enableReactiveOutput && reactive_output_uav_) ? reactive_output_uav_.Get() : nullptr
     };

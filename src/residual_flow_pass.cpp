@@ -165,7 +165,6 @@ void ResidualFlowPass::shutdown() {
     eWidth_ = eHeight_ = 0;
     curSlot_ = 0;
     hasPrev_ = false;
-    clearExternalOutputTarget();
     initialized_ = false;
 }
 
@@ -369,7 +368,7 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
         ID3D11ShaderResourceView* srvs[4] = {
             baseMotionSrv, currDepthSrv, motionClassSrv, usePrev ? refineSrv_.Get() : nullptr
         };
-        ID3D11UnorderedAccessView* uavs[1] = {extOutMotionUav_ ? extOutMotionUav_ : outMotionUav_.Get()};
+        ID3D11UnorderedAccessView* uavs[1] = {outMotionUav_.Get()};
         context->CSSetShader(applyCs_.Get(), nullptr, 0);
         context->CSSetConstantBuffers(0, 1, &cbPtr);
         context->CSSetShaderResources(0, 4, srvs);
