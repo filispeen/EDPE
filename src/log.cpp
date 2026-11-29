@@ -12,6 +12,7 @@ constexpr size_t kLogRingLines = 50;
 constexpr size_t kLogRingLineLength = 512;
 static char s_logRing[kLogRingLines][kLogRingLineLength];
 static std::atomic<uint32_t> s_logRingWriteIdx{0};
+static std::atomic<EdpeLogHeaderProvider> s_headerProvider{nullptr};
 
 struct DedupeState {
     std::wstring lastMessage;
@@ -75,6 +76,15 @@ HANDLE beginLogSession(const wchar_t* path) {
             CloseHandle(marker);
             marker = nullptr;
         } else {
+            const auto provider = s_headerProvider.load(std::memory_order_acquire);
+            if (provider) {
+                char headerBuf[2048]{};
+                const size_t headerLen = provider(headerBuf, sizeof(headerBuf));
+                if (headerLen > 0) {
+                    DWORD written = 0;
+                    WriteFile(file, headerBuf, static_cast<DWORD>(headerLen), &written, nullptr);
+                }
+            }
             CloseHandle(file);
         }
     }
@@ -317,6 +327,50 @@ void EdpeLog(const wchar_t* message) {
         L"[%ls:%lu] %ls", info.exeName, info.pid, message);
 
     enqueueFormattedLocked(state, info, formatted);
+    if (!state->shuttingDown) {
+        ensureWorkerStartedLocked(state);
+        wakeWorker = (state->workerThread != nullptr);
+    }
+    LeaveCriticalSection(&state->queueCs);
+
+    if (wakeWorker && state->wakeEvent) {
+        SetEvent(state->wakeEvent);
+    }
+}
+
+void EdpeLogSetSessionHeaderProvider(EdpeLogHeaderProvider provider) {
+    s_headerProvider.store(provider, std::memory_order_release);
+}
+
+void EdpeLogWriteRaw(const char* utf8Text) {
+    if (!utf8Text || utf8Text[0] == '\0') return;
+
+    const auto& info = getProcessInfo();
+    AsyncLogState* state = getLogState();
+
+    bool wakeWorker = false;
+    EnterCriticalSection(&state->queueCs);
+    flushRepeatSummaryLocked(state, info);
+    state->dedupe->lastMessage.clear();
+    state->dedupe->repeatCount = 0;
+
+    if (IsDebuggerPresent()) {
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8Text, -1, nullptr, 0);
+        if (wlen > 1) {
+            std::wstring wtext(static_cast<size_t>(wlen - 1), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, utf8Text, -1, wtext.data(), wlen);
+            state->pendingDebug->append(wtext);
+        }
+    }
+
+    if (info.valid) {
+        state->pendingBytes->append(utf8Text);
+        ++state->queuedSeq;
+        if (state->flushedEvent) {
+            ResetEvent(state->flushedEvent);
+        }
+    }
+
     if (!state->shuttingDown) {
         ensureWorkerStartedLocked(state);
         wakeWorker = (state->workerThread != nullptr);

@@ -6,16 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Before submitting:** Search existing issues first. Use an official release or CI test build, and drag-and-drop logs/media below instead of pasting huge logs.
-
-  - type: input
-    id: version_backend
-    attributes:
-      label: EDPE version & backend
-      description: Exact version from the overlay or top of `edpe.log` + active upscaler/FG backend.
-      placeholder: v0.8.0-rc2 (or v0.8.0-rc2+issue26.a1b2c3d) - DLSS + DLSS-G
-    validations:
-      required: true
+        **Before submitting:** Search existing issues first. Use an official release or CI test build, and drag-and-drop `edpe.log` (plus `logs/crash_*.log` on crash) below **EDPE version, OS/Proton, CPU, RAM, GPU, and driver are extracted automatically from your log.**
 
   - type: dropdown
     id: category
@@ -35,17 +26,12 @@ body:
     validations:
       required: true
 
-  - type: textarea
-    id: environment
+  - type: input
+    id: settings
     attributes:
-      label: Environment & Settings
-      description: Fill in the values below (keep it short, one line per item).
-      value: |
-        GPU: 
-        Driver: 
-        OS: Windows 11 / Linux (Proton version)
-        Mode: Odyssey / Horizons in desktop / VR
-        Render scale & FG: e.g. 67%, DLSS-G / FSR FG / Off
+      label: Game mode & Upscaler / FG
+      description: Only what isn't in the log header — Odyssey/Horizons, Desktop/VR, active upscaler & Frame Gen setting.
+      placeholder: Odyssey (Desktop) - DLSS Quality (67%) + DLSS-G / FSR FG / TAA / Off
     validations:
       required: true
 
@@ -70,7 +56,7 @@ body:
     id: attachments
     attributes:
       label: Attachments (logs, config, media)
-      description: Drag and drop `edpe.log` and `edpe.ini` here. Short video, screenshot, or RenderDoc `.rdc` capture is optional but very helpful.
-      placeholder: Paste or drag-and-drop edpe.log, edpe.ini, screenshots, or video here...
+      description: Drag and drop `edpe.log` (and `logs/crash_*.log` if it crashed) + `edpe.ini` here. Short video, screenshot, or RenderDoc `.rdc` capture is optional but very helpful.
+      placeholder: Drag and drop edpe.log, crash_*.log, edpe.ini, screenshots, or video here...
     validations:
       required: true

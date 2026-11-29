@@ -1,0 +1,36 @@
+name: Issue Log Summary
+
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  issues: write
+
+concurrency:
+  group: issue-log-summary-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  parse-logs:
+    name: Extract Environment from EDPE Logs
+    if: >-
+      !github.event.issue.pull_request &&
+      (github.event_name == 'issues' || github.event.comment.user.type != 'Bot')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout parser script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts/parse_issue_logs.py
+          sparse-checkout-cone-mode: false
+
+      - name: Parse attached/inline EDPE logs and update summary comment
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: python3 .github/scripts/parse_issue_logs.py

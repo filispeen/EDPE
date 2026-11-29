@@ -100,6 +100,7 @@ jobs:
         shell: pwsh
         run: |
           python .github/scripts/test_experimental_issue_status.py
+          python .github/scripts/test_parse_issue_logs.py
 
       - name: Upload Staged Binaries
         if: (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || inputs.publish_test_build == true

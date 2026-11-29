@@ -2,11 +2,13 @@
 #include "crash_logger.h"
 #include "frame_limiter.h"
 #include "log.h"
+#include "system_info.h"
 #include <windows.h>
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(module);
+        edpe::initSystemInfo(module);
         edpe::installCrashLogger();
         OutputDebugStringW(L"EDPE loaded\n");
 #if defined(EDPE_CRASH_TEST)

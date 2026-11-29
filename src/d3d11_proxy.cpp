@@ -640,6 +640,7 @@ extern "C" HRESULT WINAPI EdpeD3D11CreateDeviceAndSwapChain(
         pFeatureLevels, FeatureLevels, SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
     if (SUCCEEDED(result)) {
         if (ppDevice && *ppDevice) {
+            edpe::updateCrashGpuInfoFromDevice(*ppDevice);
             hookShaderCreation(*ppDevice);
             processDeviceCreated(*ppDevice, (ppImmediateContext && *ppImmediateContext) ? *ppImmediateContext : nullptr,
                 Flags, (pFeatureLevel && *pFeatureLevel) ? *pFeatureLevel : static_cast<D3D_FEATURE_LEVEL>(0));

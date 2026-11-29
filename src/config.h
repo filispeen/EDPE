@@ -21,6 +21,9 @@
 namespace edpe {
 
 extern const char* const kVersion;
+extern const char* const kGitHash;
+extern const char* const kBuildConfig;
+extern const char* const kEnabledSdks;
 
 inline bool isRunningInEliteProcess() {
     wchar_t modulePath[MAX_PATH]{};

@@ -10,6 +10,33 @@ else()
     set(EDPE_BUILD_VERSION "dev")
 endif()
 
+set(EDPE_GIT_HASH "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse --short=7 HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE _edpe_git_sha
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _edpe_git_res
+        ERROR_QUIET
+    )
+    if(_edpe_git_res EQUAL 0 AND NOT "${_edpe_git_sha}" STREQUAL "")
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" status --porcelain --untracked-files=no
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE _edpe_git_dirty
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(NOT "${_edpe_git_dirty}" STREQUAL "")
+            set(EDPE_GIT_HASH "${_edpe_git_sha}-dirty")
+        else()
+            set(EDPE_GIT_HASH "${_edpe_git_sha}")
+        endif()
+    endif()
+endif()
+
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "EDPE requires 64-bit Windows")
 endif()
@@ -94,6 +121,7 @@ add_library(EDPE_DXGI SHARED
     src/dllmain.cpp
     src/crash_logger.cpp
     src/log.cpp
+    src/system_info.cpp
     src/d3d11_proxy.cpp
     src/dxgi_proxy.cpp
     src/dxgi_observer.cpp
@@ -140,10 +168,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/loading_dancer.bin")
         OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/loading_dancer.bin")
     target_compile_definitions(EDPE_DXGI PRIVATE EDPE_HAVE_EMBEDDED_LOADING_MESH=1)
 endif()
+set(_edpe_version_defs EDPE_GIT_HASH="${EDPE_GIT_HASH}")
 if(NOT EDPE_BUILD_VERSION STREQUAL "dev")
-    set_source_files_properties(src/version.cpp PROPERTIES
-        COMPILE_DEFINITIONS EDPE_VERSION="${EDPE_BUILD_VERSION}")
+    list(APPEND _edpe_version_defs EDPE_VERSION="${EDPE_BUILD_VERSION}")
 endif()
+set_source_files_properties(src/version.cpp PROPERTIES
+    COMPILE_DEFINITIONS "${_edpe_version_defs}")
 target_compile_features(EDPE_DXGI PRIVATE cxx_std_20)
 target_compile_definitions(EDPE_DXGI PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 set_source_files_properties(src/shaders/ui_layer_composite_cs.hlsl PROPERTIES HEADER_FILE_ONLY TRUE)
@@ -354,12 +384,18 @@ add_executable(jitter_view_report_test tests/jitter_view_report_test.cpp)
 target_compile_features(jitter_view_report_test PRIVATE cxx_std_20)
 target_include_directories(jitter_view_report_test PRIVATE src)
 add_test(NAME jitter_view_report COMMAND jitter_view_report_test)
-add_executable(crash_logger_test tests/crash_logger_test.cpp src/crash_logger.cpp src/log.cpp src/version.cpp)
+add_executable(crash_logger_test tests/crash_logger_test.cpp src/crash_logger.cpp src/system_info.cpp src/log.cpp src/version.cpp)
 target_compile_features(crash_logger_test PRIVATE cxx_std_20)
 target_compile_definitions(crash_logger_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(crash_logger_test PRIVATE src)
 target_link_libraries(crash_logger_test PRIVATE dbghelp dxgi)
 add_test(NAME crash_logger COMMAND crash_logger_test)
+
+add_executable(system_info_test tests/system_info_test.cpp src/system_info.cpp src/log.cpp src/version.cpp)
+target_compile_features(system_info_test PRIVATE cxx_std_20)
+target_compile_definitions(system_info_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(system_info_test PRIVATE src)
+add_test(NAME system_info COMMAND system_info_test)
 if(EDPE_ENABLE_ASAN AND MSVC)
     # crash_logger_test intentionally triggers an access violation to verify SEH crash reporting.
     set_tests_properties(crash_logger PROPERTIES ENVIRONMENT "ASAN_OPTIONS=handle_segv=0")

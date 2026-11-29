@@ -3,6 +3,7 @@
 #include "config.h"
 #include "system_dll.h"
 #include "vtable_hook.h"
+#include "system_info.h"
 
 #include <windows.h>
 #include <dbghelp.h>
@@ -33,9 +34,7 @@ static _purecall_handler s_prevPurecall = nullptr;
 static std::atomic<bool> s_crashLogged{false};
 
 static wchar_t s_logsDirectory[MAX_PATH] = {0};
-static wchar_t s_cachedWindowsVersion[128] = {0};
-static wchar_t s_cachedGpuName[128] = {0};
-static wchar_t s_cachedDriverVersion[64] = {0};
+
 
 static std::atomic<HRESULT> s_lastD3D11HResult{S_OK};
 static std::atomic<int> s_upscalerBackend{0};
@@ -198,77 +197,12 @@ void pruneCrashLogs() {
 
 static std::atomic<bool> s_symInitialized{false};
 
-static void cacheSystemInformation() {
-    typedef LONG(NTAPI* PFN_RtlGetVersion)(PRTL_OSVERSIONINFOW);
-    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
-    if (hNtdll) {
-        auto pfn = reinterpret_cast<PFN_RtlGetVersion>(GetProcAddress(hNtdll, "RtlGetVersion"));
-        if (pfn) {
-            RTL_OSVERSIONINFOW vi{};
-            vi.dwOSVersionInfoSize = sizeof(vi);
-            if (pfn(&vi) == 0) {
-                swprintf_s(s_cachedWindowsVersion, L"Windows %lu.%lu (Build %lu)",
-                           vi.dwMajorVersion, vi.dwMinorVersion, vi.dwBuildNumber);
-            }
-        }
-    }
-    if (s_cachedWindowsVersion[0] == L'\0') {
-        wcscpy_s(s_cachedWindowsVersion, L"Windows (Unknown)");
-    }
-    if (hNtdll) {
-        typedef const char* (CDECL* PFN_wine_get_version)(void);
-        auto pfnWine = reinterpret_cast<PFN_wine_get_version>(GetProcAddress(hNtdll, "wine_get_version"));
-        if (pfnWine) {
-            const char* wineVer = pfnWine();
-            if (wineVer && wineVer[0] != '\0') {
-                wchar_t wineBuf[64]{};
-                swprintf_s(wineBuf, L" [Wine %.48hs]", wineVer);
-                wcscat_s(s_cachedWindowsVersion, wineBuf);
-            }
-        }
-    }
-    // Do NOT call LoadSystemDll(L"dxgi.dll") / CreateDXGIFactory1 / FreeLibrary inside DllMain:
-    // GPU and driver details are populated safely outside the loader lock by
-    // updateCrashGpuInfoFromDevice() and updateCrashGpuInfo().
-    if (s_cachedGpuName[0] == L'\0') {
-        wcscpy_s(s_cachedGpuName, L"Unknown GPU");
-    }
-    if (s_cachedDriverVersion[0] == L'\0') {
-        wcscpy_s(s_cachedDriverVersion, L"Unknown Driver Version");
-    }
-}
-
 void updateCrashGpuInfo(IDXGISwapChain* swapChain) {
-    if (!swapChain) return;
-    ID3D11Device* device = nullptr;
-    if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&device))) && device) {
-        updateCrashGpuInfoFromDevice(device);
-        device->Release();
-    }
+    updateSystemGpuInfo(swapChain);
 }
 
 void updateCrashGpuInfoFromDevice(ID3D11Device* device) {
-    if (!device) return;
-    IDXGIDevice* dxgiDevice = nullptr;
-    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) && dxgiDevice) {
-        IDXGIAdapter* adapter = nullptr;
-        if (SUCCEEDED(dxgiDevice->GetAdapter(&adapter)) && adapter) {
-            DXGI_ADAPTER_DESC desc{};
-            if (SUCCEEDED(adapter->GetDesc(&desc))) {
-                wcscpy_s(s_cachedGpuName, desc.Description);
-            }
-            LARGE_INTEGER drvVer{};
-            if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &drvVer))) {
-                swprintf_s(s_cachedDriverVersion, L"%u.%u.%u.%u",
-                           HIWORD(drvVer.HighPart),
-                           LOWORD(drvVer.HighPart),
-                           HIWORD(drvVer.LowPart),
-                           LOWORD(drvVer.LowPart));
-            }
-            adapter->Release();
-        }
-        dxgiDevice->Release();
-    }
+    updateSystemGpuInfoFromDevice(device);
 }
 
 static void writeRaw(HANDLE file, const char* str) {
@@ -320,11 +254,20 @@ static void writeCrashDump(EXCEPTION_POINTERS* ep) {
     writeRaw(file, "                              EDPE CRASH REPORT\r\n");
     writeRaw(file, "================================================================================\r\n\r\n");
 
+    const auto& sysInfo = getSystemInfo();
     writeFormat(file, "Date/Time:    %04u-%02u-%02u %02u:%02u:%02u\r\n",
                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    writeFormat(file, "EDPE Version: %s\r\n", edpe::kVersion);
+    writeFormat(file, "EDPE Version: %s\r\n",
+                sysInfo.buildSummary[0] ? sysInfo.buildSummary : edpe::kVersion);
+    writeFormat(file, "Process:      %s\r\n",
+                sysInfo.processName[0] ? sysInfo.processName : "unknown");
     writeFormat(file, "PID:          %lu (0x%X)\r\n", pid, pid);
     writeFormat(file, "TID:          %lu (0x%X)\r\n\r\n", tid, tid);
+
+    static char s_sysSectionBuf[2048];
+    if (formatCrashSystemSection(s_sysSectionBuf, sizeof(s_sysSectionBuf)) > 0) {
+        writeRaw(file, s_sysSectionBuf);
+    }
 
     PEXCEPTION_RECORD rec = ep ? ep->ExceptionRecord : nullptr;
     PCONTEXT ctx = ep ? ep->ContextRecord : nullptr;
@@ -523,11 +466,6 @@ static void writeCrashDump(EXCEPTION_POINTERS* ep) {
     }
     writeRaw(file, "\r\n");
 
-    writeRaw(file, "--- System & Hardware ---\r\n");
-    writeFormat(file, "OS Version:     %ls\r\n", s_cachedWindowsVersion);
-    writeFormat(file, "GPU:            %ls\r\n", s_cachedGpuName);
-    writeFormat(file, "Driver Version: %ls\r\n\r\n", s_cachedDriverVersion);
-
     const HRESULT hr = s_lastD3D11HResult.load(std::memory_order_relaxed);
     const int backend = s_upscalerBackend.load(std::memory_order_relaxed);
     const int mode = s_upscaleMode.load(std::memory_order_relaxed);
@@ -677,7 +615,7 @@ void installCrashLogger() {
     SetThreadStackGuarantee(&stackGuarantee);
 
     initLogsDirectory();
-    cacheSystemInformation();
+    initSystemInfo(nullptr);
 
     s_prevUnhandledFilter = SetUnhandledExceptionFilter(edpeUnhandledExceptionFilter);
     s_vehHandle = AddVectoredExceptionHandler(1, edpeVectoredExceptionHandler);
