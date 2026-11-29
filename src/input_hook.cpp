@@ -1,4 +1,5 @@
 #include "input_hook.h"
+#include "clip_cursor_state.h"
 #include "config.h"
 #include "log.h"
 #include "ui.h"
@@ -110,9 +111,17 @@ PFN_GetCursorPos orig_GetCursorPos = nullptr;
 
 static POINT s_savedCursorPos{0, 0};
 static std::atomic<bool> s_hasSavedPos{false};
+static edpe::ClipCursorState s_clipCursorState;
 
 BOOL WINAPI Hooked_ClipCursor(const RECT* lpRect) {
-    if (UiMenuVisible()) {
+    edpe::ClipRect clip{};
+    const edpe::ClipRect* clipPtr = nullptr;
+    if (lpRect) {
+        clip = {lpRect->left, lpRect->top, lpRect->right, lpRect->bottom};
+        clipPtr = &clip;
+    }
+    const bool forwardToGame = s_clipCursorState.onGameClipCursor(clipPtr, UiMenuVisible());
+    if (!forwardToGame) {
         return orig_ClipCursor ? orig_ClipCursor(nullptr) : ClipCursor(nullptr);
     }
     return orig_ClipCursor ? orig_ClipCursor(lpRect) : ClipCursor(lpRect);
@@ -231,6 +240,32 @@ HRESULT WINAPI Hooked_DirectInput8Create(HINSTANCE hinst, DWORD dwVersion, REFII
 } // namespace
 
 namespace edpe {
+
+void releaseCursorForMenu() {
+    if (orig_ClipCursor) {
+        orig_ClipCursor(nullptr);
+    } else {
+        ClipCursor(nullptr);
+    }
+    ReleaseCapture();
+}
+
+void restoreCursorAfterMenu(HWND gameWindow) {
+    const bool isForeground = !gameWindow || (GetForegroundWindow() == gameWindow);
+    ClipRect restore{};
+    if (s_clipCursorState.takeRestoreRect(isForeground, &restore)) {
+        RECT rc{restore.left, restore.top, restore.right, restore.bottom};
+        if (orig_ClipCursor) {
+            orig_ClipCursor(&rc);
+        } else {
+            ClipCursor(&rc);
+        }
+    }
+}
+
+void resetSavedClipCursor() {
+    s_clipCursorState.reset();
+}
 
 void installInputHooks() {
     if (!isRunningInEliteProcess()) return;

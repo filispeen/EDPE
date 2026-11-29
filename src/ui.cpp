@@ -168,8 +168,7 @@ bool UiProcessInput(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
         const bool new_visible = !menu_visible.load();
         menu_visible.store(new_visible);
         if (new_visible) {
-            ClipCursor(nullptr);
-            ReleaseCapture();
+            edpe::releaseCursorForMenu();
         } else {
             if (ui.imgui) {
                 ImGuiContext* prev = ImGui::GetCurrentContext();
@@ -179,6 +178,7 @@ bool UiProcessInput(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
                 io.ClearInputMouse();
                 if (prev) ImGui::SetCurrentContext(prev);
             }
+            edpe::restoreCursorAfterMenu(ui.window ? ui.window : window);
         }
         return true;
     }
@@ -1395,6 +1395,7 @@ static void applyUiScale(float scale) {
 
 void shutdownUi() {
     menu_visible.store(false);
+    edpe::resetSavedClipCursor();
     if (ui.window && ui.original_wndproc &&
         reinterpret_cast<WNDPROC>(GetWindowLongPtrW(ui.window, GWLP_WNDPROC)) == edpeWndProc) {
         SetWindowLongPtrW(ui.window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ui.original_wndproc));
@@ -2880,6 +2881,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             menu_visible.store(false);
             io.ClearInputKeys();
             io.ClearInputMouse();
+            edpe::restoreCursorAfterMenu(ui.window);
         }
 
         if (ui.depth_srv && ui.depth_window_open) {
