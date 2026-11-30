@@ -74,6 +74,9 @@ public:
     void configure(MapBounceMode mode, bool isWine) {
         mode_.store(mode, std::memory_order_release);
         isWine_.store(isWine, std::memory_order_release);
+        // A tripped bounce stays off for the session. configure() must not silently re-arm it by resetting
+        // autoState_ while tripped_ remains true; the log text says "disabled for session", honor that.
+        if (tripped_.load(std::memory_order_acquire)) return;
         if (mode == MapBounceMode::Auto) {
             if (isWine) {
                 autoState_.store(AutoState::Enabled, std::memory_order_release);
@@ -100,6 +103,7 @@ public:
         tripped_.store(false, std::memory_order_relaxed);
         tripReason_.store(MapBounceTrip::None, std::memory_order_relaxed);
         tripLogPending_.store(false, std::memory_order_relaxed);
+        tripCount_.store(0, std::memory_order_relaxed);
         autoActivatedLogPending_.store(false, std::memory_order_relaxed);
         sampleCount_.store(0, std::memory_order_relaxed);
         sampleBytes_.store(0, std::memory_order_relaxed);
@@ -114,6 +118,7 @@ public:
     MapBounceTrip lastTripReason() const { return tripReason_.load(std::memory_order_acquire); }
     uint64_t bouncedMapCount() const { return bouncedMaps_.load(std::memory_order_relaxed); }
     uint64_t flushedUnmapCount() const { return flushedUnmaps_.load(std::memory_order_relaxed); }
+    uint32_t tripCount() const { return tripCount_.load(std::memory_order_relaxed); }
 
     bool isActive() const {
         if (tripped_.load(std::memory_order_acquire)) return false;
@@ -276,10 +281,13 @@ private:
     };
 
     void tripAndFlushAll(MapBounceTrip reason) {
-        if (!tripped_.exchange(true, std::memory_order_acq_rel)) {
-            tripReason_.store(reason, std::memory_order_release);
-            tripLogPending_.store(true, std::memory_order_release);
-        }
+        // Publish before the exchange: every trip must be observable, even when an earlier trip already latched
+        // tripped_. The last reason wins; the flush below is idempotent.
+        tripReason_.store(reason, std::memory_order_release);
+        tripLogPending_.store(true, std::memory_order_release);
+        const bool firstTrip = !tripped_.exchange(true, std::memory_order_acq_rel);
+        (void)firstTrip;  // flushing runs on every trip, not only the first
+        ++tripCount_;
         for (auto& slot : slots_) {
             uintptr_t k = slot.key.load(std::memory_order_acquire);
             if (k == 0 || k == kBusyKey) continue;
@@ -305,6 +313,7 @@ private:
     std::atomic<bool> tripped_{false};
     std::atomic<MapBounceTrip> tripReason_{MapBounceTrip::None};
     std::atomic<bool> tripLogPending_{false};
+    std::atomic<uint32_t> tripCount_{0};
     std::atomic<bool> autoActivatedLogPending_{false};
     std::atomic<uint32_t> sampleCount_{0};
     std::atomic<uint64_t> sampleBytes_{0};
