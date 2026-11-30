@@ -72,6 +72,8 @@ public:
     }
 
     void configure(MapBounceMode mode, bool isWine) {
+        // mode_ and isWine_ record user intent even while tripped_; isActive() tests tripped_ first,
+        // so behavior is unchanged until the session ends.
         mode_.store(mode, std::memory_order_release);
         isWine_.store(isWine, std::memory_order_release);
         // A tripped bounce stays off for the session. configure() must not silently re-arm it by resetting
@@ -285,9 +287,8 @@ private:
         // tripped_. The last reason wins; the flush below is idempotent.
         tripReason_.store(reason, std::memory_order_release);
         tripLogPending_.store(true, std::memory_order_release);
-        const bool firstTrip = !tripped_.exchange(true, std::memory_order_acq_rel);
-        (void)firstTrip;  // flushing runs on every trip, not only the first
-        ++tripCount_;
+        tripped_.store(true, std::memory_order_release);
+        ++tripCount_;  // diagnostic only, no ordering dependency
         for (auto& slot : slots_) {
             uintptr_t k = slot.key.load(std::memory_order_acquire);
             if (k == 0 || k == kBusyKey) continue;
