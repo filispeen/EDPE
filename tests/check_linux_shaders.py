@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -178,18 +179,21 @@ def check_hlsl_patterns() -> list[str]:
     return errors
 
 
-def check_vkd3d_compile(timeout_sec: int) -> list[str]:
-    compiler = shutil.which("vkd3d-compiler")
-    if not compiler:
-        print("INFO: vkd3d-compiler not found in PATH; skipping live vkd3d-shader compilation.")
+def check_vkd3d_compile(timeout_sec: int, require_vkd3d: bool, vkd3d_bin: str | None) -> list[str]:
+    compiler = vkd3d_bin if vkd3d_bin else shutil.which("vkd3d-compiler")
+    if not compiler or not Path(compiler).exists():
+        msg = f"vkd3d-compiler not found ({compiler or 'PATH'})"
+        if require_vkd3d:
+            return [f"{msg}; --require-vkd3d was set"]
+        print(f"INFO: {msg}; skipping live vkd3d-shader compilation.")
         return []
 
     probe = subprocess.run([compiler, "--print-source-types"], capture_output=True, text=True)
     if probe.returncode != 0 or "hlsl" not in probe.stdout.lower():
-        print(
-            "INFO: installed vkd3d-compiler does not support HLSL source input "
-            "(requires vkd3d >= 1.5); skipping live compilation."
-        )
+        msg = "installed vkd3d-compiler does not support HLSL source input (requires vkd3d >= 1.5)"
+        if require_vkd3d:
+            return [f"{msg}; --require-vkd3d was set"]
+        print(f"INFO: {msg}; skipping live compilation.")
         return []
 
     errors: list[str] = []
@@ -218,14 +222,18 @@ def check_vkd3d_compile(timeout_sec: int) -> list[str]:
                 "-o", str(out_path),
                 str(in_path),
             ]
+            t0 = time.monotonic()
             try:
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+                dt = time.monotonic() - t0
                 if res.returncode != 0:
                     err_line = (res.stderr or res.stdout).strip().splitlines()[:3]
                     errors.append(
-                        f"vkd3d-compiler failed on {rel}:{sym}({entry}/{profile}): "
+                        f"vkd3d-compiler failed on {rel}:{sym}({entry}/{profile}) in {dt:.2f}s: "
                         + " | ".join(err_line)
                     )
+                else:
+                    print(f"  OK: {sym}({entry}/{profile}) [{dt:.2f}s]")
             except subprocess.TimeoutExpired:
                 errors.append(
                     f"vkd3d-compiler TIMED OUT (> {timeout_sec}s) on {rel}:{sym}({entry}/{profile}) "
@@ -237,14 +245,16 @@ def check_vkd3d_compile(timeout_sec: int) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate EDPE shaders for Linux/Proton (vkd3d-shader) compatibility.")
     parser.add_argument("--vkd3d", action="store_true", help="Also compile shaders with vkd3d-compiler if available.")
+    parser.add_argument("--require-vkd3d", action="store_true", help="Fail if vkd3d-compiler with HLSL support is unavailable.")
+    parser.add_argument("--vkd3d-bin", default=None, help="Explicit path to vkd3d-compiler binary.")
     parser.add_argument("--timeout", type=int, default=20, help="Per-shader timeout in seconds for vkd3d-compiler.")
     args = parser.parse_args()
 
     errors: list[str] = []
     errors.extend(check_o3_guards())
     errors.extend(check_hlsl_patterns())
-    if args.vkd3d:
-        errors.extend(check_vkd3d_compile(args.timeout))
+    if args.vkd3d or args.require_vkd3d:
+        errors.extend(check_vkd3d_compile(args.timeout, args.require_vkd3d, args.vkd3d_bin))
 
     if errors:
         print(f"FAIL: {len(errors)} Linux/vkd3d-shader compatibility issue(s) found:", file=sys.stderr)

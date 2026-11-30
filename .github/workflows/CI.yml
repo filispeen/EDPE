@@ -114,17 +114,40 @@ jobs:
   linux-shader-compat:
     name: Linux / Proton Shader Compatibility
     runs-on: ubuntu-latest
+    env:
+      VKD3D_VERSION: '1.19'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install vkd3d-compiler
+      - name: Cache vkd3d-compiler
+        id: cache-vkd3d
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/vkd3d-${{ env.VKD3D_VERSION }}
+          key: vkd3d-compiler-${{ env.VKD3D_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build vkd3d-compiler (HLSL -> DXBC)
+        if: steps.cache-vkd3d.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y vkd3d-compiler
+          sudo apt-get install -y bison flex pkg-config spirv-headers libvulkan-dev libjson-perl
+          mkdir -p /tmp/vkd3d-build "$HOME/.local/vkd3d-${VKD3D_VERSION}/bin"
+          curl -fsSL "https://dl.winehq.org/vkd3d/source/vkd3d-${VKD3D_VERSION}.tar.xz" -o /tmp/vkd3d-build/vkd3d.tar.xz
+          tar -xf /tmp/vkd3d-build/vkd3d.tar.xz -C /tmp/vkd3d-build
+          cd "/tmp/vkd3d-build/vkd3d-${VKD3D_VERSION}"
+          ./configure --prefix="$HOME/.local/vkd3d-${VKD3D_VERSION}" \
+            --disable-tests --disable-demos --disable-doxygen-doc \
+            --without-ncurses --disable-shared --enable-static
+          make -j"$(nproc)" vkd3d-compiler
+          install -m 755 vkd3d-compiler "$HOME/.local/vkd3d-${VKD3D_VERSION}/bin/vkd3d-compiler"
 
       - name: Validate HLSL Shaders for Wine / vkd3d-shader
-        run: python3 tests/check_linux_shaders.py --vkd3d --timeout 20
+        run: |
+          "$HOME/.local/vkd3d-${VKD3D_VERSION}/bin/vkd3d-compiler" --version
+          python3 tests/check_linux_shaders.py --vkd3d --require-vkd3d \
+            --vkd3d-bin "$HOME/.local/vkd3d-${VKD3D_VERSION}/bin/vkd3d-compiler" \
+            --timeout 20
 
   release:
     name: Publish Release
