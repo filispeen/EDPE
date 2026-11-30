@@ -139,6 +139,8 @@ jobs:
           ./configure --prefix="$HOME/.local/vkd3d-${VKD3D_VERSION}" \
             --disable-tests --disable-demos --disable-doxygen-doc \
             --without-ncurses --disable-shared --enable-static
+          make -j"$(nproc)" include/private/spirv_grammar.h include/private/vkd3d_version.h \
+            libs/vkd3d-shader/hlsl.tab.h libs/vkd3d-shader/preproc.tab.h
           make -j"$(nproc)" vkd3d-compiler
           install -m 755 vkd3d-compiler "$HOME/.local/vkd3d-${VKD3D_VERSION}/bin/vkd3d-compiler"
 
