@@ -71,12 +71,15 @@ cbuffer CompositeParams : register(b0) {
     float  _pad;
 };
 
+#ifndef EDPE_NO_LDS
 groupshared float4 gsUiWorld[340];
+#endif
 
 float4 loadWorldSharpenedLds(int2 p, int2 gtid) {
     if (sharpenStrength <= 1e-4) {
         return tWorld.Load(int3(p, 0));
     }
+#ifndef EDPE_NO_LDS
     int lx = gtid.x + 1;
     int ly = gtid.y + 1;
     float4 center = gsUiWorld[ly * 34 + lx];
@@ -89,6 +92,19 @@ float4 loadWorldSharpenedLds(int2 p, int2 gtid) {
     float3 g = gsUiWorld[(ly + 1) * 34 + (lx - 1)].rgb;
     float3 h = gsUiWorld[(ly + 1) * 34 +  lx     ].rgb;
     float3 k = gsUiWorld[(ly + 1) * 34 + (lx + 1)].rgb;
+#else
+    int2 hi = max(int2(outputSize) - int2(1, 1), int2(0, 0));
+    float4 center = tWorld.Load(int3(clamp(p, int2(0, 0), hi), 0));
+    float3 a = saturate(tWorld.Load(int3(clamp(p + int2(-1, -1), int2(0, 0), hi), 0)).rgb);
+    float3 b = saturate(tWorld.Load(int3(clamp(p + int2( 0, -1), int2(0, 0), hi), 0)).rgb);
+    float3 c = saturate(tWorld.Load(int3(clamp(p + int2( 1, -1), int2(0, 0), hi), 0)).rgb);
+    float3 d = saturate(tWorld.Load(int3(clamp(p + int2(-1,  0), int2(0, 0), hi), 0)).rgb);
+    float3 e = saturate(center.rgb);
+    float3 f = saturate(tWorld.Load(int3(clamp(p + int2( 1,  0), int2(0, 0), hi), 0)).rgb);
+    float3 g = saturate(tWorld.Load(int3(clamp(p + int2(-1,  1), int2(0, 0), hi), 0)).rgb);
+    float3 h = saturate(tWorld.Load(int3(clamp(p + int2( 0,  1), int2(0, 0), hi), 0)).rgb);
+    float3 k = saturate(tWorld.Load(int3(clamp(p + int2( 1,  1), int2(0, 0), hi), 0)).rgb);
+#endif
 
     float3 mn = min(min(min(d, e), min(f, b)), h);
     float3 mn2 = min(min(a, c), min(g, k));
@@ -107,6 +123,7 @@ float4 loadWorldSharpenedLds(int2 p, int2 gtid) {
 
 [numthreads(32, 8, 1)]
 void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+#ifndef EDPE_NO_LDS
     if (sharpenStrength > 1e-4 && debugView == 0) {
         int2 hi = max(int2(outputSize) - int2(1, 1), int2(0, 0));
         int2 tileOrigin = int2(gid.x * 32u, gid.y * 8u) - int2(1, 1);
@@ -124,6 +141,7 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
         }
     }
     GroupMemoryBarrierWithGroupSync();
+#endif
 
     if (id.x >= outputSize.x || id.y >= outputSize.y) return;
     int3 p = int3(id.xy, 0);
@@ -460,9 +478,15 @@ bool UiLayer::initialize(ID3D11Device* device) {
 
     // Компіляція вбудованих обчислювальних шейдерів (рівень чорного + композитинг)
     const UINT compileFlags = d3dCompileOptFlags();
+    // vkd3d-shader 1.19 lacks indexed TGSM (groupshared) stores (E5017); disable LDS under Wine (Issue #33).
+    const D3D_SHADER_MACRO wineMacros[] = {
+        {"EDPE_NO_LDS", "1"},
+        {nullptr, nullptr}
+    };
+    const D3D_SHADER_MACRO* csMacros = isWineShaderRuntime() ? wineMacros : nullptr;
     Microsoft::WRL::ComPtr<ID3DBlob> csBlob, bfBlob;
     if (FAILED(D3DCompile(kUiLayerCompositeCsHlsl, sizeof(kUiLayerCompositeCsHlsl) - 1,
-            nullptr, nullptr, nullptr, "cs_main", "cs_5_0", compileFlags, 0, &csBlob, nullptr)) ||
+            nullptr, csMacros, nullptr, "cs_main", "cs_5_0", compileFlags, 0, &csBlob, nullptr)) ||
         FAILED(device_->CreateComputeShader(
             csBlob->GetBufferPointer(), csBlob->GetBufferSize(), nullptr, &compositeCs_)) ||
         FAILED(D3DCompile(kUiLayerBlackFloorCsHlsl, sizeof(kUiLayerBlackFloorCsHlsl) - 1,

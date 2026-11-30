@@ -44,7 +44,8 @@
 - **Linux / Proton (`vkd3d-shader`) shader rules (Issue #33)**:
   - Never pass raw `D3DCOMPILE_OPTIMIZATION_LEVEL3` to `D3DCompile`; always use `edpe::d3dCompileOptFlags()` (`src/d3d_compile_flags.h`), which selects `-O1` under Wine/Proton and `-O3` on native Windows.
   - Never call `isfinite(...)`, `isnan(...)`, or `isinf(...)` in HLSL without a local `#define` or `abs(x) <= 3.402823e38` check (`vkd3d-shader` lacks SM4/SM5 `isfinite`/`isnan`/`isinf`).
-  - Never place `[unroll]` on loops with runtime-initialized `SV_GroupIndex` bounds (use explicit 2-step loads instead) or around heavy array-by-value helper calls (e.g. `evalSadE`/`evalSadQ` in `ResidualFlowPass`) that explode `vkd3d-shader` IR and hang compilation.
+  - Never place `[unroll]` on loops with runtime-initialized `SV_GroupIndex` bounds, around indexed local arrays (`float dGrid[16]` in `cs_rflow_pyr0`), or around heavy array-by-value helper calls (`evalSadE`/`evalSadQ`) that explode `vkd3d-shader` IR and hang compilation.
+  - Guard `groupshared` (TGSM) array optimizations behind `#ifndef EDPE_NO_LDS` and pass `EDPE_NO_LDS=1` under Wine/Proton (`vkd3d-shader 1.19` does not yet implement indexed TGSM stores, `E5017`).
   - Run `python tests/check_linux_shaders.py` before committing shader or `D3DCompile` changes (Linux CI also runs `tests/check_linux_shaders.py --vkd3d`).
 
 ## References, Dependencies & Licensing

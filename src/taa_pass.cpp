@@ -81,7 +81,14 @@ bool compileTaaShaderBlob(const char* source, size_t sourceLen,
     const UINT compileFlags = isWineRuntimeTaa()
         ? D3DCOMPILE_OPTIMIZATION_LEVEL1
         : D3DCOMPILE_OPTIMIZATION_LEVEL3;
-    const HRESULT hr = D3DCompile(source, sourceLen, nullptr, nullptr, nullptr,
+    // vkd3d-shader 1.19 (Wine/Proton) does not yet implement indexed TGSM (groupshared) stores
+    // (E5017); disable LDS tile caches under Wine while keeping them active on native Windows (Issue #33).
+    const D3D_SHADER_MACRO wineMacros[] = {
+        {"EDPE_NO_LDS", "1"},
+        {nullptr, nullptr}
+    };
+    const D3D_SHADER_MACRO* macros = isWineRuntimeTaa() ? wineMacros : nullptr;
+    const HRESULT hr = D3DCompile(source, sourceLen, nullptr, macros, nullptr,
         entryPoint, profile, compileFlags, 0, &outBlob, &errBlob);
     if (FAILED(hr) || !outBlob) {
         wchar_t errWide[256]{};

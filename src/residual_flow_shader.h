@@ -58,19 +58,19 @@ void cs_rflow_pyr0(uint3 dtid : SV_DispatchThreadID) {
     float maxY = -1e9f;
     float maxDepth = 0.0f;
     float minDepth = 1e9f;
-    float dGrid[16];
     int validCount = 0;
     int eligCount = 0;
 
-    [unroll]
+    // Keep [loop] and avoid a 16-element local array (dGrid[16]) inside nested [unroll]:
+    // vkd3d-shader 1.19 hangs (>20s) on indexed local array writes inside 4x4 [unroll] (Issue #33).
+    [loop]
     for (int dy = 0; dy < 4; ++dy) {
-        [unroll]
+        [loop]
         for (int dx = 0; dx < 4; ++dx) {
             int2 rp = basePx + int2(dx, dy);
-            float d = 0.0f;
             if (rp.x < rDims.x && rp.y < rDims.y) {
                 float y = KarisLuma(g_CurrColor.Load(int3(rp, 0)).rgb);
-                d = g_CurrDepth.Load(int3(rp, 0));
+                float d = g_CurrDepth.Load(int3(rp, 0));
                 if (!isfinite(y)) y = 0.0f;
                 if (!isfinite(d)) d = 0.0f;
                 g_OutLumaFull[rp] = saturate(y);
@@ -94,7 +94,6 @@ void cs_rflow_pyr0(uint3 dtid : SV_DispatchThreadID) {
                     ++eligCount;
                 }
             }
-            dGrid[dy * 4 + dx] = d;
         }
     }
 
@@ -106,13 +105,21 @@ void cs_rflow_pyr0(uint3 dtid : SV_DispatchThreadID) {
         float bgSum = 0.0f;
         int bgCount = 0;
         float fgThresh = maxDepth * 0.70f;
-        [unroll]
-        for (int k = 0; k < 16; ++k) {
-            if (dGrid[k] >= fgThresh) {
-                ++nearMaxCount;
-            } else if (dGrid[k] > 0.0f) {
-                bgSum += dGrid[k];
-                ++bgCount;
+        [loop]
+        for (int dy2 = 0; dy2 < 4; ++dy2) {
+            [loop]
+            for (int dx2 = 0; dx2 < 4; ++dx2) {
+                int2 rp2 = basePx + int2(dx2, dy2);
+                if (rp2.x < rDims.x && rp2.y < rDims.y) {
+                    float d2 = g_CurrDepth.Load(int3(rp2, 0));
+                    if (!isfinite(d2)) d2 = 0.0f;
+                    if (d2 >= fgThresh) {
+                        ++nearMaxCount;
+                    } else if (d2 > 0.0f) {
+                        bgSum += d2;
+                        ++bgCount;
+                    }
+                }
             }
         }
         // Reject isolated <=1.25px thin wires/spikes (<6 of 16 pixels at foreground depth)

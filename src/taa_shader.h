@@ -53,8 +53,10 @@ float TonemapLuma(float3 c, bool effectiveHdr) {
     return l / (1.0f + l);
 }
 
+#ifndef EDPE_NO_LDS
 groupshared float gsPreDepth[100];
 groupshared uint  gsPreClass[100];
+#endif
 
 [numthreads(8, 8, 1)]
 void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
@@ -70,9 +72,9 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     bool hasRelCamZ   = (modeFlags & 32u) != 0u;
     bool effectiveHdr = (depthParams.w > 0.5f);
 
+#ifndef EDPE_NO_LDS
     int2 tileOrigin = int2(gid.xy * 8u) - int2(1, 1);
-    // Explicit 2-step LDS load instead of [unroll] for (li = gi; ...) — runtime
-    // SV_GroupIndex bounds under [unroll] can stall or fail vkd3d-shader (Issue #33).
+    // Explicit 2-step LDS load instead of [unroll] for (li = gi; ...) (Issue #33).
     if (hasDepth) {
         int2 lp0 = clamp(tileOrigin + int2(gi % 10u, gi / 10u), int2(0, 0), maxPx);
         gsPreDepth[gi] = g_CurrDepth.Load(int3(lp0, 0));
@@ -93,16 +95,22 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
         }
     }
     GroupMemoryBarrierWithGroupSync();
+#endif
 
     if (px.x > maxPx.x || px.y > maxPx.y) {
         return;
     }
 
+#ifndef EDPE_NO_LDS
     int ldsCx = int(gtid.x) + 1;
     int ldsCy = int(gtid.y) + 1;
     int ldsCIdx = ldsCy * 10 + ldsCx;
     uint centerClass = hasClass ? gsPreClass[ldsCIdx] : kClassWorld;
     float centerDepthRaw = hasDepth ? gsPreDepth[ldsCIdx] : 0.0f;
+#else
+    uint centerClass = hasClass ? g_MotionClass.Load(int3(px, 0)) : kClassWorld;
+    float centerDepthRaw = hasDepth ? g_CurrDepth.Load(int3(px, 0)) : 0.0f;
+#endif
     float3 centerRgb = g_CurrColor.Load(int3(px, 0)).rgb;
 
     bool centerIsSky = (hasDepth && centerDepthRaw <= 1e-6f) || (hasClass && centerClass == kClassSky);
@@ -123,14 +131,21 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
             [unroll]
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
+#ifndef EDPE_NO_LDS
                 int lIdx = (ldsCy + dy) * 10 + (ldsCx + dx);
                 float d = gsPreDepth[lIdx];
+                uint nbrCls = hasClass ? gsPreClass[lIdx] : kClassWorld;
+#else
+                int2 p = clamp(px + int2(dx, dy), int2(0, 0), maxPx);
+                float d = g_CurrDepth.Load(int3(p, 0));
+                uint nbrCls = hasClass ? g_MotionClass.Load(int3(p, 0)) : kClassWorld;
+#endif
                 if (dx == -1 && dy == 0) dL = d;
                 else if (dx == 1 && dy == 0) dR = d;
                 else if (dx == 0 && dy == -1) dU = d;
                 else if (dx == 0 && dy == 1) dD = d;
                 if (d > bestDepthRaw) {
-                    if (!hasClass || gsPreClass[lIdx] != kClassCockpitStatic) {
+                    if (!hasClass || nbrCls != kClassCockpitStatic) {
                         bestDepthRaw = d;
                         bestOffset = int2(dx, dy);
                     }
@@ -303,6 +318,7 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
                 for (int sdx = -1; sdx <= 1; ++sdx) {
                     if (sdx == 0 && sdy == 0) continue;
                     int2 starNp = clamp(px + int2(sdx, sdy), int2(0, 0), maxPx);
+#ifndef EDPE_NO_LDS
                     int starLIdx = (ldsCy + sdy) * 10 + (ldsCx + sdx);
                     if (hasDepth && gsPreDepth[starLIdx] > 1e-6f) {
                         allNeighborsSky = false;
@@ -310,6 +326,14 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
                     if (hasClass && gsPreClass[starLIdx] != kClassSky) {
                         allNeighborsSky = false;
                     }
+#else
+                    if (hasDepth && g_CurrDepth.Load(int3(starNp, 0)) > 1e-6f) {
+                        allNeighborsSky = false;
+                    }
+                    if (hasClass && g_MotionClass.Load(int3(starNp, 0)) != kClassSky) {
+                        allNeighborsSky = false;
+                    }
+#endif
                     float starLumaN = TonemapLuma(g_CurrColor.Load(int3(starNp, 0)).rgb, effectiveHdr);
                     maxNbrLuma = max(maxNbrLuma, starLumaN);
                 }
@@ -574,8 +598,10 @@ float FilterWeight(float2 offsetPx, float sigma) {
     return exp(-d2 / (2.0f * sigma * sigma));
 }
 )" R"(
+#ifndef EDPE_NO_LDS
 groupshared float3 gsResYcc[100];
 groupshared float  gsResAlpha[100];
+#endif
 
 [numthreads(8, 8, 1)]
 void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
@@ -588,6 +614,7 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     bool isSr           = (outputRes.x > renderRes.x + 0.5f) || (outputRes.y > renderRes.y + 0.5f);
 
     int2 maxRenderPx = int2(renderRes.xy) - 1;
+#ifndef EDPE_NO_LDS
     bool useLds = (renderRes.x <= outputRes.x + 0.5f) && (renderRes.y <= outputRes.y + 0.5f);
     float2 grpMinUV = (float2(gid.xy * 8u) + 0.5f) * outputRes.zw;
     int2 grpMinRenderPx = clamp(int2(floor(grpMinUV * renderRes.xy + jitterAndAlpha.xy)), int2(0, 0), maxRenderPx);
@@ -608,6 +635,7 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
         }
     }
     GroupMemoryBarrierWithGroupSync();
+#endif
 
     if (px.x > maxOutPx.x || px.y > maxOutPx.y) {
         return;
@@ -671,21 +699,26 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     float3 cT  = 0.0f, cB  = 0.0f, cL  = 0.0f, cR  = 0.0f;
     float filterSigma = lerp(0.47f, 0.44f, saturate(velMagPx * 0.25f + disocc + patchDiv));
 
+#ifndef EDPE_NO_LDS
     int2 relRender = baseRenderPx - ldsTileOrigin;
     bool inLdsTile = useLds && (relRender.x >= 1 && relRender.x <= 8 && relRender.y >= 1 && relRender.y <= 8);
+#endif
 
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
             float3 ycc;
+#ifndef EDPE_NO_LDS
             if (inLdsTile) {
                 int lIdx = (relRender.y + dy) * 10 + (relRender.x + dx);
                 ycc = gsResYcc[lIdx];
                 if (dx == 0 && dy == 0) {
                     centerAlpha = gsResAlpha[lIdx];
                 }
-            } else {
+            } else
+#endif
+            {
                 int2 sp = clamp(baseRenderPx + int2(dx, dy), int2(0, 0), maxRenderPx);
                 float4 rawSample = g_CurrColor.Load(int3(sp, 0));
                 if (dx == 0 && dy == 0) {
@@ -1047,7 +1080,9 @@ float3 TonemapInverse(float3 tm, bool effectiveHdr) {
     return min(rgb, float3(65024.0f, 65024.0f, 64512.0f));
 }
 
+#ifndef EDPE_NO_LDS
 groupshared float4 gsRcasTmA[100];
+#endif
 
 [numthreads(8, 8, 1)]
 void cs_taa_post_rcas(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
@@ -1062,6 +1097,7 @@ void cs_taa_post_rcas(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThr
         return;
     }
 
+#ifndef EDPE_NO_LDS
     int2 tileOrigin = int2(gid.xy * 8u) - int2(1, 1);
     // Explicit 2-step LDS load avoids [unroll] on runtime SV_GroupIndex bounds (Issue #33).
     {
@@ -1076,11 +1112,13 @@ void cs_taa_post_rcas(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThr
         }
     }
     GroupMemoryBarrierWithGroupSync();
+#endif
 
     if (px.x > maxPx.x || px.y > maxPx.y) {
         return;
     }
 
+#ifndef EDPE_NO_LDS
     int lx = int(gtid.x) + 1;
     int ly = int(gtid.y) + 1;
     float4 cTmA = gsRcasTmA[ly * 10 + lx];
@@ -1090,6 +1128,14 @@ void cs_taa_post_rcas(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThr
     float3 wTm = gsRcasTmA[ly * 10 + (lx - 1)].rgb;
     float3 eTm = gsRcasTmA[ly * 10 + (lx + 1)].rgb;
     float4 center = float4(TonemapInverse(cTm, effectiveHdr), cTmA.a);
+#else
+    float4 center = g_TaaColor.Load(int3(px, 0));
+    float3 cTm = TonemapForward(center.rgb, effectiveHdr);
+    float3 nTm = TonemapForward(g_TaaColor.Load(int3(clamp(px + int2( 0, -1), int2(0, 0), maxPx), 0)).rgb, effectiveHdr);
+    float3 sTm = TonemapForward(g_TaaColor.Load(int3(clamp(px + int2( 0,  1), int2(0, 0), maxPx), 0)).rgb, effectiveHdr);
+    float3 wTm = TonemapForward(g_TaaColor.Load(int3(clamp(px + int2(-1,  0), int2(0, 0), maxPx), 0)).rgb, effectiveHdr);
+    float3 eTm = TonemapForward(g_TaaColor.Load(int3(clamp(px + int2( 1,  0), int2(0, 0), maxPx), 0)).rgb, effectiveHdr);
+#endif
 
     float4 aux = g_TaaAux.Load(int3(px, 0));
     float sampleGate = saturate((aux.x - 1.0f) * 0.25f + 0.20f);
