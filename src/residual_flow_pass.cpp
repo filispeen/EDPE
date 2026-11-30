@@ -26,7 +26,16 @@ bool compileRFlowCs(ID3D11Device* device,
                     const char* entryPoint,
                     Microsoft::WRL::ComPtr<ID3D11ComputeShader>& outCs) {
     if (!device || !source || !entryPoint) return false;
-    const UINT flags = isWineRuntimeRFlow() ? D3DCOMPILE_OPTIMIZATION_LEVEL1 : D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    // Issue #33 (Linux/Proton): Use -O0 under Wine so vkd3d-shader skips expensive
+    // optimization passes on multi-loop optical-flow shaders; DXVK/RADV still optimize ISA.
+    const UINT flags = isWineRuntimeRFlow() ? D3DCOMPILE_OPTIMIZATION_LEVEL0 : D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    if (isWineRuntimeRFlow()) {
+        wchar_t entryW[64]{};
+        MultiByteToWideChar(CP_UTF8, 0, entryPoint, -1, entryW, 63);
+        wchar_t startMsg[160]{};
+        swprintf_s(startMsg, L"EDPE: ResidualFlowPass compiling %ls (flags=0x%X)", entryW, flags);
+        EdpeLog(startMsg);
+    }
     Microsoft::WRL::ComPtr<ID3DBlob> code;
     Microsoft::WRL::ComPtr<ID3DBlob> err;
     const HRESULT hr = D3DCompile(source, sourceLen, nullptr, nullptr, nullptr,
@@ -134,7 +143,7 @@ bool ResidualFlowPass::initialize(ID3D11Device* device) {
     wchar_t initMsg[160]{};
     swprintf_s(initMsg, L"EDPE: ResidualFlowPass initialized (wine=%d flags=0x%X)",
         isWineRuntimeRFlow() ? 1 : 0,
-        isWineRuntimeRFlow() ? D3DCOMPILE_OPTIMIZATION_LEVEL1 : D3DCOMPILE_OPTIMIZATION_LEVEL3);
+        isWineRuntimeRFlow() ? D3DCOMPILE_OPTIMIZATION_LEVEL0 : D3DCOMPILE_OPTIMIZATION_LEVEL3);
     EdpeLog(initMsg);
     return true;
 }

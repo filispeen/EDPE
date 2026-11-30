@@ -200,8 +200,13 @@ RWTexture2D<float4> g_OutCoarseFlow : register(u0); // xy: bestDeltaRenderPx, z:
 
 SamplerState g_LinearClamp : register(s0);
 
-float evalSadE(int2 ep, int2 eMax, float2 baseMv, float2 deltaRenderPx,
-               float currY[9], float currD[9], float tapW[5], float invSumW) {
+// Thread-private patch state avoids passing float[9] arrays by value into evalSadE()
+// across multiple call sites, and [loop] without continue prevents vkd3d-shader hangs (Issue #33).
+static float s_currYE[9];
+static float s_currDE[9];
+static float s_tapWE[5];
+
+float evalSadE(int2 ep, int2 eMax, float2 baseMv, float2 deltaRenderPx, float invSumW) {
     static const int kIdx[5] = { 1, 3, 4, 5, 7 };
     static const int2 kOff[5] = {
         int2( 0, -1), int2(-1,  0), int2( 0,  0), int2( 1,  0), int2( 0,  1)
@@ -210,21 +215,23 @@ float evalSadE(int2 ep, int2 eMax, float2 baseMv, float2 deltaRenderPx,
     float2 shiftPx = baseMv + deltaRenderPx + extraRes.zw;
     float2 invScale = 0.125f * gridRes.zw;
     float sad = 0.0f;
-    [unroll]
+    [loop]
     for (int i = 0; i < 5; ++i) {
-        if (tapW[i] <= 0.0f) continue;
-        int ci = kIdx[i];
-        int2 tep = clamp(ep + kOff[i], int2(0, 0), eMax);
-        float2 prevUv = (float2(tep) * 8.0f + 4.0f + shiftPx) * invScale;
-        float pSad = 0.25f;
-        if (!any(prevUv < 0.0f) && !any(prevUv > 1.0f)) {
-            float4 prevSample = g_PrevLumaE.SampleLevel(g_LinearClamp, prevUv, 0.0f);
-            pSad = abs(currY[ci] - prevSample.x);
-            if (currD[ci] > 1e-6f && prevSample.z <= 1e-6f) {
-                pSad += 0.15f;
+        float w = s_tapWE[i];
+        if (w > 0.0f) {
+            int ci = kIdx[i];
+            int2 tep = clamp(ep + kOff[i], int2(0, 0), eMax);
+            float2 prevUv = (float2(tep) * 8.0f + 4.0f + shiftPx) * invScale;
+            float pSad = 0.25f;
+            if (!any(prevUv < 0.0f) && !any(prevUv > 1.0f)) {
+                float4 prevSample = g_PrevLumaE.SampleLevel(g_LinearClamp, prevUv, 0.0f);
+                pSad = abs(s_currYE[ci] - prevSample.x);
+                if (s_currDE[ci] > 1e-6f && prevSample.z <= 1e-6f) {
+                    pSad += 0.15f;
+                }
             }
+            sad += w * pSad;
         }
-        sad += tapW[i] * pSad;
     }
     return sad * invSumW;
 }
@@ -249,8 +256,6 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
     }
 
     int2 eMax = max(eDims - 1, int2(0, 0));
-    float currY[9];
-    float currD[9];
     float currOk[9];
     float minY = centerE.x;
     float maxY = centerE.x;
@@ -264,8 +269,8 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
             int idx = (dy + 1) * 3 + (dx + 1);
             int2 tep = clamp(ep + int2(dx, dy), int2(0, 0), eMax);
             float4 s = g_CurrLumaE.Load(int3(tep, 0));
-            currY[idx] = s.x;
-            currD[idx] = s.z;
+            s_currYE[idx] = s.x;
+            s_currDE[idx] = s.z;
             bool compat = (s.w > 0.5f && abs(s.z - centerE.z) <= eDepthTol);
             currOk[idx] = compat ? 1.0f : 0.0f;
             if (compat) {
@@ -284,12 +289,11 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
 
     static const int kTapIdx[5] = { 1, 3, 4, 5, 7 };
     static const float kTapBaseW[5] = { 0.50f, 0.50f, 1.00f, 0.50f, 0.50f };
-    float tapW[5];
     float sumTapW = 0.0f;
     [unroll]
     for (int ti = 0; ti < 5; ++ti) {
-        tapW[ti] = kTapBaseW[ti] * currOk[kTapIdx[ti]];
-        sumTapW += tapW[ti];
+        s_tapWE[ti] = kTapBaseW[ti] * currOk[kTapIdx[ti]];
+        sumTapW += s_tapWE[ti];
     }
     if (sumTapW < 1.5f) {
         g_OutCoarseFlow[ep] = float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -304,8 +308,8 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
         baseMv = float2(0.0f, 0.0f);
     }
 
-    float baseSadJ   = evalSadE(ep, eMax, baseMv, float2(0.0f, 0.0f), currY, currD, tapW, invSumW);
-    float baseSadNoJ = evalSadE(ep, eMax, baseMv, -extraRes.zw,       currY, currD, tapW, invSumW);
+    float baseSadJ   = evalSadE(ep, eMax, baseMv, float2(0.0f, 0.0f), invSumW);
+    float baseSadNoJ = evalSadE(ep, eMax, baseMv, -extraRes.zw,       invSumW);
     float baseSad    = min(baseSadJ, baseSadNoJ);
     if (baseSad < 0.048f) {
         g_OutCoarseFlow[ep] = float4(0.0f, 0.0f, baseSad, baseSad);
@@ -323,7 +327,7 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
         for (int gx = -2; gx <= 2; ++gx) {
             if (gx == 0 && gy == 0) continue;
             float2 cand = float2(float(gx * 8), float(gy * 8));
-            float sad = evalSadE(ep, eMax, baseMv, cand, currY, currD, tapW, invSumW);
+            float sad = evalSadE(ep, eMax, baseMv, cand, invSumW);
             float cost = sad + 0.0005f * length(cand);
             if (cost < bestCost) {
                 bestCost = cost;
@@ -344,7 +348,7 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
     [loop]
     for (int oi = 0; oi < 8; ++oi) {
         float2 cand = kOuter8[oi];
-        float sad = evalSadE(ep, eMax, baseMv, cand, currY, currD, tapW, invSumW);
+        float sad = evalSadE(ep, eMax, baseMv, cand, invSumW);
         float cost = sad + 0.0005f * length(cand);
         if (cost < bestCost) {
             bestCost = cost;
@@ -364,7 +368,7 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
     [loop]
     for (int si = 0; si < 8; ++si) {
         float2 cand = stage1Delta + kStep4[si];
-        float sad = evalSadE(ep, eMax, baseMv, cand, currY, currD, tapW, invSumW);
+        float sad = evalSadE(ep, eMax, baseMv, cand, invSumW);
         float cost = sad + 0.0005f * length(cand);
         if (cost < bestCost) {
             bestCost = cost;
@@ -396,8 +400,13 @@ RWTexture2D<float4> g_OutRefineFlow : register(u0); // xy: deltaRenderPx, z: con
 
 SamplerState g_LinearClamp : register(s0);
 
-float evalSadQ(int2 qp, int2 qMax, float2 baseMv, float2 deltaRenderPx,
-               float currY[9], float currD[9], float tapW[9], float invSumW) {
+// Thread-private patch state avoids passing three float[9] arrays by value into evalSadQ()
+// across 8 call sites, and [loop] without continue prevents vkd3d-shader hangs (Issue #33).
+static float s_currYQ[9];
+static float s_currDQ[9];
+static float s_tapWQ[9];
+
+float evalSadQ(int2 qp, int2 qMax, float2 baseMv, float2 deltaRenderPx, float invSumW) {
     static const int2 kOff[9] = {
         int2(-1, -1), int2(0, -1), int2(1, -1),
         int2(-1,  0), int2(0,  0), int2(1,  0),
@@ -406,27 +415,30 @@ float evalSadQ(int2 qp, int2 qMax, float2 baseMv, float2 deltaRenderPx,
 
     float2 jDelta = extraRes.zw;
     float sad = 0.0f;
-    [unroll]
+    [loop]
     for (int i = 0; i < 9; ++i) {
-        if (tapW[i] <= 0.0f) continue;
-        int2 tqp = clamp(qp + kOff[i], int2(0, 0), qMax);
-        float2 currCenterPx = float2(tqp) * 4.0f + 2.0f;
-        float2 prevPx = currCenterPx + baseMv + deltaRenderPx + jDelta;
-        float2 prevUv = prevPx * 0.25f * gridRes.zw;
-        float pSad = 0.25f;
-        if (!any(prevUv < 0.0f) && !any(prevUv > 1.0f)) {
-            float4 prevSample = g_PrevLumaQ.SampleLevel(g_LinearClamp, prevUv, 0.0f);
-            pSad = abs(currY[i] - prevSample.x);
-            if (currD[i] > 1e-6f && prevSample.z <= 1e-6f) {
-                pSad += 0.15f;
-            } else if (currD[i] > 1e-6f) {
-                float dRel = abs(prevSample.z - currD[i]) / max(currD[i], 1e-5f);
-                if (dRel > 0.35f) {
-                    pSad += min(dRel - 0.35f, 1.0f) * 0.12f;
+        float w = s_tapWQ[i];
+        if (w > 0.0f) {
+            int2 tqp = clamp(qp + kOff[i], int2(0, 0), qMax);
+            float2 currCenterPx = float2(tqp) * 4.0f + 2.0f;
+            float2 prevPx = currCenterPx + baseMv + deltaRenderPx + jDelta;
+            float2 prevUv = prevPx * 0.25f * gridRes.zw;
+            float pSad = 0.25f;
+            if (!any(prevUv < 0.0f) && !any(prevUv > 1.0f)) {
+                float4 prevSample = g_PrevLumaQ.SampleLevel(g_LinearClamp, prevUv, 0.0f);
+                float cd = s_currDQ[i];
+                pSad = abs(s_currYQ[i] - prevSample.x);
+                if (cd > 1e-6f && prevSample.z <= 1e-6f) {
+                    pSad += 0.15f;
+                } else if (cd > 1e-6f) {
+                    float dRel = abs(prevSample.z - cd) / max(cd, 1e-5f);
+                    if (dRel > 0.35f) {
+                        pSad += min(dRel - 0.35f, 1.0f) * 0.12f;
+                    }
                 }
             }
+            sad += w * pSad;
         }
-        sad += tapW[i] * pSad;
     }
     return sad * invSumW;
 }
@@ -452,9 +464,6 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
     };
 
     int2 qMax = max(qDims - 1, int2(0, 0));
-    float currY[9];
-    float currD[9];
-    float tapW[9];
     float sumTapW = 0.0f;
     float minY = centerQ.x;
     float maxY = centerQ.x;
@@ -468,11 +477,11 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
             int idx = (dy + 1) * 3 + (dx + 1);
             int2 tqp = clamp(qp + int2(dx, dy), int2(0, 0), qMax);
             float4 s = g_CurrLumaQ.Load(int3(tqp, 0));
-            currY[idx] = s.x;
-            currD[idx] = s.z;
+            s_currYQ[idx] = s.x;
+            s_currDQ[idx] = s.z;
             bool compat = (s.w > 0.5f && abs(s.z - centerQ.z) <= centerDepthTol);
-            tapW[idx] = compat ? kBaseW[idx] : 0.0f;
-            sumTapW += tapW[idx];
+            s_tapWQ[idx] = compat ? kBaseW[idx] : 0.0f;
+            sumTapW += s_tapWQ[idx];
             if (compat) {
                 minY = min(minY, s.x);
                 maxY = max(maxY, s.x);
@@ -501,9 +510,9 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
             int i01 = i00 + 1;
             int i10 = i00 + 3;
             int i11 = i10 + 1;
-            if (tapW[i00] > 0.0f && tapW[i01] > 0.0f && tapW[i10] > 0.0f && tapW[i11] > 0.0f) {
-                float gx = 0.5f * ((currY[i01] - currY[i00]) + (currY[i11] - currY[i10]));
-                float gy = 0.5f * ((currY[i10] - currY[i00]) + (currY[i11] - currY[i01]));
+            if (s_tapWQ[i00] > 0.0f && s_tapWQ[i01] > 0.0f && s_tapWQ[i10] > 0.0f && s_tapWQ[i11] > 0.0f) {
+                float gx = 0.5f * ((s_currYQ[i01] - s_currYQ[i00]) + (s_currYQ[i11] - s_currYQ[i10]));
+                float gy = 0.5f * ((s_currYQ[i10] - s_currYQ[i00]) + (s_currYQ[i11] - s_currYQ[i01]));
                 jxx += gx * gx;
                 jyy += gy * gy;
                 jxy += gx * gy;
@@ -543,8 +552,8 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
-    float baseSadJ   = evalSadQ(qp, qMax, baseMv, float2(0.0f, 0.0f), currY, currD, tapW, invSumW);
-    float baseSadNoJ = evalSadQ(qp, qMax, baseMv, -extraRes.zw,       currY, currD, tapW, invSumW);
+    float baseSadJ   = evalSadQ(qp, qMax, baseMv, float2(0.0f, 0.0f), invSumW);
+    float baseSadNoJ = evalSadQ(qp, qMax, baseMv, -extraRes.zw,       invSumW);
     float baseSad    = min(baseSadJ, baseSadNoJ);
 
     // Gather starting candidates: (0,0) + center and 4 cardinal coarse neighbors
@@ -565,7 +574,7 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
     for (int ci = 0; ci < 5; ++ci) {
         float2 cand = g_CoarseFlow.Load(int3(clamp(ep + kCoarseOff[ci], int2(0, 0), eMax), 0)).xy;
         if (dot(cand, cand) > 0.01f && all(isfinite(cand))) {
-            float sad = evalSadQ(qp, qMax, baseMv, cand, currY, currD, tapW, invSumW);
+            float sad = evalSadQ(qp, qMax, baseMv, cand, invSumW);
             float cost = sad + 0.0005f * length(cand);
             if (cost < bestCost) {
                 bestCost = cost;
@@ -588,7 +597,7 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
         for (int dx4 = -1; dx4 <= 1; ++dx4) {
             if (dx4 == 0 && dy4 == 0) continue;
             float2 cand = initDelta + float2(float(dx4 * 4), float(dy4 * 4));
-            float sad = evalSadQ(qp, qMax, baseMv, cand, currY, currD, tapW, invSumW);
+            float sad = evalSadQ(qp, qMax, baseMv, cand, invSumW);
             float cost = sad + 0.0005f * length(cand);
             if (cost < bestCost) {
                 bestCost = cost;
@@ -609,7 +618,7 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
     [loop]
     for (int s2 = 0; s2 < 8; ++s2) {
         float2 cand = step1Delta + kStep2[s2];
-        float sad = evalSadQ(qp, qMax, baseMv, cand, currY, currD, tapW, invSumW);
+        float sad = evalSadQ(qp, qMax, baseMv, cand, invSumW);
         float cost = sad + 0.0005f * length(cand);
         if (cost < bestCost) {
             bestCost = cost;
@@ -631,7 +640,7 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
                       (s1 == 1) ? float2( 1.0f,  0.0f) :
                       (s1 == 2) ? float2( 0.0f, -1.0f) : float2(0.0f, 1.0f);
         float2 cand = step2Delta + off1;
-        float sad = evalSadQ(qp, qMax, baseMv, cand, currY, currD, tapW, invSumW);
+        float sad = evalSadQ(qp, qMax, baseMv, cand, invSumW);
         if (s1 == 0) sL = sad;
         else if (s1 == 1) sR = sad;
         else if (s1 == 2) sU = sad;
@@ -651,7 +660,7 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
         float subX = (denomX > 1e-4f) ? clamp(0.5f * (sL - sR) / denomX, -0.5f, 0.5f) : 0.0f;
         float subY = (denomY > 1e-4f) ? clamp(0.5f * (sU - sD) / denomY, -0.5f, 0.5f) : 0.0f;
         float2 subCand = step2Delta + float2(subX, subY);
-        float subSad = evalSadQ(qp, qMax, baseMv, subCand, currY, currD, tapW, invSumW);
+        float subSad = evalSadQ(qp, qMax, baseMv, subCand, invSumW);
         if (subSad < bestSad) {
             bestSad = subSad;
             bestDelta = subCand;
@@ -677,7 +686,7 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
             float2 uOff = (ui == 0) ? ( dir  * 4.0f) :
                           (ui == 1) ? (-dir  * 4.0f) :
                           (ui == 2) ? ( perp * 4.0f) : (-perp * 4.0f);
-            float uSad = evalSadQ(qp, qMax, baseMv, bestDelta + uOff, currY, currD, tapW, invSumW);
+            float uSad = evalSadQ(qp, qMax, baseMv, bestDelta + uOff, invSumW);
             if (ui == 0) sadDirP = uSad;
             else if (ui == 1) sadDirM = uSad;
             else if (ui == 2) sadPerpP = uSad;
