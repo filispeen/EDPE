@@ -106,11 +106,11 @@ flowchart TD
 
 | Subsystem | Role | Detailed Reference |
 |:---|:---|:---|
-| **Proxy & Runtime Hooks** | Intercepts DXGI/D3D11 creation, `Map`/`Unmap`, `OMSetRenderTargets`, `PSSetSamplers`, and `Present` with `CbMapBounce` WC-BAR buffering and lock-free `SamplerBiasManager` mip-bias remapping. | [docs/runtime-subsystems-and-config.md](https://www.google.com/search?q=docs/runtime-subsystems-and-config.md) |
-| **Motion Pipeline** | Combines rigid camera+depth, skybox rotation, cockpit tiles, Stream-Output viewmodels, Supercruise planets, rotating stations, and optional 5-pass `ResidualFlowPass` into shared `OutMotion`/`OutDepth`/`OutClass`/`OutReactive` textures. | [docs/motion-pipeline-architecture.md](https://www.google.com/search?q=docs/motion-pipeline-architecture.md) |
-| **Upscaler Backends** | Evaluates NVIDIA DLAA/DLSS SR, AMD FSR 3.1.2, or multi-pass compute TAAv2 (strictly isolating temporal history from `PostRCAS`/debug views) from `TemporalFrameInputs`. | [docs/taa-v2-architecture.md](https://www.google.com/search?q=docs/taa-v2-architecture.md), [docs/shared-temporal-inputs.md](https://www.google.com/search?q=docs/shared-temporal-inputs.md) |
-| **Native UI & HUD** | Redirects cockpit holographic draws into native-resolution `HDR`/`LDR`/`Mult` layers (`UiLayer`), replays Cobra's tonemapper, and composites menus and HUD over the reconstructed frame (`UiCompositePass`). | [docs/runtime-subsystems-and-config.md](https://www.google.com/search?q=docs/runtime-subsystems-and-config.md) |
-| **D3D12 Interop & FG** | Shares D3D11 depth, motion, HUD-less color, and packed `RGBA16F` UI over NT handles and shared fences to `AmdFsrFgBackend` or `NvidiaStreamlineFgBackend` on a Flip-model child overlay swapchain. | [docs/phase-13-d3d11-d3d12-interop-research.md](https://www.google.com/search?q=docs/phase-13-d3d11-d3d12-interop-research.md) |
+| **Proxy & Runtime Hooks** | Intercepts DXGI/D3D11 creation, `Map`/`Unmap`, `OMSetRenderTargets`, `PSSetSamplers`, and `Present` with `CbMapBounce` WC-BAR buffering and lock-free `SamplerBiasManager` mip-bias remapping. | [docs/runtime-subsystems-and-config.md](https://github.com/filispeen/EDPE/blob/master/docs/runtime-subsystems-and-config.md) |
+| **Motion Pipeline** | Combines rigid camera+depth, skybox rotation, cockpit tiles, Stream-Output viewmodels, Supercruise planets, rotating stations, and optional 5-pass `ResidualFlowPass` into shared `OutMotion`/`OutDepth`/`OutClass`/`OutReactive` textures. | [docs/motion-pipeline-architecture.md](https://github.com/filispeen/EDPE/blob/master/docs/motion-pipeline-architecture.md) |
+| **Upscaler Backends** | Evaluates NVIDIA DLAA/DLSS SR, AMD FSR 3.1.2, or multi-pass compute TAAv2 (strictly isolating temporal history from `PostRCAS`/debug views) from `TemporalFrameInputs`. | [docs/taa-v2-architecture.md](https://github.com/filispeen/EDPE/blob/master/docs/taa-v2-architecture.md), [docs/shared-temporal-inputs.md](https://github.com/filispeen/EDPE/blob/master/docs/shared-temporal-inputs.md) |
+| **Native UI & HUD** | Redirects cockpit holographic draws into native-resolution `HDR`/`LDR`/`Mult` layers (`UiLayer`), replays Cobra's tonemapper, and composites menus and HUD over the reconstructed frame (`UiCompositePass`). | [docs/runtime-subsystems-and-config.md](https://github.com/filispeen/EDPE/blob/master/docs/runtime-subsystems-and-config.md) |
+| **D3D12 Interop & FG** | Shares D3D11 depth, motion, HUD-less color, and packed `RGBA16F` UI over NT handles and shared fences to `AmdFsrFgBackend` or `NvidiaStreamlineFgBackend` on a Flip-model child overlay swapchain. | [docs/phase-13-d3d11-d3d12-interop-research.md](https://github.com/filispeen/EDPE/blob/master/docs/phase-13-d3d11-d3d12-interop-research.md) |
 
 Every stage is **fail-open**: if an upscaler, upstream jitter hook, bounce pool, or Frame Generation backend fails to initialize or evaluate (or runs on unsupported hardware), EDPE disables the failing stage, restores the original frame, and presents normally without black screens.
 
@@ -172,7 +172,7 @@ Upscaling quality ratios follow Elite Dangerous's in-game **Supersampling** sett
 * `0.50x`: Performance
 * `0.33x`: Ultra Performance
 
-Example `edpe.ini` matching the defaults in `src/config.h` (see [docs/runtime-subsystems-and-config.md](https://www.google.com/search?q=docs/runtime-subsystems-and-config.md) for the complete key reference):
+Example `edpe.ini` matching the defaults in `src/config.h` (see [docs/runtime-subsystems-and-config.md](https://github.com/filispeen/EDPE/blob/master/docs/runtime-subsystems-and-config.md) for the complete key reference):
 
 ```ini
 [Upscaler]
@@ -409,15 +409,15 @@ EDPE/
 * [PLAN.md](PLAN.md): full 19-phase roadmap
 * [AGENTS.md](AGENTS.md): engineering rules and architecture boundaries
 * [BUILD.md](BUILD.md): legacy NMake build notes
-* [docs/motion-pipeline-architecture.md](https://www.google.com/search?q=docs/motion-pipeline-architecture.md): compute `MotionPass`, weapon/celestial/station trackers, and `ResidualFlowPass`
-* [docs/taa-v2-architecture.md](https://www.google.com/search?q=docs/taa-v2-architecture.md): native D3D11 TAAv2 multi-pass compute pipeline and tuning
-* [docs/runtime-subsystems-and-config.md](https://www.google.com/search?q=docs/runtime-subsystems-and-config.md): upstream Cobra jitter, `CbMapBounce`, `SamplerBiasManager`, 3-layer `UiLayer`, `FrameLimiter`, `LoadingMesh`, and full `edpe.ini` reference
-* [docs/render-pipeline-observations.md](https://www.google.com/search?q=docs/render-pipeline-observations.md): Elite Dangerous MRT layout, depth buffers, and pass order
-* [docs/nvidia-dlaa-input-contract.md](https://www.google.com/search?q=docs/nvidia-dlaa-input-contract.md): NVIDIA NGX DLAA input requirements
-* [docs/amd-fsr-input-contract.md](https://www.google.com/search?q=docs/amd-fsr-input-contract.md): AMD FidelityFX FSR input requirements
-* [docs/elite-input-conventions.md](https://www.google.com/search?q=docs/elite-input-conventions.md): Cobra camera, coordinate system, and projection conventions
-* [docs/shared-temporal-inputs.md](https://www.google.com/search?q=docs/shared-temporal-inputs.md): `TemporalFrameInputs` specification
-* [docs/linux-proton-and-renderdoc-research.md](https://www.google.com/search?q=docs/linux-proton-and-renderdoc-research.md): Linux/Proton and RenderDoc diagnostics notes
+* [docs/motion-pipeline-architecture.md](https://github.com/filispeen/EDPE/blob/master/docs/motion-pipeline-architecture.md): compute `MotionPass`, weapon/celestial/station trackers, and `ResidualFlowPass`
+* [docs/taa-v2-architecture.md](https://github.com/filispeen/EDPE/blob/master/docs/taa-v2-architecture.md): native D3D11 TAAv2 multi-pass compute pipeline and tuning
+* [docs/runtime-subsystems-and-config.md](https://github.com/filispeen/EDPE/blob/master/docs/runtime-subsystems-and-config.md): upstream Cobra jitter, `CbMapBounce`, `SamplerBiasManager`, 3-layer `UiLayer`, `FrameLimiter`, `LoadingMesh`, and full `edpe.ini` reference
+* [docs/render-pipeline-observations.md](https://github.com/filispeen/EDPE/blob/master/docs/render-pipeline-observations.md): Elite Dangerous MRT layout, depth buffers, and pass order
+* [docs/nvidia-dlaa-input-contract.md](https://github.com/filispeen/EDPE/blob/master/docs/nvidia-dlaa-input-contract.md): NVIDIA NGX DLAA input requirements
+* [docs/amd-fsr-input-contract.md](https://github.com/filispeen/EDPE/blob/master/docs/amd-fsr-input-contract.md): AMD FidelityFX FSR input requirements
+* [docs/elite-input-conventions.md](https://github.com/filispeen/EDPE/blob/master/docs/elite-input-conventions.md): Cobra camera, coordinate system, and projection conventions
+* [docs/shared-temporal-inputs.md](https://github.com/filispeen/EDPE/blob/master/docs/shared-temporal-inputs.md): `TemporalFrameInputs` specification
+* [docs/linux-proton-and-renderdoc-research.md](https://github.com/filispeen/EDPE/blob/master/docs/linux-proton-and-renderdoc-research.md): Linux/Proton and RenderDoc diagnostics notes
 
 ## Acknowledgments
 
