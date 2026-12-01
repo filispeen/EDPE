@@ -166,6 +166,47 @@ int main() {
         }
     }
 
+    // 5b. Quiescence after a trip: the flush released the slot, so new maps pass through untouched, a
+    // present with no open slot succeeds without a new trip, and the drain reports the one trip exactly
+    // once. The lost-wakeup republish itself is single-thread-unreachable (a trip disables bouncing, so no
+    // second trip can open a slot again); it guards only against a concurrent thread mid-map at trip time.
+    {
+        auto bouncePtr = std::make_unique<CbMapBounce>();
+        CbMapBounce& bounce = *bouncePtr;
+        bounce.configure(MapBounceMode::On, true);
+        std::array<unsigned char, 272> realBuf{};
+        bounce.onMap(0x4101, 0xC101, realBuf.data(), 272, true, 3);
+        if (bounce.onPresent(3)) return fail(48, "Present with open slot must trip");
+        if (bounce.tripCount() != 1) return fail(49, "First trip must count once");
+        // Tripped and quiescent: the flush released the slot, so a new map passes through untouched...
+        if (bounce.onMap(0x4102, 0xC102, realBuf.data(), 272, true, 4) != realBuf.data()) {
+            return fail(51, "Tripped bounce must pass through new maps");
+        }
+        // ... and a present with no open slot succeeds without a new trip: once quiescent, nothing fires.
+        if (!bounce.onPresent(4)) return fail(50, "Present with no open slot must succeed");
+        if (bounce.tripCount() != 1) return fail(52, "Count must stay frozen once quiescent");
+        MapBounceTrip reason = MapBounceTrip::None;
+        if (!bounce.consumeTripLogPending(&reason) || reason != MapBounceTrip::Present) {
+            return fail(53, "Drain must report the trip reason (Present)");
+        }
+        if (bounce.consumeTripLogPending(&reason)) return fail(54, "Pending must be drained");
+    }
+
+    // 5c. configure() must not re-arm a tripped bounce: the session stays off, per "disabled for session".
+    {
+        auto bouncePtr = std::make_unique<CbMapBounce>();
+        CbMapBounce& bounce = *bouncePtr;
+        bounce.configure(MapBounceMode::On, true);
+        std::array<unsigned char, 272> realBuf{};
+        bounce.onMap(0x4201, 0xC201, realBuf.data(), 272, true, 3);
+        if (bounce.onPresent(3)) return fail(54, "Present with open slot must trip");
+        bounce.configure(MapBounceMode::Auto, false);  // a config reload during streaming
+        if (bounce.isActive()) return fail(55, "configure() must not re-arm a tripped bounce");
+        if (!bounce.isTripped()) return fail(56, "configure() must not clear the trip latch");
+        // Auto probing must stay off too: needsAutoProbe() is false while tripped.
+        if (bounce.needsAutoProbe()) return fail(57, "Tripped bounce must not resume auto probing");
+    }
+
     // 6. Fail-safe trip: Present (slot still open at Present).
     {
         auto bouncePtr = std::make_unique<CbMapBounce>();
