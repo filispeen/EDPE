@@ -283,7 +283,7 @@ private:
     };
 
     void tripAndFlushAll(MapBounceTrip reason) {
-        // Publish before the exchange: every trip must be observable, even when an earlier trip already latched
+        // Publish before the latch: every trip must be observable, even when an earlier trip already latched
         // tripped_. The last reason wins; the flush below is idempotent.
         tripReason_.store(reason, std::memory_order_release);
         tripLogPending_.store(true, std::memory_order_release);
