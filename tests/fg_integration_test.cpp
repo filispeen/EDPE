@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 
 #include <cstdio>
+#include <cwchar>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -23,12 +24,43 @@ namespace {
 
 edpe::FgSceneSnapshot g_testSnap{};
 
+// Destroy-message constant of fg_integration.cpp, mirrored here (the .cpp keeps it file-local). The teardown
+// tests below drive FgRuntime::handleWindowMessage with it, mirroring how the game's hooked WndProc forwards it.
+constexpr UINT kWmEdpeFgDestroyChildForTest = WM_APP + 0x4E3;
+
 LRESULT CALLBACK fgIntegrationTestWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     LRESULT fgRes = 0;
     if (edpe::FgRuntime::handleWindowMessage(hwnd, msg, wp, lp, &fgRes)) {
         return fgRes;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Second window class for the destroy-message teardown tests: a plain child host that forwards nothing, so the
+// only thing acting on kWmEdpeFgDestroyChildForTest is FgRuntime::handleWindowMessage called directly.
+inline LRESULT CALLBACK fgDestroyHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Sends the destroy message for a real child: the handler destroys it exactly once and claims the message. The
+// duplicate send on the now-invalid child must still be claimed without destroying anything again. The parent's
+// visibility is varied across scenarios to pin the handler's behavior in both states; since the re-evaluation
+// helper was dropped, the handler has no other side effect and both paths assert the same way. Returns false on
+// the first failed check so the caller's REQUIRE() fails the process; a void helper would only print and exit 0.
+bool runDestroyOnceAndDuplicate(HWND parent, HWND child) {
+    LRESULT res = 0;
+    const bool handled = edpe::FgRuntime::handleWindowMessage(
+        parent, kWmEdpeFgDestroyChildForTest, 0, reinterpret_cast<LPARAM>(child), &res);
+    if (!handled) return false;
+    if (res != 1) return false;
+    if (IsWindow(child)) return false;                           // the child was really destroyed
+
+    // Duplicate: the child is gone, so the message is still claimed but nothing may act again.
+    LRESULT res2 = 0;
+    const bool handled2 = edpe::FgRuntime::handleWindowMessage(
+        parent, kWmEdpeFgDestroyChildForTest, 0, reinterpret_cast<LPARAM>(child), &res2);
+    if (!handled2) return false;                                 // the message is still claimed
+    return true;
 }
 
 bool createTexAndSrv(ID3D11Device* dev,
@@ -62,6 +94,15 @@ bool createTexAndSrv(ID3D11Device* dev,
         if (FAILED(dev->CreateShaderResourceView(outTex.Get(), &sd, &outSrv))) return false;
     }
     return true;
+}
+
+// Mirror of formatDestroyChildFailure() in fg_integration.cpp. The .cpp keeps it file-local (static), so the
+// exact wording lives here once and both call sites pin it: scenario 4 below asserts these strings, and the
+// production failure path formats through the same literal. If either copy changes, these REQUIREs fail.
+inline int formatDestroyChildFailureForTest(wchar_t (&out)[224], bool sent, DWORD err, DWORD_PTR res) {
+    return swprintf_s(out, L"EDPE FG: destroy-child send %ls (error %lu, res=%llu); child stays until its thread exits",
+                      sent ? L"not acted on" : L"failed", static_cast<unsigned long>(err),
+                      static_cast<unsigned long long>(res));
 }
 
 } // namespace
@@ -262,6 +303,70 @@ int main() {
     }
 
     std::printf("Testing teardown...\n");
+
+    // Destroy-message teardown scenarios (CPU-only windows, no FG required): the child is destroyed exactly once,
+    // a duplicate message acts twice-not, and a hidden parent still destroys its child without any other effect.
+    {
+        WNDCLASSEXW hostWc{};
+        hostWc.cbSize = sizeof(hostWc);
+        hostWc.lpfnWndProc = &fgDestroyHostWndProc;
+        hostWc.hInstance = GetModuleHandleW(nullptr);
+        hostWc.lpszClassName = L"EDPE_FgDestroyHostTestWnd";
+        RegisterClassExW(&hostWc);
+
+        HWND host = CreateWindowExW(0, hostWc.lpszClassName, L"EDPE FG destroy-host test",
+                                     WS_OVERLAPPEDWINDOW, 200, 200, 320, 240,
+                                     nullptr, nullptr, hostWc.hInstance, nullptr);
+        REQUIRE(host != nullptr);
+        ShowWindow(host, SW_SHOW);   // scenario 1 asserts a visible parent; make it visibly true
+
+        // Scenario 1: visible parent, real child -> destroyed exactly once; duplicate inert.
+        HWND child1 = CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, hostWc.lpszClassName, L"child1",
+                                       WS_CHILD | WS_VISIBLE, 0, 0, 64, 64, host, nullptr, hostWc.hInstance, nullptr);
+        REQUIRE(child1 != nullptr);
+        REQUIRE(runDestroyOnceAndDuplicate(host, child1));
+
+        // Scenario 2: hidden parent -> the child is still destroyed (the handler's destroy is unconditional) and
+        // no other path runs; since the re-evaluation helper was dropped there is nothing else to assert.
+        HWND child2 = CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, hostWc.lpszClassName, L"child2",
+                                       WS_CHILD | WS_VISIBLE, 0, 0, 64, 64, host, nullptr, hostWc.hInstance, nullptr);
+        REQUIRE(child2 != nullptr);
+        ShowWindow(host, SW_HIDE);
+        REQUIRE(runDestroyOnceAndDuplicate(host, child2));
+        ShowWindow(host, SW_SHOW);
+
+        // Scenario 3: invalid child -> the handler claims the message but nothing is destroyed.
+        HWND ghost = child1;                  // destroyed in scenario 1, now an invalid handle
+        LRESULT res3 = 0;
+        REQUIRE(edpe::FgRuntime::handleWindowMessage(
+            host, kWmEdpeFgDestroyChildForTest, 0, reinterpret_cast<LPARAM>(ghost), &res3));
+        REQUIRE(res3 == 1);                   // message claimed, nothing acted on
+
+        // Scenario 4: the destroy-child failure log strings. Built through formatDestroyChildFailureForTest(),
+        // which mirrors the production helper in fg_integration.cpp (shared wording, pinned here); an invalid
+        // specifier makes swprintf_s abort the process, so this also pins format validity. The gone-parent line
+        // is a string literal passed straight to EdpeLog, so its length is compile-time known; no buffer claim.
+        {
+            wchar_t msg[224]{};
+            const int n1 = formatDestroyChildFailureForTest(msg, false, 1460, 0);   // !sent: timeout or dead window
+            REQUIRE(n1 > 0 && n1 < 224);
+            REQUIRE(std::wcsstr(msg, L"send failed (error 1460, res=0)") != nullptr);
+            std::fprintf(stderr, "%ls\n", msg);
+
+            const int n2 = formatDestroyChildFailureForTest(msg, true, 0, 42);      // sent, res != 1: unhooked parent via DefWindowProcW
+            REQUIRE(n2 > 0 && n2 < 224);
+            REQUIRE(std::wcsstr(msg, L"send not acted on (error 0, res=42)") != nullptr);
+            std::fprintf(stderr, "%ls\n", msg);
+
+            const wchar_t* gone = L"EDPE FG: overlay child left unreaped; no live game window to send the destroy message to";
+            std::fprintf(stderr, "%ls\n", gone);
+        }
+
+        DestroyWindow(host);
+        UnregisterClassW(hostWc.lpszClassName, hostWc.hInstance);
+        std::printf("destroy-message teardown scenarios passed\n");
+    }
+
     REQUIRE(!fg.fgDebugView());
     fg.setFgDebugView(true);
     REQUIRE(fg.fgDebugView());

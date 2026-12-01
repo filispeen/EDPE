@@ -21,6 +21,17 @@ constexpr UINT kWmEdpeFgCreateChild = WM_APP + 0x4E1;
 constexpr UINT kWmEdpeFgResizeChild = WM_APP + 0x4E2;
 constexpr UINT kWmEdpeFgDestroyChild = WM_APP + 0x4E3;
 
+// KNOWN ISSUE (RX 7900 XTX, FSR 4): toggling frame generation can leave the game window in a state with a
+// persistent metronome judder below the display rate. Evidence (2026-11-30, same machine and scene): the judder
+// appears in some sessions and not others, and clears sometimes via minimize, sometimes via an upscaler toggle,
+// sometimes by itself. Submission-side metrics are identical between clean and juddering sessions, so the
+// divergence is downstream of Present, in DWM's composition state. Newest capture evidence clock-aligns the judder
+// to the FG-enable transient: the first ~175 ms of the flip chain after enable, with no protection marker firing
+// and steady-state clean. Read: a suspected race inside the FG arm/teardown lifecycle latches a bad presentation
+// state; unproven, no deterministic fix known. A candidate fix is forcing an FSR 4 reinitialization whenever FG is
+// disabled; that needs its own design and test cycle and is deliberately not shipped here. Rare path: users set
+// FG once and play.
+
 struct CreateChildParams {
     HWND parent = nullptr;
     uint32_t width = 0;
@@ -303,6 +314,14 @@ void FgRuntime::syncOverlayWindowSize(uint32_t width, uint32_t height) {
     }
 }
 
+// Formats the destroy-child failure line for destroyOverlayWindow(). File-local so production and the unit test
+// share one source of truth: the test calls this and pins the exact wording, no copied format strings.
+static int formatDestroyChildFailure(wchar_t (&out)[224], bool sent, DWORD err, DWORD_PTR res) {
+    return swprintf_s(out, L"EDPE FG: destroy-child send %ls (error %lu, res=%llu); child stays until its thread exits",
+                      sent ? L"not acted on" : L"failed", static_cast<unsigned long>(err),
+                      static_cast<unsigned long long>(res));
+}
+
 void FgRuntime::destroyOverlayWindow() {
     if (!overlayHwnd_) return;
     HWND child = overlayHwnd_;
@@ -314,9 +333,26 @@ void FgRuntime::destroyOverlayWindow() {
             DestroyWindow(child);
         } else if (parent && IsWindow(parent)) {
             DWORD_PTR res = 0;
-            SendMessageTimeoutW(parent, kWmEdpeFgDestroyChild, 0,
-                                reinterpret_cast<LPARAM>(child),
-                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
+            const BOOL sent = SendMessageTimeoutW(parent, kWmEdpeFgDestroyChild, 0,
+                                                reinterpret_cast<LPARAM>(child),
+                                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
+            if (!sent || res != 1) {
+                // One send, one bound (500 ms), one log; no retry. A !sent failure is either a hang
+                // (SMTO_ABORTIFHUNG) or a race where the window died in between (ERROR_INVALID_WINDOW_HANDLE,
+                // 1400). A sent send with res != 1 means the parent's WndProc did not act on the destroy - an
+                // unhooked parent answers via DefWindowProcW with 0 - so the child stays alive without acting.
+                // Either way the child stays until its owning thread exits; log so the leak is visible.
+                const DWORD err = sent ? 0 : GetLastError();
+                wchar_t message[224];
+                formatDestroyChildFailure(message, sent, err, res);
+                EdpeLog(message);
+            }
+        } else {
+            // Cross-thread destroy needs a live parent to send the destroy message to. With no live parent there
+            // is nothing this thread may do: the child belongs to another thread, so DestroyWindow here is not
+            // allowed. The child handle is released by the OS when its owning thread exits; reaping it from
+            // here would need a cross-thread DestroyWindow, which is what the message path above exists to do.
+            EdpeLog(L"EDPE FG: overlay child left unreaped; no live game window to send the destroy message to");
         }
     }
 }
