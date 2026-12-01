@@ -220,6 +220,58 @@ public:
         }
         devMode = (devVal > 0);
 
+        uiPreset = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"Preset", 0, path.c_str())), 0, 4);
+        const int defaultThemeForPreset = (uiPreset == 0) ? 1 : 0;
+        uiColorTheme = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"ColorTheme", defaultThemeForPreset, path.c_str())), 0, 2);
+        uiColorMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"ColorMode", 0, path.c_str())), 0, 1);
+        uiCustomColors = GetPrivateProfileIntW(L"Appearance", L"CustomColors", 0, path.c_str()) != 0;
+
+        wchar_t hexBuf[32]{};
+        GetPrivateProfileStringW(L"Appearance", L"MenuAccentRgb", L"FF8C24", hexBuf, 32, path.c_str());
+        uiMenuAccentRgb = parseHexRgb(hexBuf, 0xFF8C24u);
+        GetPrivateProfileStringW(L"Appearance", L"MenuBgRgb", L"120E0A", hexBuf, 32, path.c_str());
+        uiMenuBgRgb = parseHexRgb(hexBuf, 0x120E0Au);
+        uiMenuAlpha = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"MenuAlpha", 94, path.c_str())), 10, 100);
+
+        GetPrivateProfileStringW(L"Appearance", L"HudAccentRgb", L"FF8C24", hexBuf, 32, path.c_str());
+        uiHudAccentRgb = parseHexRgb(hexBuf, 0xFF8C24u);
+        GetPrivateProfileStringW(L"Appearance", L"HudBgRgb", L"120E0A", hexBuf, 32, path.c_str());
+        uiHudBgRgb = parseHexRgb(hexBuf, 0x120E0Au);
+        uiHudAlpha = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"HudAlpha", 87, path.c_str())), 10, 100);
+
+        uiFrostEnabled = GetPrivateProfileIntW(L"Appearance", L"FrostEnabled", 1, path.c_str()) != 0;
+        uiFrostBlurRadius = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"FrostBlurRadius", 20, path.c_str())), 0, 28);
+
+        auto loadOptInt = [&](const wchar_t* key, int minV, int maxV) -> int {
+            const int v = static_cast<int>(GetPrivateProfileIntW(L"Appearance", key, -1, path.c_str()));
+            if (v < 0) return -1;
+            return std::clamp(v, minV, maxV);
+        };
+        uiMenuLayout = loadOptInt(L"MenuLayout", 0, 5);
+        uiMenuFixed = loadOptInt(L"MenuFixed", 0, 1);
+        uiMenuRightSide = loadOptInt(L"MenuRightSide", 0, 1);
+        uiMenuShape = loadOptInt(L"MenuShape", 0, 4);
+        uiMenuRadius = loadOptInt(L"MenuRadius", 0, 20);
+        uiMenuBorder = loadOptInt(L"MenuBorder", 0, 4);
+        uiMenuFont = loadOptInt(L"MenuFont", 0, 3);
+        uiMenuCardStyle = loadOptInt(L"MenuCardStyle", 0, 3);
+        uiMenuShadow = loadOptInt(L"MenuShadow", 0, 1);
+        uiMenuScanlines = loadOptInt(L"MenuScanlines", 0, 1);
+        uiMenuSwitches = loadOptInt(L"MenuSwitches", 0, 1);
+
+        uiHudLayout = loadOptInt(L"HudLayout", 0, 4);
+        uiHudShape = loadOptInt(L"HudShape", 0, 4);
+        uiHudRadius = loadOptInt(L"HudRadius", 0, 20);
+        uiHudBorder = loadOptInt(L"HudBorder", 0, 4);
+        uiHudFont = loadOptInt(L"HudFont", 0, 3);
+        uiHudShadow = loadOptInt(L"HudShadow", 0, 1);
+        uiHudScanlines = loadOptInt(L"HudScanlines", 0, 1);
+        uiHudModHeader = loadOptInt(L"HudModHeader", 0, 1);
+        uiHudModFt = loadOptInt(L"HudModFt", 0, 1);
+        uiHudModGraph = loadOptInt(L"HudModGraph", 0, 1);
+        uiHudModSpecs = loadOptInt(L"HudModSpecs", 0, 1);
+        uiHudModMeters = loadOptInt(L"HudModMeters", 0, 1);
+
         debugViewActive = GetPrivateProfileIntW(L"Pipeline", L"DebugView", 0, path.c_str()) != 0;
         wchar_t bounceBuf[64]{};
         GetPrivateProfileStringW(L"Pipeline", L"MapBounceMode", L"auto", bounceBuf, 64, path.c_str());
@@ -381,6 +433,48 @@ public:
         appendFloat("MenuWidth", "%.1f", menuWidth);
         appendFloat("MenuHeight", "%.1f", menuHeight);
         appendBool("DEV", devMode);
+
+        auto appendHexRgb = [&](const char* key, uint32_t rgb) {
+            char line[96]{};
+            std::snprintf(line, sizeof(line), "%s=%06X\r\n", key, rgb & 0xFFFFFFu);
+            out += line;
+        };
+        appendSection("Appearance");
+        appendInt("Preset", uiPreset);
+        appendInt("ColorTheme", uiColorTheme);
+        appendInt("ColorMode", uiColorMode);
+        appendBool("CustomColors", uiCustomColors);
+        appendHexRgb("MenuAccentRgb", uiMenuAccentRgb);
+        appendHexRgb("MenuBgRgb", uiMenuBgRgb);
+        appendInt("MenuAlpha", uiMenuAlpha);
+        appendHexRgb("HudAccentRgb", uiHudAccentRgb);
+        appendHexRgb("HudBgRgb", uiHudBgRgb);
+        appendInt("HudAlpha", uiHudAlpha);
+        appendBool("FrostEnabled", uiFrostEnabled);
+        appendInt("FrostBlurRadius", uiFrostBlurRadius);
+        appendInt("MenuLayout", uiMenuLayout);
+        appendInt("MenuFixed", uiMenuFixed);
+        appendInt("MenuRightSide", uiMenuRightSide);
+        appendInt("MenuShape", uiMenuShape);
+        appendInt("MenuRadius", uiMenuRadius);
+        appendInt("MenuBorder", uiMenuBorder);
+        appendInt("MenuFont", uiMenuFont);
+        appendInt("MenuCardStyle", uiMenuCardStyle);
+        appendInt("MenuShadow", uiMenuShadow);
+        appendInt("MenuScanlines", uiMenuScanlines);
+        appendInt("MenuSwitches", uiMenuSwitches);
+        appendInt("HudLayout", uiHudLayout);
+        appendInt("HudShape", uiHudShape);
+        appendInt("HudRadius", uiHudRadius);
+        appendInt("HudBorder", uiHudBorder);
+        appendInt("HudFont", uiHudFont);
+        appendInt("HudShadow", uiHudShadow);
+        appendInt("HudScanlines", uiHudScanlines);
+        appendInt("HudModHeader", uiHudModHeader);
+        appendInt("HudModFt", uiHudModFt);
+        appendInt("HudModGraph", uiHudModGraph);
+        appendInt("HudModSpecs", uiHudModSpecs);
+        appendInt("HudModMeters", uiHudModMeters);
 
         appendSection("Pipeline");
         appendBool("DebugView", debugViewActive);
@@ -752,6 +846,58 @@ public:
     float menuWidth = -1.0f;
     float menuHeight = -1.0f;
     bool devMode = false;
+
+    static uint32_t parseHexRgb(const wchar_t* s, uint32_t fallback) {
+        if (!s || !s[0]) return fallback & 0xFFFFFFu;
+        while (*s && std::iswspace(*s)) ++s;
+        if (*s == L'#') ++s;
+        if (s[0] == L'0' && (s[1] == L'x' || s[1] == L'X')) s += 2;
+        if (!*s) return fallback & 0xFFFFFFu;
+        wchar_t* endPtr = nullptr;
+        const unsigned long val = std::wcstoul(s, &endPtr, 16);
+        if (endPtr == s) return fallback & 0xFFFFFFu;
+        return static_cast<uint32_t>(val & 0xFFFFFFu);
+    }
+
+    // [Appearance] — F5 Menu & F7 HUD preset, theme, color studio, and builder overrides
+    int uiPreset = 0;            // 0=SiG Hybrid, 1=Minimal Glass, 2=Cockpit Hologram, 3=Tactical RTSS, 4=Sidebar Rail + Bar HUD
+    int uiColorTheme = 1;        // 0=Slate, 1=ED Amber, 2=High Contrast
+    int uiColorMode = 0;         // 0=Linked, 1=Separate
+    bool uiCustomColors = false;
+    uint32_t uiMenuAccentRgb = 0xFF8C24u;
+    uint32_t uiMenuBgRgb = 0x120E0Au;
+    int uiMenuAlpha = 94;        // 10..100
+    uint32_t uiHudAccentRgb = 0xFF8C24u;
+    uint32_t uiHudBgRgb = 0x120E0Au;
+    int uiHudAlpha = 87;         // 10..100
+    bool uiFrostEnabled = true;
+    int uiFrostBlurRadius = 20;  // 0..28
+
+    // Builder overrides (-1 = inherit from active preset)
+    int uiMenuLayout = -1;       // 0=TopTabs, 1=Sidebar, 2=Drawer, 3=Bento, 4=BottomDeck, 5=MfdBottom
+    int uiMenuFixed = -1;        // -1/0/1
+    int uiMenuRightSide = -1;    // -1/0/1
+    int uiMenuShape = -1;        // 0=Rounded, 1=Chamfer, 2=Cyber, 3=Sharp, 4=Pill
+    int uiMenuRadius = -1;       // 0..20
+    int uiMenuBorder = -1;       // 0=Subtle, 1=Accent, 2=Spine, 3=Dashed, 4=None
+    int uiMenuFont = -1;         // 0=Sans, 1=Proggy, 2=Tactical, 3=Mono
+    int uiMenuCardStyle = -1;    // 0=Elevated, 1=AccentBar, 2=Flat, 3=Wireframe
+    int uiMenuShadow = -1;       // -1/0/1
+    int uiMenuScanlines = -1;    // -1/0/1
+    int uiMenuSwitches = -1;     // -1/0/1
+
+    int uiHudLayout = -1;        // 0=Vertical, 1=Pill, 2=BarBottom, 3=Split2Col, 4=Micro
+    int uiHudShape = -1;         // 0..4
+    int uiHudRadius = -1;        // 0..20
+    int uiHudBorder = -1;        // 0..4
+    int uiHudFont = -1;          // 0..3
+    int uiHudShadow = -1;        // -1/0/1
+    int uiHudScanlines = -1;     // -1/0/1
+    int uiHudModHeader = -1;     // -1/0/1
+    int uiHudModFt = -1;         // -1/0/1
+    int uiHudModGraph = -1;      // -1/0/1
+    int uiHudModSpecs = -1;      // -1/0/1
+    int uiHudModMeters = -1;     // -1/0/1
 
     bool debugViewActive = false;
     int mapBounceMode = 0; // 0=auto, 1=on, 2=off

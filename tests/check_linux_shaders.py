@@ -55,6 +55,8 @@ VKD3D_TARGETS: list[tuple[str, str, str, str, list[str]]] = [
     ("src/ui_layer.cpp", "kUiLayerCompositeCsHlsl", "cs_main", "cs_5_0", ["EDPE_NO_LDS=1"]),
     ("src/ui_layer.cpp", "kUiLayerBlackFloorCsHlsl", "cs_black_floor", "cs_5_0", []),
     ("src/ui_layer.cpp", "kUiLayerCompositePsHlsl", "ps_main", "ps_5_0", []),
+    ("src/ui_blur_pass.cpp", "kUiBlurVsHlsl", "vs_main", "vs_4_0", []),
+    ("src/ui_blur_pass.cpp", "kUiBlurPsHlsl", "ps_main", "ps_4_0", []),
     ("src/weapon_motion_shader.h", "kWeaponMotionRasterShader", "ps_main", "ps_5_0", []),
 ]
 
@@ -119,7 +121,7 @@ def check_hlsl_patterns() -> list[str]:
     shader_files = sorted(
         list(SRC_DIR.glob("*shader*.h"))
         + list(SRC_DIR.glob("shaders/*.hlsl"))
-        + [SRC_DIR / "ui_layer.cpp", SRC_DIR / "fg_ui_pack_pass.cpp", SRC_DIR / "sharpen_pass.cpp"]
+        + [SRC_DIR / "ui_layer.cpp", SRC_DIR / "ui_blur_pass.cpp", SRC_DIR / "fg_ui_pack_pass.cpp", SRC_DIR / "sharpen_pass.cpp"]
     )
     unroll_gi_re = re.compile(
         r"\[unroll\]\s*for\s*\(\s*(?:uint|int)\s+\w+\s*=\s*(?:gi|groupIndex|gtid\b)",

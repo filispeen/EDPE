@@ -191,6 +191,41 @@ int main() {
         saved.wrapDirectInputMouse = false;
         saved.wrapDirectInputKeyboard = true;
         saved.gameFpsLimit = 120.0f;
+        saved.uiPreset = 3;
+        saved.uiColorTheme = 2;
+        saved.uiColorMode = 1;
+        saved.uiCustomColors = true;
+        saved.uiMenuAccentRgb = 0x4ADE80u;
+        saved.uiMenuBgRgb = 0x101824u;
+        saved.uiMenuAlpha = 82;
+        saved.uiHudAccentRgb = 0xFACC15u;
+        saved.uiHudBgRgb = 0x05080Cu;
+        saved.uiHudAlpha = 41;
+        saved.uiFrostEnabled = false;
+        saved.uiFrostBlurRadius = 12;
+        saved.uiMenuLayout = 4;
+        saved.uiMenuFixed = 1;
+        saved.uiMenuRightSide = 1;
+        saved.uiMenuShape = 2;
+        saved.uiMenuRadius = 14;
+        saved.uiMenuBorder = 3;
+        saved.uiMenuFont = 2;
+        saved.uiMenuCardStyle = 1;
+        saved.uiMenuShadow = 0;
+        saved.uiMenuScanlines = 1;
+        saved.uiMenuSwitches = 1;
+        saved.uiHudLayout = 2;
+        saved.uiHudShape = 1;
+        saved.uiHudRadius = 6;
+        saved.uiHudBorder = 2;
+        saved.uiHudFont = 3;
+        saved.uiHudShadow = 0;
+        saved.uiHudScanlines = 1;
+        saved.uiHudModHeader = 0;
+        saved.uiHudModFt = 1;
+        saved.uiHudModGraph = 1;
+        saved.uiHudModSpecs = 0;
+        saved.uiHudModMeters = 1;
 
         if (!saved.saveTo(iniPath.wstring())) return fail(23, "Config::saveTo failed");
 
@@ -216,6 +251,68 @@ int main() {
         if (loaded.wrapDirectInputMouse != saved.wrapDirectInputMouse) return fail(36, "wrapDirectInputMouse mismatch");
         if (loaded.wrapDirectInputKeyboard != saved.wrapDirectInputKeyboard) return fail(37, "wrapDirectInputKeyboard mismatch");
         if (std::fabs(loaded.gameFpsLimit - saved.gameFpsLimit) > 0.1f) return fail(47, "gameFpsLimit mismatch");
+        if (loaded.uiPreset != saved.uiPreset) return fail(58, "uiPreset mismatch");
+        if (loaded.uiColorTheme != saved.uiColorTheme) return fail(59, "uiColorTheme mismatch");
+        if (loaded.uiColorMode != saved.uiColorMode) return fail(60, "uiColorMode mismatch");
+        if (loaded.uiCustomColors != saved.uiCustomColors) return fail(61, "uiCustomColors mismatch");
+        if (loaded.uiMenuAccentRgb != saved.uiMenuAccentRgb) return fail(62, "uiMenuAccentRgb mismatch");
+        if (loaded.uiMenuBgRgb != saved.uiMenuBgRgb) return fail(63, "uiMenuBgRgb mismatch");
+        if (loaded.uiMenuAlpha != saved.uiMenuAlpha) return fail(64, "uiMenuAlpha mismatch");
+        if (loaded.uiHudAccentRgb != saved.uiHudAccentRgb) return fail(65, "uiHudAccentRgb mismatch");
+        if (loaded.uiHudBgRgb != saved.uiHudBgRgb) return fail(66, "uiHudBgRgb mismatch");
+        if (loaded.uiHudAlpha != saved.uiHudAlpha) return fail(67, "uiHudAlpha mismatch");
+        if (loaded.uiFrostEnabled != saved.uiFrostEnabled) return fail(68, "uiFrostEnabled mismatch");
+        if (loaded.uiFrostBlurRadius != saved.uiFrostBlurRadius) return fail(69, "uiFrostBlurRadius mismatch");
+        if (loaded.uiMenuLayout != saved.uiMenuLayout || loaded.uiMenuFixed != saved.uiMenuFixed ||
+            loaded.uiMenuRightSide != saved.uiMenuRightSide || loaded.uiMenuShape != saved.uiMenuShape ||
+            loaded.uiMenuRadius != saved.uiMenuRadius || loaded.uiMenuBorder != saved.uiMenuBorder ||
+            loaded.uiMenuFont != saved.uiMenuFont || loaded.uiMenuCardStyle != saved.uiMenuCardStyle ||
+            loaded.uiMenuShadow != saved.uiMenuShadow || loaded.uiMenuScanlines != saved.uiMenuScanlines ||
+            loaded.uiMenuSwitches != saved.uiMenuSwitches) {
+            return fail(70, "uiMenu builder override mismatch");
+        }
+        if (loaded.uiHudLayout != saved.uiHudLayout || loaded.uiHudShape != saved.uiHudShape ||
+            loaded.uiHudRadius != saved.uiHudRadius || loaded.uiHudBorder != saved.uiHudBorder ||
+            loaded.uiHudFont != saved.uiHudFont || loaded.uiHudShadow != saved.uiHudShadow ||
+            loaded.uiHudScanlines != saved.uiHudScanlines || loaded.uiHudModHeader != saved.uiHudModHeader ||
+            loaded.uiHudModFt != saved.uiHudModFt || loaded.uiHudModGraph != saved.uiHudModGraph ||
+            loaded.uiHudModSpecs != saved.uiHudModSpecs || loaded.uiHudModMeters != saved.uiHudModMeters) {
+            return fail(71, "uiHud builder override mismatch");
+        }
+
+        // Legacy INI compatibility (no [Appearance] section) + clamping out-of-range values
+        const std::filesystem::path legacyIniPath = dir / L"edpe_config_legacy_test.ini";
+        std::filesystem::remove(legacyIniPath, ec);
+        if (!writeFileAtomic(legacyIniPath, "[Overlay]\r\nCorner=5\r\nShowPerfOverlay=1\r\n")) {
+            return fail(72, "write legacy ini failed");
+        }
+        Config legacyLoaded{};
+        legacyLoaded.loadFrom(legacyIniPath.wstring());
+        std::filesystem::remove(legacyIniPath, ec);
+        if (legacyLoaded.perfOverlayCorner != 5 || !legacyLoaded.showPerfOverlay) {
+            return fail(73, "legacy [Overlay] corner/showPerfOverlay failed");
+        }
+        if (legacyLoaded.uiPreset != 0 || legacyLoaded.uiColorTheme != 1 || !legacyLoaded.uiFrostEnabled ||
+            legacyLoaded.uiMenuLayout != -1 || legacyLoaded.uiHudLayout != -1) {
+            return fail(74, "legacy INI missing [Appearance] must fall back to defaults");
+        }
+
+        const std::filesystem::path clampIniPath = dir / L"edpe_config_clamp_test.ini";
+        std::filesystem::remove(clampIniPath, ec);
+        if (!writeFileAtomic(clampIniPath,
+                "[Appearance]\r\nPreset=99\r\nColorTheme=42\r\nMenuAlpha=1\r\nHudAlpha=999\r\n"
+                "FrostBlurRadius=100\r\nMenuAccentRgb=#38BDF8\r\nMenuRadius=50\r\nHudLayout=99\r\n")) {
+            return fail(75, "write clamp ini failed");
+        }
+        Config clampLoaded{};
+        clampLoaded.loadFrom(clampIniPath.wstring());
+        std::filesystem::remove(clampIniPath, ec);
+        if (clampLoaded.uiPreset != 4 || clampLoaded.uiColorTheme != 2 ||
+            clampLoaded.uiMenuAlpha != 10 || clampLoaded.uiHudAlpha != 100 ||
+            clampLoaded.uiFrostBlurRadius != 28 || clampLoaded.uiMenuAccentRgb != 0x38BDF8u ||
+            clampLoaded.uiMenuRadius != 20 || clampLoaded.uiHudLayout != 4) {
+            return fail(76, "Appearance clamping/hex parse failed");
+        }
 
         // GameFpsLimit=0 must disable limiter cleanly (0.0).
         const std::filesystem::path zeroIniPath = dir / L"edpe_config_zero_fps_test.ini";

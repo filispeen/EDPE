@@ -1,10 +1,166 @@
 #include <imgui.h>
 #include <imgui_internal.h>
+#include "config.h"
+#include "ui_theme.h"
+
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <algorithm>
 
+namespace {
+
+void testPresetsAndContrast() {
+    using namespace edpe;
+    using namespace edpe::ui_theme;
+
+    // 1. WCAG contrast checks
+    assert(wcagRelativeLuminance(0x000000u) < 0.001f);
+    assert(wcagRelativeLuminance(0xFFFFFFu) > 0.999f);
+    const ImVec4 onCyan = contrastTextForAccent(0x38BDF8u);
+    assert(onCyan.x < 0.1f && onCyan.y < 0.1f && onCyan.z < 0.15f);
+    const ImVec4 onAmber = contrastTextForAccent(0xFF8C24u);
+    assert(onAmber.x < 0.1f && onAmber.y < 0.1f && onAmber.z < 0.15f);
+    const ImVec4 onGold = contrastTextForAccent(0xFACC15u);
+    assert(onGold.x < 0.1f && onGold.y < 0.1f && onGold.z < 0.15f);
+    const ImVec4 onNavy = contrastTextForAccent(0x1E3A8Au);
+    assert(onNavy.x > 0.95f && onNavy.y > 0.95f && onNavy.z > 0.95f);
+    const ImVec4 onBlack = contrastTextForAccent(0x000000u);
+    assert(onBlack.x > 0.95f && onBlack.y > 0.95f && onBlack.z > 0.95f);
+
+    // 2. Preset 0: SiG Hybrid (Holo Rail + Pill)
+    Config cfg{};
+    applyPresetToConfig(cfg, 0, false);
+    auto app0 = resolveAppearance(cfg);
+    assert(app0.menu.preset == UiPreset::SiGHybrid);
+    assert(app0.menu.theme == UiColorTheme::Amber);
+    assert(app0.menu.menuLayout == MenuLayout::Sidebar);
+    assert(app0.menu.shape == CornerShape::Chamfer);
+    assert(app0.menu.frostEnabled && app0.menu.frostRadius == 20);
+    assert(app0.hud.hudLayout == HudLayout::Pill);
+    assert(app0.hud.shape == CornerShape::Chamfer);
+    assert(!app0.hud.modHeader && !app0.hud.modFt && app0.hud.modGraph && !app0.hud.modSpecs);
+
+    // 3. Preset 1: Minimal Glass
+    applyPresetToConfig(cfg, 1, false);
+    auto app1 = resolveAppearance(cfg);
+    assert(app1.menu.preset == UiPreset::MinimalGlass);
+    assert(app1.menu.theme == UiColorTheme::Slate);
+    assert(app1.menu.menuLayout == MenuLayout::TopTabs);
+    assert(app1.menu.pillSegmentedTabs);
+    assert(app1.menu.shape == CornerShape::Rounded);
+    assert(app1.menu.useSwitches);
+    assert(app1.hud.hudLayout == HudLayout::Vertical);
+
+    // 4. Preset 2: Cockpit Hologram
+    applyPresetToConfig(cfg, 2, false);
+    auto app2 = resolveAppearance(cfg);
+    assert(app2.menu.preset == UiPreset::CockpitHolo);
+    assert(app2.menu.shape == CornerShape::Chamfer);
+    assert(app2.menu.scanlines && app2.menu.uppercaseHeaders);
+    assert(app2.hud.modMeters);
+
+    // 5. Preset 3: Tactical RTSS
+    applyPresetToConfig(cfg, 3, false);
+    auto app3 = resolveAppearance(cfg);
+    assert(app3.menu.preset == UiPreset::TacticalRtss);
+    assert(app3.menu.shape == CornerShape::Sharp);
+    assert(app3.menu.font == UiFontKind::Mono);
+    assert(app3.hud.topAccentBarHud && app3.hud.modMeters);
+
+    // 6. Preset 4: Sidebar Rail + Bar HUD
+    applyPresetToConfig(cfg, 4, false);
+    auto app4 = resolveAppearance(cfg);
+    assert(app4.menu.preset == UiPreset::SidebarBarHud);
+    assert(app4.menu.menuLayout == MenuLayout::Sidebar);
+    assert(app4.hud.hudLayout == HudLayout::BarBottom);
+    assert(cfg.perfOverlayCorner == 6);
+
+    // 7. Frost toggle off + low-alpha text shadow
+    cfg.uiFrostEnabled = false;
+    cfg.uiCustomColors = true;
+    cfg.uiColorMode = 1;
+    cfg.uiHudAlpha = 35;
+    auto appCustom = resolveAppearance(cfg);
+    assert(!appCustom.menu.frostEnabled && appCustom.menu.frostRadius == 0);
+    assert(!appCustom.hud.frostEnabled && appCustom.hud.frostRadius == 0);
+    assert(appCustom.hud.lowAlphaTextShadow);
+
+    // 8. Polygon geometry bounds
+    const ImVec2 pMin(100.0f, 80.0f);
+    const ImVec2 pMax(700.0f, 520.0f);
+    for (int s = 0; s < static_cast<int>(CornerShape::Count); ++s) {
+        ImVec2 pts[32]{};
+        const int n = buildWindowPolygon(pMin, pMax, static_cast<CornerShape>(s), 14.0f, 14.0f, pts, 32);
+        if (s == static_cast<int>(CornerShape::Chamfer) || s == static_cast<int>(CornerShape::Cyber)) {
+            assert(n == 6);
+        } else {
+            assert(n >= 4);
+        }
+        for (int i = 0; i < n; ++i) {
+            assert(pts[i].x >= pMin.x - 0.01f && pts[i].x <= pMax.x + 0.01f);
+            assert(pts[i].y >= pMin.y - 0.01f && pts[i].y <= pMax.y + 0.01f);
+        }
+    }
+}
+
+void testHeadlessThemedRender() {
+    using namespace edpe;
+    using namespace edpe::ui_theme;
+
+    ImGuiContext* ctx = ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(2560.0f, 1440.0f);
+    io.IniFilename = nullptr;
+    io.FontDefault = io.Fonts->AddFontDefaultVector();
+    unsigned char* pixels = nullptr;
+    int w = 0, h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+    const ImGuiStyle baseStyle = ImGui::GetStyle();
+
+    Config cfg{};
+    for (int p = 0; p < static_cast<int>(UiPreset::Count); ++p) {
+        applyPresetToConfig(cfg, p, false);
+        const auto app = resolveAppearance(cfg);
+        applyImGuiStyle(ImGui::GetStyle(), baseStyle, app.menu, 1.0f);
+
+        ImGui::NewFrame();
+        ImGui::SetNextWindowSize(ImVec2(app.menu.defaultMenuWidth, app.menu.defaultMenuHeight), ImGuiCond_Always);
+        if (ImGui::Begin("EDPE Theme Test", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBackground)) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->ChannelsSplit(2);
+            dl->ChannelsSetCurrent(1);
+
+            drawStatusStrip("NVIDIA DLAA Active", "Scene 2560x1440 -> Output 2560x1440", "DLSS v310",
+                            app.menu.palette.statusGood, app.menu, 1.0f);
+            if (beginCard("c1", "Upscaler & Image Quality", app.menu, 1.0f)) {
+                bool sw = true;
+                toggleSwitch("Preserve Native UI", &sw, app.menu.useSwitches, app.menu, 1.0f);
+                drawPosGrid(cfg, app.menu, 1.0f);
+                uint32_t acc = cfg.uiMenuAccentRgb;
+                drawAccentSwatches("sw", acc, app.menu, 1.0f);
+            }
+            endCard(app.menu, 1.0f);
+
+            const ImVec2 pos = ImGui::GetWindowPos();
+            const ImVec2 sz = ImGui::GetWindowSize();
+            dl->ChannelsSetCurrent(0);
+            drawWindowBackdropAndChrome(dl, pos, ImVec2(pos.x + sz.x, pos.y + sz.y), app.menu, 1.0f, 0, io.DisplaySize);
+            dl->ChannelsMerge();
+        }
+        ImGui::End();
+        ImGui::Render();
+    }
+
+    ImGui::DestroyContext(ctx);
+}
+
+} // namespace
+
 int main() {
+    testPresetsAndContrast();
+    testHeadlessThemedRender();
+
     ImGuiContext* ctx = ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(2560.0f, 1440.0f);
@@ -98,6 +254,6 @@ int main() {
     }
 
     ImGui::DestroyContext(ctx);
-    printf("Exact EDPE Menu auto-size and keybind wrapping tests passed perfectly!\n");
+    printf("Exact EDPE Menu auto-size, theme presets, contrast, polygon, and keybind wrapping tests passed!\n");
     return 0;
 }

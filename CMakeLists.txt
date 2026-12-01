@@ -237,6 +237,8 @@ add_library(EDPE_DXGI SHARED
     src/dxgi_observer.cpp
     src/context_census.cpp
     src/ui.cpp
+    src/ui_theme.cpp
+    src/ui_blur_pass.cpp
     src/perf_overlay.cpp
     src/input_hook.cpp
     src/celestial_motion.cpp
@@ -371,10 +373,11 @@ if(EDPE_ENABLE_ASAN AND MSVC)
     # crash_logger_test intentionally triggers an access violation to verify SEH crash reporting.
     set_tests_properties(crash_logger PROPERTIES ENVIRONMENT "ASAN_OPTIONS=handle_segv=0")
 endif()
-add_executable(ui_menu_size_test tests/ui_menu_size_test.cpp)
+add_executable(ui_menu_size_test tests/ui_menu_size_test.cpp src/ui_theme.cpp)
 target_compile_features(ui_menu_size_test PRIVATE cxx_std_20)
-target_include_directories(ui_menu_size_test PRIVATE external/imgui)
-target_link_libraries(ui_menu_size_test PRIVATE EDPE_IMGUI)
+target_compile_definitions(ui_menu_size_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(ui_menu_size_test PRIVATE external/imgui src)
+target_link_libraries(ui_menu_size_test PRIVATE EDPE_CORE EDPE_IMGUI)
 add_test(NAME ui_menu_size COMMAND ui_menu_size_test)
 
 add_executable(loading_mesh_test tests/loading_mesh_test.cpp)
