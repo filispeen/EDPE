@@ -314,8 +314,9 @@ void FgRuntime::syncOverlayWindowSize(uint32_t width, uint32_t height) {
     }
 }
 
-// Formats the destroy-child failure line for destroyOverlayWindow(). File-local so production and the unit test
-// share one source of truth: the test calls this and pins the exact wording, no copied format strings.
+// Formats the destroy-child failure line for destroyOverlayWindow(). File-local (static), so the unit test keeps
+// one mirror of this literal: the exact wording lives once per side and the test's REQUIREs fail if either copy
+// drifts.
 static int formatDestroyChildFailure(wchar_t (&out)[224], bool sent, DWORD err, DWORD_PTR res) {
     return swprintf_s(out, L"EDPE FG: destroy-child send %ls (error %lu, res=%llu); child stays until its thread exits",
                       sent ? L"not acted on" : L"failed", static_cast<unsigned long>(err),
