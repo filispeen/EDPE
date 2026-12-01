@@ -44,9 +44,8 @@ inline LRESULT CALLBACK fgDestroyHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPA
 
 // Sends the destroy message for a real child: the handler destroys it exactly once and claims the message. The
 // duplicate send on the now-invalid child must still be claimed without destroying anything again. The parent's
-// visibility is varied across scenarios to pin the handler's behavior in both states; since the re-evaluation
-// helper was dropped, the handler has no other side effect and both paths assert the same way. Returns false on
-// the first failed check so the caller's REQUIRE() fails the process; a void helper would only print and exit 0.
+// visibility is varied across scenarios to pin the handler's behavior in both states. Returns false on the
+// first failed check so the caller's REQUIRE() fails the process; a void helper would only print and exit 0.
 bool runDestroyOnceAndDuplicate(HWND parent, HWND child) {
     LRESULT res = 0;
     const bool handled = edpe::FgRuntime::handleWindowMessage(
@@ -305,7 +304,7 @@ int main() {
     std::printf("Testing teardown...\n");
 
     // Destroy-message teardown scenarios (CPU-only windows, no FG required): the child is destroyed exactly once,
-    // a duplicate message acts twice-not, and a hidden parent still destroys its child without any other effect.
+    // a duplicate message is claimed but inert, and a hidden parent still destroys its child without any other effect.
     {
         WNDCLASSEXW hostWc{};
         hostWc.cbSize = sizeof(hostWc);
@@ -326,8 +325,8 @@ int main() {
         REQUIRE(child1 != nullptr);
         REQUIRE(runDestroyOnceAndDuplicate(host, child1));
 
-        // Scenario 2: hidden parent -> the child is still destroyed (the handler's destroy is unconditional) and
-        // no other path runs; since the re-evaluation helper was dropped there is nothing else to assert.
+        // Scenario 2: hidden parent -> the child is still destroyed (the handler's destroy is unconditional)
+        // and no other path runs.
         HWND child2 = CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, hostWc.lpszClassName, L"child2",
                                        WS_CHILD | WS_VISIBLE, 0, 0, 64, 64, host, nullptr, hostWc.hInstance, nullptr);
         REQUIRE(child2 != nullptr);

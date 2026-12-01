@@ -338,10 +338,11 @@ void FgRuntime::destroyOverlayWindow() {
                                                 SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
             if (!sent || res != 1) {
                 // One send, one bound (500 ms), one log; no retry. A !sent failure is either a hang
-                // (SMTO_ABORTIFHUNG) or a race where the window died in between (ERROR_INVALID_WINDOW_HANDLE,
-                // 1400). A sent send with res != 1 means the parent's WndProc did not act on the destroy - an
-                // unhooked parent answers via DefWindowProcW with 0 - so the child stays alive without acting.
-                // Either way the child stays until its owning thread exits; log so the leak is visible.
+                // (SMTO_ABORTIFHUNG, error 1460) or a race where the window died in between
+                // (ERROR_INVALID_WINDOW_HANDLE, 1400). A sent send with res != 1 means the parent's WndProc did
+                // not act on the destroy - an unhooked parent answers via DefWindowProcW with 0 - so the child
+                // stays alive without acting. Either way the child stays until its owning thread exits; log so
+                // the leak is visible.
                 const DWORD err = sent ? 0 : GetLastError();
                 wchar_t message[224];
                 formatDestroyChildFailure(message, sent, err, res);
