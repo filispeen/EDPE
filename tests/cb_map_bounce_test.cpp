@@ -166,7 +166,10 @@ int main() {
         }
     }
 
-    // 5b. Second trip after drain republishes reason and pending (lost-wakeup race fix).
+    // 5b. Quiescence after a trip: the flush released the slot, so new maps pass through untouched, a
+    // present with no open slot succeeds without a new trip, and the drain reports the one trip exactly
+    // once. The lost-wakeup republish itself is single-thread-unreachable (a trip disables bouncing, so no
+    // second trip can open a slot again); it guards only against a concurrent thread mid-map at trip time.
     {
         auto bouncePtr = std::make_unique<CbMapBounce>();
         CbMapBounce& bounce = *bouncePtr;
@@ -175,17 +178,18 @@ int main() {
         bounce.onMap(0x4101, 0xC101, realBuf.data(), 272, true, 3);
         if (bounce.onPresent(3)) return fail(48, "Present with open slot must trip");
         if (bounce.tripCount() != 1) return fail(49, "First trip must count once");
+        // Tripped and quiescent: the flush released the slot, so a new map passes through untouched...
+        if (bounce.onMap(0x4102, 0xC102, realBuf.data(), 272, true, 4) != realBuf.data()) {
+            return fail(51, "Tripped bounce must pass through new maps");
+        }
+        // ... and a present with no open slot succeeds without a new trip: once quiescent, nothing fires.
+        if (!bounce.onPresent(4)) return fail(50, "Present with no open slot must succeed");
+        if (bounce.tripCount() != 1) return fail(52, "Count must stay frozen once quiescent");
         MapBounceTrip reason = MapBounceTrip::None;
         if (!bounce.consumeTripLogPending(&reason) || reason != MapBounceTrip::Present) {
-            return fail(50, "First trip log should be pending");
+            return fail(53, "Drain must report the trip reason (Present)");
         }
-        // A second Present trip after the drain must republish: pending true again, reason Present again.
-        bounce.onMap(0x4102, 0xC102, realBuf.data(), 272, true, 4);
-        if (bounce.onPresent(4)) return fail(51, "Second Present with open slot must trip again");
-        if (bounce.tripCount() != 2) return fail(52, "Second trip must increment the counter");
-        if (!bounce.consumeTripLogPending(&reason) || reason != MapBounceTrip::Present) {
-            return fail(53, "Second trip must republish the log pending after drain");
-        }
+        if (bounce.consumeTripLogPending(&reason)) return fail(54, "Pending must be drained");
     }
 
     // 5c. configure() must not re-arm a tripped bounce: the session stays off, per "disabled for session".
