@@ -284,11 +284,12 @@ private:
 
     void tripAndFlushAll(MapBounceTrip reason) {
         // Publish before the latch: every trip must be observable, even when an earlier trip already latched
-        // tripped_. The last reason wins; the flush below is idempotent.
+        // tripped_. The last reason wins; the flush below is idempotent. The count is bumped before the pending
+        // flag so a consumer that sees the flag can never read trips=0.
+        ++tripCount_;
         tripReason_.store(reason, std::memory_order_release);
         tripLogPending_.store(true, std::memory_order_release);
         tripped_.store(true, std::memory_order_release);
-        ++tripCount_;  // diagnostic only, no ordering dependency
         for (auto& slot : slots_) {
             uintptr_t k = slot.key.load(std::memory_order_acquire);
             if (k == 0 || k == kBusyKey) continue;
