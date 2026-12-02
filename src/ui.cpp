@@ -2236,62 +2236,89 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::AmdFsr));
                         }
 
-                        if (!nvidia_active) ImGui::BeginDisabled();
-                        const char* preset_items[] = {
-                            "Auto (Preset K)",
-                            "Preset J (Transformer)",
-                            "Preset K (Transformer)",
-                            "Preset L",
-                            "Preset M",
-                            "Preset E (CNN Fast)"
-                        };
-                        const uint32_t curPreset = edpe::NgxContext::get_preset();
-                        int preset_idx = 0;
-                        if (curPreset == 5u) preset_idx = 5;
-                        else if (curPreset >= 10u && curPreset <= 13u) preset_idx = static_cast<int>(curPreset - 9u);
-                        if (ImGui::Combo("NVIDIA DLSS Preset", &preset_idx, preset_items, IM_ARRAYSIZE(preset_items))) {
-                            uint32_t newPreset = 0u;
-                            if (preset_idx == 5) newPreset = 5u;
-                            else if (preset_idx >= 1 && preset_idx <= 4) newPreset = static_cast<uint32_t>(preset_idx + 9);
-                            edpe::NgxContext::set_preset(newPreset);
-                            cfg.dlssPreset = static_cast<int>(newPreset);
-                            cfg.save();
-                            edpe::PerfTracker::instance().updateCachedStats();
-                        }
-                        if (!nvidia_active) ImGui::EndDisabled();
-
                         if (nvidia_active) {
+                            const char* preset_items[] = {
+                                "Auto (Recommended: K / M / L)",
+                                "Preset J (Transformer v1)",
+                                "Preset K (Transformer v1)",
+                                "Preset L (Transformer v2 - Ultra Perf)",
+                                "Preset M (Transformer v2 - Perf)",
+                                "Preset E (CNN Fast)"
+                            };
+                            const uint32_t curPreset = edpe::NgxContext::get_preset();
+                            int preset_idx = 0;
+                            if (curPreset == 5u) preset_idx = 5;
+                            else if (curPreset >= 10u && curPreset <= 13u) preset_idx = static_cast<int>(curPreset - 9u);
+                            if (ImGui::Combo("NVIDIA DLSS Preset", &preset_idx, preset_items, IM_ARRAYSIZE(preset_items))) {
+                                uint32_t newPreset = 0u;
+                                if (preset_idx == 5) newPreset = 5u;
+                                else if (preset_idx >= 1 && preset_idx <= 4) newPreset = static_cast<uint32_t>(preset_idx + 9);
+                                edpe::NgxContext::set_preset(newPreset);
+                                cfg.dlssPreset = static_cast<int>(newPreset);
+                                cfg.save();
+                                edpe::PerfTracker::instance().updateCachedStats();
+                            }
+                            setItemTooltipAllowDisabled("Auto follows NVIDIA DLSS 4.5 defaults (K for DLAA/Quality/Balanced, M for Performance, L for Ultra Performance). Explicit presets apply to all scaling modes.");
+
                             const edpe::NgxOverrideInfo ov = edpe::NgxContext::get_override_info();
+                            const uint32_t effPreset = edpe::NgxContext::get_effective_runtime_preset();
+                            const edpe::UpscaleMode activeMode = edpe::NgxContext::get_active_upscale_mode();
                             if (ov.presetOverrideApplied && ov.overriddenPresetValue != 0u) {
                                 ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
                                 ImGui::TextWrapped("NVIDIA App Override active: Preset %s%s (disable 'DLSS Override - Model Presets' in NVIDIA App to use EDPE preset).",
                                     edpe::ngxPresetDisplayNameA(ov.overriddenPresetValue),
                                     ov.presetOverrideIsLatest ? " / Latest" : "");
                                 ImGui::PopStyleColor();
-                            } else if (ov.dlssVersion[0] != '\0') {
-                                ImGui::TextDisabled("DLSS v%s | Active: Preset %s",
-                                    ov.dlssVersion,
-                                    edpe::ngxPresetDisplayNameA(edpe::NgxContext::get_effective_runtime_preset()));
+                            } else if (edpe::NgxContext::is_preset_fallback()) {
+                                const char* fbFrom = edpe::ngxPresetDisplayNameA(edpe::NgxContext::get_fallback_requested_preset());
+                                ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
+                                if (ov.dlssVersion[0] != '\0') {
+                                    ImGui::TextWrapped("DLSS v%s | Active: Preset %s (fallback from Preset %s: unsupported by loaded DLSS DLL)",
+                                        ov.dlssVersion,
+                                        edpe::ngxPresetDisplayNameA(effPreset),
+                                        fbFrom);
+                                } else {
+                                    ImGui::TextWrapped("Active: Preset %s (fallback from Preset %s: unsupported by loaded DLSS DLL)",
+                                        edpe::ngxPresetDisplayNameA(effPreset),
+                                        fbFrom);
+                                }
+                                ImGui::PopStyleColor();
+                            } else {
+                                const char* autoTag = (curPreset == 0u) ? " (Auto)" : "";
+                                if (ov.dlssVersion[0] != '\0') {
+                                    ImGui::TextDisabled("DLSS v%s | Active: Preset %s%s",
+                                        ov.dlssVersion,
+                                        edpe::ngxPresetDisplayNameA(effPreset),
+                                        autoTag);
+                                } else {
+                                    ImGui::TextDisabled("Active: Preset %s%s",
+                                        edpe::ngxPresetDisplayNameA(effPreset),
+                                        autoTag);
+                                }
+                                if ((curPreset == 12u || curPreset == 13u) &&
+                                    (activeMode == edpe::UpscaleMode::NativeAA || activeMode == edpe::UpscaleMode::Quality)) {
+                                    TextDisabledWrapped("Note: Preset L/M is tuned for Performance / Ultra Performance (higher GPU cost on RTX 20/30; may increase edge sharpness at Quality/DLAA).");
+                                }
                             }
                         }
 
-                        if (!amd_active) ImGui::BeginDisabled();
-                        float curFsrVel = upscaler.getFsrVelocityFactor();
-                        if (sliderFloat("AMD FSR Velocity Factor", &curFsrVel, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
-                            upscaler.setFsrVelocityFactor(curFsrVel);
-                            cfg.fsrVelocityFactor = upscaler.getFsrVelocityFactor();
-                        }
-                        if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
-                        if (amd_active && std::fabs(curFsrVel - edpe::AmdUpscalerBackend::kDefaultVelocityFactor) > 0.005f) {
-                            ImGui::SameLine();
-                            if (ImGui::SmallButton("Reset##FsrVel")) {
-                                upscaler.setFsrVelocityFactor(edpe::AmdUpscalerBackend::kDefaultVelocityFactor);
+                        if (amd_active) {
+                            float curFsrVel = upscaler.getFsrVelocityFactor();
+                            if (sliderFloat("AMD FSR Velocity Factor", &curFsrVel, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
+                                upscaler.setFsrVelocityFactor(curFsrVel);
                                 cfg.fsrVelocityFactor = upscaler.getFsrVelocityFactor();
-                                cfg.save();
                             }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            if (std::fabs(curFsrVel - edpe::AmdUpscalerBackend::kDefaultVelocityFactor) > 0.005f) {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Reset##FsrVel")) {
+                                    upscaler.setFsrVelocityFactor(edpe::AmdUpscalerBackend::kDefaultVelocityFactor);
+                                    cfg.fsrVelocityFactor = upscaler.getFsrVelocityFactor();
+                                    cfg.save();
+                                }
+                            }
+                            setItemTooltipAllowDisabled("Controls FSR history weight drop during camera motion. 0.50 (default) balances stability and foliage anti-ghosting; 0.00 keeps maximum history, 1.00 = FSR SDK default.");
                         }
-                        if (!amd_active) ImGui::EndDisabled();
-                        setItemTooltipAllowDisabled("Controls FSR history weight drop during camera motion. 0.50 (default) balances stability and foliage anti-ghosting; 0.00 keeps maximum history, 1.00 = FSR SDK default.");
 
                         if (!backend_active) ImGui::BeginDisabled();
                         if (taa_active) {
@@ -2343,16 +2370,24 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                         }
 
-                        if (!backend_active) ImGui::BeginDisabled();
+                        const bool rflowSupported = (taa_active || amd_active);
+                        if (!rflowSupported) ImGui::BeginDisabled();
                         {
                             bool rflow = ContextCensusGetResidualFlowEnabled();
                             if (toggleSwitch("Object Motion Anti-Smearing (Residual Flow)", &rflow, mStyle.useSwitches, mStyle, uiScale)) {
                                 ContextCensusSetResidualFlowEnabled(rflow);
                                 cfg.save();
                             }
-                            setItemTooltipAllowDisabled("Refines camera motion vectors with sparse GPU residual optical flow to prevent smearing on moving ships, NPCs, and station rings across TAA/DLSS/FSR.");
+                            setItemTooltipAllowDisabled(nvidia_active
+                                ? "Bypassed on NVIDIA DLSS: DLSS Transformer resolves moving unvectored objects natively without GPU optical-flow overhead."
+                                : (basic_taa_active
+                                    ? "Not used by classic TAA. Available for Modded TAA and AMD FSR."
+                                    : "Optional GPU optical flow pass for Modded TAA / AMD FSR to reduce smearing on unvectored moving ships/NPCs (adds GPU cost)."));
                         }
-                        if (!backend_active) ImGui::EndDisabled();
+                        if (!rflowSupported) ImGui::EndDisabled();
+                        if (nvidia_active) {
+                            TextDisabledWrapped("Bypassed on NVIDIA DLSS (DLSS Transformer handles dynamic object motion natively).");
+                        }
 
                         if (!backend_active) ImGui::BeginDisabled();
                         float curMipOffset = cfg.mipLodBiasOffset;
@@ -3282,13 +3317,16 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         bool flowRan = false, rtv3Active = false;
                         uint32_t celCount = 0;
                         ContextCensusGetMotionEnhancementStatus(&flowRan, &rtv3Active, &celCount);
+                        const char* flowStatus = flowRan ? "ON" :
+                            (rflow_en && nvidia_active) ? "OFF (DLSS native)" :
+                            (rflow_en && basic_taa_active) ? "OFF (Basic TAA)" : "OFF";
                         if (edpe::Profiler::instance().isEnabled()) {
                             const float flowMs = edpe::Profiler::instance().getGpuAvgMs(edpe::GpuProfileZone::ResidualFlow);
                             ImGui::TextDisabled("Active: Flow=%s (%.3f ms) | RTV3=%s | Celestial=%u",
-                                flowRan ? "ON" : "OFF", flowMs, rtv3Active ? "ON" : "OFF", celCount);
+                                flowStatus, flowMs, rtv3Active ? "ON" : "OFF", celCount);
                         } else {
                             ImGui::TextDisabled("Active: Flow=%s | RTV3=%s | Celestial=%u",
-                                flowRan ? "ON" : "OFF", rtv3Active ? "ON" : "OFF", celCount);
+                                flowStatus, rtv3Active ? "ON" : "OFF", celCount);
                         }
 
                         ImGui::TextDisabled("All tuning settings auto-save to edpe.ini");

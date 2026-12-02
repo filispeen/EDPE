@@ -591,7 +591,7 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
-    if (baseSad < 0.025f && length(initDelta) < 1.0f) {
+    if (baseSad < 0.042f && length(initDelta) < 1.0f) {
         g_OutRefineFlow[qp] = float4(0.0f, 0.0f, 0.0f, centerQ.z);
         return;
     }
@@ -857,9 +857,10 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
         float fullBaseNoJ = evalFullSad(px, rMax, baseMv, float2(0.0f, 0.0f));
         float fullBaseSad = min(fullBaseJ, fullBaseNoJ);
         float fullResSad  = evalFullSad(px, rMax, baseMv + resMv, jitterDelta.xy);
-        bool photoBetter  = (fullResSad < fullBaseSad * 0.60f && fullResSad < 0.060f);
-        bool flatInterior = (fullBaseSad < 0.025f && fullResSad < 0.025f &&
-                             agreeCount >= 4 && cand[4].z > 0.45f);
+        bool photoBetter  = (fullResSad < fullBaseSad * 0.55f && fullResSad < 0.055f &&
+                             (fullBaseSad - fullResSad) > 0.015f);
+        bool flatInterior = (fullBaseSad < 0.020f && fullResSad < 0.020f &&
+                             agreeCount >= 6 && cand[4].z > 0.60f);
         if (photoBetter || flatInterior) {
             outMv = baseMv + resMv;
         }

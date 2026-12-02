@@ -1081,7 +1081,8 @@ bool themedSliderScalar(const char* label, ImGuiDataType dataType, T* v, T vMin,
         return false;
     }
 
-    const bool hovered = ImGui::ItemHoverable(frame_bb, id, g.LastItemData.ItemFlags);
+    const bool isDisabled = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+    const bool hovered = !isDisabled && ImGui::ItemHoverable(frame_bb, id, g.LastItemData.ItemFlags);
     bool tempInputActive = ImGui::TempInputIsActive(id);
     if (!tempInputActive) {
         const bool clicked = hovered && ImGui::IsMouseClicked(0, ImGuiInputFlags_None, id);
@@ -1122,7 +1123,7 @@ bool themedSliderScalar(const char* label, ImGuiDataType dataType, T* v, T vMin,
         std::snprintf(valBuf, sizeof(valBuf), effectiveFmt, *v);
     }
 
-    const bool isActive = (g.ActiveId == id);
+    const bool isActive = !isDisabled && (g.ActiveId == id);
     const ImU32 frameCol = ImGui::GetColorU32(isActive ? ImGuiCol_FrameBgActive : (hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg));
     ImGui::RenderNavCursor(frame_bb, id);
     ImGui::RenderFrame(frame_bb.Min, frame_bb.Max, frameCol, false, imStyle.FrameRounding);
@@ -1131,8 +1132,9 @@ bool themedSliderScalar(const char* label, ImGuiDataType dataType, T* v, T vMin,
         const float fillRightX = std::clamp((grab_bb.Min.x + grab_bb.Max.x) * 0.5f, frame_bb.Min.x + 1.0f, frame_bb.Max.x - 1.0f);
         if (fillRightX > frame_bb.Min.x + 1.5f) {
             const ColorPalette& pal = style.palette;
-            const ImVec4 fillVec(pal.accentPrimary.x, pal.accentPrimary.y, pal.accentPrimary.z,
-                                 isActive ? 0.46f : (hovered ? 0.38f : 0.32f));
+            const ImVec4 fillBase = isDisabled ? pal.textMuted : pal.accentPrimary;
+            const float fillAlpha = isDisabled ? 0.24f : (isActive ? 0.46f : (hovered ? 0.38f : 0.32f));
+            const ImVec4 fillVec(fillBase.x, fillBase.y, fillBase.z, fillAlpha);
             const float innerRound = (std::max)(0.0f, imStyle.FrameRounding - 1.0f);
             dl->AddRectFilled(
                 ImVec2(frame_bb.Min.x + 1.0f, frame_bb.Min.y + 1.0f),

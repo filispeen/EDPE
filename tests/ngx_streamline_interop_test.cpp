@@ -126,6 +126,42 @@ int main() {
         kWidth, kHeight, kWidth, kHeight, edpe::UpscaleMode::NativeAA, 11u));
     std::printf("Test 1 passed: DLAA Preset K succeeded after probeCapabilitiesForLuid.\n");
 
+    // Test 1b: Explicit Presets L (12) and M (13) at 75% Quality (960x540 -> 1280x720) and DLAA (1280x720).
+    {
+        constexpr uint32_t kQWidth = 960;
+        constexpr uint32_t kQHeight = 540;
+        ComPtr<ID3D11Texture2D> qColorIn;
+        ComPtr<ID3D11Texture2D> qDepthIn;
+        ComPtr<ID3D11Texture2D> qMotionIn;
+        REQUIRE(createTestTexture2D(dev.Get(), kQWidth, kQHeight, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                    D3D11_BIND_SHADER_RESOURCE, &qColorIn));
+        REQUIRE(createTestTexture2D(dev.Get(), kQWidth, kQHeight, DXGI_FORMAT_R32G8X24_TYPELESS,
+                                    D3D11_BIND_SHADER_RESOURCE, &qDepthIn));
+        REQUIRE(createTestTexture2D(dev.Get(), kQWidth, kQHeight, DXGI_FORMAT_R16G16_FLOAT,
+                                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &qMotionIn));
+
+        for (uint32_t p : {13u, 12u}) {
+            REQUIRE(edpe::NgxContext::evaluateDlss(
+                ctx.Get(), params, qColorIn.Get(), outTex.Get(), qDepthIn.Get(), qMotionIn.Get(),
+                kQWidth, kQHeight, kWidth, kHeight, edpe::UpscaleMode::Quality, p));
+            const edpe::NgxOverrideInfo ov = edpe::NgxContext::get_override_info();
+            if (!ov.presetOverrideApplied && !edpe::NgxContext::is_preset_fallback()) {
+                REQUIRE(edpe::NgxContext::get_active_preset() == p);
+            }
+            REQUIRE(edpe::NgxContext::evaluateDlss(
+                ctx.Get(), params, colorIn.Get(), outTex.Get(), depthIn.Get(), motionIn.Get(),
+                kWidth, kHeight, kWidth, kHeight, edpe::UpscaleMode::NativeAA, p));
+            const edpe::NgxOverrideInfo ovDlaa = edpe::NgxContext::get_override_info();
+            if (!ovDlaa.presetOverrideApplied && !edpe::NgxContext::is_preset_fallback()) {
+                REQUIRE(edpe::NgxContext::get_active_preset() == p);
+            }
+            std::printf("Test 1b passed: Preset %s evaluated cleanly at 75%% Quality & DLAA (active=%s fallback=%d).\n",
+                        edpe::ngxPresetDisplayNameA(p),
+                        edpe::ngxPresetDisplayNameA(edpe::NgxContext::get_effective_runtime_preset()),
+                        edpe::NgxContext::is_preset_fallback() ? 1 : 0);
+        }
+    }
+
 #if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
     // Test 2: Reproduces the RTX 40/50 sl.common.dll NGX log callback UAF path (issue #19)
     // across active-NGX Streamline init/setDevice/shutdown/FreeLibrary cycles by loading sl.dlss.dll.

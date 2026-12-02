@@ -172,6 +172,8 @@ int main() {
         saved.motionInvertX = true;
         saved.motionInvertY = true;
         saved.motionScale = 0.75f;
+        if (saved.residualFlowEnabled) return fail(76, "residualFlowEnabled default must be false");
+        saved.residualFlowEnabled = true;
         saved.showPerfOverlay = true;
         saved.captureOverlayInComparison = true;
         saved.enableProfiler = false;
@@ -244,6 +246,7 @@ int main() {
         if (loaded.jitterMode != saved.jitterMode) return fail(31, "jitterMode mismatch");
         if (loaded.jitterPhaseCount != saved.jitterPhaseCount) return fail(32, "jitterPhaseCount mismatch");
         if (loaded.mapBounceMode != saved.mapBounceMode) return fail(33, "mapBounceMode mismatch");
+        if (loaded.residualFlowEnabled != saved.residualFlowEnabled) return fail(77, "residualFlowEnabled mismatch");
         if (loaded.devMode != saved.devMode) return fail(34, "devMode mismatch");
         if (loaded.renderDocAnnotations != saved.renderDocAnnotations) return fail(35, "renderDocAnnotations mismatch");
         if (loaded.wrapDirectInputMouse != saved.wrapDirectInputMouse) return fail(36, "wrapDirectInputMouse mismatch");

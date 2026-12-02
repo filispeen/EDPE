@@ -122,7 +122,7 @@ Replaces simple diff-only UI extraction with live native-resolution draw redirec
 | `[Jitter]` | `DebugView` / `DebugSensitivity` / `DebugThreshold` / `DebugMode` | `0` / `1.5` / `0.02` / `0` | Subpixel jitter debug pass settings (`F8`/`F9`) |
 | `[HUD]` | `DebugView` / `DebugOpacity` / `DebugThreshold` / `DebugMode` | `0` / `1.0` / `0.02` / `0` | Cockpit HUD & UI debug view (`0..4`) |
 | `[Motion]` | `ZeroMotion` / `InvertX` / `InvertY` / `Scale` | `0` / `0` / `0` / `1.0` | Motion vector debug/tuning overrides |
-| `[Motion]` | `ResidualFlow` | `1` | Enable sparse coarse-to-fine residual optical flow pass |
+| `[Motion]` | `ResidualFlow` | `0` | Enable sparse coarse-to-fine residual optical flow pass (Modded TAA / AMD FSR only; bypassed on DLSS) |
 | `[Motion]` | `EmissiveReactive` / `EmissiveReactiveScale` | `1` / `0.85` | Enable and scale emissive RTV3 reactive mask contribution |
 | `[Overlay]` | `ShowPerfOverlay` / `Corner` / `Scale` / `UiScale` / `PosX` / `PosY` | `0` / `0` / `1.0` / `1.0` / `-1` / `-1` | Performance Telemetry HUD (`F7`) & Dear ImGui (`F5`) scaling/position |
 | `[Overlay]` | `MenuPosX` / `MenuPosY` / `MenuWidth` / `MenuHeight` | `-1.0` | Persisted `F5` menu geometry |

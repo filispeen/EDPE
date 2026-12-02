@@ -71,11 +71,14 @@ struct GpuFixture {
 
     uint32_t w = 0;
     uint32_t h = 0;
+    bool isHardware = false;
 
     bool init(uint32_t width, uint32_t height) {
         HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
             nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context);
-        if (FAILED(hr)) {
+        if (SUCCEEDED(hr)) {
+            isHardware = true;
+        } else {
             hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
                 nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context);
         }
@@ -585,6 +588,63 @@ int main() {
     }
     std::printf("[ResidualFlow] ParallaxPillarEdge: maxErr=%.4f\n", parallaxErrMax);
     if (parallaxErrMax > 0.05f) return 18;
+
+    // Test 12: Hardware GPU timing benchmark at 2580x1080 (75% of 3440x1440)
+    if (gpu.isHardware) {
+        constexpr uint32_t kBenchW = 2580;
+        constexpr uint32_t kBenchH = 1080;
+        GpuFixture benchGpu;
+        if (benchGpu.init(kBenchW, kBenchH) && benchGpu.isHardware) {
+            std::vector<uint32_t> bColor(static_cast<size_t>(kBenchW) * kBenchH);
+            std::vector<float> bDepth(static_cast<size_t>(kBenchW) * kBenchH, 0.01f);
+            std::vector<uint32_t> bMv(static_cast<size_t>(kBenchW) * kBenchH, packHalf2(0.0f, 0.0f));
+            std::vector<uint8_t> bCls(static_cast<size_t>(kBenchW) * kBenchH, 1u);
+            drawTexturedBox(bColor, bDepth, kBenchW, kBenchH, 1290.0f, 540.0f, 48.0f, 0.20f, 0.01f, 0.0f, 0.0f, 1u, &bCls);
+            benchGpu.upload(bColor, bDepth, bDepth, bMv, bCls);
+
+            edpe::ResidualFlowPass benchFlow;
+            if (!benchFlow.initialize(benchGpu.device.Get())) return 19;
+
+            D3D11_QUERY_DESC qdDisjoint{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+            D3D11_QUERY_DESC qdTs{D3D11_QUERY_TIMESTAMP, 0};
+            ComPtr<ID3D11Query> qDisjoint, qStart, qEnd;
+            if (SUCCEEDED(benchGpu.device->CreateQuery(&qdDisjoint, &qDisjoint)) &&
+                SUCCEEDED(benchGpu.device->CreateQuery(&qdTs, &qStart)) &&
+                SUCCEEDED(benchGpu.device->CreateQuery(&qdTs, &qEnd))) {
+                // Warmup
+                for (int f = 0; f < 3; ++f) {
+                    benchFlow.render(benchGpu.context.Get(), benchGpu.colorSrv.Get(), benchGpu.mvSrv.Get(),
+                        benchGpu.depthSrv.Get(), benchGpu.clsSrv.Get(), kBenchW, kBenchH,
+                        0.0f, 0.0f, 0.0f, 0.0f, f == 0);
+                }
+                benchGpu.context->Flush();
+                double totalMs = 0.0;
+                int measured = 0;
+                for (int f = 0; f < 5; ++f) {
+                    benchGpu.context->Begin(qDisjoint.Get());
+                    benchGpu.context->End(qStart.Get());
+                    benchFlow.render(benchGpu.context.Get(), benchGpu.colorSrv.Get(), benchGpu.mvSrv.Get(),
+                        benchGpu.depthSrv.Get(), benchGpu.clsSrv.Get(), kBenchW, kBenchH,
+                        0.0f, 0.0f, 0.0f, 0.0f, false);
+                    benchGpu.context->End(qEnd.Get());
+                    benchGpu.context->End(qDisjoint.Get());
+
+                    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+                    while (benchGpu.context->GetData(qDisjoint.Get(), &dj, sizeof(dj), 0) == S_FALSE) {}
+                    UINT64 t0 = 0, t1 = 0;
+                    while (benchGpu.context->GetData(qStart.Get(), &t0, sizeof(t0), 0) == S_FALSE) {}
+                    while (benchGpu.context->GetData(qEnd.Get(), &t1, sizeof(t1), 0) == S_FALSE) {}
+                    if (!dj.Disjoint && dj.Frequency > 0 && t1 >= t0) {
+                        totalMs += static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(dj.Frequency);
+                        ++measured;
+                    }
+                }
+                if (measured > 0) {
+                    std::printf("[ResidualFlow] 2580x1080 GPU avg: %.3f ms\n", totalMs / measured);
+                }
+            }
+        }
+    }
 
     return 0;
 }

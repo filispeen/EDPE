@@ -195,6 +195,29 @@ int main() {
     edpe::NgxContext::set_preset(0u);
     if (edpe::NgxContext::get_preset() != 0u) return 46;
 
+    // Auto (0) follows NVIDIA DLSS 4.5 defaults: K (11) for Native/NativeAA/Quality/Balanced,
+    // M (13) for Performance, L (12) for UltraPerformance.
+    if (edpe::resolveDlssPresetForMode(0u, edpe::UpscaleMode::Native) != 11u ||
+        edpe::resolveDlssPresetForMode(0u, edpe::UpscaleMode::NativeAA) != 11u ||
+        edpe::resolveDlssPresetForMode(0u, edpe::UpscaleMode::Quality) != 11u ||
+        edpe::resolveDlssPresetForMode(0u, edpe::UpscaleMode::Balanced) != 11u ||
+        edpe::resolveDlssPresetForMode(0u, edpe::UpscaleMode::Performance) != 13u ||
+        edpe::resolveDlssPresetForMode(0u, edpe::UpscaleMode::UltraPerformance) != 12u) {
+        return 114;
+    }
+    // Explicit presets (E/J/K/L/M) must be honored without clamping across Quality and NativeAA.
+    for (uint32_t explicitPreset : {5u, 10u, 11u, 12u, 13u}) {
+        for (edpe::UpscaleMode m : {edpe::UpscaleMode::NativeAA,
+                                    edpe::UpscaleMode::Quality,
+                                    edpe::UpscaleMode::Balanced,
+                                    edpe::UpscaleMode::Performance,
+                                    edpe::UpscaleMode::UltraPerformance}) {
+            if (edpe::resolveDlssPresetForMode(explicitPreset, m) != explicitPreset) {
+                return 115;
+            }
+        }
+    }
+
     edpe::DlssOptimalSettings opt{};
     if (edpe::NgxContext::queryOptimalSettings(2560, 1440, edpe::UpscaleMode::Quality, &opt)) return 47;
     if (opt.supported) return 48;

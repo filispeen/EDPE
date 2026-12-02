@@ -1860,7 +1860,7 @@ std::atomic<unsigned> s_hud_mask_latest_draws{0};
 
 
 std::atomic<bool> s_zero_motion_vectors{false};
-static std::atomic<bool> s_residual_flow_enabled{true};
+static std::atomic<bool> s_residual_flow_enabled{false};
 static std::atomic<bool> s_residual_flow_reset_pending{false};
 static std::atomic<bool> s_emissive_reactive_enabled{true};
 static std::atomic<float> s_emissive_reactive_scale{0.85f};
@@ -12321,9 +12321,12 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 
         activeMotionSrv = motion_pass->output();
         bool residualFlowRan = false;
+        const bool backendUsesResidualFlow =
+            (activeBackend == edpe::UpscalerBackend::Taa ||
+             activeBackend == edpe::UpscalerBackend::AmdFsr);
         if (!s_zero_motion_vectors.load(std::memory_order_relaxed) &&
             s_residual_flow_enabled.load(std::memory_order_relaxed) &&
-            activeBackend != edpe::UpscalerBackend::BasicTaa) {
+            backendUsesResidualFlow) {
             if (!s_residual_flow_pass && s_residual_flow_failed_device != device.Get()) {
                 auto candidate = std::make_unique<edpe::ResidualFlowPass>();
                 if (candidate->initialize(device.Get())) {

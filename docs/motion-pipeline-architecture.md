@@ -37,10 +37,10 @@ flowchart TD
     MP --> OutC["OutClass (R8_UINT)<br/>MotionPixelClass (0..7)"]
     MP --> OutR["OutReactive (R8_UNORM)<br/>Disocclusion / Emissive Reactive Mask"]
 
-    OutMV --> RFlow["ResidualFlowPass (Optional, [Motion] ResidualFlow=1)<br/>5-Pass Sparse Coarse-to-Fine Optical Flow"]
+    OutMV --> RFlow["ResidualFlowPass (Optional, [Motion] ResidualFlow=1, TAAv2/FSR only)<br/>5-Pass Sparse Coarse-to-Fine Optical Flow"]
     OutD --> RFlow
     OutC --> RFlow
-    RFlow --> FinalMV["Refined OutMotion (R16G16_FLOAT)<br/>-> DLSS / FSR / TAAv2 / FG"]
+    RFlow --> FinalMV["Refined OutMotion (R16G16_FLOAT)<br/>-> FSR / TAAv2 / FG (Bypassed on DLSS)"]
     OutC --> MCDebug["MotionClassDebugPass (DEV=1)<br/>8-Class Overlay + GPU Histogram"]
 ```
 
@@ -108,7 +108,7 @@ Coriolis, Orbis, and Ocellus stations rotate continuously around their docking a
 
 ## 6. Sparse Coarse-to-Fine Residual Optical Flow (`ResidualFlowPass`, `src/residual_flow_pass.h/.cpp`, `src/residual_flow_shader.h`)
 
-To eliminate ghosting on moving unvectored world objects (other ships, SRVs, on-foot NPCs, animated station rings) across **all** upscalers (TAAv2, DLSS/DLAA, FSR 3.1.2, XeSS), EDPE includes an optional backend-neutral 5-pass compute residual optical flow stage (`[Motion] ResidualFlow=1`):
+To reduce ghosting on moving unvectored world objects (other ships, SRVs, on-foot NPCs, animated station rings) on **Modded TAA (TAAv2) and AMD FSR 3.1.2**, EDPE includes an opt-in 5-pass compute residual optical flow stage (`[Motion] ResidualFlow=0` by default; bypassed on NVIDIA DLSS and classic TAA because DLSS Transformer resolves dynamic object motion natively):
 
 1. **`cs_rflow_pyr0` (Quarter-Res `qW × qH`, `R16G16B16A16_FLOAT`):** Downsamples 4×4 render pixels using Karis tone-mapped luminance (`meanY`, `maxY - minY`, representative depth, eligibility flag). Strictly excludes `Sky`, `CockpitStatic`, `Weapon`, and `Reset` classes.
 2. **`cs_rflow_pyr1` (Eighth-Res `eW × eH`, `R16G16B16A16_FLOAT`):** Builds the second pyramid level from `lumaQTex_`.

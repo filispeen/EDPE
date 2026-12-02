@@ -23,7 +23,7 @@
 | :--- | :--- | :--- |
 | `color` (pre-HUD scene) | `pInColor` | Sub-native inputs copied with `copyWithSubNativeEdgeClamp` (1 px border clamp preventing Cobra atmosphere edge ringing). |
 | `depth` (`DSV #2` / canonical `R32_FLOAT`) | `pInDepth` + `NVSDK_NGX_DLSS_Feature_Flags_DepthInverted` | Reversed-Z ($B = 0.025$, clear `0.0`). |
-| `motionVectors` (`R16G16_FLOAT`) | `pInMotionVectors` + `MVLowRes`, `InMVScaleX/Y` | Render-resolution current-to-previous pixel displacement (`+Y` down, unjittered) from compute `MotionPass` + optional `ResidualFlowPass`; scale `(1.0, 1.0)`. |
+| `motionVectors` (`R16G16_FLOAT`) | `pInMotionVectors` + `MVLowRes`, `InMVScaleX/Y` | Render-resolution current-to-previous pixel displacement (`+Y` down, unjittered) from compute `MotionPass` (bypassing `ResidualFlowPass` on DLSS); scale `(1.0, 1.0)`. |
 | `jitterX`, `jitterY` | `InJitterOffsetX`, `InJitterOffsetY` | Halton `(2,3)` offsets in input/render pixels. |
 | `colorIsHdr` | `NVSDK_NGX_DLSS_Feature_Flags_IsHDR` | Set conditionally when linear pre-tonemap HDR input is active (`[Upscaler] HdrInput=1`); omitted for tonemapped LDR backbuffer path. |
 | `reset` | `InReset` (`1` / `0`) | Resets temporal history on camera cuts / scene transitions. |
@@ -31,10 +31,12 @@
 
 ---
 
-## 3. Preset Selection, Safety Clamping & DRS Override Detection (`VERIFIED`)
+## 3. Preset Selection, Auto Mapping & DRS Override Detection (`VERIFIED`)
 
-- **Supported Presets:** `Auto` (defaults to Preset `K` = `11`), `E`, `J`, `K`, `L`, `M`.
-- **High-Quality Ringing Guard (`dlaaSafePreset` in `src/ngx_context.cpp`):** Presets `L` (`12`) and `M` (`13`) are calibrated for Performance / Ultra Performance scaling ratios. When running `DLAA`, `UltraQuality`, or `MaxQuality`, `dlaaSafePreset()` automatically clamps `L`/`M` to Preset `K` (`11`) to prevent high-contrast ringing.
+- **Supported Presets:** `Auto` (`0`), `E`, `J`, `K`, `L`, `M`.
+- **DLSS 4.5 Auto Mapping & Explicit Selection (`resolveDlssPresetForMode` in `src/ngx_context.cpp`):**
+  - `Auto` (`0`) follows NVIDIA DLSS 4.5 defaults from `nvsdk_ngx_defs.h`: Preset `K` (`11`) for `DLAA` / `UltraQuality` / `Quality` / `Balanced`, Preset `M` (`13`) for `Performance`, and Preset `L` (`12`) for `UltraPerformance`.
+  - Explicit presets (`E`, `J`, `K`, `L`, `M`) are honored across **all** scaling modes without silent clamping (with automatic fail-safe fallback to Preset `K` and an explicit UI/log warning if an older `nvngx_dlss.dll` fails feature creation).
 - **NVIDIA App / DRS Override Detection:** `NgxContext` parses NGX diagnostic output to detect global NVIDIA App / Driver Profile (`DRS`) preset overrides (`drsGlobalPresetOverride`, `overriddenPresetValue`), logs a warning when the driver overrides EDPE's requested preset, and displays `[DRS Override -> Preset X]` in the `F5` status readout.
 - **RenderDoc Guard:** When `renderdoc.dll` is loaded in-process, `NgxContext` explicitly blocks `NVSDK_NGX_D3D11_Init` and logs a message advising AMD FSR or TAAv2 while capturing.
 - **Streamline Interop:** Verified alongside `NvidiaStreamlineFgBackend` in `tests/ngx_streamline_interop_test.cpp`.

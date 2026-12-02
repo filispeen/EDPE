@@ -95,12 +95,12 @@ Executed in sequence inside [`observedPresent`](../src/dxgi_observer.cpp):
 
 ### Pass 1b: Sparse Coarse-to-Fine Residual Optical Flow (`edpe::ResidualFlowPass`, Optional)
 - **Modules:** [`src/residual_flow_pass.h`](../src/residual_flow_pass.h), [`src/residual_flow_pass.cpp`](../src/residual_flow_pass.cpp), [`src/residual_flow_shader.h`](../src/residual_flow_shader.h).
-- **Gating:** Enabled via `[Motion] ResidualFlow=1`. Runs 5 compute passes (`pyr0`, `pyr1`, `coarse`, `refine`, `apply`) to refine confidence-gated moving unvectored world objects while protecting `Sky`, `CockpitStatic`, `Weapon`, and `Reset` classes.
+- **Gating:** Opt-in via `[Motion] ResidualFlow=1` (default `0`). Runs 5 compute passes (`pyr0`, `pyr1`, `coarse`, `refine`, `apply`) on Modded TAA and AMD FSR to refine confidence-gated moving unvectored world objects while protecting `Sky`, `CockpitStatic`, `Weapon`, `Celestial`, `OffscreenFG`, and `Reset` classes (bypassed on NVIDIA DLSS and classic TAA).
 
 ### Pass 2: Temporal Reconstruction / Upscaling (`edpe::UpscalerManager`)
 - **Modules:** [`src/upscaler_backend.h`](../src/upscaler_backend.h), [`src/upscaler_backend.cpp`](../src/upscaler_backend.cpp), [`src/ngx_context.cpp`](../src/ngx_context.cpp), [`src/taa_pass.cpp`](../src/taa_pass.cpp).
 - **Backends:**
-  1. **NVIDIA DLSS / DLAA (`NvidiaUpscalerBackend`):** Official NGX `v310.9.16`, Presets `Auto`/`E`/`J`/`K`/`L`/`M` (with `dlaaSafePreset` ringing guard & DRS override detection).
+  1. **NVIDIA DLSS / DLAA (`NvidiaUpscalerBackend`):** Official NGX `v310.9.16`, Presets `Auto` (`K`/`M`/`L` per mode)/`E`/`J`/`K`/`L`/`M` (with fail-safe fallback to `K` & DRS override detection).
   2. **AMD FidelityFX FSR 3.1.2 (`AmdUpscalerBackend`):** Native D3D11 FidelityFX compute pipeline with `reactiveMask` and configurable `FsrVelocityFactor`.
   3. **Native D3D11 TAAv2 (`TaaUpscalerBackend` / `TaaPass`):** 5-pass compute pipeline (`prepass`, `patch_div`, `resolve`, non-feedback `post_rcas`, `debug`). See [`taa-v2-architecture.md`](taa-v2-architecture.md).
 - **Post-Sharpening (`SharpenPass`):** Optional HDR/LDR post-upscale sharpening (`src/sharpen_pass.cpp`).

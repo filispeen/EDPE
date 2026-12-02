@@ -81,6 +81,7 @@ struct NgxOverrideInfo {
 const char* ngxPresetDisplayNameA(uint32_t preset);
 const wchar_t* ngxPresetDisplayNameW(uint32_t preset);
 bool parseNgxLogLineForOverrides(const char* line, NgxOverrideInfo* info);
+uint32_t resolveDlssPresetForMode(uint32_t requestedPreset, UpscaleMode mode);
 
 // NGX context management.
 // Handles NVIDIA DLSS Super Resolution and DLAA initialization, evaluation,
@@ -96,7 +97,8 @@ public:
     static uint32_t get_quality_mode();
     static void set_quality_mode(uint32_t mode);
 
-    // Preset values: 0 = Auto (Preset K), 5 = Preset E (CNN Fast), 10 = Preset J, 11 = Preset K, 12 = Preset L, 13 = Preset M
+    // Preset values: 0 = Auto (K for DLAA/Quality/Balanced, M for Perf, L for UltraPerf),
+    // 5 = Preset E (CNN Fast), 10 = Preset J, 11 = Preset K, 12 = Preset L, 13 = Preset M
     static uint32_t get_preset();
     static void set_preset(uint32_t preset);
 
@@ -146,6 +148,10 @@ public:
     static bool has_evaluated();
 
     static NgxOverrideInfo get_override_info();
+    static uint32_t get_active_preset();
+    static UpscaleMode get_active_upscale_mode();
+    static bool is_preset_fallback();
+    static uint32_t get_fallback_requested_preset();
     static uint32_t get_effective_runtime_preset();
     static bool is_preset_overridden();
 };
