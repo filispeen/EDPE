@@ -95,15 +95,6 @@ bool createTexAndSrv(ID3D11Device* dev,
     return true;
 }
 
-// Mirror of formatDestroyChildFailure() in fg_integration.cpp. The .cpp keeps it file-local (static), so the
-// exact wording lives once per side: scenario 4 below asserts these strings, and the production failure path
-// formats through its own copy of the same literal. If either copy changes, these REQUIREs fail.
-inline int formatDestroyChildFailureForTest(wchar_t (&out)[224], bool sent, DWORD err, DWORD_PTR res) {
-    return swprintf_s(out, L"EDPE FG: destroy-child send %ls (error %lu, res=%llu); child stays until its thread exits",
-                      sent ? L"not acted on" : L"failed", static_cast<unsigned long>(err),
-                      static_cast<unsigned long long>(res));
-}
-
 } // namespace
 
 bool ContextCensusGetFgSnapshot(edpe::FgSceneSnapshot* outSnapshot) {

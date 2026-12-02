@@ -314,10 +314,9 @@ void FgRuntime::syncOverlayWindowSize(uint32_t width, uint32_t height) {
     }
 }
 
-// Formats the destroy-child failure line for destroyOverlayWindow(). File-local (static), so the unit test keeps
-// one mirror of this literal: the exact wording lives once per side and the test's REQUIREs fail if either copy
-// drifts.
-static int formatDestroyChildFailure(wchar_t (&out)[224], bool sent, DWORD err, DWORD_PTR res) {
+// Formats the destroy-child failure line for destroyOverlayWindow(). Declared in fg_integration.h so the unit
+// test calls this real formatter; the wording is a pinned contract with that test.
+int formatDestroyChildFailure(wchar_t (&out)[224], bool sent, DWORD err, DWORD_PTR res) {
     return swprintf_s(out, L"EDPE FG: destroy-child send %ls (error %lu, res=%llu); child stays until its thread exits",
                       sent ? L"not acted on" : L"failed", static_cast<unsigned long>(err),
                       static_cast<unsigned long long>(res));
@@ -354,7 +353,7 @@ void FgRuntime::destroyOverlayWindow() {
             // is nothing this thread may do: the child belongs to another thread, so DestroyWindow here is not
             // allowed. The child handle is released by the OS when its owning thread exits; reaping it from
             // here would need a cross-thread DestroyWindow, which is what the message path above exists to do.
-            EdpeLog(L"EDPE FG: overlay child left unreaped; no live game window to send the destroy message to");
+            EdpeLog(kFgDestroyChildNoParentMessage);
         }
     }
 }
