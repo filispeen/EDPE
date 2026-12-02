@@ -163,6 +163,7 @@ Eliminates the 2–3 frame D3D11/driver render queue in GPU-bound scenes (starpo
   };
   ```
 - **Detection, Config & UI:** Auto-detect adapter PCI vendor (`0x10DE` / `0x1002` / `0x8086`), grey out unsupported vendor modes, fail open on SDK/driver errors. Persist in `edpe.ini` (`[Latency] Mode=1`, `FlashIndicator=0`). Display latency metrics in `F5` UI and status indicator (`Reflex: BOOST` / `Anti-Lag 2`) in `F7` HUD.
+- **Optional D3D11 Flip Model Upgrade (`edpe.ini` `[Latency] D3D11FlipModel`):** Upgrade Cobra's borderless/windowed BitBlt swapchain (`R8G8B8A8_UNORM`, `SampleDesc.Count == 1`) in `src/dxgi_observer.cpp` to `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` so Windows 10 / LTSC (and Win11 without Windowed Optimizations) promote borderless presentation to **Independent Flip** bypassing DWM even when Frame Generation is off. Preserve `ALLOW_TEARING` across `ResizeBuffers`, guard `DXGI_PRESENT_ALLOW_TEARING` against fullscreen (`GetFullscreenState == TRUE`) and `DXGI_PRESENT_TEST`, bypass under `renderdoc.dll` and Wine/Proton, and fail open to the original swapchain descriptor on error.
 
 ---
 
