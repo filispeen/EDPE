@@ -173,6 +173,22 @@ int main() {
         std::printf("destroy-message teardown scenarios passed\n");
     }
 
+    // Scenario 4: the destroy-child failure log strings. Calls the real production helper (declared in
+    // fg_integration.h); a change to the wording there must be matched here. An invalid specifier makes
+    // swprintf_s abort the process, so this also pins format validity. CPU-only: runs before
+    // D3D11CreateDevice so GPU-less CI runners exercise it too.
+    {
+        wchar_t msg[224]{};
+        const int n1 = edpe::formatDestroyChildFailure(msg, false, 1460, 0);   // !sent: timeout or dead window
+        REQUIRE(n1 > 0 && n1 < 224);
+        REQUIRE(std::wcsstr(msg, L"send failed (error 1460, res=0)") != nullptr);
+
+        const int n2 = edpe::formatDestroyChildFailure(msg, true, 0, 42);      // sent, res != 1: unhooked parent via DefWindowProcW
+        REQUIRE(n2 > 0 && n2 < 224);
+        REQUIRE(std::wcsstr(msg, L"send not acted on (error 0, res=42)") != nullptr);
+        std::printf("destroy-child failure formatting pinned\n");
+    }
+
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_1;
@@ -347,20 +363,6 @@ int main() {
         REQUIRE(SUCCEEDED(sc1->Present(0, 0)));
     } else {
         REQUIRE(nvViaProxy);
-    }
-
-    // Scenario 4: the destroy-child failure log strings. Calls the real production helper (declared in
-    // fg_integration.h); a change to the wording there must be matched here. An invalid specifier makes
-    // swprintf_s abort the process, so this also pins format validity.
-    {
-        wchar_t msg[224]{};
-        const int n1 = edpe::formatDestroyChildFailure(msg, false, 1460, 0);   // !sent: timeout or dead window
-        REQUIRE(n1 > 0 && n1 < 224);
-        REQUIRE(std::wcsstr(msg, L"send failed (error 1460, res=0)") != nullptr);
-
-        const int n2 = edpe::formatDestroyChildFailure(msg, true, 0, 42);      // sent, res != 1: unhooked parent via DefWindowProcW
-        REQUIRE(n2 > 0 && n2 < 224);
-        REQUIRE(std::wcsstr(msg, L"send not acted on (error 0, res=42)") != nullptr);
     }
 
     REQUIRE(!fg.fgDebugView());
