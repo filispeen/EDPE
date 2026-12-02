@@ -274,8 +274,8 @@ void PerfTracker::updateCachedStats() {
                                                           ImVec4(1.0f, 0.3f, 0.3f, 1.0f);
     snprintf(cachedStats_.fpsLine, sizeof(cachedStats_.fpsLine),
         "FPS: %5.1f | 1%% Low: %5.1f FPS", cachedStats_.fps, cachedStats_.onePercentLowFps);
-    snprintf(cachedStats_.fpsNumLine, sizeof(cachedStats_.fpsNumLine), "%.1f", cachedStats_.fps);
-    snprintf(cachedStats_.lowFpsLine, sizeof(cachedStats_.lowFpsLine), "%.1f FPS", cachedStats_.onePercentLowFps);
+    snprintf(cachedStats_.fpsNumLine, sizeof(cachedStats_.fpsNumLine), "%5.1f", cachedStats_.fps);
+    snprintf(cachedStats_.lowFpsLine, sizeof(cachedStats_.lowFpsLine), "%5.1f FPS", cachedStats_.onePercentLowFps);
 
     if (cachedStats_.onePercentLowFps < 30.0f ||
         (cachedStats_.fps > 10.0f && cachedStats_.onePercentLowFps < cachedStats_.fps * 0.55f)) {
@@ -335,10 +335,10 @@ void PerfTracker::updateCachedStats() {
         } else {
             if (isInteger) {
                 snprintf(cachedStats_.fpsLimitInfoLine, sizeof(cachedStats_.fpsLimitInfoLine),
-                    "%.0f FPS (Async | Wait %4.2f ms)", flStats.targetFps, flStats.lastWaitMs);
+                    "%.0f FPS (Async | Wait %5.2f ms)", flStats.targetFps, flStats.lastWaitMs);
             } else {
                 snprintf(cachedStats_.fpsLimitInfoLine, sizeof(cachedStats_.fpsLimitInfoLine),
-                    "%.1f FPS (Async | Wait %4.2f ms)", flStats.targetFps, flStats.lastWaitMs);
+                    "%.1f FPS (Async | Wait %5.2f ms)", flStats.targetFps, flStats.lastWaitMs);
             }
         }
     } else {
@@ -392,49 +392,38 @@ void PerfTracker::updateCachedStats() {
     WideCharToMultiByte(CP_UTF8, 0, cachedStats_.gpuName.c_str(), -1, gpuNameUtf8, sizeof(gpuNameUtf8), nullptr, nullptr);
     const char* gpuDisplayName = gpuNameUtf8[0] ? gpuNameUtf8 : "Direct3D 11 Adapter";
     if (cachedStats_.gpuLoadAvailable) {
-        if (cachedStats_.gpuUsagePct >= 100) {
-            snprintf(cachedStats_.gpuLine, sizeof(cachedStats_.gpuLine), "%s (100%%)", gpuDisplayName);
-        } else if (cachedStats_.gpuUsagePct >= 10) {
-            snprintf(cachedStats_.gpuLine, sizeof(cachedStats_.gpuLine), "%s (%u%%) ", gpuDisplayName, cachedStats_.gpuUsagePct);
-        } else {
-            snprintf(cachedStats_.gpuLine, sizeof(cachedStats_.gpuLine), "%s (%u%%)  ", gpuDisplayName, cachedStats_.gpuUsagePct);
-        }
+        snprintf(cachedStats_.gpuLine, sizeof(cachedStats_.gpuLine), "%s (%3u%%)", gpuDisplayName,
+                 std::min(100u, cachedStats_.gpuUsagePct));
     } else {
-        snprintf(cachedStats_.gpuLine, sizeof(cachedStats_.gpuLine), "%s (N/A) ", gpuDisplayName);
+        snprintf(cachedStats_.gpuLine, sizeof(cachedStats_.gpuLine), "%s ( N/A)", gpuDisplayName);
     }
 
     if (cachedStats_.vramTotalBytes > 0) {
         const double usedGb = static_cast<double>(cachedStats_.vramUsedBytes) / (1024.0 * 1024.0 * 1024.0);
         const double totalGb = static_cast<double>(cachedStats_.vramTotalBytes) / (1024.0 * 1024.0 * 1024.0);
-        const unsigned pct = static_cast<unsigned>(100.0 * static_cast<double>(cachedStats_.vramUsedBytes) / static_cast<double>(cachedStats_.vramTotalBytes));
-        cachedStats_.vramUsagePct = std::min(100u, pct);
-        if (pct >= 100) {
-            snprintf(cachedStats_.vramLine, sizeof(cachedStats_.vramLine), "%.2f / %.2f GB (100%%)", usedGb, totalGb);
-        } else if (pct >= 10) {
-            snprintf(cachedStats_.vramLine, sizeof(cachedStats_.vramLine), "%.2f / %.2f GB (%u%%)", usedGb, totalGb, pct);
-        } else {
-            snprintf(cachedStats_.vramLine, sizeof(cachedStats_.vramLine), "%.2f / %.2f GB (%u%%)", usedGb, totalGb, pct);
-        }
+        const unsigned pct = std::min(100u, static_cast<unsigned>(100.0 * static_cast<double>(cachedStats_.vramUsedBytes) / static_cast<double>(cachedStats_.vramTotalBytes)));
+        cachedStats_.vramUsagePct = pct;
+        snprintf(cachedStats_.vramLine, sizeof(cachedStats_.vramLine), "%5.2f / %5.2f GB (%3u%%)", usedGb, totalGb, pct);
     } else if (cachedStats_.vramUsedBytes > 0) {
         const double usedMb = static_cast<double>(cachedStats_.vramUsedBytes) / (1024.0 * 1024.0);
         cachedStats_.vramUsagePct = 0;
-        snprintf(cachedStats_.vramLine, sizeof(cachedStats_.vramLine), "%.1f MB", usedMb);
+        snprintf(cachedStats_.vramLine, sizeof(cachedStats_.vramLine), "%6.1f MB", usedMb);
     } else {
         cachedStats_.vramUsagePct = 0;
         snprintf(cachedStats_.vramLine, sizeof(cachedStats_.vramLine), "N/A");
     }
 
     if (cachedStats_.cpuLoadAvailable) {
-        snprintf(cachedStats_.cpuLine, sizeof(cachedStats_.cpuLine), "%u%%", cachedStats_.cpuUsagePct);
+        snprintf(cachedStats_.cpuLine, sizeof(cachedStats_.cpuLine), "%3u%%", std::min(100u, cachedStats_.cpuUsagePct));
     } else {
-        snprintf(cachedStats_.cpuLine, sizeof(cachedStats_.cpuLine), "N/A");
+        snprintf(cachedStats_.cpuLine, sizeof(cachedStats_.cpuLine), " N/A");
     }
 
     if (cachedStats_.ramAvailable && cachedStats_.ramTotalBytes > 0) {
         const double usedGb = static_cast<double>(cachedStats_.ramUsedBytes) / (1024.0 * 1024.0 * 1024.0);
         const double totalGb = static_cast<double>(cachedStats_.ramTotalBytes) / (1024.0 * 1024.0 * 1024.0);
-        snprintf(cachedStats_.ramLine, sizeof(cachedStats_.ramLine), "%.1f / %.1f GB (%u%%)",
-                 usedGb, totalGb, cachedStats_.ramUsagePct);
+        snprintf(cachedStats_.ramLine, sizeof(cachedStats_.ramLine), "%4.1f / %4.1f GB (%3u%%)",
+                 usedGb, totalGb, std::min(100u, cachedStats_.ramUsagePct));
     } else {
         snprintf(cachedStats_.ramLine, sizeof(cachedStats_.ramLine), "N/A");
     }
@@ -797,44 +786,74 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
         break;
     }
 
-    static int s_lastCorner = -1;
-    static bool s_wasCustomPos = false;
-    const bool cornerChanged = (s_lastCorner != corner);
-    const bool snapToCorner = (s_wasCustomPos && cfg.perfOverlayPosX < 0.0f) || (cfg.perfOverlayPosX < 0.0f && cornerChanged);
-    s_lastCorner = corner;
-
-    if (cfg.perfOverlayPosX >= 0.0f && cfg.perfOverlayPosY >= 0.0f) {
-        ImGui::SetNextWindowPos(ImVec2(cfg.perfOverlayPosX, cfg.perfOverlayPosY), isMenuOpen ? ImGuiCond_Appearing : ImGuiCond_Always);
-        s_wasCustomPos = true;
-    } else {
-        ImGui::SetNextWindowPos(windowPos, (!isMenuOpen || snapToCorner) ? ImGuiCond_Always : ImGuiCond_Appearing, windowPivot);
-        s_wasCustomPos = false;
+    static bool s_isDraggingHud = false;
+    static ImVec2 s_dragStartWinPos{};
+    if (!isMenuOpen) {
+        s_isDraggingHud = false;
     }
 
-    static float s_maxOverlayWidth = 0.0f;
-    static float s_lastScale = -1.0f;
-    static int s_lastBackend = -1;
-    static int s_lastPreset = -1;
-    static int s_lastHudLayout = -1;
-    static uint32_t s_lastModSig = 0;
-    static bool s_lastFpsLimitActive = false;
     const int curBackend = static_cast<int>(edpe::UpscalerManager::instance().getBackend());
-    const uint32_t modSig = (style.modHeader ? 1u : 0u) | (style.modFt ? 2u : 0u) |
-                            (style.modGraph ? 4u : 0u) | (style.modSpecs ? 8u : 0u) |
-                            (style.modMeters ? 16u : 0u) | (cachedStats_.fgActive ? 32u : 0u);
-    if (std::fabs(scale - s_lastScale) > 0.01f || curBackend != s_lastBackend ||
-        cfg.uiPreset != s_lastPreset || static_cast<int>(style.hudLayout) != s_lastHudLayout ||
-        modSig != s_lastModSig || cachedStats_.fpsLimitActive != s_lastFpsLimitActive) {
-        s_maxOverlayWidth = 0.0f;
-        s_lastScale = scale;
-        s_lastBackend = curBackend;
-        s_lastPreset = cfg.uiPreset;
-        s_lastHudLayout = static_cast<int>(style.hudLayout);
-        s_lastModSig = modSig;
-        s_lastFpsLimitActive = cachedStats_.fpsLimitActive;
-    }
-    if (s_maxOverlayWidth > 0.0f && style.hudLayout != ui_theme::HudLayout::Pill && style.hudLayout != ui_theme::HudLayout::BarBottom) {
-        ImGui::SetNextWindowSizeConstraints(ImVec2(s_maxOverlayWidth, 0.0f), ImVec2(FLT_MAX, FLT_MAX));
+    auto hashCombine = [](uint64_t& h, uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    uint64_t curHudSig = 14695981039346656037ull;
+    hashCombine(curHudSig, static_cast<uint64_t>(cfg.uiPreset));
+    hashCombine(curHudSig, static_cast<uint64_t>(cfg.uiColorTheme));
+    hashCombine(curHudSig, static_cast<uint64_t>(cfg.uiColorMode));
+    hashCombine(curHudSig, cfg.uiCustomColors ? 1ull : 0ull);
+    hashCombine(curHudSig, static_cast<uint64_t>(style.hudLayout));
+    hashCombine(curHudSig, static_cast<uint64_t>(style.shape));
+    hashCombine(curHudSig, static_cast<uint64_t>(std::lround(style.radius)));
+    hashCombine(curHudSig, static_cast<uint64_t>(style.border));
+    hashCombine(curHudSig, static_cast<uint64_t>(style.font));
+    hashCombine(curHudSig, style.scanlines ? 1ull : 0ull);
+    hashCombine(curHudSig, style.frostEnabled ? 1ull : 0ull);
+    hashCombine(curHudSig, static_cast<uint64_t>(style.frostRadius));
+    hashCombine(curHudSig, style.modHeader ? 1ull : 0ull);
+    hashCombine(curHudSig, style.modFt ? 1ull : 0ull);
+    hashCombine(curHudSig, style.modGraph ? 1ull : 0ull);
+    hashCombine(curHudSig, style.modSpecs ? 1ull : 0ull);
+    hashCombine(curHudSig, style.modMeters ? 1ull : 0ull);
+    hashCombine(curHudSig, cfg.enableProfiler ? 1ull : 0ull);
+    hashCombine(curHudSig, static_cast<uint64_t>(curBackend));
+    hashCombine(curHudSig, cachedStats_.fgActive ? 1ull : 0ull);
+    hashCombine(curHudSig, cachedStats_.fpsLimitActive ? 1ull : 0ull);
+    hashCombine(curHudSig, static_cast<uint64_t>(std::lround(scale * 100.0f)));
+    hashCombine(curHudSig, static_cast<uint64_t>(std::lround(cfg.uiScale * 100.0f)));
+
+    if (override != nullptr) {
+        ImGui::SetNextWindowPos(windowPos, ImGuiCond_Always, windowPivot);
+        ImGui::SetNextWindowSize(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+    } else {
+        static bool s_hasLastSig = false;
+        static uint64_t s_lastHudSig = 0;
+        const bool hudConfigChanged = s_hasLastSig && (curHudSig != s_lastHudSig);
+        if (!s_hasLastSig || hudConfigChanged) {
+            ImGui::SetNextWindowSize(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+            s_hasLastSig = true;
+            s_lastHudSig = curHudSig;
+        }
+
+        static int s_lastCorner = -1;
+        static bool s_wasCustomPos = false;
+        const bool cornerChanged = (s_lastCorner != corner);
+        s_lastCorner = corner;
+
+        if (cfg.perfOverlayPosX < 0.0f || cfg.perfOverlayPosY < 0.0f) {
+            if (cornerChanged || s_wasCustomPos || hudConfigChanged) {
+                reanchorFrames_ = (std::max)(reanchorFrames_, 4);
+            }
+            const bool forceSnap = !isMenuOpen || (!s_isDraggingHud && reanchorFrames_ > 0);
+            if (reanchorFrames_ > 0 && !s_isDraggingHud) {
+                --reanchorFrames_;
+            }
+            ImGui::SetNextWindowPos(windowPos, forceSnap ? ImGuiCond_Always : ImGuiCond_Appearing, windowPivot);
+            s_wasCustomPos = false;
+        } else {
+            ImGui::SetNextWindowPos(ImVec2(cfg.perfOverlayPosX, cfg.perfOverlayPosY), isMenuOpen ? ImGuiCond_Appearing : ImGuiCond_Always);
+            s_wasCustomPos = true;
+        }
     }
 
     ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoDecoration |
@@ -848,24 +867,20 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
     }
 
     ImFont* chosenFont = fonts ? ui_theme::selectFont(*fonts, style.font) : nullptr;
+    ImFont* monoFont   = fonts ? ui_theme::selectFont(*fonts, ui_theme::UiFontKind::Mono) : nullptr;
     if (chosenFont) {
         ImGui::PushFont(chosenFont, 0.0f);
     }
 
     if (ImGui::Begin("##EDPE_PerfOverlay", nullptr, windowFlags)) {
-        const float curW = ImGui::GetWindowWidth();
-        if (curW > s_maxOverlayWidth && style.hudLayout != ui_theme::HudLayout::Pill && style.hudLayout != ui_theme::HudLayout::BarBottom) {
-            s_maxOverlayWidth = curW;
-        }
-
-        if (isMenuOpen) {
-            static bool s_isDraggingHud = false;
-            if ((ImGui::IsWindowHovered() || ImGui::IsWindowFocused()) && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        if (isMenuOpen && override == nullptr) {
+            if ((ImGui::IsWindowHovered() || ImGui::IsWindowFocused()) && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 s_isDraggingHud = true;
+                s_dragStartWinPos = ImGui::GetWindowPos();
             }
-            if (s_isDraggingHud && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+            if (s_isDraggingHud && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
                 const ImVec2 curPos = ImGui::GetWindowPos();
-                if (std::fabs(curPos.x - cfg.perfOverlayPosX) > 0.5f || std::fabs(curPos.y - cfg.perfOverlayPosY) > 0.5f) {
+                if (std::fabs(curPos.x - s_dragStartWinPos.x) > 2.0f || std::fabs(curPos.y - s_dragStartWinPos.y) > 2.0f) {
                     cfg.perfOverlayPosX = curPos.x;
                     cfg.perfOverlayPosY = curPos.y;
                     cfg.save();
@@ -887,27 +902,33 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
         char fpsBuf[24]{};
         char lowBuf[32]{};
         if (override) {
-            snprintf(fpsBuf, sizeof(fpsBuf), "%.1f", telemetry_.fps);
-            snprintf(lowBuf, sizeof(lowBuf), "%.1f FPS", telemetry_.fps);
+            snprintf(fpsBuf, sizeof(fpsBuf), "%5.1f", telemetry_.fps);
+            snprintf(lowBuf, sizeof(lowBuf), "%5.1f FPS", telemetry_.fps);
         } else {
             snprintf(fpsBuf, sizeof(fpsBuf), "%s", cachedStats_.fpsNumLine);
             snprintf(lowBuf, sizeof(lowBuf), "%s", cachedStats_.lowFpsLine);
         }
 
-        auto renderHeaderBlock = [&](float availWidth) {
+        auto measureMonoText = [&](const char* txt, float fontSize = 0.0f) -> ImVec2 {
+            if (monoFont) ImGui::PushFont(monoFont, fontSize);
+            else if (fontSize > 0.0f) ImGui::PushFont(nullptr, fontSize);
+            const ImVec2 sz = ImGui::CalcTextSize(txt);
+            if (monoFont || fontSize > 0.0f) ImGui::PopFont();
+            return sz;
+        };
+
+        auto renderHeaderBlock = [&](float targetW) {
             if (!style.modHeader) return;
+            const float startX = ImGui::GetCursorScreenPos().x;
             const char* titleTxt = style.uppercaseHeaders ? "EDPE PERFORMANCE HUD" : "EDPE Performance HUD";
             ImGui::TextColored(pal.textSecondary, "%s", titleTxt);
             const char* pillTxt = override ? "Capture" : (cachedStats_.statusBadge[0] ? cachedStats_.statusBadge : "Smooth");
             const ImVec2 pillTextSz = ImGui::CalcTextSize(pillTxt);
             const float pillW = pillTextSz.x + 18.0f * scale;
             const float pillH = pillTextSz.y + 4.0f * scale;
-            if (availWidth > pillW + ImGui::GetItemRectSize().x + 12.0f * scale) {
-                ImGui::SameLine();
-                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - pillW);
-            } else {
-                ImGui::SameLine(0.0f, 10.0f * scale);
-            }
+            const float pillX = (std::max)(ImGui::GetItemRectMax().x + 10.0f * scale, startX + targetW - pillW);
+            ImGui::SameLine();
+            ImGui::SetCursorScreenPos(ImVec2(pillX, ImGui::GetItemRectMin().y));
             const ImVec2 pPos = ImGui::GetCursorScreenPos();
             dl->AddRectFilled(pPos, ImVec2(pPos.x + pillW, pPos.y + pillH),
                               ImGui::ColorConvertFloat4ToU32(sevBg), pillH * 0.5f);
@@ -917,10 +938,9 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                         ImGui::ColorConvertFloat4ToU32(sevCol), pillTxt);
             ImGui::Dummy(ImVec2(pillW, pillH));
             if (style.preset != ui_theme::UiPreset::MinimalGlass) {
-                const ImVec2 winMin = ImGui::GetWindowPos();
                 const float yLine = ImGui::GetCursorScreenPos().y + 1.0f;
-                dl->AddLine(ImVec2(winMin.x + 10.0f * scale, yLine),
-                            ImVec2(winMin.x + (std::max)(availWidth, ImGui::GetWindowWidth()) - 10.0f * scale, yLine),
+                dl->AddLine(ImVec2(startX, yLine),
+                            ImVec2((std::max)(startX + targetW, pPos.x + pillW), yLine),
                             ImGui::ColorConvertFloat4ToU32(pal.borderSubtle), 1.0f);
                 ImGui::Dummy(ImVec2(0.0f, 3.0f * scale));
             }
@@ -928,14 +948,19 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
 
         auto renderKpiBlock = [&](bool compact) {
             const float baseFontSize = ImGui::GetStyle().FontSizeBase > 0.0f ? ImGui::GetStyle().FontSizeBase : 13.0f;
+            const float fpsFontSize = baseFontSize * style.hudFpsScale;
             ImGui::BeginGroup();
             const ImVec4 kpiCol = override ? pal.statusGood : sevCol;
-            ImGui::PushFont(nullptr, baseFontSize * style.hudFpsScale);
+
+            if (monoFont) ImGui::PushFont(monoFont, fpsFontSize);
+            else ImGui::PushFont(nullptr, fpsFontSize);
+            const ImVec2 slotSz = ImGui::CalcTextSize("999.9");
+            const ImVec2 fpsSz  = ImGui::CalcTextSize(fpsBuf);
             const ImVec2 fpsPos = ImGui::GetCursorScreenPos();
-            const ImVec2 fpsSz = ImGui::CalcTextSize(fpsBuf);
-            ui_theme::drawTextShadowed(dl, ImGui::GetFont(), ImGui::GetFontSize(), fpsPos,
+            const float drawX = fpsPos.x + (std::max)(0.0f, slotSz.x - fpsSz.x);
+            ui_theme::drawTextShadowed(dl, ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(drawX, fpsPos.y),
                                        ImGui::ColorConvertFloat4ToU32(kpiCol), fpsBuf, shadowTxt);
-            ImGui::Dummy(fpsSz);
+            ImGui::Dummy(ImVec2((std::max)(slotSz.x, fpsSz.x), fpsSz.y));
             ImGui::PopFont();
 
             ImGui::SameLine(0.0f, 4.0f * scale);
@@ -945,11 +970,20 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             ImGui::SameLine(0.0f, compact ? 10.0f * scale : 18.0f * scale);
             ImGui::BeginGroup();
             ImGui::TextColored(pal.textMuted, "1%% LOW");
-            ImGui::TextColored(sevCol, "%s", lowBuf);
+            if (monoFont) ImGui::PushFont(monoFont, 0.0f);
+            const ImVec2 lowSlot = ImGui::CalcTextSize("999.9 FPS");
+            const ImVec2 lowSz   = ImGui::CalcTextSize(lowBuf);
+            const ImVec2 lowPos  = ImGui::GetCursorScreenPos();
+            dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), lowPos,
+                        ImGui::ColorConvertFloat4ToU32(sevCol), lowBuf);
+            ImGui::Dummy(ImVec2((std::max)(lowSlot.x, lowSz.x), lowSz.y));
+            if (monoFont) ImGui::PopFont();
             ImGui::EndGroup();
 
             if (!override && cachedStats_.fgActive && cachedStats_.fgPresentedFpsLine[0]) {
+                if (monoFont) ImGui::PushFont(monoFont, 0.0f);
                 ImGui::TextColored(pal.accentPrimary, "%s", cachedStats_.fgPresentedFpsLine);
+                if (monoFont) ImGui::PopFont();
             }
             ImGui::EndGroup();
         };
@@ -961,15 +995,15 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             char totBuf[32]{};
             if (override) {
                 const float shownGameMs = (std::max)(0.0f, telemetry_.totalFrametimeMs - override->upscalerMs);
-                snprintf(gameBuf, sizeof(gameBuf), "%5.2f ms", shownGameMs);
-                snprintf(upBuf, sizeof(upBuf), "%5.2f ms", override->upscalerMs);
-                snprintf(totBuf, sizeof(totBuf), "%5.2f ms", telemetry_.totalFrametimeMs);
+                snprintf(gameBuf, sizeof(gameBuf), "%6.2f ms", shownGameMs);
+                snprintf(upBuf, sizeof(upBuf), "%6.2f ms", override->upscalerMs);
+                snprintf(totBuf, sizeof(totBuf), "%6.2f ms", telemetry_.totalFrametimeMs);
             } else {
-                snprintf(gameBuf, sizeof(gameBuf), "%5.2f ms", cachedStats_.gameFrametimeMs);
-                snprintf(upBuf, sizeof(upBuf), "%5.2f ms",
+                snprintf(gameBuf, sizeof(gameBuf), "%6.2f ms", cachedStats_.gameFrametimeMs);
+                snprintf(upBuf, sizeof(upBuf), "%6.2f ms",
                          (UpscalerManager::instance().isReconstructionActive() && cachedStats_.upscalerFrametimeMs > 0.0f)
                              ? cachedStats_.upscalerFrametimeMs : 0.0f);
-                snprintf(totBuf, sizeof(totBuf), "%5.2f ms", cachedStats_.totalFrametimeMs);
+                snprintf(totBuf, sizeof(totBuf), "%6.2f ms", cachedStats_.totalFrametimeMs);
             }
 
             auto drawFtRow = [&](const char* lbl, const char* val, ImVec4 swatchCol, ImVec4 valCol) {
@@ -981,10 +1015,12 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                                   ImGui::ColorConvertFloat4ToU32(swatchCol), 2.0f * scale);
                 ImGui::SetCursorScreenPos(ImVec2(p.x + sw + 6.0f * scale, p.y));
                 ImGui::TextColored(pal.textSecondary, "%s", lbl);
+                if (monoFont) ImGui::PushFont(monoFont, 0.0f);
                 const float valW = ImGui::CalcTextSize(val).x;
                 ImGui::SameLine();
                 ImGui::SetCursorScreenPos(ImVec2(p.x + rowW - valW, p.y));
                 ImGui::TextColored(valCol, "%s", val);
+                if (monoFont) ImGui::PopFont();
             };
 
             ImGui::BeginGroup();
@@ -994,90 +1030,165 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             ImGui::EndGroup();
         };
 
+        const char* upStr = override
+            ? (override->backendId >= 0 ? "Comparison Capture" : "Off (Before recon)")
+            : cachedStats_.upscalerInfoLine;
+        const char* limStr = (!override && cachedStats_.fpsLimitActive) ? cachedStats_.fpsLimitInfoLine : "Off";
+
+        auto measureSpecRow = [&](const char* key, const char* val) -> float {
+            return ImGui::CalcTextSize(key).x + 12.0f * scale + measureMonoText(val).x;
+        };
+
+        auto computeSingleSpecColW = [&](float minW) -> float {
+            float maxRowW = minW;
+            maxRowW = (std::max)(maxRowW, measureSpecRow("Upscaler", upStr));
+            maxRowW = (std::max)(maxRowW, measureSpecRow("GPU", cachedStats_.gpuLine));
+            maxRowW = (std::max)(maxRowW, measureSpecRow("VRAM", cachedStats_.vramLine));
+            maxRowW = (std::max)(maxRowW, measureSpecRow("VRAM", "99.99 / 99.99 GB (100%)"));
+            maxRowW = (std::max)(maxRowW, measureSpecRow("CPU", "100%"));
+            maxRowW = (std::max)(maxRowW, measureSpecRow("RAM", cachedStats_.ramLine));
+            maxRowW = (std::max)(maxRowW, measureSpecRow("RAM", "99.9 / 99.9 GB (100%)"));
+            if (cachedStats_.fgActive) {
+                maxRowW = (std::max)(maxRowW, measureSpecRow("Frame Gen", cachedStats_.fgInfoLine));
+            }
+            if (cachedStats_.fpsLimitActive && !override) {
+                maxRowW = (std::max)(maxRowW, measureSpecRow("Limit", limStr));
+                maxRowW = (std::max)(maxRowW, measureSpecRow("Limit", "60 FPS (Async | Wait 99.99 ms)"));
+            }
+            return maxRowW + 4.0f * scale;
+        };
+
+        auto computeBarSpecColWidths = [&](float& outCol0W, float& outCol1W) {
+            const float minColW = 200.0f * scale;
+            float c0 = minColW;
+            c0 = (std::max)(c0, measureSpecRow("Upscaler", upStr));
+            c0 = (std::max)(c0, measureSpecRow("VRAM", cachedStats_.vramLine));
+            c0 = (std::max)(c0, measureSpecRow("VRAM", "99.99 / 99.99 GB (100%)"));
+            c0 = (std::max)(c0, measureSpecRow("RAM", cachedStats_.ramLine));
+            c0 = (std::max)(c0, measureSpecRow("RAM", "99.9 / 99.9 GB (100%)"));
+            outCol0W = c0 + 4.0f * scale;
+
+            float c1 = minColW;
+            c1 = (std::max)(c1, measureSpecRow("GPU", cachedStats_.gpuLine));
+            c1 = (std::max)(c1, measureSpecRow("CPU", "100%"));
+            if (cachedStats_.fgActive) {
+                c1 = (std::max)(c1, measureSpecRow("FG", cachedStats_.fgInfoLine));
+            } else {
+                c1 = (std::max)(c1, measureSpecRow("Limit", limStr));
+                if (cachedStats_.fpsLimitActive && !override) {
+                    c1 = (std::max)(c1, measureSpecRow("Limit", "60 FPS (Async | Wait 99.99 ms)"));
+                }
+            }
+            outCol1W = c1 + 4.0f * scale;
+        };
+
         auto renderSpecRowWithBar = [&](const char* key, const char* val, ImVec4 valCol,
                                         bool showBar, float frac, ImVec4 barCol, float colW) {
             const ImVec2 p = ImGui::GetCursorScreenPos();
             ImGui::TextColored(pal.textMuted, "%s", key);
+            const float labelEndX = ImGui::GetItemRectMax().x;
+            if (monoFont) ImGui::PushFont(monoFont, 0.0f);
             const float vw = ImGui::CalcTextSize(val).x;
             ImGui::SameLine();
-            ImGui::SetCursorScreenPos(ImVec2((std::max)(ImGui::GetCursorScreenPos().x + 8.0f * scale, p.x + colW - vw), p.y));
+            ImGui::SetCursorScreenPos(ImVec2((std::max)(labelEndX + 10.0f * scale, p.x + colW - vw), p.y));
             ImGui::TextColored(valCol, "%s", val);
+            if (monoFont) ImGui::PopFont();
             if (showBar && style.modMeters) {
-                ImGui::PushItemWidth(colW);
-                ui_theme::drawLoadBar(frac, ImGui::ColorConvertFloat4ToU32(barCol), style, scale);
-                ImGui::PopItemWidth();
+                ui_theme::drawLoadBar(frac, ImGui::ColorConvertFloat4ToU32(barCol), style, scale, colW);
             }
         };
 
-        auto renderSpecsBlock = [&](float colW, bool twoColGrid) {
+        auto renderSpecsBlock = [&](float col0W, float col1W, bool twoColGrid) {
             if (!style.modSpecs) return;
-            const char* upStr = override
-                ? (override->backendId >= 0 ? "Comparison Capture" : "Off (Before recon)")
-                : cachedStats_.upscalerInfoLine;
-            const char* limStr = (!override && cachedStats_.fpsLimitActive) ? cachedStats_.fpsLimitInfoLine : "Off";
 
             if (twoColGrid) {
-                if (ImGui::BeginTable("##HudSpecsGrid", 2, ImGuiTableFlags_None)) {
-                    ImGui::TableSetupColumn("C0", ImGuiTableColumnFlags_WidthFixed, colW);
-                    ImGui::TableSetupColumn("C1", ImGuiTableColumnFlags_WidthFixed, colW);
+                ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f * scale, 2.0f * scale));
+                if (ImGui::BeginTable("##HudSpecsGrid", 2,
+                                      ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoHostExtendX | ImGuiTableFlags_NoClip)) {
+                    ImGui::TableSetupColumn("C0", ImGuiTableColumnFlags_WidthFixed, col0W);
+                    ImGui::TableSetupColumn("C1", ImGuiTableColumnFlags_WidthFixed, col1W);
 
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
-                    renderSpecRowWithBar("Upscaler", upStr, pal.statusGood, false, 0.0f, pal.accentPrimary, colW - 8.0f * scale);
+                    renderSpecRowWithBar("Upscaler", upStr, pal.statusGood, false, 0.0f, pal.accentPrimary, col0W);
                     ImGui::TableSetColumnIndex(1);
                     renderSpecRowWithBar("GPU", cachedStats_.gpuLine, pal.textPrimary,
-                                         cachedStats_.gpuLoadAvailable, cachedStats_.gpuUsagePct / 100.0f, pal.accentPrimary, colW - 8.0f * scale);
+                                         cachedStats_.gpuLoadAvailable, cachedStats_.gpuUsagePct / 100.0f, pal.accentPrimary, col1W);
 
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
                     renderSpecRowWithBar("VRAM", cachedStats_.vramLine, pal.textPrimary,
-                                         cachedStats_.vramTotalBytes > 0, cachedStats_.vramUsagePct / 100.0f, pal.statusGood, colW - 8.0f * scale);
+                                         cachedStats_.vramTotalBytes > 0, cachedStats_.vramUsagePct / 100.0f, pal.statusGood, col0W);
                     ImGui::TableSetColumnIndex(1);
                     renderSpecRowWithBar("CPU", cachedStats_.cpuLine, pal.textPrimary,
-                                         cachedStats_.cpuLoadAvailable, cachedStats_.cpuUsagePct / 100.0f, pal.accentPrimary, colW - 8.0f * scale);
+                                         cachedStats_.cpuLoadAvailable, cachedStats_.cpuUsagePct / 100.0f, pal.accentPrimary, col1W);
 
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
                     renderSpecRowWithBar("RAM", cachedStats_.ramLine, pal.textPrimary,
-                                         cachedStats_.ramAvailable, cachedStats_.ramUsagePct / 100.0f, pal.accentPrimary, colW - 8.0f * scale);
+                                         cachedStats_.ramAvailable, cachedStats_.ramUsagePct / 100.0f, pal.accentPrimary, col0W);
                     ImGui::TableSetColumnIndex(1);
                     if (cachedStats_.fgActive) {
-                        renderSpecRowWithBar("FG", cachedStats_.fgInfoLine, pal.accentPrimary, false, 0.0f, pal.accentPrimary, colW - 8.0f * scale);
+                        renderSpecRowWithBar("FG", cachedStats_.fgInfoLine, pal.accentPrimary, false, 0.0f, pal.accentPrimary, col1W);
                     } else {
-                        renderSpecRowWithBar("Limit", limStr, pal.textPrimary, false, 0.0f, pal.accentPrimary, colW - 8.0f * scale);
+                        renderSpecRowWithBar("Limit", limStr, pal.textPrimary, false, 0.0f, pal.accentPrimary, col1W);
                     }
                     ImGui::EndTable();
                 }
+                ImGui::PopStyleVar();
             } else {
                 ImGui::BeginGroup();
-                renderSpecRowWithBar("Upscaler", upStr, pal.statusGood, false, 0.0f, pal.accentPrimary, colW);
+                renderSpecRowWithBar("Upscaler", upStr, pal.statusGood, false, 0.0f, pal.accentPrimary, col0W);
                 renderSpecRowWithBar("GPU", cachedStats_.gpuLine, pal.textPrimary,
-                                     cachedStats_.gpuLoadAvailable, cachedStats_.gpuUsagePct / 100.0f, pal.accentPrimary, colW);
+                                     cachedStats_.gpuLoadAvailable, cachedStats_.gpuUsagePct / 100.0f, pal.accentPrimary, col0W);
                 renderSpecRowWithBar("VRAM", cachedStats_.vramLine, pal.textPrimary,
-                                     cachedStats_.vramTotalBytes > 0, cachedStats_.vramUsagePct / 100.0f, pal.statusGood, colW);
+                                     cachedStats_.vramTotalBytes > 0, cachedStats_.vramUsagePct / 100.0f, pal.statusGood, col0W);
                 renderSpecRowWithBar("CPU", cachedStats_.cpuLine, pal.textPrimary,
-                                     cachedStats_.cpuLoadAvailable, cachedStats_.cpuUsagePct / 100.0f, pal.accentPrimary, colW);
+                                     cachedStats_.cpuLoadAvailable, cachedStats_.cpuUsagePct / 100.0f, pal.accentPrimary, col0W);
                 renderSpecRowWithBar("RAM", cachedStats_.ramLine, pal.textPrimary,
-                                     cachedStats_.ramAvailable, cachedStats_.ramUsagePct / 100.0f, pal.accentPrimary, colW);
+                                     cachedStats_.ramAvailable, cachedStats_.ramUsagePct / 100.0f, pal.accentPrimary, col0W);
                 if (cachedStats_.fgActive) {
-                    renderSpecRowWithBar("Frame Gen", cachedStats_.fgInfoLine, pal.accentPrimary, false, 0.0f, pal.accentPrimary, colW);
+                    renderSpecRowWithBar("Frame Gen", cachedStats_.fgInfoLine, pal.accentPrimary, false, 0.0f, pal.accentPrimary, col0W);
                 }
                 if (cachedStats_.fpsLimitActive && !override) {
-                    renderSpecRowWithBar("Limit", limStr, pal.textPrimary, false, 0.0f, pal.accentPrimary, colW);
+                    renderSpecRowWithBar("Limit", limStr, pal.textPrimary, false, 0.0f, pal.accentPrimary, col0W);
                 }
                 ImGui::EndGroup();
             }
         };
+
+        const float baseFontSize = ImGui::GetStyle().FontSizeBase > 0.0f ? ImGui::GetStyle().FontSizeBase : 13.0f;
+        float kpiMinW = measureMonoText("999.9", baseFontSize * style.hudFpsScale).x
+                      + 4.0f * scale
+                      + ImGui::CalcTextSize("FPS").x
+                      + 10.0f * scale
+                      + measureMonoText("999.9 FPS").x;
+        if (!override && cachedStats_.fgActive && cachedStats_.fgPresentedFpsLine[0]) {
+            kpiMinW = (std::max)(kpiMinW, measureMonoText(cachedStats_.fgPresentedFpsLine).x);
+        }
 
         const ui_theme::HudLayout layout = style.hudLayout;
         if (layout == ui_theme::HudLayout::Pill || layout == ui_theme::HudLayout::BarBottom) {
             const float ftW = 148.0f * scale;
             const float graphW = (layout == ui_theme::HudLayout::BarBottom ? 180.0f : 152.0f) * scale;
             const float graphH = (layout == ui_theme::HudLayout::BarBottom ? 52.0f : 42.0f) * scale;
-            const float specColW = (layout == ui_theme::HudLayout::BarBottom ? 210.0f : 230.0f) * scale;
+            float specCol0W = 0.0f, specCol1W = 0.0f;
+            if (layout == ui_theme::HudLayout::BarBottom) {
+                computeBarSpecColWidths(specCol0W, specCol1W);
+            } else {
+                specCol0W = computeSingleSpecColW(220.0f * scale);
+                specCol1W = specCol0W;
+            }
+            const float specsTotalW = (layout == ui_theme::HudLayout::BarBottom)
+                ? (specCol0W + specCol1W + 16.0f * scale)
+                : specCol0W;
 
             if (style.modHeader) {
-                renderHeaderBlock(340.0f * scale);
+                float hdrW = kpiMinW;
+                if (style.modFt) hdrW += 14.0f * scale + ftW;
+                if (style.modGraph) hdrW += 14.0f * scale + graphW;
+                if (style.modSpecs) hdrW += 26.0f * scale + specsTotalW;
+                renderHeaderBlock((std::max)(hdrW, 240.0f * scale));
             }
 
             renderKpiBlock(true);
@@ -1097,13 +1208,17 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                             ImVec2(divP.x, divP.y + (std::max)(graphH, 48.0f * scale)),
                             ImGui::ColorConvertFloat4ToU32(pal.borderSubtle), 1.0f);
                 ImGui::SetCursorScreenPos(ImVec2(divP.x + 12.0f * scale, divP.y));
-                renderSpecsBlock(layout == ui_theme::HudLayout::BarBottom ? specColW : 240.0f * scale,
-                                 layout == ui_theme::HudLayout::BarBottom);
+                renderSpecsBlock(specCol0W, specCol1W, layout == ui_theme::HudLayout::BarBottom);
             }
         } else if (layout == ui_theme::HudLayout::Split2Col) {
-            const float leftW = 216.0f * scale;
-            const float rightW = 236.0f * scale;
-            renderHeaderBlock(leftW + rightW + 24.0f * scale);
+            const float leftW = (std::max)(182.0f * scale, kpiMinW + 4.0f * scale);
+            const float rightW = style.modSpecs ? computeSingleSpecColW(210.0f * scale) : 0.0f;
+            const float gutterW = 20.0f * scale;
+            const float totalW = style.modSpecs ? (leftW + gutterW + rightW) : leftW;
+            renderHeaderBlock(totalW);
+
+            const bool fullWidthBottomGraph = style.modGraph && (style.modFt || !style.modSpecs);
+            const bool leftInlineGraph = style.modGraph && !fullWidthBottomGraph;
 
             ImGui::BeginGroup();
             renderKpiBlock(true);
@@ -1111,23 +1226,33 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                 ImGui::Spacing();
                 renderFrametimesBlock(leftW);
             }
-            if (style.modGraph) {
+            if (leftInlineGraph) {
                 ImGui::Spacing();
-                renderFrametimeGraph(leftW, 68.0f * scale, scale, style, override);
+                renderFrametimeGraph(leftW, 58.0f * scale, scale, style, override);
             }
             ImGui::EndGroup();
+            const ImVec2 leftMin = ImGui::GetItemRectMin();
+            const ImVec2 leftMax = ImGui::GetItemRectMax();
 
             if (style.modSpecs) {
-                ImGui::SameLine(0.0f, 12.0f * scale);
+                ImGui::SameLine(0.0f, 10.0f * scale);
                 const ImVec2 divP = ImGui::GetCursorScreenPos();
-                const float colH = ImGui::GetItemRectSize().y;
-                dl->AddLine(ImVec2(divP.x, divP.y), ImVec2(divP.x, divP.y + colH),
+                ImGui::SetCursorScreenPos(ImVec2(divP.x + 10.0f * scale, leftMin.y));
+                renderSpecsBlock(rightW, rightW, false);
+                const ImVec2 rightMax = ImGui::GetItemRectMax();
+                const float topBottomY = (std::max)(leftMax.y, rightMax.y);
+                dl->AddLine(ImVec2(divP.x, leftMin.y), ImVec2(divP.x, topBottomY),
                             ImGui::ColorConvertFloat4ToU32(pal.borderSubtle), 1.0f);
-                ImGui::SetCursorScreenPos(ImVec2(divP.x + 12.0f * scale, divP.y));
-                renderSpecsBlock(rightW, false);
+                if (fullWidthBottomGraph) {
+                    ImGui::SetCursorScreenPos(ImVec2(leftMin.x, topBottomY + ImGui::GetStyle().ItemSpacing.y));
+                    renderFrametimeGraph(totalW, 56.0f * scale, scale, style, override);
+                }
+            } else if (fullWidthBottomGraph) {
+                ImGui::Spacing();
+                renderFrametimeGraph(totalW, 56.0f * scale, scale, style, override);
             }
         } else if (layout == ui_theme::HudLayout::Micro) {
-            const float microW = 196.0f * scale;
+            const float microW = style.modSpecs ? computeSingleSpecColW(196.0f * scale) : (196.0f * scale);
             if (style.modHeader) renderHeaderBlock(microW);
             renderKpiBlock(true);
             if (style.modFt) {
@@ -1140,11 +1265,11 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             }
             if (style.modSpecs) {
                 ImGui::Spacing();
-                renderSpecsBlock(microW, false);
+                renderSpecsBlock(microW, microW, false);
             }
         } else {
-            // Vertical (full card)
-            const float cardW = 286.0f * scale;
+            // Vertical (full card) — deterministic width based on content
+            const float cardW = style.modSpecs ? computeSingleSpecColW(240.0f * scale) : (220.0f * scale);
             renderHeaderBlock(cardW);
             renderKpiBlock(false);
             if (style.modFt) {
@@ -1160,7 +1285,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                 const ImVec2 p = ImGui::GetCursorScreenPos();
                 dl->AddLine(p, ImVec2(p.x + cardW, p.y), ImGui::ColorConvertFloat4ToU32(pal.borderSubtle), 1.0f);
                 ImGui::Dummy(ImVec2(0.0f, 3.0f * scale));
-                renderSpecsBlock(cardW, false);
+                renderSpecsBlock(cardW, cardW, false);
             }
         }
 
@@ -1186,8 +1311,19 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
         ImGuiWindow* curWin = ImGui::GetCurrentWindow();
         const ImVec2 pad = ImGui::GetStyle().WindowPadding;
         const ImVec2 winMax(
-            (std::max)(winMin.x + curWin->Size.x, curWin->DC.CursorMaxPos.x + pad.x),
+            (std::max)(winMin.x + 80.0f * scale, curWin->DC.CursorMaxPos.x + pad.x),
             (std::max)(winMin.y + 24.0f * scale, curWin->DC.CursorMaxPos.y + pad.y));
+
+        if (override == nullptr) {
+            static ImVec2 s_lastRenderedSize(-1.0f, -1.0f);
+            const ImVec2 curSize(winMax.x - winMin.x, winMax.y - winMin.y);
+            if ((cfg.perfOverlayPosX < 0.0f || cfg.perfOverlayPosY < 0.0f) && !s_isDraggingHud && s_lastRenderedSize.x > 0.0f) {
+                if (std::fabs(curSize.x - s_lastRenderedSize.x) > 0.5f || std::fabs(curSize.y - s_lastRenderedSize.y) > 0.5f) {
+                    reanchorFrames_ = (std::max)(reanchorFrames_, 2);
+                }
+            }
+            s_lastRenderedSize = curSize;
+        }
 
         dl->ChannelsSetCurrent(0);
         ui_theme::drawWindowBackdropAndChrome(dl, winMin, winMax, style, scale, blurTex, ImGui::GetIO().DisplaySize);

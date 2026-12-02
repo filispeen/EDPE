@@ -68,13 +68,30 @@ void testPresetsAndContrast() {
     assert(app3.menu.font == UiFontKind::Mono);
     assert(app3.hud.topAccentBarHud && app3.hud.modMeters);
 
-    // 6. Preset 4: Sidebar Rail + Bar HUD
+    // 6. Preset 4: Sidebar Rail + Bar HUD + position/size preservation across preset switches
+    cfg.perfOverlayCorner = 3;
+    cfg.perfOverlayPosX = 123.0f;
+    cfg.perfOverlayPosY = 456.0f;
+    cfg.menuPosX = 210.0f;
+    cfg.menuPosY = 140.0f;
+    cfg.menuWidth = 580.0f;
+    cfg.menuHeight = 510.0f;
     applyPresetToConfig(cfg, 4, false);
     auto app4 = resolveAppearance(cfg);
     assert(app4.menu.preset == UiPreset::SidebarBarHud);
     assert(app4.menu.menuLayout == MenuLayout::Sidebar);
     assert(app4.hud.hudLayout == HudLayout::BarBottom);
-    assert(cfg.perfOverlayCorner == 6);
+    assert(cfg.perfOverlayCorner == 3);
+    assert(cfg.perfOverlayPosX == 123.0f && cfg.perfOverlayPosY == 456.0f);
+    assert(cfg.menuPosX == 210.0f && cfg.menuPosY == 140.0f);
+    assert(cfg.menuWidth == 580.0f && cfg.menuHeight == 510.0f);
+
+    // Preset names formatted as "<num>. <Name>"
+    assert(std::string(getPresetMeta(0).name) == "1. SiG Hybrid");
+    assert(std::string(getPresetMeta(1).name) == "2. Minimal Glass");
+    assert(std::string(getPresetMeta(2).name) == "3. Cockpit Hologram");
+    assert(std::string(getPresetMeta(3).name) == "4. Tactical RTSS");
+    assert(std::string(getPresetMeta(4).name) == "5. Sidebar Rail + Bar HUD");
 
     // 7. Frost toggle off + low-alpha text shadow
     cfg.uiFrostEnabled = false;
@@ -90,10 +107,12 @@ void testPresetsAndContrast() {
     const ImVec2 pMin(100.0f, 80.0f);
     const ImVec2 pMax(700.0f, 520.0f);
     for (int s = 0; s < static_cast<int>(CornerShape::Count); ++s) {
-        ImVec2 pts[32]{};
-        const int n = buildWindowPolygon(pMin, pMax, static_cast<CornerShape>(s), 14.0f, 14.0f, pts, 32);
+        ImVec2 pts[64]{};
+        const int n = buildWindowPolygon(pMin, pMax, static_cast<CornerShape>(s), 14.0f, 14.0f, pts, 64);
         if (s == static_cast<int>(CornerShape::Chamfer) || s == static_cast<int>(CornerShape::Cyber)) {
             assert(n == 6);
+        } else if (s == static_cast<int>(CornerShape::Rounded) || s == static_cast<int>(CornerShape::Pill)) {
+            assert(n == 36);
         } else {
             assert(n >= 4);
         }
@@ -144,6 +163,7 @@ void testHeadlessThemedRender() {
 
             const ImVec2 pos = ImGui::GetWindowPos();
             const ImVec2 sz = ImGui::GetWindowSize();
+            drawNavIcon(dl, p, ImVec2(pos.x + 20.0f, pos.y + 20.0f), 13.0f, IM_COL32_WHITE);
             dl->ChannelsSetCurrent(0);
             drawWindowBackdropAndChrome(dl, pos, ImVec2(pos.x + sz.x, pos.y + sz.y), app.menu, 1.0f, 0, io.DisplaySize);
             dl->ChannelsMerge();

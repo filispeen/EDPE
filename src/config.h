@@ -255,7 +255,6 @@ public:
         uiMenuBorder = loadOptInt(L"MenuBorder", 0, 4);
         uiMenuFont = loadOptInt(L"MenuFont", 0, 3);
         uiMenuCardStyle = loadOptInt(L"MenuCardStyle", 0, 3);
-        uiMenuShadow = loadOptInt(L"MenuShadow", 0, 1);
         uiMenuScanlines = loadOptInt(L"MenuScanlines", 0, 1);
         uiMenuSwitches = loadOptInt(L"MenuSwitches", 0, 1);
 
@@ -264,7 +263,6 @@ public:
         uiHudRadius = loadOptInt(L"HudRadius", 0, 20);
         uiHudBorder = loadOptInt(L"HudBorder", 0, 4);
         uiHudFont = loadOptInt(L"HudFont", 0, 3);
-        uiHudShadow = loadOptInt(L"HudShadow", 0, 1);
         uiHudScanlines = loadOptInt(L"HudScanlines", 0, 1);
         uiHudModHeader = loadOptInt(L"HudModHeader", 0, 1);
         uiHudModFt = loadOptInt(L"HudModFt", 0, 1);
@@ -460,7 +458,6 @@ public:
         appendInt("MenuBorder", uiMenuBorder);
         appendInt("MenuFont", uiMenuFont);
         appendInt("MenuCardStyle", uiMenuCardStyle);
-        appendInt("MenuShadow", uiMenuShadow);
         appendInt("MenuScanlines", uiMenuScanlines);
         appendInt("MenuSwitches", uiMenuSwitches);
         appendInt("HudLayout", uiHudLayout);
@@ -468,7 +465,6 @@ public:
         appendInt("HudRadius", uiHudRadius);
         appendInt("HudBorder", uiHudBorder);
         appendInt("HudFont", uiHudFont);
-        appendInt("HudShadow", uiHudShadow);
         appendInt("HudScanlines", uiHudScanlines);
         appendInt("HudModHeader", uiHudModHeader);
         appendInt("HudModFt", uiHudModFt);
@@ -882,7 +878,6 @@ public:
     int uiMenuBorder = -1;       // 0=Subtle, 1=Accent, 2=Spine, 3=Dashed, 4=None
     int uiMenuFont = -1;         // 0=Sans, 1=Proggy, 2=Tactical, 3=Mono
     int uiMenuCardStyle = -1;    // 0=Elevated, 1=AccentBar, 2=Flat, 3=Wireframe
-    int uiMenuShadow = -1;       // -1/0/1
     int uiMenuScanlines = -1;    // -1/0/1
     int uiMenuSwitches = -1;     // -1/0/1
 
@@ -891,7 +886,6 @@ public:
     int uiHudRadius = -1;        // 0..20
     int uiHudBorder = -1;        // 0..4
     int uiHudFont = -1;          // 0..3
-    int uiHudShadow = -1;        // -1/0/1
     int uiHudScanlines = -1;     // -1/0/1
     int uiHudModHeader = -1;     // -1/0/1
     int uiHudModFt = -1;         // -1/0/1

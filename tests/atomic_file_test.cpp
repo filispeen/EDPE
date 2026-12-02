@@ -211,7 +211,6 @@ int main() {
         saved.uiMenuBorder = 3;
         saved.uiMenuFont = 2;
         saved.uiMenuCardStyle = 1;
-        saved.uiMenuShadow = 0;
         saved.uiMenuScanlines = 1;
         saved.uiMenuSwitches = 1;
         saved.uiHudLayout = 2;
@@ -219,7 +218,6 @@ int main() {
         saved.uiHudRadius = 6;
         saved.uiHudBorder = 2;
         saved.uiHudFont = 3;
-        saved.uiHudShadow = 0;
         saved.uiHudScanlines = 1;
         saved.uiHudModHeader = 0;
         saved.uiHudModFt = 1;
@@ -267,13 +265,13 @@ int main() {
             loaded.uiMenuRightSide != saved.uiMenuRightSide || loaded.uiMenuShape != saved.uiMenuShape ||
             loaded.uiMenuRadius != saved.uiMenuRadius || loaded.uiMenuBorder != saved.uiMenuBorder ||
             loaded.uiMenuFont != saved.uiMenuFont || loaded.uiMenuCardStyle != saved.uiMenuCardStyle ||
-            loaded.uiMenuShadow != saved.uiMenuShadow || loaded.uiMenuScanlines != saved.uiMenuScanlines ||
+            loaded.uiMenuScanlines != saved.uiMenuScanlines ||
             loaded.uiMenuSwitches != saved.uiMenuSwitches) {
             return fail(70, "uiMenu builder override mismatch");
         }
         if (loaded.uiHudLayout != saved.uiHudLayout || loaded.uiHudShape != saved.uiHudShape ||
             loaded.uiHudRadius != saved.uiHudRadius || loaded.uiHudBorder != saved.uiHudBorder ||
-            loaded.uiHudFont != saved.uiHudFont || loaded.uiHudShadow != saved.uiHudShadow ||
+            loaded.uiHudFont != saved.uiHudFont ||
             loaded.uiHudScanlines != saved.uiHudScanlines || loaded.uiHudModHeader != saved.uiHudModHeader ||
             loaded.uiHudModFt != saved.uiHudModFt || loaded.uiHudModGraph != saved.uiHudModGraph ||
             loaded.uiHudModSpecs != saved.uiHudModSpecs || loaded.uiHudModMeters != saved.uiHudModMeters) {

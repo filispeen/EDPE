@@ -1812,11 +1812,6 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             ImGui::SetNextWindowSize(ImVec2(winW, winH), ImGuiCond_Always);
             s_reset_menu_layout = false;
         } else {
-            static int s_lastLayoutSig = -1;
-            const int layoutSig = (cfg.uiPreset * 100) + static_cast<int>(mStyle.menuLayout) * 10 + (mStyle.menuFixed ? 1 : 0);
-            const ImGuiCond sizeCond = (layoutSig != s_lastLayoutSig) ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
-            s_lastLayoutSig = layoutSig;
-
             if (cfg.menuPosX >= 0.0f && cfg.menuPosY >= 0.0f) {
                 float posX = (std::clamp)(cfg.menuPosX, 0.0f, (std::max)(0.0f, dispW - 60.0f));
                 float posY = (std::clamp)(cfg.menuPosY, 0.0f, (std::max)(0.0f, dispH - 40.0f));
@@ -1827,7 +1822,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 const float defY = (mStyle.menuLayout == MenuLayout::BottomDeck) ? (std::max)(18.0f, dispH - winH - 18.0f) : 18.0f;
                 ImGui::SetNextWindowPos(ImVec2(defX, defY), ImGuiCond_FirstUseEver);
             }
-            ImGui::SetNextWindowSize(ImVec2(winW, winH), sizeCond);
+            const float initW = (cfg.menuWidth >= 300.0f) ? (std::min)(cfg.menuWidth, dispW - 18.0f) : winW;
+            const float initH = (cfg.menuHeight >= 180.0f) ? (std::min)(cfg.menuHeight, dispH - 18.0f) : winH;
+            ImGui::SetNextWindowSize(ImVec2(initW, initH), ImGuiCond_FirstUseEver);
         }
 
         ImFont* menuFont = selectFont(ui.fonts, mStyle.font);
@@ -1914,13 +1911,13 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             }
 
             // Tab definitions (Tuning strictly omitted when !cfg.devMode)
-            struct TabItem { int id; const char* icon; const char* label; };
+            struct TabItem { int id; const char* label; };
             static constexpr TabItem kTabsAll[5] = {
-                { 0, "[U]", "Upscaling & FPS" },
-                { 1, "[H]", "HUD & Visuals" },
-                { 2, "[A]", "Appearance" },
-                { 3, "[T]", "Tuning" },
-                { 4, "[D]", "Debug" },
+                { 0, "Upscaling & FPS" },
+                { 1, "HUD & Visuals" },
+                { 2, "Appearance" },
+                { 3, "Tuning" },
+                { 4, "Debug" },
             };
             TabItem visibleTabs[5]{};
             int tabCount = 0;
@@ -1928,6 +1925,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 if (kTabsAll[i].id == 3 && !cfg.devMode) continue;
                 visibleTabs[tabCount++] = kTabsAll[i];
             }
+
+            const float iconSz = 13.0f * uiScale;
+            const float padL = 10.0f * uiScale;
+            const float iconGap = 8.0f * uiScale;
+            const float padR = 14.0f * uiScale;
 
             auto renderNavTabs = [&](bool vertical, float navW) {
                 if (vertical) {
@@ -1943,20 +1945,27 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pal.surfaceHover);
                             ImGui::PushStyleColor(ImGuiCol_Text, pal.textSecondary);
                         }
-                        char btnTxt[64]{};
-                        std::snprintf(btnTxt, sizeof(btnTxt), "%s  %s", visibleTabs[i].icon, visibleTabs[i].label);
-                        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
-                        if (ImGui::Button(btnTxt, ImVec2(navW - 6.0f * uiScale, 30.0f * uiScale))) {
+                        char btnId[32]{};
+                        std::snprintf(btnId, sizeof(btnId), "##nav_tab_%d", visibleTabs[i].id);
+                        if (ImGui::Button(btnId, ImVec2(navW - 6.0f * uiScale, 30.0f * uiScale))) {
                             ui.active_tab = visibleTabs[i].id;
                         }
-                        ImGui::PopStyleVar();
+                        const ImVec2 rMin = ImGui::GetItemRectMin();
+                        const ImVec2 rMax = ImGui::GetItemRectMax();
+                        ImDrawList* navDl = ImGui::GetWindowDrawList();
+                        const ImU32 fgCol = ImGui::ColorConvertFloat4ToU32(sel ? pal.accentPrimary : pal.textSecondary);
                         if (sel) {
-                            const ImVec2 rMin = ImGui::GetItemRectMin();
-                            const ImVec2 rMax = ImGui::GetItemRectMax();
-                            ImGui::GetWindowDrawList()->AddRectFilled(
+                            navDl->AddRectFilled(
                                 rMin, ImVec2(rMin.x + 2.5f * uiScale, rMax.y),
                                 ImGui::ColorConvertFloat4ToU32(pal.accentPrimary));
                         }
+                        edpe::ui_theme::drawNavIcon(
+                            navDl, visibleTabs[i].id,
+                            ImVec2(rMin.x + padL + iconSz * 0.5f, (rMin.y + rMax.y) * 0.5f),
+                            iconSz, fgCol);
+                        navDl->AddText(
+                            ImVec2(rMin.x + padL + iconSz + iconGap, (rMin.y + rMax.y - ImGui::GetTextLineHeight()) * 0.5f),
+                            fgCol, visibleTabs[i].label);
                         ImGui::PopStyleColor(3);
                     }
                     ImGui::EndChild();
@@ -2030,7 +2039,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             };
 
             const float bodyH = (std::max)(100.0f, ImGui::GetContentRegionAvail().y - footerH - bottomNavH);
-            const float sidebarW = 166.0f * uiScale;
+            float maxLblW = 0.0f;
+            for (int i = 0; i < tabCount; ++i) {
+                maxLblW = (std::max)(maxLblW, ImGui::CalcTextSize(visibleTabs[i].label).x);
+            }
+            const float sidebarW = (std::max)(176.0f * uiScale, maxLblW + padL + iconSz + iconGap + padR + 8.0f * uiScale);
 
             if (isSidebar && !mStyle.menuRightSide) {
                 ImGui::BeginChild("##sidebar_wrap", ImVec2(sidebarW, bodyH), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
@@ -2581,17 +2594,16 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if ((isDrawer || ui.active_tab == 2)) {
                 if (matchesFilter("preset theme slate amber high contrast sig hybrid minimal glass cockpit rtss sidebar")) {
                     if (beginCard("card_ui_preset", "UI Preset & Color Theme", mStyle, uiScale)) {
-                        static const char* const kPresetLabels[5] = {
-                            "26/26 · SiG Hybrid (Holo Rail + Pill)",
-                            "04/26 · Minimal Glass",
-                            "03/26 · Cockpit Hologram",
-                            "05/26 · Tactical RTSS",
-                            "02/26 · Sidebar Rail + Bar HUD"
+                        const char* const kPresetLabels[5] = {
+                            getPresetMeta(0).name,
+                            getPresetMeta(1).name,
+                            getPresetMeta(2).name,
+                            getPresetMeta(3).name,
+                            getPresetMeta(4).name
                         };
                         int presetIdx = std::clamp(cfg.uiPreset, 0, 4);
                         if (ImGui::Combo("UI Preset", &presetIdx, kPresetLabels, IM_ARRAYSIZE(kPresetLabels))) {
                             applyPresetToConfig(cfg, presetIdx, false);
-                            s_reset_menu_layout = true;
                             cfg.save();
                         }
                         TextDisabledWrapped(getPresetMeta(presetIdx).description);
@@ -2613,6 +2625,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             cfg.save();
                         }
                         if (drawPosGrid(cfg, mStyle, uiScale)) {
+                            edpe::PerfTracker::instance().requestReanchor();
                             cfg.save();
                         }
                         if (cfg.perfOverlayPosX >= 0.0f || cfg.perfOverlayPosY >= 0.0f) {
@@ -2620,6 +2633,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 cfg.perfOverlayPosX = -1.0f;
                                 cfg.perfOverlayPosY = -1.0f;
                                 cfg.perfOverlayCorner = getPresetMeta(cfg.uiPreset).defaultHudCorner;
+                                edpe::PerfTracker::instance().requestReanchor();
                                 cfg.save();
                             }
                         }
@@ -2630,10 +2644,12 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         ImGui::SliderFloat("UI Scale", &cfg.uiScale, 0.50f, 2.50f, "%.2fx");
                         if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
 
-                        if (cfg.menuPosX >= 0.0f || cfg.menuPosY >= 0.0f) {
+                        if (cfg.menuPosX >= 0.0f || cfg.menuPosY >= 0.0f || cfg.menuWidth >= 300.0f || cfg.menuHeight >= 180.0f) {
                             if (ImGui::SmallButton("Reset Menu Position")) {
                                 cfg.menuPosX = -1.0f;
                                 cfg.menuPosY = -1.0f;
+                                cfg.menuWidth = -1.0f;
+                                cfg.menuHeight = -1.0f;
                                 s_reset_menu_layout = true;
                                 cfg.save();
                             }
@@ -2697,20 +2713,14 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 int hLayout = static_cast<int>(app.hud.hudLayout);
                                 if (ImGui::Combo("HUD Layout", &hLayout, kHudLayouts, IM_ARRAYSIZE(kHudLayouts))) {
                                     cfg.uiHudLayout = hLayout;
-                                    cfg.perfOverlayPosX = -1.0f;
-                                    cfg.perfOverlayPosY = -1.0f;
                                     if (hLayout == 1) {
                                         cfg.uiHudModHeader = 0; cfg.uiHudModFt = 0; cfg.uiHudModGraph = 1; cfg.uiHudModSpecs = 0;
-                                        cfg.perfOverlayCorner = 2;
                                     } else if (hLayout == 2) {
                                         cfg.uiHudModHeader = 0; cfg.uiHudModFt = 1; cfg.uiHudModGraph = 1; cfg.uiHudModSpecs = 1;
-                                        cfg.perfOverlayCorner = 6;
                                     } else if (hLayout == 4) {
                                         cfg.uiHudModHeader = 0; cfg.uiHudModFt = 1; cfg.uiHudModGraph = 1; cfg.uiHudModSpecs = 0;
-                                        cfg.perfOverlayCorner = 2;
                                     } else {
                                         cfg.uiHudModHeader = 1; cfg.uiHudModFt = 1; cfg.uiHudModGraph = 1; cfg.uiHudModSpecs = 1;
-                                        cfg.perfOverlayCorner = 2;
                                     }
                                     cfg.save();
                                 }
@@ -2774,12 +2784,6 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 }
                             }
 
-                            bool sh = srcStyle.shadow;
-                            if (toggleSwitch("Back Shadow", &sh, mStyle.useSwitches, mStyle, uiScale)) {
-                                if (editMenu) cfg.uiMenuShadow = sh ? 1 : 0;
-                                if (editHud)  cfg.uiHudShadow = sh ? 1 : 0;
-                                cfg.save();
-                            }
                             bool sc = srcStyle.scanlines;
                             if (toggleSwitch("Holo Scanlines", &sc, mStyle.useSwitches, mStyle, uiScale)) {
                                 if (editMenu) cfg.uiMenuScanlines = sc ? 1 : 0;
@@ -3408,7 +3412,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 }
             }
 
-            // Persist dragged position on mouse release
+            // Persist dragged position & resized dimensions on mouse release
             if (!mStyle.menuFixed) {
                 static bool s_is_interacting_menu = false;
                 if ((ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows) ||
@@ -3418,9 +3422,19 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 }
                 if (s_is_interacting_menu && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
                     const ImVec2 curPos = ImGui::GetWindowPos();
+                    const ImVec2 curSz = ImGui::GetWindowSize();
+                    bool changed = false;
                     if (std::fabs(curPos.x - cfg.menuPosX) > 1.0f || std::fabs(curPos.y - cfg.menuPosY) > 1.0f) {
                         cfg.menuPosX = curPos.x;
                         cfg.menuPosY = curPos.y;
+                        changed = true;
+                    }
+                    if (std::fabs(curSz.x - cfg.menuWidth) > 1.0f || std::fabs(curSz.y - cfg.menuHeight) > 1.0f) {
+                        cfg.menuWidth = curSz.x;
+                        cfg.menuHeight = curSz.y;
+                        changed = true;
+                    }
+                    if (changed) {
                         cfg.save();
                     }
                     s_is_interacting_menu = false;

@@ -99,7 +99,6 @@ struct PresetMeta {
     BorderStyle menuBorder;
     UiFontKind menuFont;
     CardStyle cardStyle;
-    bool menuShadow;
     bool menuScanlines;
     bool useSwitches;
 
@@ -108,7 +107,6 @@ struct PresetMeta {
     float hudRadius;
     BorderStyle hudBorder;
     UiFontKind hudFont;
-    bool hudShadow;
     bool hudScanlines;
     bool hudModHeader;
     bool hudModFt;
@@ -173,7 +171,6 @@ struct ResolvedSurfaceStyle {
     BorderStyle border = BorderStyle::Accent;
     UiFontKind font = UiFontKind::Tactical;
     CardStyle cardStyle = CardStyle::AccentBar;
-    bool shadow = true;
     bool scanlines = true;
     bool useSwitches = true;
     bool uppercaseHeaders = true;
@@ -227,11 +224,12 @@ ImFont* selectFont(const FontSet& fonts, UiFontKind kind);
 int buildWindowPolygon(ImVec2 pMin, ImVec2 pMax, CornerShape shape, float radius, float chamferSize,
                        ImVec2* outPts, int maxPts);
 
-// Draws window back shadow, optional textured frosted blur (strictly clipped to the convex polygon),
+// Draws optional textured frosted blur (strictly clipped to the convex polygon),
 // translucent surface fill, optional scanlines, and border / chamfer diagonal strokes.
 void drawWindowBackdropAndChrome(ImDrawList* dl, ImVec2 pMin, ImVec2 pMax,
                                  const ResolvedSurfaceStyle& style, float scale,
                                  ImTextureID blurTex, ImVec2 displaySize);
+void drawNavIcon(ImDrawList* dl, int tabId, ImVec2 center, float size, ImU32 col);
 
 // Reusable themed UI widgets
 bool toggleSwitch(const char* label, bool* v, bool useSwitch, const ResolvedSurfaceStyle& style, float scale);
@@ -243,7 +241,7 @@ void drawStatusStrip(const char* title, const char* subtitle, const char* rightM
                      ImVec4 statusCol, const ResolvedSurfaceStyle& style, float scale);
 void drawBentoTile(const char* label, const char* value, ImVec4 valueColor,
                    const ResolvedSurfaceStyle& style, float scale, float width = 0.0f);
-void drawLoadBar(float fraction01, ImU32 fillCol, const ResolvedSurfaceStyle& style, float scale);
+void drawLoadBar(float fraction01, ImU32 fillCol, const ResolvedSurfaceStyle& style, float scale, float width = 0.0f);
 bool drawPosGrid(Config& cfg, const ResolvedSurfaceStyle& style, float scale);
 bool drawAccentSwatches(const char* idPrefix, uint32_t& rgbTarget, const ResolvedSurfaceStyle& style, float scale);
 bool drawSegmented(const char* idPrefix, const char* const* labels, int count, int& selectedIdx,

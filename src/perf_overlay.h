@@ -123,6 +123,7 @@ public:
     void updateCachedStats();
     void refreshCachedStats() { updateCachedStats(); }
     void invalidateResolution() { cachedOutputWidth_ = 0; cachedOutputHeight_ = 0; }
+    void requestReanchor() { reanchorFrames_ = 4; }
 
 private:
     PerfTracker();
@@ -170,7 +171,7 @@ private:
         float totalMs = 0.0f;
     };
     static constexpr size_t kFrametimeHistorySize = 360;
-    static constexpr size_t kGraphSampleCount = 120;
+    static constexpr size_t kGraphSampleCount = 75;
     std::array<FrametimeSample, kFrametimeHistorySize> frametimeHistory_{};
     size_t historyIndex_ = 0;
     size_t historyCount_ = 0;
@@ -214,6 +215,7 @@ private:
     uint64_t prevCpuKernel_ = 0;
     uint64_t prevCpuUser_ = 0;
     bool hasPrevCpuTimes_ = false;
+    int reanchorFrames_ = 0;
 };
 
 } // namespace edpe

@@ -13,10 +13,10 @@ namespace edpe::ui_theme {
 namespace {
 
 constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
-    // 0: 26/26 — SiG Hybrid (Holo Rail + Pill)
+    // 0: 1. SiG Hybrid
     {
         UiPreset::SiGHybrid,
-        "26/26 · SiG Hybrid (Holo Rail + Pill)",
+        "1. SiG Hybrid",
         "SiG Hybrid",
         "Sidebar Rail + Cockpit Holo chamfered borders + Minimal Glass (frost toggleable) + Pill FPS HUD in ED Orange.",
         UiColorTheme::Amber,
@@ -35,7 +35,6 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         BorderStyle::Accent,
         UiFontKind::Tactical,
         CardStyle::AccentBar,
-        true,   // menuShadow
         true,   // menuScanlines
         true,   // useSwitches
 
@@ -44,7 +43,6 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         10.0f,
         BorderStyle::Accent,
         UiFontKind::Tactical,
-        true,   // hudShadow
         true,   // hudScanlines
         false,  // hudModHeader
         false,  // hudModFt
@@ -55,10 +53,10 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         true,   // defaultFrostEnabled
         20      // defaultFrostRadius
     },
-    // 1: 04/26 — Minimal Glass
+    // 1: 2. Minimal Glass
     {
         UiPreset::MinimalGlass,
-        "04/26 · Minimal Glass",
+        "2. Minimal Glass",
         "Minimal Glass",
         "Borderless frosted glass, pill-segmented tabs, hairline dividers, toggle switches & capsule HUD.",
         UiColorTheme::Slate,
@@ -77,7 +75,6 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         BorderStyle::Subtle,
         UiFontKind::Sans,
         CardStyle::Flat,
-        true,
         false,
         true,
 
@@ -86,7 +83,6 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         16.0f,
         BorderStyle::Subtle,
         UiFontKind::Sans,
-        true,
         false,
         true,
         true,
@@ -97,10 +93,10 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         true,
         22
     },
-    // 2: 03/26 — Cockpit Hologram
+    // 2: 3. Cockpit Hologram
     {
         UiPreset::CockpitHolo,
-        "03/26 · Cockpit Hologram",
+        "3. Cockpit Hologram",
         "Cockpit Holo",
         "Diegetic Elite Dangerous 45° chamfered corners, subtle scanlines, uppercase headers & load bars.",
         UiColorTheme::Slate,
@@ -120,7 +116,6 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         UiFontKind::Tactical,
         CardStyle::AccentBar,
         true,
-        true,
         false,
 
         HudLayout::Vertical,
@@ -134,15 +129,14 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         true,
         true,
         true,
-        true,
 
         true,
         14
     },
-    // 3: 05/26 — Tactical RTSS
+    // 3: 4. Tactical RTSS
     {
         UiPreset::TacticalRtss,
-        "05/26 · Tactical RTSS",
+        "4. Tactical RTSS",
         "Tactical RTSS",
         "High-density monospace telemetry layout, sharp 2px edges, taller frametime graph & bar meters.",
         UiColorTheme::Slate,
@@ -161,7 +155,6 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         BorderStyle::Subtle,
         UiFontKind::Mono,
         CardStyle::AccentBar,
-        true,
         false,
         false,
 
@@ -170,7 +163,6 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         2.0f,
         BorderStyle::Subtle,
         UiFontKind::Mono,
-        true,
         false,
         true,
         true,
@@ -181,10 +173,10 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         true,
         14
     },
-    // 4: 02/26 — Sidebar Rail + Bar HUD
+    // 4: 5. Sidebar Rail + Bar HUD
     {
         UiPreset::SidebarBarHud,
-        "02/26 · Sidebar Rail + Bar HUD",
+        "5. Sidebar Rail + Bar HUD",
         "Sidebar + Bar",
         "Wide studio window with left vertical icon rail + low horizontal bottom strip HUD.",
         UiColorTheme::Slate,
@@ -203,7 +195,6 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         BorderStyle::Subtle,
         UiFontKind::Sans,
         CardStyle::Elevated,
-        true,
         false,
         false,
 
@@ -212,7 +203,6 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         8.0f,
         BorderStyle::Subtle,
         UiFontKind::Sans,
-        true,
         false,
         false,
         true,
@@ -495,7 +485,6 @@ ResolvedAppearance resolveAppearance(const Config& cfg) {
     out.menu.cardStyle         = (cfg.uiMenuCardStyle >= 0 && cfg.uiMenuCardStyle < static_cast<int>(CardStyle::Count))
                                      ? static_cast<CardStyle>(cfg.uiMenuCardStyle)
                                      : meta.cardStyle;
-    out.menu.shadow            = resolveBool(cfg.uiMenuShadow, meta.menuShadow);
     out.menu.scanlines         = resolveBool(cfg.uiMenuScanlines, meta.menuScanlines);
     out.menu.useSwitches       = resolveBool(cfg.uiMenuSwitches, meta.useSwitches);
     out.menu.uppercaseHeaders  = meta.uppercaseHeaders || (out.menu.font == UiFontKind::Tactical);
@@ -526,7 +515,6 @@ ResolvedAppearance resolveAppearance(const Config& cfg) {
     out.hud.font               = (cfg.uiHudFont >= 0 && cfg.uiHudFont < static_cast<int>(UiFontKind::Count))
                                      ? static_cast<UiFontKind>(cfg.uiHudFont)
                                      : meta.hudFont;
-    out.hud.shadow             = resolveBool(cfg.uiHudShadow, meta.hudShadow);
     out.hud.scanlines          = resolveBool(cfg.uiHudScanlines, meta.hudScanlines);
     out.hud.uppercaseHeaders   = meta.uppercaseHeaders || (out.hud.font == UiFontKind::Tactical);
     out.hud.frostEnabled       = cfg.uiFrostEnabled;
@@ -590,7 +578,6 @@ void resetBuilderOverrides(Config& cfg) {
     cfg.uiMenuBorder    = -1;
     cfg.uiMenuFont      = -1;
     cfg.uiMenuCardStyle = -1;
-    cfg.uiMenuShadow    = -1;
     cfg.uiMenuScanlines = -1;
     cfg.uiMenuSwitches  = -1;
 
@@ -599,7 +586,6 @@ void resetBuilderOverrides(Config& cfg) {
     cfg.uiHudRadius     = -1;
     cfg.uiHudBorder     = -1;
     cfg.uiHudFont       = -1;
-    cfg.uiHudShadow     = -1;
     cfg.uiHudScanlines  = -1;
     cfg.uiHudModHeader  = -1;
     cfg.uiHudModFt      = -1;
@@ -633,11 +619,6 @@ void applyPresetToConfig(Config& cfg, int presetIdx, bool preserveCustomColors) 
         cfg.uiColorTheme = static_cast<int>(meta.defaultTheme);
         resetColorsToTheme(cfg);
     }
-    if (cfg.perfOverlayPosX < 0.0f && cfg.perfOverlayPosY < 0.0f) {
-        cfg.perfOverlayCorner = meta.defaultHudCorner;
-    }
-    cfg.menuWidth = -1.0f;
-    cfg.menuHeight = -1.0f;
 }
 
 void applyImGuiStyle(ImGuiStyle& dst, const ImGuiStyle& base, const ResolvedSurfaceStyle& surface, float scale) {
@@ -755,7 +736,7 @@ int buildWindowPolygon(ImVec2 pMin, ImVec2 pMax, CornerShape shape, float radius
     const float r = (shape == CornerShape::Sharp)
         ? (std::min)(2.0f, (std::min)(w, h) * 0.25f)
         : (std::min)(radius, (std::min)(w, h) * 0.45f);
-    if (r < 1.0f || maxPts < 16) {
+    if (r < 1.0f || maxPts < 36) {
         outPts[0] = ImVec2(pMin.x, pMin.y);
         outPts[1] = ImVec2(pMax.x, pMin.y);
         outPts[2] = ImVec2(pMax.x, pMax.y);
@@ -763,7 +744,7 @@ int buildWindowPolygon(ImVec2 pMin, ImVec2 pMax, CornerShape shape, float radius
         return 4;
     }
 
-    constexpr int kArcSegs = 4;
+    constexpr int kArcSegs = 8;
     int idx = 0;
     constexpr float kPi = 3.14159265f;
     struct CornerArc { ImVec2 center; float a0; float a1; };
@@ -792,30 +773,12 @@ void drawWindowBackdropAndChrome(ImDrawList* dl, ImVec2 pMin, ImVec2 pMax,
     const float h = pMax.y - pMin.y;
     if (w < 4.0f || h < 4.0f) return;
 
-    ImVec2 pts[32]{};
+    ImVec2 pts[64]{};
     const int n = buildWindowPolygon(pMin, pMax, style.shape, style.radius * scale,
-                                     style.chamferSize * scale, pts, 32);
+                                     style.chamferSize * scale, pts, 64);
     if (n < 3) return;
 
-    // 1. Optional soft drop shadow
-    if (style.shadow) {
-        ImVec2 shPts[32]{};
-        for (int pass = 0; pass < 2; ++pass) {
-            const float spread = (pass == 0) ? 10.0f * scale : 4.0f * scale;
-            const float offY   = (pass == 0) ? 7.0f * scale : 3.0f * scale;
-            const int sn = buildWindowPolygon(
-                ImVec2(pMin.x - spread * 0.35f, pMin.y + offY - spread * 0.2f),
-                ImVec2(pMax.x + spread * 0.35f, pMax.y + offY + spread * 0.5f),
-                style.shape, style.radius * scale + spread * 0.2f, style.chamferSize * scale,
-                shPts, 32);
-            if (sn >= 3) {
-                const ImU32 shCol = (pass == 0) ? IM_COL32(0, 0, 0, 72) : IM_COL32(0, 0, 0, 110);
-                dl->AddConvexPolyFilled(shPts, sn, shCol);
-            }
-        }
-    }
-
-    // 2. Optional frosted glass blurred backdrop strictly clipped to the convex polygon
+    // 1. Optional frosted glass blurred backdrop strictly clipped to the convex polygon
     if (blurTex != 0 && style.frostEnabled && style.frostRadius > 0 &&
         displaySize.x > 1.0f && displaySize.y > 1.0f) {
         dl->PushTexture(ImTextureRef(blurTex));
@@ -922,10 +885,10 @@ bool toggleSwitch(const char* label, bool* v, bool useSwitch, const ResolvedSurf
     const ColorPalette& pal = style.palette;
     const float w = 32.0f * scale;
     const float h = 18.0f * scale;
-    const float availW = ImGui::GetContentRegionAvail().x;
+    const float innerGap = (std::max)(8.0f * scale, ImGui::GetStyle().ItemInnerSpacing.x);
     const ImVec2 labelSize = ImGui::CalcTextSize(label, nullptr, true);
 
-    const float totalW = (std::max)(availW, labelSize.x + w + 12.0f * scale);
+    const float totalW = w + (labelSize.x > 0.0f ? (innerGap + labelSize.x) : 0.0f);
     const float rowH = (std::max)(h, labelSize.y);
     const ImVec2 pos = window->DC.CursorPos;
     const ImRect totalBb(pos, ImVec2(pos.x + totalW, pos.y + rowH));
@@ -942,13 +905,7 @@ bool toggleSwitch(const char* label, bool* v, bool useSwitch, const ResolvedSurf
     }
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float textY = pos.y + (rowH - labelSize.y) * 0.5f;
-    const char* textEnd = ImGui::FindRenderedTextEnd(label);
-    dl->AddText(ImVec2(pos.x, textY),
-                ImGui::GetColorU32(ImGuiCol_Text),
-                label, textEnd);
-
-    const ImVec2 swMin(pos.x + totalW - w, pos.y + (rowH - h) * 0.5f);
+    const ImVec2 swMin(pos.x, pos.y + (rowH - h) * 0.5f);
     const ImVec2 swMax(swMin.x + w, swMin.y + h);
     const float r = h * 0.5f;
     const ImU32 trackCol = *v
@@ -968,6 +925,14 @@ bool toggleSwitch(const char* label, bool* v, bool useSwitch, const ResolvedSurf
         ? ImGui::GetColorU32(pal.textOnAccent)
         : ImGui::GetColorU32(pal.textSecondary);
     dl->AddCircleFilled(ImVec2(knobX, knobY), knobR, knobCol, 16);
+
+    if (labelSize.x > 0.0f) {
+        const float textY = pos.y + (rowH - labelSize.y) * 0.5f;
+        const char* textEnd = ImGui::FindRenderedTextEnd(label);
+        dl->AddText(ImVec2(swMax.x + innerGap, textY),
+                    ImGui::GetColorU32(ImGuiCol_Text),
+                    label, textEnd);
+    }
 
     return pressed;
 }
@@ -1131,9 +1096,9 @@ void drawBentoTile(const char* label, const char* value, ImVec4 valueColor,
     ImGui::PopStyleVar();
 }
 
-void drawLoadBar(float fraction01, ImU32 fillCol, const ResolvedSurfaceStyle& style, float scale) {
+void drawLoadBar(float fraction01, ImU32 fillCol, const ResolvedSurfaceStyle& style, float scale, float width) {
     const float availW = ImGui::GetContentRegionAvail().x;
-    const float barW = (availW > 20.0f) ? availW : 120.0f * scale;
+    const float barW = (width > 0.0f) ? width : ((availW > 20.0f) ? availW : 120.0f * scale);
     const float barH = (std::max)(3.0f, 4.0f * scale);
     const ImVec2 pMin = ImGui::GetCursorScreenPos();
     const ImVec2 pMax(pMin.x + barW, pMin.y + barH);
@@ -1309,6 +1274,77 @@ bool drawSegmented(const char* idPrefix, const char* const* labels, int count, i
     ImGui::PopStyleVar();
     ImGui::PopID();
     return changed;
+}
+
+void drawNavIcon(ImDrawList* dl, int tabId, ImVec2 center, float size, ImU32 col) {
+    if (!dl || size <= 1.0f) return;
+    const float r = size * 0.5f;
+    const float thick = (std::max)(1.2f, size * 0.11f);
+    constexpr float kPi = 3.14159265f;
+
+    switch (tabId) {
+    case 0: { // Upscaling & FPS: diamond-in-diamond
+        const ImVec2 outer[4] = {
+            ImVec2(center.x,     center.y - r),
+            ImVec2(center.x + r, center.y),
+            ImVec2(center.x,     center.y + r),
+            ImVec2(center.x - r, center.y),
+        };
+        dl->AddPolyline(outer, 4, col, ImDrawFlags_Closed, thick);
+        const float ir = r * 0.45f;
+        const ImVec2 inner[4] = {
+            ImVec2(center.x,      center.y - ir),
+            ImVec2(center.x + ir, center.y),
+            ImVec2(center.x,      center.y + ir),
+            ImVec2(center.x - ir, center.y),
+        };
+        dl->AddConvexPolyFilled(inner, 4, col);
+        break;
+    }
+    case 1: { // HUD & Visuals: framed square
+        const float o = r * 0.82f;
+        const float i = r * 0.38f;
+        dl->AddRect(ImVec2(center.x - o, center.y - o), ImVec2(center.x + o, center.y + o),
+                    col, size * 0.12f, 0, thick);
+        dl->AddRectFilled(ImVec2(center.x - i, center.y - i), ImVec2(center.x + i, center.y + i), col);
+        break;
+    }
+    case 2: { // Appearance: half-filled circle
+        const float rad = r * 0.84f;
+        dl->AddCircle(center, rad, col, 20, thick);
+        dl->PathClear();
+        dl->PathArcTo(center, rad, 0.5f * kPi, 1.5f * kPi, 12);
+        dl->PathFillConvex(col);
+        break;
+    }
+    case 3: { // Tuning: reticle
+        dl->AddCircle(center, r * 0.56f, col, 16, thick);
+        const float t0 = r * 0.32f;
+        const float t1 = r * 0.96f;
+        dl->AddLine(ImVec2(center.x, center.y - t1), ImVec2(center.x, center.y - t0), col, thick);
+        dl->AddLine(ImVec2(center.x, center.y + t0), ImVec2(center.x, center.y + t1), col, thick);
+        dl->AddLine(ImVec2(center.x - t1, center.y), ImVec2(center.x - t0, center.y), col, thick);
+        dl->AddLine(ImVec2(center.x + t0, center.y), ImVec2(center.x + t1, center.y), col, thick);
+        dl->AddCircleFilled(center, r * 0.15f, col, 8);
+        break;
+    }
+    case 4: // Debug: looped square (command glyph)
+    default: {
+        const float d = r * 0.54f;
+        const float lr = r * 0.28f;
+        dl->AddCircle(ImVec2(center.x - d, center.y - d), lr, col, 12, thick);
+        dl->AddCircle(ImVec2(center.x + d, center.y - d), lr, col, 12, thick);
+        dl->AddCircle(ImVec2(center.x - d, center.y + d), lr, col, 12, thick);
+        dl->AddCircle(ImVec2(center.x + d, center.y + d), lr, col, 12, thick);
+        const float inner = d - lr;
+        const float span = d + lr;
+        dl->AddLine(ImVec2(center.x - inner, center.y - span), ImVec2(center.x - inner, center.y + span), col, thick);
+        dl->AddLine(ImVec2(center.x + inner, center.y - span), ImVec2(center.x + inner, center.y + span), col, thick);
+        dl->AddLine(ImVec2(center.x - span, center.y - inner), ImVec2(center.x + span, center.y - inner), col, thick);
+        dl->AddLine(ImVec2(center.x - span, center.y + inner), ImVec2(center.x + span, center.y + inner), col, thick);
+        break;
+    }
+    }
 }
 
 void drawTextShadowed(ImDrawList* dl, ImFont* font, float fontSize, ImVec2 pos, ImU32 col,
