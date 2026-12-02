@@ -1173,6 +1173,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
         auto renderSpecRowWithBar = [&](const char* key, const char* val, ImVec4 valCol,
                                         bool showBar, float frac, ImVec4 barCol, float colW) {
             const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float lineH = ImGui::GetTextLineHeight();
             drawShadowedColored(pal.textMuted, key);
             const float labelEndX = ImGui::GetItemRectMax().x;
             if (monoFont) ImGui::PushFont(monoFont, 0.0f);
@@ -1182,9 +1183,8 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             drawShadowedColored(valCol, val);
             if (monoFont) ImGui::PopFont();
             if (showBar && style.modMeters) {
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 2.0f * scale);
+                ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + lineH + 1.0f * scale));
                 ui_theme::drawLoadBar(frac, ImGui::ColorConvertFloat4ToU32(barCol), style, scale, colW);
-                ImGui::Dummy(ImVec2(0.0f, 3.0f * scale));
             }
         };
 
@@ -1195,13 +1195,14 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             snprintf(compactGpuBuf, sizeof(compactGpuBuf), "N/A");
         }
 
+        const float specsCellPadY = (style.modMeters ? 1.5f : 2.0f) * scale;
         auto renderSpecsBlock = [&](float col0W, float col1W, bool twoColGrid, bool compactGpu = false) {
             if (!style.modSpecs) return;
             const ImVec4 upCol = upActive ? pal.statusGood : pal.textSecondary;
             const char* gpuDisplay = compactGpu ? compactGpuBuf : cachedStats_.gpuLine;
 
             if (twoColGrid) {
-                ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f * scale, 2.0f * scale));
+                ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f * scale, specsCellPadY));
                 if (ImGui::BeginTable("##HudSpecsGrid", 2,
                                       ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoHostExtendX | ImGuiTableFlags_NoClip)) {
                     ImGui::TableSetupColumn("C0", ImGuiTableColumnFlags_WidthFixed, col0W);
@@ -1282,9 +1283,17 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             const bool isBarBottom = (layout == ui_theme::HudLayout::BarBottom);
             float ftW = 148.0f * scale;
             float graphW = (isBarBottom ? 180.0f : 152.0f) * scale;
-            const float graphH = isBarBottom
-                ? ((style.modMeters && style.modSpecs) ? 72.0f : 52.0f) * scale
-                : 42.0f * scale;
+            const float lineH = ImGui::GetTextLineHeight();
+            const float itemSpY = ImGui::GetStyle().ItemSpacing.y;
+            const float barH = (std::max)(2.5f, 3.0f * scale);
+            const float kpiEstH = (std::max)(baseFontSize * style.hudFpsScale, 2.0f * lineH + itemSpY)
+                                + ((!override && cachedStats_.fgActive && cachedStats_.fgPresentedFpsLine[0]) ? (lineH + itemSpY) : 0.0f);
+            const float ftEstH = style.modFt ? (3.0f * lineH + 2.0f * itemSpY) : 0.0f;
+            const float specsEstH = style.modSpecs
+                ? (isBarBottom ? (3.0f * (lineH + (style.modMeters ? (1.0f * scale + barH) : 0.0f) + 2.0f * specsCellPadY)) : 0.0f)
+                : 0.0f;
+            const float barTargetH = (std::max)({ (style.modGraph || style.modSpecs) ? 48.0f * scale : 0.0f, kpiEstH, ftEstH, specsEstH });
+            const float graphH = isBarBottom ? barTargetH : 42.0f * scale;
             float specCol0W = 0.0f, specCol1W = 0.0f;
             bool compactGpu = false;
             if (isBarBottom) {
@@ -1334,30 +1343,42 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                 renderHeaderBlock((std::max)(hdrW, 240.0f * scale));
             }
 
-            const float rowStartY = ImGui::GetCursorScreenPos().y;
-            float leftBlocksMaxY = rowStartY;
+            const float targetH = isBarBottom
+                ? barTargetH
+                : (style.modSpecs ? 0.0f : (std::max)({ style.modGraph ? graphH : 0.0f, kpiEstH, ftEstH }));
+            const float kpiOffsetY = (targetH > kpiEstH) ? (targetH - kpiEstH) * 0.5f : 0.0f;
+            const float ftOffsetY = (targetH > ftEstH) ? (targetH - ftEstH) * 0.5f : 0.0f;
+            const float specsOffsetY = (isBarBottom && specsEstH < barTargetH) ? (barTargetH - specsEstH) * 0.5f : 0.0f;
+
+            const ImVec2 rowStartPos = ImGui::GetCursorScreenPos();
+            float curX = rowStartPos.x;
+            float leftBlocksMaxY = rowStartPos.y;
+
+            ImGui::SetCursorScreenPos(ImVec2(curX, rowStartPos.y + kpiOffsetY));
             renderKpiBlock(true);
+            curX = ImGui::GetItemRectMax().x + 14.0f * scale;
             leftBlocksMaxY = (std::max)(leftBlocksMaxY, ImGui::GetItemRectMax().y);
 
             if (style.modFt) {
-                ImGui::SameLine(0.0f, 14.0f * scale);
+                ImGui::SetCursorScreenPos(ImVec2(curX, rowStartPos.y + ftOffsetY));
                 renderFrametimesBlock(ftW);
+                curX = ImGui::GetItemRectMax().x + 14.0f * scale;
                 leftBlocksMaxY = (std::max)(leftBlocksMaxY, ImGui::GetItemRectMax().y);
             }
             if (style.modGraph) {
-                ImGui::SameLine(0.0f, 14.0f * scale);
+                ImGui::SetCursorScreenPos(ImVec2(curX, rowStartPos.y));
                 renderFrametimeGraph(graphW, graphH, scale, style, override);
+                curX = ImGui::GetItemRectMax().x + 14.0f * scale;
                 leftBlocksMaxY = (std::max)(leftBlocksMaxY, ImGui::GetItemRectMax().y);
             }
             if (style.modSpecs) {
-                ImGui::SameLine(0.0f, 14.0f * scale);
-                const ImVec2 divP = ImGui::GetCursorScreenPos();
-                ImGui::SetCursorScreenPos(ImVec2(divP.x + 12.0f * scale, divP.y));
+                const float divX = curX;
+                ImGui::SetCursorScreenPos(ImVec2(divX + 12.0f * scale, rowStartPos.y + specsOffsetY));
                 renderSpecsBlock(specCol0W, specCol1W, isBarBottom, compactGpu);
                 const float specsMaxY = ImGui::GetItemRectMax().y;
                 const float divBottomY = (std::max)(leftBlocksMaxY, specsMaxY);
-                dl->AddLine(ImVec2(divP.x, rowStartY),
-                            ImVec2(divP.x, divBottomY),
+                dl->AddLine(ImVec2(divX, rowStartPos.y),
+                            ImVec2(divX, divBottomY),
                             ImGui::ColorConvertFloat4ToU32(pal.borderSubtle), 1.0f);
             }
         } else if (layout == ui_theme::HudLayout::Split2Col) {

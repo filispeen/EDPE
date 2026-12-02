@@ -1048,6 +1048,10 @@ bool themedSliderScalar(const char* label, ImGuiDataType dataType, T* v, T vMin,
     ImGuiWindow* window = ImGui::GetCurrentWindow();
     if (window->SkipItems) return false;
 
+    ImGuiContext& g = *GImGui;
+    const ImGuiStyle& imStyle = g.Style;
+    const ImGuiID id = window->GetID(label);
+
     const char* effectiveFmt = (format && format[0]) ? format : (dataType == ImGuiDataType_Float ? "%.3f" : "%d");
     char valBuf[64]{};
     char minBuf[64]{};
@@ -1065,50 +1069,96 @@ bool themedSliderScalar(const char* label, ImGuiDataType dataType, T* v, T vMin,
     const ImVec2 labelSize = (labelEnd > label) ? ImGui::CalcTextSize(label, labelEnd) : ImVec2(0.0f, 0.0f);
     const float targetItemW = ImGui::CalcItemWidth();
     const float trackW = (std::max)(72.0f * scale, targetItemW - valSlotW - gap);
+    const float frameH = ImGui::GetFrameHeight();
+    const float rightBlockW = valSlotW + (labelSize.x > 0.0f ? (gap + labelSize.x) : 0.0f);
 
-    ImGui::PushID(label);
-    const ImGuiID sliderId = ImGui::GetID("##sl");
-    const bool hideInnerText = !ImGui::TempInputIsActive(sliderId);
-    if (hideInnerText) {
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    const ImVec2 pos = window->DC.CursorPos;
+    const ImRect frame_bb(pos, ImVec2(pos.x + trackW, pos.y + frameH));
+    const ImRect total_bb(frame_bb.Min, ImVec2(frame_bb.Max.x + gap + rightBlockW, frame_bb.Max.y));
+
+    ImGui::ItemSize(total_bb, imStyle.FramePadding.y);
+    if (!ImGui::ItemAdd(total_bb, id, &frame_bb, ImGuiItemFlags_Inputable)) {
+        return false;
     }
-    ImGui::SetNextItemWidth(trackW);
-    const bool changed = ImGui::SliderScalar("##sl", dataType, v, &vMin, &vMax, effectiveFmt);
-    if (hideInnerText) {
-        ImGui::PopStyleColor();
-    }
 
-    ImGuiLastItemData sliderLast = GImGui->LastItemData;
-    const ImVec2 rMin = sliderLast.Rect.Min;
-    const ImVec2 rMax = sliderLast.Rect.Max;
-    const float frameH = (std::max)(1.0f, rMax.y - rMin.y);
-
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    if (hideInnerText && vMax > vMin) {
-        const float t = std::clamp(static_cast<float>(*v - vMin) / static_cast<float>(vMax - vMin), 0.0f, 1.0f);
-        const float fillEnd = rMin.x + 2.0f * scale + t * (std::max)(0.0f, (rMax.x - rMin.x) - 4.0f * scale);
-        if (fillEnd > rMin.x + 2.5f * scale) {
-            dl->AddRectFilled(
-                ImVec2(rMin.x + 2.0f * scale, rMax.y - 2.5f * scale),
-                ImVec2(fillEnd, rMax.y - 0.5f * scale),
-                ImGui::ColorConvertFloat4ToU32(style.palette.accentPrimary),
-                1.0f * scale);
+    const bool hovered = ImGui::ItemHoverable(frame_bb, id, g.LastItemData.ItemFlags);
+    bool tempInputActive = ImGui::TempInputIsActive(id);
+    if (!tempInputActive) {
+        const bool clicked = hovered && ImGui::IsMouseClicked(0, ImGuiInputFlags_None, id);
+        const bool makeActive = (clicked || g.NavActivateId == id);
+        if (makeActive && clicked) {
+            ImGui::SetKeyOwner(ImGuiKey_MouseLeft, id);
+        }
+        if (makeActive && ((clicked && g.IO.KeyCtrl) || (g.NavActivateId == id && (g.NavActivateFlags & ImGuiActivateFlags_PreferInput)))) {
+            tempInputActive = true;
+        }
+        if (makeActive) {
+            std::memcpy(&g.ActiveIdValueOnActivation, v, sizeof(T));
+        }
+        if (makeActive && !tempInputActive) {
+            ImGui::SetActiveID(id, window);
+            ImGui::SetFocusID(id, window);
+            ImGui::FocusWindow(window);
+            g.ActiveIdUsingNavDirMask |= (1 << ImGuiDir_Left) | (1 << ImGuiDir_Right);
         }
     }
 
-    const float rightBlockW = valSlotW + (labelSize.x > 0.0f ? (gap + labelSize.x) : 0.0f);
-    ImGui::SameLine(0.0f, gap);
-    const ImVec2 rightPos = ImGui::GetCursorScreenPos();
-    const float textY = rMin.y + (frameH - ImGui::GetTextLineHeight()) * 0.5f;
+    ImDrawList* dl = window->DrawList;
+    const float textY = frame_bb.Min.y + (frameH - ImGui::GetTextLineHeight()) * 0.5f;
     const ImU32 textCol = ImGui::GetColorU32(ImGuiCol_Text);
-    dl->AddText(ImVec2(rightPos.x + (std::max)(0.0f, valSlotW - valTextW), textY), textCol, valBuf);
-    if (labelSize.x > 0.0f) {
-        dl->AddText(ImVec2(rightPos.x + valSlotW + gap, textY), textCol, label, labelEnd);
+    const float rightX = frame_bb.Max.x + gap;
+
+    if (tempInputActive) {
+        if (labelSize.x > 0.0f) {
+            dl->AddText(ImVec2(rightX + valSlotW + gap, textY), textCol, label, labelEnd);
+        }
+        return ImGui::TempInputScalar(frame_bb, id, label, dataType, v, effectiveFmt, nullptr, nullptr);
     }
-    ImGui::Dummy(ImVec2(rightBlockW, frameH));
-    sliderLast.Rect.Max.x = ImGui::GetItemRectMax().x;
-    ImGui::PopID();
-    GImGui->LastItemData = sliderLast;
+
+    ImRect grab_bb;
+    const bool changed = ImGui::SliderBehavior(frame_bb, id, dataType, v, &vMin, &vMax, effectiveFmt, ImGuiSliderFlags_None, &grab_bb);
+    if (changed) {
+        ImGui::MarkItemEdited(id);
+        std::snprintf(valBuf, sizeof(valBuf), effectiveFmt, *v);
+    }
+
+    const bool isActive = (g.ActiveId == id);
+    const ImU32 frameCol = ImGui::GetColorU32(isActive ? ImGuiCol_FrameBgActive : (hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg));
+    ImGui::RenderNavCursor(frame_bb, id);
+    ImGui::RenderFrame(frame_bb.Min, frame_bb.Max, frameCol, false, imStyle.FrameRounding);
+
+    if (grab_bb.Max.x > grab_bb.Min.x) {
+        const float fillRightX = std::clamp((grab_bb.Min.x + grab_bb.Max.x) * 0.5f, frame_bb.Min.x + 1.0f, frame_bb.Max.x - 1.0f);
+        if (fillRightX > frame_bb.Min.x + 1.5f) {
+            const ColorPalette& pal = style.palette;
+            const ImVec4 fillVec(pal.accentPrimary.x, pal.accentPrimary.y, pal.accentPrimary.z,
+                                 isActive ? 0.46f : (hovered ? 0.38f : 0.32f));
+            const float innerRound = (std::max)(0.0f, imStyle.FrameRounding - 1.0f);
+            dl->AddRectFilled(
+                ImVec2(frame_bb.Min.x + 1.0f, frame_bb.Min.y + 1.0f),
+                ImVec2(fillRightX, frame_bb.Max.y - 1.0f),
+                ImGui::GetColorU32(fillVec),
+                innerRound,
+                ImDrawFlags_RoundCornersLeft);
+        }
+    }
+
+    ImGui::RenderFrameBorder(frame_bb.Min, frame_bb.Max, imStyle.FrameRounding);
+
+    if (grab_bb.Max.x > grab_bb.Min.x) {
+        dl->AddRectFilled(
+            grab_bb.Min,
+            grab_bb.Max,
+            ImGui::GetColorU32(isActive ? ImGuiCol_SliderGrabActive : ImGuiCol_SliderGrab),
+            imStyle.GrabRounding);
+    }
+
+    const float updatedValW = changed ? ImGui::CalcTextSize(valBuf).x : valTextW;
+    dl->AddText(ImVec2(rightX + (std::max)(0.0f, valSlotW - updatedValW), textY), textCol, valBuf);
+    if (labelSize.x > 0.0f) {
+        dl->AddText(ImVec2(rightX + valSlotW + gap, textY), textCol, label, labelEnd);
+    }
+
     return changed;
 }
 
@@ -1285,7 +1335,7 @@ void drawBentoTile(const char* label, const char* value, ImVec4 valueColor,
 void drawLoadBar(float fraction01, ImU32 fillCol, const ResolvedSurfaceStyle& style, float scale, float width) {
     const float availW = ImGui::GetContentRegionAvail().x;
     const float barW = (width > 0.0f) ? width : ((availW > 20.0f) ? availW : 120.0f * scale);
-    const float barH = (std::max)(3.0f, 4.0f * scale);
+    const float barH = (std::max)(2.5f, 3.0f * scale);
     const ImVec2 pMin = ImGui::GetCursorScreenPos();
     const ImVec2 pMax(pMin.x + barW, pMin.y + barH);
     ImGui::Dummy(ImVec2(barW, barH));
