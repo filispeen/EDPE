@@ -155,6 +155,10 @@ void testHeadlessThemedRender() {
             if (beginCard("c1", "Upscaler & Image Quality", app.menu, 1.0f)) {
                 bool sw = true;
                 toggleSwitch("Preserve Native UI", &sw, app.menu.useSwitches, app.menu, 1.0f);
+                float fVal = 0.50f;
+                int iVal = 14;
+                sliderFloat("Test Float", &fVal, 0.0f, 1.0f, "%.2f", app.menu, 1.0f);
+                sliderInt("Test Int", &iVal, 0, 28, "%d px", app.menu, 1.0f);
                 drawPosGrid(cfg, app.menu, 1.0f);
                 uint32_t acc = cfg.uiMenuAccentRgb;
                 drawAccentSwatches("sw", acc, app.menu, 1.0f);
@@ -270,6 +274,22 @@ void testStage1TokensAndWcag() {
         const auto appCyber = resolveAppearance(cfg);
         applyImGuiStyle(dstStyle, baseStyle, appCyber.menu, scale);
         assert(dstStyle.WindowPadding.x >= appCyber.menu.chamferSize * scale);
+    }
+
+    // 6. hasBuilderOverrides reflects preset vs customized builder overrides.
+    {
+        Config cfg{};
+        for (int p = 0; p < static_cast<int>(UiPreset::Count); ++p) {
+            applyPresetToConfig(cfg, p, false);
+            assert(!hasBuilderOverrides(cfg));
+        }
+        applyPresetToConfig(cfg, 0, false);
+        cfg.uiMenuLayout = 2;
+        assert(hasBuilderOverrides(cfg));
+        resetBuilderOverrides(cfg);
+        assert(!hasBuilderOverrides(cfg));
+        cfg.uiFrostBlurRadius = getPresetMeta(0).defaultFrostRadius + 2;
+        assert(hasBuilderOverrides(cfg));
     }
 }
 

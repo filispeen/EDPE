@@ -1976,7 +1976,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     const float gap = 4.0f * uiScale;
                     const bool pillStyle = mStyle.pillSegmentedTabs;
                     const bool mfdStyle = (mStyle.menuLayout == MenuLayout::MfdBottom);
-                    const float btnW = pillStyle
+                    const float btnW = (pillStyle || mfdStyle)
                         ? (std::max)(40.0f, (availW - gap * static_cast<float>(tabCount - 1)) / static_cast<float>(tabCount))
                         : 0.0f;
 
@@ -2016,7 +2016,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         ImGui::PopStyleVar();
                     }
                     ImGui::PopStyleVar();
-                    ImGui::Separator();
+                    if (!mfdStyle) {
+                        ImGui::Separator();
+                    }
                 }
             };
 
@@ -2044,6 +2046,14 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 std::string hay(keywords);
                 for (char& ch : hay) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
                 return hay.find(needle) != std::string::npos;
+            };
+
+            int drawerMatchedCards = 0;
+            auto drawDrawerSection = [&](const char* title, bool anyMatch) {
+                if (!isDrawer || !anyMatch) return;
+                if (drawerMatchedCards > 0) ImGui::Spacing();
+                ImGui::TextColored(pal.accentPrimary, "%s", title);
+                ImGui::Separator();
             };
 
             const float bodyH = (std::max)(100.0f, ImGui::GetContentRegionAvail().y - footerH - bottomNavH);
@@ -2080,6 +2090,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 const bool showUpCard = matchesFilter("upscaler dlss dlaa fsr taa sharpening mip native ui cockpit");
                 const bool showFgCard = matchesFilter("frame generation fg dlss-g fsr reflex mfg");
                 const bool showLimCard = matchesFilter("fps limiter cap async timer presets");
+                drawDrawerSection("UPSCALING & FPS", showUpCard || showFgCard || showLimCard);
 
                 if (!isDrawer && (showUpCard || showFgCard || showLimCard)) {
                     auto reconKindColor = [&](edpe::ReconStatusKind kind) -> ImVec4 {
@@ -2129,6 +2140,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
                 auto renderUpscalerCard = [&]() {
                     if (!showUpCard) return;
+                    if (isDrawer) ++drawerMatchedCards;
                     const char* idxPrefix = (mStyle.cardStyle == CardStyle::Wireframe) ? "01" : nullptr;
                     if (beginCard("card_upscaler", "Upscaler & Image Quality", mStyle, uiScale, nullptr, ImVec4(), idxPrefix)) {
                         TextDisabledWrapped("Upscaling quality ratios are controlled via in-game Graphics > Supersampling (< 1.0x enables upscaling, 1.0x uses Native AA).");
@@ -2223,7 +2235,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
                         if (!amd_active) ImGui::BeginDisabled();
                         float curFsrVel = upscaler.getFsrVelocityFactor();
-                        if (ImGui::SliderFloat("AMD FSR Velocity Factor", &curFsrVel, 0.0f, 1.0f, "%.2f")) {
+                        if (sliderFloat("AMD FSR Velocity Factor", &curFsrVel, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
                             upscaler.setFsrVelocityFactor(curFsrVel);
                             cfg.fsrVelocityFactor = upscaler.getFsrVelocityFactor();
                         }
@@ -2242,7 +2254,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         if (!backend_active) ImGui::BeginDisabled();
                         if (taa_active) {
                             float curRcas = cfg.taaRcasSharpness;
-                            if (ImGui::SliderFloat("Modded TAA RCAS Sharpness", &curRcas, 0.0f, 1.0f, "%.2f")) {
+                            if (sliderFloat("Modded TAA RCAS Sharpness", &curRcas, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
                                 cfg.taaRcasSharpness = std::clamp(curRcas, 0.0f, 1.0f);
                                 ContextCensusApplyTaaSettings();
                             }
@@ -2257,7 +2269,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                         } else {
                             float curSharpness = ContextCensusGetSharpness();
-                            if (ImGui::SliderFloat("Sharpening", &curSharpness, 0.0f, 1.0f, "%.2f")) {
+                            if (sliderFloat("Sharpening", &curSharpness, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
                                 ContextCensusSetSharpness(curSharpness);
                             }
                             if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
@@ -2302,7 +2314,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
                         if (!backend_active) ImGui::BeginDisabled();
                         float curMipOffset = cfg.mipLodBiasOffset;
-                        if (ImGui::SliderFloat("Texture MIP Bias Offset", &curMipOffset, -2.0f, 2.0f, "%.2f")) {
+                        if (sliderFloat("Texture MIP Bias Offset", &curMipOffset, -2.0f, 2.0f, "%.2f", mStyle, uiScale)) {
                             cfg.mipLodBiasOffset = curMipOffset;
                             ContextCensusRefreshMipLodBias();
                         }
@@ -2353,6 +2365,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
                 auto renderFgCard = [&]() {
                     if (!showFgCard) return;
+                    if (isDrawer) ++drawerMatchedCards;
                     const char* idxPrefix = (mStyle.cardStyle == CardStyle::Wireframe) ? "02" : nullptr;
                     if (beginCard("card_fg", "Frame Generation", mStyle, uiScale, nullptr, ImVec4(), idxPrefix)) {
                         auto& fgRt = edpe::FgRuntime::instance();
@@ -2395,7 +2408,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             const uint32_t maxExtra = fgTel.maxFramesToGenerate > 0 ? fgTel.maxFramesToGenerate : 1u;
                             if (maxExtra > 1) {
                                 int maxMult = static_cast<int>((std::min)(4u, 1u + maxExtra));
-                                if (ImGui::SliderInt("Frame Multiplier", &cfg.frameGenMultiplier, 2, maxMult, "%dx")) {
+                                if (sliderInt("Frame Multiplier", &cfg.frameGenMultiplier, 2, maxMult, "%dx", mStyle, uiScale)) {
                                     fgRt.applyConfig(cfg.frameGenBackend, cfg.frameGenMultiplier,
                                                      cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
                                                      cfg.frameGenReflexBoost);
@@ -2404,7 +2417,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             } else {
                                 ImGui::BeginDisabled();
                                 int twoX = 2;
-                                ImGui::SliderInt("Frame Multiplier", &twoX, 2, 2, "2x (GPU max)");
+                                sliderInt("Frame Multiplier", &twoX, 2, 2, "2x (GPU max)", mStyle, uiScale);
                                 ImGui::EndDisabled();
                             }
 
@@ -2453,6 +2466,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
                 auto renderLimiterCard = [&]() {
                     if (!showLimCard) return;
+                    if (isDrawer) ++drawerMatchedCards;
                     char limBadge[24]{};
                     if (cfg.gameFpsLimit >= edpe::FrameLimiter::kMinTargetFps) {
                         std::snprintf(limBadge, sizeof(limBadge), "%.0f FPS", cfg.gameFpsLimit);
@@ -2466,7 +2480,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         int fpsInt = (cfg.gameFpsLimit >= edpe::FrameLimiter::kMinTargetFps)
                             ? static_cast<int>(std::lround(cfg.gameFpsLimit))
                             : 0;
-                        if (ImGui::SliderInt("Game FPS Limit", &fpsInt, 0, 300, fpsInt == 0 ? "Off" : "%d FPS")) {
+                        if (sliderInt("Game FPS Limit", &fpsInt, 0, 300, fpsInt == 0 ? "Off" : "%d FPS", mStyle, uiScale)) {
                             cfg.gameFpsLimit = (fpsInt <= 0)
                                 ? 0.0f
                                 : static_cast<float>(std::clamp(fpsInt,
@@ -2479,17 +2493,29 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         ImGui::SetItemTooltip("Asynchronous CPU-side limiter after Present() using a high-resolution waitable timer with zero GPU stall. Set 0 = Off. Ctrl+Click to type 0 or 10..500 FPS. When Frame Generation is active, Presented FPS scales by the FG multiplier.");
 
                         static constexpr int kFpsPresets[] = { 0, 30, 45, 60, 72, 90, 120, 144 };
+                        const float winRight = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+                        const float framePadX = ImGui::GetStyle().FramePadding.x;
+                        const float itemGapX = ImGui::GetStyle().ItemSpacing.x;
                         for (int i = 0; i < IM_ARRAYSIZE(kFpsPresets); ++i) {
-                            if (i > 0) ImGui::SameLine();
+                            char dispBuf[16]{};
+                            char btnLabel[24]{};
+                            if (kFpsPresets[i] == 0) {
+                                std::snprintf(dispBuf, sizeof(dispBuf), "Off");
+                                std::snprintf(btnLabel, sizeof(btnLabel), "Off##FpsLim");
+                            } else {
+                                std::snprintf(dispBuf, sizeof(dispBuf), "%d", kFpsPresets[i]);
+                                std::snprintf(btnLabel, sizeof(btnLabel), "%d##FpsLim", kFpsPresets[i]);
+                            }
+                            const float nextBtnW = ImGui::CalcTextSize(dispBuf).x + framePadX * 2.0f;
+                            if (i > 0 && (ImGui::GetItemRectMax().x + itemGapX + nextBtnW) <= winRight) {
+                                ImGui::SameLine();
+                            }
                             const bool active = (fpsInt == kFpsPresets[i]);
                             if (active) {
                                 ImGui::PushStyleColor(ImGuiCol_Button, pal.accentPrimary);
                                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pal.accentHover);
                                 ImGui::PushStyleColor(ImGuiCol_Text, pal.textOnAccent);
                             }
-                            char btnLabel[24]{};
-                            if (kFpsPresets[i] == 0) std::snprintf(btnLabel, sizeof(btnLabel), "Off##FpsLim");
-                            else std::snprintf(btnLabel, sizeof(btnLabel), "%d##FpsLim", kFpsPresets[i]);
                             if (ImGui::SmallButton(btnLabel)) {
                                 cfg.gameFpsLimit = static_cast<float>(kFpsPresets[i]);
                                 limiter.configure(cfg.gameFpsLimit);
@@ -2552,16 +2578,21 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             // TAB 2: HUD & VISUALS
             // =========================================================================
             if ((isDrawer || ui.active_tab == 1)) {
-                if (matchesFilter("ingame cockpit hud tonemapping uilayer brightness contrast gamma backdrop atten")) {
+                const bool showTonemapCard = matchesFilter("ingame cockpit hud tonemapping uilayer brightness contrast gamma backdrop atten");
+                const bool showDancerCard = matchesFilter("dancer gangnam loading screen hologram spin speed");
+                drawDrawerSection("HUD & VISUALS", showTonemapCard || showDancerCard);
+
+                if (showTonemapCard) {
+                    if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_tonemap", "In-Game HUD Tonemapping (UiLayer)", mStyle, uiScale)) {
                         TextDisabledWrapped("Tunes native Elite Dangerous UI & cockpit HUD compositing when Preserve Native UI is active.");
                         auto tuning = edpe::UiLayer::instance().getTonemapTuning();
                         bool changed = false;
-                        changed |= ImGui::SliderFloat("UI Brightness", &tuning.uiBrightness, 0.50f, 1.50f, "%.2f");
-                        changed |= ImGui::SliderFloat("UI Contrast (Gamma)", &tuning.uiGamma, 0.60f, 1.60f, "%.2f");
-                        changed |= ImGui::SliderFloat("Backdrop Brightness", &tuning.bgBrightness, 0.20f, 1.50f, "%.2f");
-                        changed |= ImGui::SliderFloat("Backdrop Contrast (Gamma)", &tuning.bgGamma, 0.50f, 2.00f, "%.2f");
-                        changed |= ImGui::SliderFloat("Backdrop Atten Gamma", &tuning.bgAttenGamma, 0.10f, 3.00f, "%.2f");
+                        changed |= sliderFloat("UI Brightness", &tuning.uiBrightness, 0.50f, 1.50f, "%.2f", mStyle, uiScale);
+                        changed |= sliderFloat("UI Contrast (Gamma)", &tuning.uiGamma, 0.60f, 1.60f, "%.2f", mStyle, uiScale);
+                        changed |= sliderFloat("Backdrop Brightness", &tuning.bgBrightness, 0.20f, 1.50f, "%.2f", mStyle, uiScale);
+                        changed |= sliderFloat("Backdrop Contrast (Gamma)", &tuning.bgGamma, 0.50f, 2.00f, "%.2f", mStyle, uiScale);
+                        changed |= sliderFloat("Backdrop Atten Gamma", &tuning.bgAttenGamma, 0.10f, 3.00f, "%.2f", mStyle, uiScale);
                         if (ImGui::Button("Reset HUD Tonemap Defaults")) {
                             tuning = edpe::UiLayer::TonemapTuning{};
                             changed = true;
@@ -2573,7 +2604,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     endCard(mStyle, uiScale);
                 }
 
-                if (matchesFilter("dancer gangnam loading screen hologram spin speed")) {
+                if (showDancerCard) {
+                    if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_dancer", "Loading Screen Dancer", mStyle, uiScale)) {
                         auto& dancer = edpe::LoadingMeshReplacer::instance();
                         bool dancerEnabled = cfg.loadingScreenDancer;
@@ -2595,7 +2627,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             cfg.save();
                         }
                         float speed = cfg.loadingScreenDancerSpeed;
-                        if (ImGui::SliderFloat("Animation Speed", &speed, 0.25f, 2.50f, "%.2fx")) {
+                        if (sliderFloat("Animation Speed", &speed, 0.25f, 2.50f, "%.2fx", mStyle, uiScale)) {
                             cfg.loadingScreenDancerSpeed = speed;
                             dancer.setAnimSpeed(speed);
                         }
@@ -2612,7 +2644,15 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             // TAB 3: APPEARANCE
             // =========================================================================
             if ((isDrawer || ui.active_tab == 2)) {
-                if (matchesFilter("preset theme slate amber high contrast sig hybrid minimal glass cockpit rtss sidebar")) {
+                const bool showPresetCard   = matchesFilter("preset theme slate amber high contrast sig hybrid minimal glass cockpit rtss sidebar");
+                const bool showHudScaleCard = matchesFilter("performance hud overlay scaling position grid f7 scale");
+                const bool showBuilderCard  = matchesFilter("appearance builder layout corners radius border blur font scanlines switches hud blocks");
+                const bool showColorsCard   = matchesFilter("color accent background opacity overlay hud linked separate theme frost");
+                drawDrawerSection("APPEARANCE", showPresetCard || showHudScaleCard || showBuilderCard || showColorsCard);
+
+                auto renderPresetCard = [&]() {
+                    if (!showPresetCard) return;
+                    if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_ui_preset", "UI Preset & Color Theme", mStyle, uiScale)) {
                         const char* const kPresetLabels[5] = {
                             getPresetMeta(0).name,
@@ -2624,6 +2664,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         int presetIdx = std::clamp(cfg.uiPreset, 0, 4);
                         if (ImGui::Combo("UI Preset", &presetIdx, kPresetLabels, IM_ARRAYSIZE(kPresetLabels))) {
                             applyPresetToConfig(cfg, presetIdx, false);
+                            cfg.menuWidth = -1.0f;
+                            cfg.menuHeight = -1.0f;
+                            s_reset_menu_layout = true;
                             cfg.save();
                         }
                         TextDisabledWrapped(getPresetMeta(presetIdx).description);
@@ -2637,9 +2680,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
                     }
                     endCard(mStyle, uiScale);
-                }
+                };
 
-                if (matchesFilter("performance hud overlay scaling position grid f7 scale")) {
+                auto renderHudScaleCard = [&]() {
+                    if (!showHudScaleCard) return;
+                    if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_hud_scale", "Performance HUD & Overlay Scaling", mStyle, uiScale)) {
                         if (toggleSwitch("Show Performance HUD (F7)", &cfg.showPerfOverlay, mStyle.useSwitches, mStyle, uiScale)) {
                             cfg.save();
@@ -2658,10 +2703,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                         }
 
-                        ImGui::SliderFloat("HUD Scale", &cfg.perfOverlayScale, 0.50f, 2.50f, "%.2fx");
+                        sliderFloat("HUD Scale", &cfg.perfOverlayScale, 0.50f, 2.50f, "%.2fx", mStyle, uiScale);
                         if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
 
-                        ImGui::SliderFloat("UI Scale", &cfg.uiScale, 0.50f, 2.50f, "%.2fx");
+                        sliderFloat("UI Scale", &cfg.uiScale, 0.50f, 2.50f, "%.2fx", mStyle, uiScale);
                         if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
 
                         if (cfg.menuPosX >= 0.0f || cfg.menuPosY >= 0.0f || cfg.menuWidth >= 300.0f || cfg.menuHeight >= 180.0f) {
@@ -2676,23 +2721,35 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
                     }
                     endCard(mStyle, uiScale);
-                }
+                };
 
-                if (matchesFilter("appearance builder layout corners radius border blur font scanlines switches hud blocks")) {
-                    if (beginCard("card_builder", "UI & HUD Appearance (Builder)", mStyle, uiScale, "Custom", pal.accentPrimary)) {
+                auto renderBuilderCard = [&]() {
+                    if (!showBuilderCard) return;
+                    if (isDrawer) ++drawerMatchedCards;
+                    const bool hasOverrides = hasBuilderOverrides(cfg);
+                    if (beginCard("card_builder", "UI & HUD Appearance (Builder)", mStyle, uiScale,
+                                  hasOverrides ? "Custom" : "Preset",
+                                  hasOverrides ? pal.accentPrimary : pal.textMuted)) {
                         if (ImGui::CollapsingHeader("Customize Geometry, Layout & HUD Blocks")) {
+                            if (!hasOverrides) ImGui::BeginDisabled();
                             if (ImGui::SmallButton("Reset Builder Overrides")) {
                                 resetBuilderOverrides(cfg);
                                 cfg.uiFrostEnabled = getPresetMeta(cfg.uiPreset).defaultFrostEnabled;
                                 cfg.uiFrostBlurRadius = getPresetMeta(cfg.uiPreset).defaultFrostRadius;
                                 cfg.save();
                             }
+                            if (!hasOverrides) ImGui::EndDisabled();
 
                             static const char* const kScopeLabels[3] = { "Both Together", "F5 Menu Only", "HUD Only" };
                             drawSegmented("bp_scope", kScopeLabels, 3, ui.builder_scope, mStyle, uiScale);
 
                             const bool editMenu = (ui.builder_scope == 0 || ui.builder_scope == 1);
                             const bool editHud  = (ui.builder_scope == 0 || ui.builder_scope == 2);
+                            if (ui.builder_scope == 0 &&
+                                (app.menu.shape != app.hud.shape || app.menu.border != app.hud.border ||
+                                 app.menu.font != app.hud.font || app.menu.scanlines != app.hud.scanlines)) {
+                                ImGui::TextDisabled("Note: Menu & HUD currently differ; edits below apply to both.");
+                            }
 
                             ImGui::Spacing();
                             ImGui::TextColored(pal.textSecondary, "STRUCTURE & LAYOUT");
@@ -2759,12 +2816,18 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 cfg.save();
                             }
 
+                            const bool roundedActive = (srcStyle.shape == CornerShape::Rounded);
+                            if (!roundedActive) ImGui::BeginDisabled();
                             int rad = static_cast<int>(std::lround(srcStyle.radius));
-                            if (ImGui::SliderInt("Radius", &rad, 0, 20, "%d px")) {
+                            if (sliderInt("Radius", &rad, 0, 20, "%d px", mStyle, uiScale)) {
                                 if (editMenu) { cfg.uiMenuShape = 0; cfg.uiMenuRadius = rad; }
                                 if (editHud)  { cfg.uiHudShape = 0;  cfg.uiHudRadius = rad; }
                             }
                             if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            if (!roundedActive) ImGui::EndDisabled();
+                            if (!roundedActive && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                                ImGui::SetTooltip("Switch Corners to 'Rounded' to adjust corner radius.");
+                            }
 
                             static const char* const kBorders[] = {
                                 "Subtle Hairline", "Accent Glow", "Thick Accent Spine", "Dashed Terminal", "Borderless"
@@ -2777,7 +2840,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
 
                             int blurPx = cfg.uiFrostEnabled ? cfg.uiFrostBlurRadius : 0;
-                            if (ImGui::SliderInt("Frost Blur", &blurPx, 0, 28, "%d px")) {
+                            if (sliderInt("Frost Blur", &blurPx, 0, 28, "%d px", mStyle, uiScale)) {
                                 cfg.uiFrostBlurRadius = blurPx;
                                 cfg.uiFrostEnabled = (blurPx > 0);
                             }
@@ -2835,9 +2898,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
                     }
                     endCard(mStyle, uiScale);
-                }
+                };
 
-                if (matchesFilter("color accent background opacity overlay hud linked separate theme frost")) {
+                auto renderColorsCard = [&]() {
+                    if (!showColorsCard) return;
+                    if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_colors", "Overlay & HUD Colors", mStyle, uiScale)) {
                         if (ImGui::SmallButton("Reset Colors to Theme")) {
                             resetColorsToTheme(cfg);
@@ -2892,7 +2957,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                             if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
 
-                            if (ImGui::SliderInt("Opacity", &alphaPct, 10, 100, "%d%%")) {
+                            if (sliderInt("Opacity", &alphaPct, 10, 100, "%d%%", mStyle, uiScale)) {
                                 cfg.uiCustomColors = true;
                                 if (cfg.uiColorMode == 0) {
                                     cfg.uiHudAlpha = cfg.uiMenuAlpha;
@@ -2910,6 +2975,29 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
                     }
                     endCard(mStyle, uiScale);
+                };
+
+                if (!isDrawer && mStyle.menuLayout == MenuLayout::BottomDeck &&
+                    ImGui::BeginTable("##AppDeckCols", 3, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0); renderPresetCard(); renderHudScaleCard();
+                    ImGui::TableSetColumnIndex(1); renderBuilderCard();
+                    ImGui::TableSetColumnIndex(2); renderColorsCard();
+                    ImGui::EndTable();
+                } else if (!isDrawer && mStyle.menuLayout == MenuLayout::Bento) {
+                    if (ImGui::BeginTable("##AppBentoCols", 2, ImGuiTableFlags_SizingStretchSame)) {
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); renderPresetCard();
+                        ImGui::TableSetColumnIndex(1); renderHudScaleCard();
+                        ImGui::EndTable();
+                    }
+                    renderBuilderCard();
+                    renderColorsCard();
+                } else {
+                    renderPresetCard();
+                    renderHudScaleCard();
+                    renderBuilderCard();
+                    renderColorsCard();
                 }
             }
 
@@ -2917,19 +3005,25 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             // TAB 4: TUNING (STRICTLY DEV=1 ONLY)
             // =========================================================================
             if (cfg.devMode && (isDrawer || ui.active_tab == 3)) {
-                if (matchesFilter("taav2 tuning alpha gamma rcas aniso debug view")) {
+                const bool showTaaTuneCard = matchesFilter("taav2 tuning alpha gamma rcas aniso debug view");
+                const bool showJitterTuneCard = matchesFilter("jitter halton phase cycle route audit log");
+                const bool showMotionTuneCard = matchesFilter("motion vectors residual flow rtv3 emissive reactive scale");
+                drawDrawerSection("TUNING", showTaaTuneCard || showJitterTuneCard || showMotionTuneCard);
+
+                if (showTaaTuneCard) {
+                    if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_taav2_tune", "TAAv2 Tuning & Debug", mStyle, uiScale)) {
                         bool taaChanged = false;
                         bool taaSaveNow = false;
-                        taaChanged |= ImGui::SliderFloat("Min Alpha", &cfg.taaMinAlpha, 0.01f, 0.25f, "%.3f");
+                        taaChanged |= sliderFloat("Min Alpha", &cfg.taaMinAlpha, 0.01f, 0.25f, "%.3f", mStyle, uiScale);
                         if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
-                        taaChanged |= ImGui::SliderFloat("Max Alpha", &cfg.taaMaxAlpha, 0.05f, 0.60f, "%.2f");
+                        taaChanged |= sliderFloat("Max Alpha", &cfg.taaMaxAlpha, 0.05f, 0.60f, "%.2f", mStyle, uiScale);
                         if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
-                        taaChanged |= ImGui::SliderFloat("Base Gamma", &cfg.taaBaseGamma, 0.50f, 2.50f, "%.2f");
+                        taaChanged |= sliderFloat("Base Gamma", &cfg.taaBaseGamma, 0.50f, 2.50f, "%.2f", mStyle, uiScale);
                         if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
-                        taaChanged |= ImGui::SliderFloat("Lock Max Gamma", &cfg.taaLockMaxGamma, 1.00f, 3.50f, "%.2f");
+                        taaChanged |= sliderFloat("Lock Max Gamma", &cfg.taaLockMaxGamma, 1.00f, 3.50f, "%.2f", mStyle, uiScale);
                         if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
-                        taaChanged |= ImGui::SliderFloat("RCAS Sharpness", &cfg.taaRcasSharpness, 0.0f, 1.0f, "%.2f");
+                        taaChanged |= sliderFloat("RCAS Sharpness", &cfg.taaRcasSharpness, 0.0f, 1.0f, "%.2f", mStyle, uiScale);
                         if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
 
                         if (toggleSwitch("Force 16x Anisotropic Filtering (TAA)", &cfg.taaForceAniso16x, mStyle.useSwitches, mStyle, uiScale)) {
@@ -2968,7 +3062,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     endCard(mStyle, uiScale);
                 }
 
-                if (matchesFilter("jitter halton phase cycle route audit log")) {
+                if (showJitterTuneCard) {
+                    if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_jitter_tune", "Jitter & Telemetry Tuning", mStyle, uiScale)) {
                         bool jitter_enabled = ContextCensusGetJitterEnabled();
                         if (toggleSwitch("Enable Projection Jitter (Halton 2,3)", &jitter_enabled, mStyle.useSwitches, mStyle, uiScale)) {
@@ -3000,14 +3095,14 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
 
                         float j_scale = ContextCensusGetJitterScale();
-                        if (ImGui::SliderFloat("Jitter Scale", &j_scale, 0.0f, 2.0f, "%.2f")) {
+                        if (sliderFloat("Jitter Scale", &j_scale, 0.0f, 2.0f, "%.2f", mStyle, uiScale)) {
                             ContextCensusSetJitterScale(j_scale);
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
                         ImGui::SetItemTooltip("1.0 = standard, 0.0 = disable");
 
                         int j_phases = static_cast<int>(ContextCensusGetJitterPhaseCount());
-                        if (ImGui::SliderInt("Jitter Phase Cycle", &j_phases, 0, 128)) {
+                        if (sliderInt("Jitter Phase Cycle", &j_phases, 0, 128, "%d", mStyle, uiScale)) {
                             ContextCensusSetJitterPhaseCount(static_cast<unsigned>(j_phases));
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
@@ -3039,7 +3134,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         ImGui::SetItemTooltip("Records subpixel jitter and camera telemetry to jitter.log in the game directory.");
 
                         int jlog_interval = static_cast<int>(jlogger.getSampleInterval());
-                        if (ImGui::SliderInt("Log Every N Frames", &jlog_interval, 1, 120, "%d frames")) {
+                        if (sliderInt("Log Every N Frames", &jlog_interval, 1, 120, "%d frames", mStyle, uiScale)) {
                             const uint32_t clamped_interval = static_cast<uint32_t>(std::clamp(jlog_interval, 1, 600));
                             cfg.jitterLogInterval = clamped_interval;
                             jlogger.setSampleInterval(clamped_interval);
@@ -3062,7 +3157,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
 
                         int jlog_flush_ms = static_cast<int>(jlogger.getFlushIntervalMs());
-                        if (ImGui::SliderInt("Disk Flush Interval", &jlog_flush_ms, 250, 5000, "%d ms")) {
+                        if (sliderInt("Disk Flush Interval", &jlog_flush_ms, 250, 5000, "%d ms", mStyle, uiScale)) {
                             const uint32_t clamped_flush = static_cast<uint32_t>(std::clamp(jlog_flush_ms, 100, 10000));
                             cfg.jitterLogFlushMs = clamped_flush;
                             jlogger.setFlushIntervalMs(clamped_flush);
@@ -3079,7 +3174,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     endCard(mStyle, uiScale);
                 }
 
-                if (matchesFilter("motion vectors residual flow rtv3 emissive reactive scale")) {
+                if (showMotionTuneCard) {
+                    if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_motion_tune", "Motion Vectors Tuning", mStyle, uiScale)) {
                         bool zero_mv = ContextCensusGetZeroMotion();
                         if (toggleSwitch("Zero Motion Vectors (Force stationary 0,0)", &zero_mv, mStyle.useSwitches, mStyle, uiScale)) {
@@ -3098,7 +3194,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             cfg.save();
                         }
                         float m_scale = ContextCensusGetMotionScale();
-                        if (ImGui::SliderFloat("Motion Scale", &m_scale, 0.0f, 2.0f, "%.2f")) {
+                        if (sliderFloat("Motion Scale", &m_scale, 0.0f, 2.0f, "%.2f", mStyle, uiScale)) {
                             ContextCensusSetMotionScale(m_scale);
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
@@ -3116,7 +3212,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
                         if (!rtv3_en) ImGui::BeginDisabled();
                         float rtv3_scale = ContextCensusGetEmissiveReactiveScale();
-                        if (ImGui::SliderFloat("Emissive Reactive Strength", &rtv3_scale, 0.0f, 1.0f, "%.2f")) {
+                        if (sliderFloat("Emissive Reactive Strength", &rtv3_scale, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
                             ContextCensusSetEmissiveReactiveScale(rtv3_scale);
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
@@ -3148,7 +3244,17 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             // TAB 5: DEBUG
             // =========================================================================
             if ((isDrawer || ui.active_tab == 4)) {
-                if (matchesFilter("debug view subpixel jitter motion class fg")) {
+                auto& rdoc = edpe::RenderDocBridge::instance();
+                rdoc.refresh();
+                const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg");
+                const bool showDbgKeysCard = matchesFilter("profiler keybinds shortcuts f5 f7 f9");
+                const bool showRdocCard = (rdoc.isAvailable() || rdoc.isVulkanLayerActive() || cfg.devMode) &&
+                    matchesFilter("renderdoc capture annotations vulkan replay");
+                const bool showCapturesCard = cfg.devMode && matchesFilter("screenshot comparison capture dsv depth motion hud snapshot");
+                drawDrawerSection("DEBUG", showDbgViewCard || showDbgKeysCard || showRdocCard || showCapturesCard);
+
+                if (showDbgViewCard) {
+                    if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_dbg_view", "Debug View", mStyle, uiScale)) {
                         const auto fgTelemetry = edpe::FgRuntime::instance().telemetry();
                         const edpe::FrameGenerationBackend fgBackendForDebug =
@@ -3214,7 +3320,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     endCard(mStyle, uiScale);
                 }
 
-                if (matchesFilter("profiler keybinds shortcuts f5 f7 f9")) {
+                if (showDbgKeysCard) {
+                    if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_dbg_keys", "Profiler & Keybinds", mStyle, uiScale)) {
                         if (toggleSwitch("Enable CPU/GPU Profiler (shows in F7 HUD)", &cfg.enableProfiler, mStyle.useSwitches, mStyle, uiScale)) {
                             edpe::Profiler::instance().setEnabled(cfg.enableProfiler);
@@ -3247,10 +3354,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     endCard(mStyle, uiScale);
                 }
 
-                auto& rdoc = edpe::RenderDocBridge::instance();
-                rdoc.refresh();
-                if ((rdoc.isAvailable() || rdoc.isVulkanLayerActive() || cfg.devMode) &&
-                    matchesFilter("renderdoc capture annotations vulkan replay")) {
+                if (showRdocCard) {
+                    if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_renderdoc", "RenderDoc", mStyle, uiScale)) {
                         if (rdoc.isAvailable()) {
                             ImGui::TextColored(pal.statusGood,
@@ -3306,7 +3411,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     endCard(mStyle, uiScale);
                 }
 
-                if (cfg.devMode && matchesFilter("screenshot comparison capture dsv depth motion hud snapshot")) {
+                if (showCapturesCard) {
+                    if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_captures", "Diagnostics & Captures", mStyle, uiScale)) {
                         const bool can_compare = backend_active && upscaler.isReconstructionActive();
                         const bool compare_running = ContextCensusIsComparisonCapturePending();
@@ -3385,6 +3491,26 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     }
                     endCard(mStyle, uiScale);
                 }
+            }
+
+            if (isDrawer && ui.drawer_filter[0] != '\0' && drawerMatchedCards == 0) {
+                ImGui::Spacing();
+                ImGui::TextColored(pal.textSecondary, "No settings match \"%s\".", ui.drawer_filter);
+                if (ImGui::SmallButton("Clear Filter")) {
+                    ui.drawer_filter[0] = '\0';
+                }
+            }
+
+            if (ImGui::GetScrollY() < ImGui::GetScrollMaxY() - 2.0f) {
+                const ImVec2 bPos = ImGui::GetWindowPos();
+                const ImVec2 bSz  = ImGui::GetWindowSize();
+                const float fadeH = 14.0f * uiScale;
+                const ImU32 fadeTop = ImGui::ColorConvertFloat4ToU32(ImVec4(pal.surfaceBase.x, pal.surfaceBase.y, pal.surfaceBase.z, 0.0f));
+                const ImU32 fadeBot = ImGui::ColorConvertFloat4ToU32(ImVec4(pal.surfaceBase.x, pal.surfaceBase.y, pal.surfaceBase.z, 0.96f));
+                ImGui::GetWindowDrawList()->AddRectFilledMultiColor(
+                    ImVec2(bPos.x, bPos.y + bSz.y - fadeH),
+                    ImVec2(bPos.x + bSz.x, bPos.y + bSz.y),
+                    fadeTop, fadeTop, fadeBot, fadeBot);
             }
 
             ImGui::EndChild(); // ##f5_body

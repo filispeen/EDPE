@@ -237,6 +237,7 @@ void themeDefaults(UiColorTheme theme, uint32_t& outAccentRgb, uint32_t& outBgRg
 ResolvedAppearance resolveAppearance(const Config& cfg);
 void applyPresetToConfig(Config& cfg, int presetIdx, bool preserveCustomColors = true);
 void resetBuilderOverrides(Config& cfg);
+bool hasBuilderOverrides(const Config& cfg);
 void resetColorsToTheme(Config& cfg);
 
 void applyImGuiStyle(ImGuiStyle& dst, const ImGuiStyle& base, const ResolvedSurfaceStyle& surface, float scale);
@@ -255,6 +256,10 @@ void drawNavIcon(ImDrawList* dl, int tabId, ImVec2 center, float size, ImU32 col
 
 // Reusable themed UI widgets
 bool toggleSwitch(const char* label, bool* v, bool useSwitch, const ResolvedSurfaceStyle& style, float scale);
+bool sliderFloat(const char* label, float* v, float vMin, float vMax, const char* format,
+                 const ResolvedSurfaceStyle& style, float scale);
+bool sliderInt(const char* label, int* v, int vMin, int vMax, const char* format,
+               const ResolvedSurfaceStyle& style, float scale);
 bool beginCard(const char* id, const char* title, const ResolvedSurfaceStyle& style, float scale,
                const char* rightBadge = nullptr, ImVec4 badgeColor = ImVec4(0, 0, 0, 0),
                const char* indexPrefix = nullptr);

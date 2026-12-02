@@ -673,6 +673,25 @@ void resetBuilderOverrides(Config& cfg) {
     cfg.uiHudModMeters  = -1;
 }
 
+bool hasBuilderOverrides(const Config& cfg) {
+    if (cfg.uiMenuLayout >= 0 || cfg.uiMenuFixed >= 0 || cfg.uiMenuRightSide >= 0 ||
+        cfg.uiMenuShape >= 0 || cfg.uiMenuRadius >= 0 || cfg.uiMenuBorder >= 0 ||
+        cfg.uiMenuFont >= 0 || cfg.uiMenuCardStyle >= 0 || cfg.uiMenuScanlines >= 0 ||
+        cfg.uiMenuSwitches >= 0) {
+        return true;
+    }
+    if (cfg.uiHudLayout >= 0 || cfg.uiHudShape >= 0 || cfg.uiHudRadius >= 0 ||
+        cfg.uiHudBorder >= 0 || cfg.uiHudFont >= 0 || cfg.uiHudScanlines >= 0 ||
+        cfg.uiHudModHeader >= 0 || cfg.uiHudModFt >= 0 || cfg.uiHudModGraph >= 0 ||
+        cfg.uiHudModSpecs >= 0 || cfg.uiHudModMeters >= 0) {
+        return true;
+    }
+    const PresetMeta& meta = getPresetMeta(cfg.uiPreset);
+    if (cfg.uiFrostEnabled != meta.defaultFrostEnabled) return true;
+    if (cfg.uiFrostEnabled && cfg.uiFrostBlurRadius != meta.defaultFrostRadius) return true;
+    return false;
+}
+
 void resetColorsToTheme(Config& cfg) {
     const UiColorTheme theme = static_cast<UiColorTheme>(std::clamp(cfg.uiColorTheme, 0, static_cast<int>(UiColorTheme::Count) - 1));
     uint32_t acc = 0, bg = 0;
@@ -1019,6 +1038,90 @@ bool toggleSwitch(const char* label, bool* v, bool useSwitch, const ResolvedSurf
     }
 
     return pressed;
+}
+
+namespace {
+
+template <typename T>
+bool themedSliderScalar(const char* label, ImGuiDataType dataType, T* v, T vMin, T vMax,
+                        const char* format, const ResolvedSurfaceStyle& style, float scale) {
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    if (window->SkipItems) return false;
+
+    const char* effectiveFmt = (format && format[0]) ? format : (dataType == ImGuiDataType_Float ? "%.3f" : "%d");
+    char valBuf[64]{};
+    char minBuf[64]{};
+    char maxBuf[64]{};
+    std::snprintf(valBuf, sizeof(valBuf), effectiveFmt, *v);
+    std::snprintf(minBuf, sizeof(minBuf), effectiveFmt, vMin);
+    std::snprintf(maxBuf, sizeof(maxBuf), effectiveFmt, vMax);
+
+    const float gap = spacing::kSm * scale;
+    const float valTextW = ImGui::CalcTextSize(valBuf).x;
+    const float valSlotW = (std::max)(44.0f * scale,
+        (std::max)(valTextW, (std::max)(ImGui::CalcTextSize(minBuf).x, ImGui::CalcTextSize(maxBuf).x)) + spacing::kXs * scale);
+
+    const char* labelEnd = ImGui::FindRenderedTextEnd(label);
+    const ImVec2 labelSize = (labelEnd > label) ? ImGui::CalcTextSize(label, labelEnd) : ImVec2(0.0f, 0.0f);
+    const float targetItemW = ImGui::CalcItemWidth();
+    const float trackW = (std::max)(72.0f * scale, targetItemW - valSlotW - gap);
+
+    ImGui::PushID(label);
+    const ImGuiID sliderId = ImGui::GetID("##sl");
+    const bool hideInnerText = !ImGui::TempInputIsActive(sliderId);
+    if (hideInnerText) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    }
+    ImGui::SetNextItemWidth(trackW);
+    const bool changed = ImGui::SliderScalar("##sl", dataType, v, &vMin, &vMax, effectiveFmt);
+    if (hideInnerText) {
+        ImGui::PopStyleColor();
+    }
+
+    ImGuiLastItemData sliderLast = GImGui->LastItemData;
+    const ImVec2 rMin = sliderLast.Rect.Min;
+    const ImVec2 rMax = sliderLast.Rect.Max;
+    const float frameH = (std::max)(1.0f, rMax.y - rMin.y);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (hideInnerText && vMax > vMin) {
+        const float t = std::clamp(static_cast<float>(*v - vMin) / static_cast<float>(vMax - vMin), 0.0f, 1.0f);
+        const float fillEnd = rMin.x + 2.0f * scale + t * (std::max)(0.0f, (rMax.x - rMin.x) - 4.0f * scale);
+        if (fillEnd > rMin.x + 2.5f * scale) {
+            dl->AddRectFilled(
+                ImVec2(rMin.x + 2.0f * scale, rMax.y - 2.5f * scale),
+                ImVec2(fillEnd, rMax.y - 0.5f * scale),
+                ImGui::ColorConvertFloat4ToU32(style.palette.accentPrimary),
+                1.0f * scale);
+        }
+    }
+
+    const float rightBlockW = valSlotW + (labelSize.x > 0.0f ? (gap + labelSize.x) : 0.0f);
+    ImGui::SameLine(0.0f, gap);
+    const ImVec2 rightPos = ImGui::GetCursorScreenPos();
+    const float textY = rMin.y + (frameH - ImGui::GetTextLineHeight()) * 0.5f;
+    const ImU32 textCol = ImGui::GetColorU32(ImGuiCol_Text);
+    dl->AddText(ImVec2(rightPos.x + (std::max)(0.0f, valSlotW - valTextW), textY), textCol, valBuf);
+    if (labelSize.x > 0.0f) {
+        dl->AddText(ImVec2(rightPos.x + valSlotW + gap, textY), textCol, label, labelEnd);
+    }
+    ImGui::Dummy(ImVec2(rightBlockW, frameH));
+    sliderLast.Rect.Max.x = ImGui::GetItemRectMax().x;
+    ImGui::PopID();
+    GImGui->LastItemData = sliderLast;
+    return changed;
+}
+
+} // namespace
+
+bool sliderFloat(const char* label, float* v, float vMin, float vMax, const char* format,
+                 const ResolvedSurfaceStyle& style, float scale) {
+    return themedSliderScalar<float>(label, ImGuiDataType_Float, v, vMin, vMax, format, style, scale);
+}
+
+bool sliderInt(const char* label, int* v, int vMin, int vMax, const char* format,
+               const ResolvedSurfaceStyle& style, float scale) {
+    return themedSliderScalar<int>(label, ImGuiDataType_S32, v, vMin, vMax, format, style, scale);
 }
 
 bool beginCard(const char* id, const char* title, const ResolvedSurfaceStyle& style, float scale,
