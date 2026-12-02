@@ -28,6 +28,8 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         true,   // uppercaseHeaders
         false,  // pillSegmentedTabs
         false,  // topAccentBarHud
+        true,   // hudHeaderDivider
+        true,   // hudGraphBorder
 
         MenuLayout::Sidebar,
         CornerShape::Chamfer,
@@ -68,6 +70,8 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         false,
         true,   // pillSegmentedTabs
         false,
+        false,  // hudHeaderDivider
+        false,  // hudGraphBorder
 
         MenuLayout::TopTabs,
         CornerShape::Rounded,
@@ -108,6 +112,8 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         true,
         false,
         false,
+        true,   // hudHeaderDivider
+        true,   // hudGraphBorder
 
         MenuLayout::TopTabs,
         CornerShape::Chamfer,
@@ -148,6 +154,8 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         false,
         false,
         true,   // topAccentBarHud
+        true,   // hudHeaderDivider
+        true,   // hudGraphBorder
 
         MenuLayout::TopTabs,
         CornerShape::Sharp,
@@ -188,6 +196,8 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         false,
         false,
         false,
+        true,   // hudHeaderDivider
+        true,   // hudGraphBorder
 
         MenuLayout::Sidebar,
         CornerShape::Rounded,
@@ -225,87 +235,111 @@ ImVec4 shadeRgb(uint32_t rgb, int delta, float alpha) {
 ColorPalette makeBasePalette(UiColorTheme theme) {
     ColorPalette p{};
     if (theme == UiColorTheme::Amber) {
-        p.surfaceBase     = ImVec4(18 / 255.f, 14 / 255.f, 10 / 255.f, 0.94f);
-        p.surfaceHud      = ImVec4(18 / 255.f, 13 / 255.f, 9 / 255.f, 0.87f);
-        p.surfaceRaised   = ImVec4(31 / 255.f, 23 / 255.f, 16 / 255.f, 0.92f);
-        p.surfaceRecessed = ImVec4(10 / 255.f, 7 / 255.f, 5 / 255.f, 0.94f);
-        p.surfaceHover    = ImVec4(46 / 255.f, 34 / 255.f, 22 / 255.f, 0.95f);
-        p.surfaceTitlebar = ImVec4(26 / 255.f, 19 / 255.f, 13 / 255.f, 0.98f);
-        p.borderSubtle    = ImVec4(1.0f, 162 / 255.f, 66 / 255.f, 0.18f);
-        p.borderStrong    = ImVec4(1.0f, 162 / 255.f, 66 / 255.f, 0.36f);
-        p.textPrimary     = rgbToImVec4(0xF3ECE4u);
-        p.textSecondary   = rgbToImVec4(0xC6B19Du);
-        p.textMuted       = rgbToImVec4(0x98836Fu);
-        p.textOnAccent    = rgbToImVec4(0x1A0E04u);
-        p.accentPrimary   = rgbToImVec4(0xFF8C24u);
-        p.accentHover     = rgbToImVec4(0xFFA652u);
-        p.accentMuted     = ImVec4(1.0f, 140 / 255.f, 36 / 255.f, 0.16f);
-        p.accentBorder    = ImVec4(1.0f, 140 / 255.f, 36 / 255.f, 0.48f);
-        p.statusGood      = rgbToImVec4(0x52D17Au);
-        p.statusGoodBg    = ImVec4(82 / 255.f, 209 / 255.f, 122 / 255.f, 0.13f);
-        p.statusWarn      = rgbToImVec4(0xFBBF24u);
-        p.statusWarnBg    = ImVec4(251 / 255.f, 191 / 255.f, 36 / 255.f, 0.15f);
-        p.statusCrit      = rgbToImVec4(0xF87171u);
-        p.statusCritBg    = ImVec4(248 / 255.f, 113 / 255.f, 113 / 255.f, 0.16f);
-        p.chartTotal      = rgbToImVec4(0xFF8C24u);
-        p.chartGame       = rgbToImVec4(0xF3ECE4u);
-        p.chartUpscaler   = rgbToImVec4(0x38BDF8u);
-        p.chartGrid       = ImVec4(1.0f, 162 / 255.f, 66 / 255.f, 0.14f);
+        p.surfaceBase      = ImVec4(18 / 255.f, 14 / 255.f, 10 / 255.f, 0.94f);
+        p.surfaceHud       = ImVec4(18 / 255.f, 13 / 255.f, 9 / 255.f, 0.87f);
+        p.surfaceRaised    = ImVec4(31 / 255.f, 23 / 255.f, 16 / 255.f, 0.92f);
+        p.surfaceRecessed  = ImVec4(10 / 255.f, 7 / 255.f, 5 / 255.f, 0.94f);
+        p.surfaceHover     = ImVec4(46 / 255.f, 34 / 255.f, 22 / 255.f, 0.95f);
+        p.surfaceTitlebar  = ImVec4(26 / 255.f, 19 / 255.f, 13 / 255.f, 0.98f);
+        p.borderSubtle     = ImVec4(1.0f, 162 / 255.f, 66 / 255.f, 0.18f);
+        p.borderControl    = ImVec4(1.0f, 178 / 255.f, 96 / 255.f, 0.50f);
+        p.borderStrong     = ImVec4(1.0f, 178 / 255.f, 96 / 255.f, 0.52f);
+        p.trackBg          = ImVec4(128 / 255.f, 102 / 255.f, 77 / 255.f, 0.90f);
+        p.cardAccentFill   = ImVec4(31 / 255.f, 23 / 255.f, 16 / 255.f, 0.45f);
+        p.scanlineCol      = ImVec4(1.0f, 162 / 255.f, 66 / 255.f, 0.035f);
+        p.textShadow       = ImVec4(0.0f, 0.0f, 0.0f, 0.92f);
+        p.swatchRingActive = ImVec4(1.0f, 1.0f, 1.0f, 0.94f);
+        p.textPrimary      = rgbToImVec4(0xF3ECE4u);
+        p.textSecondary    = rgbToImVec4(0xD4C0AAu);
+        p.textMuted        = rgbToImVec4(0xAE9984u);
+        p.textOnAccent     = rgbToImVec4(0x1A0E04u);
+        p.accentPrimary    = rgbToImVec4(0xFF8C24u);
+        p.accentHover      = rgbToImVec4(0xFFA652u);
+        p.accentMuted      = ImVec4(1.0f, 140 / 255.f, 36 / 255.f, 0.16f);
+        p.accentBorder     = ImVec4(1.0f, 140 / 255.f, 36 / 255.f, 0.48f);
+        p.statusGood       = rgbToImVec4(0x52D17Au);
+        p.statusGoodBg     = ImVec4(82 / 255.f, 209 / 255.f, 122 / 255.f, 0.13f);
+        p.statusWarn       = rgbToImVec4(0xFBBF24u);
+        p.statusWarnBg     = ImVec4(251 / 255.f, 191 / 255.f, 36 / 255.f, 0.15f);
+        p.statusCrit       = rgbToImVec4(0xF87171u);
+        p.statusCritBg     = ImVec4(248 / 255.f, 113 / 255.f, 113 / 255.f, 0.16f);
+        p.chartTotal       = rgbToImVec4(0xFF8C24u);
+        p.chartGame        = rgbToImVec4(0xF3ECE4u);
+        p.chartUpscaler    = rgbToImVec4(0x38BDF8u);
+        p.chartGrid        = ImVec4(1.0f, 162 / 255.f, 66 / 255.f, 0.14f);
+        p.chartFillTop     = ImVec4(p.chartTotal.x, p.chartTotal.y, p.chartTotal.z, 0.24f);
+        p.chartFillBottom  = ImVec4(p.chartTotal.x, p.chartTotal.y, p.chartTotal.z, 0.0f);
     } else if (theme == UiColorTheme::HighContrast) {
-        p.surfaceBase     = ImVec4(5 / 255.f, 6 / 255.f, 8 / 255.f, 0.98f);
-        p.surfaceHud      = ImVec4(4 / 255.f, 5 / 255.f, 7 / 255.f, 0.96f);
-        p.surfaceRaised   = ImVec4(18 / 255.f, 20 / 255.f, 24 / 255.f, 0.98f);
-        p.surfaceRecessed = ImVec4(0.0f, 0.0f, 0.0f, 1.0f);
-        p.surfaceHover    = ImVec4(38 / 255.f, 44 / 255.f, 54 / 255.f, 0.98f);
-        p.surfaceTitlebar = rgbToImVec4(0x0D0F14u);
-        p.borderSubtle    = ImVec4(1.0f, 1.0f, 1.0f, 0.34f);
-        p.borderStrong    = ImVec4(1.0f, 1.0f, 1.0f, 0.68f);
-        p.textPrimary     = rgbToImVec4(0xFFFFFFu);
-        p.textSecondary   = rgbToImVec4(0xDCE4EEu);
-        p.textMuted       = rgbToImVec4(0xB2BCCBu);
-        p.textOnAccent    = rgbToImVec4(0x000000u);
-        p.accentPrimary   = rgbToImVec4(0x38BDF8u);
-        p.accentHover     = rgbToImVec4(0x7DD3FCu);
-        p.accentMuted     = ImVec4(56 / 255.f, 189 / 255.f, 248 / 255.f, 0.25f);
-        p.accentBorder    = rgbToImVec4(0x38BDF8u);
-        p.statusGood      = rgbToImVec4(0x4ADE80u);
-        p.statusGoodBg    = ImVec4(74 / 255.f, 222 / 255.f, 128 / 255.f, 0.22f);
-        p.statusWarn      = rgbToImVec4(0xFACC15u);
-        p.statusWarnBg    = ImVec4(250 / 255.f, 204 / 255.f, 21 / 255.f, 0.24f);
-        p.statusCrit      = rgbToImVec4(0xFF5C5Cu);
-        p.statusCritBg    = ImVec4(1.0f, 92 / 255.f, 92 / 255.f, 0.26f);
-        p.chartTotal      = rgbToImVec4(0xFACC15u);
-        p.chartGame       = rgbToImVec4(0xFFFFFFu);
-        p.chartUpscaler   = rgbToImVec4(0x38BDF8u);
-        p.chartGrid       = ImVec4(1.0f, 1.0f, 1.0f, 0.26f);
+        p.surfaceBase      = ImVec4(5 / 255.f, 6 / 255.f, 8 / 255.f, 0.98f);
+        p.surfaceHud       = ImVec4(4 / 255.f, 5 / 255.f, 7 / 255.f, 0.96f);
+        p.surfaceRaised    = ImVec4(18 / 255.f, 20 / 255.f, 24 / 255.f, 0.98f);
+        p.surfaceRecessed  = ImVec4(0.0f, 0.0f, 0.0f, 1.0f);
+        p.surfaceHover     = ImVec4(38 / 255.f, 44 / 255.f, 54 / 255.f, 0.98f);
+        p.surfaceTitlebar  = rgbToImVec4(0x0D0F14u);
+        p.borderSubtle     = ImVec4(1.0f, 1.0f, 1.0f, 0.34f);
+        p.borderControl    = ImVec4(1.0f, 1.0f, 1.0f, 0.68f);
+        p.borderStrong     = ImVec4(1.0f, 1.0f, 1.0f, 0.72f);
+        p.trackBg          = ImVec4(92 / 255.f, 102 / 255.f, 118 / 255.f, 0.95f);
+        p.cardAccentFill   = ImVec4(18 / 255.f, 20 / 255.f, 24 / 255.f, 0.55f);
+        p.scanlineCol      = ImVec4(1.0f, 1.0f, 1.0f, 0.04f);
+        p.textShadow       = ImVec4(0.0f, 0.0f, 0.0f, 0.96f);
+        p.swatchRingActive = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+        p.textPrimary      = rgbToImVec4(0xFFFFFFu);
+        p.textSecondary    = rgbToImVec4(0xDCE4EEu);
+        p.textMuted        = rgbToImVec4(0xB2BCCBu);
+        p.textOnAccent     = rgbToImVec4(0x000000u);
+        p.accentPrimary    = rgbToImVec4(0x38BDF8u);
+        p.accentHover      = rgbToImVec4(0x7DD3FCu);
+        p.accentMuted      = ImVec4(56 / 255.f, 189 / 255.f, 248 / 255.f, 0.25f);
+        p.accentBorder     = rgbToImVec4(0x38BDF8u);
+        p.statusGood       = rgbToImVec4(0x4ADE80u);
+        p.statusGoodBg     = ImVec4(74 / 255.f, 222 / 255.f, 128 / 255.f, 0.22f);
+        p.statusWarn       = rgbToImVec4(0xFACC15u);
+        p.statusWarnBg     = ImVec4(250 / 255.f, 204 / 255.f, 21 / 255.f, 0.24f);
+        p.statusCrit       = rgbToImVec4(0xFF5C5Cu);
+        p.statusCritBg     = ImVec4(1.0f, 92 / 255.f, 92 / 255.f, 0.26f);
+        p.chartTotal       = rgbToImVec4(0xFACC15u);
+        p.chartGame        = rgbToImVec4(0xFFFFFFu);
+        p.chartUpscaler    = rgbToImVec4(0x38BDF8u);
+        p.chartGrid        = ImVec4(1.0f, 1.0f, 1.0f, 0.26f);
+        p.chartFillTop     = ImVec4(p.chartTotal.x, p.chartTotal.y, p.chartTotal.z, 0.26f);
+        p.chartFillBottom  = ImVec4(p.chartTotal.x, p.chartTotal.y, p.chartTotal.z, 0.0f);
     } else {
         // Slate
-        p.surfaceBase     = ImVec4(14 / 255.f, 17 / 255.f, 23 / 255.f, 0.94f);
-        p.surfaceHud      = ImVec4(14 / 255.f, 17 / 255.f, 23 / 255.f, 0.86f);
-        p.surfaceRaised   = ImVec4(24 / 255.f, 30 / 255.f, 40 / 255.f, 0.92f);
-        p.surfaceRecessed = ImVec4(8 / 255.f, 10 / 255.f, 14 / 255.f, 0.92f);
-        p.surfaceHover    = ImVec4(36 / 255.f, 45 / 255.f, 60 / 255.f, 0.95f);
-        p.surfaceTitlebar = ImVec4(18 / 255.f, 23 / 255.f, 32 / 255.f, 0.98f);
-        p.borderSubtle    = ImVec4(1.0f, 1.0f, 1.0f, 0.11f);
-        p.borderStrong    = ImVec4(1.0f, 1.0f, 1.0f, 0.20f);
-        p.textPrimary     = rgbToImVec4(0xE6EDF3u);
-        p.textSecondary   = rgbToImVec4(0x94A3B8u);
-        p.textMuted       = rgbToImVec4(0x7C8CA1u);
-        p.textOnAccent    = rgbToImVec4(0x08121Au);
-        p.accentPrimary   = rgbToImVec4(0x38BDF8u);
-        p.accentHover     = rgbToImVec4(0x7DD3FCu);
-        p.accentMuted     = ImVec4(56 / 255.f, 189 / 255.f, 248 / 255.f, 0.15f);
-        p.accentBorder    = ImVec4(56 / 255.f, 189 / 255.f, 248 / 255.f, 0.42f);
-        p.statusGood      = rgbToImVec4(0x4ADE80u);
-        p.statusGoodBg    = ImVec4(74 / 255.f, 222 / 255.f, 128 / 255.f, 0.13f);
-        p.statusWarn      = rgbToImVec4(0xFBBF24u);
-        p.statusWarnBg    = ImVec4(251 / 255.f, 191 / 255.f, 36 / 255.f, 0.14f);
-        p.statusCrit      = rgbToImVec4(0xF87171u);
-        p.statusCritBg    = ImVec4(248 / 255.f, 113 / 255.f, 113 / 255.f, 0.16f);
-        p.chartTotal      = rgbToImVec4(0xF59E0Bu);
-        p.chartGame       = rgbToImVec4(0xE2E8F0u);
-        p.chartUpscaler   = rgbToImVec4(0x38BDF8u);
-        p.chartGrid       = ImVec4(1.0f, 1.0f, 1.0f, 0.10f);
+        p.surfaceBase      = ImVec4(14 / 255.f, 17 / 255.f, 23 / 255.f, 0.94f);
+        p.surfaceHud       = ImVec4(14 / 255.f, 17 / 255.f, 23 / 255.f, 0.86f);
+        p.surfaceRaised    = ImVec4(24 / 255.f, 30 / 255.f, 40 / 255.f, 0.92f);
+        p.surfaceRecessed  = ImVec4(8 / 255.f, 10 / 255.f, 14 / 255.f, 0.92f);
+        p.surfaceHover     = ImVec4(36 / 255.f, 45 / 255.f, 60 / 255.f, 0.95f);
+        p.surfaceTitlebar  = ImVec4(18 / 255.f, 23 / 255.f, 32 / 255.f, 0.98f);
+        p.borderSubtle     = ImVec4(1.0f, 1.0f, 1.0f, 0.11f);
+        p.borderControl    = ImVec4(1.0f, 1.0f, 1.0f, 0.36f);
+        p.borderStrong     = ImVec4(1.0f, 1.0f, 1.0f, 0.40f);
+        p.trackBg          = ImVec4(92 / 255.f, 108 / 255.f, 132 / 255.f, 0.90f);
+        p.cardAccentFill   = ImVec4(24 / 255.f, 30 / 255.f, 40 / 255.f, 0.45f);
+        p.scanlineCol      = ImVec4(1.0f, 1.0f, 1.0f, 0.028f);
+        p.textShadow       = ImVec4(0.0f, 0.0f, 0.0f, 0.92f);
+        p.swatchRingActive = ImVec4(1.0f, 1.0f, 1.0f, 0.94f);
+        p.textPrimary      = rgbToImVec4(0xE6EDF3u);
+        p.textSecondary    = rgbToImVec4(0xB4C2D4u);
+        p.textMuted        = rgbToImVec4(0x90A0B5u);
+        p.textOnAccent     = rgbToImVec4(0x08121Au);
+        p.accentPrimary    = rgbToImVec4(0x38BDF8u);
+        p.accentHover      = rgbToImVec4(0x7DD3FCu);
+        p.accentMuted      = ImVec4(56 / 255.f, 189 / 255.f, 248 / 255.f, 0.15f);
+        p.accentBorder     = ImVec4(56 / 255.f, 189 / 255.f, 248 / 255.f, 0.42f);
+        p.statusGood       = rgbToImVec4(0x4ADE80u);
+        p.statusGoodBg     = ImVec4(74 / 255.f, 222 / 255.f, 128 / 255.f, 0.13f);
+        p.statusWarn       = rgbToImVec4(0xFBBF24u);
+        p.statusWarnBg     = ImVec4(251 / 255.f, 191 / 255.f, 36 / 255.f, 0.14f);
+        p.statusCrit       = rgbToImVec4(0xF87171u);
+        p.statusCritBg     = ImVec4(248 / 255.f, 113 / 255.f, 113 / 255.f, 0.16f);
+        p.chartTotal       = rgbToImVec4(0xF59E0Bu);
+        p.chartGame        = rgbToImVec4(0xE2E8F0u);
+        p.chartUpscaler    = rgbToImVec4(0x38BDF8u);
+        p.chartGrid        = ImVec4(1.0f, 1.0f, 1.0f, 0.10f);
+        p.chartFillTop     = ImVec4(p.chartTotal.x, p.chartTotal.y, p.chartTotal.z, 0.24f);
+        p.chartFillBottom  = ImVec4(p.chartTotal.x, p.chartTotal.y, p.chartTotal.z, 0.0f);
     }
     return p;
 }
@@ -314,25 +348,49 @@ void applyCustomSurfaceColors(ColorPalette& p, uint32_t accentRgb, uint32_t bgRg
     const float a = std::clamp(alphaPct, 10, 100) / 100.0f;
     const float innerA = std::min(1.0f, a);
     const float cardA = std::max(0.06f, a * 0.85f);
+    const bool lightBg = (wcagRelativeLuminance(bgRgb) > 0.35f);
 
     p.accentPrimary = rgbToImVec4(accentRgb, 1.0f);
-    p.accentHover   = shadeRgb(accentRgb, 28, 1.0f);
-    p.accentMuted   = rgbToImVec4(accentRgb, 0.16f);
-    p.accentBorder  = rgbToImVec4(accentRgb, 0.44f);
+    p.accentHover   = shadeRgb(accentRgb, lightBg ? -24 : 28, 1.0f);
+    p.accentMuted   = rgbToImVec4(accentRgb, lightBg ? 0.22f : 0.16f);
+    p.accentBorder  = rgbToImVec4(accentRgb, lightBg ? 0.65f : 0.44f);
     p.textOnAccent  = contrastTextForAccent(accentRgb);
+
+    if (lightBg) {
+        p.textPrimary      = rgbToImVec4(0x10141Au);
+        p.textSecondary    = rgbToImVec4(0x334155u);
+        p.textMuted        = rgbToImVec4(0x475569u);
+        p.borderSubtle     = ImVec4(0.0f, 0.0f, 0.0f, 0.18f);
+        p.borderControl    = ImVec4(0.0f, 0.0f, 0.0f, 0.45f);
+        p.borderStrong     = ImVec4(0.0f, 0.0f, 0.0f, 0.58f);
+        p.trackBg          = shadeRgb(bgRgb, -72, 0.90f);
+        p.scanlineCol      = ImVec4(0.0f, 0.0f, 0.0f, 0.04f);
+        p.textShadow       = ImVec4(1.0f, 1.0f, 1.0f, 0.75f);
+        p.swatchRingActive = ImVec4(0.0f, 0.0f, 0.0f, 0.90f);
+        p.chartGame        = rgbToImVec4(0x1E293Bu);
+        p.chartGrid        = ImVec4(0.0f, 0.0f, 0.0f, 0.16f);
+        p.statusGood       = rgbToImVec4(0x15803Du);
+        p.statusWarn       = rgbToImVec4(0xB45309u);
+        p.statusCrit       = rgbToImVec4(0xB91C1Cu);
+    } else {
+        p.trackBg = shadeRgb(bgRgb, 72, 0.90f);
+    }
 
     if (isHud) {
         p.surfaceHud      = rgbToImVec4(bgRgb, a);
         p.surfaceBase     = p.surfaceHud;
-        p.surfaceRecessed = shadeRgb(bgRgb, -8, innerA);
+        p.surfaceRecessed = shadeRgb(bgRgb, lightBg ? -24 : -8, innerA);
         p.chartUpscaler   = p.accentPrimary;
     } else {
         p.surfaceBase     = rgbToImVec4(bgRgb, a);
-        p.surfaceRaised   = shadeRgb(bgRgb, 12, cardA);
-        p.surfaceRecessed = shadeRgb(bgRgb, -8, innerA);
-        p.surfaceTitlebar = shadeRgb(bgRgb, 6, innerA);
-        p.surfaceHover    = shadeRgb(bgRgb, 22, std::min(1.0f, cardA + 0.06f));
+        p.surfaceRaised   = shadeRgb(bgRgb, lightBg ? -10 : 12, cardA);
+        p.surfaceRecessed = shadeRgb(bgRgb, lightBg ? -24 : -8, innerA);
+        p.surfaceTitlebar = shadeRgb(bgRgb, lightBg ? -12 : 6, innerA);
+        p.surfaceHover    = shadeRgb(bgRgb, lightBg ? -20 : 22, std::min(1.0f, cardA + 0.06f));
     }
+    p.cardAccentFill  = ImVec4(p.surfaceRaised.x, p.surfaceRaised.y, p.surfaceRaised.z, 0.45f);
+    p.chartFillTop    = ImVec4(p.chartTotal.x, p.chartTotal.y, p.chartTotal.z, 0.24f);
+    p.chartFillBottom = ImVec4(p.chartTotal.x, p.chartTotal.y, p.chartTotal.z, 0.0f);
 }
 
 void toUpperAscii(const char* src, char* dst, size_t dstCap) {
@@ -390,6 +448,20 @@ float wcagRelativeLuminance(uint32_t rgb) {
     const float g = lin((rgb >> 8) & 0xFFu);
     const float b = lin(rgb & 0xFFu);
     return 0.2126f * r + 0.7152f * g + 0.0722f * b;
+}
+
+float wcagContrastRatio(const ImVec4& fg, const ImVec4& bg) {
+    const float a = std::clamp(fg.w, 0.0f, 1.0f);
+    const ImVec4 compFg(
+        fg.x * a + bg.x * (1.0f - a),
+        fg.y * a + bg.y * (1.0f - a),
+        fg.z * a + bg.z * (1.0f - a),
+        1.0f);
+    const float l1 = wcagRelativeLuminance(imVec4ToRgb(compFg));
+    const float l2 = wcagRelativeLuminance(imVec4ToRgb(bg));
+    const float hi = (std::max)(l1, l2);
+    const float lo = (std::min)(l1, l2);
+    return (hi + 0.05f) / (lo + 0.05f);
 }
 
 ImVec4 contrastTextForAccent(uint32_t accentRgb) {
@@ -488,6 +560,8 @@ ResolvedAppearance resolveAppearance(const Config& cfg) {
     out.menu.scanlines         = resolveBool(cfg.uiMenuScanlines, meta.menuScanlines);
     out.menu.useSwitches       = resolveBool(cfg.uiMenuSwitches, meta.useSwitches);
     out.menu.uppercaseHeaders  = meta.uppercaseHeaders || (out.menu.font == UiFontKind::Tactical);
+    out.menu.hudHeaderDivider  = true;
+    out.menu.hudGraphBorder    = true;
     out.menu.frostEnabled      = cfg.uiFrostEnabled;
     out.menu.frostRadius       = cfg.uiFrostEnabled ? std::clamp(cfg.uiFrostBlurRadius, 0, 28) : 0;
 
@@ -502,16 +576,20 @@ ResolvedAppearance resolveAppearance(const Config& cfg) {
     out.hud.defaultGraphHeight = meta.defaultGraphHeight;
     out.hud.hudFpsScale        = meta.defaultHudFpsScale;
     out.hud.topAccentBarHud    = meta.topAccentBarHud;
+    out.hud.hudHeaderDivider   = meta.hudHeaderDivider;
     out.hud.shape              = (cfg.uiHudShape >= 0 && cfg.uiHudShape < static_cast<int>(CornerShape::Count))
                                      ? static_cast<CornerShape>(cfg.uiHudShape)
                                      : meta.hudShape;
     out.hud.radius             = (cfg.uiHudRadius >= 0) ? static_cast<float>(std::clamp(cfg.uiHudRadius, 0, 20)) : meta.hudRadius;
     if (out.hud.shape == CornerShape::Sharp) out.hud.radius = 2.0f;
     else if (out.hud.shape == CornerShape::Pill) out.hud.radius = 20.0f;
-    out.hud.chamferSize        = (out.hud.shape == CornerShape::Cyber) ? 16.0f : ((meta.id == UiPreset::SiGHybrid) ? 10.0f : 12.0f);
+    out.hud.chamferSize        = (out.hud.shape == CornerShape::Cyber)
+                                     ? 16.0f
+                                     : ((meta.hudShape == CornerShape::Chamfer) ? meta.hudRadius : 12.0f);
     out.hud.border             = (cfg.uiHudBorder >= 0 && cfg.uiHudBorder < static_cast<int>(BorderStyle::Count))
                                      ? static_cast<BorderStyle>(cfg.uiHudBorder)
                                      : meta.hudBorder;
+    out.hud.hudGraphBorder     = (cfg.uiHudBorder >= 0) ? (out.hud.border != BorderStyle::None) : meta.hudGraphBorder;
     out.hud.font               = (cfg.uiHudFont >= 0 && cfg.uiHudFont < static_cast<int>(UiFontKind::Count))
                                      ? static_cast<UiFontKind>(cfg.uiHudFont)
                                      : meta.hudFont;
@@ -565,7 +643,8 @@ ResolvedAppearance resolveAppearance(const Config& cfg) {
             applyCustomSurfaceColors(out.hud.palette, cfg.uiHudAccentRgb, cfg.uiHudBgRgb, out.hud.alphaPct, true);
         }
     }
-    out.hud.lowAlphaTextShadow = (out.hud.alphaPct < 45);
+    out.menu.lowAlphaTextShadow = (out.menu.alphaPct < 60);
+    out.hud.lowAlphaTextShadow  = (out.hud.alphaPct < 60);
     return out;
 }
 
@@ -645,9 +724,14 @@ void applyImGuiStyle(ImGuiStyle& dst, const ImGuiStyle& base, const ResolvedSurf
     dst.FrameBorderSize   = 1.0f;
     dst.ChildBorderSize   = 0.0f;
     dst.ScrollbarSize     = 9.0f;
-    dst.WindowPadding     = surface.isHud ? ImVec2(10.0f, 9.0f) : ImVec2(12.0f, 10.0f);
-    dst.FramePadding      = ImVec2(8.0f, 5.0f);
-    dst.ItemSpacing       = ImVec2(8.0f, 6.0f);
+    float padX            = spacing::kMd;
+    if (surface.shape == CornerShape::Chamfer || surface.shape == CornerShape::Cyber) {
+        padX = (std::max)(padX, surface.chamferSize + spacing::k2Xs);
+    }
+    const float padY      = surface.isHud ? spacing::kSm : spacing::kMd;
+    dst.WindowPadding     = ImVec2(padX, padY);
+    dst.FramePadding      = ImVec2(spacing::kSm, spacing::kXs);
+    dst.ItemSpacing       = ImVec2(spacing::kSm, surface.isHud ? spacing::kXs : spacing::kSm);
 
     ImVec4* c = dst.Colors;
     c[ImGuiCol_Text]                 = p.textPrimary;
@@ -655,7 +739,7 @@ void applyImGuiStyle(ImGuiStyle& dst, const ImGuiStyle& base, const ResolvedSurf
     c[ImGuiCol_WindowBg]             = surface.isHud ? p.surfaceHud : p.surfaceBase;
     c[ImGuiCol_ChildBg]              = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_PopupBg]              = p.surfaceTitlebar;
-    c[ImGuiCol_Border]               = p.borderSubtle;
+    c[ImGuiCol_Border]               = p.borderControl;
     c[ImGuiCol_BorderShadow]         = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_FrameBg]              = p.surfaceRecessed;
     c[ImGuiCol_FrameBgHovered]       = p.surfaceHover;
@@ -807,7 +891,7 @@ void drawWindowBackdropAndChrome(ImDrawList* dl, ImVec2 pMin, ImVec2 pMax,
         const float ch = (style.shape == CornerShape::Chamfer || style.shape == CornerShape::Cyber)
             ? style.chamferSize * scale : 0.0f;
         const float step = (std::max)(3.0f, 3.0f * scale);
-        const ImU32 scanCol = IM_COL32(255, 255, 255, 7);
+        const ImU32 scanCol = ImGui::ColorConvertFloat4ToU32(pal.scanlineCol);
         dl->PushClipRect(pMin, pMax, true);
         for (float y = pMin.y + 1.0f; y < pMax.y - 1.0f; y += step) {
             float x0 = pMin.x + 1.0f;
@@ -940,8 +1024,8 @@ bool toggleSwitch(const char* label, bool* v, bool useSwitch, const ResolvedSurf
 bool beginCard(const char* id, const char* title, const ResolvedSurfaceStyle& style, float scale,
                const char* rightBadge, ImVec4 badgeColor, const char* indexPrefix) {
     const ColorPalette& pal = style.palette;
-    const float padX = (style.cardStyle == CardStyle::Flat) ? 2.0f * scale : 10.0f * scale;
-    const float padY = (style.cardStyle == CardStyle::Flat) ? 6.0f * scale : 9.0f * scale;
+    const float padX = (style.cardStyle == CardStyle::Flat) ? spacing::k2Xs * scale : spacing::kMd * scale;
+    const float padY = (style.cardStyle == CardStyle::Flat) ? spacing::kXs * scale : spacing::kSm * scale;
 
     ImGui::PushID(id);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, padY));
@@ -988,7 +1072,7 @@ bool beginCard(const char* id, const char* title, const ResolvedSurfaceStyle& st
 
 void endCard(const ResolvedSurfaceStyle& style, float scale) {
     const ColorPalette& pal = style.palette;
-    const float padY = (style.cardStyle == CardStyle::Flat) ? 6.0f * scale : 9.0f * scale;
+    const float padY = (style.cardStyle == CardStyle::Flat) ? spacing::kXs * scale : spacing::kSm * scale;
     ImGuiWindow* win = ImGui::GetCurrentWindow();
     const ImVec2 pMin = win->Pos;
     const float exactMaxY = (std::max)(pMin.y + padY * 2.0f, win->DC.CursorMaxPos.y + padY);
@@ -1005,8 +1089,7 @@ void endCard(const ResolvedSurfaceStyle& style, float scale) {
         dl->AddRectFilled(pMin, pMax, ImGui::ColorConvertFloat4ToU32(pal.surfaceRaised), rounding);
         dl->AddRect(pMin, pMax, ImGui::ColorConvertFloat4ToU32(pal.borderSubtle), rounding, 0, 1.0f);
     } else if (style.cardStyle == CardStyle::AccentBar) {
-        const ImVec4 fill = ImVec4(pal.surfaceRaised.x, pal.surfaceRaised.y, pal.surfaceRaised.z, 0.45f);
-        dl->AddRectFilled(pMin, pMax, ImGui::ColorConvertFloat4ToU32(fill), rounding);
+        dl->AddRectFilled(pMin, pMax, ImGui::ColorConvertFloat4ToU32(pal.cardAccentFill), rounding);
         dl->AddRect(pMin, pMax, ImGui::ColorConvertFloat4ToU32(pal.borderSubtle), rounding, 0, 1.0f);
         dl->AddRectFilled(pMin, ImVec2(pMin.x + 2.5f * scale, pMax.y),
                           ImGui::ColorConvertFloat4ToU32(pal.accentPrimary), 0.0f);
@@ -1106,7 +1189,10 @@ void drawLoadBar(float fraction01, ImU32 fillCol, const ResolvedSurfaceStyle& st
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float r = (style.shape == CornerShape::Sharp || style.shape == CornerShape::Chamfer) ? 0.0f : 2.0f * scale;
-    dl->AddRectFilled(pMin, pMax, ImGui::ColorConvertFloat4ToU32(style.palette.surfaceRecessed), r);
+    dl->AddRectFilled(pMin, pMax, ImGui::ColorConvertFloat4ToU32(style.palette.trackBg), r);
+    if (barH >= 4.0f) {
+        dl->AddRect(pMin, pMax, ImGui::ColorConvertFloat4ToU32(style.palette.borderSubtle), r, 0, 1.0f);
+    }
     const float clamped = std::clamp(fraction01, 0.0f, 1.0f);
     if (clamped > 0.005f) {
         dl->AddRectFilled(pMin, ImVec2(pMin.x + barW * clamped, pMax.y), fillCol, r);
@@ -1163,6 +1249,15 @@ bool drawPosGrid(Config& cfg, const ResolvedSurfaceStyle& style, float scale) {
                 cfg.perfOverlayPosX = -1.0f;
                 cfg.perfOverlayPosY = -1.0f;
                 changed = true;
+            }
+            {
+                const ImVec2 cMin = ImGui::GetItemRectMin();
+                const ImVec2 cMax = ImGui::GetItemRectMax();
+                const float ax = (col == 0) ? 0.28f : ((col == 1) ? 0.50f : 0.72f);
+                const float ay = (row == 0) ? 0.28f : ((row == 1) ? 0.50f : 0.72f);
+                const ImVec2 dotPos(cMin.x + (cMax.x - cMin.x) * ax, cMin.y + (cMax.y - cMin.y) * ay);
+                const ImU32 dotCol = ImGui::ColorConvertFloat4ToU32(selected ? pal.textOnAccent : pal.textMuted);
+                ImGui::GetWindowDrawList()->AddCircleFilled(dotPos, (std::max)(1.5f, 2.0f * scale), dotCol, 8);
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("%s", s_posTooltips[idx]);
@@ -1227,7 +1322,7 @@ bool drawAccentSwatches(const char* idPrefix, uint32_t& rgbTarget, const Resolve
         const float rad = sz * 0.46f;
         dl->AddCircleFilled(center, rad, ImGui::ColorConvertFloat4ToU32(rgbToImVec4(rgb)), 16);
         const ImU32 ringCol = (active || hov)
-            ? IM_COL32(255, 255, 255, 240)
+            ? ImGui::ColorConvertFloat4ToU32(style.palette.swatchRingActive)
             : ImGui::ColorConvertFloat4ToU32(style.palette.borderStrong);
         dl->AddCircle(center, rad, ringCol, 16, active ? 2.0f : 1.2f);
         ImGui::PopID();
@@ -1348,10 +1443,10 @@ void drawNavIcon(ImDrawList* dl, int tabId, ImVec2 center, float size, ImU32 col
 }
 
 void drawTextShadowed(ImDrawList* dl, ImFont* font, float fontSize, ImVec2 pos, ImU32 col,
-                      const char* text, bool shadow) {
+                      const char* text, bool shadow, ImU32 shadowCol) {
     if (!dl || !text) return;
     if (shadow) {
-        dl->AddText(font, fontSize, ImVec2(pos.x + 1.0f, pos.y + 1.0f), IM_COL32(0, 0, 0, 235), text);
+        dl->AddText(font, fontSize, ImVec2(pos.x + 1.0f, pos.y + 1.0f), shadowCol, text);
     }
     dl->AddText(font, fontSize, pos, col, text);
 }

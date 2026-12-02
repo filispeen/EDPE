@@ -1934,6 +1934,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             auto renderNavTabs = [&](bool vertical, float navW) {
                 if (vertical) {
                     ImGui::BeginChild("##f5_nav_rail", ImVec2(navW, 0.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+                    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
                     for (int i = 0; i < tabCount; ++i) {
                         const bool sel = (ui.active_tab == visibleTabs[i].id);
                         if (sel) {
@@ -1968,6 +1969,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             fgCol, visibleTabs[i].label);
                         ImGui::PopStyleColor(3);
                     }
+                    ImGui::PopStyleVar();
                     ImGui::EndChild();
                 } else {
                     const float availW = ImGui::GetContentRegionAvail().x;
@@ -1982,17 +1984,22 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     for (int i = 0; i < tabCount; ++i) {
                         if (i > 0) ImGui::SameLine();
                         const bool sel = (ui.active_tab == visibleTabs[i].id);
+                        const bool showBorder = mfdStyle || (pillStyle && sel);
+                        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, showBorder ? 1.0f : 0.0f);
                         if (sel) {
                             ImGui::PushStyleColor(ImGuiCol_Button,
-                                mfdStyle ? pal.accentPrimary : (pillStyle ? pal.surfaceHover : pal.accentMuted));
+                                mfdStyle ? pal.accentPrimary : pal.accentMuted);
                             ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
-                                mfdStyle ? pal.accentHover : pal.surfaceHover);
+                                mfdStyle ? pal.accentHover : pal.accentMuted);
                             ImGui::PushStyleColor(ImGuiCol_Text,
-                                mfdStyle ? pal.textOnAccent : (pillStyle ? pal.textPrimary : pal.accentPrimary));
+                                mfdStyle ? pal.textOnAccent : pal.accentPrimary);
+                            ImGui::PushStyleColor(ImGuiCol_Border,
+                                pillStyle ? pal.accentBorder : pal.borderControl);
                         } else {
                             ImGui::PushStyleColor(ImGuiCol_Button, mfdStyle ? pal.surfaceRecessed : ImVec4(0, 0, 0, 0));
                             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pal.surfaceHover);
                             ImGui::PushStyleColor(ImGuiCol_Text, pal.textSecondary);
+                            ImGui::PushStyleColor(ImGuiCol_Border, pal.borderControl);
                         }
                         if (ImGui::Button(visibleTabs[i].label, ImVec2(btnW, 26.0f * uiScale))) {
                             ui.active_tab = visibleTabs[i].id;
@@ -2005,7 +2012,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 ImVec2(rMax.x - 4.0f * uiScale, rMax.y),
                                 ImGui::ColorConvertFloat4ToU32(pal.accentPrimary));
                         }
-                        ImGui::PopStyleColor(3);
+                        ImGui::PopStyleColor(4);
+                        ImGui::PopStyleVar();
                     }
                     ImGui::PopStyleVar();
                     ImGui::Separator();
@@ -2074,6 +2082,18 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 const bool showLimCard = matchesFilter("fps limiter cap async timer presets");
 
                 if (!isDrawer && (showUpCard || showFgCard || showLimCard)) {
+                    auto reconKindColor = [&](edpe::ReconStatusKind kind) -> ImVec4 {
+                        switch (kind) {
+                        case edpe::ReconStatusKind::Active:        return pal.statusGood;
+                        case edpe::ReconStatusKind::NoDepth:       return pal.statusWarn;
+                        case edpe::ReconStatusKind::FallbackError: return pal.statusCrit;
+                        case edpe::ReconStatusKind::Standby:       return pal.textMuted;
+                        case edpe::ReconStatusKind::Inactive:
+                        default:                                   return pal.textSecondary;
+                        }
+                    };
+                    const ImVec4 reconCol = reconKindColor(cached_tel.reconStatusKind);
+
                     if (mStyle.menuLayout == MenuLayout::Bento) {
                         const float tileGap = 8.0f * uiScale;
                         const float tileW = (std::max)(80.0f, (ImGui::GetContentRegionAvail().x - tileGap * 2.0f) / 3.0f);
@@ -2088,7 +2108,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         } else {
                             std::snprintf(fpsTile, sizeof(fpsTile), "Uncapped");
                         }
-                        drawBentoTile("Reconstruction", cached_tel.upscalerInfoLine, cached_tel.reconStatusColor, mStyle, uiScale, tileW);
+                        drawBentoTile("Reconstruction", cached_tel.upscalerInfoLine, reconCol, mStyle, uiScale, tileW);
                         ImGui::SameLine(0.0f, tileGap);
                         drawBentoTile("Scene -> Output", resTile, pal.textPrimary, mStyle, uiScale, tileW);
                         ImGui::SameLine(0.0f, tileGap);
@@ -2103,7 +2123,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                         }
                         drawStatusStrip(cached_tel.reconStatusLine, cached_tel.resLine, rightVer,
-                                        cached_tel.reconStatusColor, mStyle, uiScale);
+                                        reconCol, mStyle, uiScale);
                     }
                 }
 

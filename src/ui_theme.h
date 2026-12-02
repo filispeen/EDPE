@@ -9,6 +9,15 @@ class Config;
 
 namespace edpe::ui_theme {
 
+namespace spacing {
+inline constexpr float k2Xs = 2.0f;
+inline constexpr float kXs  = 4.0f;
+inline constexpr float kSm  = 8.0f;
+inline constexpr float kMd  = 12.0f;
+inline constexpr float kLg  = 16.0f;
+inline constexpr float kXl  = 24.0f;
+} // namespace spacing
+
 enum class UiPreset : int {
     SiGHybrid = 0,     // 26/26: Holo Rail + Pill (ED Orange default)
     MinimalGlass = 1,  // 04/26: Borderless frosted glass + toggle switches
@@ -92,6 +101,8 @@ struct PresetMeta {
     bool uppercaseHeaders;
     bool pillSegmentedTabs;
     bool topAccentBarHud;
+    bool hudHeaderDivider;
+    bool hudGraphBorder;
 
     MenuLayout menuLayout;
     CornerShape menuShape;
@@ -126,7 +137,13 @@ struct ColorPalette {
     ImVec4 surfaceHover;
     ImVec4 surfaceTitlebar;
     ImVec4 borderSubtle;
+    ImVec4 borderControl;
     ImVec4 borderStrong;
+    ImVec4 trackBg;
+    ImVec4 cardAccentFill;
+    ImVec4 scanlineCol;
+    ImVec4 textShadow;
+    ImVec4 swatchRingActive;
     ImVec4 textPrimary;
     ImVec4 textSecondary;
     ImVec4 textMuted;
@@ -145,6 +162,8 @@ struct ColorPalette {
     ImVec4 chartGame;
     ImVec4 chartUpscaler;
     ImVec4 chartGrid;
+    ImVec4 chartFillTop;
+    ImVec4 chartFillBottom;
 };
 
 struct ResolvedSurfaceStyle {
@@ -164,6 +183,8 @@ struct ResolvedSurfaceStyle {
     float defaultGraphHeight = 46.0f;
     float hudFpsScale = 1.65f;
     bool topAccentBarHud = false;
+    bool hudHeaderDivider = true;
+    bool hudGraphBorder = true;
 
     CornerShape shape = CornerShape::Chamfer;
     float radius = 8.0f;
@@ -207,6 +228,7 @@ const PresetMeta& getPresetMeta(UiPreset preset);
 
 // WCAG 2.1 relative luminance in [0, 1] for sRGB 0..255 channels (threshold 0.17913).
 float wcagRelativeLuminance(uint32_t rgb);
+float wcagContrastRatio(const ImVec4& fg, const ImVec4& bg);
 ImVec4 contrastTextForAccent(uint32_t accentRgb);
 ImVec4 rgbToImVec4(uint32_t rgb, float alpha = 1.0f);
 uint32_t imVec4ToRgb(const ImVec4& c);
@@ -247,6 +269,6 @@ bool drawAccentSwatches(const char* idPrefix, uint32_t& rgbTarget, const Resolve
 bool drawSegmented(const char* idPrefix, const char* const* labels, int count, int& selectedIdx,
                    const ResolvedSurfaceStyle& style, float scale, float totalWidth = 0.0f);
 void drawTextShadowed(ImDrawList* dl, ImFont* font, float fontSize, ImVec2 pos, ImU32 col,
-                      const char* text, bool shadow);
+                      const char* text, bool shadow, ImU32 shadowCol = IM_COL32(0, 0, 0, 235));
 
 } // namespace edpe::ui_theme

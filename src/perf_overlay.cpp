@@ -269,9 +269,6 @@ void PerfTracker::updateCachedStats() {
     cachedStats_.ramAvailable = telemetry_.ramAvailable;
 
     // Pre-format all telemetry strings at 15 Hz / 66.67 ms for zero per-frame UI formatting overhead
-    cachedStats_.fpsColor = (cachedStats_.fps >= 58.0f) ? ImVec4(0.2f, 1.0f, 0.2f, 1.0f) :
-                            (cachedStats_.fps >= 30.0f) ? ImVec4(1.0f, 0.85f, 0.2f, 1.0f) :
-                                                          ImVec4(1.0f, 0.3f, 0.3f, 1.0f);
     snprintf(cachedStats_.fpsLine, sizeof(cachedStats_.fpsLine),
         "FPS: %5.1f | 1%% Low: %5.1f FPS", cachedStats_.fps, cachedStats_.onePercentLowFps);
     snprintf(cachedStats_.fpsNumLine, sizeof(cachedStats_.fpsNumLine), "%5.1f", cachedStats_.fps);
@@ -449,20 +446,27 @@ void PerfTracker::updateCachedStats() {
                 : (amd_active ? (isSr ? "FSR Super Resolution" : "FSR Native AA")
                               : (isSr ? "DLSS Super Resolution" : "DLAA")));
         if (isReconActive) {
-            cachedStats_.reconStatusColor = ImVec4(0.2f, 1.0f, 0.2f, 1.0f);
+            cachedStats_.reconStatusKind = ReconStatusKind::Active;
             snprintf(cachedStats_.reconStatusLine, sizeof(cachedStats_.reconStatusLine),
                 "Reconstruction: %s %s Active", backendName, techName);
-        } else if (dsvBinds == 0) {
-            cachedStats_.reconStatusColor = ImVec4(1.0f, 0.8f, 0.2f, 1.0f);
-            snprintf(cachedStats_.reconStatusLine, sizeof(cachedStats_.reconStatusLine),
-                "Reconstruction: %s %s (Initialized, no depth found)", backendName, techName);
         } else {
-            cachedStats_.reconStatusColor = ImVec4(0.7f, 0.7f, 0.7f, 1.0f);
-            snprintf(cachedStats_.reconStatusLine, sizeof(cachedStats_.reconStatusLine),
-                "Reconstruction: %s %s (Standby)", backendName, techName);
+            const auto& diag = upscaler.getDiagnostics();
+            if (diag.didRun && !diag.success) {
+                cachedStats_.reconStatusKind = ReconStatusKind::FallbackError;
+                snprintf(cachedStats_.reconStatusLine, sizeof(cachedStats_.reconStatusLine),
+                    "Reconstruction: %s %s (Fallback / Error)", backendName, techName);
+            } else if (dsvBinds == 0) {
+                cachedStats_.reconStatusKind = ReconStatusKind::NoDepth;
+                snprintf(cachedStats_.reconStatusLine, sizeof(cachedStats_.reconStatusLine),
+                    "Reconstruction: %s %s (Initialized, no depth found)", backendName, techName);
+            } else {
+                cachedStats_.reconStatusKind = ReconStatusKind::Standby;
+                snprintf(cachedStats_.reconStatusLine, sizeof(cachedStats_.reconStatusLine),
+                    "Reconstruction: %s %s (Standby)", backendName, techName);
+            }
         }
     } else {
-        cachedStats_.reconStatusColor = ImVec4(0.85f, 0.85f, 0.85f, 1.0f);
+        cachedStats_.reconStatusKind = ReconStatusKind::Inactive;
         snprintf(cachedStats_.reconStatusLine, sizeof(cachedStats_.reconStatusLine),
             "Reconstruction: Inactive (Scene %ux%u -> Output %ux%u)", rW, rH, oW, oH);
     }
@@ -637,7 +641,7 @@ void PerfTracker::renderFrametimeGraph(float width, float height, float scale,
 
     // Background & border
     drawList->AddRectFilled(pMin, pMax, ImGui::ColorConvertFloat4ToU32(pal.surfaceRecessed), r);
-    if (style.preset != ui_theme::UiPreset::MinimalGlass) {
+    if (style.hudGraphBorder) {
         drawList->AddRect(pMin, pMax, ImGui::ColorConvertFloat4ToU32(pal.borderSubtle), r);
     }
 
@@ -688,8 +692,8 @@ void PerfTracker::renderFrametimeGraph(float width, float height, float scale,
 
     if (count < 2) return;
 
-    const ImU32 colTotalTop = ImGui::ColorConvertFloat4ToU32(ImVec4(pal.chartTotal.x, pal.chartTotal.y, pal.chartTotal.z, 0.24f));
-    const ImU32 colTotalBot = ImGui::ColorConvertFloat4ToU32(ImVec4(pal.chartTotal.x, pal.chartTotal.y, pal.chartTotal.z, 0.02f));
+    const ImU32 colTotalTop = ImGui::ColorConvertFloat4ToU32(pal.chartFillTop);
+    const ImU32 colTotalBot = ImGui::ColorConvertFloat4ToU32(pal.chartFillBottom);
     const ImU32 colTotal    = ImGui::ColorConvertFloat4ToU32(pal.chartTotal);
     const ImU32 colGame     = ImGui::ColorConvertFloat4ToU32(pal.chartGame);
     const ImU32 colUpscaler = ImGui::ColorConvertFloat4ToU32(pal.chartUpscaler);
@@ -894,6 +898,16 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
         dl->ChannelsSetCurrent(1);
 
         const bool shadowTxt = style.lowAlphaTextShadow;
+        const ImU32 shadowCol = ImGui::ColorConvertFloat4ToU32(pal.textShadow);
+        auto drawShadowedColored = [&](ImVec4 col, const char* txt) {
+            if (shadowTxt) {
+                const ImVec2 p = ImGui::GetCursorScreenPos();
+                dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(p.x + 1.0f, p.y + 1.0f), shadowCol, txt);
+            }
+            ImGui::PushStyleColor(ImGuiCol_Text, col);
+            ImGui::TextUnformatted(txt);
+            ImGui::PopStyleColor();
+        };
         const ImVec4 sevCol = (cachedStats_.statusSeverity == 2) ? pal.statusCrit
                             : ((cachedStats_.statusSeverity == 1) ? pal.statusWarn : pal.statusGood);
         const ImVec4 sevBg  = (cachedStats_.statusSeverity == 2) ? pal.statusCritBg
@@ -921,7 +935,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             if (!style.modHeader) return;
             const float startX = ImGui::GetCursorScreenPos().x;
             const char* titleTxt = style.uppercaseHeaders ? "EDPE PERFORMANCE HUD" : "EDPE Performance HUD";
-            ImGui::TextColored(pal.textSecondary, "%s", titleTxt);
+            drawShadowedColored(pal.textSecondary, titleTxt);
             const char* pillTxt = override ? "Capture" : (cachedStats_.statusBadge[0] ? cachedStats_.statusBadge : "Smooth");
             const ImVec2 pillTextSz = ImGui::CalcTextSize(pillTxt);
             const float pillW = pillTextSz.x + 18.0f * scale;
@@ -934,10 +948,11 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                               ImGui::ColorConvertFloat4ToU32(sevBg), pillH * 0.5f);
             dl->AddCircleFilled(ImVec2(pPos.x + 7.0f * scale, pPos.y + pillH * 0.5f), 3.0f * scale,
                                 ImGui::ColorConvertFloat4ToU32(sevCol), 12);
-            dl->AddText(ImVec2(pPos.x + 13.0f * scale, pPos.y + 2.0f * scale),
-                        ImGui::ColorConvertFloat4ToU32(sevCol), pillTxt);
+            ui_theme::drawTextShadowed(dl, ImGui::GetFont(), ImGui::GetFontSize(),
+                                       ImVec2(pPos.x + 13.0f * scale, pPos.y + 2.0f * scale),
+                                       ImGui::ColorConvertFloat4ToU32(sevCol), pillTxt, shadowTxt, shadowCol);
             ImGui::Dummy(ImVec2(pillW, pillH));
-            if (style.preset != ui_theme::UiPreset::MinimalGlass) {
+            if (style.hudHeaderDivider) {
                 const float yLine = ImGui::GetCursorScreenPos().y + 1.0f;
                 dl->AddLine(ImVec2(startX, yLine),
                             ImVec2((std::max)(startX + targetW, pPos.x + pillW), yLine),
@@ -959,30 +974,30 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             const ImVec2 fpsPos = ImGui::GetCursorScreenPos();
             const float drawX = fpsPos.x + (std::max)(0.0f, slotSz.x - fpsSz.x);
             ui_theme::drawTextShadowed(dl, ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(drawX, fpsPos.y),
-                                       ImGui::ColorConvertFloat4ToU32(kpiCol), fpsBuf, shadowTxt);
+                                       ImGui::ColorConvertFloat4ToU32(kpiCol), fpsBuf, shadowTxt, shadowCol);
             ImGui::Dummy(ImVec2((std::max)(slotSz.x, fpsSz.x), fpsSz.y));
             ImGui::PopFont();
 
             ImGui::SameLine(0.0f, 4.0f * scale);
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (fpsSz.y - ImGui::GetTextLineHeight()) * 0.72f);
-            ImGui::TextColored(pal.textSecondary, "FPS");
+            drawShadowedColored(pal.textSecondary, "FPS");
 
             ImGui::SameLine(0.0f, compact ? 10.0f * scale : 18.0f * scale);
             ImGui::BeginGroup();
-            ImGui::TextColored(pal.textMuted, "1%% LOW");
+            drawShadowedColored(pal.textMuted, "1% LOW");
             if (monoFont) ImGui::PushFont(monoFont, 0.0f);
             const ImVec2 lowSlot = ImGui::CalcTextSize("999.9 FPS");
             const ImVec2 lowSz   = ImGui::CalcTextSize(lowBuf);
             const ImVec2 lowPos  = ImGui::GetCursorScreenPos();
-            dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), lowPos,
-                        ImGui::ColorConvertFloat4ToU32(sevCol), lowBuf);
+            ui_theme::drawTextShadowed(dl, ImGui::GetFont(), ImGui::GetFontSize(), lowPos,
+                                       ImGui::ColorConvertFloat4ToU32(sevCol), lowBuf, shadowTxt, shadowCol);
             ImGui::Dummy(ImVec2((std::max)(lowSlot.x, lowSz.x), lowSz.y));
             if (monoFont) ImGui::PopFont();
             ImGui::EndGroup();
 
             if (!override && cachedStats_.fgActive && cachedStats_.fgPresentedFpsLine[0]) {
                 if (monoFont) ImGui::PushFont(monoFont, 0.0f);
-                ImGui::TextColored(pal.accentPrimary, "%s", cachedStats_.fgPresentedFpsLine);
+                drawShadowedColored(pal.accentPrimary, cachedStats_.fgPresentedFpsLine);
                 if (monoFont) ImGui::PopFont();
             }
             ImGui::EndGroup();
@@ -1014,12 +1029,12 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                                   ImVec2(p.x + sw, p.y + (lineH + sw) * 0.5f),
                                   ImGui::ColorConvertFloat4ToU32(swatchCol), 2.0f * scale);
                 ImGui::SetCursorScreenPos(ImVec2(p.x + sw + 6.0f * scale, p.y));
-                ImGui::TextColored(pal.textSecondary, "%s", lbl);
+                drawShadowedColored(pal.textSecondary, lbl);
                 if (monoFont) ImGui::PushFont(monoFont, 0.0f);
                 const float valW = ImGui::CalcTextSize(val).x;
                 ImGui::SameLine();
                 ImGui::SetCursorScreenPos(ImVec2(p.x + rowW - valW, p.y));
-                ImGui::TextColored(valCol, "%s", val);
+                drawShadowedColored(valCol, val);
                 if (monoFont) ImGui::PopFont();
             };
 
@@ -1085,13 +1100,13 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
         auto renderSpecRowWithBar = [&](const char* key, const char* val, ImVec4 valCol,
                                         bool showBar, float frac, ImVec4 barCol, float colW) {
             const ImVec2 p = ImGui::GetCursorScreenPos();
-            ImGui::TextColored(pal.textMuted, "%s", key);
+            drawShadowedColored(pal.textMuted, key);
             const float labelEndX = ImGui::GetItemRectMax().x;
             if (monoFont) ImGui::PushFont(monoFont, 0.0f);
             const float vw = ImGui::CalcTextSize(val).x;
             ImGui::SameLine();
             ImGui::SetCursorScreenPos(ImVec2((std::max)(labelEndX + 10.0f * scale, p.x + colW - vw), p.y));
-            ImGui::TextColored(valCol, "%s", val);
+            drawShadowedColored(valCol, val);
             if (monoFont) ImGui::PopFont();
             if (showBar && style.modMeters) {
                 ui_theme::drawLoadBar(frac, ImGui::ColorConvertFloat4ToU32(barCol), style, scale, colW);

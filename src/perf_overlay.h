@@ -14,6 +14,14 @@
 
 namespace edpe {
 
+enum class ReconStatusKind : uint8_t {
+    Inactive = 0,
+    Active,
+    NoDepth,
+    Standby,
+    FallbackError
+};
+
 // Throttled (15 Hz / 66.67 ms) telemetry snapshot consumed by all text metrics in both overlays
 struct CachedTelemetryStats {
     float fps = 0.0f;
@@ -65,8 +73,7 @@ struct CachedTelemetryStats {
     char fgInfoLine[96]{};
     bool fpsLimitActive = false;
     char fpsLimitInfoLine[96]{};
-    ImVec4 fpsColor{0.2f, 1.0f, 0.2f, 1.0f};
-    ImVec4 reconStatusColor{0.2f, 1.0f, 0.2f, 1.0f};
+    ReconStatusKind reconStatusKind = ReconStatusKind::Inactive;
 };
 
 struct PerfTelemetry {

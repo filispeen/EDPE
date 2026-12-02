@@ -175,11 +175,110 @@ void testHeadlessThemedRender() {
     ImGui::DestroyContext(ctx);
 }
 
+void testStage1TokensAndWcag() {
+    using namespace edpe;
+    using namespace edpe::ui_theme;
+
+    // 1. All 3 themes meet WCAG contrast requirements for text, controls, and load bar tracks.
+    for (int t = 0; t < static_cast<int>(UiColorTheme::Count); ++t) {
+        Config cfg{};
+        applyPresetToConfig(cfg, 0, false);
+        cfg.uiColorTheme = t;
+        resetColorsToTheme(cfg);
+        const auto app = resolveAppearance(cfg);
+        const ColorPalette& p = app.hud.palette;
+
+        assert(wcagContrastRatio(p.borderControl, p.surfaceRaised) >= 3.0f);
+        assert(wcagContrastRatio(p.borderStrong, p.surfaceRaised) >= 3.0f);
+        assert(wcagContrastRatio(p.trackBg, p.surfaceHud) >= 3.0f);
+        assert(wcagContrastRatio(p.textMuted, p.surfaceHover) >= 4.5f);
+        assert(wcagContrastRatio(p.textPrimary, p.surfaceBase) >= 7.0f);
+
+        // Alpha-composite surfaceHud over a bright white star (#FFFFFF)
+        const float ha = p.surfaceHud.w;
+        const ImVec4 hudOverStar(
+            p.surfaceHud.x * ha + (1.0f - ha),
+            p.surfaceHud.y * ha + (1.0f - ha),
+            p.surfaceHud.z * ha + (1.0f - ha),
+            1.0f);
+        assert(wcagContrastRatio(p.textMuted, hudOverStar) >= 4.5f);
+    }
+
+    // 2. Custom light background flips textPrimary to dark ink with >= 7:1 contrast.
+    {
+        Config cfg{};
+        applyPresetToConfig(cfg, 0, false);
+        cfg.uiCustomColors = true;
+        cfg.uiMenuBgRgb = 0xE8EDF2u;
+        cfg.uiMenuAlpha = 96;
+        const auto app = resolveAppearance(cfg);
+        assert(app.menu.palette.textPrimary.x < 0.2f);
+        assert(wcagContrastRatio(app.menu.palette.textPrimary, app.menu.palette.surfaceBase) >= 7.0f);
+    }
+
+    // 3. Semantic HUD chrome tokens & user border override.
+    {
+        Config cfg{};
+        applyPresetToConfig(cfg, static_cast<int>(UiPreset::MinimalGlass), false);
+        auto appMin = resolveAppearance(cfg);
+        assert(!appMin.hud.hudHeaderDivider);
+        assert(!appMin.hud.hudGraphBorder);
+
+        cfg.uiHudBorder = 1; // Accent Glow override
+        appMin = resolveAppearance(cfg);
+        assert(appMin.hud.hudGraphBorder);
+
+        for (UiPreset pr : { UiPreset::SiGHybrid, UiPreset::CockpitHolo, UiPreset::TacticalRtss, UiPreset::SidebarBarHud }) {
+            applyPresetToConfig(cfg, static_cast<int>(pr), false);
+            const auto appPr = resolveAppearance(cfg);
+            assert(appPr.hud.hudHeaderDivider);
+            assert(appPr.hud.hudGraphBorder);
+        }
+    }
+
+    // 4. lowAlphaTextShadow activates for both menu and hud when alphaPct < 60, false at 86.
+    {
+        Config cfg{};
+        applyPresetToConfig(cfg, 0, false);
+        cfg.uiCustomColors = true;
+        cfg.uiColorMode = 1;
+        cfg.uiMenuAlpha = 50;
+        cfg.uiHudAlpha = 50;
+        auto appLow = resolveAppearance(cfg);
+        assert(appLow.menu.lowAlphaTextShadow);
+        assert(appLow.hud.lowAlphaTextShadow);
+
+        cfg.uiMenuAlpha = 86;
+        cfg.uiHudAlpha = 86;
+        auto appHigh = resolveAppearance(cfg);
+        assert(!appHigh.menu.lowAlphaTextShadow);
+        assert(!appHigh.hud.lowAlphaTextShadow);
+    }
+
+    // 5. applyImGuiStyle for Chamfer / Cyber ensures WindowPadding.x >= chamferSize * scale.
+    {
+        ImGuiStyle baseStyle{};
+        ImGuiStyle dstStyle{};
+        Config cfg{};
+        applyPresetToConfig(cfg, static_cast<int>(UiPreset::CockpitHolo), false);
+        const auto appHolo = resolveAppearance(cfg);
+        const float scale = 1.25f;
+        applyImGuiStyle(dstStyle, baseStyle, appHolo.menu, scale);
+        assert(dstStyle.WindowPadding.x >= appHolo.menu.chamferSize * scale);
+
+        cfg.uiMenuShape = static_cast<int>(CornerShape::Cyber);
+        const auto appCyber = resolveAppearance(cfg);
+        applyImGuiStyle(dstStyle, baseStyle, appCyber.menu, scale);
+        assert(dstStyle.WindowPadding.x >= appCyber.menu.chamferSize * scale);
+    }
+}
+
 } // namespace
 
 int main() {
     testPresetsAndContrast();
     testHeadlessThemedRender();
+    testStage1TokensAndWcag();
 
     ImGuiContext* ctx = ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
