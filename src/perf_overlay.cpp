@@ -274,11 +274,17 @@ void PerfTracker::updateCachedStats() {
     snprintf(cachedStats_.fpsNumLine, sizeof(cachedStats_.fpsNumLine), "%5.1f", cachedStats_.fps);
     snprintf(cachedStats_.lowFpsLine, sizeof(cachedStats_.lowFpsLine), "%5.1f FPS", cachedStats_.onePercentLowFps);
 
-    if (cachedStats_.onePercentLowFps < 30.0f ||
+    const auto flStats = FrameLimiter::instance().getStats();
+    cachedStats_.fpsLimitActive = flStats.enabled;
+    const float refTarget = (flStats.enabled && flStats.targetFps > 0.0f)
+        ? (std::min)(60.0f, flStats.targetFps)
+        : 60.0f;
+
+    if (cachedStats_.onePercentLowFps < refTarget * 0.50f ||
         (cachedStats_.fps > 10.0f && cachedStats_.onePercentLowFps < cachedStats_.fps * 0.55f)) {
         cachedStats_.statusSeverity = 2;
         snprintf(cachedStats_.statusBadge, sizeof(cachedStats_.statusBadge), "Stutter");
-    } else if (cachedStats_.onePercentLowFps < 55.0f ||
+    } else if (cachedStats_.onePercentLowFps < refTarget * 0.90f ||
                (cachedStats_.fps > 10.0f && cachedStats_.onePercentLowFps < cachedStats_.fps * 0.80f)) {
         cachedStats_.statusSeverity = 1;
         snprintf(cachedStats_.statusBadge, sizeof(cachedStats_.statusBadge), "Dip");
@@ -289,6 +295,7 @@ void PerfTracker::updateCachedStats() {
 
     const auto fgTel = FgRuntime::instance().telemetry();
     cachedStats_.fgActive = fgTel.active;
+    cachedStats_.fgPaused = fgTel.active && fgTel.pausedForMenu;
     if (fgTel.active) {
         const uint32_t presentedMult = (fgTel.presentedFramesThisCycle > 0)
                                            ? fgTel.presentedFramesThisCycle
@@ -298,10 +305,15 @@ void PerfTracker::updateCachedStats() {
         const float presented = (!fgTel.pausedForMenu && fgTel.generatedFramesThisCycle > 0)
                                     ? cachedStats_.fps * static_cast<float>(presentedMult)
                                     : cachedStats_.fps;
-        snprintf(cachedStats_.fgPresentedFpsLine, sizeof(cachedStats_.fgPresentedFpsLine),
-            interpOnly ? "Presented FPS (+FG): %5.1f (x%u interp)"
-                       : "Presented FPS (+FG): %5.1f (x%u)",
-            presented, presentedMult);
+        if (fgTel.pausedForMenu) {
+            snprintf(cachedStats_.fgPresentedFpsLine, sizeof(cachedStats_.fgPresentedFpsLine),
+                "Presented FPS (+FG): %5.1f (Paused)", presented);
+        } else {
+            snprintf(cachedStats_.fgPresentedFpsLine, sizeof(cachedStats_.fgPresentedFpsLine),
+                interpOnly ? "Presented FPS (+FG): %5.1f (x%u interp)"
+                           : "Presented FPS (+FG): %5.1f (x%u)",
+                presented, presentedMult);
+        }
         const char* fgName = (fgTel.activeBackend == FrameGenerationBackend::NvidiaDlssG)
                                  ? "NVIDIA DLSS-G"
                                  : (fgTel.activeBackend == FrameGenerationBackend::AmdFsrFg ? "AMD FSR FG" : "Off");
@@ -317,8 +329,6 @@ void PerfTracker::updateCachedStats() {
         snprintf(cachedStats_.fgInfoLine, sizeof(cachedStats_.fgInfoLine), "Off");
     }
 
-    const auto flStats = FrameLimiter::instance().getStats();
-    cachedStats_.fpsLimitActive = flStats.enabled;
     if (flStats.enabled) {
         const bool isInteger = std::fabs(flStats.targetFps - std::round(flStats.targetFps)) < 0.05f;
         if (flStats.lastFrameOverrun) {
@@ -382,7 +392,7 @@ void PerfTracker::updateCachedStats() {
                 isSr ? "NVIDIA DLSS" : "NVIDIA DLAA", scalePct);
         }
     } else {
-        snprintf(cachedStats_.upscalerInfoLine, sizeof(cachedStats_.upscalerInfoLine), "Bypass (Native) (100.0%%)");
+        snprintf(cachedStats_.upscalerInfoLine, sizeof(cachedStats_.upscalerInfoLine), "Native (100.0%%)");
     }
 
     char gpuNameUtf8[128]{};
@@ -623,7 +633,7 @@ void PerfTracker::updateTelemetry(IDXGISwapChain* swapChain) {
 
 void PerfTracker::renderFrametimeGraph(float width, float height, float scale,
                                        const ui_theme::ResolvedSurfaceStyle& style,
-                                       const PerfOverlayOverride* /*override*/) {
+                                       const PerfOverlayOverride* override) {
     const float graphWidth = (std::max)(width, 100.0f * scale);
     const float graphHeight = (std::max)(height, 36.0f * scale);
     const auto& pal = style.palette;
@@ -649,14 +659,20 @@ void PerfTracker::renderFrametimeGraph(float width, float height, float scale,
     const size_t count = (std::min)(totalCount, kGraphSampleCount);
     const size_t startIndex = (historyIndex_ + kFrametimeHistorySize - count) % kFrametimeHistorySize;
 
-    float maxMs = 20.0f;
+    float sampleMaxMs = 20.0f;
     for (size_t i = 0; i < count; ++i) {
         const auto& s = frametimeHistory_[(startIndex + i) % kFrametimeHistorySize];
-        if (s.totalMs > maxMs) maxMs = s.totalMs;
-        if (s.gameMs > maxMs) maxMs = s.gameMs;
+        if (s.totalMs > sampleMaxMs) sampleMaxMs = s.totalMs;
+        if (s.gameMs > sampleMaxMs) sampleMaxMs = s.gameMs;
     }
-    maxMs = (std::min)(std::ceil((maxMs * 1.16f) / 5.0f) * 5.0f, 120.0f);
-    if (maxMs < 20.0f) maxMs = 20.0f;
+    float targetMaxMs = (std::min)(std::ceil((sampleMaxMs * 1.16f) / 5.0f) * 5.0f, 120.0f);
+    if (targetMaxMs < 20.0f) targetMaxMs = 20.0f;
+    if (targetMaxMs >= graphMaxMsSmoothed_) {
+        graphMaxMsSmoothed_ = targetMaxMs;
+    } else {
+        graphMaxMsSmoothed_ = graphMaxMsSmoothed_ * 0.96f + targetMaxMs * 0.04f;
+    }
+    const float maxMs = (std::max)(20.0f, graphMaxMsSmoothed_);
 
     const float innerH = graphHeight - 6.0f * scale;
     const float bottomY = pMax.y - 2.0f * scale;
@@ -671,67 +687,95 @@ void PerfTracker::renderFrametimeGraph(float width, float height, float scale,
         }
     };
 
+    struct RefLabel { float y; const char* txt; };
+    RefLabel refLabels[4]{};
+    int refLabelCount = 0;
     if (graphHeight >= 38.0f * scale) {
         static constexpr float kRefs[4] = { 66.7f, 33.3f, 16.6f, 8.3f };
         static constexpr const char* kRefLabels[4] = { "66.7ms", "33.3ms", "16.6ms", "8.3ms" };
         float lastLabelY = -999.0f;
         const ImU32 gridCol = ImGui::ColorConvertFloat4ToU32(pal.chartGrid);
-        const ImU32 lblCol = ImGui::ColorConvertFloat4ToU32(pal.textMuted);
         for (int rIdx = 0; rIdx < 4; ++rIdx) {
             const float ms = kRefs[rIdx];
             if (ms >= maxMs * 0.92f || ms <= maxMs * 0.12f) continue;
             const float y = bottomY - (ms / maxMs) * innerH;
             drawDashedHLine(y, gridCol, 3.0f * scale, 3.0f * scale);
             if (std::fabs(y - lastLabelY) >= 13.0f * scale && y > pMin.y + 9.0f * scale && y < pMax.y - 4.0f * scale) {
-                const ImVec2 sz = ImGui::CalcTextSize(kRefLabels[rIdx]);
-                drawList->AddText(ImVec2(pMax.x - sz.x - 4.0f * scale, y - sz.y), lblCol, kRefLabels[rIdx]);
+                refLabels[refLabelCount++] = { y, kRefLabels[rIdx] };
                 lastLabelY = y;
             }
         }
     }
 
-    if (count < 2) return;
+    if (count >= 2) {
+        const ImU32 colTotalTop = ImGui::ColorConvertFloat4ToU32(pal.chartFillTop);
+        const ImU32 colTotalBot = ImGui::ColorConvertFloat4ToU32(pal.chartFillBottom);
+        const ImU32 colTotal    = ImGui::ColorConvertFloat4ToU32(pal.chartTotal);
+        const ImU32 colGame     = ImGui::ColorConvertFloat4ToU32(pal.chartGame);
+        const ImU32 colUpscaler = ImGui::ColorConvertFloat4ToU32(pal.chartUpscaler);
+        const ImVec2 whiteUv    = drawList->_Data->TexUvWhitePixel;
 
-    const ImU32 colTotalTop = ImGui::ColorConvertFloat4ToU32(pal.chartFillTop);
-    const ImU32 colTotalBot = ImGui::ColorConvertFloat4ToU32(pal.chartFillBottom);
-    const ImU32 colTotal    = ImGui::ColorConvertFloat4ToU32(pal.chartTotal);
-    const ImU32 colGame     = ImGui::ColorConvertFloat4ToU32(pal.chartGame);
-    const ImU32 colUpscaler = ImGui::ColorConvertFloat4ToU32(pal.chartUpscaler);
-
-    // Translucent gradient area under Total frametime
-    for (size_t i = 0; i < count - 1; ++i) {
-        const auto& s0 = frametimeHistory_[(startIndex + i) % kFrametimeHistorySize];
-        const auto& s1 = frametimeHistory_[(startIndex + i + 1) % kFrametimeHistorySize];
-        const float x0 = pMin.x + (static_cast<float>(i) / static_cast<float>(count - 1)) * graphWidth;
-        const float x1 = pMin.x + (static_cast<float>(i + 1) / static_cast<float>(count - 1)) * graphWidth;
-        const float y0 = bottomY - ((std::clamp)(s0.totalMs, 0.0f, maxMs) / maxMs) * innerH;
-        const float y1 = bottomY - ((std::clamp)(s1.totalMs, 0.0f, maxMs) / maxMs) * innerH;
-        drawList->AddQuadFilled(ImVec2(x0, y0), ImVec2(x1, y1),
-                                ImVec2(x1, pMax.y), ImVec2(x0, pMax.y),
-                                colTotalTop);
-        // Blend bottom fade subtly over lower strip
-        const float midY0 = y0 + (pMax.y - y0) * 0.65f;
-        const float midY1 = y1 + (pMax.y - y1) * 0.65f;
-        drawList->AddQuadFilled(ImVec2(x0, midY0), ImVec2(x1, midY1),
-                                ImVec2(x1, pMax.y), ImVec2(x0, pMax.y),
-                                colTotalBot);
-    }
-
-    auto plotSeries = [&](auto getVal, ImU32 col, float thickness) {
+        // Vertical vertex-alpha gradient under Total frametime
         for (size_t i = 0; i < count - 1; ++i) {
             const auto& s0 = frametimeHistory_[(startIndex + i) % kFrametimeHistorySize];
             const auto& s1 = frametimeHistory_[(startIndex + i + 1) % kFrametimeHistorySize];
             const float x0 = pMin.x + (static_cast<float>(i) / static_cast<float>(count - 1)) * graphWidth;
             const float x1 = pMin.x + (static_cast<float>(i + 1) / static_cast<float>(count - 1)) * graphWidth;
-            const float y0 = bottomY - ((std::clamp)(getVal(s0), 0.0f, maxMs) / maxMs) * innerH;
-            const float y1 = bottomY - ((std::clamp)(getVal(s1), 0.0f, maxMs) / maxMs) * innerH;
-            drawList->AddLine(ImVec2(x0, y0), ImVec2(x1, y1), col, thickness * scale);
+            const float y0 = bottomY - ((std::clamp)(s0.totalMs, 0.0f, maxMs) / maxMs) * innerH;
+            const float y1 = bottomY - ((std::clamp)(s1.totalMs, 0.0f, maxMs) / maxMs) * innerH;
+            drawList->PrimReserve(6, 4);
+            const ImDrawIdx vtxBase = static_cast<ImDrawIdx>(drawList->_VtxCurrentIdx);
+            drawList->PrimWriteVtx(ImVec2(x0, y0),     whiteUv, colTotalTop);
+            drawList->PrimWriteVtx(ImVec2(x1, y1),     whiteUv, colTotalTop);
+            drawList->PrimWriteVtx(ImVec2(x1, pMax.y), whiteUv, colTotalBot);
+            drawList->PrimWriteVtx(ImVec2(x0, pMax.y), whiteUv, colTotalBot);
+            drawList->PrimWriteIdx(vtxBase + 0);
+            drawList->PrimWriteIdx(vtxBase + 1);
+            drawList->PrimWriteIdx(vtxBase + 2);
+            drawList->PrimWriteIdx(vtxBase + 0);
+            drawList->PrimWriteIdx(vtxBase + 2);
+            drawList->PrimWriteIdx(vtxBase + 3);
         }
-    };
 
-    plotSeries([](const FrametimeSample& s) { return s.upscalerMs; }, colUpscaler, 1.2f);
-    plotSeries([](const FrametimeSample& s) { return s.gameMs; }, colGame, 1.15f);
-    plotSeries([](const FrametimeSample& s) { return s.totalMs; }, colTotal, 1.7f);
+        auto plotSeries = [&](auto getVal, ImU32 col, float thickness) {
+            for (size_t i = 0; i < count - 1; ++i) {
+                const auto& s0 = frametimeHistory_[(startIndex + i) % kFrametimeHistorySize];
+                const auto& s1 = frametimeHistory_[(startIndex + i + 1) % kFrametimeHistorySize];
+                const float x0 = pMin.x + (static_cast<float>(i) / static_cast<float>(count - 1)) * graphWidth;
+                const float x1 = pMin.x + (static_cast<float>(i + 1) / static_cast<float>(count - 1)) * graphWidth;
+                const float y0 = bottomY - ((std::clamp)(getVal(s0), 0.0f, maxMs) / maxMs) * innerH;
+                const float y1 = bottomY - ((std::clamp)(getVal(s1), 0.0f, maxMs) / maxMs) * innerH;
+                drawList->AddLine(ImVec2(x0, y0), ImVec2(x1, y1), col, thickness * scale);
+            }
+        };
+
+        const bool showUpscalerSeries = override
+            ? (override->upscalerMs > 0.0f)
+            : UpscalerManager::instance().isReconstructionActive();
+        if (showUpscalerSeries) {
+            plotSeries([](const FrametimeSample& s) { return s.upscalerMs; }, colUpscaler, 1.2f);
+        }
+        plotSeries([](const FrametimeSample& s) { return s.gameMs; }, colGame, 1.15f);
+        plotSeries([](const FrametimeSample& s) { return s.totalMs; }, colTotal, 1.7f);
+    }
+
+    // Draw reference labels on top of plotted series with a subtle scrim pill
+    if (refLabelCount > 0) {
+        const ImU32 scrimCol = ImGui::ColorConvertFloat4ToU32(
+            ImVec4(pal.surfaceRecessed.x, pal.surfaceRecessed.y, pal.surfaceRecessed.z, 0.85f));
+        const ImU32 lblCol = ImGui::ColorConvertFloat4ToU32(pal.textSecondary);
+        const float padX = 3.0f * scale;
+        const float padY = 1.0f * scale;
+        for (int i = 0; i < refLabelCount; ++i) {
+            const ImVec2 sz = ImGui::CalcTextSize(refLabels[i].txt);
+            const ImVec2 txtPos(pMax.x - sz.x - 5.0f * scale, refLabels[i].y - sz.y);
+            drawList->AddRectFilled(
+                ImVec2(txtPos.x - padX, txtPos.y - padY),
+                ImVec2(txtPos.x + sz.x + padX, txtPos.y + sz.y + padY),
+                scrimCol, 2.0f * scale);
+            drawList->AddText(txtPos, lblCol, refLabels[i].txt);
+        }
+    }
 }
 
 void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
@@ -748,7 +792,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
         blurTex = 0;
     }
 
-    const float PAD = 12.0f;
+    const float PAD = std::clamp(12.0f * scale, 8.0f, 24.0f);
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     const ImVec2 workPos = viewport->WorkPos;
     const ImVec2 workSize = viewport->WorkSize;
@@ -878,7 +922,14 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
 
     if (ImGui::Begin("##EDPE_PerfOverlay", nullptr, windowFlags)) {
         if (isMenuOpen && override == nullptr) {
-            if ((ImGui::IsWindowHovered() || ImGui::IsWindowFocused()) && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            const bool hudHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+            if (hudHovered) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+                if (!s_isDraggingHud) {
+                    ImGui::SetTooltip("Drag to reposition HUD");
+                }
+            }
+            if ((hudHovered || ImGui::IsWindowFocused()) && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 s_isDraggingHud = true;
                 s_dragStartWinPos = ImGui::GetWindowPos();
             }
@@ -931,18 +982,17 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             return sz;
         };
 
-        auto renderHeaderBlock = [&](float targetW) {
-            if (!style.modHeader) return;
-            const float startX = ImGui::GetCursorScreenPos().x;
-            const char* titleTxt = style.uppercaseHeaders ? "EDPE PERFORMANCE HUD" : "EDPE Performance HUD";
-            drawShadowedColored(pal.textSecondary, titleTxt);
-            const char* pillTxt = override ? "Capture" : (cachedStats_.statusBadge[0] ? cachedStats_.statusBadge : "Smooth");
+        const char* pillTxt = override ? "Capture" : (cachedStats_.statusBadge[0] ? cachedStats_.statusBadge : "Smooth");
+        const bool upActive = override ? (override->backendId > 0) : UpscalerManager::instance().isReconstructionActive();
+        const ImVec4 fgTextCol = cachedStats_.fgPaused ? pal.statusWarn : pal.accentPrimary;
+
+        auto drawStatusPill = [&](ImVec2 posOverride, bool usePosOverride) {
             const ImVec2 pillTextSz = ImGui::CalcTextSize(pillTxt);
             const float pillW = pillTextSz.x + 18.0f * scale;
             const float pillH = pillTextSz.y + 4.0f * scale;
-            const float pillX = (std::max)(ImGui::GetItemRectMax().x + 10.0f * scale, startX + targetW - pillW);
-            ImGui::SameLine();
-            ImGui::SetCursorScreenPos(ImVec2(pillX, ImGui::GetItemRectMin().y));
+            if (usePosOverride) {
+                ImGui::SetCursorScreenPos(posOverride);
+            }
             const ImVec2 pPos = ImGui::GetCursorScreenPos();
             dl->AddRectFilled(pPos, ImVec2(pPos.x + pillW, pPos.y + pillH),
                               ImGui::ColorConvertFloat4ToU32(sevBg), pillH * 0.5f);
@@ -952,10 +1002,24 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                                        ImVec2(pPos.x + 13.0f * scale, pPos.y + 2.0f * scale),
                                        ImGui::ColorConvertFloat4ToU32(sevCol), pillTxt, shadowTxt, shadowCol);
             ImGui::Dummy(ImVec2(pillW, pillH));
+            return ImVec2(pillW, pillH);
+        };
+
+        auto renderHeaderBlock = [&](float targetW) {
+            if (!style.modHeader) return;
+            const float startX = ImGui::GetCursorScreenPos().x;
+            const char* titleTxt = style.uppercaseHeaders ? "EDPE PERFORMANCE HUD" : "EDPE Performance HUD";
+            drawShadowedColored(pal.textSecondary, titleTxt);
+            const ImVec2 pillTextSz = ImGui::CalcTextSize(pillTxt);
+            const float pillW = pillTextSz.x + 18.0f * scale;
+            const float pillX = (std::max)(ImGui::GetItemRectMax().x + 10.0f * scale, startX + targetW - pillW);
+            ImGui::SameLine();
+            drawStatusPill(ImVec2(pillX, ImGui::GetItemRectMin().y), true);
+            const float pillRight = ImGui::GetItemRectMax().x;
             if (style.hudHeaderDivider) {
                 const float yLine = ImGui::GetCursorScreenPos().y + 1.0f;
                 dl->AddLine(ImVec2(startX, yLine),
-                            ImVec2((std::max)(startX + targetW, pPos.x + pillW), yLine),
+                            ImVec2((std::max)(startX + targetW, pillRight), yLine),
                             ImGui::ColorConvertFloat4ToU32(pal.borderSubtle), 1.0f);
                 ImGui::Dummy(ImVec2(0.0f, 3.0f * scale));
             }
@@ -995,9 +1059,14 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             if (monoFont) ImGui::PopFont();
             ImGui::EndGroup();
 
+            if (!style.modHeader) {
+                ImGui::SameLine(0.0f, 8.0f * scale);
+                drawStatusPill(ImVec2(0.0f, 0.0f), false);
+            }
+
             if (!override && cachedStats_.fgActive && cachedStats_.fgPresentedFpsLine[0]) {
                 if (monoFont) ImGui::PushFont(monoFont, 0.0f);
-                drawShadowedColored(pal.accentPrimary, cachedStats_.fgPresentedFpsLine);
+                drawShadowedColored(fgTextCol, cachedStats_.fgPresentedFpsLine);
                 if (monoFont) ImGui::PopFont();
             }
             ImGui::EndGroup();
@@ -1016,7 +1085,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             } else {
                 snprintf(gameBuf, sizeof(gameBuf), "%6.2f ms", cachedStats_.gameFrametimeMs);
                 snprintf(upBuf, sizeof(upBuf), "%6.2f ms",
-                         (UpscalerManager::instance().isReconstructionActive() && cachedStats_.upscalerFrametimeMs > 0.0f)
+                         (upActive && cachedStats_.upscalerFrametimeMs > 0.0f)
                              ? cachedStats_.upscalerFrametimeMs : 0.0f);
                 snprintf(totBuf, sizeof(totBuf), "%6.2f ms", cachedStats_.totalFrametimeMs);
             }
@@ -1039,9 +1108,9 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             };
 
             ImGui::BeginGroup();
-            drawFtRow("Game",     gameBuf, pal.chartGame,     pal.textPrimary);
-            drawFtRow("Upscaler", upBuf,   pal.chartUpscaler, pal.chartUpscaler);
-            drawFtRow("Total",    totBuf,  pal.chartTotal,    pal.chartTotal);
+            drawFtRow("Game",     gameBuf, pal.chartGame,                             pal.textPrimary);
+            drawFtRow("Upscaler", upBuf,   upActive ? pal.chartUpscaler : pal.textMuted, upActive ? pal.chartUpscaler : pal.textMuted);
+            drawFtRow("Total",    totBuf,  pal.chartTotal,                            pal.chartTotal);
             ImGui::EndGroup();
         };
 
@@ -1097,6 +1166,10 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             outCol1W = c1 + 4.0f * scale;
         };
 
+        auto utilBarCol = [&](unsigned pct) -> ImVec4 {
+            return (pct >= 90u) ? pal.statusCrit : ((pct >= 75u) ? pal.statusWarn : pal.accentPrimary);
+        };
+
         auto renderSpecRowWithBar = [&](const char* key, const char* val, ImVec4 valCol,
                                         bool showBar, float frac, ImVec4 barCol, float colW) {
             const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1109,12 +1182,23 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             drawShadowedColored(valCol, val);
             if (monoFont) ImGui::PopFont();
             if (showBar && style.modMeters) {
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 2.0f * scale);
                 ui_theme::drawLoadBar(frac, ImGui::ColorConvertFloat4ToU32(barCol), style, scale, colW);
+                ImGui::Dummy(ImVec2(0.0f, 3.0f * scale));
             }
         };
 
-        auto renderSpecsBlock = [&](float col0W, float col1W, bool twoColGrid) {
+        char compactGpuBuf[24]{};
+        if (cachedStats_.gpuLoadAvailable) {
+            snprintf(compactGpuBuf, sizeof(compactGpuBuf), "%3u%%", std::min(100u, cachedStats_.gpuUsagePct));
+        } else {
+            snprintf(compactGpuBuf, sizeof(compactGpuBuf), "N/A");
+        }
+
+        auto renderSpecsBlock = [&](float col0W, float col1W, bool twoColGrid, bool compactGpu = false) {
             if (!style.modSpecs) return;
+            const ImVec4 upCol = upActive ? pal.statusGood : pal.textSecondary;
+            const char* gpuDisplay = compactGpu ? compactGpuBuf : cachedStats_.gpuLine;
 
             if (twoColGrid) {
                 ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f * scale, 2.0f * scale));
@@ -1125,26 +1209,30 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
 
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
-                    renderSpecRowWithBar("Upscaler", upStr, pal.statusGood, false, 0.0f, pal.accentPrimary, col0W);
+                    renderSpecRowWithBar("Upscaler", upStr, upCol, false, 0.0f, pal.accentPrimary, col0W);
                     ImGui::TableSetColumnIndex(1);
-                    renderSpecRowWithBar("GPU", cachedStats_.gpuLine, pal.textPrimary,
-                                         cachedStats_.gpuLoadAvailable, cachedStats_.gpuUsagePct / 100.0f, pal.accentPrimary, col1W);
+                    renderSpecRowWithBar("GPU", gpuDisplay, pal.textPrimary,
+                                         cachedStats_.gpuLoadAvailable, cachedStats_.gpuUsagePct / 100.0f,
+                                         utilBarCol(cachedStats_.gpuUsagePct), col1W);
 
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
                     renderSpecRowWithBar("VRAM", cachedStats_.vramLine, pal.textPrimary,
-                                         cachedStats_.vramTotalBytes > 0, cachedStats_.vramUsagePct / 100.0f, pal.statusGood, col0W);
+                                         cachedStats_.vramTotalBytes > 0, cachedStats_.vramUsagePct / 100.0f,
+                                         utilBarCol(cachedStats_.vramUsagePct), col0W);
                     ImGui::TableSetColumnIndex(1);
                     renderSpecRowWithBar("CPU", cachedStats_.cpuLine, pal.textPrimary,
-                                         cachedStats_.cpuLoadAvailable, cachedStats_.cpuUsagePct / 100.0f, pal.accentPrimary, col1W);
+                                         cachedStats_.cpuLoadAvailable, cachedStats_.cpuUsagePct / 100.0f,
+                                         utilBarCol(cachedStats_.cpuUsagePct), col1W);
 
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
                     renderSpecRowWithBar("RAM", cachedStats_.ramLine, pal.textPrimary,
-                                         cachedStats_.ramAvailable, cachedStats_.ramUsagePct / 100.0f, pal.accentPrimary, col0W);
+                                         cachedStats_.ramAvailable, cachedStats_.ramUsagePct / 100.0f,
+                                         utilBarCol(cachedStats_.ramUsagePct), col0W);
                     ImGui::TableSetColumnIndex(1);
                     if (cachedStats_.fgActive) {
-                        renderSpecRowWithBar("FG", cachedStats_.fgInfoLine, pal.accentPrimary, false, 0.0f, pal.accentPrimary, col1W);
+                        renderSpecRowWithBar("FG", cachedStats_.fgInfoLine, fgTextCol, false, 0.0f, pal.accentPrimary, col1W);
                     } else {
                         renderSpecRowWithBar("Limit", limStr, pal.textPrimary, false, 0.0f, pal.accentPrimary, col1W);
                     }
@@ -1153,17 +1241,21 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                 ImGui::PopStyleVar();
             } else {
                 ImGui::BeginGroup();
-                renderSpecRowWithBar("Upscaler", upStr, pal.statusGood, false, 0.0f, pal.accentPrimary, col0W);
+                renderSpecRowWithBar("Upscaler", upStr, upCol, false, 0.0f, pal.accentPrimary, col0W);
                 renderSpecRowWithBar("GPU", cachedStats_.gpuLine, pal.textPrimary,
-                                     cachedStats_.gpuLoadAvailable, cachedStats_.gpuUsagePct / 100.0f, pal.accentPrimary, col0W);
+                                     cachedStats_.gpuLoadAvailable, cachedStats_.gpuUsagePct / 100.0f,
+                                     utilBarCol(cachedStats_.gpuUsagePct), col0W);
                 renderSpecRowWithBar("VRAM", cachedStats_.vramLine, pal.textPrimary,
-                                     cachedStats_.vramTotalBytes > 0, cachedStats_.vramUsagePct / 100.0f, pal.statusGood, col0W);
+                                     cachedStats_.vramTotalBytes > 0, cachedStats_.vramUsagePct / 100.0f,
+                                     utilBarCol(cachedStats_.vramUsagePct), col0W);
                 renderSpecRowWithBar("CPU", cachedStats_.cpuLine, pal.textPrimary,
-                                     cachedStats_.cpuLoadAvailable, cachedStats_.cpuUsagePct / 100.0f, pal.accentPrimary, col0W);
+                                     cachedStats_.cpuLoadAvailable, cachedStats_.cpuUsagePct / 100.0f,
+                                     utilBarCol(cachedStats_.cpuUsagePct), col0W);
                 renderSpecRowWithBar("RAM", cachedStats_.ramLine, pal.textPrimary,
-                                     cachedStats_.ramAvailable, cachedStats_.ramUsagePct / 100.0f, pal.accentPrimary, col0W);
+                                     cachedStats_.ramAvailable, cachedStats_.ramUsagePct / 100.0f,
+                                     utilBarCol(cachedStats_.ramUsagePct), col0W);
                 if (cachedStats_.fgActive) {
-                    renderSpecRowWithBar("Frame Gen", cachedStats_.fgInfoLine, pal.accentPrimary, false, 0.0f, pal.accentPrimary, col0W);
+                    renderSpecRowWithBar("Frame Gen", cachedStats_.fgInfoLine, fgTextCol, false, 0.0f, pal.accentPrimary, col0W);
                 }
                 if (cachedStats_.fpsLimitActive && !override) {
                     renderSpecRowWithBar("Limit", limStr, pal.textPrimary, false, 0.0f, pal.accentPrimary, col0W);
@@ -1178,23 +1270,59 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                       + ImGui::CalcTextSize("FPS").x
                       + 10.0f * scale
                       + measureMonoText("999.9 FPS").x;
+        if (!style.modHeader) {
+            kpiMinW += ImGui::CalcTextSize(pillTxt).x + 26.0f * scale;
+        }
         if (!override && cachedStats_.fgActive && cachedStats_.fgPresentedFpsLine[0]) {
             kpiMinW = (std::max)(kpiMinW, measureMonoText(cachedStats_.fgPresentedFpsLine).x);
         }
 
         const ui_theme::HudLayout layout = style.hudLayout;
         if (layout == ui_theme::HudLayout::Pill || layout == ui_theme::HudLayout::BarBottom) {
-            const float ftW = 148.0f * scale;
-            const float graphW = (layout == ui_theme::HudLayout::BarBottom ? 180.0f : 152.0f) * scale;
-            const float graphH = (layout == ui_theme::HudLayout::BarBottom ? 52.0f : 42.0f) * scale;
+            const bool isBarBottom = (layout == ui_theme::HudLayout::BarBottom);
+            float ftW = 148.0f * scale;
+            float graphW = (isBarBottom ? 180.0f : 152.0f) * scale;
+            const float graphH = isBarBottom
+                ? ((style.modMeters && style.modSpecs) ? 72.0f : 52.0f) * scale
+                : 42.0f * scale;
             float specCol0W = 0.0f, specCol1W = 0.0f;
-            if (layout == ui_theme::HudLayout::BarBottom) {
+            bool compactGpu = false;
+            if (isBarBottom) {
                 computeBarSpecColWidths(specCol0W, specCol1W);
             } else {
                 specCol0W = computeSingleSpecColW(220.0f * scale);
                 specCol1W = specCol0W;
             }
-            const float specsTotalW = (layout == ui_theme::HudLayout::BarBottom)
+
+            if (isBarBottom && workSize.x > 0.0f) {
+                const float maxBarW = (std::max)(320.0f, workSize.x - 2.0f * PAD - 2.0f * ImGui::GetStyle().WindowPadding.x);
+                auto calcNeededW = [&]() {
+                    float w = kpiMinW;
+                    if (style.modFt) w += 14.0f * scale + ftW;
+                    if (style.modGraph) w += 14.0f * scale + graphW;
+                    if (style.modSpecs) w += 26.0f * scale + specCol0W + specCol1W + 16.0f * scale;
+                    return w;
+                };
+                if (calcNeededW() > maxBarW && style.modGraph) {
+                    const float excess = calcNeededW() - maxBarW;
+                    graphW = (std::max)(100.0f * scale, graphW - excess);
+                }
+                if (calcNeededW() > maxBarW && style.modFt) {
+                    const float excess = calcNeededW() - maxBarW;
+                    ftW = (std::max)(118.0f * scale, ftW - excess);
+                }
+                if (calcNeededW() > maxBarW && style.modSpecs) {
+                    compactGpu = true;
+                    float c1Compact = 130.0f * scale;
+                    c1Compact = (std::max)(c1Compact, measureSpecRow("GPU", compactGpuBuf));
+                    c1Compact = (std::max)(c1Compact, measureSpecRow("CPU", "100%"));
+                    if (cachedStats_.fgActive) c1Compact = (std::max)(c1Compact, measureSpecRow("FG", cachedStats_.fgInfoLine));
+                    else c1Compact = (std::max)(c1Compact, measureSpecRow("Limit", limStr));
+                    specCol1W = (std::min)(specCol1W, c1Compact + 4.0f * scale);
+                }
+            }
+
+            const float specsTotalW = isBarBottom
                 ? (specCol0W + specCol1W + 16.0f * scale)
                 : specCol0W;
 
@@ -1206,24 +1334,31 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                 renderHeaderBlock((std::max)(hdrW, 240.0f * scale));
             }
 
+            const float rowStartY = ImGui::GetCursorScreenPos().y;
+            float leftBlocksMaxY = rowStartY;
             renderKpiBlock(true);
+            leftBlocksMaxY = (std::max)(leftBlocksMaxY, ImGui::GetItemRectMax().y);
 
             if (style.modFt) {
                 ImGui::SameLine(0.0f, 14.0f * scale);
                 renderFrametimesBlock(ftW);
+                leftBlocksMaxY = (std::max)(leftBlocksMaxY, ImGui::GetItemRectMax().y);
             }
             if (style.modGraph) {
                 ImGui::SameLine(0.0f, 14.0f * scale);
                 renderFrametimeGraph(graphW, graphH, scale, style, override);
+                leftBlocksMaxY = (std::max)(leftBlocksMaxY, ImGui::GetItemRectMax().y);
             }
             if (style.modSpecs) {
                 ImGui::SameLine(0.0f, 14.0f * scale);
                 const ImVec2 divP = ImGui::GetCursorScreenPos();
-                dl->AddLine(ImVec2(divP.x, divP.y),
-                            ImVec2(divP.x, divP.y + (std::max)(graphH, 48.0f * scale)),
-                            ImGui::ColorConvertFloat4ToU32(pal.borderSubtle), 1.0f);
                 ImGui::SetCursorScreenPos(ImVec2(divP.x + 12.0f * scale, divP.y));
-                renderSpecsBlock(specCol0W, specCol1W, layout == ui_theme::HudLayout::BarBottom);
+                renderSpecsBlock(specCol0W, specCol1W, isBarBottom, compactGpu);
+                const float specsMaxY = ImGui::GetItemRectMax().y;
+                const float divBottomY = (std::max)(leftBlocksMaxY, specsMaxY);
+                dl->AddLine(ImVec2(divP.x, rowStartY),
+                            ImVec2(divP.x, divBottomY),
+                            ImGui::ColorConvertFloat4ToU32(pal.borderSubtle), 1.0f);
             }
         } else if (layout == ui_theme::HudLayout::Split2Col) {
             const float leftW = (std::max)(182.0f * scale, kpiMinW + 4.0f * scale);
@@ -1307,6 +1442,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
         if (cfg.enableProfiler && style.hudLayout != ui_theme::HudLayout::Pill &&
             style.hudLayout != ui_theme::HudLayout::BarBottom) {
             ImGui::Separator();
+            if (monoFont) ImGui::PushFont(monoFont, 0.0f);
             ImGui::TextColored(pal.statusWarn, "CPU Profiler (120f avg):");
             ImGui::Text("  Map/Unmap (CB/Jitter): %6.3f ms", profilerDisplay_.mapMs);
             ImGui::Text("  OMSetRenderTargets:    %6.3f ms", profilerDisplay_.omMs);
@@ -1320,6 +1456,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             ImGui::Text("  ColorPrep (%s):   %6.3f ms", profilerDisplay_.directColorActive ? "Direct" : "Copy  ", profilerDisplay_.gpuColorPrepMs);
             ImGui::Text("  UpscaleEval / UI Comp: %6.3f / %6.3f ms", profilerDisplay_.gpuUpscaleEvalMs, profilerDisplay_.gpuUiCompositeMs);
             ImGui::Text("  HudBloom / EDPE Total: %6.3f / %6.3f ms", profilerDisplay_.gpuHudBloomMs, profilerDisplay_.gpuEdpeTotalMs);
+            if (monoFont) ImGui::PopFont();
         }
 
         const ImVec2 winMin = ImGui::GetWindowPos();

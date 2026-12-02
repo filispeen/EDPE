@@ -69,6 +69,7 @@ struct CachedTelemetryStats {
     char resLine[96]{};
     char reconStatusLine[96]{};
     bool fgActive = false;
+    bool fgPaused = false;
     char fgPresentedFpsLine[64]{};
     char fgInfoLine[96]{};
     bool fpsLimitActive = false;
@@ -171,6 +172,7 @@ private:
     LARGE_INTEGER currentPresentStart_{};
 
     float smoothedFrametimeMs_ = 16.67f;
+    float graphMaxMsSmoothed_ = 20.0f;
 
     struct FrametimeSample {
         float gameMs = 0.0f;
