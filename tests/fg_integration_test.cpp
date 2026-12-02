@@ -191,7 +191,7 @@ int main() {
     wc.lpfnWndProc = &fgIntegrationTestWndProc;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"EDPE_FgIntegrationTestWnd";
-    RegisterClassExW(&wc);
+    REQUIRE(RegisterClassExW(&wc) != 0);
 
     HWND mainHwnd = CreateWindowExW(
         0, wc.lpszClassName, L"EDPE FG Integration Test",
