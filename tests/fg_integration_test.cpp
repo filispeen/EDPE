@@ -59,6 +59,7 @@ bool runDestroyOnceAndDuplicate(HWND parent, HWND child) {
     const bool handled2 = edpe::FgRuntime::handleWindowMessage(
         parent, kWmEdpeFgDestroyChildForTest, 0, reinterpret_cast<LPARAM>(child), &res2);
     if (!handled2) return false;                                 // the message is still claimed
+    if (res2 != 1) return false;                               // handler claims an invalid child with res 1
     return true;
 }
 
