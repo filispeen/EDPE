@@ -60,7 +60,7 @@ constexpr PresetMeta kPresets[static_cast<int>(UiPreset::Count)] = {
         UiPreset::MinimalGlass,
         "2. Minimal Glass",
         "Minimal Glass",
-        "Borderless frosted glass, pill-segmented tabs, hairline dividers, toggle switches & capsule HUD.",
+        "Frosted glass cards, pill-segmented tabs, hairline dividers, toggle switches & clean vertical HUD.",
         UiColorTheme::Slate,
         2,      // Top-Right
         448.0f,
@@ -1384,6 +1384,14 @@ bool drawPosGrid(Config& cfg, const ResolvedSurfaceStyle& style, float scale) {
         ImGui::TextColored(pal.accentPrimary, "%s", s_posTooltips[c]);
     }
     ImGui::TextColored(pal.textMuted, "Controls EDPE Performance HUD anchor.");
+    if (isDragged) {
+        if (ImGui::SmallButton("Reset HUD Pos")) {
+            cfg.perfOverlayPosX = -1.0f;
+            cfg.perfOverlayPosY = -1.0f;
+            cfg.perfOverlayCorner = getPresetMeta(cfg.uiPreset).defaultHudCorner;
+            changed = true;
+        }
+    }
     ImGui::EndGroup();
 
     return changed;
