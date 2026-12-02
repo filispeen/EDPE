@@ -117,7 +117,17 @@ int main() {
     ComPtr<IDXGIFactory4> factory;
     REQUIRE(SUCCEEDED(createFactory2(0, IID_PPV_ARGS(&factory))));
 
-    std::printf("Testing teardown...\n");
+    // Scenario 5: the gone-parent log line. The real cross-thread gone-parent state (live child of a dead
+    // thread) cannot be reproduced in-process — Windows reaps a thread's windows at thread exit, and a live
+    // owner would answer the destroy instead of leaving the child unreaped. Scenario 5 therefore pins the
+    // exact logged text against kFgDestroyChildNoParentMessage, and scenario 3 already proves
+    // handleWindowMessage claims the destroy message even when its child is invalid. CPU-only: runs before
+    // D3D11CreateDevice so GPU-less CI runners exercise it too.
+    {
+        REQUIRE(std::wcscmp(edpe::kFgDestroyChildNoParentMessage,
+                            L"EDPE FG: overlay child left unreaped; no live game window to send the destroy message to") == 0);
+        std::printf("gone-parent constant pinned\n");
+    }
 
     // Destroy-message teardown scenarios (CPU-only windows, no FG required): the child is destroyed exactly once,
     // a duplicate message is claimed but inert, and a hidden parent still destroys its child without any other effect.
