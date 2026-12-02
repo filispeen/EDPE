@@ -26,6 +26,7 @@
 #include "jitter_debug_pass.h"
 #include "motion_class_debug_pass.h"
 #include "hud_debug_pass.h"
+#include "linear_blit_pass.h"
 #include "jitter_view_recorder.h"
 #include "profiler.h"
 #include "renderdoc_support.h"
@@ -1075,7 +1076,51 @@ std::atomic<UINT> s_observed_scene_height{0};
 unsigned long long s_observed_scene_frame = ~0ull;
 std::atomic<UINT> s_swapchain_width{0};
 std::atomic<UINT> s_swapchain_height{0};
+std::atomic<UINT> s_recon_output_width{0};
+std::atomic<UINT> s_recon_output_height{0};
+std::atomic<UINT> s_observed_display_dsv_width{0};
+std::atomic<UINT> s_observed_display_dsv_height{0};
+std::atomic<unsigned long long> s_observed_display_dsv_frame{~0ull};
 std::atomic<ID3D11Resource*> s_swapchain_backbuffer{nullptr};
+
+static void updateReconOutputResolution(UINT swapchainW, UINT swapchainH, bool forceXmlRefresh = false) {
+    if (!swapchainW || !swapchainH) return;
+    const auto disp = edpe::Config::readEliteDisplaySettings(forceXmlRefresh);
+    const bool isBorderless = (disp.valid && disp.fullScreen == 2);
+    const auto target = edpe::resolveReconstructionOutputTarget(
+        swapchainW, swapchainH, disp.screenWidth, disp.screenHeight, isBorderless);
+    s_recon_output_width.store(target.reconWidth, std::memory_order_relaxed);
+    s_recon_output_height.store(target.reconHeight, std::memory_order_relaxed);
+
+    static UINT s_loggedReconW = 0;
+    static UINT s_loggedReconH = 0;
+    static UINT s_loggedSwapW = 0;
+    static UINT s_loggedSwapH = 0;
+    static bool s_loggedNeedBlit = false;
+    if (s_loggedReconW != target.reconWidth || s_loggedReconH != target.reconHeight ||
+        s_loggedSwapW != swapchainW || s_loggedSwapH != swapchainH ||
+        s_loggedNeedBlit != target.needsPresentBlit) {
+        const bool wasNeedBlit = s_loggedNeedBlit;
+        s_loggedReconW = target.reconWidth;
+        s_loggedReconH = target.reconHeight;
+        s_loggedSwapW = swapchainW;
+        s_loggedSwapH = swapchainH;
+        s_loggedNeedBlit = target.needsPresentBlit;
+        if (target.needsPresentBlit) {
+            wchar_t msg[192];
+            swprintf_s(msg,
+                L"EDPE: reconstruction target %ux%u (Borderless Display Resolution, swapchain %ux%u)",
+                target.reconWidth, target.reconHeight, swapchainW, swapchainH);
+            EdpeLog(msg);
+        } else if (wasNeedBlit) {
+            wchar_t msg[160];
+            swprintf_s(msg,
+                L"EDPE: reconstruction target matches swapchain (%ux%u)",
+                swapchainW, swapchainH);
+            EdpeLog(msg);
+        }
+    }
+}
 unsigned long long motion_depth_frame = ~0ull;
 Microsoft::WRL::ComPtr<ID3D11Texture2D> motion_depth;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_depth_view;
@@ -1838,14 +1883,18 @@ edpe::ProjectionJitter getOrUpdateSceneProjectionJitter() {
 
         const UINT scW = s_swapchain_width.load(std::memory_order_relaxed);
         const UINT scH = s_swapchain_height.load(std::memory_order_relaxed);
+        const UINT reconW = s_recon_output_width.load(std::memory_order_relaxed);
+        const UINT reconH = s_recon_output_height.load(std::memory_order_relaxed);
+        const UINT effOutW = reconW ? reconW : scW;
+        const UINT effOutH = reconH ? reconH : scH;
         const UINT sceneW = s_observed_scene_width.load(std::memory_order_relaxed);
         const UINT sceneH = s_observed_scene_height.load(std::memory_order_relaxed);
-        const UINT rW = (sceneW > 0 && (!scW || sceneW <= scW)) ? sceneW : scW;
-        const UINT rH = (sceneH > 0 && (!scH || sceneH <= scH)) ? sceneH : scH;
+        const UINT rW = (sceneW > 0 && (!effOutW || sceneW <= effOutW)) ? sceneW : effOutW;
+        const UINT rH = (sceneH > 0 && (!effOutH || sceneH <= effOutH)) ? sceneH : effOutH;
 
         const unsigned base_phases = s_jitter_phase_count.load(std::memory_order_relaxed);
         const unsigned phases = edpe::UpscalerManager::instance().getRecommendedJitterPhaseCount(
-            base_phases, rW, rH, scW, scH);
+            base_phases, rW, rH, effOutW, effOutH);
         const unsigned prev_phases = s_active_jitter_phases.exchange(phases, std::memory_order_relaxed);
         if (prev_phases != 0 && phases != prev_phases && jitter_frame_index.load(std::memory_order_relaxed) > 0) {
             s_phase_count_changed_reset.store(true, std::memory_order_release);
@@ -5345,15 +5394,22 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
             edpe::UpscalerManager::instance().isReconstructionActive() ||
             s_jitter_debug_view.load(std::memory_order_relaxed) ||
             s_hud_debug_view.load(std::memory_order_relaxed);
-        const UINT pass53OutW = s_swapchain_width.load(std::memory_order_relaxed);
-        const UINT pass53OutH = s_swapchain_height.load(std::memory_order_relaxed);
+        const UINT pass53BbW = s_swapchain_width.load(std::memory_order_relaxed);
+        const UINT pass53BbH = s_swapchain_height.load(std::memory_order_relaxed);
+        const UINT pass53ReconW = s_recon_output_width.load(std::memory_order_relaxed);
+        const UINT pass53ReconH = s_recon_output_height.load(std::memory_order_relaxed);
+        const UINT pass53OutW = pass53ReconW ? pass53ReconW : pass53BbW;
+        const UINT pass53OutH = pass53ReconH ? pass53ReconH : pass53BbH;
         const UINT pass53SceneW = s_observed_scene_width.load(std::memory_order_relaxed);
         const UINT pass53SceneH = s_observed_scene_height.load(std::memory_order_relaxed);
         const bool pass53SubNative =
             (pass53OutW > 0 && pass53OutH > 0 && pass53SceneW > 0 && pass53SceneH > 0 &&
              (pass53SceneW < pass53OutW || pass53SceneH < pass53OutH));
+        const bool pass53ScaledPresent =
+            (pass53BbW > 0 && pass53BbH > 0 && pass53SceneW > 0 && pass53SceneH > 0 &&
+             (pass53SceneW != pass53BbW || pass53SceneH != pass53BbH));
         const bool allowPass53Eval =
-            s_preserve_native_ui.load(std::memory_order_relaxed) || pass53SubNative;
+            s_preserve_native_ui.load(std::memory_order_relaxed) || pass53SubNative || pass53ScaledPresent;
         if (bbRes && wantUpscale && allowPass53Eval && !s_upscale_evaluated_this_frame &&
             s_post_ldr_backbuffer_bound &&
             count >= 3 && count <= 6 && instance_count == 1 &&
@@ -5401,7 +5457,8 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
                     t0Tex->GetDesc(&t0Desc);
                     const bool dimsMatch =
                         (pass53SceneW > 0 && pass53SceneH > 0 && t0Desc.Width == pass53SceneW && t0Desc.Height == pass53SceneH) ||
-                        (pass53OutW > 0 && pass53OutH > 0 && t0Desc.Width == pass53OutW && t0Desc.Height == pass53OutH);
+                        (pass53OutW > 0 && pass53OutH > 0 && t0Desc.Width == pass53OutW && t0Desc.Height == pass53OutH) ||
+                        (pass53BbW > 0 && pass53BbH > 0 && t0Desc.Width == pass53BbW && t0Desc.Height == pass53BbH);
                     if (t0Desc.SampleDesc.Count == 1 && isLdrSceneColorFormat(t0Desc.Format) && dimsMatch) {
                         scene_ldr_source = t0Tex;
                         matchedLdrSlot = 0;
@@ -11011,6 +11068,11 @@ static Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_comp_eval_rtv;
 static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_comp_final_tex;
 static Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_comp_final_rtv;
 static Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> s_comp_final_uav;
+static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_recon_composite_tex;
+static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_recon_composite_srv;
+static Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_recon_composite_rtv;
+static Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> s_recon_composite_uav;
+static std::unique_ptr<edpe::LinearBlitPass> s_linear_blit_pass;
 static Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> s_backbuffer_uav;
 static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_dlaa_input;
 static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_dlaa_input_srv;
@@ -11112,7 +11174,7 @@ static bool compositeDivertedHudFallbackToRtv(ID3D11DeviceContext* context,
     if (edpe::UiLayer::instance().device() != dev.Get() ||
         edpe::UiLayer::instance().width() != width ||
         edpe::UiLayer::instance().height() != height) {
-        edpe::UiLayer::instance().resize(dev.Get(), width, height);
+        return false;
     }
     context->CopyResource(s_backbuffer_copy.Get(), targetTex);
     return edpe::UiLayer::instance().compositeToRtv(
@@ -11484,10 +11546,16 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     presentBackbuffer->GetDesc(&backbufferDesc);
     if (!backbufferDesc.Width || !backbufferDesc.Height || backbufferDesc.SampleDesc.Count != 1) return;
 
+    const UINT reconW = s_recon_output_width.load(std::memory_order_relaxed);
+    const UINT reconH = s_recon_output_height.load(std::memory_order_relaxed);
+    const UINT outW = (reconW > 0 && reconH > 0) ? reconW : backbufferDesc.Width;
+    const UINT outH = (reconW > 0 && reconH > 0) ? reconH : backbufferDesc.Height;
+    const bool needsPresentBlit = (outW != backbufferDesc.Width || outH != backbufferDesc.Height);
+
     D3D11_TEXTURE2D_DESC depthDesc{};
     scene_depth_source->GetDesc(&depthDesc);
     if (!depthDesc.Width || !depthDesc.Height ||
-        depthDesc.Width > backbufferDesc.Width || depthDesc.Height > backbufferDesc.Height) {
+        depthDesc.Width > outW || depthDesc.Height > outH) {
         return;
     }
 
@@ -11499,12 +11567,12 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     scene_depth_source->GetDevice(&sceneDevice);
     if (!sceneDevice) sceneDevice = presentDevice;
 
-    const bool isSubNative = (depthDesc.Width < backbufferDesc.Width ||
-                              depthDesc.Height < backbufferDesc.Height);
+    const bool isSubNative = (depthDesc.Width < outW || depthDesc.Height < outH);
+    const bool dimsDifferFromBb = (depthDesc.Width != backbufferDesc.Width || depthDesc.Height != backbufferDesc.Height);
     const auto desiredMode = (isSubNative &&
                               upscaler.getBackend() != edpe::UpscalerBackend::Taa &&
                               upscaler.getBackend() != edpe::UpscalerBackend::BasicTaa)
-        ? edpe::selectModeByRatio(depthDesc.Width, backbufferDesc.Width)
+        ? edpe::selectModeByRatio(depthDesc.Width, outW)
         : edpe::UpscaleMode::NativeAA;
     upscaler.setMode(desiredMode);
     {
@@ -11514,13 +11582,13 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 static_cast<int>(activeBackend),
                 static_cast<int>(desiredMode),
                 depthDesc.Width,
-                backbufferDesc.Width,
+                outW,
                 edpe::Config::instance().mipLodBiasOffset)
             : 0.0f;
         auto& samplerMgr = edpe::SamplerBiasManager::instance();
         samplerMgr.setTargetBias(liveBias);
         if (upscale_active && activeBackend == edpe::UpscalerBackend::Taa) {
-            const bool nativeTaa = (depthDesc.Width == 0 || backbufferDesc.Width == 0 || depthDesc.Width >= backbufferDesc.Width);
+            const bool nativeTaa = (depthDesc.Width == 0 || outW == 0 || depthDesc.Width >= outW);
             samplerMgr.setForceAniso16x(edpe::Config::instance().taaForceAniso16x);
             samplerMgr.setNativeTaaBiasGuard(nativeTaa);
         } else {
@@ -11551,11 +11619,11 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     if (hdrInput) {
         if (preserveCockpitHud && s_clean_hdr_scene_texture && s_clean_hdr_scene_frame == rendered) {
             rawColorChoice = s_clean_hdr_scene_texture.Get();
-        } else if (isSubNative && scene_hdr_color_source && scene_hdr_color_frame == rendered) {
+        } else if ((isSubNative || dimsDifferFromBb) && scene_hdr_color_source && scene_hdr_color_frame == rendered) {
             rawColorChoice = scene_hdr_color_source.Get();
-        } else if (isSubNative && ldrCandidate) {
+        } else if ((isSubNative || dimsDifferFromBb) && ldrCandidate) {
             rawColorChoice = ldrCandidate;
-        } else if (!isSubNative) {
+        } else if (!isSubNative && !dimsDifferFromBb) {
             rawColorChoice = scene_hdr_color_source ? scene_hdr_color_source.Get() : presentBackbuffer;
         } else {
             if (s_last_skip_counted_frame != rendered) {
@@ -11567,9 +11635,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             return;
         }
     } else {
-        if (isSubNative && ldrCandidate) {
+        if ((isSubNative || dimsDifferFromBb) && ldrCandidate) {
             rawColorChoice = ldrCandidate;
-        } else if (!isSubNative) {
+        } else if (!isSubNative && !dimsDifferFromBb) {
             // When Preserve Native UI is ON, prefer scene_ldr_source (Pass 52 Tonemapping output before
             // Pass 53/54 2D UI). When Preserve Native UI is OFF at native resolution, feed
             // presentBackbuffer so the upscaler processes the full frame including 2D menus and HUD
@@ -11628,10 +11696,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                               debDesc.Width == depthDesc.Width &&
                               debDesc.Height == depthDesc.Height);
         }
-        if (!validDebounced || isSubNative != (depthDesc.Width < backbufferDesc.Width || depthDesc.Height < backbufferDesc.Height)) {
+        if (!validDebounced || isSubNative != (depthDesc.Width < outW || depthDesc.Height < outH)) {
             resetTemporalPathDebounce();
         }
-    } else if (s_has_debounced_source && s_debounced_is_backbuffer && isSubNative) {
+    } else if (s_has_debounced_source && s_debounced_is_backbuffer && (isSubNative || dimsDifferFromBb)) {
         resetTemporalPathDebounce();
     }
 
@@ -11683,7 +11751,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         if (!colorDev || colorDev.Get() != sceneDevice.Get() ||
             srcColorDesc.Width != depthDesc.Width || srcColorDesc.Height != depthDesc.Height) {
             resetTemporalPathDebounce();
-            if (!isSubNative) {
+            if (!isSubNative && !dimsDifferFromBb) {
                 chosenColor = presentBackbuffer;
             } else {
                 static unsigned long long s_last_dim_log = ~0ull;
@@ -11777,6 +11845,11 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_comp_final_tex.Reset();
         s_comp_final_rtv.Reset();
         s_comp_final_uav.Reset();
+        s_recon_composite_tex.Reset();
+        s_recon_composite_srv.Reset();
+        s_recon_composite_rtv.Reset();
+        s_recon_composite_uav.Reset();
+        s_linear_blit_pass.reset();
         s_backbuffer_rtv.Reset();
         s_backbuffer_uav.Reset();
         s_cached_backbuffer_ptr = nullptr;
@@ -11822,7 +11895,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_first_exec_logged = true;
         wchar_t msg[192];
         swprintf_s(msg, L"EDPE: tryTemporalUpscale executing frame=%llu render=%ux%u output=%ux%u",
-            frame, depthDesc.Width, depthDesc.Height, backbufferDesc.Width, backbufferDesc.Height);
+            frame, depthDesc.Width, depthDesc.Height, outW, outH);
         EdpeLog(msg);
     }
 
@@ -12306,8 +12379,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     inputs.motionSrv = (motion_pass && need_motion) ? activeMotionSrv : nullptr;
     inputs.renderWidth = depthDesc.Width;
     inputs.renderHeight = depthDesc.Height;
-    inputs.outputWidth = backbufferDesc.Width;
-    inputs.outputHeight = backbufferDesc.Height;
+    inputs.outputWidth = outW;
+    inputs.outputHeight = outH;
     inputs.jitterX = jx;
     inputs.jitterY = jy;
     inputs.prevJitterX = prev_jx;
@@ -12348,7 +12421,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     s_last_fg_pause_menu = isPauseOrModalMenuActive(rendered);
     s_last_fg_composite_path = 0;
     s_last_fg_has_hud_draws = false;
-    s_last_fg_hudless_texture = (!isHdrColor && colorSource != backbuffer) ? activeColorInputTex : nullptr;
+    s_last_fg_hudless_texture = (!needsPresentBlit && !isHdrColor && colorSource != backbuffer) ? activeColorInputTex : nullptr;
 
     if (!upscale_active) {
         s_camera_reset = false;
@@ -12361,7 +12434,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         if (s_dlss_output_texture) {
             D3D11_TEXTURE2D_DESC cur{};
             s_dlss_output_texture->GetDesc(&cur);
-            if (cur.Width != backbufferDesc.Width || cur.Height != backbufferDesc.Height ||
+            if (cur.Width != outW || cur.Height != outH ||
                 cur.Format != outFormat) {
                 s_dlss_output_texture.Reset();
                 s_dlss_output_srv.Reset();
@@ -12369,6 +12442,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         }
         if (!s_dlss_output_texture) {
             D3D11_TEXTURE2D_DESC td = backbufferDesc;
+            td.Width = outW;
+            td.Height = outH;
             td.Format = outFormat;
             td.Usage = D3D11_USAGE_DEFAULT;
             UINT uavSupport = 0;
@@ -12389,6 +12464,63 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 s_dlss_output_srv.Reset();
             } else {
                 edpe::SetD3D11DebugName(s_dlss_output_texture.Get(), "EDPE_UpscalerOutput");
+            }
+        }
+        if (needsPresentBlit && (!s_dlss_output_texture || !s_dlss_output_srv)) {
+            return;
+        }
+        if (needsPresentBlit) {
+            if (!s_linear_blit_pass || s_linear_blit_pass->device() != device.Get()) {
+                auto blitPass = std::make_unique<edpe::LinearBlitPass>();
+                if (!blitPass->initialize(device.Get())) {
+                    return;
+                }
+                s_linear_blit_pass = std::move(blitPass);
+            }
+            if (s_recon_composite_tex) {
+                D3D11_TEXTURE2D_DESC cur{};
+                s_recon_composite_tex->GetDesc(&cur);
+                if (cur.Width != outW || cur.Height != outH || cur.Format != bbFormat) {
+                    s_recon_composite_tex.Reset();
+                    s_recon_composite_srv.Reset();
+                    s_recon_composite_rtv.Reset();
+                    s_recon_composite_uav.Reset();
+                }
+            }
+            if (!s_recon_composite_tex) {
+                D3D11_TEXTURE2D_DESC td = backbufferDesc;
+                td.Width = outW;
+                td.Height = outH;
+                td.Format = bbFormat;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                UINT uavSupport = 0;
+                const bool canBindUav =
+                    SUCCEEDED(device->CheckFormatSupport(bbFormat, &uavSupport)) &&
+                    (uavSupport & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) != 0;
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET |
+                               (canBindUav ? D3D11_BIND_UNORDERED_ACCESS : 0u);
+                td.CPUAccessFlags = td.MiscFlags = 0;
+                HRESULT hrComp = device->CreateTexture2D(&td, nullptr, &s_recon_composite_tex);
+                if (FAILED(hrComp) && (td.BindFlags & D3D11_BIND_UNORDERED_ACCESS)) {
+                    td.BindFlags &= ~D3D11_BIND_UNORDERED_ACCESS;
+                    hrComp = device->CreateTexture2D(&td, nullptr, &s_recon_composite_tex);
+                }
+                if (SUCCEEDED(hrComp) &&
+                    SUCCEEDED(device->CreateShaderResourceView(s_recon_composite_tex.Get(), nullptr, &s_recon_composite_srv)) &&
+                    SUCCEEDED(device->CreateRenderTargetView(s_recon_composite_tex.Get(), nullptr, &s_recon_composite_rtv))) {
+                    edpe::SetD3D11DebugName(s_recon_composite_tex.Get(), "EDPE_ReconComposite");
+                    if (td.BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
+                        D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+                        uavDesc.Format = bbFormat;
+                        uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+                        device->CreateUnorderedAccessView(s_recon_composite_tex.Get(), &uavDesc, &s_recon_composite_uav);
+                    }
+                } else {
+                    s_recon_composite_tex.Reset();
+                    s_recon_composite_srv.Reset();
+                    s_recon_composite_rtv.Reset();
+                    s_recon_composite_uav.Reset();
+                }
             }
         }
 
@@ -12488,9 +12620,11 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             (activeBackend != edpe::UpscalerBackend::Taa) &&
             (inputs.sharpness > 0.0f) &&
             !isHdrColor &&
-            (evalDestination == s_dlss_output_texture.Get() && s_dlss_output_srv != nullptr) &&
+            (useTaaZeroCopy || (evalDestination == s_dlss_output_texture.Get() && s_dlss_output_srv != nullptr)) &&
             preAllowBackbufferWrite &&
-            (s_backbuffer_rtv != nullptr || s_backbuffer_uav != nullptr) &&
+            (needsPresentBlit
+                ? (s_recon_composite_rtv != nullptr && s_recon_composite_srv != nullptr && s_backbuffer_rtv != nullptr)
+                : (s_backbuffer_rtv != nullptr || s_backbuffer_uav != nullptr)) &&
             !fg_active;
         const float deferredSharpen = canDeferSharpen ? inputs.sharpness : 0.0f;
         edpe::TemporalFrameInputs evalInputs = inputs;
@@ -12576,17 +12710,44 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             const bool hasOffscreenWorldOutput =
                 (resolvedWorldTex != nullptr && resolvedWorldTex != backbuffer && resolvedWorldSrv != nullptr);
 
-            const bool canCompositeUi = (s_preserve_native_ui.load(std::memory_order_relaxed) &&
-                                         hasHudThisFrame &&
-                                         hasOffscreenWorldOutput &&
-                                         ((allowBackbufferWrite && s_backbuffer_rtv) || s_backbuffer_uav || s_comp_final_uav) &&
-                                         (hudWasDiverted || visorWasDiverted || colorSource != backbuffer));
+            const bool canCompositeUi =
+                (s_preserve_native_ui.load(std::memory_order_relaxed) &&
+                 hasHudThisFrame &&
+                 hasOffscreenWorldOutput &&
+                 (needsPresentBlit
+                     ? (allowBackbufferWrite && s_recon_composite_rtv != nullptr &&
+                        s_recon_composite_srv != nullptr && s_backbuffer_rtv != nullptr &&
+                        s_linear_blit_pass != nullptr)
+                     : ((allowBackbufferWrite && s_backbuffer_rtv) || s_backbuffer_uav || s_comp_final_uav)) &&
+                 (hudWasDiverted || visorWasDiverted || colorSource != backbuffer));
             s_diag_composite_path = canCompositeUi ? 1 : 2;
             {
                 edpe::ScopedRenderDocEvent rdocUiEvent(context, L"EDPE: UiComposite");
                 s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::UiComposite);
             auto deliverWorldToBackbuffer = [&]() {
                 if (!allowBackbufferWrite) return;
+                if (needsPresentBlit) {
+                    if (!s_backbuffer_rtv || !s_linear_blit_pass) return;
+                    if (deferredSharpen > 0.0f && s_recon_composite_rtv && s_recon_composite_srv && resolvedWorldSrv &&
+                        upscaler.applySharpenToRtv(
+                            context,
+                            resolvedWorldSrv,
+                            s_recon_composite_rtv.Get(),
+                            outW,
+                            outH,
+                            deferredSharpen,
+                            /*hdr=*/false,
+                            /*callerRestoresState=*/true)) {
+                        s_linear_blit_pass->blit(
+                            context, s_recon_composite_srv.Get(), s_backbuffer_rtv.Get(),
+                            backbufferDesc.Width, backbufferDesc.Height, /*callerRestoresState=*/true);
+                    } else if (resolvedWorldSrv) {
+                        s_linear_blit_pass->blit(
+                            context, resolvedWorldSrv, s_backbuffer_rtv.Get(),
+                            backbufferDesc.Width, backbufferDesc.Height, /*callerRestoresState=*/true);
+                    }
+                    return;
+                }
                 const bool directBlitSharpened =
                     (deferredSharpen > 0.0f && s_backbuffer_rtv && resolvedWorldSrv) &&
                     upscaler.applySharpenToRtv(
@@ -12604,9 +12765,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             };
             if (canCompositeUi) {
                 if (edpe::UiLayer::instance().device() != device.Get() ||
-                    edpe::UiLayer::instance().width() != backbufferDesc.Width ||
-                    edpe::UiLayer::instance().height() != backbufferDesc.Height) {
-                    edpe::UiLayer::instance().resize(device.Get(), backbufferDesc.Width, backbufferDesc.Height);
+                    edpe::UiLayer::instance().width() != outW ||
+                    edpe::UiLayer::instance().height() != outH) {
+                    edpe::UiLayer::instance().resize(device.Get(), outW, outH);
                 }
                 if (!hudWasDiverted && !s_hud_debug_view.load(std::memory_order_relaxed)) {
                     edpe::UiLayer::instance().beginFrame(context);
@@ -12620,7 +12781,21 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 } else {
                     edpe::UiLayer::instance().resetVisorDelta();
                 }
-                if (allowBackbufferWrite && s_backbuffer_rtv) {
+                if (needsPresentBlit) {
+                    if (edpe::UiLayer::instance().compositeToRtv(
+                            context,
+                            resolvedWorldSrv,
+                            s_recon_composite_rtv.Get(),
+                            outW,
+                            outH,
+                            s_hud_debug_view.load(std::memory_order_relaxed),
+                            /*callerRestoresState=*/true,
+                            deferredSharpen)) {
+                        compOk = s_linear_blit_pass->blit(
+                            context, s_recon_composite_srv.Get(), s_backbuffer_rtv.Get(),
+                            backbufferDesc.Width, backbufferDesc.Height, /*callerRestoresState=*/true);
+                    }
+                } else if (allowBackbufferWrite && s_backbuffer_rtv) {
                     compOk = edpe::UiLayer::instance().compositeToRtv(
                         context,
                         resolvedWorldSrv,
@@ -12658,7 +12833,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 compOk = true;
             }
             s_last_fg_composite_path = s_diag_composite_path;
-            if (!isHdrColor && hasOffscreenWorldOutput) {
+            if (!needsPresentBlit && !isHdrColor && hasOffscreenWorldOutput) {
                 s_last_fg_hudless_texture = resolvedWorldTex;
             } else {
                 s_last_fg_hudless_texture.Reset();
@@ -12678,7 +12853,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     GetLocalTime(&captureTime);
                     if (s_backbuffer_copy) {
                         ID3D11Texture2D* beforeTex = s_backbuffer_copy.Get();
-                        if (s_backbuffer_copy_srv && s_comp_final_tex && s_comp_final_uav &&
+                        if (!needsPresentBlit && s_backbuffer_copy_srv && s_comp_final_tex && s_comp_final_uav &&
                             edpe::UiLayer::instance().composite(
                                 context,
                                 s_backbuffer_copy_srv.Get(),
@@ -13566,8 +13741,10 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                 hud_draw_probe_active.store(true, std::memory_order_relaxed);
             }
             if (s_hud_mask_active_pass) {
-                const UINT swapW = s_swapchain_width.load(std::memory_order_relaxed);
-                const UINT swapH = s_swapchain_height.load(std::memory_order_relaxed);
+                const UINT reconW = s_recon_output_width.load(std::memory_order_relaxed);
+                const UINT reconH = s_recon_output_height.load(std::memory_order_relaxed);
+                const UINT swapW = reconW ? reconW : s_swapchain_width.load(std::memory_order_relaxed);
+                const UINT swapH = reconH ? reconH : s_swapchain_height.load(std::memory_order_relaxed);
                 const bool hudMaskReady =
                     s_hud_mask_texture &&
                     swapW > 0 && swapH > 0 &&
@@ -13782,10 +13959,39 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                     reinterpret_cast<void**>(depthTex.GetAddressOf())))) {
                 D3D11_TEXTURE2D_DESC dd{};
                 depthTex->GetDesc(&dd);
-                const UINT outW = s_swapchain_width.load(std::memory_order_relaxed);
-                const UINT outH = s_swapchain_height.load(std::memory_order_relaxed);
+                UINT outW = s_recon_output_width.load(std::memory_order_relaxed);
+                UINT outH = s_recon_output_height.load(std::memory_order_relaxed);
+                if (!outW || !outH) {
+                    outW = s_swapchain_width.load(std::memory_order_relaxed);
+                    outH = s_swapchain_height.load(std::memory_order_relaxed);
+                }
                 const bool same_frame = (s_observed_scene_frame == current_frame);
-                if (isMainSceneMrtDepth(dd, outW, outH, same_frame)) {
+                bool accepted = isMainSceneMrtDepth(dd, outW, outH, same_frame);
+                if (!accepted && !same_frame) {
+                    const UINT bbW = s_swapchain_width.load(std::memory_order_relaxed);
+                    const UINT bbH = s_swapchain_height.load(std::memory_order_relaxed);
+                    if (bbW > 0 && bbH > 0) {
+                        updateReconOutputResolution(bbW, bbH, /*forceXmlRefresh=*/true);
+                        outW = s_recon_output_width.load(std::memory_order_relaxed);
+                        outH = s_recon_output_height.load(std::memory_order_relaxed);
+                        if (outW > 0 && outH > 0) {
+                            accepted = isMainSceneMrtDepth(dd, outW, outH, same_frame);
+                        }
+                    }
+                    if (!accepted) {
+                        const UINT dispW = s_observed_display_dsv_width.load(std::memory_order_relaxed);
+                        const UINT dispH = s_observed_display_dsv_height.load(std::memory_order_relaxed);
+                        const auto dispFrame = s_observed_display_dsv_frame.load(std::memory_order_relaxed);
+                        if (dispW >= 640 && dispH >= 360 && dispFrame != ~0ull &&
+                            current_frame >= dispFrame && current_frame - dispFrame <= 8 &&
+                            isMainSceneMrtDepth(dd, dispW, dispH, same_frame)) {
+                            s_recon_output_width.store(dispW, std::memory_order_relaxed);
+                            s_recon_output_height.store(dispH, std::memory_order_relaxed);
+                            accepted = true;
+                        }
+                    }
+                }
+                if (accepted) {
                     is_main_scene = true;
                     scene_depth_source = depthTex;
                     s_scene_depth_dsv_ptr = dsv;
@@ -13926,6 +14132,22 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
         }
         ctxData->last_seen_idx = index;
         ++ctx_seen[index].interval_binds;
+        if (ctx_seen[index].texture_format == DXGI_FORMAT_R24G8_TYPELESS &&
+            ctx_seen[index].samples == 1 &&
+            ctx_seen[index].width >= 640 && ctx_seen[index].height >= 360 &&
+            count >= 1 && targets && targets[0]) {
+            const UINT scW = s_swapchain_width.load(std::memory_order_relaxed);
+            const UINT scH = s_swapchain_height.load(std::memory_order_relaxed);
+            const float dsvAspect = static_cast<float>(ctx_seen[index].width) /
+                                    static_cast<float>(ctx_seen[index].height);
+            const bool aspectOk = (scW == 0 || scH == 0) ||
+                (std::fabs(dsvAspect - static_cast<float>(scW) / static_cast<float>(scH)) <= 0.05f);
+            if (aspectOk) {
+                s_observed_display_dsv_width.store(ctx_seen[index].width, std::memory_order_relaxed);
+                s_observed_display_dsv_height.store(ctx_seen[index].height, std::memory_order_relaxed);
+                s_observed_display_dsv_frame.store(current_frame, std::memory_order_relaxed);
+            }
+        }
         if (ctx_seen[index].texture_format == DXGI_FORMAT_R32G8X24_TYPELESS &&
             ctx_seen[index].samples == 1) {
             const auto frame = current_frame;
@@ -14874,6 +15096,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         if (SUCCEEDED(swap_chain->GetDesc(&sc_init))) {
             s_swapchain_width.store(sc_init.BufferDesc.Width, std::memory_order_relaxed);
             s_swapchain_height.store(sc_init.BufferDesc.Height, std::memory_order_relaxed);
+            updateReconOutputResolution(sc_init.BufferDesc.Width, sc_init.BufferDesc.Height, /*forceXmlRefresh=*/true);
         }
         EdpeLog(L"EDPE: OMSetRenderTargets DSV census armed");
 
@@ -14909,6 +15132,11 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             Microsoft::WRL::ComPtr<ID3D11Texture2D> backbuffer;
             if (SUCCEEDED(swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D),
                     reinterpret_cast<void**>(backbuffer.GetAddressOf())))) {
+                D3D11_TEXTURE2D_DESC bbDesc{};
+                backbuffer->GetDesc(&bbDesc);
+                s_swapchain_width.store(bbDesc.Width, std::memory_order_relaxed);
+                s_swapchain_height.store(bbDesc.Height, std::memory_order_relaxed);
+                updateReconOutputResolution(bbDesc.Width, bbDesc.Height);
                 s_swapchain_backbuffer.store(backbuffer.Get(), std::memory_order_relaxed);
                 const bool debug_view_active = s_jitter_debug_view.load(std::memory_order_relaxed);
                 const bool hud_debug_active = s_hud_debug_view.load(std::memory_order_relaxed);
@@ -15572,14 +15800,16 @@ void ContextCensusAfterPresent(IDXGISwapChain* swap_chain, UINT flags) {
     if ((flags & DXGI_PRESENT_TEST) || observed_swap_chain != swap_chain || !patched_table) return;
     rearmContextHooks();
     auto& mgr = edpe::UpscalerManager::instance();
+    const UINT reconOutW = s_recon_output_width.load(std::memory_order_relaxed);
+    const UINT reconOutH = s_recon_output_height.load(std::memory_order_relaxed);
     edpe::RenderDocBridge::instance().onFramePresented(
         edpe::kVersion,
         static_cast<int>(mgr.getBackend()),
         static_cast<int>(mgr.getMode()),
         s_observed_scene_width.load(std::memory_order_relaxed),
         s_observed_scene_height.load(std::memory_order_relaxed),
-        s_swapchain_width.load(std::memory_order_relaxed),
-        s_swapchain_height.load(std::memory_order_relaxed));
+        reconOutW ? reconOutW : s_swapchain_width.load(std::memory_order_relaxed),
+        reconOutH ? reconOutH : s_swapchain_height.load(std::memory_order_relaxed));
 }
 
 bool ContextCensusRequestBindSequence() {
@@ -15815,6 +16045,13 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     s_backbuffer_rtv.Reset();
     s_backbuffer_uav.Reset();
     s_comp_final_uav.Reset();
+    s_recon_composite_tex.Reset();
+    s_recon_composite_srv.Reset();
+    s_recon_composite_rtv.Reset();
+    s_recon_composite_uav.Reset();
+    s_observed_display_dsv_width.store(0, std::memory_order_relaxed);
+    s_observed_display_dsv_height.store(0, std::memory_order_relaxed);
+    s_observed_display_dsv_frame.store(~0ull, std::memory_order_relaxed);
     s_cached_backbuffer_ptr = nullptr;
     s_debug_backbuffer_rtv.Reset();
     s_debug_cached_backbuffer = nullptr;
@@ -15888,6 +16125,16 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_comp_final_tex.Reset();
         s_comp_final_rtv.Reset();
         s_backbuffer_rtv.Reset();
+        s_recon_composite_tex.Reset();
+        s_recon_composite_srv.Reset();
+        s_recon_composite_rtv.Reset();
+        s_recon_composite_uav.Reset();
+        s_linear_blit_pass.reset();
+        s_recon_output_width.store(0, std::memory_order_relaxed);
+        s_recon_output_height.store(0, std::memory_order_relaxed);
+        s_observed_display_dsv_width.store(0, std::memory_order_relaxed);
+        s_observed_display_dsv_height.store(0, std::memory_order_relaxed);
+        s_observed_display_dsv_frame.store(~0ull, std::memory_order_relaxed);
         s_cached_backbuffer_ptr = nullptr;
         s_debug_backbuffer_rtv.Reset();
         s_debug_cached_backbuffer = nullptr;
@@ -16296,6 +16543,9 @@ void ContextCensusRefreshMipLodBias() {
     }
     const UINT rW = s_observed_scene_width.load(std::memory_order_relaxed);
     UINT oW = upscaler.getDiagnostics().outputWidth;
+    if (oW == 0) {
+        ContextCensusGetReconOutputSize(&oW, nullptr);
+    }
     if (oW == 0 && observed_swap_chain) {
         DXGI_SWAP_CHAIN_DESC scd{};
         if (SUCCEEDED(observed_swap_chain->GetDesc(&scd))) {
@@ -16394,6 +16644,15 @@ void ContextCensusGetMotionEnhancementStatus(bool* outResidualFlowRan, bool* out
 void ContextCensusGetSceneRenderSize(UINT* outWidth, UINT* outHeight) {
     if (outWidth) *outWidth = s_observed_scene_width.load(std::memory_order_relaxed);
     if (outHeight) *outHeight = s_observed_scene_height.load(std::memory_order_relaxed);
+}
+
+void ContextCensusGetReconOutputSize(UINT* width, UINT* height) {
+    const UINT rW = s_recon_output_width.load(std::memory_order_relaxed);
+    const UINT rH = s_recon_output_height.load(std::memory_order_relaxed);
+    const UINT fallbackW = s_swapchain_width.load(std::memory_order_relaxed);
+    const UINT fallbackH = s_swapchain_height.load(std::memory_order_relaxed);
+    if (width) *width = rW ? rW : fallbackW;
+    if (height) *height = rH ? rH : fallbackH;
 }
 
 void ContextCensusRequestComparisonCapture() {

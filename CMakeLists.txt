@@ -131,6 +131,7 @@ add_library(EDPE_CORE STATIC
     src/fg_ui_pack_pass.cpp
     src/frame_limiter.cpp
     src/hud_debug_pass.cpp
+    src/linear_blit_pass.cpp
     src/loading_mesh.cpp
     src/log.cpp
     src/motion_pass.cpp
@@ -421,6 +422,10 @@ add_executable(fg_integration_test tests/fg_integration_test.cpp)
 target_link_libraries(fg_integration_test PRIVATE EDPE_CORE d3d11 dxgi)
 add_dependencies(fg_integration_test edpe_runtime_dlls)
 add_test(NAME fg_integration COMMAND fg_integration_test)
+
+add_executable(linear_blit_pass_test tests/linear_blit_pass_test.cpp)
+target_link_libraries(linear_blit_pass_test PRIVATE EDPE_CORE d3d11 dxgi)
+add_test(NAME linear_blit_pass COMMAND linear_blit_pass_test)
 
 if(EDPE_HAVE_NGX AND EDPE_HAVE_STREAMLINE)
     add_executable(ngx_streamline_interop_test tests/ngx_streamline_interop_test.cpp)

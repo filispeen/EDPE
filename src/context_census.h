@@ -107,6 +107,7 @@ float ContextCensusGetSharpness();
 void ContextCensusRefreshMipLodBias();
 void ContextCensusApplyTaaSettings();
 void ContextCensusGetSceneRenderSize(UINT* outWidth, UINT* outHeight);
+void ContextCensusGetReconOutputSize(UINT* width, UINT* height);
 void ContextCensusRequestComparisonCapture();
 bool ContextCensusIsComparisonCapturePending();
 const wchar_t* ContextCensusComparisonProgress();

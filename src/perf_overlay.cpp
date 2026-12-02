@@ -133,7 +133,12 @@ void PerfTracker::onPresentStart(IDXGISwapChain* swapChain) {
     }
 
     // Populate output resolution once up front; refresh periodically in updateTelemetry().
-    if (swapChain && (cachedOutputWidth_ == 0 || cachedOutputHeight_ == 0)) {
+    UINT effW = 0, effH = 0;
+    ContextCensusGetReconOutputSize(&effW, &effH);
+    if (effW > 0 && effH > 0) {
+        cachedOutputWidth_ = effW;
+        cachedOutputHeight_ = effH;
+    } else if (swapChain && (cachedOutputWidth_ == 0 || cachedOutputHeight_ == 0)) {
         DXGI_SWAP_CHAIN_DESC scDesc{};
         if (SUCCEEDED(swapChain->GetDesc(&scDesc))) {
             cachedOutputWidth_ = scDesc.BufferDesc.Width;
@@ -510,10 +515,17 @@ void PerfTracker::updateCachedStats() {
 void PerfTracker::updateTelemetry(IDXGISwapChain* swapChain) {
     if (!swapChain) return;
 
-    DXGI_SWAP_CHAIN_DESC scDesc{};
-    if (SUCCEEDED(swapChain->GetDesc(&scDesc))) {
-        cachedOutputWidth_ = scDesc.BufferDesc.Width;
-        cachedOutputHeight_ = scDesc.BufferDesc.Height;
+    UINT effW = 0, effH = 0;
+    ContextCensusGetReconOutputSize(&effW, &effH);
+    if (effW > 0 && effH > 0) {
+        cachedOutputWidth_ = effW;
+        cachedOutputHeight_ = effH;
+    } else {
+        DXGI_SWAP_CHAIN_DESC scDesc{};
+        if (SUCCEEDED(swapChain->GetDesc(&scDesc))) {
+            cachedOutputWidth_ = scDesc.BufferDesc.Width;
+            cachedOutputHeight_ = scDesc.BufferDesc.Height;
+        }
     }
 
     if (swapChain != cachedSwapChain_) {

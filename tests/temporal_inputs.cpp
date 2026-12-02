@@ -431,5 +431,76 @@ int main() {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Test 15: parseEliteDisplaySettingsXml & resolveReconstructionOutputTarget
+    // -------------------------------------------------------------------------
+    {
+        const std::string borderlessXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n"
+            "<DisplayConfig>\n"
+            "\t<ScreenWidth>1920</ScreenWidth>\n"
+            "\t<ScreenHeight>1080</ScreenHeight>\n"
+            "\t<FullScreen>2</FullScreen>\n"
+            "</DisplayConfig>\n";
+        const auto disp1 = edpe::Config::parseEliteDisplaySettingsXml(borderlessXml);
+        if (!disp1.valid || disp1.screenWidth != 1920 || disp1.screenHeight != 1080 || disp1.fullScreen != 2) {
+            return 103;
+        }
+
+        const std::string windowedXml =
+            "<DisplayConfig><ScreenWidth>1280</ScreenWidth><ScreenHeight>720</ScreenHeight><FullScreen>0</FullScreen></DisplayConfig>";
+        const auto disp2 = edpe::Config::parseEliteDisplaySettingsXml(windowedXml);
+        if (!disp2.valid || disp2.screenWidth != 1280 || disp2.screenHeight != 720 || disp2.fullScreen != 0) {
+            return 104;
+        }
+
+        const auto invalid1 = edpe::Config::parseEliteDisplaySettingsXml("<DisplayConfig><ScreenWidth>100</ScreenWidth><ScreenHeight>100</ScreenHeight></DisplayConfig>");
+        if (invalid1.valid) {
+            return 105;
+        }
+        const auto invalid2 = edpe::Config::parseEliteDisplaySettingsXml("<DisplayConfig><ScreenWidth>bad</ScreenWidth></DisplayConfig>");
+        if (invalid2.valid || invalid2.fullScreen != -1) {
+            return 106;
+        }
+
+        // Borderless 1920x1080 on 2560x1440 monitor:
+        // SS=1.0 -> NativeAA (1920x1080 -> 1920x1080), needsPresentBlit=true
+        const auto t1 = edpe::resolveReconstructionOutputTarget(2560, 1440, 1920, 1080, true);
+        if (t1.reconWidth != 1920 || t1.reconHeight != 1080 ||
+            t1.presentWidth != 2560 || t1.presentHeight != 1440 || !t1.needsPresentBlit) {
+            return 107;
+        }
+        if (edpe::selectModeByRatio(1920, t1.reconWidth) != edpe::UpscaleMode::NativeAA) {
+            return 108;
+        }
+        // SS=0.5 -> Performance (960x540 -> 1920x1080, 50%, 32 phases)
+        if (edpe::selectModeByRatio(960, t1.reconWidth) != edpe::UpscaleMode::Performance ||
+            edpe::computeEffectiveJitterPhaseCount(8, 960, 540, t1.reconWidth, t1.reconHeight) != 32u) {
+            return 109;
+        }
+
+        // Borderless 1280x720 on 2560x1440 monitor:
+        const auto t2 = edpe::resolveReconstructionOutputTarget(2560, 1440, 1280, 720, true);
+        if (t2.reconWidth != 1280 || t2.reconHeight != 720 || !t2.needsPresentBlit) {
+            return 110;
+        }
+        if (edpe::selectModeByRatio(1280, t2.reconWidth) != edpe::UpscaleMode::NativeAA ||
+            edpe::selectModeByRatio(640, t2.reconWidth) != edpe::UpscaleMode::Performance) {
+            return 111;
+        }
+
+        // Borderless 1:1 (2560x1440 == 2560x1440) -> no present blit needed
+        const auto t3 = edpe::resolveReconstructionOutputTarget(2560, 1440, 2560, 1440, true);
+        if (t3.reconWidth != 2560 || t3.reconHeight != 1440 || t3.needsPresentBlit) {
+            return 112;
+        }
+
+        // Non-Borderless (Exclusive Fullscreen / Windowed) -> uses swapchain directly
+        const auto t4 = edpe::resolveReconstructionOutputTarget(2560, 1440, 1280, 720, false);
+        if (t4.reconWidth != 2560 || t4.reconHeight != 1440 || t4.needsPresentBlit) {
+            return 113;
+        }
+    }
+
     return 0; // All temporal input layer tests passed
 }

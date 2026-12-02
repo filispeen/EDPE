@@ -694,6 +694,91 @@ public:
         return parseEliteSsaaMultiplierXml(content);
     }
 
+    struct EliteDisplaySettings {
+        uint32_t screenWidth = 0;
+        uint32_t screenHeight = 0;
+        int fullScreen = -1; // 0=Windowed, 1=Exclusive Fullscreen, 2=Borderless, -1=unknown
+        bool valid = false;
+    };
+
+    static std::filesystem::path resolveEliteDisplaySettingsPath() {
+        wchar_t localAppData[MAX_PATH]{};
+        const DWORD envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+        if (!envLen || envLen >= MAX_PATH) return {};
+
+        return std::filesystem::path(localAppData) /
+            L"Frontier Developments" / L"Elite Dangerous" / L"Options" / L"Graphics" / L"DisplaySettings.xml";
+    }
+
+    static EliteDisplaySettings parseEliteDisplaySettingsXml(const std::string& content) {
+        auto parseIntTag = [&](const char* openTag, const char* closeTag, long minVal, long maxVal, long& outVal) -> bool {
+            const size_t start = content.find(openTag);
+            if (start == std::string::npos) return false;
+            const size_t valStart = start + std::strlen(openTag);
+            const size_t end = content.find(closeTag, valStart);
+            if (end == std::string::npos || end <= valStart) return false;
+            const std::string numStr = content.substr(valStart, end - valStart);
+            char* parseEnd = nullptr;
+            const long val = std::strtol(numStr.c_str(), &parseEnd, 10);
+            if (parseEnd == numStr.c_str() || val < minVal || val > maxVal) return false;
+            outVal = val;
+            return true;
+        };
+
+        EliteDisplaySettings out{};
+        long w = 0;
+        long h = 0;
+        if (parseIntTag("<ScreenWidth>", "</ScreenWidth>", 320, 7680, w) &&
+            parseIntTag("<ScreenHeight>", "</ScreenHeight>", 240, 4320, h)) {
+            out.screenWidth = static_cast<uint32_t>(w);
+            out.screenHeight = static_cast<uint32_t>(h);
+            out.valid = true;
+        }
+        long fs = -1;
+        if (parseIntTag("<FullScreen>", "</FullScreen>", 0, 2, fs)) {
+            out.fullScreen = static_cast<int>(fs);
+        }
+        return out;
+    }
+
+    static EliteDisplaySettings readEliteDisplaySettings(bool forceRefresh = false) {
+        if (!edpe::isRunningInEliteProcess()) return {};
+
+        static ULONGLONG s_lastCheckTick = 0;
+        static FILETIME s_lastWriteTime{};
+        static DWORD s_lastFileSize = 0;
+        static bool s_hasReadOnce = false;
+        static EliteDisplaySettings s_cached{};
+
+        const ULONGLONG now = GetTickCount64();
+        if (!forceRefresh && s_lastCheckTick != 0 && (now - s_lastCheckTick) < 250ull) {
+            return s_cached;
+        }
+        s_lastCheckTick = now;
+
+        const std::filesystem::path dispPath = resolveEliteDisplaySettingsPath();
+        if (dispPath.empty()) return s_cached;
+
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        if (GetFileAttributesExW(dispPath.c_str(), GetFileExInfoStandard, &attr)) {
+            if (s_hasReadOnce &&
+                attr.ftLastWriteTime.dwLowDateTime == s_lastWriteTime.dwLowDateTime &&
+                attr.ftLastWriteTime.dwHighDateTime == s_lastWriteTime.dwHighDateTime &&
+                attr.nFileSizeLow == s_lastFileSize) {
+                return s_cached;
+            }
+            s_lastWriteTime = attr.ftLastWriteTime;
+            s_lastFileSize = attr.nFileSizeLow;
+        }
+
+        std::ifstream inFile(dispPath, std::ios::binary);
+        if (!inFile) return s_cached;
+        std::string content((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
+        s_cached = parseEliteDisplaySettingsXml(content);
+        s_hasReadOnce = true;
+        return s_cached;
+    }
+
     static float computeEffectiveMipLodBias(int backend, int mode, float eliteSsaaMultiplier, float userOffset) {
         if (backend == 0) return 0.0f;
         const float ratio = (std::isfinite(eliteSsaaMultiplier) && eliteSsaaMultiplier > 0.0f && eliteSsaaMultiplier < 1.0f)

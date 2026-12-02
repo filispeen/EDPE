@@ -314,4 +314,32 @@ inline void copyWithSubNativeEdgeClamp(ID3D11DeviceContext* ctx,
     }
 }
 
+struct ReconstructionOutputTarget {
+    uint32_t reconWidth = 0;
+    uint32_t reconHeight = 0;
+    uint32_t presentWidth = 0;
+    uint32_t presentHeight = 0;
+    bool needsPresentBlit = false;
+};
+
+inline ReconstructionOutputTarget resolveReconstructionOutputTarget(
+    uint32_t swapchainW, uint32_t swapchainH,
+    uint32_t gameDisplayW, uint32_t gameDisplayH,
+    bool isBorderless) {
+    ReconstructionOutputTarget out{};
+    out.presentWidth = swapchainW;
+    out.presentHeight = swapchainH;
+    out.reconWidth = swapchainW;
+    out.reconHeight = swapchainH;
+    if (!swapchainW || !swapchainH) return out;
+    if (isBorderless &&
+        gameDisplayW >= 320u && gameDisplayH >= 240u &&
+        gameDisplayW <= 7680u && gameDisplayH <= 4320u) {
+        out.reconWidth = gameDisplayW;
+        out.reconHeight = gameDisplayH;
+        out.needsPresentBlit = (gameDisplayW != swapchainW || gameDisplayH != swapchainH);
+    }
+    return out;
+}
+
 } // namespace edpe
