@@ -1861,6 +1861,7 @@ std::atomic<unsigned> s_hud_mask_latest_draws{0};
 
 std::atomic<bool> s_zero_motion_vectors{false};
 static std::atomic<bool> s_residual_flow_enabled{false};
+std::atomic<bool> s_station_motion_enabled{true};
 static std::atomic<bool> s_residual_flow_reset_pending{false};
 static std::atomic<bool> s_emissive_reactive_enabled{true};
 static std::atomic<float> s_emissive_reactive_scale{0.85f};
@@ -8128,7 +8129,13 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
     ID3D11Resource* target = scene_map_target.load(std::memory_order_acquire);
     bool is_scene_cb = (resource == target);
     const bool jitterActive = ContextCensusIsJitterActive();
-    const bool stationMotionWanted = jitterActive || edpe::FgRuntime::instance().isMotionNeeded();
+    const bool stationMotionWanted =
+        s_station_motion_enabled.load(std::memory_order_relaxed) &&
+        (jitterActive || edpe::FgRuntime::instance().isMotionNeeded()) &&
+        edpe::cobra_camera::MapFocusPoller::isInShipOrFighterActive() &&
+        !edpe::cobra_camera::MapFocusPoller::isDockedOrLandedActive() &&
+        !edpe::cobra_camera::MapFocusPoller::isOnFootActive() &&
+        !edpe::cobra_camera::MapFocusPoller::isSupercruiseActive();
     if (!is_scene_cb && !stationMotionWanted && target != nullptr &&
         !vs_buffer_probe_active.load(std::memory_order_relaxed)) {
         return result;
@@ -12222,7 +12229,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     (activeBackend == edpe::UpscalerBackend::AmdFsr);
                 const bool wantMotionClass =
                     want_motion_class_debug ||
-                    upscale_active;
+                    (activeBackend == edpe::UpscalerBackend::Taa) ||
+                    (s_residual_flow_enabled.load(std::memory_order_relaxed) &&
+                     activeBackend == edpe::UpscalerBackend::AmdFsr);
                 ID3D11ShaderResourceView* weaponMotionSrv = nullptr;
                 if (!eval_reset &&
                     s_weapon_motion.isInitialized() &&
@@ -12247,8 +12256,12 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 if (!s_celestial_motion.isInitialized()) {
                     s_celestial_motion.initialize(device.Get());
                 }
+                const bool statusValid = edpe::cobra_camera::MapFocusPoller::isStatusValid();
+                const bool statusSupercruise = edpe::cobra_camera::MapFocusPoller::isSupercruiseActive();
+                const bool statusDockedOrLanded = edpe::cobra_camera::MapFocusPoller::isDockedOrLandedActive();
+                const bool statusInShip = edpe::cobra_camera::MapFocusPoller::isInShipOrFighterActive();
                 if (s_celestial_motion.isInitialized()) {
-                    s_celestial_motion.pollStatusJson();
+                    s_celestial_motion.setSupercruiseOverride(statusValid, statusSupercruise);
                     if (!eval_reset && s_celestial_motion.isSupercruise() &&
                         s_celestial_motion.recordCount() > 0u &&
                         s_celestial_motion.upload(context)) {
@@ -12256,8 +12269,12 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         celestialCount = s_celestial_motion.recordCount();
                     }
                 }
-                if (!eval_reset && !onFootActive && !s_celestial_motion.isSupercruise() &&
-                    celestialCount == 0u) {
+                const bool allowStationSolve =
+                    s_station_motion_enabled.load(std::memory_order_relaxed) &&
+                    !eval_reset && !onFootActive && statusInShip &&
+                    !statusDockedOrLanded && !s_celestial_motion.isSupercruise() &&
+                    celestialCount == 0u;
+                if (allowStationSolve) {
                     if (s_station_motion.solveAndUpload(context, device.Get(),
                             s_camera_now, s_camera_previous,
                             depthDesc.Width, depthDesc.Height, origin_reanchor)) {
@@ -12265,7 +12282,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         celestialCount = s_station_motion.recordCount();
                     }
                 } else {
-                    s_station_motion.commitFrameWithoutSolve(eval_reset || origin_reanchor);
+                    s_station_motion.commitFrameWithoutSolve(eval_reset || origin_reanchor || statusDockedOrLanded);
                 }
                 const float emScale = s_emissive_reactive_scale.load(std::memory_order_relaxed);
                 const bool emEnabled = s_emissive_reactive_enabled.load(std::memory_order_relaxed) && (emScale > 0.0f);
@@ -14920,6 +14937,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         s_motion_invert_y.store(cfg.motionInvertY, std::memory_order_relaxed);
         s_motion_scale.store(cfg.motionScale, std::memory_order_relaxed);
         s_residual_flow_enabled.store(cfg.residualFlowEnabled, std::memory_order_relaxed);
+        s_station_motion_enabled.store(cfg.stationMotionEnabled, std::memory_order_relaxed);
         s_emissive_reactive_enabled.store(cfg.emissiveReactiveEnabled, std::memory_order_relaxed);
         s_emissive_reactive_scale.store(cfg.emissiveReactiveScale, std::memory_order_relaxed);
         s_cb_map_bounce.configure(
@@ -16622,6 +16640,16 @@ void ContextCensusSetResidualFlowEnabled(bool enabled) {
 }
 bool ContextCensusGetResidualFlowEnabled() {
     return s_residual_flow_enabled.load(std::memory_order_relaxed);
+}
+void ContextCensusSetStationMotionEnabled(bool enabled) {
+    s_station_motion_enabled.store(enabled, std::memory_order_relaxed);
+    if (!enabled) {
+        s_station_motion.resetHistory();
+    }
+    edpe::Config::instance().stationMotionEnabled = enabled;
+}
+bool ContextCensusGetStationMotionEnabled() {
+    return s_station_motion_enabled.load(std::memory_order_relaxed);
 }
 void ContextCensusSetEmissiveReactiveEnabled(bool enabled) {
     s_emissive_reactive_enabled.store(enabled, std::memory_order_relaxed);

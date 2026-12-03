@@ -285,12 +285,16 @@ void PerfTracker::updateCachedStats() {
         ? (std::min)(60.0f, flStats.targetFps)
         : 60.0f;
 
+    const float avgFrameMs = (cachedStats_.fps > 0.1f) ? (1000.0f / cachedStats_.fps) : 0.0f;
+    const float lowFrameMs = (cachedStats_.onePercentLowFps > 0.1f) ? (1000.0f / cachedStats_.onePercentLowFps) : 0.0f;
+    const float lowDeltaMs = lowFrameMs - avgFrameMs;
+
     if (cachedStats_.onePercentLowFps < refTarget * 0.50f ||
-        (cachedStats_.fps > 10.0f && cachedStats_.onePercentLowFps < cachedStats_.fps * 0.55f)) {
+        (cachedStats_.fps > 10.0f && cachedStats_.onePercentLowFps < cachedStats_.fps * 0.55f && lowDeltaMs > 6.0f)) {
         cachedStats_.statusSeverity = 2;
         snprintf(cachedStats_.statusBadge, sizeof(cachedStats_.statusBadge), "Stutter");
     } else if (cachedStats_.onePercentLowFps < refTarget * 0.90f ||
-               (cachedStats_.fps > 10.0f && cachedStats_.onePercentLowFps < cachedStats_.fps * 0.80f)) {
+               (cachedStats_.fps > 10.0f && cachedStats_.onePercentLowFps < cachedStats_.fps * 0.80f && lowDeltaMs > 4.0f)) {
         cachedStats_.statusSeverity = 1;
         snprintf(cachedStats_.statusBadge, sizeof(cachedStats_.statusBadge), "Dip");
     } else {

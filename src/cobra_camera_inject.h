@@ -1229,27 +1229,73 @@ inline bool buildRefreshStubs(
 class MapFocusPoller {
 public:
     static bool isMapGuiFocusActive() {
-        auto& poller = instance();
-        poller.poll();
-        return poller.m_cachedMapOpen;
+        return (snapshotBits() & kBitMapOpen) != 0u;
     }
 
     static bool isOnFootActive() {
-        auto& poller = instance();
-        poller.poll();
-        return poller.m_cachedOnFoot;
+        return (snapshotBits() & kBitOnFoot) != 0u;
     }
 
     static bool isInSrvActive() {
+        return (snapshotBits() & kBitInSrv) != 0u;
+    }
+
+    static bool isDockedOrLandedActive() {
+        return (snapshotBits() & (kBitDocked | kBitLanded)) != 0u;
+    }
+
+    static bool isSupercruiseActive() {
+        return (snapshotBits() & kBitSupercruise) != 0u;
+    }
+
+    static bool isInShipOrFighterActive() {
+        return (snapshotBits() & (kBitInMainShip | kBitInFighter)) != 0u;
+    }
+
+    static bool isStatusValid() {
+        return (snapshotBits() & kBitValid) != 0u;
+    }
+
+    static void shutdown(bool waitForThread) noexcept {
+        if (!s_initialized.load(std::memory_order_acquire)) return;
         auto& poller = instance();
-        poller.poll();
-        return poller.m_cachedInSrv;
+        poller.m_stopping.store(true, std::memory_order_release);
+        if (poller.m_stopEvent) {
+            SetEvent(poller.m_stopEvent);
+        }
+        if (waitForThread && poller.m_workerThread) {
+            WaitForSingleObject(poller.m_workerThread, 300);
+            CloseHandle(poller.m_workerThread);
+            poller.m_workerThread = nullptr;
+        }
+        if (waitForThread && poller.m_stopEvent) {
+            CloseHandle(poller.m_stopEvent);
+            poller.m_stopEvent = nullptr;
+        }
     }
 
 private:
+    static constexpr uint32_t kBitMapOpen     = 1u << 0;
+    static constexpr uint32_t kBitOnFoot      = 1u << 1;
+    static constexpr uint32_t kBitInSrv       = 1u << 2;
+    static constexpr uint32_t kBitDocked      = 1u << 3;
+    static constexpr uint32_t kBitLanded      = 1u << 4;
+    static constexpr uint32_t kBitSupercruise = 1u << 5;
+    static constexpr uint32_t kBitInMainShip  = 1u << 6;
+    static constexpr uint32_t kBitInFighter   = 1u << 7;
+    static constexpr uint32_t kBitValid       = 1u << 8;
+
+    static inline std::atomic<bool> s_initialized{false};
+
     static MapFocusPoller& instance() {
         static MapFocusPoller s_poller;
         return s_poller;
+    }
+
+    static uint32_t snapshotBits() {
+        auto& poller = instance();
+        poller.ensureStarted();
+        return poller.m_flagsBits.load(std::memory_order_acquire);
     }
 
     MapFocusPoller() {
@@ -1258,49 +1304,73 @@ private:
             swprintf_s(m_statusPath, L"%ls\\Frontier Developments\\Elite Dangerous\\Status.json", savedGames);
             CoTaskMemFree(savedGames);
         }
+        s_initialized.store(true, std::memory_order_release);
     }
 
-    void poll() {
-        const ULONGLONG now = GetTickCount64();
-        if (now - m_lastPollTick < 250) {
+    void ensureStarted() {
+        if (m_started.load(std::memory_order_acquire)) return;
+        if (m_started.exchange(true, std::memory_order_acq_rel)) return;
+        if (!m_statusPath[0] || m_stopping.load(std::memory_order_acquire)) return;
+        m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!m_stopEvent) return;
+        m_workerThread = CreateThread(nullptr, 0, &workerProc, this, 0, nullptr);
+    }
+
+    static DWORD WINAPI workerProc(LPVOID param) {
+        auto* self = static_cast<MapFocusPoller*>(param);
+        while (self && !self->m_stopping.load(std::memory_order_acquire)) {
+            self->pollOnce();
+            if (WaitForSingleObject(self->m_stopEvent, 250) != WAIT_TIMEOUT) {
+                break;
+            }
+        }
+        return 0;
+    }
+
+    void pollOnce() {
+        if (!m_statusPath[0]) return;
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        if (!GetFileAttributesExW(m_statusPath, GetFileExInfoStandard, &attr)) {
             return;
         }
-        m_lastPollTick = now;
-        if (!m_statusPath[0]) return;
+        if (attr.ftLastWriteTime.dwLowDateTime == m_lastWriteTime.dwLowDateTime &&
+            attr.ftLastWriteTime.dwHighDateTime == m_lastWriteTime.dwHighDateTime) {
+            return;
+        }
+        m_lastWriteTime = attr.ftLastWriteTime;
 
         HANDLE h = CreateFileW(m_statusPath, GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return;
 
-        FILETIME ftWrite{};
-        if (GetFileTime(h, nullptr, nullptr, &ftWrite)) {
-            if (ftWrite.dwLowDateTime == m_lastWriteTime.dwLowDateTime &&
-                ftWrite.dwHighDateTime == m_lastWriteTime.dwHighDateTime) {
-                CloseHandle(h);
-                return;
-            }
-            m_lastWriteTime = ftWrite;
-        }
-
         char buf[1024]{};
         DWORD bytesRead = 0;
         if (ReadFile(h, buf, sizeof(buf) - 1, &bytesRead, nullptr) && bytesRead > 0) {
             buf[bytesRead] = '\0';
             const edpe::EliteStatusFlags parsed = edpe::parseEliteStatusJsonFlags(buf);
-            m_cachedMapOpen = parsed.mapGuiFocus;
-            m_cachedOnFoot = parsed.onFoot;
-            m_cachedInSrv = parsed.inSrv;
+            uint32_t bits = 0u;
+            if (parsed.mapGuiFocus) bits |= kBitMapOpen;
+            if (parsed.onFoot)      bits |= kBitOnFoot;
+            if (parsed.inSrv)       bits |= kBitInSrv;
+            if (parsed.docked)      bits |= kBitDocked;
+            if (parsed.landed)      bits |= kBitLanded;
+            if (parsed.supercruise) bits |= kBitSupercruise;
+            if (parsed.inMainShip)  bits |= kBitInMainShip;
+            if (parsed.inFighter)   bits |= kBitInFighter;
+            if (parsed.valid)       bits |= kBitValid;
+            m_flagsBits.store(bits, std::memory_order_release);
         }
         CloseHandle(h);
     }
 
     wchar_t m_statusPath[MAX_PATH]{};
-    ULONGLONG m_lastPollTick = 0;
     FILETIME m_lastWriteTime{};
-    bool m_cachedMapOpen = false;
-    bool m_cachedOnFoot = false;
-    bool m_cachedInSrv = false;
+    std::atomic<uint32_t> m_flagsBits{0u};
+    std::atomic<bool> m_started{false};
+    std::atomic<bool> m_stopping{false};
+    HANDLE m_stopEvent = nullptr;
+    HANDLE m_workerThread = nullptr;
 };
 
 // ============================================================================

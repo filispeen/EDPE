@@ -2390,6 +2390,18 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
 
                         if (!backend_active) ImGui::BeginDisabled();
+                        {
+                            bool stMotion = ContextCensusGetStationMotionEnabled();
+                            if (toggleSwitch("Rotating Station Motion Vectors", &stMotion, mStyle.useSwitches, mStyle, uiScale)) {
+                                ContextCensusSetStationMotionEnabled(stMotion);
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Tracks rotating Coriolis/Orbis/Ocellus exterior structures in normal space (automatically bypassed when docked, on foot, or in Supercruise).");
+                        }
+                        if (!backend_active) ImGui::EndDisabled();
+
+                        if (!backend_active) ImGui::BeginDisabled();
                         float curMipOffset = cfg.mipLodBiasOffset;
                         if (sliderFloat("Texture MIP Bias Offset", &curMipOffset, -2.0f, 2.0f, "%.2f", mStyle, uiScale)) {
                             cfg.mipLodBiasOffset = curMipOffset;

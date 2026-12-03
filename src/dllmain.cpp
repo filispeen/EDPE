@@ -17,6 +17,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved) {
 #endif
     } else if (reason == DLL_PROCESS_DETACH) {
         edpe::cobra_camera::EngineHookManager::instance().shutdown();
+        edpe::cobra_camera::MapFocusPoller::shutdown(lpvReserved == nullptr);
         edpe::FrameLimiter::instance().shutdown();
         EdpeLogShutdown(lpvReserved == nullptr);
         edpe::uninstallCrashLogger();

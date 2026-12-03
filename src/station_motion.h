@@ -25,7 +25,8 @@ inline constexpr uint32_t kMinInstancePoolRecords = 64u;
 inline constexpr uint32_t kMaxInstancePoolRecords = 32768u;
 inline constexpr uint32_t kMinStationClusterInliers = 12u;
 inline constexpr float kMinStationSpatialSpanM = 40.0f;
-inline constexpr float kMinStationRotDegPerFrame = 0.004f;
+inline constexpr float kMinStationRotDegPerFrame = 0.015f;
+inline constexpr uint32_t kMinStationConsecutiveFrames = 3u;
 inline constexpr float kMaxStationRotDegPerFrame = 4.0f;
 inline constexpr float kStationMinDepthZ = 8.0f;
 
@@ -314,35 +315,11 @@ inline bool buildStationMotionRecord(
     return true;
 }
 
-// Detects the dominant rigid rotating body (station) between prevPoses and curPoses
-// via slot-first + signature/spatial matching and consensus clustering.
-inline StationMotionSolution solveRotatingStation(
-    const std::vector<InstancePose>& prevPoses,
-    const std::vector<InstancePose>& curPoses,
-    const CameraProjection& camNow,
-    const CameraProjection& camPrev,
-    uint32_t width,
-    uint32_t height)
-{
-    StationMotionSolution sol{};
-    if (prevPoses.size() < kMinStationClusterInliers || curPoses.size() < kMinStationClusterInliers) {
-        return sol;
-    }
-
-    // Build slot lookup and signature-bucket index for prevPoses.
-    std::unordered_map<uint32_t, uint32_t> prevBySlot;
-    prevBySlot.reserve(prevPoses.size() * 2u);
-    std::unordered_map<uint64_t, std::vector<uint32_t>> prevBySig;
-    prevBySig.reserve(prevPoses.size());
-
-    for (uint32_t i = 0; i < static_cast<uint32_t>(prevPoses.size()); ++i) {
-        prevBySlot.emplace(prevPoses[i].slot, i);
-        auto& bucket = prevBySig[prevPoses[i].signature];
-        if (bucket.size() < 16u) {
-            bucket.push_back(i);
-        }
-    }
-
+struct StationMotionScratch {
+    struct SigEntry {
+        uint64_t signature = 0;
+        uint32_t prevIdx = 0;
+    };
     struct MatchedPair {
         uint32_t prevIdx;
         uint32_t curIdx;
@@ -353,11 +330,76 @@ inline StationMotionSolution solveRotatingStation(
         double distToCam;
     };
 
+    std::vector<uint32_t> slotToPrev;
+    std::vector<uint32_t> slotStamp;
+    uint32_t currentStamp = 0;
+    std::vector<SigEntry> prevBySig;
+    std::vector<MatchedPair> pairs;
+    std::vector<size_t> inliers;
+
+    void resetSlotTable(size_t maxSlots) {
+        if (slotToPrev.size() < maxSlots) {
+            slotToPrev.resize(maxSlots, 0u);
+            slotStamp.resize(maxSlots, 0u);
+        }
+        ++currentStamp;
+        if (currentStamp == 0u) {
+            std::fill(slotStamp.begin(), slotStamp.end(), 0u);
+            currentStamp = 1u;
+        }
+    }
+};
+
+// Detects the dominant rigid rotating body (station) between prevPoses and curPoses
+// via flat direct-indexed slot lookup + sorted signature matching and consensus clustering.
+inline StationMotionSolution solveRotatingStation(
+    const std::vector<InstancePose>& prevPoses,
+    const std::vector<InstancePose>& curPoses,
+    const CameraProjection& camNow,
+    const CameraProjection& camPrev,
+    uint32_t width,
+    uint32_t height,
+    StationMotionScratch* externalScratch = nullptr)
+{
+    StationMotionSolution sol{};
+    if (prevPoses.size() < kMinStationClusterInliers || curPoses.size() < kMinStationClusterInliers) {
+        return sol;
+    }
+
+    StationMotionScratch localScratch;
+    StationMotionScratch& scratch = externalScratch ? *externalScratch : localScratch;
+
+    uint32_t maxSlot = 0u;
+    for (const auto& p : prevPoses) {
+        if (p.slot > maxSlot) maxSlot = p.slot;
+    }
+    const size_t slotCap = (std::min<size_t>)(static_cast<size_t>(maxSlot) + 1u, kMaxInstancePoolRecords);
+    scratch.resetSlotTable(slotCap);
+    scratch.prevBySig.clear();
+    scratch.prevBySig.reserve(prevPoses.size());
+
+    const uint32_t stamp = scratch.currentStamp;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(prevPoses.size()); ++i) {
+        const uint32_t s = prevPoses[i].slot;
+        if (s < slotCap) {
+            scratch.slotToPrev[s] = i;
+            scratch.slotStamp[s] = stamp;
+        }
+        scratch.prevBySig.push_back({prevPoses[i].signature, i});
+    }
+    std::sort(scratch.prevBySig.begin(), scratch.prevBySig.end(),
+        [](const StationMotionScratch::SigEntry& a, const StationMotionScratch::SigEntry& b) {
+            return a.signature < b.signature;
+        });
+
+    using MatchedPair = StationMotionScratch::MatchedPair;
+
     const double camX = camNow.worldFromView[3];
     const double camY = camNow.worldFromView[7];
     const double camZ = camNow.worldFromView[11];
 
-    std::vector<MatchedPair> pairs;
+    auto& pairs = scratch.pairs;
+    pairs.clear();
     pairs.reserve(curPoses.size());
 
     for (uint32_t ci = 0; ci < static_cast<uint32_t>(curPoses.size()); ++ci) {
@@ -370,26 +412,31 @@ inline StationMotionSolution solveRotatingStation(
         if (distToCam < 12.0) continue;
 
         uint32_t matchedPrev = ~0u;
-        // 1. Fast O(1) same-slot check.
-        if (auto it = prevBySlot.find(cur.slot); it != prevBySlot.end()) {
-            const InstancePose& p = prevPoses[it->second];
+        // 1. Fast O(1) direct-indexed same-slot check.
+        if (cur.slot < slotCap && scratch.slotStamp[cur.slot] == stamp) {
+            const uint32_t pi = scratch.slotToPrev[cur.slot];
+            const InstancePose& p = prevPoses[pi];
             if (p.signature == cur.signature) {
                 const double dx = static_cast<double>(cur.pos[0]) - p.pos[0];
                 const double dy = static_cast<double>(cur.pos[1]) - p.pos[1];
                 const double dz = static_cast<double>(cur.pos[2]) - p.pos[2];
                 const double d2 = dx * dx + dy * dy + dz * dz;
                 if (d2 <= 900.0) { // <= 30 m/frame
-                    matchedPrev = it->second;
+                    matchedPrev = pi;
                 }
             }
         }
-        // 2. Signature + spatial nearest-neighbor fallback for repacked pools.
+        // 2. Sorted signature + spatial nearest-neighbor fallback for repacked pools.
         if (matchedPrev == ~0u) {
-            if (auto it = prevBySig.find(cur.signature); it != prevBySig.end()) {
+            auto it = std::lower_bound(scratch.prevBySig.begin(), scratch.prevBySig.end(), cur.signature,
+                [](const StationMotionScratch::SigEntry& e, uint64_t sig) { return e.signature < sig; });
+            if (it != scratch.prevBySig.end() && it->signature == cur.signature) {
                 double bestD2 = 225.0; // <= 15 m/frame
                 double secondD2 = 1e30;
                 uint32_t bestIdx = ~0u;
-                for (uint32_t pi : it->second) {
+                uint32_t checked = 0u;
+                for (; it != scratch.prevBySig.end() && it->signature == cur.signature && checked < 16u; ++it, ++checked) {
+                    const uint32_t pi = it->prevIdx;
                     const InstancePose& p = prevPoses[pi];
                     const double dx = static_cast<double>(cur.pos[0]) - p.pos[0];
                     const double dy = static_cast<double>(cur.pos[1]) - p.pos[1];
@@ -477,7 +524,8 @@ inline StationMotionSolution solveRotatingStation(
     double prevMean[3]{0.0, 0.0, 0.0};
     float bMin[3]{1e30f, 1e30f, 1e30f};
     float bMax[3]{-1e30f, -1e30f, -1e30f};
-    std::vector<size_t> inliers;
+    auto& inliers = scratch.inliers;
+    inliers.clear();
     inliers.reserve(bestCount);
 
     for (size_t j = 0; j < nPairs; ++j) {
@@ -647,12 +695,14 @@ private:
     std::vector<InstancePose> curPoses_;
     std::vector<InstancePose> prevPoses_;
     std::vector<InstancePose> scratchPoses_;
+    StationMotionScratch solverScratch_;
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> buffer_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_;
     bool active_ = false;
     bool loggedActive_ = false;
+    uint32_t consecutiveValidFrames_ = 0;
     uint32_t lastInlierCount_ = 0;
     double lastRotationDeg_ = 0.0;
 };

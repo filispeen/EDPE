@@ -757,7 +757,14 @@ int main() {
         // Ship cockpit (neither OnFoot nor InSRV)
         const auto ship = edpe::parseEliteStatusJsonFlags(
             R"({"Flags":16777224,"Flags2":0,"GuiFocus":0})");
-        if (ship.mapGuiFocus || ship.onFoot || ship.inSrv) return 1230;
+        if (ship.mapGuiFocus || ship.onFoot || ship.inSrv ||
+            !ship.valid || !ship.inMainShip || ship.docked || ship.landed || ship.supercruise) return 1230;
+        const auto dockedShip = edpe::parseEliteStatusJsonFlags(
+            R"({"Flags":16777217,"Flags2":0,"GuiFocus":0})");
+        if (!dockedShip.valid || !dockedShip.inMainShip || !dockedShip.docked || dockedShip.supercruise) return 1236;
+        const auto scShip = edpe::parseEliteStatusJsonFlags(
+            R"({"Flags":16777232,"Flags2":0,"GuiFocus":0})");
+        if (!scShip.valid || !scShip.inMainShip || !scShip.supercruise || scShip.docked) return 1237;
         if (edpe::computeCockpitClampMaxMeters(ship.onFoot, ship.inSrv) != 150.0f) return 1231;
 
         // InSRV (Flags bit 26 = 67108864 = 0x04000000) -> caps near-field split to 3.5 m

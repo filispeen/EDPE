@@ -93,6 +93,8 @@ void ContextCensusSetMotionScale(float scale);
 float ContextCensusGetMotionScale();
 void ContextCensusSetResidualFlowEnabled(bool enabled);
 bool ContextCensusGetResidualFlowEnabled();
+void ContextCensusSetStationMotionEnabled(bool enabled);
+bool ContextCensusGetStationMotionEnabled();
 void ContextCensusSetEmissiveReactiveEnabled(bool enabled);
 bool ContextCensusGetEmissiveReactiveEnabled();
 void ContextCensusSetEmissiveReactiveScale(float scale);

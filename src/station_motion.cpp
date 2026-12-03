@@ -63,6 +63,7 @@ void StationMotionTracker::shutdown() {
     device_.Reset();
     active_ = false;
     loggedActive_ = false;
+    consecutiveValidFrames_ = 0;
     lastInlierCount_ = 0;
     lastRotationDeg_ = 0.0;
 }
@@ -75,6 +76,7 @@ void StationMotionTracker::resetHistory() {
     activePoolRes_ = nullptr;
     curSnapshotFrame_ = ~0ull;
     active_ = false;
+    consecutiveValidFrames_ = 0;
     lastInlierCount_ = 0;
     lastRotationDeg_ = 0.0;
 }
@@ -190,24 +192,30 @@ bool StationMotionTracker::solveAndUpload(ID3D11DeviceContext* context,
     lastRotationDeg_ = 0.0;
 
     if (reset) {
+        consecutiveValidFrames_ = 0;
         prevPoses_ = std::move(curPoses_);
         curPoses_.clear();
         return false;
     }
 
     if (curPoses_.empty()) {
+        consecutiveValidFrames_ = 0;
         return false;
     }
 
     StationMotionSolution sol{};
     if (!prevPoses_.empty()) {
-        sol = solveRotatingStation(prevPoses_, curPoses_, camNow, camPrev, width, height);
+        sol = solveRotatingStation(prevPoses_, curPoses_, camNow, camPrev, width, height, &solverScratch_);
     }
 
     prevPoses_ = std::move(curPoses_);
     curPoses_.clear();
 
     if (!sol.valid || !context || !device) {
+        consecutiveValidFrames_ = 0;
+        return false;
+    }
+    if (++consecutiveValidFrames_ < kMinStationConsecutiveFrames) {
         return false;
     }
     if (!initialize(device) || !buffer_ || !srv_) {
@@ -232,6 +240,7 @@ bool StationMotionTracker::solveAndUpload(ID3D11DeviceContext* context,
 void StationMotionTracker::commitFrameWithoutSolve(bool reset) {
     std::lock_guard<std::mutex> lock(mutex_);
     active_ = false;
+    consecutiveValidFrames_ = 0;
     lastInlierCount_ = 0;
     lastRotationDeg_ = 0.0;
     if (reset) {

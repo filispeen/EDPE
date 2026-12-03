@@ -356,6 +356,12 @@ struct EliteStatusFlags {
     bool mapGuiFocus = false; // GuiFocus 6..9 (Galaxy Map, System Map, Orrery, FSS)
     bool onFoot = false;      // Flags2 bits: OnFoot / Hangar / Station / Planet / Social / Exterior
     bool inSrv = false;       // Flags bit 26 (1u << 26 = 0x04000000): InSRV
+    bool docked = false;      // Flags bit 0  (1u << 0  = 0x00000001): Docked on landing pad
+    bool landed = false;      // Flags bit 1  (1u << 1  = 0x00000002): Landed on planet surface
+    bool supercruise = false; // Flags bit 4  (1u << 4  = 0x00000010): Supercruise
+    bool inMainShip = false;  // Flags bit 24 (1u << 24 = 0x01000000): InMainShip
+    bool inFighter = false;   // Flags bit 25 (1u << 25 = 0x02000000): InFighter
+    bool valid = false;       // True when "Flags" field was parsed from Status.json
 };
 
 inline EliteStatusFlags parseEliteStatusJsonFlags(const char* buf) {
@@ -372,6 +378,12 @@ inline EliteStatusFlags parseEliteStatusJsonFlags(const char* buf) {
         f1 += 7;
         while (*f1 == ' ' || *f1 == '\t' || *f1 == ':') ++f1;
         flags1 = std::strtoul(f1, nullptr, 10);
+        out.valid = true;
+        out.docked = (flags1 & (1ul << 0)) != 0ul;
+        out.landed = (flags1 & (1ul << 1)) != 0ul;
+        out.supercruise = (flags1 & (1ul << 4)) != 0ul;
+        out.inMainShip = (flags1 & (1ul << 24)) != 0ul;
+        out.inFighter = (flags1 & (1ul << 25)) != 0ul;
         // Flags bit 26 (0x04000000): InSRV
         out.inSrv = (flags1 & (1ul << 26)) != 0ul;
     }
