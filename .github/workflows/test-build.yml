@@ -160,6 +160,7 @@ jobs:
           edpe-version: ${{ steps.build_info.outputs.edpe_version }}
           build-target: proxy_stage
           run-tests: 'false'
+          debug-build: 'true'
 
       - name: Notify Linked Issue (Build Completed)
         if: ${{ !inputs.has-artifact && steps.issue_start.outputs.comment_ids != '' }}

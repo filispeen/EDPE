@@ -13,6 +13,10 @@ inputs:
     description: Whether to run ctest after building
     required: false
     default: 'true'
+  debug-build:
+    description: Whether to build in Debug mode (default is Release)
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -98,8 +102,13 @@ runs:
       shell: pwsh
       env:
         EDPE_VERSION: ${{ inputs.edpe-version }}
+        DEBUG_BUILD: ${{ inputs.debug-build }}
       run: |
-        cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DEDPE_VERSION="$env:EDPE_VERSION" -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+        if ($env:DEBUG_BUILD -eq 'true') {
+          cmake -S . -B build-ninja -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="/MD /O2 /Ob2 /DNDEBUG /Z7" -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="/DEBUG /OPT:REF /OPT:ICF /MAP"
+        } else {
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DEDPE_VERSION="$env:EDPE_VERSION" -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+        }
 
     - name: Build EDPE (Release)
       shell: pwsh
