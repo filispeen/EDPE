@@ -151,6 +151,7 @@ void FgRuntime::applyConfig(int backendInt,
     dynamicTargetFps_ = dynamicTargetFps;
     reflexBoost_ = reflexBoost;
     telemetry_.configuredBackend = configuredBackend_;
+    updateMotionNeededLocked();
 
     if (auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
         auto* sl = static_cast<NvidiaStreamlineFgBackend*>(b);
@@ -179,11 +180,16 @@ bool FgRuntime::fgDebugView() const {
     return fgDebugView_;
 }
 
+void FgRuntime::updateMotionNeededLocked() {
+    const bool needed =
+        configuredBackend_ != FrameGenerationBackend::Off &&
+        configuredBackend_ != failedBackend_ &&
+        !D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc();
+    motionNeeded_.store(needed, std::memory_order_relaxed);
+}
+
 bool FgRuntime::isMotionNeeded() const {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    return configuredBackend_ != FrameGenerationBackend::Off &&
-           configuredBackend_ != failedBackend_ &&
-           !D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc();
+    return motionNeeded_.load(std::memory_order_relaxed);
 }
 
 void FgRuntime::setTelemetryTimingEnabled(bool enabled) {
@@ -748,6 +754,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     if (!presenter_.isInitialized()) {
         if (!ensureOverlayWindow(scHwnd, bbDesc.Width, bbDesc.Height)) {
             failedBackend_ = configuredBackend_;
+            updateMotionNeededLocked();
             telemetry_.initFailed = true;
             std::wcsncpy(telemetry_.statusMessage, L"Failed to create child overlay HWND", 255);
             return;
@@ -756,6 +763,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
                                    cleanFormat, 3, 0)) {
             destroyOverlayWindow();
             failedBackend_ = configuredBackend_;
+            updateMotionNeededLocked();
             telemetry_.initFailed = true;
             std::wcsncpy(telemetry_.statusMessage, L"D3D12ProxyPresenter init failed", 255);
             return;
@@ -789,6 +797,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
                 if (reason && reason[0]) std::wcsncpy(dlssgUnavailableReason_, reason, 255);
             }
             failedBackend_ = configuredBackend_;
+            updateMotionNeededLocked();
             telemetry_.initFailed = true;
             std::wcsncpy(telemetry_.statusMessage,
                          (reason && reason[0]) ? reason : L"FG backend init failed", 255);

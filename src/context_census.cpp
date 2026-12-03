@@ -8136,7 +8136,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
         !edpe::cobra_camera::MapFocusPoller::isDockedOrLandedActive() &&
         !edpe::cobra_camera::MapFocusPoller::isOnFootActive() &&
         !edpe::cobra_camera::MapFocusPoller::isSupercruiseActive();
-    if (!is_scene_cb && !stationMotionWanted && target != nullptr &&
+    if (!is_scene_cb && !jitterActive && !stationMotionWanted && target != nullptr &&
         !vs_buffer_probe_active.load(std::memory_order_relaxed)) {
         return result;
     }
@@ -8168,21 +8168,23 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
                         scene_maps_before_bind.fetch_add(1, std::memory_order_relaxed);
                         EdpeLog(L"EDPE: scene constant buffer target discovered via Map()");
                     }
-                } else if (jitterActive &&
-                           (isTransposeProjectionCbWidth(desc.ByteWidth) ||
+                } else if ((isTransposeProjectionCbWidth(desc.ByteWidth) ||
                             (desc.ByteWidth >= 272 && desc.ByteWidth <= 4096)) &&
                            desc.Usage == D3D11_USAGE_DYNAMIC &&
                            (desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)) {
                     cacheDotCbResource(resource, desc.ByteWidth);
-                    dot_cb_bytes = desc.ByteWidth;
-                } else if (stationMotionWanted &&
-                           desc.Usage == D3D11_USAGE_DYNAMIC &&
+                    if (jitterActive) {
+                        dot_cb_bytes = desc.ByteWidth;
+                    }
+                } else if (desc.Usage == D3D11_USAGE_DYNAMIC &&
                            (desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) &&
                            desc.StructureByteStride == edpe::kInstancePoolStrideBytes &&
                            desc.ByteWidth >= edpe::kInstancePoolStrideBytes * edpe::kMinInstancePoolRecords &&
                            desc.ByteWidth <= edpe::kInstancePoolStrideBytes * edpe::kMaxInstancePoolRecords) {
                     cacheInstancePoolResource(resource, desc.ByteWidth);
-                    pool_bytes = desc.ByteWidth;
+                    if (stationMotionWanted) {
+                        pool_bytes = desc.ByteWidth;
+                    }
                 } else {
                     cacheRejectedResource(resource);
                 }

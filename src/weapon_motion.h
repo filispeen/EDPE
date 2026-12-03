@@ -226,8 +226,17 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depthTex_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depthDsv_;
 
+    static constexpr size_t kVsFrameCacheSize = 64u;
+    struct VsFrameCacheEntry {
+        ID3D11VertexShader* vs = nullptr;
+        uint64_t hash = 0;
+        uint8_t state = 0; // 0=empty, 1=noHash, 2=nonSkinned, 3=skinned
+    };
+
+    bool lookupVsFrameCached(ID3D11VertexShader* vs, uint64_t& outHash, bool& outSkinned);
     bool isSkinnedNpcVsCached(ID3D11VertexShader* vs, uint64_t vsHash);
     ID3D11GeometryShader* getOrCreateStreamOutGs(ID3D11VertexShader* vs, uint64_t vsHash);
+    VsFrameCacheEntry vsFrameCache_[kVsFrameCacheSize]{};
     std::unordered_map<uint64_t, bool> skinnedVsCache_;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11GeometryShader>> soGsCache_;
     std::vector<CapturedDraw> draws_[2];

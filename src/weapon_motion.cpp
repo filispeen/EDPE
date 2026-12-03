@@ -139,6 +139,7 @@ void WeaponMotionTracker::shutdown() {
     motionSrv_.Reset();
     depthTex_.Reset();
     depthDsv_.Reset();
+    std::memset(vsFrameCache_, 0, sizeof(vsFrameCache_));
     skinnedVsCache_.clear();
     soGsCache_.clear();
     device_.Reset();
@@ -167,14 +168,6 @@ bool WeaponMotionTracker::isOpaqueVisibleViewmodelDraw(ID3D11DeviceContext* cont
                                                        bool onFoot) {
     if (!context || !expectedDepthTex) return false;
 
-    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv0;
-    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
-    context->OMGetRenderTargets(1u, rtv0.GetAddressOf(), dsv.GetAddressOf());
-    if (!rtv0 || !dsv) return false;
-    Microsoft::WRL::ComPtr<ID3D11Resource> dsvRes;
-    dsv->GetResource(&dsvRes);
-    if (dsvRes.Get() != static_cast<ID3D11Resource*>(expectedDepthTex)) return false;
-
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> ds;
     UINT stencilRef = 0;
     context->OMGetDepthStencilState(&ds, &stencilRef);
@@ -192,6 +185,14 @@ bool WeaponMotionTracker::isOpaqueVisibleViewmodelDraw(ID3D11DeviceContext* cont
     }
     const uint32_t requiredWriteMask = onFoot ? kWeaponStencilBit : kDynamicViewmodelStencilMask;
     if ((dsDesc.StencilWriteMask & requiredWriteMask) == 0u) return false;
+
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv0;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
+    context->OMGetRenderTargets(1u, rtv0.GetAddressOf(), dsv.GetAddressOf());
+    if (!rtv0 || !dsv) return false;
+    Microsoft::WRL::ComPtr<ID3D11Resource> dsvRes;
+    dsv->GetResource(&dsvRes);
+    if (dsvRes.Get() != static_cast<ID3D11Resource*>(expectedDepthTex)) return false;
 
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
     context->PSGetShader(&ps, nullptr, nullptr);
@@ -296,6 +297,7 @@ void WeaponMotionTracker::beginFrame(ID3D11DeviceContext* context, UINT width, U
     (void)context;
     curSlot_ ^= 1u;
     draws_[curSlot_].clear();
+    std::memset(vsFrameCache_, 0, sizeof(vsFrameCache_));
     writeCursorBytes_ = 0;
     worldNear_ = worldNear;
     weaponNear_ = weaponNear;
@@ -320,6 +322,37 @@ bool WeaponMotionTracker::recordCapturedDraw(const WeaponDrawIdentity& identity,
     writeCursorBytes_ += bytes;
     draws_[curSlot_].push_back({identity, offset, vertexCount, isSkinnedNpc});
     if (outByteOffset) *outByteOffset = offset;
+    return true;
+}
+
+bool WeaponMotionTracker::lookupVsFrameCached(ID3D11VertexShader* vs,
+                                              uint64_t& outHash,
+                                              bool& outSkinned) {
+    if (!vs) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(vs);
+    const size_t idx = ((addr >> 4) ^ (addr >> 13)) & (kVsFrameCacheSize - 1u);
+    auto& entry = vsFrameCache_[idx];
+    if (entry.vs == vs && entry.state != 0u) {
+        if (entry.state == 1u) return false;
+        outHash = entry.hash;
+        outSkinned = (entry.state == 3u);
+        return true;
+    }
+    uint64_t vsHash = 0;
+    UINT hashSize = sizeof(vsHash);
+    if (FAILED(vs->GetPrivateData(kEdpeShaderHashGuid, &hashSize, &vsHash)) ||
+        hashSize != sizeof(vsHash)) {
+        entry.vs = vs;
+        entry.hash = 0;
+        entry.state = 1u;
+        return false;
+    }
+    const bool skinned = isSkinnedNpcVsCached(vs, vsHash);
+    entry.vs = vs;
+    entry.hash = vsHash;
+    entry.state = skinned ? 3u : 2u;
+    outHash = vsHash;
+    outSkinned = skinned;
     return true;
 }
 
@@ -463,7 +496,7 @@ static bool captureDrawCommon(
     UINT startIndex,
     INT baseVertex,
     bool onFoot,
-    bool (*isSkinnedVs)(void*, ID3D11VertexShader*, uint64_t),
+    bool (*lookupVs)(void*, ID3D11VertexShader*, uint64_t&, bool&),
     ID3D11GeometryShader* (*getSoGs)(void*, ID3D11VertexShader*, uint64_t),
     bool (*recordDraw)(void*, const WeaponDrawIdentity&, uint32_t, uint32_t*, bool),
     void* tracker,
@@ -478,13 +511,10 @@ static bool captureDrawCommon(
 
     context->VSGetShader(&vs, nullptr, nullptr);
     if (!vs) return false;
-    UINT hashSize = sizeof(vsHash);
-    if (FAILED(vs->GetPrivateData(kEdpeShaderHashGuid, &hashSize, &vsHash)) ||
-        hashSize != sizeof(vsHash)) {
+    bool skinnedVs = false;
+    if (!lookupVs(tracker, vs.Get(), vsHash, skinnedVs)) {
         return false;
     }
-
-    const bool skinnedVs = isSkinnedVs(tracker, vs.Get(), vsHash);
     if (skinnedVs &&
         WeaponMotionTracker::isOpaqueVisibleSkinnedNpcDraw(context, expectedDepthTex)) {
         isSkinnedNpc = true;
@@ -578,8 +608,8 @@ bool WeaponMotionTracker::captureDrawIndexedInstanced(
     return captureDrawCommon(
         device_.Get(), context, expectedDepthTex, soBuffers_[curSlot_].Get(), zeroSoChunk_.Get(),
         draws_[curSlot_], indexCount, instanceCount, startIndex, baseVertex, onFoot,
-        [](void* t, ID3D11VertexShader* vs, uint64_t h) {
-            return static_cast<WeaponMotionTracker*>(t)->isSkinnedNpcVsCached(vs, h);
+        [](void* t, ID3D11VertexShader* vs, uint64_t& h, bool& skinned) {
+            return static_cast<WeaponMotionTracker*>(t)->lookupVsFrameCached(vs, h, skinned);
         },
         [](void* t, ID3D11VertexShader* vs, uint64_t h) {
             return static_cast<WeaponMotionTracker*>(t)->getOrCreateStreamOutGs(vs, h);
@@ -603,8 +633,8 @@ bool WeaponMotionTracker::captureDrawIndexed(
     return captureDrawCommon(
         device_.Get(), context, expectedDepthTex, soBuffers_[curSlot_].Get(), zeroSoChunk_.Get(),
         draws_[curSlot_], indexCount, 1u, startIndex, baseVertex, onFoot,
-        [](void* t, ID3D11VertexShader* vs, uint64_t h) {
-            return static_cast<WeaponMotionTracker*>(t)->isSkinnedNpcVsCached(vs, h);
+        [](void* t, ID3D11VertexShader* vs, uint64_t& h, bool& skinned) {
+            return static_cast<WeaponMotionTracker*>(t)->lookupVsFrameCached(vs, h, skinned);
         },
         [](void* t, ID3D11VertexShader* vs, uint64_t h) {
             return static_cast<WeaponMotionTracker*>(t)->getOrCreateStreamOutGs(vs, h);

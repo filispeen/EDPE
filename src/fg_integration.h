@@ -145,6 +145,7 @@ private:
     void releaseBridgeResources();
     void shutdownLocked(bool keepBridge = false);
     void joinProbeThread();
+    void updateMotionNeededLocked();
     const wchar_t* backendUnavailableReasonLocked(FrameGenerationBackend backend) const;
 
     std::thread probeThread_;
@@ -183,6 +184,7 @@ private:
     std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, kSharedSlotCount> sharedDepthUav_{};
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> depthExtractCs_;
 
+    std::atomic<bool> motionNeeded_{false};
     std::atomic<bool> nvidiaFgActive_{false};
     std::atomic<bool> reflexLimiterActive_{false};
     std::atomic<float> frameLimitFps_{0.0f};
