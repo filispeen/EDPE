@@ -447,6 +447,16 @@ add_custom_target(proxy_stage ALL
     COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:EDPE_DXGI> "${EDPE_STAGE}/dxgi.dll"
     COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:proxy_smoke> "${EDPE_STAGE}/proxy_smoke.exe"
     DEPENDS EDPE_DXGI proxy_smoke)
+if(MSVC)
+    set(_edpe_copy_if_exists "${CMAKE_CURRENT_BINARY_DIR}/copy_if_exists.cmake")
+    file(WRITE "${_edpe_copy_if_exists}"
+        "if(EXISTS \"\${SRC}\")\n"
+        "    execute_process(COMMAND \"\${CMAKE_COMMAND}\" -E copy_if_different \"\${SRC}\" \"\${DST}\")\n"
+        "endif()\n")
+    add_custom_command(TARGET proxy_stage POST_BUILD
+        COMMAND ${CMAKE_COMMAND} "-DSRC=$<TARGET_PDB_FILE:EDPE_DXGI>" "-DDST=${EDPE_STAGE}/dxgi.pdb" -P "${_edpe_copy_if_exists}"
+        COMMAND ${CMAKE_COMMAND} "-DSRC=$<TARGET_FILE_DIR:EDPE_DXGI>/dxgi.map" "-DDST=${EDPE_STAGE}/dxgi.map" -P "${_edpe_copy_if_exists}")
+endif()
 if(EDPE_HAVE_NGX)
     add_custom_command(TARGET proxy_stage POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
