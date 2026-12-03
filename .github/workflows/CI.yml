@@ -95,6 +95,7 @@ jobs:
         with:
           edpe-version: ${{ steps.meta.outputs.edpe_version }}
           run-tests: 'true'
+          debug-build: ${{ inputs.publish_test_build == true && 'true' || 'false' }}
 
       - name: Run CI Script & Linux Shader Compat Tests
         shell: pwsh
