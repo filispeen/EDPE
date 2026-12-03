@@ -175,4 +175,13 @@ private:
     FgRuntimeTelemetry telemetry_{};
 };
 
+// Formats the destroy-child failure line for destroyOverlayWindow(). Exposed so the unit test asserts against
+// this exact formatter; a change to the wording here must be matched in the test's REQUIREs.
+int formatDestroyChildFailure(wchar_t (&out)[224], bool sent, DWORD err, DWORD_PTR res);
+
+// The gone-parent line destroyOverlayWindow() logs when no live parent can receive the destroy message.
+// Named here so the unit test pins this exact text instead of a copy that can drift.
+inline constexpr wchar_t kFgDestroyChildNoParentMessage[] =
+    L"EDPE FG: overlay child left unreaped; no live game window to send the destroy message to";
+
 } // namespace edpe
