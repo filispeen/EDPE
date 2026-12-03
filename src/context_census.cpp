@@ -200,10 +200,34 @@ struct HookedTableEntry {
     DrawInstancedFn orig_draw_instanced = nullptr;
 };
 static constexpr size_t kMaxHookedTables = 16;
-static std::atomic<size_t> s_hooked_table_count{0};
+struct HookedTableCountGuard {
+    alignas(64) uint64_t canaryBefore = 0x4544504548434E54ull; // "EDPEHCNT"
+    std::atomic<size_t> count{0};
+    uint64_t canaryAfter = 0x544E434845504445ull;
+};
+static HookedTableCountGuard s_hooked_table_count_guard{};
 static HookedTableEntry s_hooked_tables[kMaxHookedTables]{};
 static std::array<std::unique_ptr<edpe::VTableHook>, kMaxHookedTables> s_context_vtable_hooks{};
 static std::mutex s_hooked_tables_mutex;
+
+inline size_t loadHookedTableCountSafe() {
+    const size_t raw = s_hooked_table_count_guard.count.load(std::memory_order_acquire);
+    if (raw > kMaxHookedTables) {
+        static std::atomic<bool> s_corrupt_logged{false};
+        if (!s_corrupt_logged.exchange(true, std::memory_order_acq_rel)) {
+            wchar_t msg[192];
+            swprintf_s(msg,
+                L"EDPE: ERROR s_hooked_table_count corrupted raw=0x%llX before=0x%llX after=0x%llX (clamping to %zu)",
+                static_cast<unsigned long long>(raw),
+                static_cast<unsigned long long>(s_hooked_table_count_guard.canaryBefore),
+                static_cast<unsigned long long>(s_hooked_table_count_guard.canaryAfter),
+                kMaxHookedTables);
+            EdpeLog(msg);
+        }
+        return kMaxHookedTables;
+    }
+    return raw;
+}
 static std::atomic<ID3D11DeviceContext*> s_primary_hook_ctx{nullptr};
 static std::atomic<void**> s_primary_live_table{nullptr};
 static std::atomic<edpe::VTableHook*> s_primary_vtable_hook{nullptr};
@@ -6208,8 +6232,9 @@ void recordVisorNegativePair(std::uint64_t vs_hash, std::uint64_t ps_hash) {
     if (s_visor_checked_neg_count < s_visor_checked_neg.size()) {
         s_visor_checked_neg[s_visor_checked_neg_count++] = {vs_hash, ps_hash};
     } else {
-        s_visor_checked_neg[s_visor_checked_neg_cursor] = {vs_hash, ps_hash};
-        s_visor_checked_neg_cursor = (s_visor_checked_neg_cursor + 1) % s_visor_checked_neg.size();
+        const size_t idx = s_visor_checked_neg_cursor % s_visor_checked_neg.size();
+        s_visor_checked_neg[idx] = {vs_hash, ps_hash};
+        s_visor_checked_neg_cursor = (idx + 1) % s_visor_checked_neg.size();
         if (++s_visor_neg_overflow == 1) {
             wchar_t msg[160];
             swprintf_s(msg, L"EDPE: visor negative cache overflowed %zu slots (rotating ring)",
@@ -7425,7 +7450,7 @@ void abandonAmortizedAndRearmHudProbe(ID3D11DeviceContext* context) {
 }
 
 void beginHudDrawProbe() {
-    const size_t tblCount = s_hooked_table_count.load(std::memory_order_acquire);
+    const size_t tblCount = loadHookedTableCountSafe();
     if ((!patched_table && tblCount == 0) || hud_draw_hook_mask ||
         draw_probe_active.load(std::memory_order_acquire)) return;
     auto installOnEntry = [&](size_t idx, size_t slot, auto& entry_field, auto& original_fn, auto observer) -> bool {
@@ -7537,7 +7562,7 @@ void rearmHudDrawProbe(ID3D11DeviceContext* activeCtx) {
     }
 
     std::lock_guard<std::mutex> hookedTablesLock(s_hooked_tables_mutex);
-    const size_t tblCount = s_hooked_table_count.load(std::memory_order_acquire);
+    const size_t tblCount = loadHookedTableCountSafe();
     if (activeCtx) {
         for (size_t i = 0; i < tblCount; ++i) {
             if (s_hooked_tables[i].context == activeCtx &&
@@ -7606,7 +7631,7 @@ void endHudDrawProbe() {
     if (!hud_draw_hook_mask) return;
     hud_draw_probe_active.store(false, std::memory_order_release);
     restoreHudStateRearmHooks();
-    const size_t tblCount = s_hooked_table_count.load(std::memory_order_acquire);
+    const size_t tblCount = loadHookedTableCountSafe();
     unsigned restored = 0;
     unsigned reverted = 0;
     auto restore = [&](size_t slot, auto observer, unsigned bit) {
@@ -7694,7 +7719,7 @@ inline Fn resolveContextOriginalSlot(ID3D11DeviceContext* context, size_t slot, 
             }
         }
         void** table = *reinterpret_cast<void***>(context);
-        const size_t tblCount = s_hooked_table_count.load(std::memory_order_acquire);
+        const size_t tblCount = loadHookedTableCountSafe();
         for (size_t i = 0; i < tblCount; ++i) {
             if (s_hooked_tables[i].context == context ||
                 s_hooked_tables[i].table == table ||
@@ -14383,7 +14408,7 @@ OMSetRenderTargetsFn resolveOriginalOM(ID3D11DeviceContext* context) {
             break;
         }
     }
-    const size_t tblCount = s_hooked_table_count.load(std::memory_order_acquire);
+    const size_t tblCount = loadHookedTableCountSafe();
     for (size_t i = 0; i < tblCount; ++i) {
         if (s_hooked_tables[i].table == table && s_hooked_tables[i].orig_om &&
             s_hooked_tables[i].orig_om != &observedOMSetRenderTargets) {
@@ -14418,7 +14443,7 @@ OMSetRenderTargetsAndUnorderedAccessViewsFn resolveOriginalOMUav(ID3D11DeviceCon
             break;
         }
     }
-    const size_t tblCount = s_hooked_table_count.load(std::memory_order_acquire);
+    const size_t tblCount = loadHookedTableCountSafe();
     for (size_t i = 0; i < tblCount; ++i) {
         if (s_hooked_tables[i].table == table && s_hooked_tables[i].orig_om_uav &&
             s_hooked_tables[i].orig_om_uav != &observedOMSetRenderTargetsAndUnorderedAccessViews) {
@@ -14567,7 +14592,7 @@ PSSetSamplersFn resolveOriginalPSSetSamplers(ID3D11DeviceContext* context) {
         }
     }
     void** table = *reinterpret_cast<void***>(context);
-    const size_t tblCount = s_hooked_table_count.load(std::memory_order_acquire);
+    const size_t tblCount = loadHookedTableCountSafe();
     for (size_t i = 0; i < tblCount; ++i) {
         if (s_hooked_tables[i].context == context ||
             s_hooked_tables[i].table == table ||
@@ -14619,7 +14644,7 @@ void STDMETHODCALLTYPE observedExecuteCommandList(
 
     void** table = *reinterpret_cast<void***>(context);
     ExecuteCommandListFn forward = nullptr;
-    const size_t tblCount = s_hooked_table_count.load(std::memory_order_acquire);
+    const size_t tblCount = loadHookedTableCountSafe();
     for (size_t i = 0; i < tblCount; ++i) {
         if (s_hooked_tables[i].table == table) {
             forward = s_hooked_tables[i].orig_exec;
@@ -14644,7 +14669,7 @@ HRESULT STDMETHODCALLTYPE observedFinishCommandList(
 
     void** table = *reinterpret_cast<void***>(context);
     FinishCommandListFn forward = nullptr;
-    const size_t tblCount = s_hooked_table_count.load(std::memory_order_acquire);
+    const size_t tblCount = loadHookedTableCountSafe();
     for (size_t i = 0; i < tblCount; ++i) {
         if (s_hooked_tables[i].table == table) {
             forward = s_hooked_tables[i].orig_finish;
@@ -14674,7 +14699,7 @@ bool patchSlot(void** table, size_t slot, void* expected, void* replacement) {
     DWORD ignored = 0;
     VirtualProtect(table + slot, sizeof(void*), old_protection, &ignored);
     if (replaced == expected) {
-        const size_t count = s_hooked_table_count.load(std::memory_order_acquire);
+        const size_t count = loadHookedTableCountSafe();
         for (size_t i = 0; i < count; ++i) {
             if (s_context_vtable_hooks[i] && s_context_vtable_hooks[i]->isInitialized()) {
                 if (s_context_vtable_hooks[i]->activeTable() == table ||
@@ -14690,7 +14715,7 @@ bool patchSlot(void** table, size_t slot, void* expected, void* replacement) {
 
 void rearmContextHooks() {
     if (g_is_evaluating_upscaler.load(std::memory_order_acquire)) return;
-    const size_t hookCount = s_hooked_table_count.load(std::memory_order_acquire);
+    const size_t hookCount = loadHookedTableCountSafe();
     for (size_t i = 0; i < hookCount; ++i) {
         if (s_context_vtable_hooks[i] && s_context_vtable_hooks[i]->isInitialized()) {
             if (s_hooked_tables[i].context) {
@@ -14709,7 +14734,7 @@ void rearmContextHooks() {
     }
 
     if (g_is_evaluating_upscaler.load(std::memory_order_acquire)) return;
-    if (!patched_table && s_hooked_table_count.load(std::memory_order_acquire) == 0) return;
+    if (!patched_table && loadHookedTableCountSafe() == 0) return;
     if (patched_table) {
     const auto forward_om = original.load(std::memory_order_acquire);
     if (forward_om && patched_table[kOMSetRenderTargets] != reinterpret_cast<void*>(&observedOMSetRenderTargets)) {
@@ -14788,7 +14813,7 @@ void rearmContextHooks() {
     }
     rearmHudDrawProbe();
 
-    const size_t tblCount = s_hooked_table_count.load(std::memory_order_acquire);
+    const size_t tblCount = loadHookedTableCountSafe();
     const bool map_active = map_hook_active.load(std::memory_order_acquire);
     const bool unmap_active = unmap_hook_active.load(std::memory_order_acquire);
     const bool update_sub_active = update_subresource_hook_active.load(std::memory_order_acquire);
@@ -16280,7 +16305,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
             *reinterpret_cast<void***>(s_cloned_contexts[i]->context) = s_cloned_contexts[i]->original_table;
         }
     }
-    for (size_t i = 0; i < s_hooked_table_count.load(std::memory_order_acquire); ++i) {
+    for (size_t i = 0; i < loadHookedTableCountSafe(); ++i) {
         auto& entry = s_hooked_tables[i];
         if (entry.table) {
             if (entry.orig_om) {
@@ -16342,13 +16367,17 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
                 reinterpret_cast<void*>(original_update_subresource.load(std::memory_order_acquire)));
         }
     }
-    for (size_t i = 0; i < s_hooked_table_count.load(std::memory_order_acquire); ++i) {
-        if (s_context_vtable_hooks[i] && s_context_vtable_hooks[i]->isInitialized()) {
-            s_context_vtable_hooks[i]->unhookAll();
+    {
+        std::lock_guard<std::mutex> hookedTablesLock(s_hooked_tables_mutex);
+        const size_t clearCount = loadHookedTableCountSafe();
+        s_hooked_table_count_guard.count.store(0, std::memory_order_release);
+        for (size_t i = 0; i < clearCount; ++i) {
+            if (s_context_vtable_hooks[i] && s_context_vtable_hooks[i]->isInitialized()) {
+                s_context_vtable_hooks[i]->unhookAll();
+            }
+            s_hooked_tables[i] = {};
         }
-        s_hooked_tables[i] = {};
     }
-    s_hooked_table_count.store(0, std::memory_order_release);
     s_primary_hook_ctx.store(nullptr, std::memory_order_release);
     s_primary_live_table.store(nullptr, std::memory_order_release);
     s_primary_vtable_hook.store(nullptr, std::memory_order_release);
@@ -16853,7 +16882,7 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
     const bool is_immediate = (context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE);
 
     std::lock_guard lock(s_hooked_tables_mutex);
-    const size_t count = s_hooked_table_count.load(std::memory_order_relaxed);
+    const size_t count = loadHookedTableCountSafe();
     for (size_t i = 0; i < count; ++i) {
         if (s_hooked_tables[i].context == context &&
             s_context_vtable_hooks[i] && s_context_vtable_hooks[i]->isInitialized()) {
@@ -17001,7 +17030,7 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
         s_primary_ctx_data.store(getOrCreateContextData(context), std::memory_order_release);
         s_primary_hook_ctx.store(context, std::memory_order_release);
     }
-    s_hooked_table_count.store(count + 1, std::memory_order_release);
+    s_hooked_table_count_guard.count.store(count + 1, std::memory_order_release);
 }
 
 void ContextCensusHookDeferredContext(ID3D11DeviceContext* context) {

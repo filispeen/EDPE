@@ -356,7 +356,6 @@ public:
                 *originalOut = stubAddr;
             }
             m_hookedSlots[slotIndex].store(hookFunc, std::memory_order_release);
-            m_forwardSlots[slotIndex] = originalOut;
             trackHookedSlot(slotIndex);
             InterlockedExchangePointer(
                 reinterpret_cast<PVOID volatile*>(&m_privateTable[slotIndex]), hookFunc);
@@ -390,7 +389,6 @@ public:
             *originalOut = m_originals[slotIndex];
         }
         m_hookedSlots[slotIndex].store(hookFunc, std::memory_order_release);
-        m_forwardSlots[slotIndex] = originalOut;
         trackHookedSlot(slotIndex);
 
         DWORD oldProt = 0;
@@ -455,9 +453,6 @@ public:
             if (!safeReadPtr(&m_vtable[i], &current)) return;
             if (current && current != hookFn) {
                 m_originals[i] = current;
-                if (m_forwardSlots[i]) {
-                    *m_forwardSlots[i] = current;
-                }
                 DWORD oldProt = 0;
                 if (VirtualProtect(&m_vtable[i], sizeof(void*), PAGE_READWRITE, &oldProt)) {
                     InterlockedExchangePointer(
@@ -535,7 +530,6 @@ public:
         m_hookedIndexCount.store(0, std::memory_order_release);
         m_hookedIndexOverflow = false;
         std::memset(m_originals, 0, sizeof(m_originals));
-        std::memset(m_forwardSlots, 0, sizeof(m_forwardSlots));
         m_instance = nullptr;
         m_vtable = nullptr;
         m_initialized = false;
@@ -640,7 +634,6 @@ private:
     std::atomic<size_t> m_hookedIndexCount{0};
     bool m_hookedIndexOverflow = false;
     void* m_originals[kTableSlots]{};
-    void** m_forwardSlots[kTableSlots]{};
 };
 
 } // namespace edpe
