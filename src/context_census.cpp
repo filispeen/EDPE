@@ -5200,23 +5200,39 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             bMax = max(bMax, nc);
         }
     }
-    float3 margin = 0.20 * (bMax - bMin) + 0.04 * bMax + 0.001;
+    float3 lumaW = float3(0.299, 0.587, 0.114);
+    float3 margin = 0.05 * (bMax - bMin) + 0.01 * bMax + 0.0005;
     float3 boxLo = max(bMin - margin, 0.0.xxx);
     float3 boxHi = bMax + margin;
-    float  lumaEnv = max(dot(bMax, float3(0.299, 0.587, 0.114)), 0.005);
+    float  currLuma = dot(curr, lumaW);
+    float  lumaEnv = max(max(currLuma, dot(bMax, lumaW)), 0.005);
+    float  gradLuma = max(dot(bMax - bMin, lumaW), 0.002);
 
+    // Reject moving/blinking bloom trails instead of clamping stale bright history to boxHi:
+    // on a smooth bloom gradient behind a moving emissive object (e.g. spinning loading ship),
+    // clamping old bright slices to boxHi smears the halo outward across all ring frames.
     float3 accum = curr;
     float  wSum = 1.0;
+    float  chainVis = 1.0;
     [loop]
     for (uint i = 1u; i < count; ++i) {
         uint slice = (writeSlice + 32u - i) & 31u;
         float3 h = max(tBloomRing.Load(int4(p, int(slice), 0)), 0.0.xxx);
-        float3 hClamped = clamp(h, boxLo, boxHi);
-        float3 diff = max(boxLo - h, 0.0.xxx) + max(h - boxHi, 0.0.xxx);
-        float  diffLuma = dot(diff, float3(0.299, 0.587, 0.114));
-        float  w = 1.0 / (1.0 + 6.0 * (diffLuma / lumaEnv));
-        accum += hClamped * w;
-        wSum += w;
+        float3 outDiff = max(boxLo - h, 0.0.xxx) + max(h - boxHi, 0.0.xxx);
+        float  outLuma = dot(outDiff, lumaW);
+        float  currDiffLuma = dot(abs(h - curr), lumaW);
+        float  outRel = outLuma / max(gradLuma, 0.02 * lumaEnv);
+        float  currRel = currDiffLuma / max(currLuma + 0.01, 0.015);
+        float  wOut = 1.0 / (1.0 + 16.0 * outRel + 64.0 * outRel * outRel);
+        float  wCurr = 1.0 / (1.0 + 3.0 * currRel * currRel);
+        float  w = chainVis * wOut * wCurr;
+        // Stop propagating older slices once a sharp moving-edge discontinuity is encountered.
+        chainVis *= saturate(wOut * 1.25);
+        if (w > 0.01) {
+            float3 hSafe = clamp(h, boxLo, boxHi);
+            accum += hSafe * w;
+            wSum += w;
+        }
     }
     uOutBloom[p] = float4(accum / wSum, 1.0);
 }
@@ -5352,7 +5368,7 @@ ID3D11ShaderResourceView* stabilizeBloomForTonemap(ID3D11DeviceContext* context,
         s_bloom_stab_last_cam_block, s_bloom_stab_has_last_cam,
         s_bloom_stab_prev_cam, s_bloom_stab_has_prev_cam);
 
-    const UINT phaseCap = std::clamp(s_active_jitter_phases.load(std::memory_order_relaxed), 8u, 16u);
+    const UINT phaseCap = std::clamp(s_active_jitter_phases.load(std::memory_order_relaxed), 4u, 8u);
     UINT targetWindow = phaseCap;
     if (!tm.consecutive || tm.projDelta >= 1e-4f || tm.rotPx >= 0.20f || tm.camMoveDist >= 0.015f) {
         s_bloom_stab_count = 0;
