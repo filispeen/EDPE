@@ -412,6 +412,31 @@ int main() {
 
         std::filesystem::remove_all(gfxDir, ec);
     }
+
+    // 9. Ambient Occlusion XML parser tests.
+    {
+        if (Config::parseEliteAoQualityXml("<Graphics><AOQuality>0</AOQuality></Graphics>") != 0) {
+            return fail(56, "parseEliteAoQualityXml 0 mismatch");
+        }
+        if (Config::parseEliteAoQualityXml("<Graphics><AOQuality>1</AOQuality></Graphics>") != 1) {
+            return fail(57, "parseEliteAoQualityXml 1 mismatch");
+        }
+        if (Config::parseEliteAoQualityXml("<Graphics><AOQuality>2</AOQuality></Graphics>") != 2) {
+            return fail(58, "parseEliteAoQualityXml 2 mismatch");
+        }
+        if (Config::parseEliteAoQualityXml("<Graphics><AOQuality> 3 </AOQuality></Graphics>") != 3) {
+            return fail(59, "parseEliteAoQualityXml trimmed 3 mismatch");
+        }
+        if (Config::parseEliteAoQualityXml("<Graphics></Graphics>") != -1) {
+            return fail(60, "parseEliteAoQualityXml missing tag != -1");
+        }
+        if (Config::parseEliteAoQualityXml("<AOQuality>high</AOQuality>") != -1 ||
+            Config::parseEliteAoQualityXml("<AOQuality>4</AOQuality>") != -1 ||
+            Config::parseEliteAoQualityXml("<AOQuality>-1</AOQuality>") != -1 ||
+            Config::parseEliteAoQualityXml("<AOQuality>1abc</AOQuality>") != -1) {
+            return fail(61, "parseEliteAoQualityXml invalid/out-of-range != -1");
+        }
+    }
 #endif
 
     std::printf("atomic_file_test PASSED\n");

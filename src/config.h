@@ -632,6 +632,8 @@ public:
     struct EliteGraphicsWarnings {
         int aaMode = 0;                 // 0 = Off, >0 = FXAA/SMAA active in Elite .fxcfg
         bool terrainCheckerboard = false;
+        int aoQuality = -1;             // -1 = unknown, 0 = Off, 1 = Low (0.25x), 2 = Medium (0.5x), 3 = High (1.0x)
+        float ssaaMultiplier = 0.0f;    // 0 = unknown, <1.0 = downscaled internal render resolution
     };
 
     static int parseEliteAaModeXml(const std::string& content) {
@@ -666,6 +668,24 @@ public:
         return (val == "true" || val == "1");
     }
 
+    static int parseEliteAoQualityXml(const std::string& content) {
+        constexpr char kOpenTag[] = "<AOQuality>";
+        constexpr char kCloseTag[] = "</AOQuality>";
+        const size_t start = content.find(kOpenTag);
+        if (start == std::string::npos) return -1;
+        const size_t valStart = start + sizeof(kOpenTag) - 1;
+        const size_t end = content.find(kCloseTag, valStart);
+        if (end == std::string::npos || end <= valStart) return -1;
+        std::string numStr = content.substr(valStart, end - valStart);
+        while (!numStr.empty() && (numStr.front() == ' ' || numStr.front() == '\t' || numStr.front() == '\r' || numStr.front() == '\n')) numStr.erase(numStr.begin());
+        while (!numStr.empty() && (numStr.back() == ' ' || numStr.back() == '\t' || numStr.back() == '\r' || numStr.back() == '\n')) numStr.pop_back();
+        if (numStr.empty()) return -1;
+        char* parseEnd = nullptr;
+        const long val = std::strtol(numStr.c_str(), &parseEnd, 10);
+        if (parseEnd != numStr.c_str() + numStr.size() || val < 0 || val > 3) return -1;
+        return static_cast<int>(val);
+    }
+
     static EliteGraphicsWarnings readEliteGraphicsWarnings() {
         static ULONGLONG s_lastCheckTick = 0;
         static EliteGraphicsWarnings s_cached{};
@@ -683,6 +703,8 @@ public:
         std::string content((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
         s_cached.aaMode = parseEliteAaModeXml(content);
         s_cached.terrainCheckerboard = parseEliteTerrainCheckerboardXml(content);
+        s_cached.aoQuality = parseEliteAoQualityXml(content);
+        s_cached.ssaaMultiplier = parseEliteSsaaMultiplierXml(content);
         return s_cached;
     }
 

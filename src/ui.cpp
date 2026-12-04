@@ -2357,15 +2357,29 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             TextDisabledWrapped("(Classic single-pass TAA: 8-phase jitter, bilinear history, 3x3 YCoCg variance clamp, no thin-feature lock or PostRCAS)");
                         } else if (taa_active) {
                             TextDisabledWrapped("(Modded TAA / TAAv2: 16-phase jitter, 5-tap Catmull-Rom, plane-predicted disocclusion, thin-feature & star lock, PostRCAS outside history)");
+                        }
+                        if (backend_active) {
                             const auto gfxWarn = edpe::Config::readEliteGraphicsWarnings();
-                            if (!cfg.hdrInput && gfxWarn.aaMode > 0) {
-                                ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
-                                ImGui::TextWrapped("Warning: Elite in-game FXAA/SMAA (AAMode=%d) is active on the LDR route. Disable in-game AA to prevent TAA shimmering.", gfxWarn.aaMode);
-                                ImGui::PopStyleColor();
+                            if (taa_active) {
+                                if (!cfg.hdrInput && gfxWarn.aaMode > 0) {
+                                    ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
+                                    ImGui::TextWrapped("Warning: Elite in-game FXAA/SMAA (AAMode=%d) is active on the LDR route. Disable in-game AA to prevent TAA shimmering.", gfxWarn.aaMode);
+                                    ImGui::PopStyleColor();
+                                }
+                                if (gfxWarn.terrainCheckerboard) {
+                                    ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
+                                    ImGui::TextWrapped("Warning: TerrainCheckerboardRenderingEnabled is on in Elite's graphics config. Disable it to prevent planetary terrain shimmer.");
+                                    ImGui::PopStyleColor();
+                                }
                             }
-                            if (gfxWarn.terrainCheckerboard) {
+                            const bool isDownscaled =
+                                (cached_tel.renderWidth > 0 && cached_tel.outputWidth > 0 &&
+                                 cached_tel.renderWidth < cached_tel.outputWidth) ||
+                                (gfxWarn.ssaaMultiplier > 0.0f && gfxWarn.ssaaMultiplier < 0.99f);
+                            if (isDownscaled && (gfxWarn.aoQuality == 1 || gfxWarn.aoQuality == 2)) {
+                                const char* aoLabel = (gfxWarn.aoQuality == 1) ? "Low (0.25x)" : "Medium (0.5x)";
                                 ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
-                                ImGui::TextWrapped("Warning: TerrainCheckerboardRenderingEnabled is on in Elite's graphics config. Disable it to prevent planetary terrain shimmer.");
+                                ImGui::TextWrapped("Warning: Elite Ambient Occlusion is set to %s while rendering below native resolution. Set in-game Ambient Occlusion to High or Off to avoid blocky shadows on ships and NPCs.", aoLabel);
                                 ImGui::PopStyleColor();
                             }
                         }
