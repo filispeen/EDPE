@@ -366,13 +366,18 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
     bool priorOffscreen = (priorPixel.x < 0.0 || priorPixel.x >= info.y ||
                            priorPixel.y < 0.0 || priorPixel.y >= info.z);
 
+    uint cfModeFlags = (uint)info.w;
+    bool needClassOrReactive = ((cfModeFlags & 516u) != 0u); // bit2=writeClass, bit9=writeReactive
+    bool canClampDistance = inSrv ? (z < 3.5) : ((z < 10.0) || (z < 150.0 && !priorOffscreen));
+    bool needWorldMatch = needClassOrReactive || (clampCockpit && canClampDistance);
+
     bool worldMatches = false;
     bool prevFootprintHasOccluder = false;
     float worldErr = 1e30;
-    if (hasPrevDepth && !priorOffscreen) {
+    if (hasPrevDepth && !priorOffscreen && needWorldMatch) {
         float2 prevSamplePx = priorPixel + jitterInfo.zw;
         worldMatches = prevDepthMatches(prevSamplePx, expectedPriorDepth, maxCoord, worldErr);
-        if (worldMatches && expectedPriorDepth > 0.0 && dot(worldMv, worldMv) >= 1.5625) {
+        if (needClassOrReactive && worldMatches && expectedPriorDepth > 0.0 && dot(worldMv, worldMv) >= 1.5625) {
             int2 occBase = clamp(int2(floor(prevSamplePx - 0.5)), int2(-1, -1), maxCoord);
             float4 occQuad = prevSceneDepth.GatherRed(pointSampler, (float2(occBase) + 1.0) * rcp(info.yz));
             float maxPrevD = max(max(occQuad.x, occQuad.y), max(occQuad.z, occQuad.w));
@@ -415,7 +420,6 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
         return res;
     }
 
-    bool canClampDistance = inSrv ? (z < 3.5) : ((z < 10.0) || (z < 150.0 && !priorOffscreen));
     if (clampCockpit && canClampDistance && hasPrevDepth) {
         // Un-stenciled exterior ship hull/wings/nacelles (e.g. Imperial Courier wings & nacelles):
         // validate against prevSceneDepth using the nearest captured cockpit WeaponMotion MV.
@@ -543,6 +547,10 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
 )" R"(
     // Preserve real physical off-screen motion vectors for newly-revealed edges (FG policy).
     res.mv = worldMv;
+    if (!needClassOrReactive) {
+        res.pixelClass = isReset ? kClassReset : kClassWorld;
+        return res;
+    }
     bool movingPx = dot(worldMv, worldMv) > 0.25;
     if (isReset) {
         res.pixelClass = kClassReset;

@@ -7028,9 +7028,12 @@ static edpe::WeaponMotionTracker s_weapon_motion;
 static edpe::CelestialMotionTracker s_celestial_motion;
 static edpe::StationMotionTracker s_station_motion;
 static unsigned long long s_weapon_motion_frame = ~0ull;
+static std::atomic<unsigned long long> s_weapon_motion_frame_atomic{~0ull};
 static bool s_weapon_motion_on_foot = false;
+static std::atomic<bool> s_weapon_motion_on_foot_atomic{false};
 static bool s_weapon_motion_logged_active = false;
 static std::atomic<bool> s_scene_depth_bound{false};
+static std::atomic<ID3D11Texture2D*> s_scene_depth_raw{nullptr};
 static ID3D11DepthStencilView* s_scene_depth_dsv_ptr = nullptr;
 
 static inline void incContextCounterRelaxed(std::atomic<unsigned long long>& counter) {
@@ -7054,7 +7057,9 @@ static void beginWeaponMotionFrameIfNeeded(ID3D11DeviceContext* context, unsigne
         const float nearM = (s_camera_now.depthB > 0.0f) ? s_camera_now.depthB : edpe::kDefaultWorldNearM;
         s_weapon_motion.beginFrame(context, w, h, nearM, nearM);
         s_weapon_motion_on_foot = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
+        s_weapon_motion_on_foot_atomic.store(s_weapon_motion_on_foot, std::memory_order_release);
         s_weapon_motion_frame = cur;
+        s_weapon_motion_frame_atomic.store(cur, std::memory_order_release);
     }
 }
 
@@ -7069,12 +7074,17 @@ static void tryCaptureDynamicViewmodelDrawInstanced(ID3D11DeviceContext* context
         !edpe::FgRuntime::instance().isMotionNeeded()) return;
 
     const auto cur = last_present_frame.load(std::memory_order_relaxed);
-    std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
-    beginWeaponMotionFrameIfNeeded(context, cur);
-    if (scene_depth_source) {
+    if (s_weapon_motion_frame_atomic.load(std::memory_order_acquire) != cur) {
+        std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
+        beginWeaponMotionFrameIfNeeded(context, cur);
+    }
+    const bool onFoot = s_weapon_motion_on_foot_atomic.load(std::memory_order_acquire);
+    if (!onFoot && instance_count > 1u) return;
+    ID3D11Texture2D* depthTex = s_scene_depth_raw.load(std::memory_order_acquire);
+    if (depthTex) {
         s_weapon_motion.captureDrawIndexedInstanced(
-            context, scene_depth_source.Get(), index_count, instance_count,
-            start_index, base_vertex, start_instance, forward, s_weapon_motion_on_foot);
+            context, depthTex, index_count, instance_count,
+            start_index, base_vertex, start_instance, forward, onFoot);
     }
 }
 
@@ -7086,12 +7096,15 @@ static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     if (!edpe::UpscalerManager::instance().isReconstructionActive() &&
         !edpe::FgRuntime::instance().isMotionNeeded()) return;
     const auto cur = last_present_frame.load(std::memory_order_relaxed);
-    std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
-    beginWeaponMotionFrameIfNeeded(context, cur);
-    if (scene_depth_source) {
+    if (s_weapon_motion_frame_atomic.load(std::memory_order_acquire) != cur) {
+        std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
+        beginWeaponMotionFrameIfNeeded(context, cur);
+    }
+    ID3D11Texture2D* depthTex = s_scene_depth_raw.load(std::memory_order_acquire);
+    if (depthTex) {
         s_weapon_motion.captureDrawIndexed(
-            context, scene_depth_source.Get(), index_count, start_index, base_vertex,
-            forward, s_weapon_motion_on_foot);
+            context, depthTex, index_count, start_index, base_vertex,
+            forward, s_weapon_motion_on_foot_atomic.load(std::memory_order_acquire));
     }
 }
 
@@ -12471,9 +12484,11 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         : nullptr;
                 s_last_emissive_reactive_active.store(emissiveSrv != nullptr, std::memory_order_relaxed);
                 s_last_celestial_count.store(celestialCount, std::memory_order_relaxed);
+                ID3D11ShaderResourceView* motionPrevDepthSrv =
+                    (wantMotionClass || wantReactiveMask || clampCockpit) ? prevDepthSrv : nullptr;
                 motion_pass->render(motion_depth_view.Get(),
                     s_camera_now, s_camera_previous, depthDesc.Width, depthDesc.Height,
-                    jx, jy, prev_jx, prev_jy, eval_reset, prevDepthSrv,
+                    jx, jy, prev_jx, prev_jy, eval_reset, motionPrevDepthSrv,
                     /*preserveContextState=*/false,
                     /*zeroTranslation=*/origin_reanchor,
                     /*enableClassOutput=*/wantMotionClass,
@@ -14179,6 +14194,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                 if (accepted) {
                     is_main_scene = true;
                     scene_depth_source = depthTex;
+            s_scene_depth_raw.store(scene_depth_source.Get(), std::memory_order_release);
                     s_scene_depth_dsv_ptr = dsv;
                     s_scene_depth_bound.store(true, std::memory_order_release);
                     s_observed_scene_width.store(dd.Width, std::memory_order_relaxed);
@@ -15966,7 +15982,8 @@ void ContextCensusAfterOverlay(IDXGISwapChain* swap_chain, UINT flags) {
             motion_depth_frame = ~0ull;
             motion_depth.Reset();
             motion_depth_view.Reset();
-            scene_depth_source.Reset();
+            s_scene_depth_raw.store(nullptr, std::memory_order_release);
+    scene_depth_source.Reset();
             s_scene_depth_dsv_ptr = nullptr;
             s_scene_depth_bound.store(false, std::memory_order_release);
             armed_pair = camera_pair_target;
@@ -16275,7 +16292,8 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_motion_prev_depth_view.Reset();
         s_has_motion_prev_depth = false;
         s_cached_hdr_rtv0 = nullptr;
-        scene_depth_source.Reset();
+        s_scene_depth_raw.store(nullptr, std::memory_order_release);
+    scene_depth_source.Reset();
         s_scene_depth_dsv_ptr = nullptr;
         s_scene_depth_bound.store(false, std::memory_order_release);
         scene_ldr_source.Reset();

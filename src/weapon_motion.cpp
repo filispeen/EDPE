@@ -504,6 +504,7 @@ static bool captureDrawCommon(
     if (!device || !context || !soBuffer) return false;
     if (indexCount < 3u || indexCount > kWeaponMaxSoVerticesPerDraw) return false;
     if (instanceCount == 0u || instanceCount > kSkinnedNpcMaxInstancesPerDraw) return false;
+    if (!onFoot && instanceCount > 1u) return false;
 
     bool isSkinnedNpc = false;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
