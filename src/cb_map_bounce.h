@@ -6,6 +6,16 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace edpe {
 
@@ -48,15 +58,37 @@ inline const wchar_t* mapBounceTripNameW(MapBounceTrip trip) {
 // 64-byte-aligned cached RAM slot; EDPE reads and mutates the cached slot during
 // observedUnmap, then flushes with a single sequential memcpy to the real WC pointer
 // right before forwarding to the real Unmap.
+//
+// Backing memory is lazily allocated outside .bss via VirtualAlloc (on Windows) with
+// a PAGE_NOACCESS guard page immediately following each 64 KiB slot so an unexpected
+// write past a slot can never corrupt dxgi.dll static globals.
 class CbMapBounce {
 public:
     static constexpr size_t kSlotCount = 8;
     static constexpr size_t kMaxByteWidth = 65536;
-    static constexpr size_t kGuardBytes = 64;
+    static constexpr size_t kGuardBytes = 4096;
+    static constexpr size_t kSlotStride = kMaxByteWidth + kGuardBytes;
     static constexpr uint32_t kAutoSampleCount = 16;
     // Threshold in ns per 1024 bytes read: cached RAM reads at ~20-300 ns/KB,
     // while WC BAR memory reads at ~3,000-20,000+ ns/KB.
     static constexpr uint64_t kSlowReadThresholdNsPerKb = 2000;
+
+    CbMapBounce() = default;
+    CbMapBounce(const CbMapBounce&) = delete;
+    CbMapBounce& operator=(const CbMapBounce&) = delete;
+    CbMapBounce(CbMapBounce&&) = delete;
+    CbMapBounce& operator=(CbMapBounce&&) = delete;
+
+    ~CbMapBounce() {
+        unsigned char* base = poolBase_.exchange(nullptr, std::memory_order_acq_rel);
+        if (base) {
+#ifdef _WIN32
+            VirtualFree(base, 0, MEM_RELEASE);
+#else
+            ::operator delete(base, std::align_val_t{64});
+#endif
+        }
+    }
 
     enum class AutoState : uint8_t {
         Probing = 0,
@@ -141,7 +173,7 @@ public:
 
         // Avoid division by zero; compare (totalNs * 1024 / totalBytes) >= threshold.
         const uint64_t nsPerKb = (totalBytes > 0)
-            ? ((totalNs > (std::numeric_limits<uint64_t>::max() / 1024ull))
+            ? ((totalNs > ((std::numeric_limits<uint64_t>::max)() / 1024ull))
                 ? (totalNs / (totalBytes / 1024ull + 1ull))
                 : ((totalNs * 1024ull) / totalBytes))
             : 0ull;
@@ -179,7 +211,11 @@ public:
             return realPtr;
         }
 
-        for (auto& slot : slots_) {
+        unsigned char* const base = ensurePoolAllocated();
+        if (!base) return realPtr;
+
+        for (size_t i = 0; i < kSlotCount; ++i) {
+            auto& slot = slots_[i];
             if (slot.key.load(std::memory_order_relaxed) != 0) continue;
             uintptr_t expected = 0;
             if (slot.key.compare_exchange_strong(expected, kBusyKey, std::memory_order_acq_rel)) {
@@ -190,7 +226,7 @@ public:
                 activeSlots_.fetch_add(1, std::memory_order_release);
                 slot.key.store(resource, std::memory_order_release);
                 bouncedMaps_.fetch_add(1, std::memory_order_relaxed);
-                return slot.data;
+                return base + i * kSlotStride;
             }
         }
 
@@ -204,15 +240,17 @@ public:
     bool onUnmap(uintptr_t resource, uintptr_t context) {
         if (resource == 0 || resource == kBusyKey) return false;
         if (activeSlots_.load(std::memory_order_acquire) == 0) return false;
-        for (auto& slot : slots_) {
+        unsigned char* const base = poolBase_.load(std::memory_order_acquire);
+        for (size_t i = 0; i < kSlotCount; ++i) {
+            auto& slot = slots_[i];
             if (slot.key.load(std::memory_order_relaxed) != resource) continue;
             uintptr_t expected = resource;
             if (slot.key.compare_exchange_strong(expected, kBusyKey, std::memory_order_acq_rel)) {
                 const bool contextMismatch = (slot.context != context);
                 void* const dst = slot.realPtr;
                 const uint32_t width = slot.byteWidth;
-                if (dst && width > 0 && width <= kMaxByteWidth) {
-                    std::memcpy(dst, slot.data, width);
+                if (base && dst && width > 0 && width <= kMaxByteWidth) {
+                    std::memcpy(dst, base + i * kSlotStride, width);
                 }
                 slot.context = 0;
                 slot.realPtr = nullptr;
@@ -273,10 +311,9 @@ public:
     }
 
 private:
-    static constexpr uintptr_t kBusyKey = std::numeric_limits<uintptr_t>::max();
+    static constexpr uintptr_t kBusyKey = (std::numeric_limits<uintptr_t>::max)();
 
     struct alignas(64) Slot {
-        alignas(64) unsigned char data[kMaxByteWidth + kGuardBytes]{};
         std::atomic<uintptr_t> key{0};
         uintptr_t context = 0;
         void* realPtr = nullptr;
@@ -284,19 +321,68 @@ private:
         uint64_t frame = 0;
     };
 
+    unsigned char* ensurePoolAllocated() {
+        unsigned char* base = poolBase_.load(std::memory_order_acquire);
+        if (base) return base;
+        if (poolAllocFailed_.load(std::memory_order_acquire)) return nullptr;
+
+        while (poolInitLock_.exchange(true, std::memory_order_acquire)) {
+        }
+        base = poolBase_.load(std::memory_order_relaxed);
+        if (!base && !poolAllocFailed_.load(std::memory_order_relaxed)) {
+            constexpr size_t kTotalBytes = kSlotCount * kSlotStride;
+#ifdef _WIN32
+            void* mem = VirtualAlloc(nullptr, kTotalBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (mem) {
+                auto* bytes = static_cast<unsigned char*>(mem);
+                bool guardsOk = true;
+                for (size_t i = 0; i < kSlotCount; ++i) {
+                    DWORD oldProt = 0;
+                    if (!VirtualProtect(bytes + i * kSlotStride + kMaxByteWidth,
+                                        kGuardBytes, PAGE_NOACCESS, &oldProt)) {
+                        guardsOk = false;
+                        break;
+                    }
+                }
+                if (guardsOk) {
+                    base = bytes;
+                    poolBase_.store(base, std::memory_order_release);
+                } else {
+                    VirtualFree(mem, 0, MEM_RELEASE);
+                    poolAllocFailed_.store(true, std::memory_order_release);
+                }
+            } else {
+                poolAllocFailed_.store(true, std::memory_order_release);
+            }
+#else
+            base = static_cast<unsigned char*>(::operator new(kTotalBytes, std::align_val_t{64}, std::nothrow));
+            if (base) std::memset(base, 0, kTotalBytes);
+            if (base) {
+                poolBase_.store(base, std::memory_order_release);
+            } else {
+                poolAllocFailed_.store(true, std::memory_order_release);
+            }
+#endif
+        }
+        poolInitLock_.store(false, std::memory_order_release);
+        return base;
+    }
+
     void tripAndFlushAll(MapBounceTrip reason) {
         if (!tripped_.exchange(true, std::memory_order_acq_rel)) {
             tripReason_.store(reason, std::memory_order_release);
             tripLogPending_.store(true, std::memory_order_release);
         }
-        for (auto& slot : slots_) {
+        unsigned char* const base = poolBase_.load(std::memory_order_acquire);
+        for (size_t i = 0; i < kSlotCount; ++i) {
+            auto& slot = slots_[i];
             uintptr_t k = slot.key.load(std::memory_order_acquire);
             if (k == 0 || k == kBusyKey) continue;
             if (slot.key.compare_exchange_strong(k, kBusyKey, std::memory_order_acq_rel)) {
                 void* const dst = slot.realPtr;
                 const uint32_t width = slot.byteWidth;
-                if (dst && width > 0 && width <= kMaxByteWidth) {
-                    std::memcpy(dst, slot.data, width);
+                if (base && dst && width > 0 && width <= kMaxByteWidth) {
+                    std::memcpy(dst, base + i * kSlotStride, width);
                 }
                 slot.context = 0;
                 slot.realPtr = nullptr;
@@ -309,6 +395,9 @@ private:
     }
 
     std::array<Slot, kSlotCount> slots_{};
+    std::atomic<unsigned char*> poolBase_{nullptr};
+    std::atomic<bool> poolInitLock_{false};
+    std::atomic<bool> poolAllocFailed_{false};
     std::atomic<uint32_t> activeSlots_{0};
     std::atomic<MapBounceMode> mode_{MapBounceMode::Auto};
     std::atomic<bool> isWine_{false};

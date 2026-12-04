@@ -7830,11 +7830,11 @@ inline void cacheRejectedResource(ID3D11Resource* res) {
 
 inline UINT getCachedDotCbByteWidth(ID3D11Resource* res) {
     const auto& set = s_accepted_dot_cb_cache[resourceCacheSetIndex(res)];
-    if (set.ways[0].load(std::memory_order_relaxed) == res) {
-        return set.bytes[0].load(std::memory_order_relaxed);
+    if (set.ways[0].load(std::memory_order_acquire) == res) {
+        return set.bytes[0].load(std::memory_order_acquire);
     }
-    if (set.ways[1].load(std::memory_order_relaxed) == res) {
-        return set.bytes[1].load(std::memory_order_relaxed);
+    if (set.ways[1].load(std::memory_order_acquire) == res) {
+        return set.bytes[1].load(std::memory_order_acquire);
     }
     return 0;
 }
@@ -7842,26 +7842,27 @@ inline UINT getCachedDotCbByteWidth(ID3D11Resource* res) {
 inline void cacheDotCbResource(ID3D11Resource* res, UINT byteWidth) {
     auto& set = s_accepted_dot_cb_cache[resourceCacheSetIndex(res)];
     size_t targetWay = kResourceCacheWays;
-    if (set.ways[0].load(std::memory_order_relaxed) == res ||
-        set.ways[0].load(std::memory_order_relaxed) == nullptr) {
+    if (set.ways[0].load(std::memory_order_acquire) == res ||
+        set.ways[0].load(std::memory_order_acquire) == nullptr) {
         targetWay = 0;
-    } else if (set.ways[1].load(std::memory_order_relaxed) == res ||
-               set.ways[1].load(std::memory_order_relaxed) == nullptr) {
+    } else if (set.ways[1].load(std::memory_order_acquire) == res ||
+               set.ways[1].load(std::memory_order_acquire) == nullptr) {
         targetWay = 1;
     } else {
         targetWay = set.nextVictim.fetch_add(1, std::memory_order_relaxed) & 1u;
     }
-    set.bytes[targetWay].store(byteWidth, std::memory_order_relaxed);
-    set.ways[targetWay].store(res, std::memory_order_relaxed);
+    set.ways[targetWay].store(nullptr, std::memory_order_release);
+    set.bytes[targetWay].store(byteWidth, std::memory_order_release);
+    set.ways[targetWay].store(res, std::memory_order_release);
 }
 
 inline UINT getCachedInstancePoolByteWidth(ID3D11Resource* res) {
     const auto& set = s_instance_pool_cache[resourceCacheSetIndex(res)];
-    if (set.ways[0].load(std::memory_order_relaxed) == res) {
-        return set.bytes[0].load(std::memory_order_relaxed);
+    if (set.ways[0].load(std::memory_order_acquire) == res) {
+        return set.bytes[0].load(std::memory_order_acquire);
     }
-    if (set.ways[1].load(std::memory_order_relaxed) == res) {
-        return set.bytes[1].load(std::memory_order_relaxed);
+    if (set.ways[1].load(std::memory_order_acquire) == res) {
+        return set.bytes[1].load(std::memory_order_acquire);
     }
     return 0;
 }
@@ -7869,17 +7870,61 @@ inline UINT getCachedInstancePoolByteWidth(ID3D11Resource* res) {
 inline void cacheInstancePoolResource(ID3D11Resource* res, UINT byteWidth) {
     auto& set = s_instance_pool_cache[resourceCacheSetIndex(res)];
     size_t targetWay = kResourceCacheWays;
-    if (set.ways[0].load(std::memory_order_relaxed) == res ||
-        set.ways[0].load(std::memory_order_relaxed) == nullptr) {
+    if (set.ways[0].load(std::memory_order_acquire) == res ||
+        set.ways[0].load(std::memory_order_acquire) == nullptr) {
         targetWay = 0;
-    } else if (set.ways[1].load(std::memory_order_relaxed) == res ||
-               set.ways[1].load(std::memory_order_relaxed) == nullptr) {
+    } else if (set.ways[1].load(std::memory_order_acquire) == res ||
+               set.ways[1].load(std::memory_order_acquire) == nullptr) {
         targetWay = 1;
     } else {
         targetWay = set.nextVictim.fetch_add(1, std::memory_order_relaxed) & 1u;
     }
-    set.bytes[targetWay].store(byteWidth, std::memory_order_relaxed);
-    set.ways[targetWay].store(res, std::memory_order_relaxed);
+    set.ways[targetWay].store(nullptr, std::memory_order_release);
+    set.bytes[targetWay].store(byteWidth, std::memory_order_release);
+    set.ways[targetWay].store(res, std::memory_order_release);
+}
+
+inline void invalidateCachedResource(ID3D11Resource* res) {
+    if (!res) return;
+    const size_t idx = resourceCacheSetIndex(res);
+    for (size_t w = 0; w < kResourceCacheWays; ++w) {
+        if (s_accepted_dot_cb_cache[idx].ways[w].load(std::memory_order_acquire) == res) {
+            s_accepted_dot_cb_cache[idx].ways[w].store(nullptr, std::memory_order_release);
+            s_accepted_dot_cb_cache[idx].bytes[w].store(0, std::memory_order_release);
+        }
+        if (s_instance_pool_cache[idx].ways[w].load(std::memory_order_acquire) == res) {
+            s_instance_pool_cache[idx].ways[w].store(nullptr, std::memory_order_release);
+            s_instance_pool_cache[idx].bytes[w].store(0, std::memory_order_release);
+        }
+    }
+}
+
+enum class BounceBufferKind : uint8_t {
+    SceneCb = 0,
+    DotCb = 1,
+    InstancePool = 2,
+};
+
+inline bool verifyBounceBufferDesc(ID3D11Resource* resource, UINT expectedWidth, BounceBufferKind kind) {
+    if (!resource || expectedWidth == 0) return false;
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    resource->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_BUFFER) return false;
+    ID3D11Buffer* buffer = nullptr;
+    if (FAILED(resource->QueryInterface(__uuidof(ID3D11Buffer), reinterpret_cast<void**>(&buffer))) || !buffer) {
+        return false;
+    }
+    D3D11_BUFFER_DESC desc{};
+    buffer->GetDesc(&desc);
+    buffer->Release();
+    if (desc.Usage != D3D11_USAGE_DYNAMIC || desc.ByteWidth != expectedWidth) {
+        return false;
+    }
+    if (kind == BounceBufferKind::InstancePool) {
+        return (desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0 &&
+               desc.StructureByteStride == edpe::kInstancePoolStrideBytes;
+    }
+    return (desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) != 0;
 }
 
 inline void clearRejectedResourceCache() {
@@ -8167,6 +8212,35 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
     }
     UINT dot_cb_bytes = (is_scene_cb || !jitterActive) ? 0u : getCachedDotCbByteWidth(resource);
     UINT pool_bytes = (is_scene_cb || dot_cb_bytes > 0 || !stationMotionWanted) ? 0u : getCachedInstancePoolByteWidth(resource);
+    bool verified_desc = false;
+
+    // Guard against COM pointer ABA reuse before trusting a cached buffer size or redirecting mapped->pData.
+    if (is_scene_cb) {
+        if (verifyBounceBufferDesc(resource, 5376u, BounceBufferKind::SceneCb)) {
+            verified_desc = true;
+        } else {
+            ID3D11Buffer* expectedTarget = static_cast<ID3D11Buffer*>(target);
+            scene_map_target.compare_exchange_strong(expectedTarget, nullptr, std::memory_order_acq_rel);
+            invalidateCachedResource(resource);
+            target = nullptr;
+            is_scene_cb = false;
+        }
+    } else if (dot_cb_bytes > 0) {
+        if (verifyBounceBufferDesc(resource, dot_cb_bytes, BounceBufferKind::DotCb)) {
+            verified_desc = true;
+        } else {
+            invalidateCachedResource(resource);
+            dot_cb_bytes = 0u;
+        }
+    } else if (pool_bytes > 0) {
+        if (verifyBounceBufferDesc(resource, pool_bytes, BounceBufferKind::InstancePool)) {
+            verified_desc = true;
+        } else {
+            invalidateCachedResource(resource);
+            pool_bytes = 0u;
+        }
+    }
+
     if (!is_scene_cb && dot_cb_bytes == 0 && pool_bytes == 0) {
         if (isResourceCachedRejected(resource)) {
             return result;
@@ -8189,6 +8263,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
                     if (probe_active) clearTrackedMappedBuffersExcept(buffer);
                     target = buffer;
                     is_scene_cb = true;
+                    verified_desc = true;
                     if (!had_target && !scene_maps_before_bind.load(std::memory_order_relaxed)) {
                         scene_maps_before_bind.fetch_add(1, std::memory_order_relaxed);
                         EdpeLog(L"EDPE: scene constant buffer target discovered via Map()");
@@ -8200,6 +8275,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
                     cacheDotCbResource(resource, desc.ByteWidth);
                     if (jitterActive) {
                         dot_cb_bytes = desc.ByteWidth;
+                        verified_desc = true;
                     }
                 } else if (desc.Usage == D3D11_USAGE_DYNAMIC &&
                            (desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) &&
@@ -8209,6 +8285,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
                     cacheInstancePoolResource(resource, desc.ByteWidth);
                     if (stationMotionWanted) {
                         pool_bytes = desc.ByteWidth;
+                        verified_desc = true;
                     }
                 } else {
                     cacheRejectedResource(resource);
@@ -8222,7 +8299,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
     if (is_scene_cb) {
         ensureCbMapBounceConfigured();
         void* effectivePtr = mapped ? mapped->pData : nullptr;
-        if (mapped && mapped->pData) {
+        if (verified_desc && subresource == 0 && mapped && mapped->pData) {
             const auto cur_frame = last_present_frame.load(std::memory_order_relaxed);
             effectivePtr = s_cb_map_bounce.onMap(
                 reinterpret_cast<uintptr_t>(resource),
@@ -8245,7 +8322,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
             s_scene_window_closed_frame.load(std::memory_order_acquire) != cur_frame) {
             ensureCbMapBounceConfigured();
             void* effectivePtr = mapped ? mapped->pData : nullptr;
-            if (mapped && mapped->pData) {
+            if (verified_desc && subresource == 0 && mapped && mapped->pData) {
                 effectivePtr = s_cb_map_bounce.onMap(
                     reinterpret_cast<uintptr_t>(resource),
                     reinterpret_cast<uintptr_t>(context),
@@ -8255,7 +8332,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
             }
             trackMappedBuffer(resource, effectivePtr, dot_cb_bytes);
         }
-    } else if (pool_bytes > 0 && type == D3D11_MAP_WRITE_DISCARD && subresource == 0 &&
+    } else if (verified_desc && pool_bytes > 0 && type == D3D11_MAP_WRITE_DISCARD && subresource == 0 &&
                mapped && mapped->pData && stationMotionWanted) {
         mapped->pData = s_station_motion.onMapDiscard(resource, context, mapped->pData, pool_bytes);
     }
