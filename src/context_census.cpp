@@ -5200,39 +5200,23 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             bMax = max(bMax, nc);
         }
     }
-    float3 lumaW = float3(0.299, 0.587, 0.114);
-    float3 margin = 0.05 * (bMax - bMin) + 0.01 * bMax + 0.0005;
+    float3 margin = 0.20 * (bMax - bMin) + 0.04 * bMax + 0.001;
     float3 boxLo = max(bMin - margin, 0.0.xxx);
     float3 boxHi = bMax + margin;
-    float  currLuma = dot(curr, lumaW);
-    float  lumaEnv = max(max(currLuma, dot(bMax, lumaW)), 0.005);
-    float  gradLuma = max(dot(bMax - bMin, lumaW), 0.002);
+    float  lumaEnv = max(dot(bMax, float3(0.299, 0.587, 0.114)), 0.005);
 
-    // Reject moving/blinking bloom trails instead of clamping stale bright history to boxHi:
-    // on a smooth bloom gradient behind a moving emissive object (e.g. spinning loading ship),
-    // clamping old bright slices to boxHi smears the halo outward across all ring frames.
     float3 accum = curr;
     float  wSum = 1.0;
-    float  chainVis = 1.0;
     [loop]
     for (uint i = 1u; i < count; ++i) {
         uint slice = (writeSlice + 32u - i) & 31u;
         float3 h = max(tBloomRing.Load(int4(p, int(slice), 0)), 0.0.xxx);
-        float3 outDiff = max(boxLo - h, 0.0.xxx) + max(h - boxHi, 0.0.xxx);
-        float  outLuma = dot(outDiff, lumaW);
-        float  currDiffLuma = dot(abs(h - curr), lumaW);
-        float  outRel = outLuma / max(gradLuma, 0.02 * lumaEnv);
-        float  currRel = currDiffLuma / max(currLuma + 0.01, 0.015);
-        float  wOut = 1.0 / (1.0 + 16.0 * outRel + 64.0 * outRel * outRel);
-        float  wCurr = 1.0 / (1.0 + 3.0 * currRel * currRel);
-        float  w = chainVis * wOut * wCurr;
-        // Stop propagating older slices once a sharp moving-edge discontinuity is encountered.
-        chainVis *= saturate(wOut * 1.25);
-        if (w > 0.01) {
-            float3 hSafe = clamp(h, boxLo, boxHi);
-            accum += hSafe * w;
-            wSum += w;
-        }
+        float3 hClamped = clamp(h, boxLo, boxHi);
+        float3 diff = max(boxLo - h, 0.0.xxx) + max(h - boxHi, 0.0.xxx);
+        float  diffLuma = dot(diff, float3(0.299, 0.587, 0.114));
+        float  w = 1.0 / (1.0 + 6.0 * (diffLuma / lumaEnv));
+        accum += hClamped * w;
+        wSum += w;
     }
     uOutBloom[p] = float4(accum / wSum, 1.0);
 }
@@ -5368,7 +5352,7 @@ ID3D11ShaderResourceView* stabilizeBloomForTonemap(ID3D11DeviceContext* context,
         s_bloom_stab_last_cam_block, s_bloom_stab_has_last_cam,
         s_bloom_stab_prev_cam, s_bloom_stab_has_prev_cam);
 
-    const UINT phaseCap = std::clamp(s_active_jitter_phases.load(std::memory_order_relaxed), 4u, 8u);
+    const UINT phaseCap = std::clamp(s_active_jitter_phases.load(std::memory_order_relaxed), 8u, 16u);
     UINT targetWindow = phaseCap;
     if (!tm.consecutive || tm.projDelta >= 1e-4f || tm.rotPx >= 0.20f || tm.camMoveDist >= 0.015f) {
         s_bloom_stab_count = 0;
@@ -7124,17 +7108,48 @@ static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     }
 }
 
+static std::atomic<unsigned long long> s_loading_hologram_frame{~0ull};
+static std::atomic<bool> s_camera_origin_near_zero{true};
+
+static inline bool hasShaderPrivateTag(ID3D11DeviceChild* shader, const GUID& guid) {
+    if (!shader) return false;
+    uint8_t tag = 0;
+    UINT sz = sizeof(tag);
+    return SUCCEEDED(shader->GetPrivateData(guid, &sz, &tag)) && sz == sizeof(tag) && tag != 0;
+}
+
+static inline void observeLoadingHologramDraw(ID3D11DeviceContext* context,
+    UINT index_count, UINT instance_count) {
+    if (!context || instance_count != 1u || index_count < 1000u) return;
+    const auto cur = last_present_frame.load(std::memory_order_relaxed);
+    if (s_loading_hologram_frame.load(std::memory_order_relaxed) == cur) return;
+    if (index_count != edpe::kLoadingScreenHoloIndexCount &&
+        !s_camera_origin_near_zero.load(std::memory_order_relaxed)) {
+        return;
+    }
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
+    context->VSGetShader(vs.GetAddressOf(), nullptr, nullptr);
+    if (!hasShaderPrivateTag(vs.Get(), kEdpeLoadingHoloVsGuid)) return;
+    context->PSGetShader(ps.GetAddressOf(), nullptr, nullptr);
+    if (!hasShaderPrivateTag(ps.Get(), kEdpeLoadingHoloPsGuid)) return;
+    s_loading_hologram_frame.store(cur, std::memory_order_release);
+}
+
 void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context,
     UINT index_count, UINT instance_count, UINT start_index, INT base_vertex,
     UINT start_instance) {
     const auto forward = resolveOriginalDrawIndexedInstanced(context);
+    const bool immediate = isObservedImmediateContext(context);
+    if (immediate) {
+        observeLoadingHologramDraw(context, index_count, instance_count);
+    }
     if (forward) {
         if (edpe::LoadingMeshReplacer::instance().tryReplaceDrawIndexedInstanced(
                 context, index_count, instance_count, start_index, base_vertex, start_instance, forward)) {
             return;
         }
     }
-    const bool immediate = isObservedImmediateContext(context);
     if (immediate && forward) {
         tryCaptureDynamicViewmodelDrawInstanced(context, index_count, instance_count,
             start_index, base_vertex, start_instance, forward);
@@ -12070,6 +12085,14 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     if (srcColorDesc.Width != depthDesc.Width || srcColorDesc.Height != depthDesc.Height) {
         return;
     }
+    const bool is_loading_hologram_frame =
+        (s_loading_hologram_frame.load(std::memory_order_acquire) == rendered);
+    if (is_loading_hologram_frame && depthDesc.Width == outW && depthDesc.Height == outH) {
+        // Spinning loading-screen ship hologram has a static camera (zero world MVs) and
+        // rotates in screen space; skipping 1:1 temporal accumulation eliminates halo drag.
+        s_camera_reset = true;
+        return;
+    }
 
     // Pre-warm on-foot visor HDR scratch textures once at target resolution so building airlock
     // transitions do not allocate full-screen textures inside DrawInstanced.
@@ -12345,6 +12368,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 
     const float* c = s_camera_now.worldFromView;
     const float* p = s_camera_previous.worldFromView;
+    const bool camOriginZero = (std::fabs(c[3]) < 1e-3f && std::fabs(c[7]) < 1e-3f && std::fabs(c[11]) < 1e-3f);
+    s_camera_origin_near_zero.store(camOriginZero, std::memory_order_relaxed);
     const float dx = c[3] - p[3];
     const float dy = c[7] - p[7];
     const float dz = c[11] - p[11];
@@ -12354,7 +12379,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         edpe::isFloatingOriginReanchor(s_camera_previous, s_camera_now);
     const bool teleport_cut = !origin_reanchor && (moveDist > 5000.0f);
     const bool phase_count_reset = s_phase_count_changed_reset.exchange(false, std::memory_order_acq_rel);
-    scene_cut = scene_cut || (s_camera_previous_frame == ~0ull) || teleport_cut || phase_count_reset;
+    scene_cut = scene_cut || (s_camera_previous_frame == ~0ull) || teleport_cut || phase_count_reset || is_loading_hologram_frame;
 
     const bool eval_reset = s_camera_reset || scene_cut;
     if (eval_reset || !has_fresh_scene_jitter || !ContextCensusIsJitterActive()) {
