@@ -635,8 +635,10 @@ static edpe::ProjectionJitter s_injected_jitter{};
 static unsigned long long s_jitter_injected_frame = ~0ull;
 static std::atomic<unsigned long long> s_cb0_jittered_frame{~0ull};
 static std::atomic<ID3D11Resource*> s_jittered_cb0_buffer{nullptr};
+static constexpr size_t kMaxDeferredVpCb0Bufs = 16;
 static std::atomic<bool> s_cb0_deferred_vp_jitter_active{false};
-static std::atomic<ID3D11Resource*> s_cb0_deferred_vp_jitter_buf{nullptr};
+static std::atomic<ID3D11Resource*> s_cb0_deferred_vp_jitter_bufs[kMaxDeferredVpCb0Bufs]{};
+static std::atomic<unsigned> s_cb0_deferred_vp_next_victim{0};
 static std::atomic<unsigned long long> s_cb0_deferred_vp_jitter_frame{~0ull};
 static std::atomic<float> s_cb0_deferred_vp_jitter_px{0.0f};
 static std::atomic<float> s_cb0_deferred_vp_jitter_py{0.0f};
@@ -648,10 +650,66 @@ inline void clearCb0JitterBufferIfMatch(ID3D11Resource* res) {
     s_jittered_cb0_buffer.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
 }
 
+inline bool isCb0DeferredVpBuffer(ID3D11Resource* res) {
+    if (!res) return false;
+    for (size_t i = 0; i < kMaxDeferredVpCb0Bufs; ++i) {
+        if (s_cb0_deferred_vp_jitter_bufs[i].load(std::memory_order_acquire) == res) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void clearAllCb0DeferredVpBuffers() {
+    for (size_t i = 0; i < kMaxDeferredVpCb0Bufs; ++i) {
+        s_cb0_deferred_vp_jitter_bufs[i].store(nullptr, std::memory_order_release);
+    }
+    s_cb0_deferred_vp_jitter_active.store(false, std::memory_order_release);
+}
+
+inline void addCb0DeferredVpBuffer(ID3D11Resource* res, unsigned long long frame) {
+    if (!res) return;
+    if (s_cb0_deferred_vp_jitter_frame.load(std::memory_order_acquire) != frame) {
+        for (size_t i = 0; i < kMaxDeferredVpCb0Bufs; ++i) {
+            s_cb0_deferred_vp_jitter_bufs[i].store(nullptr, std::memory_order_release);
+        }
+        s_cb0_deferred_vp_jitter_frame.store(frame, std::memory_order_release);
+    }
+    size_t emptySlot = kMaxDeferredVpCb0Bufs;
+    for (size_t i = 0; i < kMaxDeferredVpCb0Bufs; ++i) {
+        ID3D11Resource* cur = s_cb0_deferred_vp_jitter_bufs[i].load(std::memory_order_acquire);
+        if (cur == res) {
+            s_cb0_deferred_vp_jitter_active.store(true, std::memory_order_release);
+            return;
+        }
+        if (cur == nullptr && emptySlot == kMaxDeferredVpCb0Bufs) {
+            emptySlot = i;
+        }
+    }
+    const size_t slot = (emptySlot < kMaxDeferredVpCb0Bufs)
+        ? emptySlot
+        : (s_cb0_deferred_vp_next_victim.fetch_add(1, std::memory_order_relaxed) % kMaxDeferredVpCb0Bufs);
+    s_cb0_deferred_vp_jitter_bufs[slot].store(res, std::memory_order_release);
+    s_cb0_deferred_vp_jitter_active.store(true, std::memory_order_release);
+}
+
 inline void clearCb0DeferredVpIfMatch(ID3D11Resource* res) {
     if (!res) return;
-    ID3D11Resource* expected = res;
-    if (s_cb0_deferred_vp_jitter_buf.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+    bool anyRemaining = false;
+    bool removedAny = false;
+    for (size_t i = 0; i < kMaxDeferredVpCb0Bufs; ++i) {
+        ID3D11Resource* cur = s_cb0_deferred_vp_jitter_bufs[i].load(std::memory_order_acquire);
+        if (cur == res) {
+            if (s_cb0_deferred_vp_jitter_bufs[i].compare_exchange_strong(cur, nullptr, std::memory_order_acq_rel)) {
+                removedAny = true;
+                continue;
+            }
+        }
+        if (cur != nullptr) {
+            anyRemaining = true;
+        }
+    }
+    if (removedAny && !anyRemaining) {
         s_cb0_deferred_vp_jitter_active.store(false, std::memory_order_release);
     }
 }
@@ -663,8 +721,7 @@ inline void clearCb0JitterStateForResource(ID3D11Resource* res) {
 
 inline void resetAllCb0JitterState() {
     s_jittered_cb0_buffer.store(nullptr, std::memory_order_relaxed);
-    s_cb0_deferred_vp_jitter_active.store(false, std::memory_order_relaxed);
-    s_cb0_deferred_vp_jitter_buf.store(nullptr, std::memory_order_relaxed);
+    clearAllCb0DeferredVpBuffers();
     s_cb0_deferred_vp_jitter_frame.store(~0ull, std::memory_order_relaxed);
 }
 static unsigned long long s_jitter_standdown_len = 60;
@@ -6752,16 +6809,14 @@ struct DeferredCb0ViewportJitterScope {
             last_present_frame.load(std::memory_order_relaxed)) {
             return;
         }
-        if (getFastBoundVsProjCb(context) != edpe::VsProjectionCb::Cb0Dot4To7) {
-            return;
-        }
-        ID3D11Resource* targetBuf = s_cb0_deferred_vp_jitter_buf.load(std::memory_order_acquire);
-        if (!targetBuf) {
+        const edpe::VsProjectionCb boundProjCb = getFastBoundVsProjCb(context);
+        if (boundProjCb == edpe::VsProjectionCb::Cb1Proj270To273 ||
+            boundProjCb == edpe::VsProjectionCb::None) {
             return;
         }
         ID3D11Buffer* boundCb0 = nullptr;
         context->VSGetConstantBuffers(0, 1, &boundCb0);
-        const bool sameCb0 = (boundCb0 == targetBuf);
+        const bool sameCb0 = isCb0DeferredVpBuffer(boundCb0);
         if (boundCb0) {
             boundCb0->Release();
         }
@@ -7534,6 +7589,14 @@ static inline bool areDrawAndOmHooksIntact(void** tbl, bool checkVsCb) {
         tbl[kDrawIndexedInstanced] != reinterpret_cast<void*>(&observedDrawIndexedInstanced)) {
         return false;
     }
+    if (s_cb0_deferred_vp_jitter_active.load(std::memory_order_acquire)) {
+        if (tbl[kDrawIndexed] != reinterpret_cast<void*>(&observedDrawIndexed) ||
+            tbl[kDraw] != reinterpret_cast<void*>(&observedDraw) ||
+            tbl[kDrawIndexedInstanced] != reinterpret_cast<void*>(&observedDrawIndexedInstanced) ||
+            tbl[kDrawInstanced] != reinterpret_cast<void*>(&observedDrawInstanced)) {
+            return false;
+        }
+    }
     if (hud_draw_probe_active.load(std::memory_order_relaxed)) {
         const unsigned mask = hud_draw_hook_mask;
         if (((mask & 1u) && tbl[kDrawIndexed] != reinterpret_cast<void*>(&observedDrawIndexed)) ||
@@ -7595,8 +7658,8 @@ void rearmHudDrawProbe(ID3D11DeviceContext* activeCtx) {
     };
 
     const bool hudProbeActive = hud_draw_probe_active.load(std::memory_order_acquire);
-    const bool needDraws = (hudProbeActive && isHudDrawInterceptWindowActive()) ||
-        s_cb0_deferred_vp_jitter_active.load(std::memory_order_relaxed);
+    const bool deferredVpActive = s_cb0_deferred_vp_jitter_active.load(std::memory_order_acquire);
+    const bool needDraws = (hudProbeActive && isHudDrawInterceptWindowActive()) || deferredVpActive;
 
     for (size_t i = 0; i < tblCount; ++i) {
         if (!s_hooked_tables[i].is_immediate) continue;
@@ -7613,14 +7676,14 @@ void rearmHudDrawProbe(ID3D11DeviceContext* activeCtx) {
                 reinterpret_cast<void*>(&observedVSSetConstantBuffers), 0);
         }
         if (needDraws) {
-            if (hud_draw_hook_mask & 1u)
-                rearmSlotOnEntry(i, kDrawIndexed, reinterpret_cast<void*>(&observedDrawIndexed), 1u);
-            if (hud_draw_hook_mask & 2u)
-                rearmSlotOnEntry(i, kDraw, reinterpret_cast<void*>(&observedDraw), 2u);
-            if (hud_draw_hook_mask & 4u)
-                rearmSlotOnEntry(i, kDrawIndexedInstanced, reinterpret_cast<void*>(&observedDrawIndexedInstanced), 4u);
-            if (hud_draw_hook_mask & 8u)
-                rearmSlotOnEntry(i, kDrawInstanced, reinterpret_cast<void*>(&observedDrawInstanced), 8u);
+            if (deferredVpActive || (hud_draw_hook_mask & 1u))
+                rearmSlotOnEntry(i, kDrawIndexed, reinterpret_cast<void*>(&observedDrawIndexed), (hud_draw_hook_mask & 1u) ? 1u : 0u);
+            if (deferredVpActive || (hud_draw_hook_mask & 2u))
+                rearmSlotOnEntry(i, kDraw, reinterpret_cast<void*>(&observedDraw), (hud_draw_hook_mask & 2u) ? 2u : 0u);
+            if (deferredVpActive || (hud_draw_hook_mask & 4u))
+                rearmSlotOnEntry(i, kDrawIndexedInstanced, reinterpret_cast<void*>(&observedDrawIndexedInstanced), (hud_draw_hook_mask & 4u) ? 4u : 0u);
+            if (deferredVpActive || (hud_draw_hook_mask & 8u))
+                rearmSlotOnEntry(i, kDrawInstanced, reinterpret_cast<void*>(&observedDrawInstanced), (hud_draw_hook_mask & 8u) ? 8u : 0u);
         } else if (keepPersistentDrawIndexedInstancedHook()) {
             rearmSlotOnEntry(i, kDrawIndexedInstanced, reinterpret_cast<void*>(&observedDrawIndexedInstanced), 0);
         }
@@ -8478,9 +8541,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                     jittered_writes_count.fetch_add(1, std::memory_order_relaxed);
                     s_cb0_deferred_vp_jitter_px.store(curDotJit.pixelX, std::memory_order_relaxed);
                     s_cb0_deferred_vp_jitter_py.store(curDotJit.pixelY, std::memory_order_relaxed);
-                    s_cb0_deferred_vp_jitter_frame.store(cur_frame, std::memory_order_relaxed);
-                    s_cb0_deferred_vp_jitter_buf.store(resource, std::memory_order_release);
-                    s_cb0_deferred_vp_jitter_active.store(true, std::memory_order_release);
+                    addCb0DeferredVpBuffer(resource, cur_frame);
                     static std::atomic<bool> s_logged_dot_cb0_deferred_vp{false};
                     if (!s_logged_dot_cb0_deferred_vp.exchange(true, std::memory_order_relaxed)) {
                         EdpeLog(L"EDPE: deferring subpixel jitter to viewport for large-translation 192/208-byte CB0");
@@ -9825,7 +9886,7 @@ void STDMETHODCALLTYPE observedUpdateSubresource(ID3D11DeviceContext* context,
         DstSubresource == 0 && !pDstBox && pDstResource && pSrcData &&
         isObservedImmediateContext(context)) {
         if (pDstResource == s_jittered_cb0_buffer.load(std::memory_order_relaxed) ||
-            pDstResource == s_cb0_deferred_vp_jitter_buf.load(std::memory_order_relaxed)) {
+            isCb0DeferredVpBuffer(pDstResource)) {
             clearCb0JitterStateForResource(pDstResource);
         }
     }
