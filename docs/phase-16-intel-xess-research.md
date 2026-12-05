@@ -3,7 +3,7 @@
 **Date:** 2026-11-14  
 **Scope:** Phase 16 ([PLAN.md](../PLAN.md) §§4, 13, 19–22, 43–45; `AGENTS.md` Intel references)  
 **Prerequisites:** Phase 7 (`TemporalFrameInputs`, `IUpscalerBackend`); **Phase 13A** (Shared-Handle D3D11↔D3D12 Compute Bridge for non-Intel GPUs)  
-**Status:** RESEARCH COMPLETE — Ready for dual-path implementation (`libxess_dx11.dll` + `libxess.dll`).
+**Status:** `RESEARCH COMPLETE (Planned)` — Scope expanded in [`PLAN.md`](../PLAN.md) to cover **16A Intel XeSS**, **16B AMD FSR 4.1.2** (Issue #27), and **16C DittoSR** over the verified Phase 13 `D3D11D3D12Bridge`. Note: `SamplerBiasManager` (`src/sampler_bias_manager.cpp`) and dynamic Halton phase scaling (`computeEffectiveJitterPhaseCount` in `src/temporal_math.h`) are already implemented.
 
 ---
 

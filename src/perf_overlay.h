@@ -10,8 +10,17 @@
 #include <atomic>
 #include <chrono>
 #include <imgui.h>
+#include "ui_theme.h"
 
 namespace edpe {
+
+enum class ReconStatusKind : uint8_t {
+    Inactive = 0,
+    Active,
+    NoDepth,
+    Standby,
+    FallbackError
+};
 
 // Throttled (15 Hz / 66.67 ms) telemetry snapshot consumed by all text metrics in both overlays
 struct CachedTelemetryStats {
@@ -34,24 +43,38 @@ struct CachedTelemetryStats {
     uint64_t vramTotalBytes = 0;
     uint64_t vramBudgetBytes = 0;
     bool vramBudgetAvailable = false;
+    uint32_t vramUsagePct = 0;
+
+    uint32_t cpuUsagePct = 0;
+    bool cpuLoadAvailable = false;
+    uint64_t ramUsedBytes = 0;
+    uint64_t ramTotalBytes = 0;
+    uint32_t ramUsagePct = 0;
+    bool ramAvailable = false;
 
     // Pre-formatted strings (updated at 15 Hz / 66.67 ms) for zero-overhead per-frame rendering
     char fpsLine[64]{};
+    char fpsNumLine[24]{};
+    char lowFpsLine[32]{};
+    char statusBadge[24]{};
+    int statusSeverity = 0; // 0=Smooth, 1=Dip, 2=Stutter
     char gameFtLine[64]{};
     char upscalerFtLine[64]{};
     char totalFtLine[64]{};
     char upscalerInfoLine[96]{};
     char gpuLine[96]{};
     char vramLine[64]{};
+    char cpuLine[64]{};
+    char ramLine[64]{};
     char resLine[96]{};
     char reconStatusLine[96]{};
     bool fgActive = false;
+    bool fgPaused = false;
     char fgPresentedFpsLine[64]{};
     char fgInfoLine[96]{};
     bool fpsLimitActive = false;
     char fpsLimitInfoLine[96]{};
-    ImVec4 fpsColor{0.2f, 1.0f, 0.2f, 1.0f};
-    ImVec4 reconStatusColor{0.2f, 1.0f, 0.2f, 1.0f};
+    ReconStatusKind reconStatusKind = ReconStatusKind::Inactive;
 };
 
 struct PerfTelemetry {
@@ -73,6 +96,13 @@ struct PerfTelemetry {
     uint64_t vramTotalBytes = 0;
     uint64_t vramBudgetBytes = 0;
     bool vramBudgetAvailable = false;
+
+    uint32_t cpuUsagePct = 0;
+    bool cpuLoadAvailable = false;
+    uint64_t ramUsedBytes = 0;
+    uint64_t ramTotalBytes = 0;
+    uint32_t ramUsagePct = 0;
+    bool ramAvailable = false;
 };
 
 // Replaces the live upscaler information in the HUD (used when stamping comparison images).
@@ -92,19 +122,25 @@ public:
     const CachedTelemetryStats& getCachedTelemetry() const { return cachedStats_; }
     const CachedTelemetryStats& getCachedStats() const { return cachedStats_; }
 
-    void renderOverlay(bool isMenuOpen, int corner, float scale = 1.0f, const PerfOverlayOverride* override = nullptr);
+    void renderOverlay(bool isMenuOpen, int corner, float scale = 1.0f,
+                       const PerfOverlayOverride* override = nullptr,
+                       ImTextureID blurTex = 0,
+                       const ui_theme::FontSet* fonts = nullptr);
     void initNvml();
     void shutdown();
     void updateCachedStats();
     void refreshCachedStats() { updateCachedStats(); }
     void invalidateResolution() { cachedOutputWidth_ = 0; cachedOutputHeight_ = 0; }
+    void requestReanchor() { reanchorFrames_ = 4; }
 
 private:
     PerfTracker();
     ~PerfTracker();
 
     void updateTelemetry(IDXGISwapChain* swapChain);
-    void renderFrametimeGraph(float scale, const PerfOverlayOverride* override = nullptr);
+    void renderFrametimeGraph(float width, float height, float scale,
+                              const ui_theme::ResolvedSurfaceStyle& style,
+                              const PerfOverlayOverride* override = nullptr);
     float calculateOnePercentLow() const;
 
     PerfTelemetry telemetry_{};
@@ -120,6 +156,7 @@ private:
         float unaccountedMs = 0.0f;
         float gpuDepthCopyMs = 0.0f;
         float gpuMotionMs = 0.0f;
+        float gpuResidualFlowMs = 0.0f;
         float gpuColorPrepMs = 0.0f;
         float gpuUpscaleEvalMs = 0.0f;
         float gpuUiCompositeMs = 0.0f;
@@ -135,6 +172,7 @@ private:
     LARGE_INTEGER currentPresentStart_{};
 
     float smoothedFrametimeMs_ = 16.67f;
+    float graphMaxMsSmoothed_ = 20.0f;
 
     struct FrametimeSample {
         float gameMs = 0.0f;
@@ -142,7 +180,7 @@ private:
         float totalMs = 0.0f;
     };
     static constexpr size_t kFrametimeHistorySize = 360;
-    static constexpr size_t kGraphSampleCount = 120;
+    static constexpr size_t kGraphSampleCount = 75;
     std::array<FrametimeSample, kFrametimeHistorySize> frametimeHistory_{};
     size_t historyIndex_ = 0;
     size_t historyCount_ = 0;
@@ -180,6 +218,13 @@ private:
     std::atomic<uint32_t> cachedGpuUsage_{0};
     CONDITION_VARIABLE nvmlCv_ = CONDITION_VARIABLE_INIT;
     SRWLOCK nvmlLock_ = SRWLOCK_INIT;
+
+    // 4 Hz CPU% (GetSystemTimes delta) state
+    uint64_t prevCpuIdle_ = 0;
+    uint64_t prevCpuKernel_ = 0;
+    uint64_t prevCpuUser_ = 0;
+    bool hasPrevCpuTimes_ = false;
+    int reanchorFrames_ = 0;
 };
 
 } // namespace edpe

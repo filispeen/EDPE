@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace edpe {
@@ -137,21 +138,26 @@ inline unsigned computeEffectiveJitterPhaseCount(
     unsigned renderWidth,
     unsigned renderHeight,
     unsigned outputWidth,
-    unsigned outputHeight) {
-    const unsigned base = basePhases ? basePhases : 32u;
-    unsigned minPhases = 8u;
+    unsigned outputHeight,
+    unsigned minPhaseFloor = 8u) {
+    const unsigned floorPhases = (minPhaseFloor > 8u) ? minPhaseFloor : 8u;
+    const unsigned base = basePhases ? basePhases : floorPhases;
+    unsigned minPhases = floorPhases;
     if (renderWidth > 0 && renderHeight > 0 &&
         outputWidth > 0 && outputHeight > 0) {
         const double ratioX = static_cast<double>(outputWidth) / static_cast<double>(renderWidth);
         const double ratioY = static_cast<double>(outputHeight) / static_cast<double>(renderHeight);
         const double upscaleRatio = (ratioX > ratioY) ? ratioX : ratioY;
         if (upscaleRatio > 1.0) {
-            minPhases = static_cast<unsigned>(std::ceil(8.0 * upscaleRatio * upscaleRatio));
+            const unsigned scaled = static_cast<unsigned>(std::ceil(8.0 * upscaleRatio * upscaleRatio));
+            if (scaled > minPhases) {
+                minPhases = scaled;
+            }
         }
     }
     const unsigned upperBound = (minPhases > 64u) ? minPhases : 64u;
     const unsigned raw = (base > minPhases) ? base : minPhases;
-    return std::clamp(raw, 8u, upperBound);
+    return std::clamp(raw, floorPhases, upperBound);
 }
 
 // Halton 2,3 in pixel units; D3D viewport maps positive NDC Y upward.
@@ -178,6 +184,17 @@ inline ProjectionJitter projectionJitter(std::uint64_t frame, unsigned width, un
         static_cast<float>(2.0 * x / static_cast<double>(width)),
         static_cast<float>(-2.0 * y / static_cast<double>(height))
     };
+}
+
+// True when a viewport covers the full render target (within 1 px), i.e. it is
+// a scene-resolution viewport that should receive the deferred viewport jitter.
+inline bool shouldApplyDeferredViewportJitter(float vpWidth, float vpHeight,
+                                              unsigned renderW, unsigned renderH) {
+    if (renderW == 0u || renderH == 0u) return false;
+    if (!std::isfinite(vpWidth) || !std::isfinite(vpHeight)) return false;
+    const float dw = vpWidth - static_cast<float>(renderW);
+    const float dh = vpHeight - static_cast<float>(renderH);
+    return std::fabs(dw) <= 1.0f && std::fabs(dh) <= 1.0f;
 }
 
 // CPU-only: the observed vertex shaders form clip position as
@@ -333,5 +350,65 @@ private:
     uint64_t m_checked = 0;
     uint64_t m_mismatched = 0;
 };
+
+
+struct EliteStatusFlags {
+    bool mapGuiFocus = false; // GuiFocus 6..9 (Galaxy Map, System Map, Orrery, FSS)
+    bool onFoot = false;      // Flags2 bits: OnFoot / Hangar / Station / Planet / Social / Exterior
+    bool inSrv = false;       // Flags bit 26 (1u << 26 = 0x04000000): InSRV
+    bool docked = false;      // Flags bit 0  (1u << 0  = 0x00000001): Docked on landing pad
+    bool landed = false;      // Flags bit 1  (1u << 1  = 0x00000002): Landed on planet surface
+    bool supercruise = false; // Flags bit 4  (1u << 4  = 0x00000010): Supercruise
+    bool inMainShip = false;  // Flags bit 24 (1u << 24 = 0x01000000): InMainShip
+    bool inFighter = false;   // Flags bit 25 (1u << 25 = 0x02000000): InFighter
+    bool valid = false;       // True when "Flags" field was parsed from Status.json
+};
+
+inline EliteStatusFlags parseEliteStatusJsonFlags(const char* buf) {
+    EliteStatusFlags out{};
+    if (!buf) return out;
+    if (const char* p = std::strstr(buf, "\"GuiFocus\"")) {
+        p += 10;
+        while (*p == ' ' || *p == '\t' || *p == ':') ++p;
+        const int guiFocus = std::atoi(p);
+        out.mapGuiFocus = (guiFocus >= 6 && guiFocus <= 9);
+    }
+    unsigned long flags1 = 0;
+    if (const char* f1 = std::strstr(buf, "\"Flags\"")) {
+        f1 += 7;
+        while (*f1 == ' ' || *f1 == '\t' || *f1 == ':') ++f1;
+        flags1 = std::strtoul(f1, nullptr, 10);
+        out.valid = true;
+        out.docked = (flags1 & (1ul << 0)) != 0ul;
+        out.landed = (flags1 & (1ul << 1)) != 0ul;
+        out.supercruise = (flags1 & (1ul << 4)) != 0ul;
+        out.inMainShip = (flags1 & (1ul << 24)) != 0ul;
+        out.inFighter = (flags1 & (1ul << 25)) != 0ul;
+        // Flags bit 26 (0x04000000): InSRV
+        out.inSrv = (flags1 & (1ul << 26)) != 0ul;
+    }
+    if (const char* f2 = std::strstr(buf, "\"Flags2\"")) {
+        f2 += 8;
+        while (*f2 == ' ' || *f2 == '\t' || *f2 == ':') ++f2;
+        const unsigned long flags2 = std::strtoul(f2, nullptr, 10);
+        // Flags bits 24-26 (0x07000000): InMainShip, InFighter, InSRV.
+        // Flags2 bits 1-2 (0x0006): InTaxi, InMulticrew.
+        // Flags2 on-foot bits (0x3039): OnFoot, OnFootInHangar, OnFootInStation,
+        // OnFootOnPlanet, OnFootSocialSpace, OnFootExterior.
+        const bool seated = ((flags1 & 0x07000000ul) != 0ul) || ((flags2 & 0x0006ul) != 0ul);
+        out.onFoot = !seated && ((flags2 & 0x3039ul) != 0ul);
+    }
+    return out;
+}
+
+// Returns effective cockpit/vehicle near-field clamp distance in meters:
+//   - OnFoot: 0.0 m (disabled — world motion applies to all non-weapon geometry)
+//   - InSRV:  3.5 m (caps vehicle split so nearby rocky terrain uses world camera motion)
+//   - Ship:   150.0 m (cockpit + exterior hull)
+inline float computeCockpitClampMaxMeters(bool onFoot, bool inSrv) {
+    if (onFoot) return 0.0f;
+    if (inSrv) return 3.5f;
+    return 150.0f;
+}
 
 } // namespace edpe

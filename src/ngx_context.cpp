@@ -33,9 +33,12 @@ struct NgxFeatureState {
     bool dlss_available = false;
     bool dlaa_available = false;
     uint32_t quality_mode = 0; // 0=Unknown, 1=Quality, 2=Balanced, 3=Performance, 4=UltraPerformance
-    uint32_t preset = 0;       // 0=Auto(K), 5=E(CNN Fast), 10=J, 11=K, 12=L, 13=M
+    uint32_t preset = 0;       // 0=Auto(K/M/L), 5=E(CNN Fast), 10=J, 11=K, 12=L, 13=M
     uint32_t active_perf_quality = 0;
+    UpscaleMode active_upscale_mode = UpscaleMode::NativeAA;
     uint32_t active_preset = 0;
+    bool preset_fallback = false;
+    uint32_t fallback_requested_preset = 0;
     uint32_t render_width = 0;
     uint32_t render_height = 0;
     uint32_t output_width = 0;
@@ -57,6 +60,7 @@ static std::atomic<bool> s_ngx_has_evaluated{false};
 static std::mutex g_override_mutex;
 static NgxOverrideInfo g_override_info{};
 static std::atomic<bool> g_ngx_verbose_stdout{false};
+static std::atomic<bool> g_ngx_capture_overrides{true};
 
 static const char* findInsensitive(const char* hay, const char* needle) {
     if (!hay || !needle || !*needle) return nullptr;
@@ -78,8 +82,22 @@ static bool containsInsensitive(const char* hay, const char* needle) {
     return findInsensitive(hay, needle) != nullptr;
 }
 
-static uint32_t resolveSrPreset(uint32_t preset) {
-    return (preset == 5u || (preset >= 10u && preset <= 13u)) ? preset : 11u;
+uint32_t resolveDlssPresetForMode(uint32_t requestedPreset, UpscaleMode mode) {
+    if (requestedPreset == 5u || (requestedPreset >= 10u && requestedPreset <= 13u)) {
+        return requestedPreset;
+    }
+    switch (mode) {
+    case UpscaleMode::UltraPerformance:
+        return 12u; // DLSS 4.5 default for Ultra Performance: Preset L
+    case UpscaleMode::Performance:
+        return 13u; // DLSS 4.5 default for Performance: Preset M
+    case UpscaleMode::Balanced:
+    case UpscaleMode::Quality:
+    case UpscaleMode::NativeAA:
+    case UpscaleMode::Native:
+    default:
+        return 11u; // DLSS 4.5 default for DLAA / Quality / Balanced: Preset K
+    }
 }
 
 static bool extractVersionToken(const char* p, char* out, size_t outSize) {
@@ -184,7 +202,12 @@ struct NgxFeatureSlot {
     uint32_t output_width = 0;
     uint32_t output_height = 0;
     uint32_t active_perf_quality = 0;
+    UpscaleMode active_upscale_mode = UpscaleMode::NativeAA;
     uint32_t active_preset = 0;
+    bool preset_fallback = false;
+    uint32_t fallback_requested_preset = 0;
+    UpscaleMode requested_mode = UpscaleMode::Native;
+    uint32_t requested_preset = 0;
     bool reset_requested = false;
 };
 
@@ -197,11 +220,15 @@ static void NVSDK_CONV ngxLogCallback(const char* message,
     NVSDK_NGX_Logging_Level /*loggingLevel*/,
     NVSDK_NGX_Feature /*sourceComponent*/) {
     if (!message) return;
-    {
+    const bool verboseStdout = g_ngx_verbose_stdout.load(std::memory_order_relaxed);
+    if (!g_ngx_capture_overrides.load(std::memory_order_relaxed) && !verboseStdout) {
+        return;
+    }
+    if (g_ngx_capture_overrides.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> lock(g_override_mutex);
         parseNgxLogLineForOverrides(message, &g_override_info);
     }
-    if (!g_ngx_verbose_stdout.load(std::memory_order_relaxed)) return;
+    if (!verboseStdout) return;
 
     static std::mutex s_ngx_log_mutex;
     static uint32_t s_ngx_log_count = 0;
@@ -234,17 +261,43 @@ static void NVSDK_CONV ngxLogCallback(const char* message,
     std::printf("[NGX] %s\n", line.c_str());
 }
 
-// Presets L (12) and M (13) are calibrated for Ultra-Performance / Performance ratios;
-// clamp DLAA, UltraQuality, and MaxQuality to Preset K (11) to prevent high-contrast ringing.
-static uint32_t dlaaSafePreset(uint32_t preset, NVSDK_NGX_PerfQuality_Value quality) {
-    const uint32_t base = resolveSrPreset(preset);
-    if ((quality == NVSDK_NGX_PerfQuality_Value_DLAA ||
-         quality == NVSDK_NGX_PerfQuality_Value_UltraQuality ||
-         quality == NVSDK_NGX_PerfQuality_Value_MaxQuality) &&
-        (base == 12u || base == 13u)) {
-        return 11u;
+static UpscaleMode mapNgxPerfQualityToMode(NVSDK_NGX_PerfQuality_Value pq) {
+    switch (pq) {
+    case NVSDK_NGX_PerfQuality_Value_MaxPerf:
+        return UpscaleMode::Performance;
+    case NVSDK_NGX_PerfQuality_Value_Balanced:
+        return UpscaleMode::Balanced;
+    case NVSDK_NGX_PerfQuality_Value_MaxQuality:
+    case NVSDK_NGX_PerfQuality_Value_UltraQuality:
+        return UpscaleMode::Quality;
+    case NVSDK_NGX_PerfQuality_Value_UltraPerformance:
+        return UpscaleMode::UltraPerformance;
+    case NVSDK_NGX_PerfQuality_Value_DLAA:
+    default:
+        return UpscaleMode::NativeAA;
     }
-    return base;
+}
+
+static void setNgxPresetHints(NVSDK_NGX_Parameter* params, uint32_t requestedPreset, uint32_t forcedPreset) {
+    if (!params) return;
+    if (forcedPreset != 0u) {
+        NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, forcedPreset);
+        NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, forcedPreset);
+        NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, forcedPreset);
+        NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, forcedPreset);
+        NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, forcedPreset);
+        NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, forcedPreset);
+        return;
+    }
+    (void)requestedPreset;
+    // Auto (0): NVIDIA DLSS 4.5 recommended per-mode presets (K for DLAA/Quality/Balanced,
+    // M for Performance, L for UltraPerformance).
+    NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, 11u);
+    NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, 11u);
+    NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, 11u);
+    NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, 11u);
+    NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, 13u);
+    NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, 12u);
 }
 
 static ID3D11Texture2D* ensureExposureOneTexture() {
@@ -365,6 +418,7 @@ bool NgxContext::initialize(ID3D11Device* device, ID3D11DeviceContext* context) 
     common.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_VERBOSE;
     common.LoggingInfo.DisableOtherLoggingSinks = true;
 
+    g_ngx_capture_overrides.store(true, std::memory_order_release);
     NVSDK_NGX_Result r = NVSDK_NGX_D3D11_Init_with_ProjectID(
         kNgxProjectId,
         NVSDK_NGX_ENGINE_TYPE_CUSTOM,
@@ -375,6 +429,7 @@ bool NgxContext::initialize(ID3D11Device* device, ID3D11DeviceContext* context) 
         NVSDK_NGX_Version_API);
 
     if (r != NVSDK_NGX_Result_Success) {
+        g_ngx_capture_overrides.store(false, std::memory_order_release);
         if (GetModuleHandleW(L"renderdoc.dll") != nullptr) {
             swprintf_s(g_status_msg,
                 L"NVSDK_NGX_D3D11_Init failed: 0x%08X (blocked under RenderDoc; use FSR or TAA while capturing)",
@@ -429,6 +484,7 @@ bool NgxContext::initialize(ID3D11Device* device, ID3D11DeviceContext* context) 
     }
 
     g_ngx_state.initialized = true;
+    g_ngx_capture_overrides.store(false, std::memory_order_release);
     EdpeLog(g_status_msg);
     return true;
 #else
@@ -439,6 +495,7 @@ bool NgxContext::initialize(ID3D11Device* device, ID3D11DeviceContext* context) 
 
 void NgxContext::shutdown() {
     s_ngx_has_evaluated.store(false, std::memory_order_release);
+    g_ngx_capture_overrides.store(true, std::memory_order_relaxed);
 #if defined(EDPE_ENABLE_NGX) && EDPE_ENABLE_NGX
     releaseFeature();
     if (g_exposure_one) {
@@ -550,6 +607,27 @@ bool NgxContext::ensureDlssFeature(ID3D11DeviceContext* context,
     if (!renderWidth || !renderHeight || !outputWidth || !outputHeight) return false;
     if (renderWidth > outputWidth || renderHeight > outputHeight) return false;
 
+    NgxFeatureSlot& slot = g_feature_slots[isHdr ? 1 : 0];
+    if (slot.handle &&
+        slot.render_width == renderWidth &&
+        slot.render_height == renderHeight &&
+        slot.output_width == outputWidth &&
+        slot.output_height == outputHeight &&
+        slot.requested_mode == mode &&
+        slot.requested_preset == preset) {
+        g_ngx_state.render_width = renderWidth;
+        g_ngx_state.render_height = renderHeight;
+        g_ngx_state.output_width = outputWidth;
+        g_ngx_state.output_height = outputHeight;
+        g_ngx_state.active_perf_quality = slot.active_perf_quality;
+        g_ngx_state.active_upscale_mode = slot.active_upscale_mode;
+        g_ngx_state.active_preset = slot.active_preset;
+        g_ngx_state.preset_fallback = slot.preset_fallback;
+        g_ngx_state.fallback_requested_preset = slot.fallback_requested_preset;
+        g_ngx_state.is_hdr = isHdr;
+        return true;
+    }
+
     NVSDK_NGX_PerfQuality_Value perfQuality = NVSDK_NGX_PerfQuality_Value_DLAA;
     if (renderWidth < outputWidth || renderHeight < outputHeight) {
         perfQuality = mapModeToNgxPerfQuality(mode);
@@ -571,9 +649,9 @@ bool NgxContext::ensureDlssFeature(ID3D11DeviceContext* context,
         }
     }
 
-    const uint32_t effectivePreset = dlaaSafePreset(preset, perfQuality);
+    const UpscaleMode activeMode = mapNgxPerfQualityToMode(perfQuality);
+    const uint32_t desiredPreset = resolveDlssPresetForMode(preset, activeMode);
     const uint32_t perfQualityInt = static_cast<uint32_t>(perfQuality);
-    NgxFeatureSlot& slot = g_feature_slots[isHdr ? 1 : 0];
 
     if (slot.handle &&
         slot.render_width == renderWidth &&
@@ -581,15 +659,27 @@ bool NgxContext::ensureDlssFeature(ID3D11DeviceContext* context,
         slot.output_width == outputWidth &&
         slot.output_height == outputHeight &&
         slot.active_perf_quality == perfQualityInt &&
-        slot.active_preset == effectivePreset) {
+        slot.active_preset == desiredPreset &&
+        !slot.preset_fallback) {
+        slot.requested_mode = mode;
+        slot.requested_preset = preset;
         g_ngx_state.render_width = renderWidth;
         g_ngx_state.render_height = renderHeight;
         g_ngx_state.output_width = outputWidth;
         g_ngx_state.output_height = outputHeight;
         g_ngx_state.active_perf_quality = perfQualityInt;
-        g_ngx_state.active_preset = effectivePreset;
+        g_ngx_state.active_upscale_mode = activeMode;
+        g_ngx_state.active_preset = desiredPreset;
+        g_ngx_state.preset_fallback = false;
+        g_ngx_state.fallback_requested_preset = 0u;
         g_ngx_state.is_hdr = isHdr;
         return true;
+    }
+
+    NgxFeatureSlot& otherSlot = g_feature_slots[isHdr ? 0 : 1];
+    if (otherSlot.handle) {
+        NVSDK_NGX_D3D11_ReleaseFeature(otherSlot.handle);
+        otherSlot = {};
     }
 
     if (slot.handle) {
@@ -597,13 +687,8 @@ bool NgxContext::ensureDlssFeature(ID3D11DeviceContext* context,
         slot = {};
     }
 
-    // Apply selected DLSS Transformer/CNN preset (defaulting to Preset K = 11).
-    const uint32_t srPreset = resolveSrPreset(preset);
-    NVSDK_NGX_Parameter_SetUI(g_ngx_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, effectivePreset);
-    NVSDK_NGX_Parameter_SetUI(g_ngx_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, effectivePreset);
-    NVSDK_NGX_Parameter_SetUI(g_ngx_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, srPreset);
-    NVSDK_NGX_Parameter_SetUI(g_ngx_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, srPreset);
-    NVSDK_NGX_Parameter_SetUI(g_ngx_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, srPreset);
+    // Apply requested DLSS preset (explicit user selection for all modes, or DLSS 4.5 Auto mapping K/M/L).
+    setNgxPresetHints(g_ngx_params, preset, (preset != 0u) ? desiredPreset : 0u);
 
     NVSDK_NGX_DLSS_Create_Params cp{};
     cp.Feature.InWidth = renderWidth;
@@ -629,7 +714,31 @@ bool NgxContext::ensureDlssFeature(ID3D11DeviceContext* context,
         g_override_info.overriddenPresetValue = 0u;
     }
 
+    uint32_t effectivePreset = desiredPreset;
+    bool presetFallback = false;
+    uint32_t fallbackRequested = 0u;
+
+    g_ngx_capture_overrides.store(true, std::memory_order_release);
     NVSDK_NGX_Result r = NGX_D3D11_CREATE_DLSS_EXT(context, &slot.handle, g_ngx_params, &cp);
+    g_ngx_capture_overrides.store(false, std::memory_order_release);
+    if ((r != NVSDK_NGX_Result_Success || !slot.handle) && desiredPreset != 11u) {
+        slot.handle = nullptr;
+        wchar_t fbMsg[256]{};
+        swprintf_s(fbMsg,
+            L"EDPE WARNING: NGX_D3D11_CREATE_DLSS_EXT with Preset %ls failed (0x%08X); falling back to Preset K",
+            ngxPresetDisplayNameW(desiredPreset), static_cast<unsigned>(r));
+        EdpeLog(fbMsg);
+
+        setNgxPresetHints(g_ngx_params, preset, 11u);
+        g_ngx_capture_overrides.store(true, std::memory_order_release);
+        r = NGX_D3D11_CREATE_DLSS_EXT(context, &slot.handle, g_ngx_params, &cp);
+        g_ngx_capture_overrides.store(false, std::memory_order_release);
+        if (r == NVSDK_NGX_Result_Success && slot.handle) {
+            effectivePreset = 11u;
+            presetFallback = true;
+            fallbackRequested = desiredPreset;
+        }
+    }
     if (r != NVSDK_NGX_Result_Success || !slot.handle) {
         slot.handle = nullptr;
         swprintf_s(g_status_msg, L"NGX_D3D11_CREATE_DLSS_EXT (%ux%u -> %ux%u) failed: 0x%08X",
@@ -643,7 +752,12 @@ bool NgxContext::ensureDlssFeature(ID3D11DeviceContext* context,
     slot.output_width = outputWidth;
     slot.output_height = outputHeight;
     slot.active_perf_quality = perfQualityInt;
+    slot.active_upscale_mode = activeMode;
     slot.active_preset = effectivePreset;
+    slot.preset_fallback = presetFallback;
+    slot.fallback_requested_preset = fallbackRequested;
+    slot.requested_mode = mode;
+    slot.requested_preset = preset;
     slot.reset_requested = true;
 
     g_ngx_state.render_width = renderWidth;
@@ -651,18 +765,21 @@ bool NgxContext::ensureDlssFeature(ID3D11DeviceContext* context,
     g_ngx_state.output_width = outputWidth;
     g_ngx_state.output_height = outputHeight;
     g_ngx_state.active_perf_quality = perfQualityInt;
+    g_ngx_state.active_upscale_mode = activeMode;
     g_ngx_state.active_preset = effectivePreset;
+    g_ngx_state.preset_fallback = presetFallback;
+    g_ngx_state.fallback_requested_preset = fallbackRequested;
     g_ngx_state.is_hdr = isHdr;
     g_ngx_state.reset_requested = true;
 
     const NgxOverrideInfo ov = get_override_info();
     const wchar_t* presetName = ngxPresetDisplayNameW(effectivePreset);
+    const wchar_t* kindLabel = (renderWidth == outputWidth && renderHeight == outputHeight) ? L"DLAA" : L"DLSS SR";
     if (ov.presetOverrideApplied && ov.overriddenPresetValue != 0u) {
         const wchar_t* forcedName = ngxPresetDisplayNameW(ov.overriddenPresetValue);
         swprintf_s(g_status_msg,
             L"NVIDIA %ls feature active (%ux%u -> %ux%u, Preset %ls, %ls) [DRS Override -> Preset %ls]",
-            (renderWidth == outputWidth && renderHeight == outputHeight) ? L"DLAA" : L"DLSS SR",
-            renderWidth, renderHeight, outputWidth, outputHeight,
+            kindLabel, renderWidth, renderHeight, outputWidth, outputHeight,
             presetName, isHdr ? L"HDR" : L"LDR", forcedName);
         if (ov.overriddenPresetValue != effectivePreset) {
             wchar_t warnMsg[320];
@@ -671,10 +788,14 @@ bool NgxContext::ensureDlssFeature(ID3D11DeviceContext* context,
                 presetName, forcedName, ov.presetOverrideIsLatest ? L" / Latest" : L"");
             EdpeLog(warnMsg);
         }
+    } else if (presetFallback) {
+        swprintf_s(g_status_msg,
+            L"NVIDIA %ls feature active (%ux%u -> %ux%u, Preset %ls, %ls) [Fallback from Preset %ls]",
+            kindLabel, renderWidth, renderHeight, outputWidth, outputHeight,
+            presetName, isHdr ? L"HDR" : L"LDR", ngxPresetDisplayNameW(fallbackRequested));
     } else {
         swprintf_s(g_status_msg, L"NVIDIA %ls feature active (%ux%u -> %ux%u, Preset %ls, %ls)",
-            (renderWidth == outputWidth && renderHeight == outputHeight) ? L"DLAA" : L"DLSS SR",
-            renderWidth, renderHeight, outputWidth, outputHeight,
+            kindLabel, renderWidth, renderHeight, outputWidth, outputHeight,
             presetName, isHdr ? L"HDR" : L"LDR");
     }
     EdpeLog(g_status_msg);
@@ -704,7 +825,10 @@ void NgxContext::releaseFeature() {
     g_ngx_state.output_width = 0;
     g_ngx_state.output_height = 0;
     g_ngx_state.active_perf_quality = 0;
+    g_ngx_state.active_upscale_mode = UpscaleMode::NativeAA;
     g_ngx_state.active_preset = 0;
+    g_ngx_state.preset_fallback = false;
+    g_ngx_state.fallback_requested_preset = 0;
 }
 
 bool NgxContext::evaluateDlss(ID3D11DeviceContext* context,
@@ -810,19 +934,37 @@ NgxOverrideInfo NgxContext::get_override_info() {
     return g_override_info;
 }
 
+uint32_t NgxContext::get_active_preset() {
+    return g_ngx_state.active_preset;
+}
+
+UpscaleMode NgxContext::get_active_upscale_mode() {
+    return g_ngx_state.active_upscale_mode;
+}
+
+bool NgxContext::is_preset_fallback() {
+    return g_ngx_state.preset_fallback;
+}
+
+uint32_t NgxContext::get_fallback_requested_preset() {
+    return g_ngx_state.fallback_requested_preset;
+}
+
 uint32_t NgxContext::get_effective_runtime_preset() {
     const NgxOverrideInfo ov = get_override_info();
     if (ov.presetOverrideApplied && ov.overriddenPresetValue != 0u) {
         return ov.overriddenPresetValue;
     }
-    return g_ngx_state.active_preset ? g_ngx_state.active_preset : resolveSrPreset(g_ngx_state.preset);
+    return g_ngx_state.active_preset
+        ? g_ngx_state.active_preset
+        : resolveDlssPresetForMode(g_ngx_state.preset, get_active_upscale_mode());
 }
 
 bool NgxContext::is_preset_overridden() {
     const NgxOverrideInfo ov = get_override_info();
     const uint32_t requested = g_ngx_state.active_preset
         ? g_ngx_state.active_preset
-        : resolveSrPreset(g_ngx_state.preset);
+        : resolveDlssPresetForMode(g_ngx_state.preset, get_active_upscale_mode());
     return ov.presetOverrideApplied &&
            ov.overriddenPresetValue != 0u &&
            (ov.overriddenPresetValue != requested || ov.presetOverrideIsLatest);

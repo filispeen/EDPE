@@ -1,11 +1,13 @@
 #include "ngx_context.h"
 #include "sharpen_pass.h"
+#include "taa_shader.h"
 #include "temporal_inputs.h"
 #include "temporal_math.h"
 #include "upscaler_backend.h"
 
 #include <DirectXPackedVector.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -185,6 +187,16 @@ struct GpuHarness {
         return true;
     }
 
+    bool ensureSurfaces(uint32_t renderW, uint32_t renderH, uint32_t outputW, uint32_t outputH,
+                        DXGI_FORMAT cFmt = DXGI_FORMAT_R8G8B8A8_UNORM,
+                        DXGI_FORMAT dFmt = DXGI_FORMAT_R32_FLOAT) {
+        if (colorTex && rw == renderW && rh == renderH && ow == outputW && oh == outputH &&
+            colorFormat == cFmt && depthFormat == dFmt) {
+            return true;
+        }
+        return allocateSurfaces(renderW, renderH, outputW, outputH, cFmt, dFmt);
+    }
+
     bool uploadDepth(const std::vector<float>& depthData) {
         if (depthFormat == DXGI_FORMAT_R32_FLOAT) {
             context->UpdateSubresource(depthTex[currDepthIdx].Get(), 0, nullptr, depthData.data(), rw * sizeof(float), 0);
@@ -254,6 +266,9 @@ struct GpuHarness {
     bool uploadAndEvaluateLuma(edpe::IUpscalerBackend& backend, const FrameBuffers& fb,
                                float jitterX, float jitterY, float prevJitterX, float prevJitterY,
                                bool reset, std::vector<float>& outLuma) {
+        if (fb.renderW != rw || fb.renderH != rh) {
+            return false;
+        }
         if (reset) {
             backend.resetHistory();
             hasPrevDepth = false;
@@ -322,7 +337,10 @@ struct GpuHarness {
 
     bool uploadAndEvaluate(edpe::IUpscalerBackend& backend, const FrameBuffers& fb,
                            float jitterX, float jitterY, float prevJitterX, float prevJitterY,
-                           bool reset, std::vector<uint32_t>& outPixels) {
+                           bool reset, std::vector<uint32_t>& outPixels, float sharpness = 0.0f) {
+        if (fb.renderW != rw || fb.renderH != rh) {
+            return false;
+        }
         if (reset) {
             backend.resetHistory();
             hasPrevDepth = false;
@@ -336,7 +354,7 @@ struct GpuHarness {
         }
         context->UpdateSubresource(motionTex.Get(), 0, nullptr, fb.motion.data(), rw * sizeof(uint32_t), 0);
 
-        const auto inputs = makeInputs(jitterX, jitterY, prevJitterX, prevJitterY, reset, 0.0f);
+        const auto inputs = makeInputs(jitterX, jitterY, prevJitterX, prevJitterY, reset, sharpness);
         if (!backend.evaluate(context.Get(), inputs, outputRtv.Get(), outputTex.Get())) {
             return false;
         }
@@ -374,7 +392,12 @@ struct StepEdgeMetrics {
 StepEdgeMetrics measureStepEdgeXY(GpuHarness& gpu, edpe::IUpscalerBackend& backend,
                                   uint32_t renderW, uint32_t renderH,
                                   uint32_t outputW, uint32_t outputH,
-                                  float signX, float signY) {
+                                  float signX, float signY,
+                                  unsigned overridePhaseCount = 0,
+                                  float sharpness = 0.0f) {
+    if (!gpu.ensureSurfaces(renderW, renderH, outputW, outputH)) {
+        return {999.0f, 999.0f, 999.0f, 999.0f, 999.0f, 999.0f, 999.0f, 999.0f};
+    }
     constexpr int kFrames = 48;
     constexpr int kWarmup = 16;
 
@@ -416,7 +439,8 @@ StepEdgeMetrics measureStepEdgeXY(GpuHarness& gpu, edpe::IUpscalerBackend& backe
     FrameBuffers fb;
     std::vector<uint32_t> outPixels;
     edpe::ProjectionJitter prevJ{};
-    const unsigned phaseCount = backend.recommendedJitterPhaseCount(32u, renderW, renderH, outputW, outputH);
+    const unsigned phaseCount = overridePhaseCount ? overridePhaseCount
+                                                 : backend.recommendedJitterPhaseCount(32u, renderW, renderH, outputW, outputH);
 
     for (int t = 0; t < kFrames; ++t) {
         const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), renderW, renderH, phaseCount);
@@ -448,7 +472,7 @@ StepEdgeMetrics measureStepEdgeXY(GpuHarness& gpu, edpe::IUpscalerBackend& backe
         const float passPrevJx = (t > 0) ? (prevJ.pixelX * signX) : 0.0f;
         const float passPrevJy = (t > 0) ? (prevJ.pixelY * signY) : 0.0f;
 
-        if (!gpu.uploadAndEvaluate(backend, fb, passJx, passJy, passPrevJx, passPrevJy, t == 0, outPixels)) {
+        if (!gpu.uploadAndEvaluate(backend, fb, passJx, passJy, passPrevJx, passPrevJy, t == 0, outPixels, sharpness)) {
             return {999.0f, 999.0f, 999.0f, 999.0f, 999.0f, 999.0f, 999.0f, 999.0f};
         }
         prevJ = j;
@@ -560,7 +584,12 @@ struct ThinLineMetrics {
 ThinLineMetrics measureStaticThinLines(GpuHarness& gpu, edpe::IUpscalerBackend& backend,
                                        uint32_t renderW, uint32_t renderH,
                                        uint32_t outputW, uint32_t outputH,
-                                       float signX = 1.0f, float signY = 1.0f) {
+                                       float signX = 1.0f, float signY = 1.0f,
+                                       unsigned overridePhaseCount = 0,
+                                       float sharpness = 0.0f) {
+    if (!gpu.ensureSurfaces(renderW, renderH, outputW, outputH)) {
+        return {999.0f, 999.0f, 0.0f, 999.0f, 999.0f};
+    }
     constexpr int kFrames = 48;
     constexpr int kWarmup = 16;
 
@@ -581,7 +610,8 @@ ThinLineMetrics measureStaticThinLines(GpuHarness& gpu, edpe::IUpscalerBackend& 
     FrameBuffers fb;
     std::vector<uint32_t> outPixels;
     edpe::ProjectionJitter prevJ{};
-    const unsigned phaseCount = backend.recommendedJitterPhaseCount(32u, renderW, renderH, outputW, outputH);
+    const unsigned phaseCount = overridePhaseCount ? overridePhaseCount
+                                                 : backend.recommendedJitterPhaseCount(32u, renderW, renderH, outputW, outputH);
 
     for (int t = 0; t < kFrames; ++t) {
         const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), renderW, renderH, phaseCount);
@@ -612,7 +642,7 @@ ThinLineMetrics measureStaticThinLines(GpuHarness& gpu, edpe::IUpscalerBackend& 
         if (!gpu.uploadAndEvaluate(backend, fb, j.pixelX * signX, j.pixelY * signY,
                                    t > 0 ? prevJ.pixelX * signX : 0.0f,
                                    t > 0 ? prevJ.pixelY * signY : 0.0f,
-                                   t == 0, outPixels)) {
+                                   t == 0, outPixels, sharpness)) {
             return {999.0f, 999.0f, 0.0f, 999.0f, 999.0f};
         }
         prevJ = j;
@@ -697,7 +727,12 @@ struct PanningThinLineMetrics {
 PanningThinLineMetrics measureSlowPanningThinLine(GpuHarness& gpu, edpe::IUpscalerBackend& backend,
                                                   uint32_t renderW, uint32_t renderH,
                                                   uint32_t outputW, uint32_t outputH,
-                                                  float signX = 1.0f, float signY = 1.0f) {
+                                                  float signX = 1.0f, float signY = 1.0f,
+                                                  unsigned overridePhaseCount = 0,
+                                                  float sharpness = 0.0f) {
+    if (!gpu.ensureSurfaces(renderW, renderH, outputW, outputH)) {
+        return {999.0f, 999.0f, 0.0f};
+    }
     constexpr int kFrames = 64;
     constexpr int kWarmup = 32;
 
@@ -713,7 +748,8 @@ PanningThinLineMetrics measureSlowPanningThinLine(GpuHarness& gpu, edpe::IUpscal
     FrameBuffers fb;
     std::vector<uint32_t> outPixels;
     edpe::ProjectionJitter prevJ{};
-    const unsigned phaseCount = backend.recommendedJitterPhaseCount(32u, renderW, renderH, outputW, outputH);
+    const unsigned phaseCount = overridePhaseCount ? overridePhaseCount
+                                                 : backend.recommendedJitterPhaseCount(32u, renderW, renderH, outputW, outputH);
 
     for (int t = 0; t < kFrames; ++t) {
         const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), renderW, renderH, phaseCount);
@@ -738,7 +774,7 @@ PanningThinLineMetrics measureSlowPanningThinLine(GpuHarness& gpu, edpe::IUpscal
         if (!gpu.uploadAndEvaluate(backend, fb, j.pixelX, j.pixelY,
                                    t > 0 ? prevJ.pixelX : 0.0f,
                                    t > 0 ? prevJ.pixelY : 0.0f,
-                                   t == 0, outPixels)) {
+                                   t == 0, outPixels, sharpness)) {
             return {999.0f, 999.0f, 0.0f};
         }
         prevJ = j;
@@ -783,7 +819,12 @@ PanningThinLineMetrics measureSlowPanningThinLine(GpuHarness& gpu, edpe::IUpscal
 float measureUnvectoredBlobGhostResidual(GpuHarness& gpu, edpe::IUpscalerBackend& backend,
                                          uint32_t renderW, uint32_t renderH,
                                          uint32_t outputW, uint32_t outputH,
-                                         float signX = 1.0f, float signY = 1.0f) {
+                                         float signX = 1.0f, float signY = 1.0f,
+                                         unsigned overridePhaseCount = 0,
+                                         float sharpness = 0.0f) {
+    if (!gpu.ensureSurfaces(renderW, renderH, outputW, outputH)) {
+        return 999.0f;
+    }
     constexpr int kTotalFrames = 36;
     constexpr int kDisappearFrame = 20;
     constexpr int kMeasureFrame = 30;
@@ -795,7 +836,8 @@ float measureUnvectoredBlobGhostResidual(GpuHarness& gpu, edpe::IUpscalerBackend
     std::vector<uint32_t> outPixels;
     edpe::ProjectionJitter prevJ{};
     float residualAtFrame30 = 999.0f;
-    const unsigned phaseCount = backend.recommendedJitterPhaseCount(32u, renderW, renderH, outputW, outputH);
+    const unsigned phaseCount = overridePhaseCount ? overridePhaseCount
+                                                 : backend.recommendedJitterPhaseCount(32u, renderW, renderH, outputW, outputH);
 
     for (int t = 0; t < kTotalFrames; ++t) {
         const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), renderW, renderH, phaseCount);
@@ -817,7 +859,7 @@ float measureUnvectoredBlobGhostResidual(GpuHarness& gpu, edpe::IUpscalerBackend
         if (!gpu.uploadAndEvaluate(backend, fb, j.pixelX * signX, j.pixelY * signY,
                                    t > 0 ? prevJ.pixelX * signX : 0.0f,
                                    t > 0 ? prevJ.pixelY * signY : 0.0f,
-                                   t == 0, outPixels)) {
+                                   t == 0, outPixels, sharpness)) {
             return 999.0f;
         }
         prevJ = j;
@@ -1714,6 +1756,389 @@ int runDlssDiag(GpuHarness& gpu) {
 #endif
 }
 
+struct VerticalLineWidthMetrics {
+    float peakSpan = 0.0f;
+    float rmsDelta = 0.0f;
+    float maxPixDelta = 0.0f;
+    float meanPeak = 0.0f;
+};
+
+VerticalLineWidthMetrics measureVerticalThinLineWidth(
+    GpuHarness& gpu, edpe::IUpscalerBackend& backend,
+    uint32_t renderW, uint32_t renderH,
+    uint32_t outputW, uint32_t outputH,
+    float lineWidthPx, bool depthDiscontinuity,
+    unsigned phaseCount, float sharpness) {
+    if (!gpu.ensureSurfaces(renderW, renderH, outputW, outputH)) {
+        return {999.0f, 999.0f, 999.0f, 0.0f};
+    }
+    constexpr int kFrames = 64;
+    constexpr int kWarmup = 32;
+    constexpr float kCenterX = 64.25f;
+    const float halfW = lineWidthPx * 0.5f;
+    const float lineDepth = depthDiscontinuity ? (kDepthB / 20.0f) : (kDepthB / 40.0f);
+    const float bgDepth = kDepthB / 40.0f;
+    const float scaleX = static_cast<float>(outputW) / static_cast<float>(renderW);
+    const float scaleY = static_cast<float>(outputH) / static_cast<float>(renderH);
+
+    std::vector<float> peakSeries;
+    std::vector<std::vector<float>> windowFrames;
+    FrameBuffers fb;
+    std::vector<uint32_t> outPixels;
+    edpe::ProjectionJitter prevJ{};
+
+    for (int t = 0; t < kFrames; ++t) {
+        const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), renderW, renderH, phaseCount);
+        fb.resize(renderW, renderH);
+        std::fill(fb.depth.begin(), fb.depth.end(), bgDepth);
+
+        for (uint32_t iy = 16; iy < renderH - 16; ++iy) {
+            for (uint32_t ix = 0; ix < renderW; ++ix) {
+                const float sx = static_cast<float>(ix) + 0.5f;
+                const float ux = sx - j.pixelX;
+                if (std::fabs(ux - kCenterX) <= halfW) {
+                    const size_t idx = static_cast<size_t>(iy) * renderW + ix;
+                    fb.color[idx] = packRgba8(0.85f, 0.85f, 0.85f);
+                    fb.depth[idx] = lineDepth;
+                }
+            }
+        }
+
+        if (!gpu.uploadAndEvaluate(backend, fb, j.pixelX, j.pixelY,
+                                   t > 0 ? prevJ.pixelX : 0.0f,
+                                   t > 0 ? prevJ.pixelY : 0.0f,
+                                   t == 0, outPixels, sharpness)) {
+            return {999.0f, 999.0f, 999.0f, 0.0f};
+        }
+        prevJ = j;
+
+        if (t >= kWarmup) {
+            const uint32_t y0 = static_cast<uint32_t>(std::round(32 * scaleY));
+            const uint32_t y1 = static_cast<uint32_t>(std::round((renderH - 32) * scaleY));
+            const uint32_t x0 = static_cast<uint32_t>(std::round((kCenterX - 3.0f) * scaleX));
+            const uint32_t x1 = static_cast<uint32_t>(std::round((kCenterX + 3.0f) * scaleX));
+            float peakSum = 0.0f;
+            std::vector<float> win;
+            for (uint32_t y = y0; y < y1; ++y) {
+                float rmax = 0.0f;
+                for (uint32_t x = x0; x <= x1; ++x) {
+                    const float l = pixelLuma(outPixels[static_cast<size_t>(y) * outputW + x]);
+                    rmax = std::max(rmax, l);
+                    win.push_back(l);
+                }
+                peakSum += rmax;
+            }
+            peakSeries.push_back(peakSum / static_cast<float>(y1 - y0));
+            windowFrames.push_back(std::move(win));
+        }
+    }
+
+    VerticalLineWidthMetrics m{};
+    auto [mn, mx] = std::minmax_element(peakSeries.begin(), peakSeries.end());
+    m.peakSpan = *mx - *mn;
+    double peakMean = 0.0;
+    for (float v : peakSeries) peakMean += v;
+    m.meanPeak = static_cast<float>(peakMean / peakSeries.size());
+
+    double sqSum = 0.0;
+    size_t cnt = 0;
+    float maxD = 0.0f;
+    for (size_t i = 1; i < windowFrames.size(); ++i) {
+        for (size_t k = 0; k < windowFrames[i].size(); ++k) {
+            const float d = std::fabs(windowFrames[i][k] - windowFrames[i - 1][k]);
+            sqSum += static_cast<double>(d) * d;
+            maxD = std::max(maxD, d);
+            ++cnt;
+        }
+    }
+    m.rmsDelta = cnt > 0 ? static_cast<float>(std::sqrt(sqSum / cnt)) : 0.0f;
+    m.maxPixDelta = maxD;
+    return m;
+}
+
+int runFsrDiag(GpuHarness& gpu) {
+    if (!gpu.allocateSurfaces(128, 128, 128, 128)) {
+        std::printf("Failed to allocate surfaces\n");
+        return 1;
+    }
+    const float widths[] = { 0.45f, 0.85f, 1.25f, 1.75f };
+
+#if defined(EDPE_ENABLE_FSR)
+    {
+        edpe::AmdUpscalerBackend fsrBackend;
+        if (!fsrBackend.initialize(gpu.device.Get(), gpu.context.Get())) {
+            std::printf("FSR init failed\n");
+            return 2;
+        }
+        const unsigned phaseList[] = { 8u, 15u, 16u, 32u };
+        const float sharpList[] = { 0.0f, 0.50f };
+        for (float sharp : sharpList) {
+            std::printf("\n=== AMD FSR NativeAA 128x128 (vf=0.00, sharpness=%.2f) ===\n", sharp);
+            for (unsigned phases : phaseList) {
+                const StepEdgeMetrics edge = measureStepEdgeXY(gpu, fsrBackend, 128, 128, 128, 128, +1.0f, +1.0f, phases, sharp);
+                const PanningThinLineMetrics pan = measureSlowPanningThinLine(gpu, fsrBackend, 128, 128, 128, 128, +1.0f, +1.0f, phases, sharp);
+                const float ghost = measureUnvectoredBlobGhostResidual(gpu, fsrBackend, 128, 128, 128, 128, +1.0f, +1.0f, phases, sharp);
+                std::printf("  [phases=%2u] StepEdge span=(%.4f, %.4f) err=(%.4f, %.4f) rms=(%.4f, %.4f) | SlowPan span=%.4f rms=%.4f | Ghost=%.4f\n",
+                            phases, edge.spanX, edge.spanY, edge.errX, edge.errY, edge.rmsX, edge.rmsY,
+                            pan.peakSpan, pan.rmsStepDelta, ghost);
+                for (float w : widths) {
+                    const auto flat = measureVerticalThinLineWidth(gpu, fsrBackend, 128, 128, 128, 128, w, false, phases, sharp);
+                    const auto disc = measureVerticalThinLineWidth(gpu, fsrBackend, 128, 128, 128, 128, w, true, phases, sharp);
+                    std::printf("    w=%.2fpx flat:(span=%.4f rms=%.4f maxD=%.4f pk=%.3f) depthEdge:(span=%.4f rms=%.4f maxD=%.4f pk=%.3f)\n",
+                                w, flat.peakSpan, flat.rmsDelta, flat.maxPixDelta, flat.meanPeak,
+                                disc.peakSpan, disc.rmsDelta, disc.maxPixDelta, disc.meanPeak);
+                }
+            }
+        }
+        fsrBackend.shutdown();
+    }
+#endif
+
+    {
+        edpe::TaaUpscalerBackend taaBackend;
+        if (!taaBackend.initialize(gpu.device.Get(), gpu.context.Get())) {
+            std::printf("TAA init failed\n");
+            return 3;
+        }
+        std::printf("\n=== Native D3D11 TAA 128x128 (phases=32, sharpness=0.00) ===\n");
+        const StepEdgeMetrics edge = measureStepEdgeXY(gpu, taaBackend, 128, 128, 128, 128, +1.0f, +1.0f, 32u, 0.0f);
+        const PanningThinLineMetrics pan = measureSlowPanningThinLine(gpu, taaBackend, 128, 128, 128, 128, +1.0f, +1.0f, 32u, 0.0f);
+        const float ghost = measureUnvectoredBlobGhostResidual(gpu, taaBackend, 128, 128, 128, 128, +1.0f, +1.0f, 32u, 0.0f);
+        std::printf("  [phases=32] StepEdge span=(%.4f, %.4f) err=(%.4f, %.4f) rms=(%.4f, %.4f) | SlowPan span=%.4f rms=%.4f | Ghost=%.4f\n",
+                    edge.spanX, edge.spanY, edge.errX, edge.errY, edge.rmsX, edge.rmsY,
+                    pan.peakSpan, pan.rmsStepDelta, ghost);
+        for (float w : widths) {
+            const auto flat = measureVerticalThinLineWidth(gpu, taaBackend, 128, 128, 128, 128, w, false, 32u, 0.0f);
+            const auto disc = measureVerticalThinLineWidth(gpu, taaBackend, 128, 128, 128, 128, w, true, 32u, 0.0f);
+            std::printf("    w=%.2fpx flat:(span=%.4f rms=%.4f maxD=%.4f pk=%.3f) depthEdge:(span=%.4f rms=%.4f maxD=%.4f pk=%.3f)\n",
+                        w, flat.peakSpan, flat.rmsDelta, flat.maxPixDelta, flat.meanPeak,
+                        disc.peakSpan, disc.rmsDelta, disc.maxPixDelta, disc.meanPeak);
+        }
+        taaBackend.shutdown();
+    }
+    return 0;
+}
+
+bool verifyVerticalThinLines(const char* label, GpuHarness& gpu, edpe::IUpscalerBackend& backend, unsigned phases) {
+    bool ok = true;
+    const float testWidths[] = { 0.85f, 1.75f };
+    for (float w : testWidths) {
+        const auto m = measureVerticalThinLineWidth(gpu, backend, 128, 128, 128, 128, w, true, phases, 0.0f);
+        std::printf("  [%s] VertThinLine(w=%.2fpx, depthEdge): span=%.4f rms=%.4f maxD=%.4f pk=%.3f\n",
+                    label, w, m.peakSpan, m.rmsDelta, m.maxPixDelta, m.meanPeak);
+        if (!(m.rmsDelta < 0.008f && m.maxPixDelta < 0.040f)) {
+            std::printf("  -> FAIL: %s w=%.2fpx vertical line flickered (rms=%.4f, maxD=%.4f)\n",
+                        label, w, m.rmsDelta, m.maxPixDelta);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+struct UnvectoredBoxMetrics {
+    float maxTrailGhost = 0.0f;
+    float meanTrailGhost = 0.0f;
+    float interiorContrast = 0.0f;
+};
+
+UnvectoredBoxMetrics measureUnvectoredMovingTexturedBox(
+    GpuHarness& gpu, edpe::IUpscalerBackend& backend) {
+    constexpr uint32_t kW = 128;
+    constexpr uint32_t kH = 128;
+    constexpr int kFrames = 28;
+    constexpr int kMeasureFrame = 24;
+    constexpr float kSpeedX = 3.0f;
+    constexpr float kBoxW = 16.0f;
+    constexpr float kBoxH = 24.0f;
+
+    if (!gpu.ensureSurfaces(kW, kH, kW, kH)) {
+        return {999.0f, 999.0f, 0.0f};
+    }
+
+    FrameBuffers fb;
+    std::vector<uint32_t> outPixels;
+    edpe::ProjectionJitter prevJ{};
+    const unsigned phaseCount = backend.recommendedJitterPhaseCount(32u, kW, kH, kW, kH);
+    UnvectoredBoxMetrics m{};
+
+    for (int t = 0; t < kFrames; ++t) {
+        const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), kW, kH, phaseCount);
+        const float boxX0 = 20.0f + kSpeedX * static_cast<float>(t);
+        const float boxX1 = boxX0 + kBoxW;
+        const float boxY0 = 52.0f;
+        const float boxY1 = boxY0 + kBoxH;
+
+        fb.resize(kW, kH);
+        std::fill(fb.depth.begin(), fb.depth.end(), kFgDepth);
+
+        for (uint32_t iy = 0; iy < kH; ++iy) {
+            const float uy = static_cast<float>(iy) + 0.5f - j.pixelY;
+            for (uint32_t ix = 0; ix < kW; ++ix) {
+                const float ux = static_cast<float>(ix) + 0.5f - j.pixelX;
+                if (ux >= boxX0 && ux <= boxX1 && uy >= boxY0 && uy <= boxY1) {
+                    const int stripePhase = static_cast<int>(std::floor((ux - boxX0) / 2.0f)) & 1;
+                    const float v = stripePhase ? 0.90f : 0.15f;
+                    fb.color[static_cast<size_t>(iy) * kW + ix] = packRgba8(v, v, v);
+                }
+            }
+        }
+
+        if (!gpu.uploadAndEvaluate(backend, fb, j.pixelX, j.pixelY,
+                                   t > 0 ? prevJ.pixelX : 0.0f,
+                                   t > 0 ? prevJ.pixelY : 0.0f,
+                                   t == 0, outPixels, 0.0f)) {
+            return {999.0f, 999.0f, 0.0f};
+        }
+        prevJ = j;
+
+        if (t == kMeasureFrame) {
+            const int trailX0 = std::max(0, static_cast<int>(std::floor(boxX0)) - 6);
+            const int trailX1 = std::max(0, static_cast<int>(std::floor(boxX0)) - 4);
+            double trailSum = 0.0;
+            int trailCnt = 0;
+            for (uint32_t y = 56; y < 72; ++y) {
+                for (int x = trailX0; x <= trailX1; ++x) {
+                    const float g = std::fabs(pixelLuma(outPixels[static_cast<size_t>(y) * kW + x]) - kBgColor);
+                    m.maxTrailGhost = std::max(m.maxTrailGhost, g);
+                    trailSum += g;
+                    ++trailCnt;
+                }
+            }
+            m.meanTrailGhost = (trailCnt > 0) ? static_cast<float>(trailSum / trailCnt) : 999.0f;
+
+            float minIn = 1.0f, maxIn = 0.0f;
+            const int inX0 = static_cast<int>(std::ceil(boxX0)) + 2;
+            const int inX1 = static_cast<int>(std::floor(boxX1)) - 2;
+            for (uint32_t y = 58; y < 70; ++y) {
+                for (int x = inX0; x <= inX1; ++x) {
+                    const float l = pixelLuma(outPixels[static_cast<size_t>(y) * kW + x]);
+                    minIn = std::min(minIn, l);
+                    maxIn = std::max(maxIn, l);
+                }
+            }
+            m.interiorContrast = maxIn - minIn;
+        }
+    }
+    return m;
+}
+
+float measureUnvectoredMovingThinLineGhost(
+    GpuHarness& gpu, edpe::IUpscalerBackend& backend) {
+    constexpr uint32_t kW = 128;
+    constexpr uint32_t kH = 128;
+    constexpr int kFrames = 28;
+    constexpr int kMeasureFrame = 24;
+    constexpr float kSpeedX = 2.0f;
+
+    if (!gpu.ensureSurfaces(kW, kH, kW, kH)) {
+        return 999.0f;
+    }
+
+    FrameBuffers fb;
+    std::vector<uint32_t> outPixels;
+    edpe::ProjectionJitter prevJ{};
+    const unsigned phaseCount = backend.recommendedJitterPhaseCount(32u, kW, kH, kW, kH);
+    float maxGhost = 0.0f;
+
+    for (int t = 0; t < kFrames; ++t) {
+        const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), kW, kH, phaseCount);
+        const float lineX = 24.0f + kSpeedX * static_cast<float>(t);
+
+        fb.resize(kW, kH);
+        std::fill(fb.depth.begin(), fb.depth.end(), kFgDepth);
+
+        for (uint32_t iy = 16; iy < kH - 16; ++iy) {
+            for (uint32_t ix = 0; ix < kW; ++ix) {
+                const float ux = static_cast<float>(ix) + 0.5f - j.pixelX;
+                if (std::fabs(ux - lineX) <= 0.5f) {
+                    fb.color[static_cast<size_t>(iy) * kW + ix] = packRgba8(0.90f, 0.90f, 0.90f);
+                }
+            }
+        }
+
+        if (!gpu.uploadAndEvaluate(backend, fb, j.pixelX, j.pixelY,
+                                   t > 0 ? prevJ.pixelX : 0.0f,
+                                   t > 0 ? prevJ.pixelY : 0.0f,
+                                   t == 0, outPixels, 0.0f)) {
+            return 999.0f;
+        }
+        prevJ = j;
+
+        if (t == kMeasureFrame) {
+            const int trailX0 = std::max(0, static_cast<int>(std::floor(lineX)) - 6);
+            const int trailX1 = std::max(0, static_cast<int>(std::floor(lineX)) - 4);
+            for (uint32_t y = 32; y < 96; ++y) {
+                for (int x = trailX0; x <= trailX1; ++x) {
+                    const float g = std::fabs(pixelLuma(outPixels[static_cast<size_t>(y) * kW + x]) - kBgColor);
+                    maxGhost = std::max(maxGhost, g);
+                }
+            }
+        }
+    }
+    return maxGhost;
+}
+
+float measureVectoredFractionalSharpness(
+    GpuHarness& gpu, edpe::IUpscalerBackend& backend, float speedPx) {
+    constexpr uint32_t kW = 128;
+    constexpr uint32_t kH = 128;
+    constexpr int kFrames = 24;
+
+    if (!gpu.ensureSurfaces(kW, kH, kW, kH)) {
+        return 0.0f;
+    }
+
+    FrameBuffers fb;
+    std::vector<uint32_t> outPixels;
+    edpe::ProjectionJitter prevJ{};
+    const unsigned phaseCount = backend.recommendedJitterPhaseCount(32u, kW, kH, kW, kH);
+    const uint32_t mvPacked = packHalf2(-speedPx, 0.0f);
+    float contrast = 0.0f;
+
+    for (int t = 0; t < kFrames; ++t) {
+        const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), kW, kH, phaseCount);
+        fb.resize(kW, kH);
+        std::fill(fb.depth.begin(), fb.depth.end(), kFgDepth);
+        std::fill(fb.motion.begin(), fb.motion.end(), mvPacked);
+
+        for (uint32_t iy = 16; iy < kH - 16; ++iy) {
+            for (uint32_t ix = 0; ix < kW; ++ix) {
+                const float ux = static_cast<float>(ix) + 0.5f - j.pixelX;
+                const float wx = ux - speedPx * static_cast<float>(t);
+                const int cell = static_cast<int>(std::floor(wx * 0.5f)) & 1;
+                const float v = cell ? 0.90f : 0.10f;
+                fb.color[static_cast<size_t>(iy) * kW + ix] = packRgba8(v, v, v);
+            }
+        }
+
+        if (!gpu.uploadAndEvaluate(backend, fb, j.pixelX, j.pixelY,
+                                   t > 0 ? prevJ.pixelX : 0.0f,
+                                   t > 0 ? prevJ.pixelY : 0.0f,
+                                   t == 0, outPixels, 0.0f)) {
+            return 0.0f;
+        }
+        prevJ = j;
+
+        if (t == kFrames - 1) {
+            double rowMinSum = 0.0, rowMaxSum = 0.0;
+            int rows = 0;
+            for (uint32_t y = 32; y < 96; ++y) {
+                float rMin = 1.0f, rMax = 0.0f;
+                for (uint32_t x = 48; x < 96; ++x) {
+                    const float l = pixelLuma(outPixels[static_cast<size_t>(y) * kW + x]);
+                    rMin = std::min(rMin, l);
+                    rMax = std::max(rMax, l);
+                }
+                rowMinSum += rMin;
+                rowMaxSum += rMax;
+                ++rows;
+            }
+            contrast = static_cast<float>((rowMaxSum - rowMinSum) / rows);
+        }
+    }
+    return contrast;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1726,6 +2151,9 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dlss-diag") == 0) {
             return runDlssDiag(gpu);
+        }
+        if (std::strcmp(argv[i], "--fsr-diag") == 0) {
+            return runFsrDiag(gpu);
         }
     }
 
@@ -1768,6 +2196,9 @@ int main(int argc, char** argv) {
             return 2;
         }
         allOk &= runSuiteForBackend("AMD_FSR_NativeAA", gpu, fsrBackend, 128, 128, 128, 128);
+        allOk &= verifyVerticalThinLines(
+            "AMD_FSR_NativeAA", gpu, fsrBackend,
+            fsrBackend.recommendedJitterPhaseCount(32u, 128, 128, 128, 128));
         allOk &= runSuiteForBackend("AMD_FSR_QualitySR", gpu, fsrBackend, 128, 128, 192, 192);
 
         const PanningThinLineMetrics panVf100 = measureRealisticSlowPan(gpu, fsrBackend, 1.00f);
@@ -1809,8 +2240,11 @@ int main(int argc, char** argv) {
 
     {
         edpe::TaaUpscalerBackend taaBackend;
-        if (taaBackend.recommendedJitterPhaseCount(32u, 2560, 1440, 2560, 1440) != 32u) {
-            std::printf("  -> FAIL: TaaUpscalerBackend recommendedJitterPhaseCount != 32\n");
+        if (taaBackend.recommendedJitterPhaseCount(0u, 2560, 1440, 2560, 1440) != 16u ||
+            taaBackend.recommendedJitterPhaseCount(8u, 2560, 1440, 2560, 1440) != 16u ||
+            taaBackend.recommendedJitterPhaseCount(0u, 1707, 960, 2560, 1440) != 18u ||
+            taaBackend.recommendedJitterPhaseCount(32u, 2560, 1440, 2560, 1440) != 32u) {
+            std::printf("  -> FAIL: TaaUpscalerBackend recommendedJitterPhaseCount mismatch\n");
             allOk = false;
         }
         if (!taaBackend.initialize(gpu.device.Get(), gpu.context.Get())) {
@@ -1818,7 +2252,614 @@ int main(int argc, char** argv) {
             return 3;
         }
         allOk &= runSuiteForBackend("Native_D3D11_TAA", gpu, taaBackend, 128, 128, 128, 128);
+        {
+            const StepEdgeMetrics taaEdge = measureStepEdge(gpu, taaBackend, 128, 128, 128, 128, +1.0f);
+            if (!(taaEdge.rmsX < 0.007f && taaEdge.rmsY < 0.007f)) {
+                std::printf("  -> FAIL: Native_D3D11_TAA StepEdge(+jit) rms (%.4f, %.4f) >= 0.007\n",
+                            taaEdge.rmsX, taaEdge.rmsY);
+                allOk = false;
+            }
+            if (!(taaEdge.errX < 0.035f && taaEdge.errY < 0.035f)) {
+                std::printf("  -> FAIL: Native_D3D11_TAA StepEdge(+jit) default-RCAS err (%.4f, %.4f) >= 0.035\n",
+                            taaEdge.errX, taaEdge.errY);
+                allOk = false;
+            }
+            allOk &= verifyVerticalThinLines(
+                "Native_D3D11_TAA", gpu, taaBackend,
+                taaBackend.recommendedJitterPhaseCount(32u, 128, 128, 128, 128));
+
+            // Shallow-angle 1:6 slope AA quality test under default TAA settings (rcasSharpness = 0.30f)
+            {
+                constexpr uint32_t kSw = 192;
+                constexpr uint32_t kSh = 96;
+                if (!gpu.ensureSurfaces(kSw, kSh, kSw, kSh)) {
+                    allOk = false;
+                } else {
+                    constexpr int kFrames = 48;
+                    constexpr int kWarmup = 16;
+                    const unsigned phaseCount = taaBackend.recommendedJitterPhaseCount(32u, kSw, kSh, kSw, kSh);
+                    FrameBuffers fb;
+                    std::vector<uint32_t> outPixels;
+                    std::vector<std::vector<float>> bandFrames;
+                    edpe::ProjectionJitter prevJ{};
+                    double taaSqErr = 0.0;
+                    double rawSqErr = 0.0;
+                    size_t sampleCnt = 0;
+
+                    auto shallowGtLuma = [](uint32_t ix, uint32_t iy) {
+                        const float yEdge = 48.0f + (static_cast<float>(ix) + 0.5f - 96.0f) / 6.0f;
+                        const float cov = std::clamp((static_cast<float>(iy) + 1.0f) - yEdge, 0.0f, 1.0f);
+                        return kBgColor + cov * (0.90f - kBgColor);
+                    };
+
+                    for (int t = 0; t < kFrames; ++t) {
+                        const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), kSw, kSh, phaseCount);
+                        fb.resize(kSw, kSh);
+                        for (uint32_t iy = 0; iy < kSh; ++iy) {
+                            const float uy = static_cast<float>(iy) + 0.5f - j.pixelY;
+                            for (uint32_t ix = 0; ix < kSw; ++ix) {
+                                const float ux = static_cast<float>(ix) + 0.5f - j.pixelX;
+                                const float yEdge = 48.0f + (ux - 96.0f) / 6.0f;
+                                if (uy >= yEdge) {
+                                    const size_t idx = static_cast<size_t>(iy) * kSw + ix;
+                                    fb.color[idx] = packRgba8(0.90f, 0.90f, 0.90f);
+                                    fb.depth[idx] = kFgDepth;
+                                }
+                            }
+                        }
+                        if (!gpu.uploadAndEvaluate(taaBackend, fb, j.pixelX, j.pixelY,
+                                                   t > 0 ? prevJ.pixelX : 0.0f,
+                                                   t > 0 ? prevJ.pixelY : 0.0f,
+                                                   t == 0, outPixels, 0.0f)) {
+                            allOk = false;
+                            break;
+                        }
+                        prevJ = j;
+
+                        if (t >= kWarmup) {
+                            std::vector<float> band;
+                            for (uint32_t ix = 16; ix < kSw - 16; ++ix) {
+                                const float yEdge = 48.0f + (static_cast<float>(ix) + 0.5f - 96.0f) / 6.0f;
+                                for (uint32_t iy = 24; iy < kSh - 24; ++iy) {
+                                    if (std::fabs(static_cast<float>(iy) + 0.5f - yEdge) <= 2.5f) {
+                                        const float gt = shallowGtLuma(ix, iy);
+                                        const float outL = pixelLuma(outPixels[static_cast<size_t>(iy) * kSw + ix]);
+                                        const float rawL = pixelLuma(fb.color[static_cast<size_t>(iy) * kSw + ix]);
+                                        const double dT = static_cast<double>(outL - gt);
+                                        const double dR = static_cast<double>(rawL - gt);
+                                        taaSqErr += dT * dT;
+                                        rawSqErr += dR * dR;
+                                        ++sampleCnt;
+                                        band.push_back(outL);
+                                    }
+                                }
+                            }
+                            bandFrames.push_back(std::move(band));
+                        }
+                    }
+                    const float taaRmse = sampleCnt > 0 ? static_cast<float>(std::sqrt(taaSqErr / sampleCnt)) : 999.0f;
+                    const float rawRmse = sampleCnt > 0 ? static_cast<float>(std::sqrt(rawSqErr / sampleCnt)) : 1.0f;
+                    double sqDelta = 0.0;
+                    size_t deltaCnt = 0;
+                    for (size_t f = 1; f < bandFrames.size(); ++f) {
+                        for (size_t k = 0; k < bandFrames[f].size(); ++k) {
+                            const double d = static_cast<double>(bandFrames[f][k] - bandFrames[f - 1][k]);
+                            sqDelta += d * d;
+                            ++deltaCnt;
+                        }
+                    }
+                    const float shallowRmsDelta = deltaCnt > 0 ? static_cast<float>(std::sqrt(sqDelta / deltaCnt)) : 999.0f;
+                    std::printf("  [Native_D3D11_TAA] ShallowSlope1_6(defaultRCAS): taaRmse=%.4f rawRmse=%.4f rmsDelta=%.4f\n",
+                                taaRmse, rawRmse, shallowRmsDelta);
+                    if (!(taaRmse < rawRmse * 0.45f && taaRmse < 0.08f && shallowRmsDelta < 0.012f)) {
+                        std::printf("  -> FAIL: Shallow 1:6 slope AA degraded (taaRmse=%.4f rawRmse=%.4f rmsDelta=%.4f)\n",
+                                    taaRmse, rawRmse, shallowRmsDelta);
+                        allOk = false;
+                    }
+                }
+            }
+
+            // Static Emissive Reactive (reactive = 0.85f) must preserve full TAA convergence on static edges
+            {
+                constexpr uint32_t kEw = 128;
+                constexpr uint32_t kEh = 128;
+                if (!gpu.ensureSurfaces(kEw, kEh, kEw, kEh)) {
+                    allOk = false;
+                } else {
+                    D3D11_TEXTURE2D_DESC rtd{};
+                    rtd.Width = kEw; rtd.Height = kEh; rtd.MipLevels = 1; rtd.ArraySize = 1;
+                    rtd.Format = DXGI_FORMAT_R8_UNORM; rtd.SampleDesc.Count = 1;
+                    rtd.Usage = D3D11_USAGE_DEFAULT; rtd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    std::vector<uint8_t> reactBytes(static_cast<size_t>(kEw) * kEh, 217u); // ~0.85f
+                    D3D11_SUBRESOURCE_DATA reactInit{ reactBytes.data(), kEw, 0 };
+                    ComPtr<ID3D11Texture2D> reactTex;
+                    ComPtr<ID3D11ShaderResourceView> reactSrv;
+                    if (FAILED(gpu.device->CreateTexture2D(&rtd, &reactInit, &reactTex)) ||
+                        FAILED(gpu.device->CreateShaderResourceView(reactTex.Get(), nullptr, &reactSrv))) {
+                        allOk = false;
+                    } else {
+                        constexpr int kFrames = 32;
+                        constexpr int kWarmup = 16;
+                        const unsigned phaseCount = taaBackend.recommendedJitterPhaseCount(32u, kEw, kEh, kEw, kEh);
+                        FrameBuffers fb;
+                        edpe::ProjectionJitter prevJ{};
+                        std::vector<std::vector<float>> bandX;
+                        double errSum = 0.0;
+                        size_t errCnt = 0;
+
+                        for (int t = 0; t < kFrames; ++t) {
+                            const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), kEw, kEh, phaseCount);
+                            fb.resize(kEw, kEh);
+                            for (uint32_t iy = 0; iy < kEh; ++iy) {
+                                for (uint32_t ix = 0; ix < kEw; ++ix) {
+                                    const float ux = static_cast<float>(ix) + 0.5f - j.pixelX;
+                                    if (ux >= 64.5f) {
+                                        const size_t idx = static_cast<size_t>(iy) * kEw + ix;
+                                        fb.color[idx] = packRgba8(0.90f, 0.90f, 0.90f);
+                                        fb.depth[idx] = kFgDepth;
+                                    }
+                                }
+                            }
+                            if (t == 0) {
+                                taaBackend.resetHistory();
+                                gpu.hasPrevDepth = false;
+                            } else {
+                                gpu.currDepthIdx ^= 1;
+                            }
+                            gpu.context->UpdateSubresource(gpu.colorTex.Get(), 0, nullptr, fb.color.data(), kEw * sizeof(uint32_t), 0);
+                            gpu.uploadDepth(fb.depth);
+                            gpu.context->UpdateSubresource(gpu.motionTex.Get(), 0, nullptr, fb.motion.data(), kEw * sizeof(uint32_t), 0);
+                            auto inputs = gpu.makeInputs(j.pixelX, j.pixelY, t > 0 ? prevJ.pixelX : 0.0f, t > 0 ? prevJ.pixelY : 0.0f, t == 0, 0.0f);
+                            inputs.reactiveMask = reactTex.Get();
+                            inputs.reactiveMaskSrv = reactSrv.Get();
+                            if (!taaBackend.evaluate(gpu.context.Get(), inputs, gpu.outputRtv.Get(), gpu.outputTex.Get())) {
+                                allOk = false;
+                                break;
+                            }
+                            gpu.hasPrevDepth = true;
+                            prevJ = j;
+
+                            if (t >= kWarmup) {
+                                gpu.context->CopyResource(gpu.stagingTex.Get(), gpu.outputTex.Get());
+                                D3D11_MAPPED_SUBRESOURCE mapped{};
+                                if (SUCCEEDED(gpu.context->Map(gpu.stagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                                    std::vector<float> band;
+                                    const auto* base = static_cast<const uint8_t*>(mapped.pData);
+                                    for (uint32_t y = 24; y < kEh - 24; ++y) {
+                                        const auto* row = reinterpret_cast<const uint32_t*>(base + static_cast<size_t>(y) * mapped.RowPitch);
+                                        for (uint32_t x = 62; x <= 66; ++x) {
+                                            const float l = pixelLuma(row[x]);
+                                            const float cov = std::clamp((static_cast<float>(x) + 1.0f) - 64.5f, 0.0f, 1.0f);
+                                            const float gt = kBgColor + cov * (0.90f - kBgColor);
+                                            errSum += std::fabs(l - gt);
+                                            ++errCnt;
+                                            band.push_back(l);
+                                        }
+                                    }
+                                    gpu.context->Unmap(gpu.stagingTex.Get(), 0);
+                                    bandX.push_back(std::move(band));
+                                }
+                            }
+                        }
+                        const float reactErr = errCnt > 0 ? static_cast<float>(errSum / errCnt) : 999.0f;
+                        double sqD = 0.0;
+                        size_t dCnt = 0;
+                        for (size_t f = 1; f < bandX.size(); ++f) {
+                            for (size_t k = 0; k < bandX[f].size(); ++k) {
+                                const double d = static_cast<double>(bandX[f][k] - bandX[f - 1][k]);
+                                sqD += d * d;
+                                ++dCnt;
+                            }
+                        }
+                        const float reactRms = dCnt > 0 ? static_cast<float>(std::sqrt(sqD / dCnt)) : 999.0f;
+                        std::printf("  [Native_D3D11_TAA] StaticEmissiveReactive(0.85): err=%.4f rms=%.4f\n",
+                                    reactErr, reactRms);
+                        if (!(reactErr < 0.032f && reactRms < 0.010f)) {
+                            std::printf("  -> FAIL: Static emissive reactive killed AA (err=%.4f, rms=%.4f)\n",
+                                        reactErr, reactRms);
+                            allOk = false;
+                        }
+                    }
+                }
+            }
+
+            // Parallel Horizon Railings: two 0.75px bars spaced 2.5px apart straddling bright-wall/dark-floor horizon
+            {
+                constexpr uint32_t kPw = 128;
+                constexpr uint32_t kPh = 128;
+                if (!gpu.ensureSurfaces(kPw, kPh, kPw, kPh)) {
+                    allOk = false;
+                } else {
+                    constexpr int kFrames = 48;
+                    constexpr int kWarmup = 16;
+                    const unsigned phaseCount = taaBackend.recommendedJitterPhaseCount(32u, kPw, kPh, kPw, kPh);
+                    FrameBuffers fb;
+                    std::vector<uint32_t> outPixels;
+                    std::vector<float> peakSeries;
+                    std::vector<std::vector<float>> bandFrames;
+                    edpe::ProjectionJitter prevJ{};
+
+                    for (int t = 0; t < kFrames; ++t) {
+                        const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), kPw, kPh, phaseCount);
+                        fb.resize(kPw, kPh);
+                        for (uint32_t iy = 0; iy < kPh; ++iy) {
+                            const float uy = static_cast<float>(iy) + 0.5f - j.pixelY;
+                            const bool inBar1 = std::fabs(uy - 62.25f) <= 0.375f;
+                            const bool inBar2 = std::fabs(uy - 64.75f) <= 0.375f;
+                            for (uint32_t ix = 0; ix < kPw; ++ix) {
+                                const size_t idx = static_cast<size_t>(iy) * kPw + ix;
+                                if (inBar1 || inBar2) {
+                                    fb.color[idx] = packRgba8(0.85f, 0.85f, 0.85f);
+                                    fb.depth[idx] = kFgDepth;
+                                } else if (uy < 64.0f) {
+                                    fb.color[idx] = packRgba8(0.35f, 0.35f, 0.35f);
+                                    fb.depth[idx] = kBgDepth;
+                                } else {
+                                    fb.color[idx] = packRgba8(0.05f, 0.05f, 0.05f);
+                                    fb.depth[idx] = kBgDepth;
+                                }
+                            }
+                        }
+                        if (!gpu.uploadAndEvaluate(taaBackend, fb, j.pixelX, j.pixelY,
+                                                   t > 0 ? prevJ.pixelX : 0.0f,
+                                                   t > 0 ? prevJ.pixelY : 0.0f,
+                                                   t == 0, outPixels, 0.0f)) {
+                            allOk = false;
+                            break;
+                        }
+                        prevJ = j;
+
+                        if (t >= kWarmup) {
+                            double colPeakSum = 0.0;
+                            std::vector<float> band;
+                            band.reserve(80u * 8u);
+                            for (uint32_t x = 24; x < 104; ++x) {
+                                float colMax = 0.0f;
+                                for (uint32_t y = 60; y <= 67; ++y) {
+                                    const float l = pixelLuma(outPixels[static_cast<size_t>(y) * kPw + x]);
+                                    colMax = std::max(colMax, l);
+                                    band.push_back(l);
+                                }
+                                colPeakSum += colMax;
+                            }
+                            peakSeries.push_back(static_cast<float>(colPeakSum / 80.0));
+                            bandFrames.push_back(std::move(band));
+                        }
+                    }
+
+                    if (peakSeries.size() >= 2 && bandFrames.size() >= 2) {
+                        auto [mn, mx] = std::minmax_element(peakSeries.begin(), peakSeries.end());
+                        const float peakSpan = *mx - *mn;
+                        double pkSum = 0.0;
+                        for (float v : peakSeries) pkSum += v;
+                        const float meanPeak = static_cast<float>(pkSum / peakSeries.size());
+                        double sqD = 0.0;
+                        size_t dCnt = 0;
+                        for (size_t f = 1; f < bandFrames.size(); ++f) {
+                            for (size_t k = 0; k < bandFrames[f].size(); ++k) {
+                                const double d = static_cast<double>(bandFrames[f][k] - bandFrames[f - 1][k]);
+                                sqD += d * d;
+                                ++dCnt;
+                            }
+                        }
+                        const float rmsDelta = dCnt > 0 ? static_cast<float>(std::sqrt(sqD / dCnt)) : 999.0f;
+                        std::printf("  [Native_D3D11_TAA] ParallelHorizonRailings(2.5px): span=%.4f rms=%.4f meanPeak=%.4f\n",
+                                    peakSpan, rmsDelta, meanPeak);
+                        if (!(rmsDelta < 0.008f && peakSpan < 0.06f && meanPeak >= 0.30f)) {
+                            std::printf("  -> FAIL: Parallel horizon railings flickered or faded (span=%.4f rms=%.4f pk=%.4f)\n",
+                                        peakSpan, rmsDelta, meanPeak);
+                            allOk = false;
+                        }
+                    } else {
+                        allOk = false;
+                    }
+                }
+            }
+
+            const auto boxM = measureUnvectoredMovingTexturedBox(gpu, taaBackend);
+            std::printf("  [Native_D3D11_TAA] UnvectoredBox(+3px/f, mv=0): maxTrail=%.4f meanTrail=%.4f interiorContrast=%.4f\n",
+                        boxM.maxTrailGhost, boxM.meanTrailGhost, boxM.interiorContrast);
+            if (!(boxM.maxTrailGhost < 0.05f && boxM.interiorContrast >= 0.45f)) {
+                std::printf("  -> FAIL: Unvectored moving textured box failed (maxTrail=%.4f >= 0.05 or contrast=%.4f < 0.45)\n",
+                            boxM.maxTrailGhost, boxM.interiorContrast);
+                allOk = false;
+            }
+
+            const float thinGhost = measureUnvectoredMovingThinLineGhost(gpu, taaBackend);
+            std::printf("  [Native_D3D11_TAA] UnvectoredThin1px(+2px/f, mv=0): maxTrail=%.4f\n", thinGhost);
+            if (!(thinGhost < 0.06f)) {
+                std::printf("  -> FAIL: Unvectored moving 1px line trailed (maxTrail=%.4f >= 0.06)\n", thinGhost);
+                allOk = false;
+            }
+
+            const float sharp05 = measureVectoredFractionalSharpness(gpu, taaBackend, 0.5f);
+            const float sharp15 = measureVectoredFractionalSharpness(gpu, taaBackend, 1.5f);
+            std::printf("  [Native_D3D11_TAA] VectoredGrating2px contrast: @0.5px/f=%.4f @1.5px/f=%.4f\n",
+                        sharp05, sharp15);
+            if (!(sharp05 >= 0.40f && sharp15 >= 0.40f)) {
+                std::printf("  -> FAIL: Vectored fractional-speed grating smeared (0.5=%.4f, 1.5=%.4f < 0.40)\n",
+                            sharp05, sharp15);
+                allOk = false;
+            }
+        }
+
+        // Verify TaaPass allocates DXGI_FORMAT_R16G16B16A16_FLOAT history buffers even for 8-bit LDR output
+        ID3D11Texture2D* taaHist = taaBackend.latestOutputTexture();
+        if (!taaHist) {
+            std::printf("  -> FAIL: TaaUpscalerBackend latestOutputTexture is null\n");
+            allOk = false;
+        } else {
+            D3D11_TEXTURE2D_DESC histDesc{};
+            taaHist->GetDesc(&histDesc);
+            if (histDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                std::printf("  -> FAIL: TaaPass history format %u != DXGI_FORMAT_R16G16B16A16_FLOAT\n",
+                            static_cast<unsigned>(histDesc.Format));
+                allOk = false;
+            }
+        }
+
+        // Verify HDR > 1.0 round-trip and R11G11B10_FLOAT safe upper clamp (no NaN/Inf)
+        {
+            constexpr uint32_t kHdrW = 16;
+            constexpr uint32_t kHdrH = 16;
+            std::vector<float> hdrPixels(static_cast<size_t>(kHdrW) * kHdrH * 4u, 0.0f);
+            for (uint32_t y = 0; y < kHdrH; ++y) {
+                for (uint32_t x = 0; x < kHdrW; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * kHdrW + x) * 4u;
+                    if (x < kHdrW / 2) {
+                        hdrPixels[idx + 0] = 8.0f;
+                        hdrPixels[idx + 1] = 2.5f;
+                        hdrPixels[idx + 2] = 0.5f;
+                        hdrPixels[idx + 3] = 1.0f;
+                    } else {
+                        hdrPixels[idx + 0] = 100000.0f;
+                        hdrPixels[idx + 1] = 100000.0f;
+                        hdrPixels[idx + 2] = 100000.0f;
+                        hdrPixels[idx + 3] = 1.0f;
+                    }
+                }
+            }
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = kHdrW;
+            td.Height = kHdrH;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            D3D11_SUBRESOURCE_DATA initData{ hdrPixels.data(), kHdrW * 16u, 0 };
+            ComPtr<ID3D11Texture2D> hdrInTex, hdrOutTex, hdrStageTex;
+            ComPtr<ID3D11ShaderResourceView> hdrInSrv;
+            ComPtr<ID3D11RenderTargetView> hdrOutRtv;
+            D3D11_TEXTURE2D_DESC outDesc = td;
+            D3D11_TEXTURE2D_DESC stageDesc = td;
+            stageDesc.Usage = D3D11_USAGE_STAGING;
+            stageDesc.BindFlags = 0;
+            stageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+            if (SUCCEEDED(gpu.device->CreateTexture2D(&td, &initData, &hdrInTex)) &&
+                SUCCEEDED(gpu.device->CreateShaderResourceView(hdrInTex.Get(), nullptr, &hdrInSrv)) &&
+                SUCCEEDED(gpu.device->CreateTexture2D(&outDesc, nullptr, &hdrOutTex)) &&
+                SUCCEEDED(gpu.device->CreateRenderTargetView(hdrOutTex.Get(), nullptr, &hdrOutRtv)) &&
+                SUCCEEDED(gpu.device->CreateTexture2D(&stageDesc, nullptr, &hdrStageTex))) {
+                edpe::TaaPass hdrPass;
+                if (hdrPass.initialize(gpu.device.Get(), gpu.context.Get())) {
+                    const bool ok = hdrPass.render(gpu.context.Get(), hdrInSrv.Get(), nullptr, nullptr,
+                        hdrOutRtv.Get(), hdrOutTex.Get(), kHdrW, kHdrH, 0.0f, 0.0f, true);
+                    if (!ok || hdrPass.historyFormat() != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                        std::printf("  -> FAIL: TaaPass HDR render or fp16 history format check failed\n");
+                        allOk = false;
+                    } else {
+                        gpu.context->CopyResource(hdrStageTex.Get(), hdrOutTex.Get());
+                        D3D11_MAPPED_SUBRESOURCE mapped{};
+                        if (SUCCEEDED(gpu.context->Map(hdrStageTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                            const auto* row = reinterpret_cast<const float*>(
+                                static_cast<const uint8_t*>(mapped.pData) + (kHdrH / 2) * mapped.RowPitch);
+                            const float rLo = row[2 * 4 + 0];
+                            const float gLo = row[2 * 4 + 1];
+                            const float bLo = row[2 * 4 + 2];
+                            const float rHi = row[(kHdrW - 2) * 4 + 0];
+                            const float gHi = row[(kHdrW - 2) * 4 + 1];
+                            const float bHi = row[(kHdrW - 2) * 4 + 2];
+                            gpu.context->Unmap(hdrStageTex.Get(), 0);
+                            if (!std::isfinite(rLo) || !std::isfinite(gLo) || !std::isfinite(bLo) ||
+                                std::fabs(rLo - 8.0f) > 0.1f || std::fabs(gLo - 2.5f) > 0.1f || std::fabs(bLo - 0.5f) > 0.05f) {
+                                std::printf("  -> FAIL: TaaPass HDR > 1.0 round-trip clipped (%.3f, %.3f, %.3f)\n", rLo, gLo, bLo);
+                                allOk = false;
+                            }
+                            if (!std::isfinite(rHi) || !std::isfinite(gHi) || !std::isfinite(bHi) ||
+                                rHi > 65024.0f || gHi > 65024.0f || bHi > 64512.0f) {
+                                std::printf("  -> FAIL: TaaPass extreme HDR not safely clamped (%.1f, %.1f, %.1f)\n", rHi, gHi, bHi);
+                                allOk = false;
+                            }
+                        }
+                    }
+                    hdrPass.shutdown();
+                }
+            }
+        }
+
+        // Verify UpscalerManager::evaluate NEVER sharpens TaaPass history in-place when destinationTexture == nullptr
+        {
+            constexpr uint32_t kSw = 32;
+            constexpr uint32_t kSh = 32;
+            FrameBuffers fb;
+            fb.resize(kSw, kSh);
+            for (uint32_t y = 0; y < kSh; ++y) {
+                for (uint32_t x = 0; x < kSw; ++x) {
+                    const float v = ((x + y) & 1u) ? 0.90f : 0.10f;
+                    fb.color[static_cast<size_t>(y) * kSw + x] = packRgba8(v, v, v);
+                }
+            }
+            if (gpu.allocateSurfaces(kSw, kSh, kSw, kSh)) {
+                gpu.context->UpdateSubresource(gpu.colorTex.Get(), 0, nullptr, fb.color.data(), kSw * sizeof(uint32_t), 0);
+                gpu.uploadDepth(fb.depth);
+                gpu.context->UpdateSubresource(gpu.motionTex.Get(), 0, nullptr, fb.motion.data(), kSw * sizeof(uint32_t), 0);
+                edpe::UpscalerManager& mgr = edpe::UpscalerManager::instance();
+                if (mgr.initialize(gpu.device.Get(), gpu.context.Get()) &&
+                    mgr.setBackend(edpe::UpscalerBackend::Taa) &&
+                    mgr.setMode(edpe::UpscaleMode::NativeAA)) {
+                    edpe::TemporalFrameInputs in = gpu.makeInputs(0.0f, 0.0f, 0.0f, 0.0f, true, 0.0f);
+
+                    auto readBackFp16 = [&](ID3D11Texture2D* tex, std::vector<uint16_t>& out) -> bool {
+                        if (!tex) return false;
+                        D3D11_TEXTURE2D_DESC d{};
+                        tex->GetDesc(&d);
+                        d.Usage = D3D11_USAGE_STAGING;
+                        d.BindFlags = 0;
+                        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                        ComPtr<ID3D11Texture2D> stg;
+                        if (FAILED(gpu.device->CreateTexture2D(&d, nullptr, &stg))) return false;
+                        gpu.context->CopyResource(stg.Get(), tex);
+                        D3D11_MAPPED_SUBRESOURCE m{};
+                        if (FAILED(gpu.context->Map(stg.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+                        out.resize(static_cast<size_t>(d.Width) * d.Height * 4u);
+                        for (uint32_t row = 0; row < d.Height; ++row) {
+                            std::memcpy(out.data() + static_cast<size_t>(row) * d.Width * 4u,
+                                static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(row) * m.RowPitch,
+                                static_cast<size_t>(d.Width) * 8u);
+                        }
+                        gpu.context->Unmap(stg.Get(), 0);
+                        return true;
+                    };
+
+                    in.sharpness = 0.0f;
+                    std::vector<uint16_t> histNoSharp, histWithSharp;
+                    const bool ok0 = mgr.evaluate(gpu.context.Get(), in, nullptr, nullptr, false);
+                    const bool rb0 = ok0 && readBackFp16(mgr.getTaaLatestOutputTexture(), histNoSharp);
+
+                    in.sharpness = 0.85f;
+                    const bool ok1 = mgr.evaluate(gpu.context.Get(), in, nullptr, nullptr, false);
+                    const bool rb1 = ok1 && readBackFp16(mgr.getTaaLatestOutputTexture(), histWithSharp);
+
+                    if (!rb0 || !rb1 || histNoSharp != histWithSharp) {
+                        std::printf("  -> FAIL: UpscalerManager::evaluate modified TAA history in-place when destinationTexture == nullptr\n");
+                        allOk = false;
+                    }
+
+                    // Verify [TAA] RcasSharpness == 0.0f ignores Upscaler::Sharpness (0.85f),
+                    // while RcasSharpness > 0 writes to display texture without mutating historyTexture_.
+                    edpe::TaaSettings ts{};
+                    ts.rcasSharpness = 0.0f;
+                    ts.debugView = 0;
+                    mgr.setTaaSettings(ts);
+                    std::vector<uint16_t> dispNoRcas, histAfterRcas, dispWithRcas;
+                    const bool ok2 = mgr.evaluate(gpu.context.Get(), in, nullptr, nullptr, false);
+                    const bool rb2 = ok2 && readBackFp16(mgr.getTaaLatestDisplayTexture(), dispNoRcas);
+                    if (!rb2 || mgr.getTaaLatestDisplayTexture() != mgr.getTaaLatestOutputTexture()) {
+                        std::printf("  -> FAIL: RcasSharpness=0.0f should expose untouched history directly\n");
+                        allOk = false;
+                    }
+
+                    ts.rcasSharpness = 0.60f;
+                    mgr.setTaaSettings(ts);
+                    in.sharpness = 0.0f;
+                    const bool ok3 = mgr.evaluate(gpu.context.Get(), in, nullptr, nullptr, false);
+                    const bool rb3a = ok3 && readBackFp16(mgr.getTaaLatestOutputTexture(), histAfterRcas);
+                    const bool rb3b = ok3 && readBackFp16(mgr.getTaaLatestDisplayTexture(), dispWithRcas);
+                    if (!rb3a || !rb3b || histAfterRcas != histNoSharp || dispWithRcas == histNoSharp) {
+                        std::printf("  -> FAIL: PostRCAS either mutated historyTexture_ or failed to sharpen displayTexture\n");
+                        allOk = false;
+                    }
+
+                    // Verify inline ps_taa_blit PostRCAS (destinationTexture != nullptr) matches CS cs_taa_post_rcas
+                    {
+                        D3D11_TEXTURE2D_DESC itd{};
+                        itd.Width = kSw; itd.Height = kSh; itd.MipLevels = 1; itd.ArraySize = 1;
+                        itd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; itd.SampleDesc.Count = 1;
+                        itd.Usage = D3D11_USAGE_DEFAULT;
+                        itd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                        ComPtr<ID3D11Texture2D> inlineTex;
+                        ComPtr<ID3D11RenderTargetView> inlineRtv;
+                        std::vector<uint16_t> inlineWithRcas, inlineZeroRcas;
+                        if (FAILED(gpu.device->CreateTexture2D(&itd, nullptr, &inlineTex)) ||
+                            FAILED(gpu.device->CreateRenderTargetView(inlineTex.Get(), nullptr, &inlineRtv)) ||
+                            !mgr.evaluate(gpu.context.Get(), in, inlineRtv.Get(), inlineTex.Get(), false) ||
+                            !readBackFp16(inlineTex.Get(), inlineWithRcas)) {
+                            std::printf("  -> FAIL: Inline PostRCAS evaluate/readback failed\n");
+                            allOk = false;
+                        } else {
+                            float maxDiff = 0.0f;
+                            for (size_t i = 0; i < inlineWithRcas.size(); ++i) {
+                                const float a = DirectX::PackedVector::XMConvertHalfToFloat(inlineWithRcas[i]);
+                                const float b = DirectX::PackedVector::XMConvertHalfToFloat(dispWithRcas[i]);
+                                maxDiff = std::max(maxDiff, std::fabs(a - b));
+                            }
+                            if (maxDiff > 0.002f) {
+                                std::printf("  -> FAIL: Inline PostRCAS mismatch vs CS PostRCAS (maxDiff=%.5f > 0.002)\n", maxDiff);
+                                allOk = false;
+                            }
+                            ts.rcasSharpness = 0.0f;
+                            mgr.setTaaSettings(ts);
+                            if (!mgr.evaluate(gpu.context.Get(), in, inlineRtv.Get(), inlineTex.Get(), false) ||
+                                !readBackFp16(inlineTex.Get(), inlineZeroRcas)) {
+                                allOk = false;
+                            } else {
+                                float maxZeroDiff = 0.0f;
+                                for (size_t i = 0; i < inlineZeroRcas.size(); ++i) {
+                                    const float a = DirectX::PackedVector::XMConvertHalfToFloat(inlineZeroRcas[i]);
+                                    const float b = DirectX::PackedVector::XMConvertHalfToFloat(dispNoRcas[i]);
+                                    maxZeroDiff = std::max(maxZeroDiff, std::fabs(a - b));
+                                }
+                                if (maxZeroDiff > 0.002f) {
+                                    std::printf("  -> FAIL: Inline blit with RcasSharpness=0.0f modified output (maxDiff=%.5f)\n", maxZeroDiff);
+                                    allOk = false;
+                                }
+                            }
+                        }
+                    }
+
+                    // Verify DebugView 1..4 run cleanly without mutating historyTexture_
+                    for (int dv = 1; dv <= 4; ++dv) {
+                        ts.debugView = dv;
+                        mgr.setTaaSettings(ts);
+                        std::vector<uint16_t> histDv, dispDv;
+                        const bool okDv = mgr.evaluate(gpu.context.Get(), in, nullptr, nullptr, false);
+                        if (!okDv ||
+                            !readBackFp16(mgr.getTaaLatestOutputTexture(), histDv) ||
+                            !readBackFp16(mgr.getTaaLatestDisplayTexture(), dispDv) ||
+                            histDv != histNoSharp) {
+                            std::printf("  -> FAIL: TAA DebugView=%d failed or mutated history\n", dv);
+                            allOk = false;
+                        }
+                    }
+                    mgr.setTaaSettings(edpe::TaaSettings{});
+                    mgr.shutdown();
+                }
+            }
+        }
         taaBackend.shutdown();
+    }
+
+    // Verify all TAAv2 HLSL shaders compile cleanly with -O1 (Wine/Proton d3dcompiler_47 compatibility)
+    {
+        struct ShaderCase {
+            const char* src;
+            size_t len;
+            const char* entry;
+            const char* profile;
+        };
+        const ShaderCase cases[] = {
+            { edpe::kTaaPrepassShader,  sizeof(edpe::kTaaPrepassShader) - 1,  "cs_taa_prepass",   "cs_5_0" },
+            { edpe::kTaaPatchDivShader, sizeof(edpe::kTaaPatchDivShader) - 1, "cs_taa_patch_div", "cs_5_0" },
+            { edpe::kTaaResolveShader,  sizeof(edpe::kTaaResolveShader) - 1,  "cs_taa_resolve",   "cs_5_0" },
+            { edpe::kTaaPostRcasShader, sizeof(edpe::kTaaPostRcasShader) - 1, "cs_taa_post_rcas", "cs_5_0" },
+            { edpe::kTaaBlitShader,     sizeof(edpe::kTaaBlitShader) - 1,     "cs_taa_debug",     "cs_5_0" },
+            { edpe::kTaaBlitShader,     sizeof(edpe::kTaaBlitShader) - 1,     "vs_taa_blit",      "vs_5_0" },
+            { edpe::kTaaBlitShader,     sizeof(edpe::kTaaBlitShader) - 1,     "ps_taa_blit",      "ps_5_0" },
+        };
+        for (const auto& sc : cases) {
+            ComPtr<ID3DBlob> code, err;
+            const HRESULT hr = D3DCompile(sc.src, sc.len, nullptr, nullptr, nullptr,
+                sc.entry, sc.profile, D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
+            if (FAILED(hr) || !code) {
+                std::printf("  -> FAIL: TAAv2 D3DCompile(%s/%s, -O1) failed hr=0x%08X: %s\n",
+                    sc.entry, sc.profile, static_cast<unsigned>(hr),
+                    (err && err->GetBufferPointer()) ? static_cast<const char*>(err->GetBufferPointer()) : "");
+                allOk = false;
+            }
+        }
     }
 
     return allOk ? 0 : 10;

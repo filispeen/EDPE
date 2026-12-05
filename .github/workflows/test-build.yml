@@ -160,6 +160,7 @@ jobs:
           edpe-version: ${{ steps.build_info.outputs.edpe_version }}
           build-target: proxy_stage
           run-tests: 'false'
+          debug-build: 'true'
 
       - name: Notify Linked Issue (Build Completed)
         if: ${{ !inputs.has-artifact && steps.issue_start.outputs.comment_ids != '' }}
@@ -206,6 +207,11 @@ jobs:
 
           # Copy staged runtime DLLs (dxgi, DLSS, FidelityFX FG, Streamline)
           Copy-Item "build/stage/*.dll" -Destination "$pkgDir/" -Force
+          foreach ($ext in @("*.pdb", "*.map")) {
+            if (Test-Path "build/stage/$ext") {
+              Copy-Item "build/stage/$ext" -Destination "$pkgDir/" -Force
+            }
+          }
 
           # Copy documentation and default configuration
           Copy-Item "README.md" -Destination "$pkgDir/" -Force

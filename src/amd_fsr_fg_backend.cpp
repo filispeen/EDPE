@@ -3,10 +3,10 @@
 #include "guarded_call.h"
 #include "log.h"
 
+#include <atomic>
 #include <cfloat>
 #include <cstdio>
 #include <filesystem>
-#include <atomic>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -77,10 +77,15 @@ struct AmdFsrFgBackend::Impl {
 
     uint32_t activeWidth = 0;
     uint32_t activeHeight = 0;
+    uint32_t fgMaxRenderW = 0;
+    uint32_t fgMaxRenderH = 0;
     DXGI_FORMAT activeBackbufferFmt = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT activeHudlessFmt = DXGI_FORMAT_UNKNOWN;
     bool activeIsHdr = false;
     bool activeLowResMv = false;
+    bool asyncWorkloadsSupported = false;
+    bool hasRegisteredUiState = false;
+    ID3D12Resource* lastRegisteredUiRes = nullptr;
     std::string providerVersion = "unavailable";
     wchar_t unavailableMsg[256] = L"";
 
@@ -145,7 +150,12 @@ struct AmdFsrFgBackend::Impl {
             fgCtx = nullptr;
             activeWidth = 0;
             activeHeight = 0;
+            fgMaxRenderW = 0;
+            fgMaxRenderH = 0;
             activeHudlessFmt = DXGI_FORMAT_UNKNOWN;
+            asyncWorkloadsSupported = false;
+            hasRegisteredUiState = false;
+            lastRegisteredUiRes = nullptr;
             return;
         }
         // Disable FG first so FrameInterpolationSwapChain flushes any in-flight GPU work
@@ -176,7 +186,12 @@ struct AmdFsrFgBackend::Impl {
         fgCtx = nullptr;
         activeWidth = 0;
         activeHeight = 0;
+        fgMaxRenderW = 0;
+        fgMaxRenderH = 0;
         activeHudlessFmt = DXGI_FORMAT_UNKNOWN;
+        asyncWorkloadsSupported = false;
+        hasRegisteredUiState = false;
+        lastRegisteredUiRes = nullptr;
     }
 
     bool ensureFgContext(const FrameGenerationInputs& inputs) {
@@ -188,6 +203,7 @@ struct AmdFsrFgBackend::Impl {
                               (inputs.renderHeight < inputs.outputHeight);
 
         if (fgCtx && activeWidth == inputs.outputWidth && activeHeight == inputs.outputHeight &&
+            inputs.renderWidth <= fgMaxRenderW && inputs.renderHeight <= fgMaxRenderH &&
             activeBackbufferFmt == bbFmt && activeHudlessFmt == hudlessFmt &&
             activeIsHdr == inputs.isHdr && activeLowResMv == lowResMv) {
             return true;
@@ -209,21 +225,25 @@ struct AmdFsrFgBackend::Impl {
         hudlessDesc.header.pNext = &verDesc.header;
         hudlessDesc.hudlessBackBufferFormat = ffxApiGetSurfaceFormatDX12(hudlessFmt);
 
+        const uint32_t maxRenW = inputs.outputWidth;
+        const uint32_t maxRenH = inputs.outputHeight;
+
         ffxCreateContextDescFrameGeneration fgDesc{};
         fgDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
         fgDesc.header.pNext = (hudlessFmt != bbFmt) ? &hudlessDesc.header : &verDesc.header;
         fgDesc.displaySize = {inputs.outputWidth, inputs.outputHeight};
-        fgDesc.maxRenderSize = {inputs.outputWidth, inputs.outputHeight};
+        fgDesc.maxRenderSize = {maxRenW, maxRenH};
         fgDesc.backBufferFormat = ffxApiGetSurfaceFormatDX12(bbFmt);
-        fgDesc.flags = FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED |
-                       FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE;
-        if (!lowResMv) {
-            fgDesc.flags |= FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS;
-        }
-        if (inputs.isHdr) {
-            fgDesc.flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
-        }
+        const uint32_t baseFlags =
+            FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED |
+            FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE |
+            (!lowResMv ? FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS : 0u) |
+            (inputs.isHdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0u);
 
+        // Keep FSR FG synchronous on the bridge's Direct queue to avoid WDDM cross-API
+        // preemption spikes against D3D11 and ensure slotPresentFence_ covers FG reads.
+        const bool tryAsync = false;
+        fgDesc.flags = baseFlags;
         if (faulted) return false;
         const ffxReturnCode_t rc = callFfxGuarded(L"ffxCreateContext(FrameGeneration)", &faulted,
                                                   [&] { return ffx.CreateContext(&fgCtx, &fgDesc.header, nullptr); });
@@ -244,10 +264,13 @@ struct AmdFsrFgBackend::Impl {
 
         activeWidth = inputs.outputWidth;
         activeHeight = inputs.outputHeight;
+        fgMaxRenderW = maxRenW;
+        fgMaxRenderH = maxRenH;
         activeBackbufferFmt = bbFmt;
         activeHudlessFmt = hudlessFmt;
         activeIsHdr = inputs.isHdr;
         activeLowResMv = lowResMv;
+        asyncWorkloadsSupported = tryAsync;
         return true;
     }
 #endif
@@ -333,6 +356,8 @@ bool AmdFsrFgBackend::initialize(D3D12ProxyPresenter* presenter) {
     impl_->swapChainWrapped = true;
     impl_->initialized = true;
     impl_->forceResetNext = true;
+    impl_->hasRegisteredUiState = false;
+    impl_->lastRegisteredUiRes = nullptr;
     return true;
 #else
     (void)presenter;
@@ -346,6 +371,8 @@ void AmdFsrFgBackend::shutdown() {
     if (!impl_->initialized) return;
 
     impl_->destroyFgContextOnly();
+    impl_->hasRegisteredUiState = false;
+    impl_->lastRegisteredUiRes = nullptr;
 
     if (impl_->swapChainCtx) {
         if (impl_->presenter) {
@@ -385,28 +412,59 @@ bool AmdFsrFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
 #if defined(EDPE_ENABLE_FFX_FG) && EDPE_ENABLE_FFX_FG
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->initialized || !impl_->presenter || !cmdList || impl_->faulted) return false;
+    if (!enabled) {
+        if (!impl_->fgCtx) {
+            return true;
+        }
+        ffxConfigureDescFrameGeneration cfg{};
+        cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+        cfg.swapChain = impl_->presenter->swapChain();
+        cfg.presentCallback = nullptr;
+        cfg.presentCallbackUserContext = nullptr;
+        cfg.frameGenerationCallback = nullptr;
+        cfg.frameGenerationCallbackUserContext = nullptr;
+        cfg.frameGenerationEnabled = false;
+        cfg.allowAsyncWorkloads = false;
+        cfg.HUDLessColor = FfxApiResource{};
+        cfg.flags = 0;
+        cfg.onlyPresentGenerated = false;
+        cfg.generationRect = {0, 0, static_cast<int32_t>(inputs.outputWidth), static_cast<int32_t>(inputs.outputHeight)};
+        cfg.frameID = inputs.frameIndex;
+        const ffxReturnCode_t cfgRc = callFfxGuarded(L"ffxConfigure(FrameGeneration/StandDown)", &impl_->faulted,
+                                                     [&] { return impl_->ffx.Configure(&impl_->fgCtx, &cfg.header); });
+        if (cfgRc != FFX_API_RETURN_OK) {
+            logFfxError(L"ffxConfigure(FrameGeneration/StandDown)", cfgRc);
+            return false;
+        }
+        return true;
+    }
     if (!impl_->ensureFgContext(inputs)) return false;
 
     // HUDLessColor and RegisterUiResourceDX12 are mutually exclusive UI paths in FSR FG.
     // When HUDLessColor is supplied, the backbuffer already carries composited game UI + ImGui,
     // so let FSR FG extract UI via (backbuffer - HUDLessColor) and avoid double-compositing UI.
     const bool usePackedUi = (!inputs.hudlessColor && inputs.packedUiColorAndAlpha != nullptr);
-    ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 uiCfg{};
-    uiCfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUIRESOURCE_DX12;
-    if (usePackedUi) {
-        uiCfg.uiResource = ffxApiGetResourceDX12(
-            inputs.packedUiColorAndAlpha, FFX_API_RESOURCE_STATE_COMMON);
-        uiCfg.flags = FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA |
-                      FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING;
-    } else {
-        uiCfg.uiResource = FfxApiResource{};
-        uiCfg.flags = 0;
-    }
-    const ffxReturnCode_t uiRc = callFfxGuarded(L"ffxConfigure(RegisterUiResourceDX12)", &impl_->faulted,
-                                                [&] { return impl_->ffx.Configure(&impl_->swapChainCtx, &uiCfg.header); });
-    if (uiRc != FFX_API_RETURN_OK) {
-        logFfxError(L"ffxConfigure(RegisterUiResourceDX12)", uiRc);
-        return false;
+    ID3D12Resource* desiredUiRes = usePackedUi ? inputs.packedUiColorAndAlpha : nullptr;
+    if (!impl_->hasRegisteredUiState || impl_->lastRegisteredUiRes != desiredUiRes) {
+        ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 uiCfg{};
+        uiCfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUIRESOURCE_DX12;
+        if (usePackedUi) {
+            uiCfg.uiResource = ffxApiGetResourceDX12(
+                inputs.packedUiColorAndAlpha, FFX_API_RESOURCE_STATE_COMMON);
+            uiCfg.flags = FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA |
+                          FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING;
+        } else {
+            uiCfg.uiResource = FfxApiResource{};
+            uiCfg.flags = 0;
+        }
+        const ffxReturnCode_t uiRc = callFfxGuarded(L"ffxConfigure(RegisterUiResourceDX12)", &impl_->faulted,
+                                                    [&] { return impl_->ffx.Configure(&impl_->swapChainCtx, &uiCfg.header); });
+        if (uiRc != FFX_API_RETURN_OK) {
+            logFfxError(L"ffxConfigure(RegisterUiResourceDX12)", uiRc);
+            return false;
+        }
+        impl_->hasRegisteredUiState = true;
+        impl_->lastRegisteredUiRes = desiredUiRes;
     }
 
     uint32_t dispatchFlags = 0;
@@ -423,7 +481,7 @@ bool AmdFsrFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     cfg.frameGenerationCallback = enabled ? &Impl::fgDispatchCallback : nullptr;
     cfg.frameGenerationCallbackUserContext = enabled ? impl_.get() : nullptr;
     cfg.frameGenerationEnabled = enabled;
-    cfg.allowAsyncWorkloads = false;
+    cfg.allowAsyncWorkloads = impl_->asyncWorkloadsSupported;
     cfg.HUDLessColor = inputs.hudlessColor
                            ? ffxApiGetResourceDX12(inputs.hudlessColor, FFX_API_RESOURCE_STATE_COMMON)
                            : FfxApiResource{};
@@ -450,12 +508,10 @@ bool AmdFsrFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
 
     // Transition shared inputs from COMMON -> NON_PIXEL_SHADER_RESOURCE for PrepareV2 compute,
     // then back to COMMON before cmdList ends.
-    D3D11D3D12Bridge::transitionResource(
-        cmdList, inputs.depth,
-        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    D3D11D3D12Bridge::transitionResource(
-        cmdList, inputs.motionVectors,
-        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    D3D11D3D12Bridge::transitionResources2(
+        cmdList,
+        inputs.depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        inputs.motionVectors, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     ffxDispatchDescFrameGenerationPrepareV2 prep{};
     prep.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
@@ -492,12 +548,10 @@ bool AmdFsrFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     const ffxReturnCode_t prepRc = callFfxGuarded(L"ffxDispatch(PrepareV2)", &impl_->faulted,
                                                   [&] { return impl_->ffx.Dispatch(&impl_->fgCtx, &prep.header); });
 
-    D3D11D3D12Bridge::transitionResource(
-        cmdList, inputs.depth,
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-    D3D11D3D12Bridge::transitionResource(
-        cmdList, inputs.motionVectors,
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+    D3D11D3D12Bridge::transitionResources2(
+        cmdList,
+        inputs.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON,
+        inputs.motionVectors, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
 
     if (prepRc != FFX_API_RETURN_OK) {
         logFfxError(L"ffxDispatch(PrepareV2)", prepRc);

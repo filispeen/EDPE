@@ -14,7 +14,8 @@ enum class UpscalerBackend : uint32_t {
     None = 0,
     NvidiaDlss = 1,
     AmdFsr = 2,
-    Taa = 3
+    Taa = 3,      // Modded TAA (EDPE TAAv2 multi-pass pipeline)
+    BasicTaa = 4  // TAA (classic lightweight single-pass TAA)
 };
 
 // Target reconstruction mode.
@@ -32,7 +33,8 @@ inline const wchar_t* getUpscalerBackendName(UpscalerBackend backend) {
     case UpscalerBackend::None: return L"None (Bypass)";
     case UpscalerBackend::NvidiaDlss: return L"NVIDIA DLSS / DLAA";
     case UpscalerBackend::AmdFsr: return L"AMD FSR";
-    case UpscalerBackend::Taa: return L"TAA";
+    case UpscalerBackend::Taa: return L"Modded TAA";
+    case UpscalerBackend::BasicTaa: return L"TAA";
     default: return L"Unknown";
     }
 }
@@ -119,7 +121,13 @@ struct TemporalFrameInputs {
     ID3D11Texture2D* motionVectors = nullptr;
     ID3D11ShaderResourceView* motionSrv = nullptr;
 
-    // Reactive mask removed: HUD and UI are composited via separate native layer.
+    // Optional reactive mask (R8_UNORM, render resolution) from MotionPass (used by FSR and TAA).
+    ID3D11Texture2D* reactiveMask = nullptr;
+    ID3D11ShaderResourceView* reactiveMaskSrv = nullptr;
+
+    // Optional pixel motion class (R8_UINT, render resolution) from MotionPass (used by TAAv2).
+    ID3D11Texture2D* motionClass = nullptr;
+    ID3D11ShaderResourceView* motionClassSrv = nullptr;
 
     ID3D11Texture2D* transparencyMask = nullptr;
     ID3D11ShaderResourceView* transparencyMaskSrv = nullptr;
@@ -280,6 +288,58 @@ inline bool translateToAmd(const TemporalFrameInputs& inputs,
     outParams->frameTimeDeltaMs = inputs.frameTimeMs;
     outParams->sharpness = inputs.sharpness;
     return true;
+}
+
+// Copies a sub-native scene color texture into an upscaler input texture while clamping
+// the 1 px right column (x = w - 1) and bottom row (y = h - 1) from their interior neighbors.
+// Prevents Cobra's 1 px unpopulated black atmosphere edge from causing edge ringing/flicker.
+inline void copyWithSubNativeEdgeClamp(ID3D11DeviceContext* ctx,
+                                       ID3D11Texture2D* dst,
+                                       ID3D11Texture2D* src,
+                                       UINT w,
+                                       UINT h) {
+    if (!ctx || !dst || !src || w == 0 || h == 0) return;
+    ctx->CopyResource(dst, src);
+    if (w >= 2) {
+        const D3D11_BOX rightBox{w - 2, 0, 0, w - 1, h, 1};
+        ctx->CopySubresourceRegion(dst, 0, w - 1, 0, 0, src, 0, &rightBox);
+    }
+    if (h >= 2) {
+        const D3D11_BOX botBox{0, h - 2, 0, w, h - 1, 1};
+        ctx->CopySubresourceRegion(dst, 0, 0, h - 1, 0, src, 0, &botBox);
+    }
+    if (w >= 2 && h >= 2) {
+        const D3D11_BOX cornerBox{w - 2, h - 2, 0, w - 1, h - 1, 1};
+        ctx->CopySubresourceRegion(dst, 0, w - 1, h - 1, 0, src, 0, &cornerBox);
+    }
+}
+
+struct ReconstructionOutputTarget {
+    uint32_t reconWidth = 0;
+    uint32_t reconHeight = 0;
+    uint32_t presentWidth = 0;
+    uint32_t presentHeight = 0;
+    bool needsPresentBlit = false;
+};
+
+inline ReconstructionOutputTarget resolveReconstructionOutputTarget(
+    uint32_t swapchainW, uint32_t swapchainH,
+    uint32_t gameDisplayW, uint32_t gameDisplayH,
+    bool isBorderless) {
+    ReconstructionOutputTarget out{};
+    out.presentWidth = swapchainW;
+    out.presentHeight = swapchainH;
+    out.reconWidth = swapchainW;
+    out.reconHeight = swapchainH;
+    if (!swapchainW || !swapchainH) return out;
+    if (isBorderless &&
+        gameDisplayW >= 320u && gameDisplayH >= 240u &&
+        gameDisplayW <= 7680u && gameDisplayH <= 4320u) {
+        out.reconWidth = gameDisplayW;
+        out.reconHeight = gameDisplayH;
+        out.needsPresentBlit = (gameDisplayW != swapchainW || gameDisplayH != swapchainH);
+    }
+    return out;
 }
 
 } // namespace edpe

@@ -2,10 +2,12 @@
 #include "jitter_view_stats_shader.h"
 #include "jitter_logger.h"
 #include "context_census.h"
+#include "fg_integration.h"
 #include "upscaler_backend.h"
 #include "config.h"
 #include "log.h"
 
+#include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
 #include <ctime>
 #include <cwchar>
@@ -120,6 +122,10 @@ void JitterViewRecorder::startRecording() {
     }
     if (state_.load(std::memory_order_relaxed) != State::Idle) return;
 
+    restoreFgDebugView_ = edpe::FgRuntime::instance().fgDebugView();
+    if (restoreFgDebugView_) {
+        edpe::FgRuntime::instance().setFgDebugView(false);
+    }
     restoreDebugView_ = !ContextCensusGetJitterDebugView();
     if (restoreDebugView_) {
         ContextCensusSetJitterDebugView(true);
@@ -185,7 +191,7 @@ bool JitterViewRecorder::ensureResources(ID3D11Device* device, ID3D11DeviceConte
 
         Microsoft::WRL::ComPtr<ID3DBlob> csBlob, errBlob;
         if (FAILED(D3DCompile(kJitterViewStatsShader, sizeof(kJitterViewStatsShader) - 1,
-                nullptr, nullptr, nullptr, "cs_main", "cs_5_0", 0, 0, &csBlob, &errBlob))) {
+                nullptr, nullptr, nullptr, "cs_main", "cs_5_0", d3dCompileOptFlags(), 0, &csBlob, &errBlob))) {
             releaseResources();
             return false;
         }
@@ -407,6 +413,10 @@ void JitterViewRecorder::onFrame(ID3D11DeviceContext* context,
                     if (restoreDebugView_) {
                         ContextCensusSetJitterDebugView(false);
                         restoreDebugView_ = false;
+                    }
+                    if (restoreFgDebugView_) {
+                        edpe::FgRuntime::instance().setFgDebugView(true);
+                        restoreFgDebugView_ = false;
                     }
                     return;
                 }
@@ -665,6 +675,10 @@ void JitterViewRecorder::onFrame(ID3D11DeviceContext* context,
             if (restoreDebugView_) {
                 ContextCensusSetJitterDebugView(false);
                 restoreDebugView_ = false;
+            }
+            if (restoreFgDebugView_) {
+                edpe::FgRuntime::instance().setFgDebugView(true);
+                restoreFgDebugView_ = false;
             }
             triggerBackgroundWrite(renderWidth, renderHeight, width, height, isHdr, droppedFrames_);
         }

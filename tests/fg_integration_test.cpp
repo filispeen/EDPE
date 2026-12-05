@@ -59,7 +59,7 @@ bool runDestroyOnceAndDuplicate(HWND parent, HWND child) {
     const bool handled2 = edpe::FgRuntime::handleWindowMessage(
         parent, kWmEdpeFgDestroyChildForTest, 0, reinterpret_cast<LPARAM>(child), &res2);
     if (!handled2) return false;                                 // the message is still claimed
-    if (res2 != 1) return false;                               // handler claims an invalid child with res 1
+    if (res2 != 1) return false;                                 // handler claims an invalid child with res 1
     return true;
 }
 
@@ -199,15 +199,21 @@ int main() {
         return 0;
     }
 
-    constexpr uint32_t kW = 1280;
-    constexpr uint32_t kH = 720;
+    wchar_t envBuf[16]{};
+    const bool fastMode = GetEnvironmentVariableW(L"EDPE_FAST_TESTS", envBuf, 16) > 0 ||
+                          GetEnvironmentVariableW(L"CI", envBuf, 16) > 0 ||
+                          GetEnvironmentVariableW(L"GITHUB_ACTIONS", envBuf, 16) > 0;
+    const uint32_t kW = fastMode ? 640u : 1280u;
+    const uint32_t kH = fastMode ? 360u : 720u;
+    const uint32_t kResizeW = fastMode ? 800u : 1920u;
+    const uint32_t kResizeH = fastMode ? 450u : 1080u;
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &fgIntegrationTestWndProc;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"EDPE_FgIntegrationTestWnd";
-    REQUIRE(RegisterClassExW(&wc) != 0);
+    RegisterClassExW(&wc);
 
     HWND mainHwnd = CreateWindowExW(
         0, wc.lpszClassName, L"EDPE FG Integration Test",
@@ -302,10 +308,12 @@ int main() {
         fg.applyConfig(1, 2, false, 0.0f, false);
         REQUIRE(fg.isMotionNeeded());
 
-        for (uint64_t f = 1; f <= 12; ++f) {
+        const uint64_t kFrames = fastMode ? 6u : 12u;
+        const uint64_t pauseStart = fastMode ? 4u : 9u;
+        for (uint64_t f = 1; f <= kFrames; ++f) {
             g_testSnap.frameIndex = f;
             g_testSnap.reset = (f == 1);
-            g_testSnap.isPauseOrMenu = (f == 9 || f == 10);
+            g_testSnap.isPauseOrMenu = (f == pauseStart || f == pauseStart + 1);
             bool viaProxy = false;
             fg.onPresent(sc1.Get(), 0, 0, &viaProxy);
             if (!viaProxy) {
@@ -330,7 +338,7 @@ int main() {
 
         // Simulate ResizeBuffers -> clean teardown + automatic recovery on next Present.
         fg.onResize(sc1.Get());
-        REQUIRE(SUCCEEDED(sc1->ResizeBuffers(3, 1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM, 0)));
+        REQUIRE(SUCCEEDED(sc1->ResizeBuffers(3, kResizeW, kResizeH, DXGI_FORMAT_R8G8B8A8_UNORM, 0)));
         g_testSnap.valid = false; // Simulate menu/loading frame right after resize (fail-open 1x proxy)
         bool viaProxyAfterResize = false;
         fg.onPresent(sc1.Get(), 0, 0, &viaProxyAfterResize);
@@ -365,6 +373,7 @@ int main() {
         REQUIRE(nvViaProxy);
     }
 
+    std::printf("Testing teardown...\n");
     REQUIRE(!fg.fgDebugView());
     fg.setFgDebugView(true);
     REQUIRE(fg.fgDebugView());

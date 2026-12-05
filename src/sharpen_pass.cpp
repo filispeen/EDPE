@@ -1,6 +1,8 @@
 #include "sharpen_pass.h"
+#include <cstring>
 #include "log.h"
 
+#include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cwchar>
@@ -112,13 +114,14 @@ bool SharpenPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context)
     }
 
     Microsoft::WRL::ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
+    const UINT compileFlags = d3dCompileOptFlags();
     if (FAILED(D3DCompile(kSharpenShader, sizeof(kSharpenShader) - 1, nullptr, nullptr,
-            nullptr, "vs_main", "vs_5_0", 0, 0, &vsBlob, &errBlob))) {
+            nullptr, "vs_main", "vs_5_0", compileFlags, 0, &vsBlob, &errBlob))) {
         EdpeLog(L"EDPE: sharpen vertex shader compile failed");
         return false;
     }
     if (FAILED(D3DCompile(kSharpenShader, sizeof(kSharpenShader) - 1, nullptr, nullptr,
-            nullptr, "ps_main", "ps_5_0", 0, 0, &psBlob, &errBlob))) {
+            nullptr, "ps_main", "ps_5_0", compileFlags, 0, &psBlob, &errBlob))) {
         EdpeLog(L"EDPE: sharpen pixel shader compile failed");
         return false;
     }
@@ -132,8 +135,9 @@ bool SharpenPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context)
 
     D3D11_BUFFER_DESC bufDesc{};
     bufDesc.ByteWidth = sizeof(SharpenConstants);
-    bufDesc.Usage = D3D11_USAGE_DEFAULT;
+    bufDesc.Usage = D3D11_USAGE_DYNAMIC;
     bufDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bufDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(device->CreateBuffer(&bufDesc, nullptr, &constantBuffer_))) {
         return false;
     }
@@ -265,7 +269,13 @@ bool SharpenPass::applyToRtv(ID3D11DeviceContext* context,
     cb.params[1] = static_cast<float>(width);
     cb.params[2] = static_cast<float>(height);
     cb.params[3] = hdr ? 1.0f : 0.0f;
-    context->UpdateSubresource(constantBuffer_.Get(), 0, nullptr, &cb, 0, 0);
+    {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context->Map(constantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
+            std::memcpy(mapped.pData, &cb, sizeof(cb));
+            context->Unmap(constantBuffer_.Get(), 0);
+        }
+    }
 
     UINT origVpCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     D3D11_VIEWPORT origVps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};

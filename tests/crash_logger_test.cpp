@@ -97,6 +97,10 @@ int main(int argc, char* argv[]) {
         "Stack Trace",
         "System & Hardware",
         "OS Version:",
+        "Runtime:",
+        "CPU:",
+        "RAM:",
+        "D3D11:",
         "Graphics State",
         "Last D3D11 HRESULT: 0x887A0005 (DXGI_ERROR_DEVICE_REMOVED)",
         "Upscaler Backend:   NVIDIA DLSS (Active)",
@@ -114,6 +118,13 @@ int main(int argc, char* argv[]) {
             std::cerr << "Missing expected string in crash log: " << req << "\n";
             return 5;
         }
+    }
+
+    const size_t sysPos = content.find("--- System & Hardware ---");
+    const size_t excPos = content.find("--- Exception Details ---");
+    if (sysPos == std::string::npos || excPos == std::string::npos || sysPos >= excPos) {
+        std::cerr << "System & Hardware section must appear before Exception Details\n";
+        return 5;
     }
 
     for (int i = 1; i <= 25; ++i) {

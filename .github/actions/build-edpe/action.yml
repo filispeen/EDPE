@@ -13,6 +13,10 @@ inputs:
     description: Whether to run ctest after building
     required: false
     default: 'true'
+  debug-build:
+    description: Whether to build in Debug mode (default is Release)
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -22,66 +26,41 @@ runs:
       with:
         arch: x64
 
-    - name: Cache NVIDIA DLSS SDK
-      id: cache-dlss
+    - name: Cache External SDKs
+      id: cache-sdks
       uses: actions/cache@v4
       with:
-        path: external/DLSS
-        key: dlss-sdk-${{ runner.os }}-v310.9.16
-
-    - name: Clone NVIDIA DLSS SDK
-      if: steps.cache-dlss.outputs.cache-hit != 'true'
-      shell: pwsh
-      run: |
-        Remove-Item -Recurse -Force external/DLSS -ErrorAction SilentlyContinue
-        Write-Host "Cloning official NVIDIA DLSS SDK v310.9.16 (sparse)..."
-        git clone --depth 1 --branch v310.9.16 --filter=blob:none --sparse https://github.com/NVIDIA/DLSS.git external/DLSS
-        Push-Location external/DLSS
-        git sparse-checkout set include lib/Windows_x86_64
-        Pop-Location
-        Remove-Item -Recurse -Force external/DLSS/.git
-
-    - name: Cache FidelityFX DX11 SDK
-      id: cache-ffx
-      uses: actions/cache@v4
-      with:
-        path: external/ffx-dx11
-        key: ffx-sdk-${{ runner.os }}-${{ hashFiles('tools/fetch_ffx_dx11.py') }}
+        path: |
+          external/DLSS
+          external/ffx-dx11
+          external/ffx-sdk
+          external/streamline
+        key: edpe-sdks-${{ runner.os }}-dlss-v310.9.16-ffxfg-v2.4.0-upscalers-sl-v2.14.16-bin-v2-${{ hashFiles('tools/fetch_ffx_dx11.py', 'tools/fetch_fsr4_runtime.py') }}
         restore-keys: |
-          ffx-sdk-${{ runner.os }}-
+          edpe-sdks-${{ runner.os }}-
 
-    - name: Fetch FidelityFX DX11 SDK
-      if: steps.cache-ffx.outputs.cache-hit != 'true'
+    - name: Fetch Missing External SDKs
+      if: steps.cache-sdks.outputs.cache-hit != 'true'
       shell: pwsh
       run: |
-        python tools/fetch_ffx_dx11.py
+        if (-not (Test-Path "external/DLSS/include/nvsdk_ngx.h")) {
+          Remove-Item -Recurse -Force external/DLSS -ErrorAction SilentlyContinue
+          Write-Host "Cloning official NVIDIA DLSS SDK v310.9.16 (sparse)..."
+          git clone --depth 1 --branch v310.9.16 --filter=blob:none --sparse https://github.com/NVIDIA/DLSS.git external/DLSS
+          Push-Location external/DLSS
+          git sparse-checkout set include lib/Windows_x86_64
+          Pop-Location
+          Remove-Item -Recurse -Force external/DLSS/.git
+        }
 
-    - name: Cache FidelityFX FG SDK
-      id: cache-ffx-fg
-      uses: actions/cache@v4
-      with:
-        path: external/ffx-sdk
-        # Change the key together with FFX_TAG or FFX_SPARSE in tools/fetch_fsr4_runtime.py.
-        key: ffx-fg-sdk-${{ runner.os }}-v2.4.0-upscalers
-        restore-keys: |
-          ffx-fg-sdk-${{ runner.os }}-
+        if (-not (Test-Path "external/ffx-dx11/include/FidelityFX/host/ffx_fsr3upscaler.h")) {
+          python tools/fetch_ffx_dx11.py
+        }
 
-    - name: Fetch FidelityFX SDK (frame generation, upscalers, signed binaries)
-      if: steps.cache-ffx-fg.outputs.cache-hit != 'true'
-      shell: pwsh
-      run: |
-        python tools/fetch_fsr4_runtime.py --ffx-only
+        if (-not (Test-Path "external/ffx-sdk/Kits/FidelityFX/framegeneration/include/ffx_framegeneration.h") -or -not (Test-Path "external/ffx-sdk/Kits/FidelityFX/upscalers/include/ffx_upscale.h") -or -not (Test-Path "external/ffx-sdk/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll")) {
+          python tools/fetch_fsr4_runtime.py --ffx-only
+        }
 
-    - name: Cache NVIDIA Streamline SDK
-      id: cache-streamline
-      uses: actions/cache@v4
-      with:
-        path: external/streamline
-        key: streamline-sdk-${{ runner.os }}-v2.14.16-bin-v2
-
-    - name: Fetch NVIDIA Streamline SDK
-      shell: pwsh
-      run: |
         if (-not (Test-Path "external/streamline/include/sl_dlss_g.h") -or -not (Test-Path "external/streamline/bin/x64/sl.interposer.dll")) {
           Write-Host "Downloading official NVIDIA Streamline SDK v2.14.16..."
           $tmpZip = Join-Path $env:RUNNER_TEMP "streamline-sdk-v2.14.16.zip"
@@ -101,28 +80,31 @@ runs:
           }
           Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
           Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
-        } else {
-          Write-Host "NVIDIA Streamline SDK found in cache."
         }
 
     - name: Set up sccache
       uses: hendrikmuhs/ccache-action@v1
       with:
         variant: sccache
-        key: ${{ runner.os }}-sccache-${{ github.ref_name }}
+        key: ${{ runner.os }}-${{ github.ref_name }}
         restore-keys: |
-          sccache-${{ runner.os }}-sccache-${{ github.event.repository.default_branch }}-
-          sccache-${{ runner.os }}-sccache-
+          sccache-${{ runner.os }}-${{ github.event.repository.default_branch }}-
+          sccache-${{ runner.os }}-
         max-size: 2G
 
     - name: Configure CMake
       shell: pwsh
       env:
         EDPE_VERSION: ${{ inputs.edpe-version }}
+        DEBUG_BUILD: ${{ inputs.debug-build }}
       run: |
         # EDPE_REQUIRE_FSR4 fails the configure step when the fetched SDK lacks the FSR 4 inputs. Without it CMake would
         # build the inert FSR 4 stub, and the engine test skips on this GPU-less runner, so CI would still pass.
-        cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DEDPE_VERSION="$env:EDPE_VERSION" -DEDPE_REQUIRE_FSR4=ON -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+        if ($env:DEBUG_BUILD -eq 'true') {
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEDPE_VERSION="$env:EDPE_VERSION" -DEDPE_REQUIRE_FSR4=ON -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_FLAGS_RELEASE="/MD /O2 /Ob2 /DNDEBUG /Z7" -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="/DEBUG /OPT:REF /OPT:ICF /MAP"
+        } else {
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEDPE_VERSION="$env:EDPE_VERSION" -DEDPE_REQUIRE_FSR4=ON -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+        }
 
     - name: Build EDPE (Release)
       shell: pwsh
@@ -138,5 +120,7 @@ runs:
     - name: Run Tests
       if: inputs.run-tests == 'true'
       shell: pwsh
+      env:
+        EDPE_FAST_TESTS: '1'
       run: |
-        ctest --test-dir build --output-on-failure
+        ctest --test-dir build --parallel --output-on-failure

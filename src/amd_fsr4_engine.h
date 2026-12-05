@@ -11,7 +11,7 @@ namespace edpe {
 // interop bridge.
 //
 // It is not an IUpscalerBackend of its own: AmdUpscalerBackend owns one and, while FSR 4 is selected (menu or
-// Backend=4 in edpe.ini), tries it first and falls back to the D3D11 FSR 3.1.2 path on any failure.
+// Backend=5 in edpe.ini), tries it first and falls back to the D3D11 FSR 3.1.2 path on any failure.
 //
 // Per frame: copy color and motion vectors into shared textures, convert the depth copy to R32_FLOAT with a small
 // compute pass, signal a shared fence, run ffxDispatch on the D3D12 queue, make D3D11 wait on the GPU, and copy the

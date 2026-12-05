@@ -3,7 +3,7 @@
 **Date:** 2026-11-14  
 **Scope:** Phase 15 ([PLAN.md](../PLAN.md) §§5, 14–16, 18, 35, 39; `AGENTS.md` NVIDIA FG rules)  
 **Prerequisites:** Phase 13B (D3D12 Proxy Swapchain), Phase 17 (Streamline `sl.reflex` + `sl.pcl`), Phase 14 (`IFrameGenerationBackend` abstraction validated)  
-**Status:** RESEARCH COMPLETE — Critical `ManualHooking` architecture identified for `dxgi.dll` proxy.
+**Status:** `PROTOTYPE IMPLEMENTED & CAPABILITY-GATED (v0.8.0)` — `NvidiaStreamlineFgBackend` implemented and capability-verified on RTX 3060 (Section 6); live DLSS-G / MFG validation remaining on Ada RTX 40+ / Blackwell RTX 50+ hardware.
 
 ---
 

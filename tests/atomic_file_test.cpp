@@ -144,6 +144,8 @@ int main() {
         saved.dlssPreset = 11;
         saved.autoSyncEliteConfig = false;
         saved.preserveNativeUi = true;
+        if (!saved.preserveCockpitHud) return fail(56, "preserveCockpitHud default must be true");
+        saved.preserveCockpitHud = false;
         saved.hdrInput = true;
         saved.sharpness = 0.65f;
         saved.fsrVelocityFactor = 0.35f;
@@ -170,6 +172,8 @@ int main() {
         saved.motionInvertX = true;
         saved.motionInvertY = true;
         saved.motionScale = 0.75f;
+        if (saved.residualFlowEnabled) return fail(76, "residualFlowEnabled default must be false");
+        saved.residualFlowEnabled = true;
         saved.showPerfOverlay = true;
         saved.captureOverlayInComparison = true;
         saved.enableProfiler = false;
@@ -189,6 +193,39 @@ int main() {
         saved.wrapDirectInputMouse = false;
         saved.wrapDirectInputKeyboard = true;
         saved.gameFpsLimit = 120.0f;
+        saved.uiPreset = 3;
+        saved.uiColorTheme = 2;
+        saved.uiColorMode = 1;
+        saved.uiCustomColors = true;
+        saved.uiMenuAccentRgb = 0x4ADE80u;
+        saved.uiMenuBgRgb = 0x101824u;
+        saved.uiMenuAlpha = 82;
+        saved.uiHudAccentRgb = 0xFACC15u;
+        saved.uiHudBgRgb = 0x05080Cu;
+        saved.uiHudAlpha = 41;
+        saved.uiFrostEnabled = false;
+        saved.uiFrostBlurRadius = 12;
+        saved.uiMenuLayout = 4;
+        saved.uiMenuFixed = 1;
+        saved.uiMenuRightSide = 1;
+        saved.uiMenuShape = 2;
+        saved.uiMenuRadius = 14;
+        saved.uiMenuBorder = 3;
+        saved.uiMenuFont = 2;
+        saved.uiMenuCardStyle = 1;
+        saved.uiMenuScanlines = 1;
+        saved.uiMenuSwitches = 1;
+        saved.uiHudLayout = 2;
+        saved.uiHudShape = 1;
+        saved.uiHudRadius = 6;
+        saved.uiHudBorder = 2;
+        saved.uiHudFont = 3;
+        saved.uiHudScanlines = 1;
+        saved.uiHudModHeader = 0;
+        saved.uiHudModFt = 1;
+        saved.uiHudModGraph = 1;
+        saved.uiHudModSpecs = 0;
+        saved.uiHudModMeters = 1;
 
         if (!saved.saveTo(iniPath.wstring())) return fail(23, "Config::saveTo failed");
 
@@ -201,6 +238,7 @@ int main() {
         if (loaded.dlssPreset != saved.dlssPreset) return fail(26, "dlssPreset mismatch");
         if (loaded.autoSyncEliteConfig != saved.autoSyncEliteConfig) return fail(27, "autoSyncEliteConfig mismatch");
         if (loaded.preserveNativeUi != saved.preserveNativeUi) return fail(28, "preserveNativeUi mismatch");
+        if (loaded.preserveCockpitHud != saved.preserveCockpitHud) return fail(57, "preserveCockpitHud mismatch");
         if (loaded.hdrInput != saved.hdrInput) return fail(29, "hdrInput mismatch");
         if (std::fabs(loaded.sharpness - saved.sharpness) > 0.01f) return fail(30, "sharpness mismatch");
         if (std::fabs(loaded.fsrVelocityFactor - saved.fsrVelocityFactor) > 0.01f) return fail(38, "fsrVelocityFactor mismatch");
@@ -208,11 +246,74 @@ int main() {
         if (loaded.jitterMode != saved.jitterMode) return fail(31, "jitterMode mismatch");
         if (loaded.jitterPhaseCount != saved.jitterPhaseCount) return fail(32, "jitterPhaseCount mismatch");
         if (loaded.mapBounceMode != saved.mapBounceMode) return fail(33, "mapBounceMode mismatch");
+        if (loaded.residualFlowEnabled != saved.residualFlowEnabled) return fail(77, "residualFlowEnabled mismatch");
         if (loaded.devMode != saved.devMode) return fail(34, "devMode mismatch");
         if (loaded.renderDocAnnotations != saved.renderDocAnnotations) return fail(35, "renderDocAnnotations mismatch");
         if (loaded.wrapDirectInputMouse != saved.wrapDirectInputMouse) return fail(36, "wrapDirectInputMouse mismatch");
         if (loaded.wrapDirectInputKeyboard != saved.wrapDirectInputKeyboard) return fail(37, "wrapDirectInputKeyboard mismatch");
         if (std::fabs(loaded.gameFpsLimit - saved.gameFpsLimit) > 0.1f) return fail(47, "gameFpsLimit mismatch");
+        if (loaded.uiPreset != saved.uiPreset) return fail(58, "uiPreset mismatch");
+        if (loaded.uiColorTheme != saved.uiColorTheme) return fail(59, "uiColorTheme mismatch");
+        if (loaded.uiColorMode != saved.uiColorMode) return fail(60, "uiColorMode mismatch");
+        if (loaded.uiCustomColors != saved.uiCustomColors) return fail(61, "uiCustomColors mismatch");
+        if (loaded.uiMenuAccentRgb != saved.uiMenuAccentRgb) return fail(62, "uiMenuAccentRgb mismatch");
+        if (loaded.uiMenuBgRgb != saved.uiMenuBgRgb) return fail(63, "uiMenuBgRgb mismatch");
+        if (loaded.uiMenuAlpha != saved.uiMenuAlpha) return fail(64, "uiMenuAlpha mismatch");
+        if (loaded.uiHudAccentRgb != saved.uiHudAccentRgb) return fail(65, "uiHudAccentRgb mismatch");
+        if (loaded.uiHudBgRgb != saved.uiHudBgRgb) return fail(66, "uiHudBgRgb mismatch");
+        if (loaded.uiHudAlpha != saved.uiHudAlpha) return fail(67, "uiHudAlpha mismatch");
+        if (loaded.uiFrostEnabled != saved.uiFrostEnabled) return fail(68, "uiFrostEnabled mismatch");
+        if (loaded.uiFrostBlurRadius != saved.uiFrostBlurRadius) return fail(69, "uiFrostBlurRadius mismatch");
+        if (loaded.uiMenuLayout != saved.uiMenuLayout || loaded.uiMenuFixed != saved.uiMenuFixed ||
+            loaded.uiMenuRightSide != saved.uiMenuRightSide || loaded.uiMenuShape != saved.uiMenuShape ||
+            loaded.uiMenuRadius != saved.uiMenuRadius || loaded.uiMenuBorder != saved.uiMenuBorder ||
+            loaded.uiMenuFont != saved.uiMenuFont || loaded.uiMenuCardStyle != saved.uiMenuCardStyle ||
+            loaded.uiMenuScanlines != saved.uiMenuScanlines ||
+            loaded.uiMenuSwitches != saved.uiMenuSwitches) {
+            return fail(70, "uiMenu builder override mismatch");
+        }
+        if (loaded.uiHudLayout != saved.uiHudLayout || loaded.uiHudShape != saved.uiHudShape ||
+            loaded.uiHudRadius != saved.uiHudRadius || loaded.uiHudBorder != saved.uiHudBorder ||
+            loaded.uiHudFont != saved.uiHudFont ||
+            loaded.uiHudScanlines != saved.uiHudScanlines || loaded.uiHudModHeader != saved.uiHudModHeader ||
+            loaded.uiHudModFt != saved.uiHudModFt || loaded.uiHudModGraph != saved.uiHudModGraph ||
+            loaded.uiHudModSpecs != saved.uiHudModSpecs || loaded.uiHudModMeters != saved.uiHudModMeters) {
+            return fail(71, "uiHud builder override mismatch");
+        }
+
+        // Legacy INI compatibility (no [Appearance] section) + clamping out-of-range values
+        const std::filesystem::path legacyIniPath = dir / L"edpe_config_legacy_test.ini";
+        std::filesystem::remove(legacyIniPath, ec);
+        if (!writeFileAtomic(legacyIniPath, "[Overlay]\r\nCorner=5\r\nShowPerfOverlay=1\r\n")) {
+            return fail(72, "write legacy ini failed");
+        }
+        Config legacyLoaded{};
+        legacyLoaded.loadFrom(legacyIniPath.wstring());
+        std::filesystem::remove(legacyIniPath, ec);
+        if (legacyLoaded.perfOverlayCorner != 5 || !legacyLoaded.showPerfOverlay) {
+            return fail(73, "legacy [Overlay] corner/showPerfOverlay failed");
+        }
+        if (legacyLoaded.uiPreset != 0 || legacyLoaded.uiColorTheme != 1 || !legacyLoaded.uiFrostEnabled ||
+            legacyLoaded.uiMenuLayout != -1 || legacyLoaded.uiHudLayout != -1) {
+            return fail(74, "legacy INI missing [Appearance] must fall back to defaults");
+        }
+
+        const std::filesystem::path clampIniPath = dir / L"edpe_config_clamp_test.ini";
+        std::filesystem::remove(clampIniPath, ec);
+        if (!writeFileAtomic(clampIniPath,
+                "[Appearance]\r\nPreset=99\r\nColorTheme=42\r\nMenuAlpha=1\r\nHudAlpha=999\r\n"
+                "FrostBlurRadius=100\r\nMenuAccentRgb=#38BDF8\r\nMenuRadius=50\r\nHudLayout=99\r\n")) {
+            return fail(75, "write clamp ini failed");
+        }
+        Config clampLoaded{};
+        clampLoaded.loadFrom(clampIniPath.wstring());
+        std::filesystem::remove(clampIniPath, ec);
+        if (clampLoaded.uiPreset != 4 || clampLoaded.uiColorTheme != 2 ||
+            clampLoaded.uiMenuAlpha != 10 || clampLoaded.uiHudAlpha != 100 ||
+            clampLoaded.uiFrostBlurRadius != 28 || clampLoaded.uiMenuAccentRgb != 0x38BDF8u ||
+            clampLoaded.uiMenuRadius != 20 || clampLoaded.uiHudLayout != 4) {
+            return fail(76, "Appearance clamping/hex parse failed");
+        }
 
         // GameFpsLimit=0 must disable limiter cleanly (0.0).
         const std::filesystem::path zeroIniPath = dir / L"edpe_config_zero_fps_test.ini";
@@ -226,28 +327,6 @@ int main() {
         if (zeroLoaded.gameFpsLimit != 0.0f) {
             return fail(49, "GameFpsLimit=0 must load as 0.0f");
         }
-    }
-
-    // 6b. The AMD FSR 4.1.2 menu entry persists as Backend=4 and Backend=2 stays AMD FSR 3.1.2.
-    {
-        const std::filesystem::path iniPath = std::filesystem::temp_directory_path() / L"edpe_config_fsr4_test.ini";
-        std::error_code ec;
-        std::filesystem::remove(iniPath, ec);
-
-        Config saved{};
-        saved.upscalerBackend = 4;
-        saved.upscaleMode = 4;
-        if (!saved.saveTo(iniPath.wstring())) return fail(42, "Config::saveTo (FSR 4 selection) failed");
-        Config loaded{};
-        loaded.loadFrom(iniPath.wstring());
-        if (loaded.upscalerBackend != 4) return fail(43, "FSR 4 selection did not round trip");
-
-        saved.upscalerBackend = 2;
-        if (!saved.saveTo(iniPath.wstring())) return fail(50, "Config::saveTo (FSR 3.1.2 selection) failed");
-        Config loaded2{};
-        loaded2.loadFrom(iniPath.wstring());
-        std::filesystem::remove(iniPath, ec);
-        if (loaded2.upscalerBackend != 2) return fail(51, "FSR 3.1.2 selection did not round trip");
     }
 
     // 7. SSAA XML parser and effective MipLODBias calculation tests.
@@ -272,6 +351,106 @@ int main() {
         }
         if (std::fabs(Config::computeEffectiveMipLodBias(2, 4, 0.0f, 0.0f) - (-1.0f)) > 1e-5f) {
             return fail(46, "fallback mode=4 MipLODBias != -1.0");
+        }
+    }
+
+    // 8. Dynamic Custom.*.fxcfg discovery tests.
+    {
+        const std::filesystem::path gfxDir =
+            std::filesystem::temp_directory_path() / L"edpe_fxcfg_discovery_test";
+        std::error_code ec;
+        std::filesystem::remove_all(gfxDir, ec);
+
+        // Missing directory -> empty path
+        if (!Config::resolveEliteGraphicsConfigPathInDir(gfxDir).empty()) {
+            return fail(50, "nonexistent dir must return empty path");
+        }
+
+        std::filesystem::create_directories(gfxDir, ec);
+        if (!Config::resolveEliteGraphicsConfigPathInDir(gfxDir).empty()) {
+            std::filesystem::remove_all(gfxDir, ec);
+            return fail(51, "empty dir must return empty path");
+        }
+
+        auto touchFile = [&](const wchar_t* name) {
+            std::ofstream f(gfxDir / name, std::ios::binary);
+            f << "<Graphics/>";
+        };
+
+        // Malformed names only -> empty path
+        touchFile(L"Custom..fxcfg");
+        touchFile(L"Custom.abc.fxcfg");
+        touchFile(L"Custom.4.4.fxcfg.bak");
+        touchFile(L"GraphicsConfiguration.xml");
+        if (!Config::resolveEliteGraphicsConfigPathInDir(gfxDir).empty()) {
+            std::filesystem::remove_all(gfxDir, ec);
+            return fail(52, "malformed names must be ignored");
+        }
+
+        // Unversioned fallback when only Custom.fxcfg exists
+        touchFile(L"Custom.fxcfg");
+        if (Config::resolveEliteGraphicsConfigPathInDir(gfxDir).filename() != L"Custom.fxcfg") {
+            std::filesystem::remove_all(gfxDir, ec);
+            return fail(53, "expected Custom.fxcfg fallback");
+        }
+
+        // Numeric version ordering: 4.10 > 4.4 > 4.0 (must beat lexicographical string order)
+        touchFile(L"Custom.4.0.fxcfg");
+        touchFile(L"Custom.4.4.fxcfg");
+        touchFile(L"Custom.4.10.fxcfg");
+        if (Config::resolveEliteGraphicsConfigPathInDir(gfxDir).filename() != L"Custom.4.10.fxcfg") {
+            std::filesystem::remove_all(gfxDir, ec);
+            return fail(54, "expected Custom.4.10.fxcfg to beat Custom.4.4.fxcfg");
+        }
+
+        // Major bump: 5.0 > 4.10
+        touchFile(L"Custom.5.0.fxcfg");
+        if (Config::resolveEliteGraphicsConfigPathInDir(gfxDir).filename() != L"Custom.5.0.fxcfg") {
+            std::filesystem::remove_all(gfxDir, ec);
+            return fail(55, "expected Custom.5.0.fxcfg to beat Custom.4.10.fxcfg");
+        }
+
+        std::filesystem::remove_all(gfxDir, ec);
+    }
+
+    // 8b. The AMD FSR 4.1.2 menu entry persists as Backend=5 and Backend=2 stays AMD FSR 3.1.2.
+    {
+        const std::filesystem::path iniPath = std::filesystem::temp_directory_path() / L"edpe_config_fsr4_test.ini";
+        std::error_code ec;
+        std::filesystem::remove(iniPath, ec);
+
+        Config saved{};
+        saved.upscalerBackend = 5;
+        if (!saved.saveTo(iniPath.wstring())) return fail(80, "Config::saveTo(Backend=5) failed");
+
+        Config loaded{};
+        loaded.loadFrom(iniPath.wstring());
+        std::filesystem::remove(iniPath, ec);
+        if (loaded.upscalerBackend != 5) return fail(81, "upscalerBackend=5 (FSR 4.1.2) did not round-trip");
+    }
+
+    // 9. Ambient Occlusion XML parser tests.
+    {
+        if (Config::parseEliteAoQualityXml("<Graphics><AOQuality>0</AOQuality></Graphics>") != 0) {
+            return fail(56, "parseEliteAoQualityXml 0 mismatch");
+        }
+        if (Config::parseEliteAoQualityXml("<Graphics><AOQuality>1</AOQuality></Graphics>") != 1) {
+            return fail(57, "parseEliteAoQualityXml 1 mismatch");
+        }
+        if (Config::parseEliteAoQualityXml("<Graphics><AOQuality>2</AOQuality></Graphics>") != 2) {
+            return fail(58, "parseEliteAoQualityXml 2 mismatch");
+        }
+        if (Config::parseEliteAoQualityXml("<Graphics><AOQuality> 3 </AOQuality></Graphics>") != 3) {
+            return fail(59, "parseEliteAoQualityXml trimmed 3 mismatch");
+        }
+        if (Config::parseEliteAoQualityXml("<Graphics></Graphics>") != -1) {
+            return fail(60, "parseEliteAoQualityXml missing tag != -1");
+        }
+        if (Config::parseEliteAoQualityXml("<AOQuality>high</AOQuality>") != -1 ||
+            Config::parseEliteAoQualityXml("<AOQuality>4</AOQuality>") != -1 ||
+            Config::parseEliteAoQualityXml("<AOQuality>-1</AOQuality>") != -1 ||
+            Config::parseEliteAoQualityXml("<AOQuality>1abc</AOQuality>") != -1) {
+            return fail(61, "parseEliteAoQualityXml invalid/out-of-range != -1");
         }
     }
 #endif

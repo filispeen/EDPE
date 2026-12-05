@@ -3,7 +3,7 @@
 **Date:** 2026-11-14  
 **Scope:** Phase 13 ([PLAN.md](../PLAN.md) §§6, 17, 32, 34, 36; `AGENTS.md` D3D11/D3D12 boundary)  
 **Unlocks:** Phase 14 (AMD FSR FG), Phase 15 (NVIDIA DLSS-G), Phase 16 (Cross-vendor Intel XeSS), Phase 18 (D3D12 DLSS-RR)  
-**Status:** RESEARCH COMPLETE — Ready for isolated prototype and benchmark harness.
+**Status:** `VERIFIED IN-GAME (v0.8.0)` — `D3D11D3D12Bridge` (`LoadSystemDll(L"d3d12.dll")`, `setOverrideCommandQueue`, `SetD3D12DebugName`) and `D3D12ProxyPresenter` implemented, benchmarked (Sections 7–8), and verified in Elite Dangerous Odyssey.
 
 ---
 

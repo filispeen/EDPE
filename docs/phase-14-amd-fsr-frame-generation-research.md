@@ -3,7 +3,7 @@
 **Date:** 2026-11-14  
 **Scope:** Phase 14 ([PLAN.md](../PLAN.md) §§5, 14–16, 18, 35, 43; `AGENTS.md` AMD FG & independence rules)  
 **Prerequisites:** Phase 13B (D3D12 Flip-model Proxy Swapchain), Phase 17 (AMD Anti-Lag 2 SDK)  
-**Status:** RESEARCH COMPLETE — Ready for prototype after Phase 13B & Phase 17.
+**Status:** `VERIFIED IN-GAME (v0.8.0)` — `AmdFsrFgBackend`, `FgUiPackPass`, and `FgRuntime` implemented, benchmarked (Section 7), and verified live in Elite Dangerous Odyssey (2× FG on RTX 3060 + NVIDIA DLAA with automatic pause/menu stand-down).
 
 ---
 

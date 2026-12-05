@@ -3,7 +3,7 @@
 **Date:** 2026-11-14  
 **Scope:** Phase 17 ([PLAN.md](../PLAN.md) §§15, 19, 34, 43, 45; `AGENTS.md` Latency & Low-Latency Framework)  
 **Prerequisites:** Phase 1 (`dxgi_observer.cpp`, `input_hook.cpp`); required **before** Phases 14 & 15 Frame Generation (`AGENTS.md`)  
-**Status:** RESEARCH COMPLETE — Ready for standalone D3D11 (`Phase 17A`) followed by FG-coupled D3D12 (`Phase 17B`).
+**Status:** `RESEARCH COMPLETE (Planned)` — Note: Asynchronous post-`Present` CPU-side Game FPS pacing (`FrameLimiter`, `src/frame_limiter.h/.cpp`, `[FrameLimiter] GameFpsLimit`) is already implemented and complements Phase 17 (including working around `AntiLag2-SDK#3` where `maxFPS` is ignored under FSR FG).
 
 ---
 
@@ -174,3 +174,35 @@ public:
    * **Open-Source Frame Latency Meter (`GPUOpen-Tools/frame_latency_meter`):** Use FLM (mouse-click / screen-flash pixel change detector) alongside EDPE's **Reflex Flash Indicator** (`NV_LATENCY_MARKER_PARAMS` `TRIGGER_FLASH` bound to mouse click / `F8` debug mode) to measure click-to-photon latency across `Native`, `DLSS`, `FSR`, and `FG` without proprietary NVIDIA LDAT hardware.
 3. **Fail-Open Behavior:**
    * Missing `nvapi64.dll` / non-NVIDIA GPU / pre-RDNA1 or non-Adrenalin-24.6+ driver $\rightarrow$ grey out option in ImGui with explicit reason string; never block or drop `Present`.
+
+---
+
+## 6. Optional D3D11 Flip Model Upgrade (Borderless Low-Latency Path)
+
+**Date:** 2026-12-03  
+**Status:** `DESIGNED` (standalone low-latency companion to Phase 17; zero D3D12 interop cost)
+
+### 6.1 Motivation
+On **Windows 10 / Windows 10 LTSC** (and Windows 11 with *Optimizations for windowed games* disabled), older D3D11 titles using legacy BitBlt swapchains (`DXGI_SWAP_EFFECT_DISCARD`) in borderless windowed mode go through DWM composition, adding 1+ frame of presentation latency and blocking tearing/VRR when `VSync = Off`. While EDPE's D3D12 proxy presenter (`src/d3d12_presenter.cpp`) already uses Flip Model when Frame Generation is active, upgrading Cobra's native D3D11 swapchain directly gives borderless users **Independent Flip** (DWM bypass) even when **FG is Off**, without cross-API copy/sync overhead.
+
+### 6.2 Why Elite Dangerous Is Compatible (`VERIFIED` in `docs/render-pipeline-observations.md`)
+* Swapchain format is already `DXGI_FORMAT_R8G8B8A8_UNORM` (non-sRGB, so no `_UNORM` + sRGB RTV wrapper is required for normal SDR operation).
+* Cobra is a deferred renderer with `SampleDesc.Count == 1` on the swapchain backbuffer (satisfying Flip Model's non-MSAA constraint).
+* Unlike D3D12, D3D11 Flip Model keeps `GetBuffer(0)` valid across `Present()`, preserving compatibility with `src/ui.cpp`, `src/context_census.cpp`, and 3Dmigoto/EDHM hooks.
+* When FG is active, `src/dxgi_observer.cpp` skips `original(Present)` on the D3D11 swapchain (`presentedViaFgProxy == true`), so D3D11 Flip Model does not conflict with `D3D12ProxyPresenter`.
+
+### 6.3 Required Hook Changes (`src/dxgi_observer.cpp`)
+1. **`CreateSwapChain` / `CreateSwapChainForHwnd`:**
+   * Gated behind an opt-in config flag (e.g., `d3d11FlipModel`), disabled when `renderdoc.dll` is loaded or under Wine/Proton.
+   * Require `SampleDesc.Count == 1` and a Flip-compatible format (`R8G8B8A8_UNORM`, `B8G8R8A8_UNORM`, `R10G10B10A2_UNORM`, `R16G16B16A16_FLOAT`).
+   * Mutate a copy of the descriptor: `SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD`, `BufferCount = max(BufferCount, 2u)` (2 for minimum latency or 3 to reduce GPU-bound stalls), strip `DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE`, and add `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` when `IDXGIFactory5::CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING)` succeeds.
+   * **Fail open:** if modified creation fails, retry immediately with the unmodified original descriptor and log the fallback.
+2. **`ResizeBuffers`:**
+   * For upgraded swapchains, preserve `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` in `flags` (DXGI returns `DXGI_ERROR_INVALID_CALL` if omitted after creation with tearing), strip `DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE`, and keep `BufferCount == 0` or `>= 2`.
+3. **`Present`:**
+   * For upgraded swapchains with tearing enabled, add `DXGI_PRESENT_ALLOW_TEARING` only when `sync_interval == 0`, `!(flags & DXGI_PRESENT_TEST)`, and the swapchain is **not** in exclusive fullscreen (`GetFullscreenState == FALSE`, since `DXGI_PRESENT_ALLOW_TEARING` fails with `DXGI_ERROR_INVALID_CALL` in fullscreen state).
+
+### 6.4 Verification & Pitfalls to Check In-Game
+* **PresentMon confirmation:** Verify `PresentMode` in Borderless transitions from `Composed: Flip` / `Composed: Copy with GPU GDI` to **`Hardware: Independent Flip`** (or `Hardware Composed: Independent Flip`) on Windows 10.
+* **Post-`Present` RTV unbinding:** D3D11 Flip Model automatically unbinds the swapchain backbuffer RTV after `Present()`. Verify loading screens, main menu, and station UI (not only 3D flight) rebind RTVs cleanly without black frames.
+* **Fullscreen toggle / Alt+Tab:** Verify `SetFullscreenState` + `ResizeBuffers` transitions do not trigger `DXGI_ERROR_INVALID_CALL`.

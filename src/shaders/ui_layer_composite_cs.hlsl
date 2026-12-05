@@ -118,17 +118,28 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     float3 atten = transmittance * cleanMult;
     float  minAtten = min(atten.r, min(atten.g, atten.b));
 
-    float3 attenWorld = all(atten >= 0.999)
-        ? world.rgb
-        : pow(max(pow(max(world.rgb, 0.0), g) * atten, 0.0), 1.0 / g);
     float backdropWeight = (minAtten < 0.999) ? saturate((1.0 - minAtten) * 4.0) : 0.0;
-    float3 backdropTuned = pow(max(attenWorld, 0.0), max(effBgGamma, 0.1)) * effBgBrightness;
-    float3 worldAndBackdrop = lerp(attenWorld, backdropTuned, backdropWeight);
+    float3 worldAndBackdropLin;
+    if (abs(g - 2.2) <= 1e-4 && abs(effBgGamma - 1.0) <= 1e-4) {
+        float3 attenWorldLin = pow(max(world.rgb, 0.0), 2.2) * atten;
+        if (backdropWeight > 1e-4 && abs(effBgBrightness - 1.0) > 1e-4) {
+            float bgScale = lerp(1.0, effBgBrightness, backdropWeight);
+            worldAndBackdropLin = attenWorldLin * pow(max(bgScale, 0.0), 2.2);
+        } else {
+            worldAndBackdropLin = attenWorldLin;
+        }
+    } else {
+        float3 attenWorld = all(atten >= 0.999)
+            ? world.rgb
+            : pow(max(pow(max(world.rgb, 0.0), g) * atten, 0.0), 1.0 / g);
+        float3 backdropBase = (abs(effBgGamma - 1.0) > 1e-4)
+            ? pow(max(attenWorld, 0.0), max(effBgGamma, 0.1))
+            : max(attenWorld, 0.0);
+        float3 backdropTuned = backdropBase * effBgBrightness;
+        float3 worldAndBackdrop = lerp(attenWorld, backdropTuned, backdropWeight);
+        worldAndBackdropLin = pow(max(worldAndBackdrop, 0.0), 2.2);
+    }
 
-    // Додаємо UI та ослаблений 3D-фон у лінійному світлі (gamma 2.2 -> linear -> add -> gamma 2.2),
-    // щоб напівпрозорий/м'який помаранчевий glow HUD не підсилювався у гамма-просторі.
-    // Для низькояскравого HUD, який потрапляє у тіньову зону 3D LUT при тонемапінгу поверх чорного,
-    // зберігаємо лінійну хроматичність із tHdrUi, щоб уникнути червоних артефактів.
     float3 uiLin = pow(max(uiPart, 0.0), 2.2);
     float3 hdrPos = max(hdrUi.rgb, 0.0);
     float  hPeak  = max(hdrPos.r, max(hdrPos.g, hdrPos.b));
@@ -136,11 +147,17 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     if (hPeak > 1e-5 && uPeak > 1e-5) {
         float3 uiChromaLin = hdrPos * (uPeak / hPeak);
         float  uiRawPeak   = max(uiRaw.r, max(uiRaw.g, uiRaw.b));
-        float  toeMix      = 1.0 - smoothstep(0.25, 0.65, uiRawPeak);
-        uiLin = lerp(uiLin, max(uiLin, uiChromaLin), toeMix);
+        float  toeMix      = 1.0 - smoothstep(0.15, 0.32, uiRawPeak);
+        uiLin = lerp(uiLin, uiChromaLin, toeMix);
     }
-    float3 worldAndBackdropLin = pow(max(worldAndBackdrop, 0.0), 2.2);
-    float3 finalSrgb = pow(max(uiLin + worldAndBackdropLin, 0.0), 1.0 / 2.2);
+    float3 sumLin = uiLin + worldAndBackdropLin;
+    float  sumPeak = max(sumLin.r, max(sumLin.g, sumLin.b));
+    if (sumPeak > 1.0) {
+        // Soft filmic highlight roll-off toward warm white instead of per-channel hard clipping.
+        float excess = sumPeak - 1.0;
+        sumLin = lerp(sumLin / sumPeak, float3(1.0, 1.0, 1.0), saturate(excess / (1.0 + excess)));
+    }
+    float3 finalSrgb = pow(max(sumLin, 0.0), 1.0 / 2.2);
     float3 finalRgb = finalSrgb + visorDelta * atten;
     uOut[id.xy] = float4(saturate(finalRgb), world.a);
 }

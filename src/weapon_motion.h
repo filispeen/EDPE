@@ -29,7 +29,66 @@ inline constexpr uint32_t kCockpitStencilBit = 0x80u;
 inline constexpr uint32_t kDynamicViewmodelStencilMask = kWeaponStencilBit | kCockpitStencilBit;
 inline constexpr float kDefaultWorldNearM = 0.025f;
 inline constexpr float kDefaultWeaponNearM = 0.0675f;
-inline constexpr uint32_t kWeaponSoPoolBytes = 24u * 1024u * 1024u; // 24 MiB bounded pool (16-32 MiB range)
+inline constexpr uint32_t kWeaponSoPoolBytes = 64u * 1024u * 1024u; // 64 MiB bounded pool (viewmodel + crowded concourse skinned NPCs)
+inline constexpr uint32_t kWeaponMaxSoVerticesPerDraw = 250000u;
+inline constexpr uint32_t kSkinnedNpcMaxInstancesPerDraw = 32u;
+
+// Known skinned character/NPC vertex shader FNV-1a hashes (EdpeShaderHash).
+inline bool isSkinnedNpcVertexShader(uint64_t vsHash) noexcept {
+    switch (vsHash) {
+        case 0x61AE8EB05FDC18DDull: // Skinned NPC body / gear (G-buffer)
+        case 0x7B0DC42D383F694Cull: // Skinned NPC body / suit (G-buffer)
+        case 0x114AF608F86D9ED8ull: // Skinned NPC body / suit (G-buffer)
+        case 0xD99AFDC250D19A3Full: // Skinned NPC face / body (G-buffer)
+        case 0x8B589D25B2A0ADDCull: // Skinned / rigid NPC attachments
+        case 0xA6A39338C06E03A1ull: // Skinned NPC hair (forward pass)
+        case 0x01DA82F8D0EA0C99ull: // Skinned suit / helmet / headset / collar
+        case 0x33A5025C48FC8259ull: // Skinned NPC eyes (forward pass)
+        case 0x617C6E44A034E0C2ull: // Skinned NPC face / skin subsurface
+        case 0xA8E4D93B8B294505ull: // Skinned NPC forward pass
+        case 0x6D2158CFE759A3BEull: // Skinned NPC G-buffer variant
+        case 0xA4A19FAF8D08E1D6ull: // Skinned NPC body / cloth variant
+        case 0xB43A856E285815E3ull: // Skinned NPC cloth / gear variant
+        case 0xF512712C40D93C12ull: // Skinned NPC variant
+        case 0x989E043933A369ABull: // Skinned material CB0[4..7] variant
+        case 0x174E8D76363BE337ull: // Animated character / equipment mesh
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Known static/rigid world & station vertex shaders that must not be auto-classified as skinned NPCs.
+inline bool isExcludedStaticWorldVertexShader(uint64_t vsHash) noexcept {
+    switch (vsHash) {
+        case 0xEB5234DB6ADB491Dull:
+        case 0x5B4D8E894EEDA8B4ull:
+        case 0xBBE58E40FE88EC80ull:
+        case 0xDE545DC8EE4FBB87ull:
+        case 0x2684F02B9B0BB0DEull:
+        case 0xAACFDCF2FB9AD809ull:
+        case 0x66DE2CADB1F4AE6Bull:
+        case 0x436193B352A2897Eull:
+        case 0x889A5279E68F0672ull:
+        case 0xBFE51414CC3024B4ull:
+        case 0xF516BF0201303B87ull: // Depth-only prepass
+        case 0x318693134643131Aull: // Hair depth-only prepass
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Computes Stream-Output vertex storage required for an indexed draw.
+// D3D11 Stream-Output expands TRIANGLESTRIP to a TRIANGLELIST with up to (indexCount - 2) * 3 vertices.
+inline uint32_t computeWeaponSoVertexCapacity(bool isTriangleStrip, uint32_t indexCount) noexcept {
+    if (indexCount < 3u) return 0u;
+    if (!isTriangleStrip) {
+        return (indexCount <= kWeaponMaxSoVerticesPerDraw) ? indexCount : 0u;
+    }
+    const uint64_t expanded = static_cast<uint64_t>(indexCount - 2u) * 3ull;
+    return (expanded <= kWeaponMaxSoVerticesPerDraw) ? static_cast<uint32_t>(expanded) : 0u;
+}
 
 inline bool sameWeaponIdentity(const WeaponDrawIdentity& a, const WeaponDrawIdentity& b) {
     return a.boneBase == b.boneBase &&
@@ -75,6 +134,7 @@ public:
         WeaponDrawIdentity identity{};
         uint32_t vertexOffsetBytes = 0;
         uint32_t vertexCount = 0;
+        bool isSkinnedNpc = false;
     };
 
     bool initialize(ID3D11Device* device);
@@ -91,6 +151,10 @@ public:
                                              ID3D11Texture2D* expectedDepthTex,
                                              bool onFoot);
 
+    // Gate check for opaque visible world skinned NPC draws (non-weapon/cockpit stencil).
+    static bool isOpaqueVisibleSkinnedNpcDraw(ID3D11DeviceContext* context,
+                                              ID3D11Texture2D* expectedDepthTex);
+
     // Begin a new frame: swap current/previous SO pools and clear draw records.
     void beginFrame(ID3D11DeviceContext* context, UINT width, UINT height,
                     float worldNear = kDefaultWorldNearM,
@@ -100,7 +164,8 @@ public:
     // Returns false if the pool budget (24 MiB) is exhausted.
     bool recordCapturedDraw(const WeaponDrawIdentity& identity,
                             uint32_t vertexCount,
-                            uint32_t* outByteOffset);
+                            uint32_t* outByteOffset,
+                            bool isSkinnedNpc = false);
 
     // Captures a live stencil-0x10 DrawIndexedInstanced call into the current SO pool using a
     // lazily cached D3D11_SO_NO_RASTERIZED_STREAM Geometry Shader (leaves G-buffer untouched).
@@ -137,6 +202,7 @@ public:
     ID3D11Texture2D* weaponMotionTexture() const { return motionTex_.Get(); }
     bool hasResolvedMotion() const { return hasResolvedMotion_; }
     uint32_t matchedDrawCount() const { return matchedDraws_; }
+    uint32_t matchedNpcDrawCount() const { return matchedNpcDraws_; }
     uint32_t capturedDrawCount() const { return static_cast<uint32_t>(draws_[curSlot_].size()); }
     bool isInitialized() const { return device_ != nullptr; }
 
@@ -145,6 +211,7 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> soBuffers_[2];
+    Microsoft::WRL::ComPtr<ID3D11Buffer> zeroSoChunk_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> rasterVs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> rasterPs_;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> inputLayout_;
@@ -159,7 +226,18 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depthTex_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depthDsv_;
 
+    static constexpr size_t kVsFrameCacheSize = 64u;
+    struct VsFrameCacheEntry {
+        ID3D11VertexShader* vs = nullptr;
+        uint64_t hash = 0;
+        uint8_t state = 0; // 0=empty, 1=noHash, 2=nonSkinned, 3=skinned
+    };
+
+    bool lookupVsFrameCached(ID3D11VertexShader* vs, uint64_t& outHash, bool& outSkinned);
+    bool isSkinnedNpcVsCached(ID3D11VertexShader* vs, uint64_t vsHash);
     ID3D11GeometryShader* getOrCreateStreamOutGs(ID3D11VertexShader* vs, uint64_t vsHash);
+    VsFrameCacheEntry vsFrameCache_[kVsFrameCacheSize]{};
+    std::unordered_map<uint64_t, bool> skinnedVsCache_;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11GeometryShader>> soGsCache_;
     std::vector<CapturedDraw> draws_[2];
     uint32_t curSlot_ = 0;
@@ -170,6 +248,7 @@ private:
     float weaponNear_ = kDefaultWeaponNearM;
     bool hasResolvedMotion_ = false;
     uint32_t matchedDraws_ = 0;
+    uint32_t matchedNpcDraws_ = 0;
 };
 #endif
 

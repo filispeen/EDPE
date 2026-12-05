@@ -286,6 +286,12 @@ int runCorrectnessTest(ID3D11Device* d3d11Dev, ID3D11DeviceContext* d3d11Ctx) {
     if (!bridge.initialize(d3d11Dev)) return 13;
     // The default path passes no Agility SDK directory, so it never uses the device factory.
     if (bridge.usingAgilitySdk()) return 144;
+    if (!bridge.d11ToD12Fence12() || !bridge.d11ToD12Fence11() ||
+        !bridge.d12ToD11Fence12() || !bridge.d12ToD11Fence11() ||
+        bridge.d11ToD12Fence12() == bridge.d12ToD11Fence12() ||
+        bridge.d11ToD12Fence11() == bridge.d12ToD11Fence11()) {
+        return 27;
+    }
 
     constexpr uint32_t W = 16;
     constexpr uint32_t H = 16;
@@ -450,8 +456,21 @@ int runCorrectnessTest(ID3D11Device* d3d11Dev, ID3D11DeviceContext* d3d11Ctx) {
         return 25;
     }
 
+    // Verify rapid multi-frame back-to-back submission completes monotonically without deadlock.
+    uint64_t prevDone = d12Done;
+    for (int iter = 0; iter < 12; ++iter) {
+        uint32_t iterSlot = 0;
+        auto* iterCmd = bridge.beginCommandList(iterSlot);
+        if (!iterCmd) return 28;
+        const uint64_t iterDone = bridge.submitAfterD3D11Signal(ctx4.Get(), iterSlot, true);
+        if (iterDone <= prevDone) return 29;
+        if (!bridge.waitOnD3D11(ctx4.Get(), iterDone)) return 30;
+        prevDone = iterDone;
+    }
+
     // Verify clean resize/recreation without leaking handles.
     bridge.waitGpuIdle();
+    if (bridge.completedFenceValue() < prevDone) return 31;
     shared.reset();
     if (!shared.create(bridge, 32, 32)) return 26;
     shared.reset();
@@ -802,10 +821,15 @@ int main() {
     }
     std::printf("Correctness test PASSED on %ls.\n", adapterName.c_str());
 
-    if (isHardware) {
+    wchar_t envBuf[16]{};
+    const bool fastMode = GetEnvironmentVariableW(L"EDPE_FAST_TESTS", envBuf, 16) > 0 ||
+                          GetEnvironmentVariableW(L"CI", envBuf, 16) > 0 ||
+                          GetEnvironmentVariableW(L"GITHUB_ACTIONS", envBuf, 16) > 0;
+    if (isHardware && !fastMode) {
         runBenchmark1440p(d3d11Dev.Get(), d3d11Ctx.Get(), adapter3.Get(), adapterName);
     } else {
-        std::printf("Hardware D3D12 adapter unavailable; 1440p hardware benchmark skipped.\n");
+        std::printf("1440p hardware benchmark skipped (%s).\n",
+                    fastMode ? "fast/CI mode" : "hardware D3D12 adapter unavailable");
     }
 
     return 0;

@@ -2,6 +2,7 @@
 #include "fsr4_logic.h"
 
 #include "d3d12_bridge.h"
+#include "d3d_compile_flags.h"
 #include "log.h"
 
 #include <d3d11_4.h>
@@ -268,7 +269,7 @@ struct Fsr4Engine::Impl {
         if (depthCs) return true;
         Microsoft::WRL::ComPtr<ID3DBlob> blob, errors;
         HRESULT hr = D3DCompile(kDepthConvertCs, sizeof(kDepthConvertCs) - 1, "edpe_fsr4_depth", nullptr, nullptr,
-                                "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
+                                "main", "cs_5_0", d3dCompileOptFlags(), 0, &blob, &errors);
         if (FAILED(hr)) { setErrorF(L"depth convert shader compile failed", hr); return false; }
         hr = device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &depthCs);
         if (FAILED(hr)) { setErrorF(L"CreateComputeShader(depth convert) failed", hr); return false; }

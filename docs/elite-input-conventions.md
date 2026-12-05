@@ -1,4 +1,12 @@
-# Elite input conventions: observation plan
+# Elite Input Conventions: Verification & Historical Observation Plan
+
+> **Status Update (2026-11-28, `VERIFIED IN-GAME`):** All four core conventions below are now verified in production across NVIDIA DLAA/DLSS SR, AMD FSR 3.1.2, Native D3D11 TAAv2, and Frame Generation (`src/temporal_inputs.h`, `src/motion_pass.cpp`, `src/sampler_bias_manager.cpp`):
+> - **Jitter:** Halton `(2,3)` render-pixel offsets (`+X` right, `+Y` down; `ndcX = 2*px/W`, `ndcY = -2*py/H`), injected via upstream Cobra hook or D3D11 CB (`[Jitter] Mode=auto|d3d11|upstream`), with `DeferredCb0ViewportJitterScope` for large Galaxy Map coordinates. Base phase count scales automatically with render ratio.
+> - **Motion:** Compute `MotionPass` (`R16G16_FLOAT`) outputs `prev - cur` in render pixels (`+Y` down, unjittered) combining camera-depth, skybox rotation, cockpit protection, `WeaponMotionTracker` (SO stencil `0x10`), `CelestialMotionTracker`, `StationMotionTracker`, and optional `ResidualFlowPass`.
+> - **Depth:** Reversed-Z `DSV #2` (`R32G8X24_TYPELESS`, clear `0.0`, $B = 0.025$), canonicalized to `OutDepth` (`R32_FLOAT`) at world near scale.
+> - **Reset, Masks & Sampling:** Camera cuts/teleports trigger `reset = true`; `MotionPass` emits `OutClass` (`R8_UINT`) and `OutReactive` (`R8_UNORM`, disocclusion + emissive RTV3); sub-native color uses `copyWithSubNativeEdgeClamp`; `SamplerBiasManager` applies automatic `MipLODBias`.
+>
+> The sections below preserve the original 2026-10-07..15 measurement log and evidence.
 
 Date: 2026-10-07. Target: Elite Dangerous Odyssey 2D, build `2026.09.03.332841` for the stored blocks. Scope: STATUS.md milestone 2 (jitter sign, motion scale, depth flag, reset semantics). Everything here is observation only. NGX is not called in Elite, no jitter is applied in Elite, DLAA and DLSS SR are not started.
 

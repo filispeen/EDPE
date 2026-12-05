@@ -5,6 +5,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <vector>
+#include <wrl/client.h>
 
 namespace {
 
@@ -193,6 +195,29 @@ int main() {
     edpe::NgxContext::set_preset(0u);
     if (edpe::NgxContext::get_preset() != 0u) return 46;
 
+    // Auto (0) follows NVIDIA DLSS 4.5 defaults: K (11) for Native/NativeAA/Quality/Balanced,
+    // M (13) for Performance, L (12) for UltraPerformance.
+    if (edpe::resolveDlssPresetForMode(0u, edpe::UpscaleMode::Native) != 11u ||
+        edpe::resolveDlssPresetForMode(0u, edpe::UpscaleMode::NativeAA) != 11u ||
+        edpe::resolveDlssPresetForMode(0u, edpe::UpscaleMode::Quality) != 11u ||
+        edpe::resolveDlssPresetForMode(0u, edpe::UpscaleMode::Balanced) != 11u ||
+        edpe::resolveDlssPresetForMode(0u, edpe::UpscaleMode::Performance) != 13u ||
+        edpe::resolveDlssPresetForMode(0u, edpe::UpscaleMode::UltraPerformance) != 12u) {
+        return 114;
+    }
+    // Explicit presets (E/J/K/L/M) must be honored without clamping across Quality and NativeAA.
+    for (uint32_t explicitPreset : {5u, 10u, 11u, 12u, 13u}) {
+        for (edpe::UpscaleMode m : {edpe::UpscaleMode::NativeAA,
+                                    edpe::UpscaleMode::Quality,
+                                    edpe::UpscaleMode::Balanced,
+                                    edpe::UpscaleMode::Performance,
+                                    edpe::UpscaleMode::UltraPerformance}) {
+            if (edpe::resolveDlssPresetForMode(explicitPreset, m) != explicitPreset) {
+                return 115;
+            }
+        }
+    }
+
     edpe::DlssOptimalSettings opt{};
     if (edpe::NgxContext::queryOptimalSettings(2560, 1440, edpe::UpscaleMode::Quality, &opt)) return 47;
     if (opt.supported) return 48;
@@ -243,17 +268,27 @@ int main() {
     // -------------------------------------------------------------------------
     edpe::TaaUpscalerBackend taaBackend;
     if (taaBackend.backendType() != edpe::UpscalerBackend::Taa) return 72;
-    if (std::wcscmp(taaBackend.name(), L"TAA") != 0) return 73;
+    if (std::wcscmp(taaBackend.name(), L"Modded TAA") != 0) return 73;
     if (!taaBackend.isModeSupported(edpe::UpscaleMode::NativeAA)) return 74;
     if (taaBackend.isModeSupported(edpe::UpscaleMode::Quality)) return 75; // TAA is strictly NativeAA
     if (taaBackend.evaluate(nullptr, inputs, nullptr, nullptr)) return 76; // Uninitialized fails open safely
 
-    if (std::wcscmp(edpe::getUpscalerBackendName(edpe::UpscalerBackend::Taa), L"TAA") != 0) return 77;
+    if (std::wcscmp(edpe::getUpscalerBackendName(edpe::UpscalerBackend::Taa), L"Modded TAA") != 0) return 77;
     if (std::fabs(edpe::Config::getTargetSsaaMultiplier(3, 1) - 1.0f) > 1e-5f) return 78;
 
-    // Manager should know about TAA
+    edpe::BasicTaaUpscalerBackend basicTaaBackend;
+    if (basicTaaBackend.backendType() != edpe::UpscalerBackend::BasicTaa) return 79;
+    if (std::wcscmp(basicTaaBackend.name(), L"TAA") != 0) return 80;
+    if (!basicTaaBackend.isModeSupported(edpe::UpscaleMode::NativeAA)) return 81;
+    if (basicTaaBackend.isModeSupported(edpe::UpscaleMode::Quality)) return 81;
+    if (basicTaaBackend.evaluate(nullptr, inputs, nullptr, nullptr)) return 81;
+    if (std::wcscmp(edpe::getUpscalerBackendName(edpe::UpscalerBackend::BasicTaa), L"TAA") != 0) return 81;
+    if (std::fabs(edpe::Config::getTargetSsaaMultiplier(4, 1) - 1.0f) > 1e-5f) return 81;
+
+    // Manager should know about both Modded TAA and classic TAA
     const wchar_t* taaReason = manager.getBackendUnavailableReason(edpe::UpscalerBackend::Taa);
-    if (!taaReason) return 79;
+    const wchar_t* basicTaaReason = manager.getBackendUnavailableReason(edpe::UpscalerBackend::BasicTaa);
+    if (!taaReason || !basicTaaReason) return 79;
 
     // -------------------------------------------------------------------------
     // Test 10: TemporalFrameInputs fail-open validation
@@ -345,6 +380,148 @@ int main() {
         if (!edpe::parseNgxLogLineForOverrides("[NGXInitLog:12] Build v310.9.16", &ov3) ||
             std::strcmp(ov3.dlssVersion, "310.9.16") != 0) {
             return 98;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 14: copyWithSubNativeEdgeClamp clamps 1 px black right/bottom edge
+    // -------------------------------------------------------------------------
+    {
+        using Microsoft::WRL::ComPtr;
+        ComPtr<ID3D11Device> dev;
+        ComPtr<ID3D11DeviceContext> ctx;
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1,
+                                       D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+        if (FAILED(hr)) {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1,
+                                   D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+        }
+        if (SUCCEEDED(hr) && dev && ctx) {
+            constexpr UINT W = 8;
+            constexpr UINT H = 8;
+            const uint32_t kInterior = (255u << 24) | (200u << 16) | (150u << 8) | 100u;
+            const uint32_t kBlack = (255u << 24); // RGB=(0,0,0), A=255
+            std::vector<uint32_t> srcPixels(W * H, kInterior);
+            for (UINT y = 0; y < H; ++y) {
+                srcPixels[y * W + (W - 1)] = kBlack;
+            }
+            for (UINT x = 0; x < W; ++x) {
+                srcPixels[(H - 1) * W + x] = kBlack;
+            }
+
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = W;
+            td.Height = H;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{srcPixels.data(), W * 4, 0};
+
+            ComPtr<ID3D11Texture2D> srcTex, dstTex, stagingTex;
+            if (FAILED(dev->CreateTexture2D(&td, &init, &srcTex)) ||
+                FAILED(dev->CreateTexture2D(&td, nullptr, &dstTex))) {
+                return 99;
+            }
+            td.Usage = D3D11_USAGE_STAGING;
+            td.BindFlags = 0;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, &stagingTex))) {
+                return 100;
+            }
+
+            edpe::copyWithSubNativeEdgeClamp(ctx.Get(), dstTex.Get(), srcTex.Get(), W, H);
+            ctx->CopyResource(stagingTex.Get(), dstTex.Get());
+
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(ctx->Map(stagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                return 101;
+            }
+            const auto* base = static_cast<const uint8_t*>(mapped.pData);
+            for (UINT y = 0; y < H; ++y) {
+                const auto* row = reinterpret_cast<const uint32_t*>(base + y * mapped.RowPitch);
+                for (UINT x = 0; x < W; ++x) {
+                    if (row[x] != kInterior) {
+                        ctx->Unmap(stagingTex.Get(), 0);
+                        return 102;
+                    }
+                }
+            }
+            ctx->Unmap(stagingTex.Get(), 0);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 15: parseEliteDisplaySettingsXml & resolveReconstructionOutputTarget
+    // -------------------------------------------------------------------------
+    {
+        const std::string borderlessXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n"
+            "<DisplayConfig>\n"
+            "\t<ScreenWidth>1920</ScreenWidth>\n"
+            "\t<ScreenHeight>1080</ScreenHeight>\n"
+            "\t<FullScreen>2</FullScreen>\n"
+            "</DisplayConfig>\n";
+        const auto disp1 = edpe::Config::parseEliteDisplaySettingsXml(borderlessXml);
+        if (!disp1.valid || disp1.screenWidth != 1920 || disp1.screenHeight != 1080 || disp1.fullScreen != 2) {
+            return 103;
+        }
+
+        const std::string windowedXml =
+            "<DisplayConfig><ScreenWidth>1280</ScreenWidth><ScreenHeight>720</ScreenHeight><FullScreen>0</FullScreen></DisplayConfig>";
+        const auto disp2 = edpe::Config::parseEliteDisplaySettingsXml(windowedXml);
+        if (!disp2.valid || disp2.screenWidth != 1280 || disp2.screenHeight != 720 || disp2.fullScreen != 0) {
+            return 104;
+        }
+
+        const auto invalid1 = edpe::Config::parseEliteDisplaySettingsXml("<DisplayConfig><ScreenWidth>100</ScreenWidth><ScreenHeight>100</ScreenHeight></DisplayConfig>");
+        if (invalid1.valid) {
+            return 105;
+        }
+        const auto invalid2 = edpe::Config::parseEliteDisplaySettingsXml("<DisplayConfig><ScreenWidth>bad</ScreenWidth></DisplayConfig>");
+        if (invalid2.valid || invalid2.fullScreen != -1) {
+            return 106;
+        }
+
+        // Borderless 1920x1080 on 2560x1440 monitor:
+        // SS=1.0 -> NativeAA (1920x1080 -> 1920x1080), needsPresentBlit=true
+        const auto t1 = edpe::resolveReconstructionOutputTarget(2560, 1440, 1920, 1080, true);
+        if (t1.reconWidth != 1920 || t1.reconHeight != 1080 ||
+            t1.presentWidth != 2560 || t1.presentHeight != 1440 || !t1.needsPresentBlit) {
+            return 107;
+        }
+        if (edpe::selectModeByRatio(1920, t1.reconWidth) != edpe::UpscaleMode::NativeAA) {
+            return 108;
+        }
+        // SS=0.5 -> Performance (960x540 -> 1920x1080, 50%, 32 phases)
+        if (edpe::selectModeByRatio(960, t1.reconWidth) != edpe::UpscaleMode::Performance ||
+            edpe::computeEffectiveJitterPhaseCount(8, 960, 540, t1.reconWidth, t1.reconHeight) != 32u) {
+            return 109;
+        }
+
+        // Borderless 1280x720 on 2560x1440 monitor:
+        const auto t2 = edpe::resolveReconstructionOutputTarget(2560, 1440, 1280, 720, true);
+        if (t2.reconWidth != 1280 || t2.reconHeight != 720 || !t2.needsPresentBlit) {
+            return 110;
+        }
+        if (edpe::selectModeByRatio(1280, t2.reconWidth) != edpe::UpscaleMode::NativeAA ||
+            edpe::selectModeByRatio(640, t2.reconWidth) != edpe::UpscaleMode::Performance) {
+            return 111;
+        }
+
+        // Borderless 1:1 (2560x1440 == 2560x1440) -> no present blit needed
+        const auto t3 = edpe::resolveReconstructionOutputTarget(2560, 1440, 2560, 1440, true);
+        if (t3.reconWidth != 2560 || t3.reconHeight != 1440 || t3.needsPresentBlit) {
+            return 112;
+        }
+
+        // Non-Borderless (Exclusive Fullscreen / Windowed) -> uses swapchain directly
+        const auto t4 = edpe::resolveReconstructionOutputTarget(2560, 1440, 1280, 720, false);
+        if (t4.reconWidth != 2560 || t4.reconHeight != 1440 || t4.needsPresentBlit) {
+            return 113;
         }
     }
 

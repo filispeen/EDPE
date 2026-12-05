@@ -700,6 +700,174 @@ int main() {
     if (edpe::computeEffectiveJitterPhaseCount(4, 2560, 1440, 2560, 1440) != 8u) return 121;
     if (edpe::computeEffectiveJitterPhaseCount(128, 2560, 1440, 2560, 1440) != 64u) return 122;
 
+    // Default (basePhases == 0) defaults to 8 at NativeAA (1.0x) and scales via ceil(8 * scale^2)
+    if (edpe::computeEffectiveJitterPhaseCount(0, 2560, 1440, 2560, 1440) != 8u) return 1221;
+    if (edpe::computeEffectiveJitterPhaseCount(0, 1707, 960, 2560, 1440) != 18u) return 1222;
+    if (edpe::computeEffectiveJitterPhaseCount(0, 1280, 720, 2560, 1440) != 32u) return 1223;
+    if (edpe::computeEffectiveJitterPhaseCount(0, 1280, 720, 3840, 2160) != 72u) return 1224;
+
+    // Karis reversible tone compression + YCoCg round-trip & R11G11B10_FLOAT safe clamp verification
+    {
+        auto tonemapKaris = [](float r, float g, float b, float& outR, float& outG, float& outB) {
+            r = (r > 0.0f) ? r : 0.0f;
+            g = (g > 0.0f) ? g : 0.0f;
+            b = (b > 0.0f) ? b : 0.0f;
+            const float peak = (std::max)(r, (std::max)(g, b));
+            const float inv = 1.0f / (1.0f + peak);
+            outR = r * inv; outG = g * inv; outB = b * inv;
+        };
+        auto rgbToYCoCg = [](float r, float g, float b, float& y, float& co, float& cg) {
+            y  =  0.25f * r + 0.5f * g + 0.25f * b;
+            co =  0.5f  * r            - 0.5f  * b;
+            cg = -0.25f * r + 0.5f * g - 0.25f * b;
+        };
+        auto yCoCgToRgb = [](float y, float co, float cg, float& r, float& g, float& b) {
+            r = (std::max)(y + co - cg, 0.0f);
+            g = (std::max)(y + cg,      0.0f);
+            b = (std::max)(y - co - cg, 0.0f);
+        };
+        auto invTonemapKaris = [](float r, float g, float b, float& outR, float& outG, float& outB) {
+            r = (r > 0.0f) ? r : 0.0f;
+            g = (g > 0.0f) ? g : 0.0f;
+            b = (b > 0.0f) ? b : 0.0f;
+            const float peak = (std::max)(r, (std::max)(g, b));
+            const float denom = (std::max)(1.0f - peak, 1.0f / 65504.0f);
+            outR = (std::min)(r / denom, 65024.0f);
+            outG = (std::min)(g / denom, 65024.0f);
+            outB = (std::min)(b / denom, 64512.0f);
+        };
+
+        // HDR value > 1.0 must round-trip without clipping to 1.0
+        float kr, kg, kb, y, co, cg, ur, ug, ub, fr, fg, fb;
+        tonemapKaris(12.5f, 3.25f, 0.75f, kr, kg, kb);
+        rgbToYCoCg(kr, kg, kb, y, co, cg);
+        yCoCgToRgb(y, co, cg, ur, ug, ub);
+        invTonemapKaris(ur, ug, ub, fr, fg, fb);
+        if (!std::isfinite(fr) || !std::isfinite(fg) || !std::isfinite(fb)) return 1225;
+        if (std::fabs(fr - 12.5f) > 1e-3f || std::fabs(fg - 3.25f) > 1e-3f || std::fabs(fb - 0.75f) > 1e-3f) return 1226;
+
+        // Extreme HDR / saturated compressed value must clamp below R11G11B10_FLOAT max with no NaN/Inf
+        invTonemapKaris(1.0f, 1.0f, 1.0f, fr, fg, fb);
+        if (!std::isfinite(fr) || !std::isfinite(fg) || !std::isfinite(fb)) return 1227;
+        if (fr > 65024.0f || fg > 65024.0f || fb > 64512.0f) return 1228;
+    }
+
+    // Status.json Flags bit 26 (InSRV), Flags2 (OnFoot), and GuiFocus (6..9) parsing + cockpit clamp limits
+    {
+        // Ship cockpit (neither OnFoot nor InSRV)
+        const auto ship = edpe::parseEliteStatusJsonFlags(
+            R"({"Flags":16777224,"Flags2":0,"GuiFocus":0})");
+        if (ship.mapGuiFocus || ship.onFoot || ship.inSrv ||
+            !ship.valid || !ship.inMainShip || ship.docked || ship.landed || ship.supercruise) return 1230;
+        const auto dockedShip = edpe::parseEliteStatusJsonFlags(
+            R"({"Flags":16777217,"Flags2":0,"GuiFocus":0})");
+        if (!dockedShip.valid || !dockedShip.inMainShip || !dockedShip.docked || dockedShip.supercruise) return 1236;
+        const auto scShip = edpe::parseEliteStatusJsonFlags(
+            R"({"Flags":16777232,"Flags2":0,"GuiFocus":0})");
+        if (!scShip.valid || !scShip.inMainShip || !scShip.supercruise || scShip.docked) return 1237;
+        if (edpe::computeCockpitClampMaxMeters(ship.onFoot, ship.inSrv) != 150.0f) return 1231;
+
+        // InSRV (Flags bit 26 = 67108864 = 0x04000000) -> caps near-field split to 3.5 m
+        const auto srv = edpe::parseEliteStatusJsonFlags(
+            R"({"Flags":67108864,"Flags2":0,"GuiFocus":0})");
+        if (srv.mapGuiFocus || srv.onFoot || !srv.inSrv) return 1232;
+        if (edpe::computeCockpitClampMaxMeters(srv.onFoot, srv.inSrv) != 3.5f) return 1233;
+
+        // OnFoot (Flags2 bit 0 = 1) -> disables cockpit clamping (0.0 m)
+        const auto foot = edpe::parseEliteStatusJsonFlags(
+            R"({"Flags":0,"Flags2":1,"GuiFocus":0})");
+        if (foot.mapGuiFocus || !foot.onFoot || foot.inSrv) return 1234;
+        if (edpe::computeCockpitClampMaxMeters(foot.onFoot, foot.inSrv) != 0.0f) return 1235;
+
+        // Map/FSS modes (GuiFocus 6..9)
+        for (int gf = 6; gf <= 9; ++gf) {
+            char json[96]{};
+            std::snprintf(json, sizeof(json), R"({"Flags":0,"Flags2":0,"GuiFocus":%d})", gf);
+            const auto mapState = edpe::parseEliteStatusJsonFlags(json);
+            if (!mapState.mapGuiFocus) return 1236;
+        }
+        const auto cockpitPanel = edpe::parseEliteStatusJsonFlags(
+            R"({"Flags":0,"Flags2":0,"GuiFocus":1})");
+        if (cockpitPanel.mapGuiFocus) return 1237;
+
+        // Seated flags (InMainShip / InSRV / InTaxi) must suppress stale Flags2 on-foot bits
+        const auto seatedShipStale = edpe::parseEliteStatusJsonFlags(
+            R"({"Flags":16777216,"Flags2":8192,"GuiFocus":0})");
+        if (seatedShipStale.onFoot || seatedShipStale.inSrv) return 1238;
+
+        const auto seatedTaxiStale = edpe::parseEliteStatusJsonFlags(
+            R"({"Flags":0,"Flags2":8194,"GuiFocus":0})");
+        if (seatedTaxiStale.onFoot) return 1239;
+    }
+
+    // 6-DOF cameraDepthMotion accuracy across individual & simultaneous translations and rotations
+    {
+        auto makeCam = [](float px, float py, float pz, float yaw, float pitch, float roll) {
+            const float cy = std::cos(yaw), sy = std::sin(yaw);
+            const float cp = std::cos(pitch), sp = std::sin(pitch);
+            const float cr = std::cos(roll), sr = std::sin(roll);
+            edpe::CameraProjection c{};
+            c.worldFromView[0] = cy * cr + sy * sp * sr;
+            c.worldFromView[1] = -cy * sr + sy * sp * cr;
+            c.worldFromView[2] = sy * cp;
+            c.worldFromView[3] = px;
+            c.worldFromView[4] = cp * sr;
+            c.worldFromView[5] = cp * cr;
+            c.worldFromView[6] = -sp;
+            c.worldFromView[7] = py;
+            c.worldFromView[8] = -sy * cr + cy * sp * sr;
+            c.worldFromView[9] = sy * sr + cy * sp * cr;
+            c.worldFromView[10] = cy * cp;
+            c.worldFromView[11] = pz;
+            c.scaleX = 1.2f;
+            c.scaleY = 1.6f;
+            c.depthB = 0.025f;
+            return c;
+        };
+        struct Case { float vx, vy, vz, yaw, pitch, roll; };
+        const Case cases[] = {
+            {0.16f, 0.0f,  0.0f,  0.0f,   0.0f,   0.0f},   // TranslateX
+            {0.0f,  0.12f, 0.0f,  0.0f,   0.0f,   0.0f},   // TranslateY
+            {0.0f,  0.0f,  0.22f, 0.0f,   0.0f,   0.0f},   // TranslateZ
+            {0.0f,  0.0f,  0.0f,  0.032f, 0.0f,   0.0f},   // RotateYaw
+            {0.0f,  0.0f,  0.0f,  0.0f,   0.025f, 0.0f},   // RotatePitch
+            {0.0f,  0.0f,  0.0f,  0.0f,   0.0f,   0.035f}, // RotateRoll
+            {0.12f, 0.06f, 0.15f, 0.024f, 0.015f, 0.020f}, // Combined6DOF
+        };
+        const auto prevCam = makeCam(0.0f, 0.0f, 0.0f, 0.0f, -0.10f, 0.0f);
+        const float wx = 1.25f, wy = -1.5f, wz = 8.0f;
+        // Project world point into prevCam
+        const auto projectPoint = [](const edpe::CameraProjection& c, float x, float y, float z,
+                                     float& outPx, float& outPy, float& outDepth) -> bool {
+            const float dx = x - c.worldFromView[3];
+            const float dy = y - c.worldFromView[7];
+            const float dz = z - c.worldFromView[11];
+            const float vx = c.worldFromView[0] * dx + c.worldFromView[4] * dy + c.worldFromView[8] * dz;
+            const float vy = c.worldFromView[1] * dx + c.worldFromView[5] * dy + c.worldFromView[9] * dz;
+            const float vz = c.worldFromView[2] * dx + c.worldFromView[6] * dy + c.worldFromView[10] * dz;
+            if (vz <= 0.1f) return false;
+            outPx = (c.scaleX * vx / vz + 1.0f) * 128.0f * 0.5f - 0.5f;
+            outPy = (1.0f - c.scaleY * vy / vz) * 96.0f * 0.5f - 0.5f;
+            outDepth = c.depthB / vz;
+            return true;
+        };
+        float prevPx = 0.0f, prevPy = 0.0f, prevDepth = 0.0f;
+        if (!projectPoint(prevCam, wx, wy, wz, prevPx, prevPy, prevDepth)) return 1240;
+        for (int ci = 0; ci < 7; ++ci) {
+            const auto& cs = cases[ci];
+            const auto nowCam = makeCam(cs.vx, cs.vy, cs.vz, cs.yaw, -0.10f + cs.pitch, cs.roll);
+            float curPx = 0.0f, curPy = 0.0f, curDepth = 0.0f;
+            if (!projectPoint(nowCam, wx, wy, wz, curPx, curPy, curDepth)) return 1241 + ci;
+            float mvX = 0.0f, mvY = 0.0f;
+            if (!edpe::cameraDepthMotion(nowCam, prevCam, 128u, 96u, curPx, curPy, curDepth, &mvX, &mvY)) {
+                return 1250 + ci;
+            }
+            if (std::fabs((curPx + mvX) - prevPx) > 1e-3f || std::fabs((curPy + mvY) - prevPy) > 1e-3f) {
+                return 1260 + ci;
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Stage 3: Per-frame phase consistency audit (checkRowPair & PhasePairAuditor)
     // -------------------------------------------------------------------------
@@ -817,6 +985,27 @@ int main() {
         std::memcpy(badPrologue + 16, &offFlags, sizeof(offFlags));
         std::memcpy(badPrologue + 32, &offBound, sizeof(offBound));
         if (edpe::cobra_camera::verifyRefreshFunctionBytes(badPrologue, sizeof(badPrologue))) return 152;
+
+        // Exact .pdata RUNTIME_FUNCTION entry checks
+        size_t funcBytes = 0;
+        constexpr uintptr_t kFakeBase = 0x140000000ull;
+        if (!edpe::cobra_camera::isExactFunctionEntry(
+                kFakeBase + 0x05921F0u, kFakeBase, 0x05921F0u, 0x0592490u, &funcBytes) ||
+            funcBytes != 0x2A0u) {
+            return 153;
+        }
+        if (edpe::cobra_camera::isExactFunctionEntry(
+                kFakeBase + 0x0592200u, kFakeBase, 0x05921F0u, 0x0592490u, &funcBytes)) {
+            return 154;
+        }
+        if (edpe::cobra_camera::isExactFunctionEntry(
+                kFakeBase + 0x05921F0u, kFakeBase, 0x05921F0u, 0x05921F0u, &funcBytes)) {
+            return 155;
+        }
+        if (edpe::cobra_camera::isExactFunctionEntry(
+                kFakeBase + 0x05921F0u, kFakeBase, 0x0592490u, 0x05921F0u, &funcBytes)) {
+            return 156;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -889,6 +1078,109 @@ int main() {
             edpe::hasLargeEliteTransposeTranslation(smallSceneDot16) ||
             edpe::hasLargeEliteTransposeTranslation(nullptr)) return 156;
     }
+
+    // -------------------------------------------------------------------------
+    // Issue #30: ADS rifle & hands viewmodel vs world camera with skybox-space
+    // cb1[35..38] (words 140..155) and local-to-skybox cb1[64..66] (words 256..267)
+    // Captured from EDO2.rdc EIDs 8526..8622 (ADS rifle/hands) and EID 8635 (world).
+    // -------------------------------------------------------------------------
+    {
+        std::array<float, 1344> edo2Cb1{};
+        // cb1[35..38] (words 140..155) in skybox space (1/world_scaleX, 1/world_scaleY, 1/world_depthB):
+        const float world140[16]{
+             0.585254f,  0.517105f, 0.128764f, 0.0f,
+            -0.291366f,  0.285239f, 0.178810f, 0.0f,
+             0.0f,       0.0f,      0.0f,     40.0f,
+             0.158155f, -0.403417f, 0.901245f, 0.0f};
+        std::memcpy(&edo2Cb1[140], world140, sizeof(world140));
+
+        // cb1[58..60] (words 232..243): shifted axis block [0,1,0,0; 0,0,1,0; 0,0,0,1] present in EDO2.rdc;
+        // words[243] == 1.0f so any regression reading offset 232 fails isValidEliteSkyboxRotation12.
+        const float block232[12]{
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f};
+        std::memcpy(&edo2Cb1[232], block232, sizeof(block232));
+
+        // cb1[64..66] (words 256..267): local-to-skybox basis rotation R_64, followed by cb1[67]=(0,0,0,1)
+        const float skybox256[12]{
+            -0.987473f, -0.112762f, -0.110369f, 0.0f,
+             0.056711f, -0.906380f,  0.418640f, 0.0f,
+            -0.147243f,  0.407136f,  0.901421f, 0.0f};
+        std::memcpy(&edo2Cb1[256], skybox256, sizeof(skybox256));
+        edo2Cb1[271] = 1.0f;
+        if (edpe::isValidEliteSkyboxRotation12(&edo2Cb1[232])) return 163;
+        if (!edpe::isValidEliteSkyboxRotation12(&edo2Cb1[256])) return 164;
+
+        // cam932 (words 932..943): planetary horizon basis + eye pos in EDO2.rdc
+        const float cam932[12]{
+            0.075821f,  0.534115f,  0.842005f, -168.080521f,
+            0.856850f, -0.466772f,  0.218934f,  357.418030f,
+            0.509960f,  0.704872f, -0.493048f,  333.031158f};
+        std::memcpy(&edo2Cb1[932], cam932, sizeof(cam932));
+        // cb1[241].xyz (words 964..966): live eye position matching cam932
+        edo2Cb1[964] = -168.080505f;
+        edo2Cb1[965] =  357.418030f;
+        edo2Cb1[966] =  333.031158f;
+        // cb1[275].xyz (words 1100..1102): vertex-shader render origin
+        edo2Cb1[1100] = -0.302622f;
+        edo2Cb1[1101] =  0.264623f;
+        edo2Cb1[1102] = -0.398612f;
+        // cb1[277..279] (words 1108..1119): local render-space view rotation rows R_277
+        const float rot277[12]{
+            -0.821768f, -0.482109f, 0.303756f, 0.0f,
+             0.529653f, -0.449661f, 0.719217f, 0.0f,
+            -0.210153f,  0.751915f, 0.624868f, 0.0f};
+        std::memcpy(&edo2Cb1[1108], rot277, sizeof(rot277));
+
+        auto setProj1080 = [&](float sx, float sy, float db) {
+            for (size_t row = 0; row < 3; ++row) {
+                edo2Cb1[1080 + row * 4 + 0] = rot277[0 * 4 + row] * sx;
+                edo2Cb1[1080 + row * 4 + 1] = rot277[1 * 4 + row] * sy;
+                edo2Cb1[1080 + row * 4 + 2] = 0.0f;
+                edo2Cb1[1080 + row * 4 + 3] = rot277[2 * 4 + row];
+            }
+            edo2Cb1[1080 + 12] = 0.0f;
+            edo2Cb1[1080 + 13] = 0.0f;
+            edo2Cb1[1080 + 14] = db;
+            edo2Cb1[1080 + 15] = 0.0f;
+        };
+
+        // 1) Main world G-buffer draw (EID 8635): scaleX=1.263396, scaleY=2.246037, depthB=0.025
+        setProj1080(1.263396f, 2.246037f, 0.025f);
+        edpe::CameraProjection worldCam{};
+        if (!edpe::parseEliteCamera(edo2Cb1.data(), edo2Cb1.size(), &worldCam)) return 157;
+        if (!edpe::matchesEliteWorldProjectionScales(edo2Cb1.data(), edo2Cb1.size(), worldCam)) return 158;
+        if (edpe::isEliteSubpassVersusWorldCb1(edo2Cb1.data(), edo2Cb1.size(), worldCam)) return 159;
+
+        // 2) ADS rifle & hands G-buffer draws (EIDs 8526..8622): same depthB=0.025 as world,
+        //    narrower viewmodel FOV scaleX=3.190097, scaleY=5.671283.
+        setProj1080(3.190097f, 5.671283f, 0.025f);
+        edpe::CameraProjection adsRifleCam{};
+        if (!edpe::parseEliteCamera(edo2Cb1.data(), edo2Cb1.size(), &adsRifleCam)) return 160;
+        if (edpe::matchesEliteWorldProjectionScales(edo2Cb1.data(), edo2Cb1.size(), adsRifleCam)) return 161;
+        if (!edpe::isEliteSubpassVersusWorldCb1(edo2Cb1.data(), edo2Cb1.size(), adsRifleCam)) return 162;
+    }
+
+    // Native TAA phase floor (minPhaseFloor = 16): ensures >= 16 phases at 1.0x while scaling upward for SR.
+    if (edpe::computeEffectiveJitterPhaseCount(0, 2560, 1440, 2560, 1440, 16u) != 16u) return 165;
+    if (edpe::computeEffectiveJitterPhaseCount(8, 2560, 1440, 2560, 1440, 16u) != 16u) return 166;
+    if (edpe::computeEffectiveJitterPhaseCount(16, 2560, 1440, 2560, 1440, 16u) != 16u) return 167;
+    if (edpe::computeEffectiveJitterPhaseCount(32, 2560, 1440, 2560, 1440, 16u) != 32u) return 168;
+    if (edpe::computeEffectiveJitterPhaseCount(128, 2560, 1440, 2560, 1440, 16u) != 64u) return 169;
+    if (edpe::computeEffectiveJitterPhaseCount(8, 1707, 960, 2560, 1440, 16u) != 18u) return 170;
+    if (edpe::computeEffectiveJitterPhaseCount(8, 1280, 720, 2560, 1440, 16u) != 32u) return 171;
+    if (edpe::computeEffectiveJitterPhaseCount(8, 1280, 720, 3840, 2160, 16u) != 72u) return 172;
+
+    // Issue #30: Deferred CB0 viewport jitter must apply only to full-resolution viewports.
+    if (!edpe::shouldApplyDeferredViewportJitter(2560.0f, 1080.0f, 2560u, 1080u)) return 173;
+    if (!edpe::shouldApplyDeferredViewportJitter(2559.5f, 1080.5f, 2560u, 1080u)) return 174;
+    if (edpe::shouldApplyDeferredViewportJitter(320.0f, 135.0f, 2560u, 1080u)) return 175;
+    if (edpe::shouldApplyDeferredViewportJitter(640.0f, 270.0f, 2560u, 1080u)) return 176;
+    if (edpe::shouldApplyDeferredViewportJitter(1280.0f, 540.0f, 2560u, 1080u)) return 177;
+    if (edpe::shouldApplyDeferredViewportJitter(32.0f, 32.0f, 2560u, 1080u)) return 178;
+    if (edpe::shouldApplyDeferredViewportJitter(2560.0f, 1080.0f, 0u, 1080u)) return 179;
+    if (edpe::shouldApplyDeferredViewportJitter(std::numeric_limits<float>::quiet_NaN(), 1080.0f, 2560u, 1080u)) return 180;
 
     return 0; // All temporal math tests passed
 }

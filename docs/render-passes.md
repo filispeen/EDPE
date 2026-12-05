@@ -1,307 +1,153 @@
 # EDPE Render Passes & Pipeline Architecture
 
-Date: 2026-10-19. Target: Elite Dangerous Odyssey (2D Direct3D 11); build `2026.09.03.332841`.
+**Updated:** 2026-11-28 (original census: 2026-10-19)  
+**Target:** Elite Dangerous Odyssey (2D Direct3D 11 + D3D11↔D3D12 Interop)  
+**Status:** `VERIFIED` (Audited directly against `src/` on branch `feat/TAAv2`).
 
-This document provides a comprehensive reference of all render passes in EDPE: how Cobra engine render passes are observed and intercepted, and how EDPE custom temporal passes are constructed, isolated, and executed.
+This document provides the complete reference of all render and compute passes in EDPE: how Cobra engine passes are observed and intercepted, and how EDPE's temporal reconstruction, native UI, Frame Generation, and diagnostic passes execute.
 
 ---
 
 ## 1. High-Level Frame Lifecycle & Pass Execution Order
 
-The execution flow per frame consists of two major operational phases:
-1. **Engine Pass Interception (Hooks on `ID3D11DeviceContext`)**: Observes constant buffer uploads, G-buffer binding, deferred lighting, and HUD draws in real-time as Cobra renders the frame.
-2. **EDPE Reconstruction Pipeline (Inside `IDXGISwapChain::Present`)**: Executes motion vector generation, temporal upscaling/antialiasing, native UI composition, debug views, and Dear ImGui rendering right before presenting to the display.
+Each frame executes across two major stages:
+1. **Engine Pass Interception (`ID3D11DeviceContext` / `ID3D11Device` Hooks):** Observes constant-buffer uploads (`CbMapBounce` + camera extraction + Halton jitter), sampler creation/binding (`SamplerBiasManager`), G-buffer binding, deferred lighting, viewmodel/celestial/station draws (`WeaponMotionTracker`, `CelestialMotionTracker`, `StationMotionTracker`), loading-screen hologram replacement (`LoadingMeshReplacer`), and live native-resolution HUD draws (`UiLayer`).
+2. **EDPE Reconstruction & Presentation Pipeline (Inside `observedPresent`):** Executes compute motion vectors + optional residual optical flow, temporal reconstruction (NVIDIA DLSS/DLAA, AMD FSR 3.1.2, or Native D3D11 TAAv2), post-upscale sharpening, native 3-layer UI composition, optional debug views (`F8`/`F9`), optional D3D11↔D3D12 Frame Generation (`AMD FSR FG` / `NVIDIA DLSS-G`), Dear ImGui (`F5`/`F7`), `Present`, and asynchronous post-`Present` frame pacing (`FrameLimiter`).
 
 ```mermaid
 flowchart TD
-    subgraph CobraEngine["Phase 1: Cobra Engine Rendering (Intercepted via Context Hooks)"]
-        CBMap["Constant Buffer Map/Unmap<br/>(Dynamic 5376-byte camera buffer)"]
-        JitterInject["EDPE: Camera Extraction &<br/>Projection Jitter Injection"]
-        GBuffer["4-MRT G-Buffer Pass<br/>(Albedo, Normals, Material, Emissive)"]
-        EarlyColor["EDPE: Early HDR RTV3 Capture<br/>(Diagnostic emissive snapshot at RTV3 exit)"]
-        Lighting["Deferred Lighting & Post-Processing<br/>(Single RTV0 HDR Color)"]
-        PreHudColor["EDPE: Pre-HUD Scene Color Latch<br/>(HDR R11G11B10F / LDR scene target)"]
-        HudDraws["Cockpit HUD & Glass Drawing<br/>(Diagnostic shader hash probe when armed)"]
-        GlassReplay["EDPE: Cockpit Glass Draw Replay<br/>(Diagnostic replay onto clean target)"]
+    subgraph CobraEngine["Phase 1: Cobra Engine Rendering (Intercepted via D3D11 Hooks)"]
+        CBMap["CB0 Map/Unmap (5376B & 192/208B)<br/>CbMapBounce + Camera Latch + Halton Jitter<br/>(or Upstream CobraCameraInject)"]
+        Samplers["PSSetSamplers<br/>SamplerBiasManager (MipLODBias + 16x Aniso)"]
+        GBuffer["4-MRT G-Buffer + Reversed-Z DSV #2<br/>+ WeaponMotionTracker (SO 0x10)<br/>+ Celestial / Station Trackers"]
+        Lighting["Deferred Lighting -> Clean Pre-HUD HDR (R11G11B10F)"]
+        HudRedirect["Live Cockpit HUD & Menu Redirection<br/>UiLayer (HDR / LDR / Multiply) + Tonemap Re-issue<br/>+ Visor Delta + Holo Remap + Supercruise Bars"]
     end
 
-    subgraph EdpePresent["Phase 2: EDPE Presentation Pipeline (Inside observedPresent)"]
-        MotionGen["Pass 1: Camera-Depth Motion Vectors<br/>(edpe::MotionPass -> R16G16F)"]
-        UpscaleEval["Pass 2: Temporal Reconstruction<br/>(DLSS / FSR 3.1 / TAA)"]
-        UiComposite["Pass 3: Native UI Composition<br/>(edpe::UiCompositePass)"]
-        JitterDebug["Pass 4: Fullscreen Jitter Debug View<br/>(edpe::JitterDebugPass, optional)"]
-        ImGuiOverlay["Pass 5: Performance HUD & ImGui Overlay<br/>(PerfTracker + Dear ImGui)"]
-        DxgiPresent["Original IDXGISwapChain::Present"]
+    subgraph EdpePresent["Phase 2: EDPE Reconstruction & Presentation (Inside observedPresent)"]
+        MotionGen["Pass 1: Compute MotionPass<br/>OutMotion (R16G16F), OutDepth (R32F),<br/>OutClass (R8_UINT), OutReactive (R8_UNORM)"]
+        RFlow["Pass 1b: ResidualFlowPass (Optional)<br/>5-Pass Sparse Coarse-to-Fine Optical Flow"]
+        UpscaleEval["Pass 2: Temporal Reconstruction<br/>DLSS / FSR 3.1.2 / TAAv2 (5-Pass Compute)"]
+        Sharpen["Pass 2b: SharpenPass (Optional)<br/>Post-Upscale HDR/LDR Sharpening"]
+        UiComp["Pass 3: Native UI Composition<br/>UiLayer::composite / UiCompositePass"]
+        DebugViews["Pass 4: Optional Debug Views (DEV=1)<br/>JitterDebugPass / HudDebugPass / MotionClassDebugPass"]
+        FG["Pass 5: Optional Frame Generation (Phases 13-15)<br/>FgUiPackPass -> D3D11D3D12Bridge -> AMD FSR FG / NVIDIA DLSS-G<br/>-> D3D12ProxyPresenter"]
+        ImGui["Pass 6: Dear ImGui (F5) & Perf HUD (F7)"]
+        Present["IDXGISwapChain::Present"]
+        Limiter["Post-Present: FrameLimiter (Async CPU FPS Cap)"]
     end
 
-    CBMap --> JitterInject
-    JitterInject --> GBuffer
-    GBuffer --> EarlyColor
-    EarlyColor --> Lighting
-    Lighting --> PreHudColor
-    PreHudColor --> HudDraws
-    HudDraws --> GlassReplay
-    GlassReplay --> EdpePresent
-
-    EdpePresent --> MotionGen
-    MotionGen --> UpscaleEval
-    UpscaleEval --> UiComposite
-    UiComposite --> JitterDebug
-    JitterDebug --> ImGuiOverlay
-    ImGuiOverlay --> DxgiPresent
+    CBMap --> Samplers --> GBuffer --> Lighting --> HudRedirect --> MotionGen
+    MotionGen --> RFlow --> UpscaleEval --> Sharpen --> UiComp --> DebugViews --> FG --> ImGui --> Present --> Limiter
 ```
 
 ---
 
 ## 2. Engine Passes Observed & Intercepted by EDPE
 
-### Pass 0: Dynamic Camera Constant Buffer Upload & Jitter Injection
-- **Hook mechanism**: [`patchSlot`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L3262-L3270) replaces `ID3D11DeviceContext::Map` ([slot 14](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L38)) and `Unmap` ([slot 15](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L39)).
-- **Trigger point**: Elite maps the main per-view camera constant buffer (`ByteWidth == 5376`, `D3D11_USAGE_DYNAMIC`, `D3D11_BIND_CONSTANT_BUFFER`).
-- **Code locations**:
-  - Buffer detection: [`observedMap`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L996-L1037)
-  - Camera extraction & validation: [`observedUnmap`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L1039-L1101)
-  - Jitter injection: [`observedUnmap`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L1104-L1152)
-- **Data processed**:
-  - Authoritative camera matrices parsed via [`parseEliteCamera`](file:///F:/Code/%D0%A1++/EDPE/src/elite_camera.h#L12-L41) from words `932..943` (view/world) and `1080..1095` (projection).
-  - Planar cockpit reflections and auxiliary probes rejected via [`isReflectionOrAuxiliaryCamera`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L179-L212) and aspect ratio verification [`isSceneCameraAspect`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L157-L162).
-  - Subpixel Halton (2,3) projection jitter injected into words `1080..1095` using [`jitterEliteProjectionBlock`](file:///F:/Code/%D0%A1++/EDPE/src/temporal_math.h#L117-L135) (after verifying `depthB = words[1094] \in (0, 1]` and near-zero `words[1092, 1093, 1095]`) before unmapping, shifting subpixel vertex sampling without CPU overhead.
+### Pass 0: Dynamic Camera Constant Buffer Upload, Bounce Pool & Jitter Injection
+- **Modules:** [`src/context_census.cpp`](../src/context_census.cpp), [`src/elite_camera.h`](../src/elite_camera.h), [`src/temporal_math.h`](../src/temporal_math.h), [`src/cb_map_bounce.h`](../src/cb_map_bounce.h), [`src/cobra_camera_inject.h`](../src/cobra_camera_inject.h).
+- **Hook mechanism:** `VTableHook` / `CodeHook` replaces `ID3D11DeviceContext::Map` (slot 14) and `Unmap` (slot 15), or optionally uses upstream Cobra RVA hooks (`[Jitter] Mode=auto|upstream|d3d11`).
+- **Adaptive Bounce Pool (`CbMapBounce`):** Redirects eligible `Map(WRITE_DISCARD)` buffers (`192 B`, `208 B`, `272..4096 B`, `5376 B`) through an 8-slot 64-byte-aligned cached RAM pool on Wine/DXVK or slow WC BAR drivers before flushing sequentially to the real pointer on `Unmap`.
+- **Camera Extraction & Jitter:**
+  - Parses 5376-byte `CB0` via `parseEliteCamera` / `parseEliteCameraWithCb1Fallback` (handling planetary-surface `cb1[277..279]` rotation splits and `cb1[35..38]` ADS viewmodel vs world disambiguation).
+  - Rejects planar cockpit reflections, `512×512` radar sub-renders, and spinning settlement beacons via `isReflectionOrAuxiliaryCamera` and `isMainCameraGeometryValid`.
+  - Injects Halton `(2,3)` subpixel jitter into `cb1[270..273]` (`words[1080..1095]`) and 192/208-byte `cb0[4..7]` (using `DeferredCb0ViewportJitterScope` when `hasLargeEliteTransposeTranslation` detects Galaxy Map float32 cancellation).
 
-### Pass 1: Main Scene 4-MRT Geometry Pass (G-Buffer)
-- **Hook mechanism**: [`patchSlot`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L3246-L3247) replaces `ID3D11DeviceContext::OMSetRenderTargets` ([slot 33](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L42)).
-- **Trigger point**: Cobra binds 4 simultaneous render targets alongside the primary depth-stencil buffer.
-- **Code locations**:
-  - Filter & format recognition: [`observedOMSetRenderTargets`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2841-L2850)
-  - Depth verification: [`isMainSceneMrtDepth`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2740-L2755)
-  - Target latching: [`observedOMSetRenderTargets`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2871-L2897)
-- **Render target layout**:
-  - **RTV0**: `DXGI_FORMAT_R10G10B10A2_UNORM` (Albedo / base color / specular)
-  - **RTV1**: `DXGI_FORMAT_R8G8B8A8_UNORM` (World-space normals)
-  - **RTV2**: `DXGI_FORMAT_R8G8B8A8_UNORM` (Material parameters: roughness, metalness)
-  - **RTV3**: `DXGI_FORMAT_R11G11B10_FLOAT` (HDR Emissive / illumination accumulation)
-  - **DSV**: `DXGI_FORMAT_R32G8X24_TYPELESS` / `D32_FLOAT_S8X24_UINT` (Primary scene depth, reversed-Z convention: near=1.0, far=0.0)
-- **EDPE action**: Latches `scene_depth_source` ([line 2872](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2872)) and `motion_color_source = targets[3]` ([line 2893](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2893)), sets `s_inside_main_scene = true` ([line 2882](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2882)).
+### Pass 0b: Sampler Mip LOD Bias & Anisotropy (`SamplerBiasManager`)
+- **Modules:** [`src/sampler_bias_manager.h`](../src/sampler_bias_manager.h), [`src/sampler_bias_manager.cpp`](../src/sampler_bias_manager.cpp), [`src/d3d11_proxy.cpp`](../src/d3d11_proxy.cpp).
+- **Operation:** Registers eligible linear/anisotropic samplers at `CreateSamplerState` (up to 512) and remaps them lock-free in `PSSetSamplers` to apply `log2(renderWidth / outputWidth) + MipLodBiasOffset` (clamped `>= -0.25` for native 1.0× TAA) and optional 16× anisotropy (`[TAA] ForceAniso16x=1`).
 
-### Pass 2: Emissive Pass Unbind & Diagnostic Early HDR Capture
-- **Trigger point**: Cobra finishes the 4-MRT geometry pass and unbinds RTV3 while diagnostic `motion_pair_active` capture is armed.
-- **Code locations**:
-  - Exit detection: [`observedOMSetRenderTargets`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2779-L2790)
-  - Texture capture: [`captureEarlyMotionColor`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L1845-L1888)
-- **Render target**: RTV3 (`DXGI_FORMAT_R11G11B10_FLOAT`).
-- **EDPE action**: When `motion_pair_active` is active, copies RTV3 to `motion_early_color_view` at first exit for ImGui snapshot inspection (`ContextCensusTakeMotionEarlyColorSnapshot`). In-game verification confirmed this target contains isolated emissive elements (lamps, cockpit glowing indicators, thruster glow, laser fire) with non-emissive background at zero, making it a candidate for `TemporalFrameInputs::reactiveMask` (note: [`tryTemporalUpscale`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2432-L2454) currently leaves `inputs.reactiveMask` as `nullptr`, though the backend evaluators support forwarding it).
+### Pass 1: Main Scene 4-MRT Geometry Pass (G-Buffer) & Object Motion Trackers
+- **Trigger:** `OMSetRenderTargets` binds 4 simultaneous RTVs + reversed-Z depth `DSV #2`:
+  - **RTV0:** `R10G10B10A2_UNORM` (Albedo / specular)
+  - **RTV1:** `R8G8B8A8_UNORM` (World normals)
+  - **RTV2:** `R8G8B8A8_UNORM` (Roughness / metalness)
+  - **RTV3:** `R11G11B10_FLOAT` (HDR Emissive / illumination — also fed to `MotionPass` for reactive mask generation)
+  - **DSV #2:** `R32G8X24_TYPELESS` / `D32_FLOAT_S8X24_UINT` (Reversed-Z: near `1.0`, far `0.0`, $B = 0.025$)
+- **Companion Dynamic Object Trackers (see [`motion-pipeline-architecture.md`](motion-pipeline-architecture.md)):**
+  - `WeaponMotionTracker` (`src/weapon_motion.cpp`): D3D11 Stream-Output capture of stencil `0x10` opaque first-person weapon/tool draws (24 MiB double-buffered SO pool).
+  - `CelestialMotionTracker` (`src/celestial_motion.cpp`): Supercruise planet body tracking (`Status.json` bit 4 gate, VS `0x72BDD292154158AD`).
+  - `StationMotionTracker` (`src/station_motion.cpp`): Rigid-body cluster solver over Cobra's 336-byte `t33` instance pool for rotating starports.
+  - `LoadingMeshReplacer` (`src/loading_mesh.cpp`): Optional skinned-mesh replacement for the `indexCount = 231870` loading hologram (`[LoadingScreen]`).
 
-### Pass 3: Deferred Lighting & Pre-HUD HDR Scene Color Pass
-- **Trigger point**: Cobra transitions from 4-MRT to 1-RTV binding for deferred lighting and tone mapping.
-- **Code locations**:
-  - Transition detection: [`observedOMSetRenderTargets`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2791-L2795)
-  - HDR color latching: [`observedOMSetRenderTargets`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2932-L2959)
-  - LDR target latching: [`observedOMSetRenderTargets`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2802-L2830)
-- **Render targets**: Single RTV0 (`DXGI_FORMAT_R11G11B10_FLOAT` for HDR scene target, or `DXGI_FORMAT_R8G8B8A8_UNORM` / `R10G10B10A2_UNORM` for LDR scene target).
-- **EDPE action**: Stores `scene_hdr_color_source` ([line 2954](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2954)) or `scene_ldr_source` ([line 2822](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2822)). This provides the clean, jittered 3D scene color buffer consumed by [`tryTemporalUpscale`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2214-L2228) prior to cockpit HUD composition.
+### Pass 2: Deferred Lighting & Pre-HUD Clean Scene Color
+- Cobra transitions from 4-MRT to single `RTV0` (`R11G11B10_FLOAT` HDR or `R8G8B8A8_UNORM` LDR) for clustered deferred lighting, post-processing, and tonemapping.
+- Built-in FXAA/MLAA/SMAA post-process passes are blocked while EDPE temporal reconstruction is active.
+- EDPE latches the clean pre-HUD scene color (`s_clean_hdr_scene_texture` / `scene_ldr_source`) and applies `copyWithSubNativeEdgeClamp` on sub-native inputs.
 
-### Pass 4: Cockpit HUD Draw Interception, Additive Mask Generation & Canopy Glass Replay
-- **Hook mechanism**: [`beginHudDrawProbe`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp) hooks `DrawIndexed` (slot 12), `Draw` (slot 13), `DrawIndexedInstanced` (slot 20), `DrawInstanced` (slot 21), storing original pointers in `original_draw_*`.
-- **Trigger point**: Armed per-frame while reconstruction is active (`edpe::UpscalerManager::instance().isReconstructionActive()`) as well as during one-shot `motion_pair_active` diagnostic captures. Hooks remain installed across frames during active reconstruction without vtable thrashing, and are disarmed via `endHudDrawProbe` when reconstruction stands down.
-- **Hot-path overhead**: Gated per draw by `motion_color_bound` (only true during HDR target rendering), adding a single CPU branch for non-HUD draws.
-- **Code locations**:
-  - Draw hook dispatches: `observedDraw*`
-  - Shader hash identification: `observeHudDraw`
-  - HUD mask replay: `replayHudDraw`
-  - Canopy glass replay: `replayGlassDraw`
-- **Shaders matched**:
-  - Cockpit Holographic HUD pairs (verified against `gameplay.rdc` Pass 35 / 50, 30 draws):
-    - `VS=0x81216C77F90DEDD6`, `PS=0xAB82734FE19EFB9D`: Text, icons, gauges (12 draws)
-    - `VS=0x2CECEC3065EF0D4A`, `PS=0xA4D03619D631B186`: Holographic panels, center radar (16 draws)
-    - `VS=0x5559BD94B6852E83`, `PS=0xEA02FAC2BD6C643C`: Target ship 3D hologram (1 draw)
-    - `VS=0x5559BD94B6852E83`, `PS=0xE95634B0F61D218F`: Player ship 3D hologram (1 draw)
-    - EDVR legacy pairs: `0xB7790CBFC6554097 / 0x8DEF46452FA459F5`, `0x81216C77F90DEDD6 / 0xA2965EC2931A39C8`, `0xE508648660A352B2 / 0x63ABD86359B57D01`
-  - Canopy glass shader pairs:
-    - `VS=0xF512712C40D93C12`, `PS=0x4A71EB0D34E9F2EF`
-    - `VS=0x8C091FFD08644E02`, `PS=0x70F56E2EB7032E1A`
-- **EDPE action**:
-  - Replays every matched cockpit HUD draw into `s_hud_mask_rtv` (`R11G11B10_FLOAT`, render resolution) using the game's bound HUD shaders and an alpha/additive blend filter that skips subtractive/min-op dark backing quads.
-  - Clears the HUD mask once per frame on entry to RTV0 lighting/HUD.
-  - Passes the resulting `s_hud_mask_srv` into `UiCompositePass::composite` (`t3`) so cockpit holographic HUD draws are composed crisply from game backbuffer pixels rather than blurred/ghosted through DLSS/FSR.
+### Pass 3: Live Native-Resolution Cockpit HUD & Menu Redirection (`UiLayer`)
+- **Modules:** [`src/ui_layer.h`](../src/ui_layer.h), [`src/ui_layer.cpp`](../src/ui_layer.cpp), [`src/shaders/ui_layer_composite_cs.hlsl`](../src/shaders/ui_layer_composite_cs.hlsl).
+- Intercepts matched Pass 35 cockpit holographic HUD draws and redirects them at **native output resolution** (with subpixel projection unjittering) into three offscreen layers: `hdrLayerTex_` (`R16G16B16A16_FLOAT`), `ldrLayerTex_` (`R8G8B8A8_UNORM`), and `multLayerTex_` (`R8G8B8A8_UNORM`).
+- Excludes frosted blurred-scene HUD backdrops (`0xA4D03619D631B186` / `0x0146ABCC53240479`, Issue #34) and pre-sky planetary rings (Issue #11) from `hdrLayerTex_`.
+- Supports **Tonemap Re-issue** (`E = T(H)` + `blackFloorCs_`), **3D Hologram `cb13` remap** (`beginHoloRemap`), **Supercruise Bars Geometry Shader** (`beginSupercruiseBars`), and **On-foot Helmet Visor Delta** (`EID 18188`).
 
 ---
 
-## 3. Custom EDPE Render Passes (Executed During Present)
+## 3. Custom EDPE Render & Compute Passes (Executed During `Present`)
 
-All EDPE rendering passes run in sequence inside [`observedPresent`](file:///F:/Code/%D0%A1++/EDPE/src/dxgi_observer.cpp#L179-L192) between the completion of game rendering and the swapchain `Present` call:
+Executed in sequence inside [`observedPresent`](../src/dxgi_observer.cpp):
 
-```cpp
-// src/dxgi_observer.cpp:183-189
-edpe::PerfTracker::instance().onPresentStart(swap_chain);
-ContextCensusOnPresent(swap_chain, frame, flags);
-UiOnPresent(swap_chain, flags);
-ContextCensusAfterOverlay(swap_chain, flags);
-const auto original = reinterpret_cast<PresentFn>(tableOf(swap_chain)->original[kPresent]);
-const HRESULT result = original(swap_chain, sync_interval, flags);
-ContextCensusAfterPresent(swap_chain, flags);
-edpe::PerfTracker::instance().onPresentEnd();
-```
+### Pass 1: Compute Motion Vector Generation (`edpe::MotionPass`)
+- **Modules:** [`src/motion_pass.h`](../src/motion_pass.h), [`src/motion_pass.cpp`](../src/motion_pass.cpp), [`src/motion_shader.h`](../src/motion_shader.h).
+- **Dispatch:** `[numthreads(8, 8, 1)]` compute shader (+ `[16, 16, 1]` `cs_cockpit_tiles` pre-pass) isolated via `ID3DDeviceContextState`.
+- **Outputs:** `OutMotion` (`R16G16_FLOAT`, `prev - cur` render pixels), `OutDepth` (`R32_FLOAT`, canonical world-near reversed-Z), `OutClass` (`R8_UINT`, 8 `MotionPixelClass` categories), and `OutReactive` (`R8_UNORM`, disocclusion + emissive RTV3 reactive mask).
 
-### Pass 1: Camera-Depth Motion Vector Generation Pass
-- **Class**: [`edpe::MotionPass`](file:///F:/Code/%D0%A1++/EDPE/src/motion_pass.h#L11-L36)
-- **Invocation**: [`tryTemporalUpscale`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2354-L2356)
-- **Implementation**: [`MotionPass::render`](file:///F:/Code/%D0%A1++/EDPE/src/motion_pass.cpp#L48-L71), [`MotionPass::renderInternal`](file:///F:/Code/%D0%A1++/EDPE/src/motion_pass.cpp#L91-L160)
-- **Pipeline isolation**: Uses `ID3DDeviceContextState` ([line 141](file:///F:/Code/%D0%A1++/EDPE/src/motion_pass.cpp#L141)) via `context_->SwapDeviceContextState(state_.Get(), &prior)` to isolate state changes from game state.
-- **Topology & Geometry**: Full-screen triangle (`D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST`, 3 vertices, generated via vertex ID, null input layout).
-- **Shaders**:
-  - Vertex Shader: `vs` (`vs_5_0`) compiled from [`kMotionShader`](file:///F:/Code/%D0%A1++/EDPE/src/motion_shader.h).
-  - Pixel Shader: `ps` (`ps_5_0`) or `ps_gpu` compiled from [`kMotionShader`](file:///F:/Code/%D0%A1++/EDPE/src/motion_shader.h).
-- **Resources bound**:
-  - **SRV 0**: `motion_depth_view` (`DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS`).
-  - **CB 0**: 32 floats (current and previous `worldFromView` matrices, projection scales `scaleX`/`scaleY`, depth parameter `depthB`, target dimensions).
-  - **RTV**: `output_rtv_` (`DXGI_FORMAT_R16G16_FLOAT`, render-resolution dimensions `width_ × height_`).
-- **Mathematical operation**: Unprojects current screen NDC $(x, y, z)$ to camera space using $Z = B / z_{raw}$, transforms to world space using `worldFromViewNow`, then reprojects to previous camera and clip space using `previousViewFromWorld` and previous projection scales. Outputs pixel-space velocity $(u, v) = \text{pos}_{prev} - \text{pos}_{curr}$.
-- **Fallback / Zero motion**: If motion vectors are disabled (`s_zero_motion_vectors`), executes [`MotionPass::clear`](file:///F:/Code/%D0%A1++/EDPE/src/motion_pass.cpp#L163-L167) to clear target to $(0, 0)$.
+### Pass 1b: Sparse Coarse-to-Fine Residual Optical Flow (`edpe::ResidualFlowPass`, Optional)
+- **Modules:** [`src/residual_flow_pass.h`](../src/residual_flow_pass.h), [`src/residual_flow_pass.cpp`](../src/residual_flow_pass.cpp), [`src/residual_flow_shader.h`](../src/residual_flow_shader.h).
+- **Gating:** Opt-in via `[Motion] ResidualFlow=1` (default `0`). Runs 5 compute passes (`pyr0`, `pyr1`, `coarse`, `refine`, `apply`) on Modded TAA and AMD FSR to refine confidence-gated moving unvectored world objects while protecting `Sky`, `CockpitStatic`, `Weapon`, `Celestial`, `OffscreenFG`, and `Reset` classes (bypassed on NVIDIA DLSS and classic TAA).
 
-### Pass 2: Vendor Temporal Reconstruction / Upscaling Pass
-- **Coordinator**: [`edpe::UpscalerManager::evaluate`](file:///F:/Code/%D0%A1++/EDPE/src/upscaler_backend.cpp#L695-L796)
-- **Invocation**: [`tryTemporalUpscale`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2526)
-- **Input structure**: [`TemporalFrameInputs`](file:///F:/Code/%D0%A1++/EDPE/src/temporal_inputs.h#L110-L185):
-  - `color`: Clean scene color copied to persistent `s_dlaa_input` (`R11G11B10_FLOAT` or typed LDR)
-  - `depth`: Persistent `motion_depth` (`DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS`)
-  - `motionVectors`: Output of MotionPass (`DXGI_FORMAT_R16G16_FLOAT`)
-  - `jitterX`, `jitterY`: Subpixel projection offset applied to current frame
-  - `reset`: Camera teleport or orientation discontinuity flag (`s_camera_reset || scene_cut`)
-- **Backend implementations**:
-  1. **NVIDIA DLSS Super Resolution / DLAA**:
-     - Implementation: [`NvidiaUpscalerBackend::evaluate`](file:///F:/Code/%D0%A1++/EDPE/src/upscaler_backend.cpp#L107-L160) -> [`NgxContext::evaluateDlss`](file:///F:/Code/%D0%A1++/EDPE/src/ngx_context.cpp).
-     - Execution: Dispatches NVIDIA NGX via `NVSDK_NGX_D3D11_EvaluateFeature`. Reconstructs into intermediate UAV `outputTexture_` (`DXGI_FORMAT_R11G11B10_FLOAT` or output format).
-  2. **AMD FidelityFX FSR 3.1**:
-     - Implementation: [`AmdUpscalerBackend::evaluate`](file:///F:/Code/%D0%A1++/EDPE/src/upscaler_backend.cpp#L366-L462).
-     - Execution: Dispatches FidelityFX compute passes via `ffxFsr3UpscalerContextDispatch`.
-  3. **Native Direct3D 11 TAA**:
-     - Implementation: [`TaaUpscalerBackend::evaluate`](file:///F:/Code/%D0%A1++/EDPE/src/upscaler_backend.cpp#L490-L543) -> [`TaaPass::render`](file:///F:/Code/%D0%A1++/EDPE/src/taa_pass.cpp#L147-L230).
-     - Shaders: `vs_main`, `ps_main` compiled from [`kTaaShader`](file:///F:/Code/%D0%A1++/EDPE/src/taa_shader.h).
-     - Operation: 90% history blend with 3×3 YCoCg neighborhood variance clipping, camera-depth motion reprojection, and bicubic Catmull-Rom history sampling.
-- **Fail-open behavior**: Any backend evaluation failure triggers fallback restoring the original game frame without interrupting execution ([src/upscaler_backend.cpp:772-780](file:///F:/Code/%D0%A1++/EDPE/src/upscaler_backend.cpp#L772-L780)).
-- **GPU Timing**: Monitored asynchronously using non-blocking timestamp query ring ([src/upscaler_backend.cpp:736-766](file:///F:/Code/%D0%A1++/EDPE/src/upscaler_backend.cpp#L736-L766)).
+### Pass 2: Temporal Reconstruction / Upscaling (`edpe::UpscalerManager`)
+- **Modules:** [`src/upscaler_backend.h`](../src/upscaler_backend.h), [`src/upscaler_backend.cpp`](../src/upscaler_backend.cpp), [`src/ngx_context.cpp`](../src/ngx_context.cpp), [`src/taa_pass.cpp`](../src/taa_pass.cpp).
+- **Backends:**
+  1. **NVIDIA DLSS / DLAA (`NvidiaUpscalerBackend`):** Official NGX `v310.9.16`, Presets `Auto` (`K`/`M`/`L` per mode)/`E`/`J`/`K`/`L`/`M` (with fail-safe fallback to `K` & DRS override detection).
+  2. **AMD FidelityFX FSR 3.1.2 (`AmdUpscalerBackend`):** Native D3D11 FidelityFX compute pipeline with `reactiveMask` and configurable `FsrVelocityFactor`.
+  3. **Native D3D11 TAAv2 (`TaaUpscalerBackend` / `TaaPass`):** 5-pass compute pipeline (`prepass`, `patch_div`, `resolve`, non-feedback `post_rcas`, `debug`). See [`taa-v2-architecture.md`](taa-v2-architecture.md).
+- **Post-Sharpening (`SharpenPass`):** Optional HDR/LDR post-upscale sharpening (`src/sharpen_pass.cpp`).
+- **Async GPU Timing:** Measured via non-blocking disjoint timestamp query ring (`timingRing_`).
 
-### Pass 3: Native-Resolution UI / HUD Composition Pass
-- **Class**: [`edpe::UiCompositePass`](file:///F:/Code/%D0%A1++/EDPE/src/ui_composite_pass.h#L8-L28)
-- **Invocation**: [`tryTemporalUpscale`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2542-L2586)
-- **Implementation**: [`UiCompositePass::composite`](file:///F:/Code/%D0%A1++/EDPE/src/ui_composite_pass.cpp#L77-L134)
-- **Pipeline isolation**: `ID3DDeviceContextState` ([line 105](file:///F:/Code/%D0%A1++/EDPE/src/ui_composite_pass.cpp#L105)) preserves context state.
-- **Topology & Geometry**: Full-screen triangle (3 vertices).
-- **Shaders**: `vs_main`, `ps_main` compiled from [`kUiCompositeShader`](file:///F:/Code/%D0%A1++/EDPE/src/ui_composite_shader.h).
-- **Resources bound**:
-  - **SRV 0**: `s_dlss_output_srv` (Temporally upscaled/reconstructed 3D world).
-  - **SRV 1**: `s_backbuffer_copy_srv` (Copy of game backbuffer before upscaler evaluation, containing native-resolution Cobra HUD).
-  - **SRV 2**: `s_dlaa_input_srv` (Low-resolution 3D world input).
-  - **SRV 3**: `s_hud_mask_srv` (Low-resolution `R11G11B10_FLOAT` cockpit holographic HUD mask, register `t3`).
-  - **Sampler 0**: Bilinear clamp sampler (`linearSampler_`).
-  - **CB 0**: `CompositeParams` (renderSize, renderTexel, outputSize, outputTexel, isHdr flag, preserveUi flag).
-  - **RTV**: `targetBackbufferRtv` (Output swapchain backbuffer).
-- **Mathematical operation**: Compares high-resolution game backbuffer with the upsampled low-res world to isolate pure UI alpha and color for menu UI (`|gameBackbuffer - lowResWorld|`), combined with the cockpit HUD mask via `uiMask = max(uiMask, hudMask)`. For pixels covered by the HUD mask, the shader outputs `cGame` directly, preserving holographic flight instruments without DLSS/FSR ghosting. Evaluates non-blocking coverage readback and logs `EDPE: HUD mask coverage=<percent>% frame=<n>` every 300 frames.
+### Pass 3: Native UI Composition (`UiLayer` / `UiCompositePass`)
+- **Modules:** [`src/ui_layer.cpp`](../src/ui_layer.cpp), [`src/ui_composite_pass.cpp`](../src/ui_composite_pass.cpp).
+- Composites the 3-layer native HUD (`hdrLayerTex_`, `ldrLayerTex_`, `multLayerTex_`), visor delta (`tVisorLdr - tCleanLdr`), and 2D menu overlays onto the reconstructed 3D world via `UiLayer::composite()` (CS UAV) or `UiLayer::compositeToRtv()` (direct PS RTV).
 
-### Pass 4: Subpixel Jitter / Motion Debug View Pass
-- **Class**: [`edpe::JitterDebugPass`](file:///F:/Code/%D0%A1++/EDPE/src/jitter_debug_pass.h#L9-L44)
-- **Invocation**: [`renderJitterDebugView`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2624-L2706) from [`ContextCensusOnPresent`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L3288)
-- **Implementation**: [`JitterDebugPass::render`](file:///F:/Code/%D0%A1++/EDPE/src/jitter_debug_pass.cpp#L157-L240)
-- **Pipeline isolation**: `ID3DDeviceContextState` ([line 198](file:///F:/Code/%D0%A1++/EDPE/src/jitter_debug_pass.cpp#L198)).
-- **Topology & Geometry**: Full-screen triangle (3 vertices).
-- **Shaders**: `vs_main`, `ps_main` compiled from [`kJitterDebugShader`](file:///F:/Code/%D0%A1++/EDPE/src/jitter_debug_shader.h).
-- **Resources bound**:
-  - **SRV 0**: Backbuffer scene copy.
-  - **SRV 1**: Previous frame scene color history (`historySrv_`).
-  - **SRV 2**: Motion vector SRV.
-  - **RTV**: Swapchain backbuffer.
-- **Diagnostic output**: Converts scene to monochrome and renders green pulsing subpixel highlights at geometry edges where subpixel jitter shifts samples between frames, providing visual proof of temporal jitter injection.
+### Pass 4: Diagnostic Debug Views (`DEV=1`, `F8` / `F9`)
+- **Subpixel Jitter Debug View (`JitterDebugPass` + `JitterViewRecorder`):** Fullscreen subpixel jitter visualization + 5-second `F9` luminance/exposure correlation recorder (`jitter_view.log`).
+- **Cockpit HUD & UI Debug View (`HudDebugPass`):** 5 visual modes (`0`=Combined, `1`=Cockpit HUD Only, `2`=Menu Diff Only, `3`=Split Heatmap, `4`=Binary Mask).
+- **Motion Class Debug View (`MotionClassDebugPass`):** 8-class color overlay + GPU compute histogram (`MotionClassStats`).
+- **TAAv2 Debug Views (`[TAA] DebugView=1..4`):** Disocclusion, Thin-Feature Lock, Luma Instability, Sample Count (strictly read-only outside temporal history).
 
-### Pass 5: Dear ImGui & Performance Overlay Pass
-- **Invocation**: [`UiOnPresent`](file:///F:/Code/%D0%A1++/EDPE/src/dxgi_observer.cpp#L185) -> [`src/ui.cpp:971-1647`](file:///F:/Code/%D0%A1++/EDPE/src/ui.cpp#L971-L1647)
-- **Components rendered**:
-  - Performance HUD overlay (FPS, frame times, CPU/GPU latency breakdown, VRAM) via [`PerfTracker::renderOverlay`](file:///F:/Code/%D0%A1++/EDPE/src/perf_overlay.cpp#L168-L335) called at [`src/ui.cpp:1128`](file:///F:/Code/%D0%A1++/EDPE/src/ui.cpp#L1128).
-  - Main EDPE Control Surface (Upscaler selector, mode, sharpness, jitter/motion diagnostics, depth snapshots) at [`src/ui.cpp:1133-1490`](file:///F:/Code/%D0%A1++/EDPE/src/ui.cpp#L1133-L1490).
-- **Draw call execution**:
-  - Renders directly onto the swapchain backbuffer RTV:
-    ```cpp
-    // src/ui.cpp:1636-1637
-    ui.context->OMSetRenderTargets(1, &ui.backbuffer_rtv, nullptr);
-    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    ```
-- **State safety**: Dear ImGui's DX11 backend saves and restores prior pipeline state (blend state, depth-stencil state, rasterizer state, shaders, render targets).
+### Pass 5: D3D11↔D3D12 Interop & Frame Generation (Phases 13–15, Optional)
+- **Modules:** [`src/fg_ui_pack_pass.cpp`](../src/fg_ui_pack_pass.cpp), [`src/d3d12_bridge.cpp`](../src/d3d12_bridge.cpp), [`src/d3d12_presenter.cpp`](../src/d3d12_presenter.cpp), [`src/fg_backend.cpp`](../src/fg_backend.cpp), [`src/amd_fsr_fg_backend.cpp`](../src/amd_fsr_fg_backend.cpp), [`src/nvidia_sl_fg_backend.cpp`](../src/nvidia_sl_fg_backend.cpp), [`src/fg_integration.cpp`](../src/fg_integration.cpp).
+- `FgUiPackPass` packs `UiLayer` into premultiplied UI; `D3D11D3D12Bridge` shares HUD-less color, canonical `R32_FLOAT` depth, `R16G16_FLOAT` MVs, and packed UI via NT handles + `ID3D11Fence`/`ID3D12Fence`; `AmdFsrFgBackend` (verified in-game 2×) or `NvidiaStreamlineFgBackend` (capability-gated) presents through `D3D12ProxyPresenter`.
+
+### Pass 6: Dear ImGui (`F5`), Performance HUD (`F7`), `Present` & `FrameLimiter`
+- **Modules:** [`src/ui.cpp`](../src/ui.cpp), [`src/perf_overlay.cpp`](../src/perf_overlay.cpp), [`src/frame_limiter.cpp`](../src/frame_limiter.cpp).
+- Renders the `F7` real-time frametime graph & telemetry HUD (66.66 ms rate-limited) and `F5` settings panel, calls original `IDXGISwapChain::Present`, and runs `FrameLimiter::waitForNextFrame()` at the tail of `Present` when `[FrameLimiter] GameFpsLimit > 0`.
 
 ---
 
-## 4. Summary Matrix of All Render Passes
+## 4. Summary Matrix of All Render & Compute Passes
 
-| Pass Name | Phase / Trigger | Type | Input Bindings | Output Target | Shaders Used | Code Reference |
-|---|---|---|---|---|---|---|
-| **Constant Buffer Upload / Jitter** | Pre-Pass (`Map`/`Unmap`) | Engine Hook | Dynamic 5376B CB | CPU-mapped buffer | N/A (CPU injection) | [`observedMap`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L996), [`observedUnmap`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L1039) |
-| **Main Scene 4-MRT Geometry** | Scene Pass (`OMSetRenderTargets`) | Engine Hook | Elite mesh geometry | 4 RTVs + Depth (`depth-dsv2`) | Elite scene VS/PS | [`observedOMSetRenderTargets`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2841) |
-| **Emissive / Illumination Capture** | G-Buffer Exit (`OMSetRenderTargets`, diagnostic) | Engine Hook | RTV3 (`R11G11B10F`) | `motion_early_color_view` | `CopyResource` | [`captureEarlyMotionColor`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L1845) |
-| **Deferred Lighting / Pre-HUD Color** | Lighting Pass (`OMSetRenderTargets`) | Engine Hook | G-Buffer + lights | Single RTV0 (`R11G11B10F` / LDR) | Elite lighting PS | [src/context_census.cpp:2932-2959](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L2932-L2959) |
-| **Cockpit HUD Draw Interception & Replay** | UI Passes (`Draw*` hooks, per-frame) | Engine Hook | UI & glass meshes | `s_hud_mask_rtv` (`R11G11B10_FLOAT`) | Game's bound HUD VS/PS (additive/alpha blend filter) | [`observeHudDraw`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp), [`replayHudDraw`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp) |
-| **Motion Vector Generation** | Present (`tryTemporalUpscale`) | EDPE Pass | `motion_depth` (`R32F`), CB 32f | `motionTexture` (`R16G16F`) | `kMotionShader` (`vs_5_0`, `ps_5_0`) | [`MotionPass::render`](file:///F:/Code/%D0%A1++/EDPE/src/motion_pass.cpp#L48) |
-| **Temporal Upscaler / Reconstruct** | Present (`tryTemporalUpscale`) | EDPE Pass | Color, Depth, Motion, Jitter | `outputTexture_` / Backbuffer | DLSS / FSR / `kTaaShader` | [`UpscalerManager::evaluate`](file:///F:/Code/%D0%A1++/EDPE/src/upscaler_backend.cpp#L695) |
-| **Native UI Composition** | Present (`tryTemporalUpscale`) | EDPE Pass | Upscaled SRV, Backbuffer SRV, Low-res SRV, HUD Mask SRV | Backbuffer RTV | `kUiCompositeShader` (`vs_main`, `ps_main`) | [`UiCompositePass::composite`](file:///F:/Code/%D0%A1++/EDPE/src/ui_composite_pass.cpp) |
-| **Subpixel Jitter Debug View** | Present (`renderJitterDebugView`) | EDPE Pass | Backbuffer copy, History SRV, Motion SRV | Backbuffer RTV | `kJitterDebugShader` (`vs_main`, `ps_main`) | [`JitterDebugPass::render`](file:///F:/Code/%D0%A1++/EDPE/src/jitter_debug_pass.cpp#L157) |
-| **Cockpit HUD & UI Debug View** | Present (`renderHudDebugView`) | EDPE Pass | Backbuffer copy, Low-res SRV, HUD Mask SRV | Backbuffer RTV | `kHudDebugShader` (`vs_main`, `ps_main`) | [`HudDebugPass::render`](file:///F:/Code/%D0%A1++/EDPE/src/hud_debug_pass.cpp) |
-| **Dear ImGui & Perf Overlay** | Present (`UiOnPresent`) | EDPE Pass | ImGui draw lists, font atlas | Backbuffer RTV | ImGui DX11 vertex/pixel shaders | [`UiOnPresent`](file:///F:/Code/%D0%A1++/EDPE/src/ui.cpp#L971), [`ImGui_ImplDX11_RenderDrawData`](file:///F:/Code/%D0%A1++/EDPE/src/ui.cpp#L1637) |
-
----
-
-## 5. Empirical RenderDoc Frame Census: Menu vs Gameplay
-
-For the comprehensive draw-by-draw and pass-by-pass census derived from RenderDoc runtime captures (`menu.rdc` and `gameplay.rdc`), see [docs/renderdoc-pipeline-analysis.md](file:///f:/Code/С++/EDPE/docs/renderdoc-pipeline-analysis.md).
-
-### Key Takeaways:
-1. **Total Passes**: Main Menu executes **49 passes** (5,935 API calls); active Gameplay executes **55 passes** (9,412 API calls).
-2. **Cascaded Directional Shadows (Gameplay Pass 06)**: 3 cascades on a single `3072×1024 D16_UNORM` texture with **386 draws**; absent in the menu.
-3. **Cockpit Radar Sub-Renders (Gameplay Passes 25–26)**: Two isolated `512×512` passes with auxiliary cameras; confirmed immune from main projection jitter via [`isReflectionOrAuxiliaryCamera`](file:///F:/Code/%D0%A1++/EDPE/src/context_census.cpp#L179).
-4. **Cockpit Holographic HUD (Gameplay Pass 35)**: **32 draws** directly into `Tex#6888` (`R11G11B10_FLOAT`) prior to Bloom downsampling.
-5. **Reactive Mask Architecture**: G-Buffer `RTV3` (Pass 10 exit) + Cockpit HUD (Pass 35) provide the complete data needed for `TemporalFrameInputs::reactiveMask`.
+| Pass | Phase / Trigger | Type | Inputs | Outputs | Implementation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **CB Upload, Bounce & Jitter** | Pre-Pass (`Map`/`Unmap` or RVA) | Hook | Dynamic `CB0` (`5376B`, `192/208B`) | Jittered CB / cached camera | [`context_census.cpp`](../src/context_census.cpp), [`cb_map_bounce.h`](../src/cb_map_bounce.h), [`cobra_camera_inject.h`](../src/cobra_camera_inject.h) |
+| **Sampler Mip Bias** | `CreateSamplerState` / `PSSetSamplers` | Hook | Game `ID3D11SamplerState` | Biased / 16× Aniso variants | [`sampler_bias_manager.cpp`](../src/sampler_bias_manager.cpp) |
+| **4-MRT G-Buffer & Trackers** | `OMSetRenderTargets` / `Draw*` | Hook | Scene geometry, stencil `0x10`/`0x80`, `t33` | `DSV #2`, `RTV3`, `WeaponMotion`, `CelestialRecord[]` | [`weapon_motion.cpp`](../src/weapon_motion.cpp), [`celestial_motion.cpp`](../src/celestial_motion.cpp), [`station_motion.cpp`](../src/station_motion.cpp) |
+| **Live HUD Redirection** | Pass 35 `Draw*` / Pass 52 Tonemap | Hook | Matched HUD draws, visor `EID 18188` | `hdrLayerTex_`, `ldrLayerTex_`, `multLayerTex_` | [`ui_layer.cpp`](../src/ui_layer.cpp) |
+| **Compute MotionPass** | `Present` (`tryTemporalUpscale`) | Compute | Depth, PrevDepth, Camera, Weapon, Celestial, Emissive | `OutMotion`, `OutDepth`, `OutClass`, `OutReactive` | [`motion_pass.cpp`](../src/motion_pass.cpp) |
+| **ResidualFlowPass** | `Present` (Optional) | Compute (5-pass) | Color, Base MV, Depth, `OutClass` | Refined `OutMotion` (`R16G16F`) | [`residual_flow_pass.cpp`](../src/residual_flow_pass.cpp) |
+| **Temporal Upscaler** | `Present` (`tryTemporalUpscale`) | Vendor / Compute | `TemporalFrameInputs` | Reconstructed world | [`upscaler_backend.cpp`](../src/upscaler_backend.cpp), [`ngx_context.cpp`](../src/ngx_context.cpp), [`taa_pass.cpp`](../src/taa_pass.cpp) |
+| **Post-Upscale Sharpen** | `Present` (Optional) | VS/PS | Reconstructed world | Sharpened world | [`sharpen_pass.cpp`](../src/sharpen_pass.cpp) |
+| **Native UI Composite** | `Present` (`tryTemporalUpscale`) | CS / PS | Reconstructed world + 3-layer UI + Visor delta | Composited backbuffer | [`ui_layer.cpp`](../src/ui_layer.cpp), [`ui_composite_pass.cpp`](../src/ui_composite_pass.cpp) |
+| **Debug Views (`F8`/`F9`)** | `Present` (`DEV=1`) | VS/PS/CS | Color, History, MV, `OutClass`, HUD layers | Diagnostic backbuffer + logs/histograms | [`jitter_debug_pass.cpp`](../src/jitter_debug_pass.cpp), [`hud_debug_pass.cpp`](../src/hud_debug_pass.cpp), [`motion_class_debug_pass.cpp`](../src/motion_class_debug_pass.cpp) |
+| **Frame Generation** | `Present` (Phases 13–15) | D3D12 Interop | Shared HUD-less, Depth, MV, Packed UI | Interpolated D3D12 Flip Swapchain | [`fg_integration.cpp`](../src/fg_integration.cpp), [`amd_fsr_fg_backend.cpp`](../src/amd_fsr_fg_backend.cpp), [`nvidia_sl_fg_backend.cpp`](../src/nvidia_sl_fg_backend.cpp) |
+| **ImGui, Perf HUD & Limiter** | `Present` (`UiOnPresent` / tail) | DX11 / CPU | ImGui draw lists, telemetry | Final frame + paced next frame | [`ui.cpp`](../src/ui.cpp), [`perf_overlay.cpp`](../src/perf_overlay.cpp), [`frame_limiter.cpp`](../src/frame_limiter.cpp) |
 
 ---
 
-## 6. Jitter View Diagnostic Recorder & Luminance Analysis (`jitter_view.log`)
+## 5. Related Deep-Dive References
 
-The Subpixel Jitter Debug View recorder (`F9`, [`edpe::JitterViewRecorder`](file:///F:/Code/%D0%A1++/EDPE/src/jitter_view_recorder.h)) records temporal jitter response and input state across 5-second bursts into `jitter_view.log`.
-
-### Per-Frame Input State Tracking
-Each recorded frame logs its upstream renderer input state at the end of the line:
-- `luma_mean`: Mean normalized scene luminance before debug view processing.
-- `in_fmt`: Upstream scene color texture format (`DXGI_FORMAT`).
-- `scene_w`, `scene_h`: Dimensions of the scene color texture.
-- `mv_null`: True if motion vectors SRV was null during the frame.
-- `depth_null`: True if scene depth SRV was null during the frame.
-- `hist_realloc`: True if history buffer was reallocated (format/resolution change).
-- `sens`, `thr`, `mode`: Active debug pass sensitivity, threshold, and algorithm mode.
-
-### Scene Luminance Sampling & Exposure Correlation
-To verify whether periodic full-screen flickering in debug view is driven by dynamic exposure (eye adaptation) from in-frame lamps, [`kJitterViewStatsShader`](file:///F:/Code/%D0%A1++/EDPE/src/jitter_view_stats_shader.h) samples the pristine scene input (`inputColorSrv` at `t1`) concurrently with output green pixels.
-Luminance is calculated as `dot(norm(c), float3(0.299, 0.587, 0.114))` with HDR tone-mapping `c / (1 + c)` or LDR saturation, and accumulated per-tile in fixed-point Q10.
-
-The report summary calculates:
-- `luma_min`, `luma_avg`, `luma_max`: Scene brightness bounds across the recording.
-- `luma_dominant_period_frames`, `luma_dominant_freq_hz`: Dominant periodicity of scene luminance via autocorrelation.
-- `pearson_green_vs_luma`: Pearson correlation between green pixel percentage and instantaneous scene brightness.
-- `pearson_green_vs_abs_dluma`: Pearson correlation between green pixel percentage and exposure jump magnitude `|luma[i] - luma[i-1]|`.
-- `mv_null_frames`, `depth_null_frames`, `hist_realloc_frames`, `unique_in_fmt`: Input stability tallies.
-
-
-
----
-
-## 7. Cockpit HUD & UI Mask Debug View (`F8` Debug Views)
-
-The Cockpit HUD & UI Mask Debug View ([`edpe::HudDebugPass`](file:///F:/Code/%D0%A1++/EDPE/src/hud_debug_pass.h), inspected via `F8` Debug Views in Dev Mode) provides runtime visual inspection of the cockpit holographic HUD mask and menu 2D UI composition channels:
-
-### Visual Modes:
-- **Mode 0 (Combined)**: Cockpit holographic HUD and 2D menu UI combined in Neon Amber (`float3(1.0, 0.55, 0.05)`) over dimmed grayscale game scene (`luma * 0.35`).
-- **Mode 1 (Cockpit Holographic HUD Only)**: Isolates Pass 35 replayed draws mask in Neon Amber.
-- **Mode 2 (Menu 2D UI Diff Only)**: Isolates native 2D menu diff (`|gameBackbuffer - lowResWorld| > threshold`) in Neon Cyan (`float3(0.05, 0.85, 1.0)`).
-- **Mode 3 (Split Heatmap)**: Neon Amber for Cockpit HUD, Neon Cyan for Menu UI, Neon Yellow for overlap.
-- **Mode 4 (Binary Mask)**: Pure black background with full mask in Amber.
-
-### Interactive Controls (Dear ImGui):
-- `Enable HUD & UI Debug View` toggle (inspected via `F8` Debug Views in Dev Mode).
-- `HUD Mask Opacity` slider (`0.10x` – `3.00x`, default `1.00x`).
-- `UI Diff Threshold` slider (`0.002` – `0.100`, default `0.020`).
-- `HUD Debug Mode` dropdown (Modes 0–4).
-- Real-time readout of replayed HUD draw count and GPU mask coverage percentage.
-- Configuration persisted to `edpe.ini` under `[HUD]`.
+- Empirical RenderDoc pass-by-pass census (`menu.rdc` vs `gameplay.rdc`): [`renderdoc-pipeline-analysis.md`](renderdoc-pipeline-analysis.md)
+- TAAv2 5-pass compute design: [`taa-v2-architecture.md`](taa-v2-architecture.md)
+- MotionPass, Weapon/Celestial/Station trackers & ResidualFlow: [`motion-pipeline-architecture.md`](motion-pipeline-architecture.md)
+- Runtime subsystems, Cobra injection, CbMapBounce, SamplerBias, FrameLimiter & `edpe.ini`: [`runtime-subsystems-and-config.md`](runtime-subsystems-and-config.md)

@@ -1,8 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <string>
+#include <vector>
 #include <filesystem>
 #include <fstream>
 #include <cmath>
@@ -18,6 +21,9 @@
 namespace edpe {
 
 extern const char* const kVersion;
+extern const char* const kGitHash;
+extern const char* const kBuildConfig;
+extern const char* const kEnabledSdks;
 
 inline bool isRunningInEliteProcess() {
     wchar_t modulePath[MAX_PATH]{};
@@ -53,6 +59,7 @@ public:
         dlssPreset = GetPrivateProfileIntW(L"Upscaler", L"Preset", 0, path.c_str());
         autoSyncEliteConfig = GetPrivateProfileIntW(L"Upscaler", L"AutoSyncEliteConfig", 1, path.c_str()) != 0;
         preserveNativeUi = GetPrivateProfileIntW(L"Upscaler", L"PreserveNativeUi", 1, path.c_str()) != 0;
+        preserveCockpitHud = GetPrivateProfileIntW(L"Upscaler", L"PreserveCockpitHud", 1, path.c_str()) != 0;
         hdrInput = GetPrivateProfileIntW(L"Upscaler", L"HdrInput", 0, path.c_str()) != 0;
 
         wchar_t sharpnessBuf[64]{};
@@ -61,10 +68,10 @@ public:
         if (sharpness < 0.0f || sharpness > 1.0f) sharpness = 0.0f;
 
         wchar_t fsrVelBuf[64]{};
-        GetPrivateProfileStringW(L"Upscaler", L"FsrVelocityFactor", L"0.00", fsrVelBuf, 64, path.c_str());
+        GetPrivateProfileStringW(L"Upscaler", L"FsrVelocityFactor", L"0.50", fsrVelBuf, 64, path.c_str());
         fsrVelocityFactor = static_cast<float>(_wtof(fsrVelBuf));
         if (!std::isfinite(fsrVelocityFactor) || fsrVelocityFactor < 0.0f || fsrVelocityFactor > 1.0f) {
-            fsrVelocityFactor = 0.00f;
+            fsrVelocityFactor = 0.50f;
         }
 
         wchar_t mipBuf[64]{};
@@ -73,6 +80,35 @@ public:
         if (!std::isfinite(mipLodBiasOffset) || mipLodBiasOffset < -2.0f || mipLodBiasOffset > 2.0f) {
             mipLodBiasOffset = 0.0f;
         }
+
+        wchar_t taaBuf[64]{};
+        GetPrivateProfileStringW(L"TAA", L"MinAlpha", L"0.045", taaBuf, 64, path.c_str());
+        taaMinAlpha = static_cast<float>(_wtof(taaBuf));
+        if (!std::isfinite(taaMinAlpha)) taaMinAlpha = 0.045f;
+        taaMinAlpha = std::clamp(taaMinAlpha, 0.01f, 0.25f);
+
+        GetPrivateProfileStringW(L"TAA", L"MaxAlpha", L"0.25", taaBuf, 64, path.c_str());
+        taaMaxAlpha = static_cast<float>(_wtof(taaBuf));
+        if (!std::isfinite(taaMaxAlpha)) taaMaxAlpha = 0.25f;
+        taaMaxAlpha = std::clamp(taaMaxAlpha, taaMinAlpha, 0.60f);
+
+        GetPrivateProfileStringW(L"TAA", L"BaseGamma", L"1.25", taaBuf, 64, path.c_str());
+        taaBaseGamma = static_cast<float>(_wtof(taaBuf));
+        if (!std::isfinite(taaBaseGamma)) taaBaseGamma = 1.25f;
+        taaBaseGamma = std::clamp(taaBaseGamma, 0.50f, 2.50f);
+
+        GetPrivateProfileStringW(L"TAA", L"LockMaxGamma", L"2.25", taaBuf, 64, path.c_str());
+        taaLockMaxGamma = static_cast<float>(_wtof(taaBuf));
+        if (!std::isfinite(taaLockMaxGamma)) taaLockMaxGamma = 2.25f;
+        taaLockMaxGamma = std::clamp(taaLockMaxGamma, taaBaseGamma, 3.50f);
+
+        GetPrivateProfileStringW(L"TAA", L"RcasSharpness", L"0.30", taaBuf, 64, path.c_str());
+        taaRcasSharpness = static_cast<float>(_wtof(taaBuf));
+        if (!std::isfinite(taaRcasSharpness)) taaRcasSharpness = 0.30f;
+        taaRcasSharpness = std::clamp(taaRcasSharpness, 0.0f, 1.0f);
+
+        taaForceAniso16x = GetPrivateProfileIntW(L"TAA", L"ForceAniso16x", 1, path.c_str()) != 0;
+        taaDebugView = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"TAA", L"DebugView", 0, path.c_str())), 0, 4);
 
         frameGenBackend = GetPrivateProfileIntW(L"FrameGeneration", L"Backend", 0, path.c_str());
         if (frameGenBackend < 0 || frameGenBackend > 2) frameGenBackend = 0;
@@ -104,7 +140,7 @@ public:
         jitterScale = static_cast<float>(_wtof(buf));
         if (jitterScale < 0.0f || jitterScale > 2.0f) jitterScale = 1.0f;
 
-        jitterPhaseCount = GetPrivateProfileIntW(L"Jitter", L"PhaseCount", 32, path.c_str());
+        jitterPhaseCount = GetPrivateProfileIntW(L"Jitter", L"PhaseCount", 8, path.c_str());
         wchar_t modeBuf[64]{};
         GetPrivateProfileStringW(L"Jitter", L"Mode", L"auto", modeBuf, 64, path.c_str());
         jitterMode = parseJitterModeString(modeBuf);
@@ -141,6 +177,14 @@ public:
         GetPrivateProfileStringW(L"Motion", L"Scale", L"1.0", buf, 64, path.c_str());
         motionScale = static_cast<float>(_wtof(buf));
         if (motionScale < 0.0f || motionScale > 2.0f) motionScale = 1.0f;
+        residualFlowEnabled = GetPrivateProfileIntW(L"Motion", L"ResidualFlow", 0, path.c_str()) != 0;
+        stationMotionEnabled = GetPrivateProfileIntW(L"Motion", L"StationMotion", 1, path.c_str()) != 0;
+        emissiveReactiveEnabled = GetPrivateProfileIntW(L"Motion", L"EmissiveReactive", 1, path.c_str()) != 0;
+        GetPrivateProfileStringW(L"Motion", L"EmissiveReactiveScale", L"0.85", buf, 64, path.c_str());
+        emissiveReactiveScale = static_cast<float>(_wtof(buf));
+        if (!std::isfinite(emissiveReactiveScale) || emissiveReactiveScale < 0.0f || emissiveReactiveScale > 1.0f) {
+            emissiveReactiveScale = 0.85f;
+        }
 
         showPerfOverlay = GetPrivateProfileIntW(L"Overlay", L"ShowPerfOverlay", 0, path.c_str()) != 0;
         captureOverlayInComparison = GetPrivateProfileIntW(L"Overlay", L"CaptureOverlayInComparison", 0, path.c_str()) != 0;
@@ -177,6 +221,56 @@ public:
         }
         devMode = (devVal > 0);
 
+        uiPreset = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"Preset", 0, path.c_str())), 0, 4);
+        const int defaultThemeForPreset = (uiPreset == 0) ? 1 : 0;
+        uiColorTheme = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"ColorTheme", defaultThemeForPreset, path.c_str())), 0, 2);
+        uiColorMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"ColorMode", 0, path.c_str())), 0, 1);
+        uiCustomColors = GetPrivateProfileIntW(L"Appearance", L"CustomColors", 0, path.c_str()) != 0;
+
+        wchar_t hexBuf[32]{};
+        GetPrivateProfileStringW(L"Appearance", L"MenuAccentRgb", L"FF8C24", hexBuf, 32, path.c_str());
+        uiMenuAccentRgb = parseHexRgb(hexBuf, 0xFF8C24u);
+        GetPrivateProfileStringW(L"Appearance", L"MenuBgRgb", L"120E0A", hexBuf, 32, path.c_str());
+        uiMenuBgRgb = parseHexRgb(hexBuf, 0x120E0Au);
+        uiMenuAlpha = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"MenuAlpha", 94, path.c_str())), 10, 100);
+
+        GetPrivateProfileStringW(L"Appearance", L"HudAccentRgb", L"FF8C24", hexBuf, 32, path.c_str());
+        uiHudAccentRgb = parseHexRgb(hexBuf, 0xFF8C24u);
+        GetPrivateProfileStringW(L"Appearance", L"HudBgRgb", L"120E0A", hexBuf, 32, path.c_str());
+        uiHudBgRgb = parseHexRgb(hexBuf, 0x120E0Au);
+        uiHudAlpha = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"HudAlpha", 87, path.c_str())), 10, 100);
+
+        uiFrostEnabled = GetPrivateProfileIntW(L"Appearance", L"FrostEnabled", 1, path.c_str()) != 0;
+        uiFrostBlurRadius = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"FrostBlurRadius", 20, path.c_str())), 0, 28);
+
+        auto loadOptInt = [&](const wchar_t* key, int minV, int maxV) -> int {
+            const int v = static_cast<int>(GetPrivateProfileIntW(L"Appearance", key, -1, path.c_str()));
+            if (v < 0) return -1;
+            return std::clamp(v, minV, maxV);
+        };
+        uiMenuLayout = loadOptInt(L"MenuLayout", 0, 5);
+        uiMenuFixed = loadOptInt(L"MenuFixed", 0, 1);
+        uiMenuRightSide = loadOptInt(L"MenuRightSide", 0, 1);
+        uiMenuShape = loadOptInt(L"MenuShape", 0, 4);
+        uiMenuRadius = loadOptInt(L"MenuRadius", 0, 20);
+        uiMenuBorder = loadOptInt(L"MenuBorder", 0, 4);
+        uiMenuFont = loadOptInt(L"MenuFont", 0, 3);
+        uiMenuCardStyle = loadOptInt(L"MenuCardStyle", 0, 3);
+        uiMenuScanlines = loadOptInt(L"MenuScanlines", 0, 1);
+        uiMenuSwitches = loadOptInt(L"MenuSwitches", 0, 1);
+
+        uiHudLayout = loadOptInt(L"HudLayout", 0, 4);
+        uiHudShape = loadOptInt(L"HudShape", 0, 4);
+        uiHudRadius = loadOptInt(L"HudRadius", 0, 20);
+        uiHudBorder = loadOptInt(L"HudBorder", 0, 4);
+        uiHudFont = loadOptInt(L"HudFont", 0, 3);
+        uiHudScanlines = loadOptInt(L"HudScanlines", 0, 1);
+        uiHudModHeader = loadOptInt(L"HudModHeader", 0, 1);
+        uiHudModFt = loadOptInt(L"HudModFt", 0, 1);
+        uiHudModGraph = loadOptInt(L"HudModGraph", 0, 1);
+        uiHudModSpecs = loadOptInt(L"HudModSpecs", 0, 1);
+        uiHudModMeters = loadOptInt(L"HudModMeters", 0, 1);
+
         debugViewActive = GetPrivateProfileIntW(L"Pipeline", L"DebugView", 0, path.c_str()) != 0;
         wchar_t bounceBuf[64]{};
         GetPrivateProfileStringW(L"Pipeline", L"MapBounceMode", L"auto", bounceBuf, 64, path.c_str());
@@ -202,6 +296,15 @@ public:
         while (!chainVal.empty() && std::iswspace(chainVal.front())) chainVal.erase(chainVal.begin());
         while (!chainVal.empty() && std::iswspace(chainVal.back())) chainVal.pop_back();
         chainDxgiDll = std::move(chainVal);
+
+        loadingScreenDancer = GetPrivateProfileIntW(L"LoadingScreen", L"DancerEnabled", 1, path.c_str()) != 0;
+        loadingScreenDancerSpin = GetPrivateProfileIntW(L"LoadingScreen", L"DancerSpin", 1, path.c_str()) != 0;
+        loadingScreenDancerAllHolograms = GetPrivateProfileIntW(L"LoadingScreen", L"DancerAllHolograms", 0, path.c_str()) != 0;
+        GetPrivateProfileStringW(L"LoadingScreen", L"DancerSpeed", L"1.0", buf, 64, path.c_str());
+        loadingScreenDancerSpeed = static_cast<float>(_wtof(buf));
+        if (!std::isfinite(loadingScreenDancerSpeed) || loadingScreenDancerSpeed < 0.1f || loadingScreenDancerSpeed > 5.0f) {
+            loadingScreenDancerSpeed = 1.0f;
+        }
     }
 
     void save() {
@@ -259,10 +362,20 @@ public:
         appendInt("Preset", dlssPreset);
         appendBool("AutoSyncEliteConfig", autoSyncEliteConfig);
         appendBool("PreserveNativeUi", preserveNativeUi);
+        appendBool("PreserveCockpitHud", preserveCockpitHud);
         appendBool("HdrInput", hdrInput);
         appendFloat("Sharpness", "%.2f", sharpness);
         appendFloat("FsrVelocityFactor", "%.2f", fsrVelocityFactor);
         appendFloat("MipLodBiasOffset", "%.2f", mipLodBiasOffset);
+
+        appendSection("TAA");
+        appendFloat("MinAlpha", "%.3f", taaMinAlpha);
+        appendFloat("MaxAlpha", "%.2f", taaMaxAlpha);
+        appendFloat("BaseGamma", "%.2f", taaBaseGamma);
+        appendFloat("LockMaxGamma", "%.2f", taaLockMaxGamma);
+        appendFloat("RcasSharpness", "%.2f", taaRcasSharpness);
+        appendBool("ForceAniso16x", taaForceAniso16x);
+        appendInt("DebugView", taaDebugView);
 
         appendSection("FrameGeneration");
         appendInt("Backend", frameGenBackend);
@@ -301,6 +414,10 @@ public:
         appendBool("InvertX", motionInvertX);
         appendBool("InvertY", motionInvertY);
         appendFloat("Scale", "%.2f", motionScale);
+        appendBool("ResidualFlow", residualFlowEnabled);
+        appendBool("StationMotion", stationMotionEnabled);
+        appendBool("EmissiveReactive", emissiveReactiveEnabled);
+        appendFloat("EmissiveReactiveScale", "%.2f", emissiveReactiveScale);
 
         appendSection("Overlay");
         appendBool("ShowPerfOverlay", showPerfOverlay);
@@ -317,6 +434,46 @@ public:
         appendFloat("MenuHeight", "%.1f", menuHeight);
         appendBool("DEV", devMode);
 
+        auto appendHexRgb = [&](const char* key, uint32_t rgb) {
+            char line[96]{};
+            std::snprintf(line, sizeof(line), "%s=%06X\r\n", key, rgb & 0xFFFFFFu);
+            out += line;
+        };
+        appendSection("Appearance");
+        appendInt("Preset", uiPreset);
+        appendInt("ColorTheme", uiColorTheme);
+        appendInt("ColorMode", uiColorMode);
+        appendBool("CustomColors", uiCustomColors);
+        appendHexRgb("MenuAccentRgb", uiMenuAccentRgb);
+        appendHexRgb("MenuBgRgb", uiMenuBgRgb);
+        appendInt("MenuAlpha", uiMenuAlpha);
+        appendHexRgb("HudAccentRgb", uiHudAccentRgb);
+        appendHexRgb("HudBgRgb", uiHudBgRgb);
+        appendInt("HudAlpha", uiHudAlpha);
+        appendBool("FrostEnabled", uiFrostEnabled);
+        appendInt("FrostBlurRadius", uiFrostBlurRadius);
+        appendInt("MenuLayout", uiMenuLayout);
+        appendInt("MenuFixed", uiMenuFixed);
+        appendInt("MenuRightSide", uiMenuRightSide);
+        appendInt("MenuShape", uiMenuShape);
+        appendInt("MenuRadius", uiMenuRadius);
+        appendInt("MenuBorder", uiMenuBorder);
+        appendInt("MenuFont", uiMenuFont);
+        appendInt("MenuCardStyle", uiMenuCardStyle);
+        appendInt("MenuScanlines", uiMenuScanlines);
+        appendInt("MenuSwitches", uiMenuSwitches);
+        appendInt("HudLayout", uiHudLayout);
+        appendInt("HudShape", uiHudShape);
+        appendInt("HudRadius", uiHudRadius);
+        appendInt("HudBorder", uiHudBorder);
+        appendInt("HudFont", uiHudFont);
+        appendInt("HudScanlines", uiHudScanlines);
+        appendInt("HudModHeader", uiHudModHeader);
+        appendInt("HudModFt", uiHudModFt);
+        appendInt("HudModGraph", uiHudModGraph);
+        appendInt("HudModSpecs", uiHudModSpecs);
+        appendInt("HudModMeters", uiHudModMeters);
+
         appendSection("Pipeline");
         appendBool("DebugView", debugViewActive);
         appendWide("MapBounceMode", mapBounceModeToString(mapBounceMode));
@@ -332,6 +489,12 @@ public:
         appendSection("Proxy");
         appendWide("ChainDxgiDll", chainDxgiDll.c_str());
 
+        appendSection("LoadingScreen");
+        appendBool("DancerEnabled", loadingScreenDancer);
+        appendBool("DancerSpin", loadingScreenDancerSpin);
+        appendBool("DancerAllHolograms", loadingScreenDancerAllHolograms);
+        appendFloat("DancerSpeed", "%.2f", loadingScreenDancerSpeed);
+
         return out;
     }
 
@@ -343,7 +506,7 @@ public:
     }
 
     static float getTargetSsaaMultiplier(int backend, int mode) {
-        if (backend == 0 || backend == 3 || mode <= 1) return 1.000000f;
+        if (backend == 0 || backend == 3 || backend == 4 || mode <= 1) return 1.000000f;
         switch (mode) {
         case 2: return 0.666667f; // Quality (66.7%)
         case 3: return 0.580000f; // Balanced (58.0%)
@@ -353,6 +516,92 @@ public:
         }
     }
 
+    static bool parseEliteCustomConfigVersion(const std::wstring& filename, std::vector<uint32_t>& outVersion) {
+        outVersion.clear();
+        std::wstring lower = filename;
+        for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
+
+        constexpr wchar_t kPrefix[] = L"custom.";
+        constexpr wchar_t kSuffix[] = L".fxcfg";
+        constexpr size_t kPrefixLen = (sizeof(kPrefix) / sizeof(kPrefix[0])) - 1;
+        constexpr size_t kSuffixLen = (sizeof(kSuffix) / sizeof(kSuffix[0])) - 1;
+        if (lower.size() <= kPrefixLen + kSuffixLen) return false;
+        if (lower.compare(0, kPrefixLen, kPrefix) != 0) return false;
+        if (lower.compare(lower.size() - kSuffixLen, kSuffixLen, kSuffix) != 0) return false;
+
+        const std::wstring verStr = lower.substr(kPrefixLen, lower.size() - kPrefixLen - kSuffixLen);
+        size_t pos = 0;
+        while (pos <= verStr.size()) {
+            const size_t dot = verStr.find(L'.', pos);
+            const size_t end = (dot == std::wstring::npos) ? verStr.size() : dot;
+            if (end == pos) {
+                outVersion.clear();
+                return false;
+            }
+            uint64_t val = 0;
+            for (size_t i = pos; i < end; ++i) {
+                const wchar_t ch = verStr[i];
+                if (ch < L'0' || ch > L'9') {
+                    outVersion.clear();
+                    return false;
+                }
+                val = val * 10u + static_cast<uint64_t>(ch - L'0');
+                if (val > (std::numeric_limits<uint32_t>::max)()) {
+                    outVersion.clear();
+                    return false;
+                }
+            }
+            outVersion.push_back(static_cast<uint32_t>(val));
+            if (dot == std::wstring::npos) break;
+            pos = dot + 1;
+        }
+        return !outVersion.empty();
+    }
+
+    static std::filesystem::path resolveEliteGraphicsConfigPathInDir(const std::filesystem::path& gfxDir) {
+        std::error_code ec;
+        if (!std::filesystem::exists(gfxDir, ec) || !std::filesystem::is_directory(gfxDir, ec)) {
+            return {};
+        }
+
+        auto isVersionGreater = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+            const size_t n = (std::max)(a.size(), b.size());
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t va = (i < a.size()) ? a[i] : 0u;
+                const uint32_t vb = (i < b.size()) ? b[i] : 0u;
+                if (va != vb) return va > vb;
+            }
+            return a.size() > b.size();
+        };
+
+        std::filesystem::path bestVersionedPath;
+        std::vector<uint32_t> bestVersion;
+        std::filesystem::path unversionedPath;
+
+        for (const auto& entry : std::filesystem::directory_iterator(gfxDir, ec)) {
+            if (ec) break;
+            std::error_code fileEc;
+            if (!entry.is_regular_file(fileEc)) continue;
+            const std::wstring name = entry.path().filename().wstring();
+            std::vector<uint32_t> ver;
+            if (parseEliteCustomConfigVersion(name, ver)) {
+                if (bestVersionedPath.empty() || isVersionGreater(ver, bestVersion)) {
+                    bestVersion = std::move(ver);
+                    bestVersionedPath = entry.path();
+                }
+                continue;
+            }
+            std::wstring lower = name;
+            for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
+            if (lower == L"custom.fxcfg" && unversionedPath.empty()) {
+                unversionedPath = entry.path();
+            }
+        }
+
+        if (!bestVersionedPath.empty()) return bestVersionedPath;
+        return unversionedPath;
+    }
+
     static std::filesystem::path resolveEliteGraphicsConfigPath() {
         wchar_t localAppData[MAX_PATH]{};
         const DWORD envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
@@ -360,13 +609,7 @@ public:
 
         std::filesystem::path gfxDir = std::filesystem::path(localAppData) /
             L"Frontier Developments" / L"Elite Dangerous" / L"Options" / L"Graphics";
-        std::filesystem::path cfgPath = gfxDir / L"Custom.4.4.fxcfg";
-        std::error_code ec;
-        if (!std::filesystem::exists(cfgPath, ec)) {
-            cfgPath = gfxDir / L"Custom.4.0.fxcfg";
-            if (!std::filesystem::exists(cfgPath, ec)) return {};
-        }
-        return cfgPath;
+        return resolveEliteGraphicsConfigPathInDir(gfxDir);
     }
 
     static float parseEliteSsaaMultiplierXml(const std::string& content) {
@@ -386,6 +629,85 @@ public:
         return val;
     }
 
+    struct EliteGraphicsWarnings {
+        int aaMode = 0;                 // 0 = Off, >0 = FXAA/SMAA active in Elite .fxcfg
+        bool terrainCheckerboard = false;
+        int aoQuality = -1;             // -1 = unknown, 0 = Off, 1 = Low (0.25x), 2 = Medium (0.5x), 3 = High (1.0x)
+        float ssaaMultiplier = 0.0f;    // 0 = unknown, <1.0 = downscaled internal render resolution
+    };
+
+    static int parseEliteAaModeXml(const std::string& content) {
+        constexpr char kOpenTag[] = "<AAMode>";
+        constexpr char kCloseTag[] = "</AAMode>";
+        const size_t start = content.find(kOpenTag);
+        if (start == std::string::npos) return 0;
+        const size_t valStart = start + sizeof(kOpenTag) - 1;
+        const size_t end = content.find(kCloseTag, valStart);
+        if (end == std::string::npos || end <= valStart) return 0;
+        const std::string numStr = content.substr(valStart, end - valStart);
+        char* parseEnd = nullptr;
+        const long val = std::strtol(numStr.c_str(), &parseEnd, 10);
+        if (parseEnd == numStr.c_str() || val < 0 || val > 16) return 0;
+        return static_cast<int>(val);
+    }
+
+    static bool parseEliteTerrainCheckerboardXml(const std::string& content) {
+        constexpr char kOpenTag[] = "<TerrainCheckerboardRenderingEnabled>";
+        constexpr char kCloseTag[] = "</TerrainCheckerboardRenderingEnabled>";
+        const size_t start = content.find(kOpenTag);
+        if (start == std::string::npos) return false;
+        const size_t valStart = start + sizeof(kOpenTag) - 1;
+        const size_t end = content.find(kCloseTag, valStart);
+        if (end == std::string::npos || end <= valStart) return false;
+        std::string val = content.substr(valStart, end - valStart);
+        while (!val.empty() && (val.front() == ' ' || val.front() == '\t' || val.front() == '\r' || val.front() == '\n')) val.erase(val.begin());
+        while (!val.empty() && (val.back() == ' ' || val.back() == '\t' || val.back() == '\r' || val.back() == '\n')) val.pop_back();
+        for (char& ch : val) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        return (val == "true" || val == "1");
+    }
+
+    static int parseEliteAoQualityXml(const std::string& content) {
+        constexpr char kOpenTag[] = "<AOQuality>";
+        constexpr char kCloseTag[] = "</AOQuality>";
+        const size_t start = content.find(kOpenTag);
+        if (start == std::string::npos) return -1;
+        const size_t valStart = start + sizeof(kOpenTag) - 1;
+        const size_t end = content.find(kCloseTag, valStart);
+        if (end == std::string::npos || end <= valStart) return -1;
+        std::string numStr = content.substr(valStart, end - valStart);
+        while (!numStr.empty() && (numStr.front() == ' ' || numStr.front() == '\t' || numStr.front() == '\r' || numStr.front() == '\n')) numStr.erase(numStr.begin());
+        while (!numStr.empty() && (numStr.back() == ' ' || numStr.back() == '\t' || numStr.back() == '\r' || numStr.back() == '\n')) numStr.pop_back();
+        if (numStr.empty()) return -1;
+        char* parseEnd = nullptr;
+        const long val = std::strtol(numStr.c_str(), &parseEnd, 10);
+        if (parseEnd != numStr.c_str() + numStr.size() || val < 0 || val > 3) return -1;
+        return static_cast<int>(val);
+    }
+
+    static EliteGraphicsWarnings readEliteGraphicsWarnings() {
+        static ULONGLONG s_lastCheckTick = 0;
+        static EliteGraphicsWarnings s_cached{};
+        const ULONGLONG now = GetTickCount64();
+        if (s_lastCheckTick != 0 && (now - s_lastCheckTick) < 5000ull) {
+            return s_cached;
+        }
+        s_lastCheckTick = now;
+        s_cached = {};
+        if (!edpe::isRunningInEliteProcess()) return s_cached;
+        const std::filesystem::path cfgPath = resolveEliteGraphicsConfigPath();
+        if (cfgPath.empty()) return s_cached;
+        std::ifstream inFile(cfgPath, std::ios::binary);
+        if (!inFile) return s_cached;
+        std::string content((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
+        s_cached.aaMode = parseEliteAaModeXml(content);
+        s_cached.terrainCheckerboard = parseEliteTerrainCheckerboardXml(content);
+        s_cached.aoQuality = parseEliteAoQualityXml(content);
+        s_cached.ssaaMultiplier = parseEliteSsaaMultiplierXml(content);
+        return s_cached;
+    }
+
     static float readEliteSsaaMultiplier() {
         if (!edpe::isRunningInEliteProcess()) return 0.0f;
         const std::filesystem::path cfgPath = resolveEliteGraphicsConfigPath();
@@ -394,6 +716,91 @@ public:
         if (!inFile) return 0.0f;
         std::string content((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
         return parseEliteSsaaMultiplierXml(content);
+    }
+
+    struct EliteDisplaySettings {
+        uint32_t screenWidth = 0;
+        uint32_t screenHeight = 0;
+        int fullScreen = -1; // 0=Windowed, 1=Exclusive Fullscreen, 2=Borderless, -1=unknown
+        bool valid = false;
+    };
+
+    static std::filesystem::path resolveEliteDisplaySettingsPath() {
+        wchar_t localAppData[MAX_PATH]{};
+        const DWORD envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+        if (!envLen || envLen >= MAX_PATH) return {};
+
+        return std::filesystem::path(localAppData) /
+            L"Frontier Developments" / L"Elite Dangerous" / L"Options" / L"Graphics" / L"DisplaySettings.xml";
+    }
+
+    static EliteDisplaySettings parseEliteDisplaySettingsXml(const std::string& content) {
+        auto parseIntTag = [&](const char* openTag, const char* closeTag, long minVal, long maxVal, long& outVal) -> bool {
+            const size_t start = content.find(openTag);
+            if (start == std::string::npos) return false;
+            const size_t valStart = start + std::strlen(openTag);
+            const size_t end = content.find(closeTag, valStart);
+            if (end == std::string::npos || end <= valStart) return false;
+            const std::string numStr = content.substr(valStart, end - valStart);
+            char* parseEnd = nullptr;
+            const long val = std::strtol(numStr.c_str(), &parseEnd, 10);
+            if (parseEnd == numStr.c_str() || val < minVal || val > maxVal) return false;
+            outVal = val;
+            return true;
+        };
+
+        EliteDisplaySettings out{};
+        long w = 0;
+        long h = 0;
+        if (parseIntTag("<ScreenWidth>", "</ScreenWidth>", 320, 7680, w) &&
+            parseIntTag("<ScreenHeight>", "</ScreenHeight>", 240, 4320, h)) {
+            out.screenWidth = static_cast<uint32_t>(w);
+            out.screenHeight = static_cast<uint32_t>(h);
+            out.valid = true;
+        }
+        long fs = -1;
+        if (parseIntTag("<FullScreen>", "</FullScreen>", 0, 2, fs)) {
+            out.fullScreen = static_cast<int>(fs);
+        }
+        return out;
+    }
+
+    static EliteDisplaySettings readEliteDisplaySettings(bool forceRefresh = false) {
+        if (!edpe::isRunningInEliteProcess()) return {};
+
+        static ULONGLONG s_lastCheckTick = 0;
+        static FILETIME s_lastWriteTime{};
+        static DWORD s_lastFileSize = 0;
+        static bool s_hasReadOnce = false;
+        static EliteDisplaySettings s_cached{};
+
+        const ULONGLONG now = GetTickCount64();
+        if (!forceRefresh && s_lastCheckTick != 0 && (now - s_lastCheckTick) < 250ull) {
+            return s_cached;
+        }
+        s_lastCheckTick = now;
+
+        const std::filesystem::path dispPath = resolveEliteDisplaySettingsPath();
+        if (dispPath.empty()) return s_cached;
+
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        if (GetFileAttributesExW(dispPath.c_str(), GetFileExInfoStandard, &attr)) {
+            if (s_hasReadOnce &&
+                attr.ftLastWriteTime.dwLowDateTime == s_lastWriteTime.dwLowDateTime &&
+                attr.ftLastWriteTime.dwHighDateTime == s_lastWriteTime.dwHighDateTime &&
+                attr.nFileSizeLow == s_lastFileSize) {
+                return s_cached;
+            }
+            s_lastWriteTime = attr.ftLastWriteTime;
+            s_lastFileSize = attr.nFileSizeLow;
+        }
+
+        std::ifstream inFile(dispPath, std::ios::binary);
+        if (!inFile) return s_cached;
+        std::string content((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
+        s_cached = parseEliteDisplaySettingsXml(content);
+        s_hasReadOnce = true;
+        return s_cached;
     }
 
     static float computeEffectiveMipLodBias(int backend, int mode, float eliteSsaaMultiplier, float userOffset) {
@@ -410,7 +817,7 @@ public:
         return edpe::isRunningInEliteProcess();
     }
 
-    // Synchronizes Elite Dangerous's Custom.4.4.fxcfg <SSAAMultiplier> with the selected
+    // Synchronizes Elite Dangerous's Custom.*.fxcfg <SSAAMultiplier> with the selected
     // EDPE UpscaleMode so Cobra renders the 3D scene at true lower internal resolution.
     bool syncEliteGraphicsConfig() const {
         if (!autoSyncEliteConfig || !isRunningInEliteProcess()) return false;
@@ -465,10 +872,18 @@ public:
     int upscaleMode = 0;
     int dlssPreset = 0; // 0=Auto(K), 5=E(CNN Fast), 10=J, 11=K, 12=L, 13=M
     float sharpness = 0.0f;
-    float fsrVelocityFactor = 0.00f;
+    float fsrVelocityFactor = 0.50f;
     float mipLodBiasOffset = 0.0f;
+    float taaMinAlpha = 0.045f;
+    float taaMaxAlpha = 0.25f;
+    float taaBaseGamma = 1.25f;
+    float taaLockMaxGamma = 2.25f;
+    float taaRcasSharpness = 0.30f;
+    bool taaForceAniso16x = true;
+    int taaDebugView = 0; // 0=Off, 1=Disocclusion, 2=ThinFeatureLock, 3=LumaInstability, 4=SampleCount
     bool autoSyncEliteConfig = true;
     bool preserveNativeUi = true;
+    bool preserveCockpitHud = true;
     bool hdrInput = false;
 
     int frameGenBackend = 0; // 0=Off, 1=AMD FSR FG, 2=NVIDIA DLSS-G
@@ -499,7 +914,7 @@ public:
     bool jitterInvertY = false;
     bool jitterSwapXY = false;
     float jitterScale = 1.0f;
-    unsigned jitterPhaseCount = 32;
+    unsigned jitterPhaseCount = 8;
     int jitterMode = 0; // 0=auto (upstream->d3d11 fallback), 1=d3d11, 2=upstream
     bool jitterLogEnabled = false;
     unsigned jitterLogInterval = 10;
@@ -519,6 +934,10 @@ public:
     bool motionInvertX = false;
     bool motionInvertY = false;
     float motionScale = 1.0f;
+    bool residualFlowEnabled = false;
+    bool stationMotionEnabled = true;
+    bool emissiveReactiveEnabled = true;
+    float emissiveReactiveScale = 0.85f;
 
     bool showPerfOverlay = false;
     bool captureOverlayInComparison = false;
@@ -533,6 +952,56 @@ public:
     float menuWidth = -1.0f;
     float menuHeight = -1.0f;
     bool devMode = false;
+
+    static uint32_t parseHexRgb(const wchar_t* s, uint32_t fallback) {
+        if (!s || !s[0]) return fallback & 0xFFFFFFu;
+        while (*s && std::iswspace(*s)) ++s;
+        if (*s == L'#') ++s;
+        if (s[0] == L'0' && (s[1] == L'x' || s[1] == L'X')) s += 2;
+        if (!*s) return fallback & 0xFFFFFFu;
+        wchar_t* endPtr = nullptr;
+        const unsigned long val = std::wcstoul(s, &endPtr, 16);
+        if (endPtr == s) return fallback & 0xFFFFFFu;
+        return static_cast<uint32_t>(val & 0xFFFFFFu);
+    }
+
+    // [Appearance] — F5 Menu & F7 HUD preset, theme, color studio, and builder overrides
+    int uiPreset = 0;            // 0=SiG Hybrid, 1=Minimal Glass, 2=Cockpit Hologram, 3=Tactical RTSS, 4=Sidebar Rail + Bar HUD
+    int uiColorTheme = 1;        // 0=Slate, 1=ED Amber, 2=High Contrast
+    int uiColorMode = 0;         // 0=Linked, 1=Separate
+    bool uiCustomColors = false;
+    uint32_t uiMenuAccentRgb = 0xFF8C24u;
+    uint32_t uiMenuBgRgb = 0x120E0Au;
+    int uiMenuAlpha = 94;        // 10..100
+    uint32_t uiHudAccentRgb = 0xFF8C24u;
+    uint32_t uiHudBgRgb = 0x120E0Au;
+    int uiHudAlpha = 87;         // 10..100
+    bool uiFrostEnabled = true;
+    int uiFrostBlurRadius = 20;  // 0..28
+
+    // Builder overrides (-1 = inherit from active preset)
+    int uiMenuLayout = -1;       // 0=TopTabs, 1=Sidebar, 2=Drawer, 3=Bento, 4=BottomDeck, 5=MfdBottom
+    int uiMenuFixed = -1;        // -1/0/1
+    int uiMenuRightSide = -1;    // -1/0/1
+    int uiMenuShape = -1;        // 0=Rounded, 1=Chamfer, 2=Cyber, 3=Sharp, 4=Pill
+    int uiMenuRadius = -1;       // 0..20
+    int uiMenuBorder = -1;       // 0=Subtle, 1=Accent, 2=Spine, 3=Dashed, 4=None
+    int uiMenuFont = -1;         // 0=Sans, 1=Proggy, 2=Tactical, 3=Mono
+    int uiMenuCardStyle = -1;    // 0=Elevated, 1=AccentBar, 2=Flat, 3=Wireframe
+    int uiMenuScanlines = -1;    // -1/0/1
+    int uiMenuSwitches = -1;     // -1/0/1
+
+    int uiHudLayout = -1;        // 0=Vertical, 1=Pill, 2=BarBottom, 3=Split2Col, 4=Micro
+    int uiHudShape = -1;         // 0..4
+    int uiHudRadius = -1;        // 0..20
+    int uiHudBorder = -1;        // 0..4
+    int uiHudFont = -1;          // 0..3
+    int uiHudScanlines = -1;     // -1/0/1
+    int uiHudModHeader = -1;     // -1/0/1
+    int uiHudModFt = -1;         // -1/0/1
+    int uiHudModGraph = -1;      // -1/0/1
+    int uiHudModSpecs = -1;      // -1/0/1
+    int uiHudModMeters = -1;     // -1/0/1
 
     bool debugViewActive = false;
     int mapBounceMode = 0; // 0=auto, 1=on, 2=off
@@ -559,6 +1028,11 @@ public:
     bool wrapDirectInputKeyboard = !isRunningUnderWine();
 
     std::wstring chainDxgiDll;
+
+    bool loadingScreenDancer = true;
+    bool loadingScreenDancerSpin = true;
+    bool loadingScreenDancerAllHolograms = false;
+    float loadingScreenDancerSpeed = 1.0f;
 };
 
 } // namespace edpe
