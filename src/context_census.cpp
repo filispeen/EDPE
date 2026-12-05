@@ -10731,9 +10731,10 @@ static void captureEmissiveRtv3ForReactive(ID3D11DeviceContext* context, unsigne
     auto& upscaler = edpe::UpscalerManager::instance();
     if (!upscaler.isReconstructionActive()) return;
     const auto backend = upscaler.getBackend();
-    if (backend != edpe::UpscalerBackend::Taa &&
-        backend != edpe::UpscalerBackend::AmdFsr &&
-        backend != edpe::UpscalerBackend::DittoSr) return;
+    // MotionPass OutReactive mixes depth-disocclusion (1.0 on thin jittered 1-2px edges)
+    // with static emissive highlights (up to 0.85). Only Modded TAA consumes that mask;
+    // FSR 3.1.2 and DittoSR run their own jitter-safe thin-geometry disocclusion / auto-reactive.
+    if (backend != edpe::UpscalerBackend::Taa) return;
 
     D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
     motion_color_source->GetDesc(&rtvDesc);
@@ -12448,10 +12449,12 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 const bool onFootActive = edpe::cobra_camera::MapFocusPoller::isOnFootActive() || recentOnFootVisor;
                 const bool inSrvActive = !onFootActive && edpe::cobra_camera::MapFocusPoller::isInSrvActive();
                 const bool clampCockpit = !onFootActive;
-                const bool wantReactiveMask =
-                    (activeBackend == edpe::UpscalerBackend::Taa) ||
-                    (activeBackend == edpe::UpscalerBackend::AmdFsr) ||
-                    (activeBackend == edpe::UpscalerBackend::DittoSr);
+                // Do not feed MotionPass depth-disocclusion/emissive OutReactive into FSR 3.1.2
+                // or DittoSR: subpixel jitter on 1-2px thin geometry and static emissive lights
+                // triggers OutReactive=0.85..1.0 every frame, wiping temporal history and causing
+                // heavy 1-2px shimmering. Both FSR 3.1.2 and DittoSR have their own thin-feature-safe
+                // disocclusion and auto-reactive logic (like DLSS and FSR 4).
+                const bool wantReactiveMask = (activeBackend == edpe::UpscalerBackend::Taa);
                 const bool wantMotionClass =
                     want_motion_class_debug ||
                     (activeBackend == edpe::UpscalerBackend::Taa) ||
@@ -12652,9 +12655,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                              srcColorDesc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS);
     inputs.colorIsHdr = isHdrColor;
 
-    if ((activeBackend == edpe::UpscalerBackend::Taa ||
-         activeBackend == edpe::UpscalerBackend::AmdFsr ||
-         activeBackend == edpe::UpscalerBackend::DittoSr) &&
+    if (activeBackend == edpe::UpscalerBackend::Taa &&
         motion_pass && need_motion) {
         inputs.reactiveMask = motion_pass->reactiveMaskTexture();
         inputs.reactiveMaskSrv = motion_pass->reactiveMask();
