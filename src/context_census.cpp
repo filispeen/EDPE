@@ -16831,6 +16831,12 @@ void ContextCensusRefreshMipLodBias() {
         const bool nativeTaa = (rW == 0 || oW == 0 || rW >= oW);
         samplerMgr.setForceAniso16x(cfg.taaForceAniso16x);
         samplerMgr.setNativeTaaBiasGuard(nativeTaa);
+    } else if (backend == edpe::UpscalerBackend::AmdFsr ||
+               backend == edpe::UpscalerBackend::DittoSr) {
+        // Non-neural upscalers (FSR 3.1.2 / DittoSR) benefit from 16x anisotropy under negative
+        // MipLODBias on grazing-angle 1-2px details; NVIDIA DLSS remains untouched in the else branch.
+        samplerMgr.setForceAniso16x(true);
+        samplerMgr.setNativeTaaBiasGuard(false);
     } else {
         samplerMgr.setForceAniso16x(false);
         samplerMgr.setNativeTaaBiasGuard(false);

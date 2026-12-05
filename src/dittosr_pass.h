@@ -16,7 +16,7 @@ struct DittoSrSettings {
     float sharpness = 0.60f;       // [0.0, 1.0]: 0.60 = as reconstructed, <0.60 soft, >0.60 sharpened
     int sharpenMode = 0;           // 0 = CAS, 1 = RCAS, 2 = Off
     float antiShimmer = -1.0f;     // < 0 = Auto (0.60 <=2x, 0.45 >=3x), 0 = Off, (0..0.90] = manual
-    bool history10Bit = true;      // RGB10A2 history (half bandwidth) vs RGBA16F
+    bool history10Bit = false;     // RGBA16F default on D3D11 (avoids 10-bit quantization shimmer)
     int debugView = 0;             // 0 = Off, 1 = Motion, 2 = New Frame Share, 3 = Stability, 4 = Clip/Cut/Conf
 
     // DittoSR 0.7.0 reconstruction defaults.
@@ -303,7 +303,7 @@ private:
                        ID3D11ComputeShader** outShader);
     bool makeTex(Tex& t, uint32_t w, uint32_t h, DXGI_FORMAT fmt);
     void releaseTextures();
-    bool ensureTextures(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh,
+    bool ensureTextures(ID3D11DeviceContext* context, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh,
                         DXGI_FORMAT histFmt, DXGI_FORMAT stabFmt, bool* outResized);
     bool ensureStagingOutput(uint32_t w, uint32_t h, DXGI_FORMAT fmt);
     bool supportsTypedUavStore(DXGI_FORMAT fmt);

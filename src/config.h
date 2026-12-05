@@ -129,7 +129,7 @@ public:
         if (dittoSrAntiShimmer < 0.0f) dittoSrAntiShimmer = -1.0f;
         else dittoSrAntiShimmer = std::clamp(dittoSrAntiShimmer, 0.0f, 0.90f);
 
-        dittoSrHistory10Bit = GetPrivateProfileIntW(L"DittoSR", L"History10Bit", 1, path.c_str()) != 0;
+        dittoSrHistory10Bit = GetPrivateProfileIntW(L"DittoSR", L"History10Bit", 0, path.c_str()) != 0;
         dittoSrDebugView = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"DittoSR", L"DebugView", 0, path.c_str())), 0, 4);
 
         frameGenBackend = GetPrivateProfileIntW(L"FrameGeneration", L"Backend", 0, path.c_str());
@@ -915,7 +915,7 @@ public:
     float dittoSrSharpness = 0.60f;
     int dittoSrSharpenMode = 0; // 0=CAS, 1=RCAS, 2=Off
     float dittoSrAntiShimmer = -1.0f; // <0=Auto, 0=Off, 0..0.90=manual
-    bool dittoSrHistory10Bit = true;
+    bool dittoSrHistory10Bit = false;
     int dittoSrDebugView = 0; // 0=Off, 1=Motion, 2=NewFrameShare, 3=Stability, 4=ClipCutConf
     bool autoSyncEliteConfig = true;
     bool preserveNativeUi = true;

@@ -235,7 +235,7 @@ void DittoSrPass::releaseTextures() {
     texValid_ = false;
 }
 
-bool DittoSrPass::ensureTextures(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh,
+bool DittoSrPass::ensureTextures(ID3D11DeviceContext* context, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh,
                                  DXGI_FORMAT histFmt, DXGI_FORMAT stabFmt, bool* outResized) {
     if (outResized) *outResized = false;
     if (texValid_ &&
@@ -258,13 +258,18 @@ bool DittoSrPass::ensureTextures(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t
         makeTex(stab_[1], ow, oh, stabFmt) &&
         makeTex(mom_[0], ow, oh, DXGI_FORMAT_R16G16_FLOAT) &&
         makeTex(mom_[1], ow, oh, DXGI_FORMAT_R16G16_FLOAT) &&
-        makeTex(change1_, 1, 1, DXGI_FORMAT_R16_FLOAT) &&
+        makeTex(change1_, 1, 1, DXGI_FORMAT_R32_FLOAT) &&
         makeTex(expo_[0], 1, 1, DXGI_FORMAT_R32_FLOAT) &&
         makeTex(expo_[1], 1, 1, DXGI_FORMAT_R32_FLOAT);
     if (!ok) {
         releaseTextures();
         swprintf_s(lastError_, L"DittoSR internal texture allocation failed (%ux%u -> %ux%u)", rw, rh, ow, oh);
         return false;
+    }
+    if (context) {
+        const float zero[4]{0.0f, 0.0f, 0.0f, 0.0f};
+        context->ClearUnorderedAccessViewFloat(expo_[0].uav.Get(), zero);
+        context->ClearUnorderedAccessViewFloat(expo_[1].uav.Get(), zero);
     }
     texValid_ = true;
     return true;
@@ -367,10 +372,10 @@ bool DittoSrPass::evaluate(ID3D11DeviceContext* context,
 
     const DXGI_FORMAT histFmt = settings_.history10Bit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
     const bool useAntiShimmer = (settings_.antiShimmer != 0.0f);
-    const DXGI_FORMAT stabFmt = useAntiShimmer ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM;
+    const DXGI_FORMAT stabFmt = useAntiShimmer ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_FLOAT;
 
     bool resized = false;
-    if (!ensureTextures(rw, rh, ow, oh, histFmt, stabFmt, &resized)) {
+    if (!ensureTextures(context, rw, rh, ow, oh, histFmt, stabFmt, &resized)) {
         return false;
     }
 
