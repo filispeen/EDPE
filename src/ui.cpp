@@ -2385,21 +2385,36 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
 
                         if (dittosr_active) {
+                            const char* ditto_presets[] = {
+                                "Stability (Recommended - Thin-Line Lock)",
+                                "Default (DittoSR 0.7.0)",
+                                "Motion (Crisp / Fast Response)"
+                            };
+                            int curPreset = std::clamp(cfg.dittoSrPreset, 0, 2);
+                            if (ImGui::Combo("DittoSR Preset", &curPreset, ditto_presets, IM_ARRAYSIZE(ditto_presets))) {
+                                cfg.dittoSrPreset = curPreset;
+                                cfg.dittoSrFrameWeight = (curPreset == 0) ? 1.00f : (curPreset == 1) ? 2.00f : 3.00f;
+                                ContextCensusApplyDittoSrSettings();
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled("Stability protects 1-2px lines and reduces static jitter shimmer. Default uses upstream DittoSR 0.7.0 tuning. Motion prioritizes fast response.");
+
+                            const float presetDefaultFw = (cfg.dittoSrPreset == 0) ? 1.00f : (cfg.dittoSrPreset == 1) ? 2.00f : 3.00f;
                             float curFw = cfg.dittoSrFrameWeight;
                             if (sliderFloat("DittoSR Frame Weight", &curFw, 0.25f, 4.00f, "%.2f", mStyle, uiScale)) {
                                 cfg.dittoSrFrameWeight = std::clamp(curFw, 0.25f, 4.00f);
                                 ContextCensusApplyDittoSrSettings();
                             }
                             if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
-                            if (std::fabs(curFw - 2.00f) > 0.01f) {
+                            if (std::fabs(curFw - presetDefaultFw) > 0.01f) {
                                 ImGui::SameLine();
                                 if (ImGui::SmallButton("Reset##DittoFw")) {
-                                    cfg.dittoSrFrameWeight = 2.00f;
+                                    cfg.dittoSrFrameWeight = presetDefaultFw;
                                     ContextCensusApplyDittoSrSettings();
                                     cfg.save();
                                 }
                             }
-                            setItemTooltipAllowDisabled("New frame share multiplier (0.25..4.00, default 2.00). Lower is steadier; higher is crisper in motion.");
+                            setItemTooltipAllowDisabled("New frame share multiplier (0.25..4.00). Lower is steadier on 1-2px details; higher is crisper in motion.");
 
                             const char* sharpen_modes[] = { "CAS (Default)", "RCAS (Robust)", "Off" };
                             int curSm = std::clamp(cfg.dittoSrSharpenMode, 0, 2);

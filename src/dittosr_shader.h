@@ -864,9 +864,14 @@ R"DITTO_HLSL(void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, u
     // 3 x 3's mean wobbles with the jitter itself. Harness, the fire at rest, 1x: 39.1 -> 43.5 dB, FSR 45.5; the
     // still grass's shimmer 1.16 -> 1.47 - at x 2 (0.5); x 1.2 (0.3) now, softer: the fire 42.5 dB, the grass 1.32)
     float chg = saturate((abs(m1.x - hl.x) / (sig.x + 0.03) - 0.5 * (1.0 + 2.0 * saturate(ratio - 1.5))) * 1.2);
-    float lockK = lockF * sp * (1.0 - saturate(mlen)) * (1.0 - chg);
-    gam *= 1.0 + lockK;
-    gam = lerp(gam, min(gam, 1.0), chg);
+    if (upOn(256u)) {
+        // Stability preset: keep 1-2px architectural lines locked across missed jitter phases
+        // instead of misclassifying subpixel jitter misses as animated fire/particles.
+        chg = saturate((abs(m1.x - hl.x) / (sig.x + 0.05) - (1.5 + 1.5 * saturate(ratio - 1.0))) * 0.8);
+    }
+    float lockK = lockF * sp * (1.0 - saturate(mlen)) * (upOn(256u) ? 1.0 : (1.0 - chg));
+    gam *= 1.0 + lockK * (upOn(256u) ? 1.5 : 1.0);
+    gam = lerp(gam, min(gam, upOn(256u) ? 1.75 : 1.0), chg);
     float tmY = m1.x, tm2 = m1.x * m1.x + sig.x * sig.x;
     {
         float rf = sp * (1.0 - saturate(mlen)) * (pm.y > 0.0 ? 1.0 : 0.0) * (upOn(1u) ? 1.0 : 0.0) * (1.0 - chg);  // (upBits 1 off: the frame's box alone)

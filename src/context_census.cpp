@@ -16859,6 +16859,7 @@ void ContextCensusApplyTaaSettings() {
 void ContextCensusApplyDittoSrSettings() {
     const auto& cfg = edpe::Config::instance();
     edpe::DittoSrSettings ds{};
+    ds.applyPreset(cfg.dittoSrPreset);
     ds.frameWeight = cfg.dittoSrFrameWeight;
     ds.sharpness = cfg.dittoSrSharpness;
     ds.sharpenMode = cfg.dittoSrSharpenMode;

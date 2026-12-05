@@ -48,7 +48,23 @@ struct DittoSrSettings {
     float rampHi = 1.0f;
     bool tempBox = true;
     bool upThinLock = true;
+    bool thinLineStability = false; // bit 256: protect 1-2px lines from chg/lockK collapse at rest
     int linBlend = 4;              // 4 = linear blend alone (DittoSR 0.7.0 default)
+
+    // Applies preset tuning (0 = Stability, 1 = Default DittoSR 0.7.0, 2 = Motion).
+    void applyPreset(int preset) {
+        if (preset == 0) {
+            alphaRest = 0.045f;
+            shareNear = 1.50f;
+            autoReactive = 0.0f;
+            thinLineStability = true;
+        } else {
+            alphaRest = 0.1f;
+            shareNear = 3.0f;
+            autoReactive = 0.5f;
+            thinLineStability = false;
+        }
+    }
     float depthStab = 0.0f;
     float depthStabFrom = 30.0f;
 };
@@ -253,7 +269,8 @@ inline void fillDittoSrConstants(DittoSrConstants& k,
         (s.linBlend ? 2 : 0) |
         ((s.linBlend == 2 || s.linBlend == 3) ? 8 : 0) |
         ((s.linBlend == 3 || s.linBlend == 4) ? 16 : 0) |
-        (s.upThinLock ? 128 : 0));
+        (s.upThinLock ? 128 : 0) |
+        (s.thinLineStability ? 256 : 0));
 
     // CAS at default 0.60 is "as reconstructed" — skip sharpening pass (matches DittoSR constants.h).
     if (k.sharpenMode == 0.0f && std::fabs(k.sharpness - 0.6f) < 0.005f) {

@@ -110,10 +110,12 @@ public:
         taaForceAniso16x = GetPrivateProfileIntW(L"TAA", L"ForceAniso16x", 1, path.c_str()) != 0;
         taaDebugView = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"TAA", L"DebugView", 0, path.c_str())), 0, 4);
 
+        dittoSrPreset = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"DittoSR", L"Preset", 0, path.c_str())), 0, 2);
+
         wchar_t dittoBuf[64]{};
-        GetPrivateProfileStringW(L"DittoSR", L"FrameWeight", L"2.00", dittoBuf, 64, path.c_str());
+        GetPrivateProfileStringW(L"DittoSR", L"FrameWeight", L"1.00", dittoBuf, 64, path.c_str());
         dittoSrFrameWeight = static_cast<float>(_wtof(dittoBuf));
-        if (!std::isfinite(dittoSrFrameWeight)) dittoSrFrameWeight = 2.0f;
+        if (!std::isfinite(dittoSrFrameWeight)) dittoSrFrameWeight = 1.0f;
         dittoSrFrameWeight = std::clamp(dittoSrFrameWeight, 0.25f, 4.0f);
 
         GetPrivateProfileStringW(L"DittoSR", L"Sharpness", L"0.60", dittoBuf, 64, path.c_str());
@@ -400,6 +402,7 @@ public:
         appendInt("DebugView", taaDebugView);
 
         appendSection("DittoSR");
+        appendInt("Preset", dittoSrPreset);
         appendFloat("FrameWeight", "%.2f", dittoSrFrameWeight);
         appendFloat("Sharpness", "%.2f", dittoSrSharpness);
         appendInt("SharpenMode", dittoSrSharpenMode);
@@ -911,7 +914,8 @@ public:
     float taaRcasSharpness = 0.30f;
     bool taaForceAniso16x = true;
     int taaDebugView = 0; // 0=Off, 1=Disocclusion, 2=ThinFeatureLock, 3=LumaInstability, 4=SampleCount
-    float dittoSrFrameWeight = 2.0f;
+    int dittoSrPreset = 0; // 0=Stability, 1=Default (DittoSR), 2=Motion
+    float dittoSrFrameWeight = 1.0f;
     float dittoSrSharpness = 0.60f;
     int dittoSrSharpenMode = 0; // 0=CAS, 1=RCAS, 2=Off
     float dittoSrAntiShimmer = -1.0f; // <0=Auto, 0=Off, 0..0.90=manual

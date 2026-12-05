@@ -204,7 +204,9 @@ ForceAniso16x=1
 DebugView=0
 
 [DittoSR]
-FrameWeight=2.00
+; 0 = Stability (Recommended), 1 = Default (DittoSR 0.7.0), 2 = Motion
+Preset=0
+FrameWeight=1.00
 Sharpness=0.60
 ; 0 = CAS (Default), 1 = RCAS (Robust), 2 = Off
 SharpenMode=0
