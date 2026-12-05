@@ -4,6 +4,7 @@
 #include "renderdoc_support.h"
 
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -88,7 +89,7 @@ bool compileTaaShaderBlob(const char* source, size_t sourceLen,
         {nullptr, nullptr}
     };
     const D3D_SHADER_MACRO* macros = isWineRuntimeTaa() ? wineMacros : nullptr;
-    const HRESULT hr = D3DCompile(source, sourceLen, nullptr, macros, nullptr,
+    const HRESULT hr = edpe::compileShaderCached(source, sourceLen, nullptr, macros, nullptr,
         entryPoint, profile, compileFlags, 0, &outBlob, &errBlob);
     if (FAILED(hr) || !outBlob) {
         wchar_t errWide[256]{};

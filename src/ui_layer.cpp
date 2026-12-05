@@ -9,6 +9,7 @@
 #include <cstring>
 #include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 #include <vector>
 
 namespace edpe {
@@ -486,11 +487,11 @@ bool UiLayer::initialize(ID3D11Device* device) {
     };
     const D3D_SHADER_MACRO* csMacros = isWineShaderRuntime() ? wineMacros : nullptr;
     Microsoft::WRL::ComPtr<ID3DBlob> csBlob, bfBlob;
-    if (FAILED(D3DCompile(kUiLayerCompositeCsHlsl, sizeof(kUiLayerCompositeCsHlsl) - 1,
+    if (FAILED(edpe::compileShaderCached(kUiLayerCompositeCsHlsl, sizeof(kUiLayerCompositeCsHlsl) - 1,
             nullptr, csMacros, nullptr, "cs_main", "cs_5_0", compileFlags, 0, &csBlob, nullptr)) ||
         FAILED(device_->CreateComputeShader(
             csBlob->GetBufferPointer(), csBlob->GetBufferSize(), nullptr, &compositeCs_)) ||
-        FAILED(D3DCompile(kUiLayerBlackFloorCsHlsl, sizeof(kUiLayerBlackFloorCsHlsl) - 1,
+        FAILED(edpe::compileShaderCached(kUiLayerBlackFloorCsHlsl, sizeof(kUiLayerBlackFloorCsHlsl) - 1,
             nullptr, nullptr, nullptr, "cs_black_floor", "cs_5_0", compileFlags, 0, &bfBlob, nullptr)) ||
         FAILED(device_->CreateComputeShader(
             bfBlob->GetBufferPointer(), bfBlob->GetBufferSize(), nullptr, &blackFloorCs_))) {
@@ -518,9 +519,9 @@ bool UiLayer::initialize(ID3D11Device* device) {
 
     // Компіляція вершинного та піксельного шейдерів прямого RTV-композитингу
     Microsoft::WRL::ComPtr<ID3DBlob> compVsBlob, compPsBlob;
-    if (FAILED(D3DCompile(kUiLayerCompositePsHlsl, sizeof(kUiLayerCompositePsHlsl) - 1,
+    if (FAILED(edpe::compileShaderCached(kUiLayerCompositePsHlsl, sizeof(kUiLayerCompositePsHlsl) - 1,
             nullptr, nullptr, nullptr, "vs_main", "vs_5_0", compileFlags, 0, &compVsBlob, nullptr)) ||
-        FAILED(D3DCompile(kUiLayerCompositePsHlsl, sizeof(kUiLayerCompositePsHlsl) - 1,
+        FAILED(edpe::compileShaderCached(kUiLayerCompositePsHlsl, sizeof(kUiLayerCompositePsHlsl) - 1,
             nullptr, nullptr, nullptr, "ps_main", "ps_5_0", compileFlags, 0, &compPsBlob, nullptr)) ||
         FAILED(device_->CreateVertexShader(
             compVsBlob->GetBufferPointer(), compVsBlob->GetBufferSize(), nullptr, &coverageVs_)) ||
@@ -531,7 +532,7 @@ bool UiLayer::initialize(ID3D11Device* device) {
 
     // Компіляція Geometry Shader для смуг суперкруїзу (A47A3315 / 869FFF43)
     Microsoft::WRL::ComPtr<ID3DBlob> barsGsBlob;
-    if (SUCCEEDED(D3DCompile(kSupercruiseBarsGsHlsl, sizeof(kSupercruiseBarsGsHlsl) - 1,
+    if (SUCCEEDED(edpe::compileShaderCached(kSupercruiseBarsGsHlsl, sizeof(kSupercruiseBarsGsHlsl) - 1,
             nullptr, nullptr, nullptr, "gs_main", "gs_5_0", compileFlags, 0, &barsGsBlob, nullptr))) {
         device_->CreateGeometryShader(
             barsGsBlob->GetBufferPointer(), barsGsBlob->GetBufferSize(), nullptr, &supercruiseBarsGs_);

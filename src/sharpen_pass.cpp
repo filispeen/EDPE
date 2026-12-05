@@ -4,6 +4,7 @@
 
 #include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 #include <algorithm>
 #include <cwchar>
 
@@ -115,12 +116,12 @@ bool SharpenPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context)
 
     Microsoft::WRL::ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
     const UINT compileFlags = d3dCompileOptFlags();
-    if (FAILED(D3DCompile(kSharpenShader, sizeof(kSharpenShader) - 1, nullptr, nullptr,
+    if (FAILED(edpe::compileShaderCached(kSharpenShader, sizeof(kSharpenShader) - 1, nullptr, nullptr,
             nullptr, "vs_main", "vs_5_0", compileFlags, 0, &vsBlob, &errBlob))) {
         EdpeLog(L"EDPE: sharpen vertex shader compile failed");
         return false;
     }
-    if (FAILED(D3DCompile(kSharpenShader, sizeof(kSharpenShader) - 1, nullptr, nullptr,
+    if (FAILED(edpe::compileShaderCached(kSharpenShader, sizeof(kSharpenShader) - 1, nullptr, nullptr,
             nullptr, "ps_main", "ps_5_0", compileFlags, 0, &psBlob, &errBlob))) {
         EdpeLog(L"EDPE: sharpen pixel shader compile failed");
         return false;

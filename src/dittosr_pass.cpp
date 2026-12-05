@@ -6,6 +6,7 @@
 #include <cstring>
 #include <cwchar>
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 #include <string>
 #include <vector>
 
@@ -90,7 +91,7 @@ bool DittoSrPass::compileShader(const char* label, const char* bodyHlsl,
 
     Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
     Microsoft::WRL::ComPtr<ID3DBlob> errors;
-    const HRESULT hr = D3DCompile(
+    const HRESULT hr = edpe::compileShaderCached(
         source.data(), source.size(), label,
         finalDefines, nullptr, "main", "cs_5_0",
         edpe::d3dCompileOptFlags(), 0,

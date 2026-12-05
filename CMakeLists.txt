@@ -198,6 +198,7 @@ add_library(EDPE_CORE STATIC
     src/renderdoc_support.cpp
     src/residual_flow_pass.cpp
     src/sampler_bias_manager.cpp
+    src/shader_cache.cpp
     src/sharpen_pass.cpp
     src/system_info.cpp
     src/taa_pass.cpp
@@ -411,6 +412,9 @@ add_test(NAME sampler_bias COMMAND sampler_bias_test)
 add_executable(atomic_file_test tests/atomic_file_test.cpp)
 target_link_libraries(atomic_file_test PRIVATE EDPE_CORE d3d11 dxgi)
 add_test(NAME atomic_file COMMAND atomic_file_test)
+add_executable(shader_cache_test tests/shader_cache_test.cpp)
+target_link_libraries(shader_cache_test PRIVATE EDPE_CORE)
+add_test(NAME shader_cache COMMAND shader_cache_test)
 add_executable(frame_limiter_test tests/frame_limiter_test.cpp)
 target_link_libraries(frame_limiter_test PRIVATE EDPE_CORE)
 add_test(NAME frame_limiter COMMAND frame_limiter_test)

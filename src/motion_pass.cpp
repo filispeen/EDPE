@@ -5,6 +5,7 @@
 #include "log.h"
 
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -36,7 +37,7 @@ bool compileMotionComputeShader(ID3D11Device* device,
     Microsoft::WRL::ComPtr<ID3DBlob> code;
     Microsoft::WRL::ComPtr<ID3DBlob> err;
     const UINT flags = motionCompileFlags();
-    const HRESULT hr = D3DCompile(kMotionShader, sizeof(kMotionShader) - 1, nullptr, macros,
+    const HRESULT hr = edpe::compileShaderCached(kMotionShader, sizeof(kMotionShader) - 1, nullptr, macros,
         nullptr, entryPoint, "cs_5_0", flags, 0, &code, &err);
     if (FAILED(hr) || !code) {
         wchar_t errWide[256]{};

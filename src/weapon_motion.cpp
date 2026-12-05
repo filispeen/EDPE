@@ -6,6 +6,7 @@
 
 #include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 #include <d3d11shader.h>
 
 namespace edpe {
@@ -61,9 +62,9 @@ bool WeaponMotionTracker::initialize(ID3D11Device* device) {
 
     Microsoft::WRL::ComPtr<ID3DBlob> vsBlob, psBlob;
     const UINT compileFlags = d3dCompileOptFlags();
-    if (FAILED(D3DCompile(kWeaponMotionRasterShader, sizeof(kWeaponMotionRasterShader) - 1,
+    if (FAILED(edpe::compileShaderCached(kWeaponMotionRasterShader, sizeof(kWeaponMotionRasterShader) - 1,
             nullptr, nullptr, nullptr, "vs_main", "vs_5_0", compileFlags, 0, &vsBlob, nullptr)) ||
-        FAILED(D3DCompile(kWeaponMotionRasterShader, sizeof(kWeaponMotionRasterShader) - 1,
+        FAILED(edpe::compileShaderCached(kWeaponMotionRasterShader, sizeof(kWeaponMotionRasterShader) - 1,
             nullptr, nullptr, nullptr, "ps_main", "ps_5_0", compileFlags, 0, &psBlob, nullptr)) ||
         FAILED(device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(),
             nullptr, &rasterVs_)) ||

@@ -9,6 +9,7 @@
 
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 #include <wrl/client.h>
 
 #include <array>
@@ -335,7 +336,7 @@ struct IntelXessEngine::Impl {
     bool ensureDepthShader() {
         if (depthCs) return true;
         Microsoft::WRL::ComPtr<ID3DBlob> blob, errBlob;
-        const HRESULT hr = D3DCompile(
+        const HRESULT hr = edpe::compileShaderCached(
             kXessDepthConvertCs, std::strlen(kXessDepthConvertCs), "xess_depth_convert",
             nullptr, nullptr, "main", "cs_5_0",
             edpe::d3dCompileOptFlags(), 0, &blob, &errBlob);

@@ -5,6 +5,7 @@
 #include "log.h"
 
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 #include <cmath>
 #include <cstdio>
 
@@ -38,7 +39,7 @@ bool compileRFlowCs(ID3D11Device* device,
     }
     Microsoft::WRL::ComPtr<ID3DBlob> code;
     Microsoft::WRL::ComPtr<ID3DBlob> err;
-    const HRESULT hr = D3DCompile(source, sourceLen, nullptr, nullptr, nullptr,
+    const HRESULT hr = edpe::compileShaderCached(source, sourceLen, nullptr, nullptr, nullptr,
         entryPoint, "cs_5_0", flags, 0, &code, &err);
     if (FAILED(hr) || !code) {
         wchar_t errWide[256]{};

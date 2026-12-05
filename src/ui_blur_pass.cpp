@@ -3,6 +3,7 @@
 #include "log.h"
 
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 #include <algorithm>
 #include <cstring>
 
@@ -127,14 +128,14 @@ bool UiBlurPass::ensureShaders(ID3D11Device* device) {
     const UINT flags = edpe::d3dCompileOptFlags();
     Microsoft::WRL::ComPtr<ID3DBlob> vsBlob;
     Microsoft::WRL::ComPtr<ID3DBlob> psBlob;
-    if (FAILED(D3DCompile(kUiBlurVsHlsl, sizeof(kUiBlurVsHlsl) - 1, nullptr, nullptr, nullptr,
+    if (FAILED(edpe::compileShaderCached(kUiBlurVsHlsl, sizeof(kUiBlurVsHlsl) - 1, nullptr, nullptr, nullptr,
                           "vs_main", "vs_4_0", flags, 0, &vsBlob, nullptr)) ||
         FAILED(device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs_))) {
         EdpeLog(L"EDPE: UiBlurPass VS compilation failed; frost disabled");
         return false;
     }
 
-    if (FAILED(D3DCompile(kUiBlurPsHlsl, sizeof(kUiBlurPsHlsl) - 1, nullptr, nullptr, nullptr,
+    if (FAILED(edpe::compileShaderCached(kUiBlurPsHlsl, sizeof(kUiBlurPsHlsl) - 1, nullptr, nullptr, nullptr,
                           "ps_main", "ps_4_0", flags, 0, &psBlob, nullptr)) ||
         FAILED(device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps_))) {
         EdpeLog(L"EDPE: UiBlurPass PS compilation failed; frost disabled");

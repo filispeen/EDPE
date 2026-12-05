@@ -3,6 +3,7 @@
 #include "log.h"
 
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 
 namespace edpe {
 
@@ -40,13 +41,13 @@ bool LinearBlitPass::initialize(ID3D11Device* device) {
 
     Microsoft::WRL::ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
     const UINT compileFlags = d3dCompileOptFlags();
-    if (FAILED(D3DCompile(kLinearBlitShader, sizeof(kLinearBlitShader) - 1, nullptr, nullptr,
+    if (FAILED(edpe::compileShaderCached(kLinearBlitShader, sizeof(kLinearBlitShader) - 1, nullptr, nullptr,
             nullptr, "vs_main", "vs_5_0", compileFlags, 0, &vsBlob, &errBlob))) {
         EdpeLog(L"EDPE: linear blit vertex shader compile failed");
         return false;
     }
     errBlob.Reset();
-    if (FAILED(D3DCompile(kLinearBlitShader, sizeof(kLinearBlitShader) - 1, nullptr, nullptr,
+    if (FAILED(edpe::compileShaderCached(kLinearBlitShader, sizeof(kLinearBlitShader) - 1, nullptr, nullptr,
             nullptr, "ps_main", "ps_5_0", compileFlags, 0, &psBlob, &errBlob))) {
         EdpeLog(L"EDPE: linear blit pixel shader compile failed");
         return false;

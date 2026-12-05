@@ -5,6 +5,7 @@
 
 #include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 #include <windows.h>
 
 #include <algorithm>
@@ -276,7 +277,7 @@ bool LoadingMeshReplacer::compileVertexShader(ID3DBlob** outBytecode, std::strin
     if (!outBytecode) return false;
     *outBytecode = nullptr;
     Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
-    const HRESULT hr = D3DCompile(
+    const HRESULT hr = edpe::compileShaderCached(
         kLoadingMeshVsHlsl,
         sizeof(kLoadingMeshVsHlsl) - 1,
         "loading_mesh_vs.hlsl",

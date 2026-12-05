@@ -8,6 +8,7 @@
 
 #include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -406,7 +407,7 @@ bool FgRuntime::ensureDepthExtractCs(ID3D11Device* dev11) {
     if (!dev11) return false;
     Microsoft::WRL::ComPtr<ID3DBlob> csBlob;
     Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
-    if (FAILED(D3DCompile(
+    if (FAILED(edpe::compileShaderCached(
             kDepthExtractCsHlsl, sizeof(kDepthExtractCsHlsl) - 1,
             "FgDepthExtract.hlsl", nullptr, nullptr, "main", "cs_5_0",
             d3dCompileOptFlags(), 0, &csBlob, &errBlob))) {

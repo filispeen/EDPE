@@ -7,6 +7,7 @@
 
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -283,7 +284,7 @@ struct Fsr4Engine::Impl {
     bool ensureDepthShader() {
         if (depthCs) return true;
         Microsoft::WRL::ComPtr<ID3DBlob> blob, errors;
-        HRESULT hr = D3DCompile(kDepthConvertCs, sizeof(kDepthConvertCs) - 1, "edpe_fsr4_depth", nullptr, nullptr,
+        HRESULT hr = edpe::compileShaderCached(kDepthConvertCs, sizeof(kDepthConvertCs) - 1, "edpe_fsr4_depth", nullptr, nullptr,
                                 "main", "cs_5_0", d3dCompileOptFlags(), 0, &blob, &errors);
         if (FAILED(hr)) { setErrorF(L"depth convert shader compile failed", hr); return false; }
         hr = device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &depthCs);
