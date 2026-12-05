@@ -13074,7 +13074,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 compOk = true;
             }
             s_last_fg_composite_path = s_diag_composite_path;
-            if (!needsPresentBlit && !isHdrColor && hasOffscreenWorldOutput) {
+            s_last_fg_has_hud_draws = hudWasDiverted;
+            if (!needsPresentBlit && !isHdrColor && colorSource != backbuffer && hasOffscreenWorldOutput) {
                 s_last_fg_hudless_texture = resolvedWorldTex;
             } else {
                 s_last_fg_hudless_texture.Reset();

@@ -899,10 +899,13 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
                 in.hudlessColor = sharedHudless_[slot].d3d12.Get();
             }
         }
-        const bool skipUiPackForAmd =
-            (manager_.selectedBackend() == FrameGenerationBackend::AmdFsrFg &&
-             in.hudlessColor != nullptr);
-        if (!skipUiPackForAmd && (snap.uiHdrSrv || snap.uiLdrSrv || snap.uiMultSrv)) {
+        // When hudlessColor is available, let both AMD FSR FG and NVIDIA DLSS-G derive
+        // UI protection from (backbuffer vs hudlessColor). Pass 54 2D UI (on-foot HUD,
+        // chat, notifications, ImGui) and the on-foot visor delta are drawn onto the
+        // backbuffer outside UiLayer, so tagging a UiLayer-only or all-zero
+        // kBufferTypeUIColorAndAlpha with UI recomposition causes DLSS-G to treat
+        // Pass 54 on-foot HUD pixels as non-UI and ghost/warp them.
+        if (!in.hudlessColor && (snap.uiHdrSrv || snap.uiLdrSrv || snap.uiMultSrv)) {
             if (uiPackPass_.pack(snap.uiHdrSrv,
                                   snap.uiLdrSrv,
                                   snap.uiMultSrv,
@@ -913,12 +916,6 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
                                   sharedUiUav_[slot].Get())) {
                 in.packedUiColorAndAlpha = sharedUi_[slot].d3d12.Get();
             }
-        } else if (manager_.selectedBackend() == FrameGenerationBackend::NvidiaDlssG &&
-                   in.hudlessColor != nullptr &&
-                   sharedUi_[slot].isValid() && sharedUiUav_[slot]) {
-            static constexpr FLOAT kZeroUi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            ctx11->ClearUnorderedAccessViewFloat(sharedUiUav_[slot].Get(), kZeroUi);
-            in.packedUiColorAndAlpha = sharedUi_[slot].d3d12.Get();
         }
         in.finalBackbuffer = presenter_.currentBackBuffer();
         in.jitterX = snap.jitterX;
