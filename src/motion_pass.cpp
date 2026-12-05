@@ -448,23 +448,35 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     const float (&values)[36], ID3D11Buffer* now, ID3D11Buffer* previous,
     UINT width, UINT height, bool preserveContextState, bool enableClassOutput, bool enableReactiveOutput) {
     if (!device_ || !depth || !width || !height) return false;
-    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
-    depth->GetDesc(&srv_desc);
-    if (srv_desc.Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
-        srv_desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) return false;
     Microsoft::WRL::ComPtr<ID3D11Resource> resource;
     depth->GetResource(&resource);
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
-    if (FAILED(resource.As(&texture))) return false;
-    Microsoft::WRL::ComPtr<ID3D11Device> depth_device;
-    texture->GetDevice(&depth_device);
-    if (depth_device.Get() != device_.Get()) return false;
-    D3D11_TEXTURE2D_DESC depth_desc{};
-    texture->GetDesc(&depth_desc);
-    if (depth_desc.Width != width || depth_desc.Height != height ||
-        depth_desc.SampleDesc.Count != 1 || depth_desc.MipLevels != 1 ||
-        depth_desc.ArraySize != 1 ||
-        depth_desc.Format != DXGI_FORMAT_R32G8X24_TYPELESS) return false;
+    if (!resource) return false;
+    const bool depthCacheHit =
+        (depth == validated_depth_srv_ &&
+         resource.Get() == validated_depth_res_ &&
+         width == validated_depth_w_ &&
+         height == validated_depth_h_);
+    if (!depthCacheHit) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+        depth->GetDesc(&srv_desc);
+        if (srv_desc.Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
+            srv_desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) return false;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        if (FAILED(resource.As(&texture))) return false;
+        Microsoft::WRL::ComPtr<ID3D11Device> depth_device;
+        texture->GetDevice(&depth_device);
+        if (depth_device.Get() != device_.Get()) return false;
+        D3D11_TEXTURE2D_DESC depth_desc{};
+        texture->GetDesc(&depth_desc);
+        if (depth_desc.Width != width || depth_desc.Height != height ||
+            depth_desc.SampleDesc.Count != 1 || depth_desc.MipLevels != 1 ||
+            depth_desc.ArraySize != 1 ||
+            depth_desc.Format != DXGI_FORMAT_R32G8X24_TYPELESS) return false;
+        validated_depth_srv_ = depth;
+        validated_depth_res_ = resource.Get();
+        validated_depth_w_ = width;
+        validated_depth_h_ = height;
+    }
     if (preserveContextState) {
         ID3D11DepthStencilView* bound_dsv = nullptr;
         context_->OMGetRenderTargets(0, nullptr, &bound_dsv);
@@ -482,13 +494,9 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     ID3D11ShaderResourceView* activeStencilSrv = sceneStencil;
     if (!activeStencilSrv) {
         for (int i = 0; i < 2; ++i) {
-            if (cached_stencil_srv_[i]) {
-                Microsoft::WRL::ComPtr<ID3D11Resource> cachedRes;
-                cached_stencil_srv_[i]->GetResource(&cachedRes);
-                if (cachedRes.Get() == texture.Get()) {
-                    activeStencilSrv = cached_stencil_srv_[i].Get();
-                    break;
-                }
+            if (cached_stencil_srv_[i] && cached_stencil_res_[i] == resource.Get()) {
+                activeStencilSrv = cached_stencil_srv_[i].Get();
+                break;
             }
         }
         if (!activeStencilSrv) {
@@ -497,9 +505,10 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
             stDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             stDesc.Texture2D.MipLevels = 1;
             Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> createdSrv;
-            if (SUCCEEDED(device_->CreateShaderResourceView(texture.Get(), &stDesc, &createdSrv))) {
+            if (SUCCEEDED(device_->CreateShaderResourceView(resource.Get(), &stDesc, &createdSrv))) {
                 const int slot = cached_stencil_next_ & 1;
                 cached_stencil_srv_[slot] = createdSrv;
+                cached_stencil_res_[slot] = resource.Get();
                 cached_stencil_next_ = slot ^ 1;
                 activeStencilSrv = createdSrv.Get();
             }

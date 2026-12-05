@@ -713,6 +713,22 @@ bool AmdUpscalerBackend::isFsr4Capable() const { return impl_->fsr4State.isCapab
 
 bool AmdUpscalerBackend::isFsr4VendorBlocked() const { return impl_->fsr4SkipReason[0] != L'\0'; }
 
+void AmdUpscalerBackend::setFsr4AllowZeroCopyOutput(bool allow) {
+    if (impl_ && impl_->fsr4) impl_->fsr4->setAllowZeroCopyOutput(allow);
+}
+
+bool AmdUpscalerBackend::wasLastEvalFsr4ZeroCopy() const {
+    return impl_ && impl_->fsr4 && impl_->fsr4->wasLastEvalZeroCopy();
+}
+
+ID3D11Texture2D* AmdUpscalerBackend::latestFsr4OutputTexture() const {
+    return (impl_ && impl_->fsr4) ? impl_->fsr4->latestOutputTexture() : nullptr;
+}
+
+ID3D11ShaderResourceView* AmdUpscalerBackend::latestFsr4OutputSrv() const {
+    return (impl_ && impl_->fsr4) ? impl_->fsr4->latestOutputSrv() : nullptr;
+}
+
 const wchar_t* AmdUpscalerBackend::fsr4LastError() const {
     if (impl_->fsr4SkipReason[0] != L'\0') return impl_->fsr4SkipReason;
     return impl_->fsr4 ? impl_->fsr4->lastError() : L"";

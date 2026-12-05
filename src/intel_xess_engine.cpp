@@ -104,7 +104,19 @@ struct XessSlot {
     SharedBridgeTexture motion;
     SharedBridgeTexture output;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depthUav;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outputSrv;
 };
+
+bool canDirectCopyDepthTex(ID3D11Texture2D* depthTex, uint32_t width, uint32_t height) {
+    if (!depthTex || width == 0 || height == 0) return false;
+    D3D11_TEXTURE2D_DESC d{};
+    depthTex->GetDesc(&d);
+    return d.Width == width && d.Height == height &&
+           d.MipLevels == 1 && d.ArraySize == 1 && d.SampleDesc.Count == 1 &&
+           (d.Format == DXGI_FORMAT_R32_FLOAT ||
+            d.Format == DXGI_FORMAT_R32_TYPELESS ||
+            d.Format == DXGI_FORMAT_D32_FLOAT);
+}
 
 void transitionSlot(ID3D12GraphicsCommandList* cl, XessSlot& slot, bool forDispatch) {
     constexpr D3D12_RESOURCE_STATES kCommon = D3D12_RESOURCE_STATE_COMMON;
@@ -155,6 +167,9 @@ struct IntelXessEngine::Impl {
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> ownDepthSrv;
     ID3D11Texture2D* ownDepthSrvSource = nullptr;
     unsigned evalCount = 0;
+    bool allowZeroCopyOutput = false;
+    bool lastEvalZeroCopy = false;
+    uint32_t lastOutputSlot = UINT32_MAX;
 
     void setError(const wchar_t* msg) {
         const bool changed = std::wcscmp(error, msg) != 0;
@@ -174,11 +189,14 @@ struct IntelXessEngine::Impl {
     void releaseSlots() {
         for (auto& s : slots) {
             s.depthUav.Reset();
+            s.outputSrv.Reset();
             s.color.reset();
             s.depth.reset();
             s.motion.reset();
             s.output.reset();
         }
+        lastEvalZeroCopy = false;
+        lastOutputSlot = UINT32_MAX;
     }
 
     void destroyXessContext() {
@@ -386,6 +404,7 @@ struct IntelXessEngine::Impl {
                 setError(L"failed to create depth UAV for XeSS");
                 return false;
             }
+            device->CreateShaderResourceView(s.output.d3d11.Get(), nullptr, &s.outputSrv);
         }
 
         xess::ContextHandle newCtx = nullptr;
@@ -439,9 +458,13 @@ struct IntelXessEngine::Impl {
     }
 
     void fillSharedInputs(ID3D11DeviceContext* context, const TemporalFrameInputs& in,
-                          XessSlot& slot, ID3D11ShaderResourceView* depthSrv) {
+                          XessSlot& slot, ID3D11ShaderResourceView* depthSrv, bool directDepthCopy) {
         context->CopyResource(slot.color.d3d11.Get(), in.color);
         context->CopyResource(slot.motion.d3d11.Get(), in.motionVectors);
+        if (directDepthCopy) {
+            context->CopyResource(slot.depth.d3d11.Get(), in.depth);
+            return;
+        }
 
         Microsoft::WRL::ComPtr<ID3D11ComputeShader> prevCs;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> prevSrv;
@@ -471,6 +494,7 @@ struct IntelXessEngine::Impl {
     }
 
     bool evaluate(ID3D11DeviceContext* context, const TemporalFrameInputs& in, ID3D11Texture2D* dest) {
+        lastEvalZeroCopy = false;
         if (!ready || !context || !dest) return false;
         const wchar_t* reason = nullptr;
         if (!in.isValid(&reason)) { setError(reason ? reason : L"invalid temporal inputs"); return false; }
@@ -495,9 +519,13 @@ struct IntelXessEngine::Impl {
             return false;
         }
 
-        ID3D11ShaderResourceView* depthSrv = depthSrvFor(in);
-        if (!depthSrv) { setError(L"depth SRV unavailable"); return false; }
-        if (!ensureDepthShader()) return false;
+        const bool directDepthCopy = canDirectCopyDepthTex(in.depth, in.renderWidth, in.renderHeight);
+        ID3D11ShaderResourceView* depthSrv = nullptr;
+        if (!directDepthCopy) {
+            depthSrv = depthSrvFor(in);
+            if (!depthSrv) { setError(L"depth SRV unavailable"); return false; }
+            if (!ensureDepthShader()) return false;
+        }
         if (!ensureResources(in, colorDesc, motionDesc, destDesc)) return false;
 
         Microsoft::WRL::ComPtr<ID3D11DeviceContext4> ctx4;
@@ -546,13 +574,18 @@ struct IntelXessEngine::Impl {
         }
 
         transitionSlot(cl, slot, false);
-        fillSharedInputs(context, in, slot, depthSrv);
+        fillSharedInputs(context, in, slot, depthSrv, directDepthCopy);
 
         const uint64_t done = bridge.submitAfterD3D11Signal(ctx4.Get(), slotIndex);
         if (done == 0) { setError(L"bridge submit failed"); return false; }
         if (!bridge.waitOnD3D11(ctx4.Get(), done)) { setError(L"D3D11 wait on D3D12 fence failed"); return false; }
 
-        context->CopyResource(dest, slot.output.d3d11.Get());
+        lastOutputSlot = slotIndex;
+        if (allowZeroCopyOutput && slot.outputSrv) {
+            lastEvalZeroCopy = true;
+        } else {
+            context->CopyResource(dest, slot.output.d3d11.Get());
+        }
         resetPending = false;
         ++evalCount;
         if (evalCount == 1) {
@@ -589,5 +622,17 @@ bool IntelXessEngine::evaluate(ID3D11DeviceContext* context, const TemporalFrame
     return impl_->evaluate(context, inputs, destination);
 }
 void IntelXessEngine::resetHistory() { impl_->resetPending = true; }
+void IntelXessEngine::setAllowZeroCopyOutput(bool allow) { impl_->allowZeroCopyOutput = allow; }
+bool IntelXessEngine::wasLastEvalZeroCopy() const {
+    return impl_->lastEvalZeroCopy && impl_->lastOutputSlot < D3D11D3D12Bridge::kAllocatorCount;
+}
+ID3D11Texture2D* IntelXessEngine::latestOutputTexture() const {
+    if (!wasLastEvalZeroCopy()) return nullptr;
+    return impl_->slots[impl_->lastOutputSlot].output.d3d11.Get();
+}
+ID3D11ShaderResourceView* IntelXessEngine::latestOutputSrv() const {
+    if (!wasLastEvalZeroCopy()) return nullptr;
+    return impl_->slots[impl_->lastOutputSlot].outputSrv.Get();
+}
 
 } // namespace edpe

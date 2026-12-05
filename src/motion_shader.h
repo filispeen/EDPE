@@ -265,7 +265,8 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
                 if ((sceneStencil.Load(int3(sc, 0)).g & kCockpitStencilBit) == 0u) continue;
                 float4 nwm = weaponMotion.Load(int3(sc, 0));
                 if (nwm.w > 0.5 && nwm.w < 1.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= 90000.0) {
-                    if (length(wm.xy - nwm.xy) <= 25.0) {
+                    float2 diff = wm.xy - nwm.xy;
+                    if (dot(diff, diff) <= 625.0) {
                         localAgreed = true;
                         break;
                     }
@@ -273,9 +274,11 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
             }
             if (!localAgreed) {
                 float2 nAvg = float2(0.0, 0.0);
-                if (sampleCockpitNeighborMotion(pixCoord, maxCoord, nAvg) &&
-                    length(wm.xy - nAvg) > 25.0) {
-                    return false;
+                if (sampleCockpitNeighborMotion(pixCoord, maxCoord, nAvg)) {
+                    float2 diff = wm.xy - nAvg;
+                    if (dot(diff, diff) > 625.0) {
+                        return false;
+                    }
                 }
             }
         }
@@ -303,14 +306,16 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
         }
         if (nCount >= 3) {
             float2 nAvg = nSum / float(nCount);
-            float maxDev = 0.0;
+            float maxDevSq = 0.0;
             [unroll]
             for (int j = 0; j < 4; ++j) {
                 if (j < nCount) {
-                    maxDev = max(maxDev, length(nSamples[j] - nAvg));
+                    float2 d = nSamples[j] - nAvg;
+                    maxDevSq = max(maxDevSq, dot(d, d));
                 }
             }
-            if (maxDev <= 8.0 && length(wm.xy - nAvg) > 12.0) {
+            float2 dm = wm.xy - nAvg;
+            if (maxDevSq <= 64.0 && dot(dm, dm) > 144.0) {
                 wm.xy = nAvg;
             }
         }

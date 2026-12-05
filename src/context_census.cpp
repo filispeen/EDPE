@@ -12881,6 +12881,17 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         if (useTaaZeroCopy) {
             upscaler.setTaaOutputFormat(outFormat);
         }
+        const bool allowBridgeZeroCopy =
+            (activeBackend == edpe::UpscalerBackend::AmdFsr || activeBackend == edpe::UpscalerBackend::IntelXess) &&
+            !isHdrColor &&
+            !s_cmp_seq.active &&
+            !s_hud_debug_view.load(std::memory_order_relaxed) &&
+            !fg_active &&
+            (outFormat == DXGI_FORMAT_R8G8B8A8_UNORM ||
+             outFormat == DXGI_FORMAT_B8G8R8A8_UNORM ||
+             outFormat == DXGI_FORMAT_R10G10B10A2_UNORM ||
+             outFormat == DXGI_FORMAT_R16G16B16A16_FLOAT);
+        upscaler.setBridgeZeroCopyAllowed(allowBridgeZeroCopy);
         const bool canDeferSharpen =
             (activeBackend != edpe::UpscalerBackend::Taa) &&
             (activeBackend != edpe::UpscalerBackend::DittoSr) &&
@@ -12969,10 +12980,13 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 visorWasDiverted ||
                 s_hud_debug_view.load(std::memory_order_relaxed);
 
+            const bool useBridgeZeroCopy = upscaler.wasLastEvalBridgeZeroCopy();
             ID3D11Texture2D* resolvedWorldTex =
-                useTaaZeroCopy ? upscaler.getTaaLatestDisplayTexture() : evalDestination;
+                useTaaZeroCopy ? upscaler.getTaaLatestDisplayTexture() :
+                (useBridgeZeroCopy ? upscaler.getBridgeLatestOutputTexture() : evalDestination);
             ID3D11ShaderResourceView* resolvedWorldSrv =
-                useTaaZeroCopy ? upscaler.getTaaLatestDisplaySrv() : s_dlss_output_srv.Get();
+                useTaaZeroCopy ? upscaler.getTaaLatestDisplaySrv() :
+                (useBridgeZeroCopy ? upscaler.getBridgeLatestOutputSrv() : s_dlss_output_srv.Get());
             const bool hasOffscreenWorldOutput =
                 (resolvedWorldTex != nullptr && resolvedWorldTex != backbuffer && resolvedWorldSrv != nullptr);
 

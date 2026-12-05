@@ -139,6 +139,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> savedHoloPs_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> savedHoloCb13_;
     bool isHoloRemapped_ = false;
+    float lastHoloRemapWords_[8]{};
+    bool hasHoloRemapCbData_ = false;
 
     // Ресурси Geometry Shader для смуг суперкруїзу:
     Microsoft::WRL::ComPtr<ID3D11GeometryShader> supercruiseBarsGs_;
@@ -149,6 +151,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> savedBarsGsCb0_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> savedBarsRs_;
     bool isBarsActive_ = false;
+    float lastBarsStripParams_[4]{};
+    bool hasBarsCbData_ = false;
 
     // Позаекранні текстури інтерфейсу на нативній роздільності екрана D:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> hdrLayerTex_;       // R16G16B16A16_FLOAT

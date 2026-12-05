@@ -39,6 +39,11 @@ public:
 
     void resetHistory();
 
+    void setAllowZeroCopyOutput(bool allow);
+    bool wasLastEvalZeroCopy() const;
+    ID3D11Texture2D* latestOutputTexture() const;
+    ID3D11ShaderResourceView* latestOutputSrv() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

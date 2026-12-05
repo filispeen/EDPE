@@ -173,6 +173,10 @@ public:
     const wchar_t* fsr4LastError() const;
     // The adapter is not an AMD GPU, so FSR 4 was not probed (fsr4LastError() says which GPU).
     bool isFsr4VendorBlocked() const;
+    void setFsr4AllowZeroCopyOutput(bool allow);
+    bool wasLastEvalFsr4ZeroCopy() const;
+    ID3D11Texture2D* latestFsr4OutputTexture() const;
+    ID3D11ShaderResourceView* latestFsr4OutputSrv() const;
 
 private:
     bool tryInitFsr4();
@@ -345,6 +349,10 @@ public:
         uint32_t outputWidth, uint32_t outputHeight) const override;
 
     std::string describeProvider() const { return engine_.providerLabel(); }
+    void setAllowZeroCopyOutput(bool allow) { engine_.setAllowZeroCopyOutput(allow); }
+    bool wasLastEvalZeroCopy() const { return engine_.wasLastEvalZeroCopy(); }
+    ID3D11Texture2D* latestOutputTexture() const { return engine_.latestOutputTexture(); }
+    ID3D11ShaderResourceView* latestOutputSrv() const { return engine_.latestOutputSrv(); }
 
 private:
     IntelXessEngine engine_;
@@ -436,6 +444,25 @@ public:
     ID3D11ShaderResourceView* getTaaLatestDisplaySrv() const {
         return (currentBackendType_ == UpscalerBackend::BasicTaa)
             ? basicTaaBackend_.latestDisplaySrv() : taaBackend_.latestDisplaySrv();
+    }
+    void setBridgeZeroCopyAllowed(bool allow) {
+        amdBackend_.setFsr4AllowZeroCopyOutput(allow);
+        intelBackend_.setAllowZeroCopyOutput(allow);
+    }
+    bool wasLastEvalBridgeZeroCopy() const {
+        if (currentBackendType_ == UpscalerBackend::AmdFsr) return amdBackend_.wasLastEvalFsr4ZeroCopy();
+        if (currentBackendType_ == UpscalerBackend::IntelXess) return intelBackend_.wasLastEvalZeroCopy();
+        return false;
+    }
+    ID3D11Texture2D* getBridgeLatestOutputTexture() const {
+        if (currentBackendType_ == UpscalerBackend::AmdFsr) return amdBackend_.latestFsr4OutputTexture();
+        if (currentBackendType_ == UpscalerBackend::IntelXess) return intelBackend_.latestOutputTexture();
+        return nullptr;
+    }
+    ID3D11ShaderResourceView* getBridgeLatestOutputSrv() const {
+        if (currentBackendType_ == UpscalerBackend::AmdFsr) return amdBackend_.latestFsr4OutputSrv();
+        if (currentBackendType_ == UpscalerBackend::IntelXess) return intelBackend_.latestOutputSrv();
+        return nullptr;
     }
 
     void requestReset() { pendingReset_ = true; }

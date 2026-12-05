@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
 #include <vector>
@@ -538,8 +539,9 @@ bool UiLayer::initialize(ID3D11Device* device) {
     {
         D3D11_BUFFER_DESC gsCbd{};
         gsCbd.ByteWidth = 16;
-        gsCbd.Usage = D3D11_USAGE_DEFAULT;
+        gsCbd.Usage = D3D11_USAGE_DYNAMIC;
         gsCbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        gsCbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         device_->CreateBuffer(&gsCbd, nullptr, &supercruiseBarsCb_);
 
         D3D11_RASTERIZER_DESC rd{};
@@ -556,8 +558,9 @@ bool UiLayer::initialize(ID3D11Device* device) {
     {
         D3D11_BUFFER_DESC hbd{};
         hbd.ByteWidth = sizeof(HoloRemapParams);
-        hbd.Usage = D3D11_USAGE_DEFAULT;
+        hbd.Usage = D3D11_USAGE_DYNAMIC;
         hbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        hbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         device_->CreateBuffer(&hbd, nullptr, &holoRemapCb_);
     }
 
@@ -724,6 +727,7 @@ void UiLayer::shutdown() {
     for (auto& a : holoPatchAttempted_) a = false;
     holoRemapCb_.Reset();
     isHoloRemapped_ = false;
+    hasHoloRemapCbData_ = false;
 
     savedBarsGs_.Reset();
     savedBarsGsCb0_.Reset();
@@ -733,6 +737,7 @@ void UiLayer::shutdown() {
     barsRasterNoScissor_.Reset();
     barsRasterScissor_.Reset();
     isBarsActive_ = false;
+    hasBarsCbData_ = false;
 
     zeroBloomTex_.Reset();
     zeroBloomSrv_.Reset();
@@ -1137,7 +1142,15 @@ bool UiLayer::beginHoloRemap(ID3D11DeviceContext* context, uint64_t psHash,
 
     savedHoloPs_ = origPs;
     context->PSGetConstantBuffers(13, 1, savedHoloCb13_.GetAddressOf());
-    context->UpdateSubresource(holoRemapCb_.Get(), 0, nullptr, &params, 0, 0);
+    if (!hasHoloRemapCbData_ || std::memcmp(lastHoloRemapWords_, &params, sizeof(params)) != 0) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context->Map(holoRemapCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
+            std::memcpy(mapped.pData, &params, sizeof(params));
+            context->Unmap(holoRemapCb_.Get(), 0);
+            std::memcpy(lastHoloRemapWords_, &params, sizeof(params));
+            hasHoloRemapCbData_ = true;
+        }
+    }
     ID3D11Buffer* cb13 = holoRemapCb_.Get();
     context->PSSetConstantBuffers(13, 1, &cb13);
     context->PSSetShader(holoPatchedPs_[slot].Get(), nullptr, 0);
@@ -1185,7 +1198,15 @@ bool UiLayer::beginSupercruiseBars(ID3D11DeviceContext* context, UINT renderW, U
         scissorOn = (rd.ScissorEnable != FALSE);
     }
 
-    context->UpdateSubresource(supercruiseBarsCb_.Get(), 0, nullptr, stripParams, 0, 0);
+    if (!hasBarsCbData_ || std::memcmp(lastBarsStripParams_, stripParams, sizeof(stripParams)) != 0) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context->Map(supercruiseBarsCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
+            std::memcpy(mapped.pData, stripParams, sizeof(stripParams));
+            context->Unmap(supercruiseBarsCb_.Get(), 0);
+            std::memcpy(lastBarsStripParams_, stripParams, sizeof(stripParams));
+            hasBarsCbData_ = true;
+        }
+    }
     ID3D11Buffer* cb0 = supercruiseBarsCb_.Get();
     context->GSSetConstantBuffers(0, 1, &cb0);
     context->RSSetState(scissorOn ? barsRasterScissor_.Get() : barsRasterNoScissor_.Get());

@@ -137,7 +137,19 @@ struct Fsr4Slot {
     SharedBridgeTexture motion;
     SharedBridgeTexture output;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depthUav;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outputSrv;
 };
+
+bool canDirectCopyDepthTex(ID3D11Texture2D* depthTex, uint32_t width, uint32_t height) {
+    if (!depthTex || width == 0 || height == 0) return false;
+    D3D11_TEXTURE2D_DESC d{};
+    depthTex->GetDesc(&d);
+    return d.Width == width && d.Height == height &&
+           d.MipLevels == 1 && d.ArraySize == 1 && d.SampleDesc.Count == 1 &&
+           (d.Format == DXGI_FORMAT_R32_FLOAT ||
+            d.Format == DXGI_FORMAT_R32_TYPELESS ||
+            d.Format == DXGI_FORMAT_D32_FLOAT);
+}
 
 // The shared textures rest in COMMON between uses. For the dispatch FSR reads color, depth and motion and writes
 // output; `forDispatch` false returns all four to COMMON.
@@ -181,6 +193,9 @@ struct Fsr4Engine::Impl {
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> ownDepthSrv;
     ID3D11Texture2D* ownDepthSrvSource = nullptr;
     unsigned evalCount = 0;
+    bool allowZeroCopyOutput = false;
+    bool lastEvalZeroCopy = false;
+    uint32_t lastOutputSlot = UINT32_MAX;
 
     void setError(const wchar_t* msg) {
         // Log only when the message changes so a persistent failure does not flood edpe.log.
@@ -288,11 +303,14 @@ struct Fsr4Engine::Impl {
         destroyContext();
         for (auto& s : slots) {
             s.depthUav.Reset();
+            s.outputSrv.Reset();
             s.color.reset();
             s.depth.reset();
             s.motion.reset();
             s.output.reset();
         }
+        lastEvalZeroCopy = false;
+        lastOutputSlot = UINT32_MAX;
         renderW = renderH = outputW = outputH = 0;
         colorFmt = motionFmt = outputFmt = DXGI_FORMAT_UNKNOWN;
     }
@@ -324,6 +342,7 @@ struct Fsr4Engine::Impl {
             }
             const HRESULT hr = device->CreateUnorderedAccessView(s.depth.d3d11.Get(), nullptr, &s.depthUav);
             if (FAILED(hr)) { setErrorF(L"CreateUnorderedAccessView(depth) failed", hr); destroyResources(); return false; }
+            device->CreateShaderResourceView(s.output.d3d11.Get(), nullptr, &s.outputSrv);
         }
 
         ffxCreateBackendDX12Desc backend{};
@@ -418,7 +437,8 @@ struct Fsr4Engine::Impl {
     // Checks the inputs, makes the persistent resources match them and fetches the D3D11.4 context. On failure it
     // sets the error and returns false. `depthSrv` is the shader view of the game's depth.
     bool prepareFrame(ID3D11DeviceContext* context, const TemporalFrameInputs& in, ID3D11Texture2D* dest,
-                      ID3D11ShaderResourceView*& depthSrv, Microsoft::WRL::ComPtr<ID3D11DeviceContext4>& ctx4) {
+                      ID3D11ShaderResourceView*& depthSrv, bool& directDepthCopy,
+                      Microsoft::WRL::ComPtr<ID3D11DeviceContext4>& ctx4) {
         const wchar_t* reason = nullptr;
         if (!in.isValid(&reason)) { setError(reason ? reason : L"invalid temporal inputs"); return false; }
         if (!in.color || !in.motionVectors) { setError(L"color or motion vector texture missing"); return false; }
@@ -440,9 +460,14 @@ struct Fsr4Engine::Impl {
         }
         if (colorDesc.SampleDesc.Count != 1 || destDesc.SampleDesc.Count != 1) { setError(L"multisampled texture"); return false; }
 
-        depthSrv = depthSrvFor(in);
-        if (!depthSrv) { setError(L"depth shader resource view unavailable"); return false; }
-        if (!ensureDepthShader()) return false;
+        directDepthCopy = canDirectCopyDepthTex(in.depth, in.renderWidth, in.renderHeight);
+        if (!directDepthCopy) {
+            depthSrv = depthSrvFor(in);
+            if (!depthSrv) { setError(L"depth shader resource view unavailable"); return false; }
+            if (!ensureDepthShader()) return false;
+        } else {
+            depthSrv = nullptr;
+        }
         if (!ensureResources(in, colorDesc, motionDesc, destDesc)) return false;
 
         if (FAILED(context->QueryInterface(IID_PPV_ARGS(&ctx4)))) { setError(L"ID3D11DeviceContext4 unavailable"); return false; }
@@ -491,9 +516,13 @@ struct Fsr4Engine::Impl {
     // D3D11 side: copies color and motion into the slot's shared textures and converts depth to R32_FLOAT with a small
     // compute pass. All of it executes before the fence signal in submitAfterD3D11Signal.
     void fillSharedInputs(ID3D11DeviceContext* context, const TemporalFrameInputs& in, Fsr4Slot& slot,
-                          ID3D11ShaderResourceView* depthSrv) {
+                          ID3D11ShaderResourceView* depthSrv, bool directDepthCopy) {
         context->CopyResource(slot.color.d3d11.Get(), in.color);
         context->CopyResource(slot.motion.d3d11.Get(), in.motionVectors);
+        if (directDepthCopy) {
+            context->CopyResource(slot.depth.d3d11.Get(), in.depth);
+            return;
+        }
         {
             // Preserve the compute state the game or EDPE may have bound.
             Microsoft::WRL::ComPtr<ID3D11ComputeShader> prevCs;
@@ -527,10 +556,12 @@ struct Fsr4Engine::Impl {
     // One frame: validates the inputs, copies them into the slot's shared textures, dispatches FSR 4 on the D3D12
     // queue and copies the result into `dest`. Returns false, with an error message, without touching `dest`.
     bool evaluate(ID3D11DeviceContext* context, const TemporalFrameInputs& in, ID3D11Texture2D* dest) {
+        lastEvalZeroCopy = false;
         if (!ready) return false;
         ID3D11ShaderResourceView* depthSrv = nullptr;
+        bool directDepthCopy = false;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext4> ctx4;
-        if (!prepareFrame(context, in, dest, depthSrv, ctx4)) return false;
+        if (!prepareFrame(context, in, dest, depthSrv, directDepthCopy, ctx4)) return false;
 
         uint32_t slotIndex = 0;
         ID3D12GraphicsCommandList* cl = bridge.beginCommandList(slotIndex);
@@ -538,13 +569,18 @@ struct Fsr4Engine::Impl {
         Fsr4Slot& slot = slots[slotIndex];
 
         if (!recordDispatch(cl, slot, in)) return false;
-        fillSharedInputs(context, in, slot, depthSrv);
+        fillSharedInputs(context, in, slot, depthSrv, directDepthCopy);
 
         const uint64_t done = bridge.submitAfterD3D11Signal(ctx4.Get(), slotIndex);
         if (done == 0) { setError(L"bridge submit failed"); return false; }
         if (!bridge.waitOnD3D11(ctx4.Get(), done)) { setError(L"D3D11 wait on D3D12 fence failed"); return false; }
 
-        context->CopyResource(dest, slot.output.d3d11.Get());
+        lastOutputSlot = slotIndex;
+        if (allowZeroCopyOutput && slot.outputSrv) {
+            lastEvalZeroCopy = true;
+        } else {
+            context->CopyResource(dest, slot.output.d3d11.Get());
+        }
         resetPending = false;
         ++evalCount;
         if (evalCount == 1) {
@@ -633,6 +669,24 @@ void Fsr4Engine::resetHistory() {
     if (impl_) impl_->resetPending = true;
 }
 
+void Fsr4Engine::setAllowZeroCopyOutput(bool allow) {
+    if (impl_) impl_->allowZeroCopyOutput = allow;
+}
+
+bool Fsr4Engine::wasLastEvalZeroCopy() const {
+    return impl_ && impl_->lastEvalZeroCopy && impl_->lastOutputSlot < D3D11D3D12Bridge::kAllocatorCount;
+}
+
+ID3D11Texture2D* Fsr4Engine::latestOutputTexture() const {
+    if (!wasLastEvalZeroCopy()) return nullptr;
+    return impl_->slots[impl_->lastOutputSlot].output.d3d11.Get();
+}
+
+ID3D11ShaderResourceView* Fsr4Engine::latestOutputSrv() const {
+    if (!wasLastEvalZeroCopy()) return nullptr;
+    return impl_->slots[impl_->lastOutputSlot].outputSrv.Get();
+}
+
 #else // FSR 4 support not compiled in: inert stub so callers need no #if.
 
 struct Fsr4Engine::Impl {
@@ -649,6 +703,10 @@ const wchar_t* Fsr4Engine::lastError() const { return impl_ ? impl_->error : L""
 const char* Fsr4Engine::providerVersion() const { return ""; }
 bool Fsr4Engine::evaluate(ID3D11DeviceContext*, const TemporalFrameInputs&, ID3D11Texture2D*) { return false; }
 void Fsr4Engine::resetHistory() {}
+void Fsr4Engine::setAllowZeroCopyOutput(bool) {}
+bool Fsr4Engine::wasLastEvalZeroCopy() const { return false; }
+ID3D11Texture2D* Fsr4Engine::latestOutputTexture() const { return nullptr; }
+ID3D11ShaderResourceView* Fsr4Engine::latestOutputSrv() const { return nullptr; }
 
 #endif
 

@@ -116,7 +116,13 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> reactive_output_srv_;
 
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cached_stencil_srv_[2];
+    ID3D11Resource* cached_stencil_res_[2] = {nullptr, nullptr};
     int cached_stencil_next_ = 0;
+
+    ID3D11ShaderResourceView* validated_depth_srv_ = nullptr;
+    ID3D11Resource* validated_depth_res_ = nullptr;
+    UINT validated_depth_w_ = 0;
+    UINT validated_depth_h_ = 0;
 
     UINT width_ = 0;
     UINT height_ = 0;
