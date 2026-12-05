@@ -2410,7 +2410,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
 
                             bool autoAs = (cfg.dittoSrAntiShimmer < 0.0f);
-                            if (toggleSwitch("DittoSR Anti-Shimmer Auto", &autoAs, mStyle, uiScale)) {
+                            if (toggleSwitch("DittoSR Anti-Shimmer Auto", &autoAs, mStyle.useSwitches, mStyle, uiScale)) {
                                 cfg.dittoSrAntiShimmer = autoAs ? -1.0f : 0.60f;
                                 ContextCensusApplyDittoSrSettings();
                                 cfg.save();
@@ -2425,7 +2425,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
 
                             bool hist10 = cfg.dittoSrHistory10Bit;
-                            if (toggleSwitch("DittoSR 10-bit History (RGB10A2)", &hist10, mStyle, uiScale)) {
+                            if (toggleSwitch("DittoSR 10-bit History (RGB10A2)", &hist10, mStyle.useSwitches, mStyle, uiScale)) {
                                 cfg.dittoSrHistory10Bit = hist10;
                                 ContextCensusApplyDittoSrSettings();
                                 cfg.save();

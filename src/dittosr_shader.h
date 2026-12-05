@@ -244,13 +244,36 @@ float2 motionAt(int2 p, out float dmin) {
     return motionOf(p, best);
 }
 
+#if !EDPE_NO_LDS
 groupshared float gsHit[64], gsSeen[64];
+#endif
 
 void change(uint li) {
-    // (64 threads: 4 per cell, 4 points each)
     float e = encExposure();
+    int2 r = int2(rs);
+#if EDPE_NO_LDS
+    if (li != 0) return;
+    float s = 0.0;
+    [loop] for (int cell = 0; cell < 16; cell++) {
+        int2 cp = int2(cell % 4, cell / 4);
+        float c = 0.0, n = 0.0;
+        [loop] for (int i = 0; i < 16; i++) {
+            float2 g = (float2(cp * 4 + int2(i % 4, i / 4)) + 0.5) / 16.0;
+            int2 q = int2(g * float2(r));
+            float dmin;
+            float2 puv = (float2(q) + 0.5) * rsRcp - motionAt(q, dmin);
+            if (any(puv < 0.0) || any(puv > 1.0)) continue;
+            float3 cur = enc(Color.Load(int3(q, 0)).rgb, e);
+            float d = abs(dot(cur - Hist.SampleLevel(linearClamp, puv, 0.0).rgb, float3(0.25, 0.5, 0.25)));
+            c += step(0.1, d); n += 1.0;
+        }
+        s += n > 0.0 ? c / n : 0.0;
+    }
+    ChangeOut[uint2(0, 0)] = reset > 0.5 ? 0.0 : s / 16.0;
+#else
+    // (64 threads: 4 per cell, 4 points each)
     int cell = (int)li / 4, part = (int)li % 4;
-    int2 cp = int2(cell % 4, cell / 4), r = int2(rs);
+    int2 cp = int2(cell % 4, cell / 4);
     float n = 0.0, c = 0.0;
     for (int i = part * 4; i < part * 4 + 4; i++) {
         float2 g = (float2(cp * 4 + int2(i % 4, i / 4)) + 0.5) / 16.0;
@@ -272,20 +295,25 @@ void change(uint li) {
         s += nn > 0.0 ? cc / nn : 0.0;
     }
     ChangeOut[uint2(0, 0)] = reset > 0.5 ? 0.0 : s / 16.0;
+#endif
 }
 
+#if !EDPE_NO_LDS
 groupshared float gsLog[64];
 groupshared float gsDepth[100];  // (the group's 8 x 8 and a pixel around: the depths, un-inverted)
+#endif
 
-// The auto exposure (the game set FSR's auto exposure flag and gave no exposure): FSR 3.1's, 1 / (9.6 x the scene's
-// average luminance - geometric, of the colour without its pre-exposure), here over 32 x 32 points of the render image,
-// eased over the frames (0.1 a frame in log2: it only sets where DittoSR's encoding compresses - undone on decoding,
-// a lag changes no brightness). Without it a game's HDR far above 1 - a bright sky - was compressed so far that an edge
-// against it, blended there, came out darker than the light it mixes: a dark outline against the sky (The Witcher 3).
-// At most 1 (0.2.4's): a dark scene - a lit figure on a black menu - raised it thousands of times, the figure's light
-// then all in the compression's shoulder, its history's slightest errors light and dark grain once decoded
 void autoexp(uint li) {
     int2 r = int2(rs);
+#if EDPE_NO_LDS
+    if (li != 0) return;
+    float t = 0.0;
+    [loop] for (int k = 0; k < 1024; k++) {
+        int2 q = int2((float2(k % 32, k / 32) + 0.5) / 32.0 * float2(r));
+        float3 c = max(Color.Load(int3(q, 0)).rgb, 0.0) / max(preExposure, 1e-8);
+        t += log2(max(dot(c, float3(0.2126, 0.7152, 0.0722)), 1e-5));
+    }
+#else
     float s = 0.0;
     for (int i = 0; i < 16; i++) {
         int k = (int)li * 16 + i;
@@ -298,8 +326,8 @@ void autoexp(uint li) {
     if (li != 0) return;
     float t = 0.0;
     for (int j = 0; j < 64; j++) t += gsLog[j];
-    float target = min(-log2(2.4) - t / 1024.0, 0.0);  // (log2 of the exposure: FSR's x 4 - a little more compression,
-    // as DittoSR's encoding was tuned: with FSR's own, bright HDR trails behind wrong vectors weighed more (tiles80 3x -2 dB))
+#endif
+    float target = min(-log2(2.4) - t / 1024.0, 0.0);
     float prev = Exposure.Load(int3(0, 0, 0));
     bool fresh = reset > 0.5 || !(prev > 1e-12 && prev < 1e12);
     ExposureOut[uint2(0, 0)] = exp2(fresh ? target : lerp(log2(prev), target, 0.1));
@@ -312,6 +340,12 @@ void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_G
         else if (gid.x == 1 && autoExposure > 0.5) autoexp(li);
         return;
     }
+#if EDPE_NO_LDS
+    if (any(id >= (uint2)rs)) return;
+    float dmin;
+    float2 v = motionAt(int2(id), dmin);
+    Out[id] = float4(2.0 * v, 0.0, 1.0 - dmin);
+#else
     // (the nearest of the 3x3: a moving silhouette's own motion over the background around it - its depths from the
     // group's 10 x 10 tile, each loaded once (clamped to the render image, as motionAt): 1.56 loads a pixel, not the 4
     // gathers (16 texels for its 9) each pixel made until 0.5.0)
@@ -329,6 +363,7 @@ void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_G
     }
     float2 v = motionOf(int2(id), best);
     Out[id] = float4(2.0 * v, 0.0, 1.0 - dmin);
+#endif
 }
 )DITTO_HLSL";
 
@@ -397,7 +432,9 @@ void motionCore(float2 uv, float4 mda4, float lc, float lmn, float lmx, out floa
 }
 
 
+#if !EDPE_NO_LDS
 groupshared float gsLuma[100];  // (the group's 8 x 8 and a sample around: each encoded once, not by its 9 neighbours)
+#endif
 
 [numthreads(8, 8, 1)]
 void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_GroupIndex) {
@@ -405,6 +442,18 @@ void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_G
     int2 p = int2(id), cs = int2(rs) - 1;
     // the colour's luma here and the 3x3's spread (the reactive test - only when it is on)
     bool lumas = autoReactive > 0.0;
+#if EDPE_NO_LDS
+    if (any(id >= (uint2)rs)) return;
+    float lc = 0.0, lmn = 1.0, lmx = 0.0;
+    if (lumas) {
+        [unroll] for (int i = 0; i < 9; i++) {
+            int2 q = clamp(p + int2(i % 3 - 1, i / 3 - 1), int2(0, 0), cs);
+            float l = dot(enc(Color.Load(int3(q, 0)).rgb, e), float3(0.25, 0.5, 0.25));
+            lmn = min(lmn, l), lmx = max(lmx, l);
+            if (i == 4) lc = l;
+        }
+    }
+#else
     if (lumas) {
         for (int i = (int)li; i < 100; i += 64) {
             int2 q = clamp(int2(gid * 8) - 1 + int2(i % 10, i / 10), int2(0, 0), cs);
@@ -422,6 +471,7 @@ void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_G
             if (i == 4) lc = l;
         }
     }
+#endif
     float4 ax;
     motionCore((float2(id) + 0.5) * rsRcp, Mda.Load(int3(p, 0)), lc, lmn, lmx, ax);
     Out[id] = ax;
@@ -594,7 +644,9 @@ void put(uint2 id, float3 g, float2 stab, float e) { put(id, g, stab, e, g); }
 #define GY 8
 #define TILE (GX + 4)   // (the tile's row pitch: the group's width at ratio 1 and its margin)
 #define TILEH (GY + 4)
+#if !EDPE_NO_LDS
 groupshared hf3 gsTile[TILE * TILEH];  // (the samples encoded, in YCoCg: converted once, not by each pixel's 3x3)
+#endif
 
 int2 sampleBase(uint2 p) {  // (the 3x3's centre sample, as main computes it)
     float2 uv = (float2(p) + 0.5) * osRcp, q = uv * rs;
@@ -609,6 +661,10 @@ hf3 sampleAt(int2 p, int2 cs, float e) {
 // nearest 2 x 2's range (no ringing) - where no history is left, an edge sharp from the first frame; the Gaussians'
 // estimate is soft there, and blocky at 3x. false: the 4 x 4 not all in the tile.
 bool spatial(float2 q, int2 t0, int2 tw, out float3 o) {
+#if EDPE_NO_LDS
+    o = 0.0;
+    return false;
+#else
     float2 g = q + jit - 0.5;  // (sample p stands for p + 0.5 - jit: in sample index space)
     int2 p1 = int2(floor(g));
     float2 f = g - float2(p1);
@@ -629,6 +685,7 @@ bool spatial(float2 q, int2 t0, int2 tw, out float3 o) {
     }
     o = clamp(s, mn, mx);
     return true;
+#endif
 }
 
 [numthreads(GX, GY, 1)]
@@ -638,6 +695,9 @@ R"DITTO_HLSL(void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, u
     int2 cs = int2(rs) - 1;
     uint2 g0 = gid * uint2(GX, GY);
     int2 t0 = sampleBase(g0) - 2, tw = sampleBase(min(g0 + uint2(GX - 1, GY - 1), (uint2)os - 1)) + 3 - t0;
+#if EDPE_NO_LDS
+    const bool tiled = false;
+#else
     bool tiled = tw.x <= TILE && tw.y <= TILEH;
     if (tiled) {
         // (the row by a float reciprocal: an integer division by tw.x costs more than the loads)
@@ -649,6 +709,7 @@ R"DITTO_HLSL(void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, u
         }
     }
     GroupMemoryBarrierWithGroupSync();
+#endif
     if (any(id >= (uint2)os)) return;
     float2 uv = (float2(id) + 0.5) * osRcp, q = uv * rs;
     float4 mda4 = MotionDepthClip.SampleLevel(linearClamp, uv, 0.0);
@@ -660,10 +721,13 @@ R"DITTO_HLSL(void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, u
     // (the samples' colour work at hf precision - half in the FP16 variant; positions and weights in float, the
     // moments in hf about the centre sample - no cancellation; the whole estimate in YCoCg, back to RGB once at the end)
     hf3 cc[9];
+#if !EDPE_NO_LDS
     [branch] if (inTile) {  // (one branch around the 9 reads, not one in each: 0.5 ms of 6 on a 2 CU RDNA 2)
         int o0 = (b0.y - t0.y - 1) * TILE + b0.x - t0.x - 1;
         [unroll] for (int i = 0; i < 9; i++) cc[i] = gsTile[o0 + (i / 3) * TILE + i % 3];
-    } else {
+    } else
+#endif
+    {
         [unroll] for (int i = 0; i < 9; i++) cc[i] = sampleAt(b0 + int2(i % 3 - 1, i / 3 - 1), cs, e);
     }
     hf3 sg = 0.0, ymn = 1e4, ymx = -1e4, m1h = 0.0, m2h = 0.0;
@@ -905,12 +969,14 @@ R"DITTO_HLSL(    float3 bc = 0.5 * (blo + bhi), ext3 = 0.5 * (bhi - blo) + 1.0 /
     // It replaces 0.3.0's flash fix - the detail held within the samples' range where bright - and history_sharpen off
     // there: without them the harness' bright sky sparkled less (25.5 -> 21.2 at 2x), 0.08 ms less on a 2 CU RDNA 2)
     float rb = max(res.r, max(res.g, res.b));
+#if !EDPE_NO_LDS
     [branch] if (rb > 0.8 && inTile) {
         int o0 = (b0.y - t0.y - 1) * TILE + b0.x - t0.x - 1;
         float smx = 0.0;
         [unroll] for (int i = 0; i < 9; i++) smx = max(smx, mxc((float3)gsTile[o0 + (i / 3) * TILE + i % 3]));
         res = lerp(res, min(res, smx), smoothstep(0.8, 0.9, rb));
     }
+#endif
 #if UP_MOM
     MomOut[id] = float2(tmY, tm2);  // (the moments for the next frame)
 #endif
@@ -924,7 +990,11 @@ R"DITTO_HLSL(    float3 bc = 0.5 * (blo + bhi), ext3 = 0.5 * (bhi - blo) + 1.0 /
     if (debugView > 1.5) {  // (the history as usual, the output a view of the decision)
         float3 v = debugView < 2.5 ? saturate(a).xxx : debugView < 3.5 ? sp.xxx : float3(saturate(t - 1.0), cut ? 1.0 : 0.0, cf);
         History[id] = hstore(id, res, stab);
+#if ANTI_SHIMMER
         StabOut[id] = stab2;
+#else
+        StabOut[id] = stab2.x;
+#endif
         Output[id] = float4(v, 1.0);
         return;
     }

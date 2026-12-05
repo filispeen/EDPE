@@ -7,6 +7,7 @@
 #include <cwchar>
 #include <d3dcompiler.h>
 #include <string>
+#include <vector>
 
 namespace edpe {
 
@@ -70,11 +71,28 @@ bool DittoSrPass::compileShader(const char* label, const char* bodyHlsl,
     source.push_back('\n');
     source.append(bodyHlsl);
 
+    std::vector<D3D_SHADER_MACRO> macros;
+    if (defines) {
+        for (const D3D_SHADER_MACRO* m = defines; m->Name != nullptr; ++m) {
+            macros.push_back(*m);
+        }
+    }
+    // vkd3d-shader 1.19 (Wine/Proton) does not implement indexed TGSM stores (E5017);
+    // disable LDS tile caches under Wine while keeping them active on native Windows.
+    if (edpe::isWineShaderRuntime()) {
+        macros.push_back({"EDPE_NO_LDS", "1"});
+    }
+    const D3D_SHADER_MACRO* finalDefines = nullptr;
+    if (!macros.empty()) {
+        macros.push_back({nullptr, nullptr});
+        finalDefines = macros.data();
+    }
+
     Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
     Microsoft::WRL::ComPtr<ID3DBlob> errors;
     const HRESULT hr = D3DCompile(
         source.data(), source.size(), label,
-        defines, nullptr, "main", "cs_5_0",
+        finalDefines, nullptr, "main", "cs_5_0",
         edpe::d3dCompileOptFlags(), 0,
         &bytecode, &errors);
     if (FAILED(hr) || !bytecode) {

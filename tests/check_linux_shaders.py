@@ -58,12 +58,12 @@ VKD3D_TARGETS: list[tuple[str, str, str, str, list[str]]] = [
     ("src/ui_blur_pass.cpp", "kUiBlurVsHlsl", "vs_main", "vs_4_0", []),
     ("src/ui_blur_pass.cpp", "kUiBlurPsHlsl", "ps_main", "ps_4_0", []),
     ("src/weapon_motion_shader.h", "kWeaponMotionRasterShader", "ps_main", "ps_5_0", []),
-    ("src/dittosr_shader.h", "kDittoSrConvertHlsl", "main", "cs_5_0", []),
-    ("src/dittosr_shader.h", "kDittoSrMotionHlsl", "main", "cs_5_0", []),
-    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", []),
-    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["ANTI_SHIMMER=1"]),
-    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["FUSED_MOTION=1"]),
-    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["FUSED_MOTION=1", "ANTI_SHIMMER=1"]),
+    ("src/dittosr_shader.h", "kDittoSrConvertHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1"]),
+    ("src/dittosr_shader.h", "kDittoSrMotionHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1"]),
+    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1"]),
+    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1", "ANTI_SHIMMER=1"]),
+    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1", "FUSED_MOTION=1"]),
+    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1", "FUSED_MOTION=1", "ANTI_SHIMMER=1"]),
     ("src/dittosr_shader.h", "kDittoSrSharpenHlsl", "main", "cs_5_0", []),
 ]
 
