@@ -7034,6 +7034,7 @@ static std::atomic<bool> s_weapon_motion_on_foot_atomic{false};
 static bool s_weapon_motion_logged_active = false;
 static std::atomic<bool> s_scene_depth_bound{false};
 static std::atomic<ID3D11Texture2D*> s_scene_depth_raw{nullptr};
+static std::atomic<ID3D11DepthStencilView*> s_scene_depth_dsv_raw{nullptr};
 static ID3D11DepthStencilView* s_scene_depth_dsv_ptr = nullptr;
 
 static inline void incContextCounterRelaxed(std::atomic<unsigned long long>& counter) {
@@ -7084,7 +7085,8 @@ static void tryCaptureDynamicViewmodelDrawInstanced(ID3D11DeviceContext* context
     if (depthTex) {
         s_weapon_motion.captureDrawIndexedInstanced(
             context, depthTex, index_count, instance_count,
-            start_index, base_vertex, start_instance, forward, onFoot);
+            start_index, base_vertex, start_instance, forward, onFoot,
+            s_scene_depth_dsv_raw.load(std::memory_order_acquire));
     }
 }
 
@@ -7104,7 +7106,8 @@ static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     if (depthTex) {
         s_weapon_motion.captureDrawIndexed(
             context, depthTex, index_count, start_index, base_vertex,
-            forward, s_weapon_motion_on_foot_atomic.load(std::memory_order_acquire));
+            forward, s_weapon_motion_on_foot_atomic.load(std::memory_order_acquire),
+            s_scene_depth_dsv_raw.load(std::memory_order_acquire));
     }
 }
 
@@ -7144,7 +7147,7 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
     if (immediate) {
         observeLoadingHologramDraw(context, index_count, instance_count);
     }
-    if (forward) {
+    if (forward && instance_count == 1u && index_count >= 1000u) {
         if (edpe::LoadingMeshReplacer::instance().tryReplaceDrawIndexedInstanced(
                 context, index_count, instance_count, start_index, base_vertex, start_instance, forward)) {
             return;
@@ -7991,10 +7994,15 @@ inline void cacheInstancePoolResource(ID3D11Resource* res, UINT byteWidth) {
     set.ways[targetWay].store(res, std::memory_order_release);
 }
 
+static std::atomic<bool> s_create_resource_hooks_active{false};
+
 inline void invalidateCachedResource(ID3D11Resource* res) {
     if (!res) return;
     const size_t idx = resourceCacheSetIndex(res);
     for (size_t w = 0; w < kResourceCacheWays; ++w) {
+        if (s_rejected_map_cache[idx].ways[w].load(std::memory_order_acquire) == res) {
+            s_rejected_map_cache[idx].ways[w].store(nullptr, std::memory_order_release);
+        }
         if (s_accepted_dot_cb_cache[idx].ways[w].load(std::memory_order_acquire) == res) {
             s_accepted_dot_cb_cache[idx].ways[w].store(nullptr, std::memory_order_release);
             s_accepted_dot_cb_cache[idx].bytes[w].store(0, std::memory_order_release);
@@ -8322,8 +8330,10 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
     bool verified_desc = false;
 
     // Guard against COM pointer ABA reuse before trusting a cached buffer size or redirecting mapped->pData.
+    // When CreateBuffer/CreateTexture2D hooks invalidate reused pointers on allocation, skip per-Map GetDesc().
+    const bool trustCreateHooks = s_create_resource_hooks_active.load(std::memory_order_acquire);
     if (is_scene_cb) {
-        if (verifyBounceBufferDesc(resource, 5376u, BounceBufferKind::SceneCb)) {
+        if (trustCreateHooks || verifyBounceBufferDesc(resource, 5376u, BounceBufferKind::SceneCb)) {
             verified_desc = true;
         } else {
             ID3D11Buffer* expectedTarget = static_cast<ID3D11Buffer*>(target);
@@ -8333,14 +8343,14 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
             is_scene_cb = false;
         }
     } else if (dot_cb_bytes > 0) {
-        if (verifyBounceBufferDesc(resource, dot_cb_bytes, BounceBufferKind::DotCb)) {
+        if (trustCreateHooks || verifyBounceBufferDesc(resource, dot_cb_bytes, BounceBufferKind::DotCb)) {
             verified_desc = true;
         } else {
             invalidateCachedResource(resource);
             dot_cb_bytes = 0u;
         }
     } else if (pool_bytes > 0) {
-        if (verifyBounceBufferDesc(resource, pool_bytes, BounceBufferKind::InstancePool)) {
+        if (trustCreateHooks || verifyBounceBufferDesc(resource, pool_bytes, BounceBufferKind::InstancePool)) {
             verified_desc = true;
         } else {
             invalidateCachedResource(resource);
@@ -14253,6 +14263,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                     scene_depth_source = depthTex;
             s_scene_depth_raw.store(scene_depth_source.Get(), std::memory_order_release);
                     s_scene_depth_dsv_ptr = dsv;
+                    s_scene_depth_dsv_raw.store(dsv, std::memory_order_release);
                     s_scene_depth_bound.store(true, std::memory_order_release);
                     s_observed_scene_width.store(dd.Width, std::memory_order_relaxed);
                     s_observed_scene_height.store(dd.Height, std::memory_order_relaxed);
@@ -14338,6 +14349,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
             if (curDsvRes) curDsvRes->Release();
             if (matchesSceneDepth) {
                 s_scene_depth_dsv_ptr = dsv;
+                    s_scene_depth_dsv_raw.store(dsv, std::memory_order_release);
             }
             s_scene_depth_bound.store(matchesSceneDepth, std::memory_order_release);
         }
@@ -14679,15 +14691,15 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
         return;
     }
     const bool immediate = isObservedImmediateContext(context);
-    const bool in_edpe = s_in_edpe_present.load(std::memory_order_acquire);
-    std::unique_lock<std::recursive_mutex> lock(g_scene_ctx_mutex, std::defer_lock);
-    if (immediate && !in_edpe) {
-        lock.lock();
-    }
     if (s_in_om_detour) {
         if (forward) forward(context, count, targets, dsv);
         if (immediate) rearmHudDrawProbeFast(context);
         return;
+    }
+    const bool in_edpe = s_in_edpe_present.load(std::memory_order_acquire);
+    std::unique_lock<std::recursive_mutex> lock(g_scene_ctx_mutex, std::defer_lock);
+    if (immediate && !in_edpe) {
+        lock.lock();
     }
     struct DetourGuard {
         DetourGuard() { s_in_om_detour = true; }
@@ -14738,15 +14750,15 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
         return;
     }
     const bool immediate = isObservedImmediateContext(context);
-    const bool in_edpe = s_in_edpe_present.load(std::memory_order_acquire);
-    std::unique_lock<std::recursive_mutex> lock(g_scene_ctx_mutex, std::defer_lock);
-    if (immediate && !in_edpe) {
-        lock.lock();
-    }
     if (s_in_om_detour) {
         if (forward) forward(context, numRTVs, targets, dsv, uavStartSlot, numUAVs, uavs, initialCounts);
         if (immediate) rearmHudDrawProbeFast(context);
         return;
+    }
+    const bool in_edpe = s_in_edpe_present.load(std::memory_order_acquire);
+    std::unique_lock<std::recursive_mutex> lock(g_scene_ctx_mutex, std::defer_lock);
+    if (immediate && !in_edpe) {
+        lock.lock();
     }
     struct DetourGuard {
         DetourGuard() { s_in_om_detour = true; }
@@ -16049,6 +16061,7 @@ void ContextCensusAfterOverlay(IDXGISwapChain* swap_chain, UINT flags) {
             s_scene_depth_raw.store(nullptr, std::memory_order_release);
     scene_depth_source.Reset();
             s_scene_depth_dsv_ptr = nullptr;
+        s_scene_depth_dsv_raw.store(nullptr, std::memory_order_release);
             s_scene_depth_bound.store(false, std::memory_order_release);
             armed_pair = camera_pair_target;
         }
@@ -16359,6 +16372,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_scene_depth_raw.store(nullptr, std::memory_order_release);
     scene_depth_source.Reset();
         s_scene_depth_dsv_ptr = nullptr;
+        s_scene_depth_dsv_raw.store(nullptr, std::memory_order_release);
         s_scene_depth_bound.store(false, std::memory_order_release);
         scene_ldr_source.Reset();
         scene_ldr_frame = ~0ull;
@@ -17372,4 +17386,19 @@ bool ContextCensusGetFgSnapshot(edpe::FgSceneSnapshot* outSnapshot) {
     outSnapshot->cameraNow = s_last_temporal_inputs.cameraNow;
     outSnapshot->cameraPrevious = s_last_temporal_inputs.cameraPrevious;
     return true;
+}
+
+void ContextCensusOnResourceCreated(ID3D11Resource* resource) {
+    if (!resource) return;
+    ID3D11Buffer* expectedTarget = static_cast<ID3D11Buffer*>(resource);
+    scene_map_target.compare_exchange_strong(expectedTarget, nullptr, std::memory_order_acq_rel);
+    invalidateCachedResource(resource);
+}
+
+void ContextCensusSetResourceCreateHooksActive(bool active) {
+    s_create_resource_hooks_active.store(active, std::memory_order_release);
+}
+
+void ContextCensusOnVertexShaderCreated() {
+    s_weapon_motion.notifyVertexShaderCreated();
 }

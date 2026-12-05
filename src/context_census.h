@@ -40,6 +40,9 @@ void ContextCensusLogPresentDevice(IDXGISwapChain* swapChain, ID3D11Device* pres
 unsigned long long ContextCensusGetDsvBinds();
 void ContextCensusOnSwapChainRelease(IUnknown* object);
 void ContextCensusOnResize(IDXGISwapChain* swap_chain);
+void ContextCensusOnResourceCreated(ID3D11Resource* resource);
+void ContextCensusSetResourceCreateHooksActive(bool active);
+void ContextCensusOnVertexShaderCreated();
 bool ContextCensusRequestBindSequence();
 bool ContextCensusBindSequenceAvailable();
 bool ContextCensusRequestDepthSnapshot(unsigned index);

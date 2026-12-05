@@ -28,17 +28,45 @@
 #include <intrin.h>
 
 namespace {
+using CreateBufferFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_BUFFER_DESC*,
+    const D3D11_SUBRESOURCE_DATA*, ID3D11Buffer**);
+using CreateTexture2DFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_TEXTURE2D_DESC*,
+    const D3D11_SUBRESOURCE_DATA*, ID3D11Texture2D**);
 using CreateVertexShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*,
     SIZE_T, ID3D11ClassLinkage*, ID3D11VertexShader**);
 using CreatePixelShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*,
     SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
 using CreateSamplerStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
     const D3D11_SAMPLER_DESC*, ID3D11SamplerState**);
+std::atomic<CreateBufferFn> original_create_buffer{nullptr};
+std::atomic<CreateTexture2DFn> original_create_texture2d{nullptr};
 std::atomic<CreateVertexShaderFn> original_create_vertex_shader{nullptr};
 std::atomic<CreatePixelShaderFn> original_create_pixel_shader{nullptr};
 using CreateDeferredContextFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, UINT, ID3D11DeviceContext**);
 std::atomic<CreateSamplerStateFn> original_create_sampler_state{nullptr};
 std::atomic<CreateDeferredContextFn> original_create_deferred_context{nullptr};
+
+HRESULT STDMETHODCALLTYPE observedCreateBuffer(ID3D11Device* device,
+    const D3D11_BUFFER_DESC* desc, const D3D11_SUBRESOURCE_DATA* initialData,
+    ID3D11Buffer** buffer) {
+    const auto forward = original_create_buffer.load(std::memory_order_acquire);
+    const HRESULT result = forward ? forward(device, desc, initialData, buffer) : E_FAIL;
+    if (SUCCEEDED(result) && buffer && *buffer) {
+        ContextCensusOnResourceCreated(*buffer);
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE observedCreateTexture2D(ID3D11Device* device,
+    const D3D11_TEXTURE2D_DESC* desc, const D3D11_SUBRESOURCE_DATA* initialData,
+    ID3D11Texture2D** texture) {
+    const auto forward = original_create_texture2d.load(std::memory_order_acquire);
+    const HRESULT result = forward ? forward(device, desc, initialData, texture) : E_FAIL;
+    if (SUCCEEDED(result) && texture && *texture) {
+        ContextCensusOnResourceCreated(*texture);
+    }
+    return result;
+}
 std::atomic<void**> hooked_device_table{nullptr};
 std::atomic<bool> retain_vertex_bytecode{false};
 std::atomic<bool> s_smooth_motion_detected{false};
@@ -62,6 +90,7 @@ HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
             const auto projCb = edpe::classifyVsProjectionCb(bytecode, size);
             (*shader)->SetPrivateData(kEdpeVsProjCbGuid, sizeof(projCb), &projCb);
         }
+        ContextCensusOnVertexShaderCreated();
     }
     return result;
 }
@@ -331,6 +360,40 @@ void hookShaderCreation(ID3D11Device* device) {
         EdpeLog(pixel_hooked
             ? L"EDPE: vertex/pixel shader signatures available"
             : L"EDPE: vertex shader signatures available; pixel shader hook unavailable");
+        constexpr size_t buffer_slot = 3;
+        constexpr size_t tex2d_slot = 5;
+        bool buffer_hooked = false;
+        bool tex2d_hooked = false;
+        auto buffer_forward = reinterpret_cast<CreateBufferFn>(table[buffer_slot]);
+        if (buffer_forward && buffer_forward != &observedCreateBuffer) {
+            original_create_buffer.store(buffer_forward, std::memory_order_release);
+            if (VirtualProtect(table + buffer_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
+                replaced = InterlockedCompareExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(table + buffer_slot),
+                    reinterpret_cast<void*>(&observedCreateBuffer),
+                    reinterpret_cast<void*>(buffer_forward));
+                VirtualProtect(table + buffer_slot, sizeof(void*), old_protection, &ignored);
+                buffer_hooked = (replaced == reinterpret_cast<void*>(buffer_forward));
+            }
+        } else if (buffer_forward == &observedCreateBuffer) {
+            buffer_hooked = true;
+        }
+        auto tex2d_forward = reinterpret_cast<CreateTexture2DFn>(table[tex2d_slot]);
+        if (tex2d_forward && tex2d_forward != &observedCreateTexture2D) {
+            original_create_texture2d.store(tex2d_forward, std::memory_order_release);
+            if (VirtualProtect(table + tex2d_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
+                replaced = InterlockedCompareExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(table + tex2d_slot),
+                    reinterpret_cast<void*>(&observedCreateTexture2D),
+                    reinterpret_cast<void*>(tex2d_forward));
+                VirtualProtect(table + tex2d_slot, sizeof(void*), old_protection, &ignored);
+                tex2d_hooked = (replaced == reinterpret_cast<void*>(tex2d_forward));
+            }
+        } else if (tex2d_forward == &observedCreateTexture2D) {
+            tex2d_hooked = true;
+        }
+        ContextCensusSetResourceCreateHooksActive(buffer_hooked && tex2d_hooked);
+
         EdpeLog(sampler_hooked
             ? L"EDPE: sampler state hook available"
             : L"EDPE: sampler state hook unavailable");

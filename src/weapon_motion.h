@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
@@ -181,14 +182,20 @@ public:
                                      INT baseVertex,
                                      UINT startInstance,
                                      DrawIndexedInstancedFn origDraw,
-                                     bool onFoot = false);
+                                     bool onFoot = false,
+                                     ID3D11DepthStencilView* expectedDsv = nullptr);
     bool captureDrawIndexed(ID3D11DeviceContext* context,
                             ID3D11Texture2D* expectedDepthTex,
                             UINT indexCount,
                             UINT startIndex,
                             INT baseVertex,
                             DrawIndexedFn origDraw,
-                            bool onFoot = false);
+                            bool onFoot = false,
+                            ID3D11DepthStencilView* expectedDsv = nullptr);
+
+    void notifyVertexShaderCreated() noexcept {
+        vsCacheEpoch_.fetch_add(1u, std::memory_order_release);
+    }
 
     // Rasterize all matched current/previous draws into WeaponMotion (R16G16B16A16_FLOAT).
     bool resolve(ID3D11DeviceContext* context,
@@ -227,16 +234,38 @@ private:
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depthDsv_;
 
     static constexpr size_t kVsFrameCacheSize = 64u;
+    static constexpr size_t kStateCacheSize = 64u;
     struct VsFrameCacheEntry {
         ID3D11VertexShader* vs = nullptr;
         uint64_t hash = 0;
         uint8_t state = 0; // 0=empty, 1=noHash, 2=nonSkinned, 3=skinned
     };
+    struct DsFrameCacheEntry {
+        ID3D11DepthStencilState* ds = nullptr;
+        uint8_t flags = 0; // bit0=valid, bit1=depthOk, bit2=stencilWrites, bit3=weaponMask, bit4=dynamicMask
+    };
+    struct BsFrameCacheEntry {
+        ID3D11BlendState* bs = nullptr;
+        uint8_t state = 0; // 0=empty, 1=notOpaque, 2=opaque
+    };
 
     bool lookupVsFrameCached(ID3D11VertexShader* vs, uint64_t& outHash, bool& outSkinned);
+    uint8_t lookupDsFlagsCached(ID3D11DepthStencilState* ds);
+    bool isBlendStateOpaqueCached(ID3D11BlendState* bs);
+    bool isOpaqueVisibleViewmodelDrawCached(ID3D11DeviceContext* context,
+                                            ID3D11Texture2D* expectedDepthTex,
+                                            ID3D11DepthStencilView* expectedDsv,
+                                            bool onFoot);
+    bool isOpaqueVisibleSkinnedNpcDrawCached(ID3D11DeviceContext* context,
+                                             ID3D11Texture2D* expectedDepthTex,
+                                             ID3D11DepthStencilView* expectedDsv);
     bool isSkinnedNpcVsCached(ID3D11VertexShader* vs, uint64_t vsHash);
     ID3D11GeometryShader* getOrCreateStreamOutGs(ID3D11VertexShader* vs, uint64_t vsHash);
     VsFrameCacheEntry vsFrameCache_[kVsFrameCacheSize]{};
+    DsFrameCacheEntry dsFrameCache_[kStateCacheSize]{};
+    BsFrameCacheEntry bsFrameCache_[kStateCacheSize]{};
+    std::atomic<uint64_t> vsCacheEpoch_{1u};
+    uint64_t seenVsCacheEpoch_ = 0u;
     std::unordered_map<uint64_t, bool> skinnedVsCache_;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11GeometryShader>> soGsCache_;
     std::vector<CapturedDraw> draws_[2];
