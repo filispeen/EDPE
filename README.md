@@ -121,7 +121,7 @@ Every stage is **fail-open**: if an upscaler, upstream jitter hook, bounce pool,
 
 1. Build the project or download a release archive from [Releases](https://github.com/filispeen/EDPE/releases/latest).
 2. Open the folder containing `EliteDangerous64.exe` (for example `Products\elite-dangerous-odyssey-64` or `Products\elite-dangerous-64`).
-3. Copy `build/stage/dxgi.dll` (and `build/stage/nvngx_dlss.dll` for NVIDIA DLAA/DLSS, plus FFX/Streamline DLLs if using Frame Generation) next to `EliteDangerous64.exe`. Remove any legacy `d3d11.dll` from older versions.
+3. Copy `build/stage/dxgi.dll` and the optional runtime DLLs you want to use next to `EliteDangerous64.exe` (`nvngx_dlss.dll` for NVIDIA DLAA/DLSS, `amd_fidelityfx_loader_dx12.dll` + `amd_fidelityfx_upscaler_dx12.dll` for AMD FSR 4.1.2, `libxess.dll` for Intel XeSS, and `amd_fidelityfx_framegeneration_dx12.dll` / `sl.*.dll` + `nvngx_dlssg.dll` for Frame Generation). Remove any legacy `d3d11.dll` from older versions.
 4. Launch Elite Dangerous through the Frontier Launcher or Steam.
 5. Press `F5` in-game to open the menu and select an upscaler backend. Check `edpe.log` next to `EliteDangerous64.exe` if something fails to initialize.
 
@@ -129,15 +129,25 @@ To uninstall, delete or rename `dxgi.dll` and any accompanying vendor SDK DLLs i
 
 ### Linux / SteamOS (Proton)
 
-1. Copy `dxgi.dll` (and `nvngx_dlss.dll` if using NVIDIA DLSS/DLAA) next to `EliteDangerous64.exe` inside your Steam library (`.../steamapps/common/Elite Dangerous/Products/elite-dangerous-odyssey-64/`).
+1. Copy `dxgi.dll` and the runtime DLLs for the upscalers you want to use next to `EliteDangerous64.exe` inside your Steam library (`.../steamapps/common/Elite Dangerous/Products/elite-dangerous-odyssey-64/`): `nvngx_dlss.dll` (DLSS/DLAA), `amd_fidelityfx_loader_dx12.dll` + `amd_fidelityfx_upscaler_dx12.dll` (AMD FSR 4.1.2), `libxess.dll` (Intel XeSS).
 2. Set the Steam launch options for Elite Dangerous:
-   * **Standard (AMD FSR / TAAv2):**
+   * **Standard (AMD FSR 3.1.2 / DittoSR / Intel XeSS / TAAv2):**
      ```bash
      WINEDLLOVERRIDES="dxgi=n,b" %command%
      ```
-   * **NVIDIA DLSS / DLAA:**
+     *(Intel XeSS runs over `D3D11D3D12Bridge` via `vkd3d-proton` using the cross-vendor DP4a path on NVIDIA, AMD, and Intel GPUs; no extra Proton flags are required beyond `dxgi=n,b` and `libxess.dll` next to `EliteDangerous64.exe`.)*
+   * **NVIDIA DLSS / DLAA (also compatible with Intel XeSS / FSR 3.1.2 / DittoSR):**
      ```bash
      PROTON_ENABLE_NVAPI=1 WINEDLLOVERRIDES="dxgi=n,b" %command%
+     ```
+   * **AMD FSR 4.1.2 (Radeon RX 9000 / RDNA 4, Proton Experimental / Hotfix / GE-Proton):**
+     ```bash
+     PROTON_FSR4_UPGRADE=1 WINEDLLOVERRIDES="dxgi=n,b" %command%
+     ```
+     *(If your Proton build defaults to an older FSR 4 DLL, you can point `PROTON_FSR4_UPGRADE="/path/to/amdxcffx64.dll"` directly to your FSR 4.1.2 library.)*
+   * **AMD FSR 4.1.2 (Radeon RX 7000 / RDNA 3, GE-Proton / Proton-CachyOS):**
+     ```bash
+     PROTON_FSR4_RDNA3_UPGRADE=1 WINEDLLOVERRIDES="dxgi=n,b" %command%
      ```
 3. **DXVK constant-buffer performance:** EDPE automatically enables its cached RAM constant-buffer map-bounce pool (`[Pipeline] MapBounceMode=auto`) under Wine/Proton to avoid slow CPU reads from DXVK write-combined BAR memory. For diagnostic comparison, you can set `MapBounceMode=off` in `edpe.ini` and test `d3d11.cachedDynamicResources = c` in a `dxvk.conf` file next to `EliteDangerous64.exe`.
 4. **Input & logs:** `[Input] WrapDirectInputKeyboard` defaults to `0` under Wine/Proton so remapped and virtual keys work reliably. Diagnostic logs (`edpe.log`) are written directly next to `EliteDangerous64.exe`.
@@ -154,7 +164,7 @@ To uninstall, delete or rename `dxgi.dll` and any accompanying vendor SDK DLLs i
 Inside the `F5` menu:
 
 * `HUD & UI Scaling`: toggle the Performance HUD, pick one of 8 anchor positions (or drag the HUD directly while the menu is open), and adjust `HUD Scale` and `UI Scale` (`0.50x` to `2.50x`).
-* `Upscaler & Image Quality`: switch between `Native (Bypass)`, `NVIDIA DLSS / DLAA`, `AMD FSR 3.1.2`, `AMD FSR 4.1.2 (D3D12 bridge)`, `DittoSR (Native AA / SR, D3D11)`, `TAA`, and `Modded TAA`, choose the DLSS preset (`Auto`, `E (CNN Fast)`, `J`, `K`, `L`, `M`), adjust sharpening (`0.00` to `1.00`), `MipLODBias` offset, `FSR Velocity Factor`, DittoSR controls (`Frame Weight`, `Sharpness`, `Sharpen Filter`, `Anti-Shimmer`, `10-bit History`), and toggle `Preserve Native UI` / `Preserve Cockpit HUD`.
+* `Upscaler & Image Quality`: switch between `Native (Bypass)`, `NVIDIA DLSS / DLAA`, `AMD FSR 3.1.2`, `AMD FSR 4.1.2 (D3D12 bridge)`, `DittoSR (Native AA / SR, D3D11)`, `Intel XeSS (D3D12 bridge)`, `TAA`, and `Modded TAA`, choose the DLSS preset (`Auto`, `E (CNN Fast)`, `J`, `K`, `L`, `M`), adjust sharpening (`0.00` to `1.00`), `MipLODBias` offset, `FSR Velocity Factor`, DittoSR controls (`Frame Weight`, `Sharpness`, `Sharpen Filter`, `Anti-Shimmer`, `10-bit History`), and toggle `Preserve Native UI` / `Preserve Cockpit HUD`.
 * `Frame Generation`: switch between `Off`, `AMD FSR Frame Generation`, and `NVIDIA DLSS-G` (availability and multiplier options are capability-driven; shows `Rendered FPS`, `Presented FPS`, `Total Generated`, `D3D12 Copy` latency, and live status).
 * `Game FPS Limiter`: cap rendered game FPS asynchronously after `Present` (`0 = Off`, `10..500` FPS) without interfering with Frame Generation pacing.
 * `HUD Tonemapping Tuning`: fine-tune native HUD composite tonemapping parameters.
