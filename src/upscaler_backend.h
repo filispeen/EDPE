@@ -3,6 +3,7 @@
 #include "temporal_inputs.h"
 #include "taa_pass.h"
 #include "dittosr_pass.h"
+#include "intel_xess_engine.h"
 #include "sharpen_pass.h"
 
 
@@ -317,6 +318,39 @@ private:
     ID3D11Device* device_ = nullptr;
 };
 
+// Intel XeSS Super Resolution & Native AA backend (D3D11->D3D12 bridge via libxess.dll).
+class IntelUpscalerBackend : public IUpscalerBackend {
+public:
+    UpscalerBackend backendType() const override { return UpscalerBackend::IntelXess; }
+    const wchar_t* name() const override { return L"Intel XeSS"; }
+
+    bool isAvailable() const override;
+    const wchar_t* unavailableReason() const override;
+
+    bool isModeSupported(UpscaleMode mode) const override;
+
+    bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
+    void shutdown() override;
+    void releaseResources() { engine_.releaseResources(); }
+
+    bool evaluate(ID3D11DeviceContext* context,
+        const TemporalFrameInputs& inputs,
+        ID3D11RenderTargetView* destinationRtv,
+        ID3D11Texture2D* destinationTexture) override;
+
+    void resetHistory() override;
+
+    unsigned recommendedJitterPhaseCount(unsigned configuredBasePhases,
+        uint32_t renderWidth, uint32_t renderHeight,
+        uint32_t outputWidth, uint32_t outputHeight) const override;
+
+    std::string describeProvider() const { return engine_.providerLabel(); }
+
+private:
+    IntelXessEngine engine_;
+    ID3D11Device* device_ = nullptr;
+};
+
 // Central coordinator for temporal upscaling in EDPE.
 // Manages backend selection, mode configuration, fail-open fallback, and diagnostics.
 class UpscalerManager {
@@ -345,6 +379,7 @@ public:
     bool isFsr4Available() const;
     const wchar_t* getFsr4UnavailableReason() const;
     std::string describeAmdProvider() const { return amdBackend_.describeProvider(); }
+    std::string describeIntelProvider() const { return intelBackend_.describeProvider(); }
 
     bool isReconstructionActive() const {
         return currentBackendType_ != UpscalerBackend::None && currentMode_ != UpscaleMode::Native;
@@ -440,6 +475,7 @@ private:
     TaaUpscalerBackend taaBackend_;
     BasicTaaUpscalerBackend basicTaaBackend_;
     DittoSrUpscalerBackend dittoSrBackend_;
+    IntelUpscalerBackend intelBackend_;
     SharpenPass sharpenPass_;
 
     struct GpuTimingSlot {
@@ -457,7 +493,7 @@ private:
     std::atomic<bool> telemetryStatusEnabled_{false};
 
     // Per-backend async GPU timing for evaluateBackend (indexed by UpscalerBackend value).
-    static constexpr size_t kBackendCount = 6;
+    static constexpr size_t kBackendCount = 7;
     struct BackendTiming {
         GpuTimingSlot slot;
         float lastMs = 0.0f;

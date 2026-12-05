@@ -390,6 +390,7 @@ void PerfTracker::updateCachedStats() {
         const bool isTaa = (shownBackend == UpscalerBackend::Taa);
         const bool isBasicTaa = (shownBackend == UpscalerBackend::BasicTaa);
         const bool isDitto = (shownBackend == UpscalerBackend::DittoSr);
+        const bool isIntel = (shownBackend == UpscalerBackend::IntelXess);
         if (isTaa) {
             snprintf(cachedStats_.upscalerInfoLine, sizeof(cachedStats_.upscalerInfoLine), "Modded TAA (%.1f%%)", scalePct);
         } else if (isBasicTaa) {
@@ -397,6 +398,10 @@ void PerfTracker::updateCachedStats() {
         } else if (isDitto) {
             snprintf(cachedStats_.upscalerInfoLine, sizeof(cachedStats_.upscalerInfoLine), "DittoSR %s (%.1f%%)",
                 isSr ? "SR" : "Native AA", scalePct);
+        } else if (isIntel) {
+            const std::string provider = upscaler.describeIntelProvider();
+            snprintf(cachedStats_.upscalerInfoLine, sizeof(cachedStats_.upscalerInfoLine), "Intel %s %s (%.1f%%)",
+                provider.c_str(), isSr ? "SR" : "Native AA", scalePct);
         } else if (isAmd) {
             const std::string provider = upscaler.describeAmdProvider();
             snprintf(cachedStats_.upscalerInfoLine, sizeof(cachedStats_.upscalerInfoLine), "AMD %s %s (%.1f%%)",
@@ -458,16 +463,23 @@ void PerfTracker::updateCachedStats() {
     const bool taa_active = (shownBackend == UpscalerBackend::Taa);
     const bool basic_taa_active = (shownBackend == UpscalerBackend::BasicTaa);
     const bool ditto_active = (shownBackend == UpscalerBackend::DittoSr);
+    const bool intel_active = (shownBackend == UpscalerBackend::IntelXess);
     const uint32_t dsvBinds = ContextCensusGetDsvBinds();
     const bool isReconActive = nvidia_active ? edpe::NgxContext::has_evaluated()
                                             : (upscaler.isReconstructionActive() && upscaler.hasEvaluated());
 
     if (backend_active) {
-        const char* backendName = (taa_active || basic_taa_active || ditto_active) ? "Native D3D11" : (amd_active ? "AMD" : "NVIDIA");
+        const char* backendName = (taa_active || basic_taa_active || ditto_active) ? "Native D3D11"
+            : (amd_active ? "AMD" : (intel_active ? "Intel" : "NVIDIA"));
         char amdTech[96]{};
         if (amd_active) {
             const std::string provider = upscaler.describeAmdProvider();
             snprintf(amdTech, sizeof(amdTech), "%s %s", provider.c_str(), isSr ? "Super Resolution" : "Native AA");
+        }
+        char intelTech[96]{};
+        if (intel_active) {
+            const std::string provider = upscaler.describeIntelProvider();
+            snprintf(intelTech, sizeof(intelTech), "%s %s", provider.c_str(), isSr ? "Super Resolution" : "Native AA");
         }
         const char* techName = taa_active
             ? (isSr ? "Modded TAA Super Resolution" : "Modded TAA Native AA")
@@ -475,8 +487,10 @@ void PerfTracker::updateCachedStats() {
                 ? (isSr ? "TAA Super Resolution" : "TAA Native AA")
                 : (ditto_active
                     ? (isSr ? "DittoSR Super Resolution" : "DittoSR Native AA")
-                    : (amd_active ? amdTech
-                                  : (isSr ? "DLSS Super Resolution" : "DLAA"))));
+                    : (intel_active
+                        ? intelTech
+                        : (amd_active ? amdTech
+                                      : (isSr ? "DLSS Super Resolution" : "DLAA")))));
         if (isReconActive) {
             cachedStats_.reconStatusKind = ReconStatusKind::Active;
             snprintf(cachedStats_.reconStatusLine, sizeof(cachedStats_.reconStatusLine),

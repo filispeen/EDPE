@@ -16,7 +16,8 @@ enum class UpscalerBackend : uint32_t {
     AmdFsr = 2,
     Taa = 3,      // Modded TAA (EDPE TAAv2 multi-pass pipeline)
     BasicTaa = 4, // TAA (classic lightweight single-pass TAA)
-    DittoSr = 5   // DittoSR (native D3D11 SM 5.0 temporal upscaler)
+    DittoSr = 5,  // DittoSR (native D3D11 SM 5.0 temporal upscaler)
+    IntelXess = 6 // Intel XeSS (D3D11->D3D12 bridge via libxess.dll)
 };
 
 // Target reconstruction mode.
@@ -37,6 +38,7 @@ inline const wchar_t* getUpscalerBackendName(UpscalerBackend backend) {
     case UpscalerBackend::Taa: return L"Modded TAA";
     case UpscalerBackend::BasicTaa: return L"TAA";
     case UpscalerBackend::DittoSr: return L"DittoSR";
+    case UpscalerBackend::IntelXess: return L"Intel XeSS";
     default: return L"Unknown";
     }
 }
@@ -289,6 +291,39 @@ inline bool translateToAmd(const TemporalFrameInputs& inputs,
     outParams->reset = inputs.reset;
     outParams->frameTimeDeltaMs = inputs.frameTimeMs;
     outParams->sharpness = inputs.sharpness;
+    return true;
+}
+
+// Intel XeSS translated input parameters (docs/phase-16-intel-xess-research.md).
+struct IntelXessInputParams {
+    float jitterX = 0.0f;
+    float jitterY = 0.0f;
+    float motionScaleX = 1.0f;
+    float motionScaleY = 1.0f;
+    bool depthInverted = true;
+    bool colorIsHdr = false;
+    bool motionIsLowRes = true;
+    bool motionJittered = false;
+    bool reset = false;
+};
+
+inline bool translateToIntel(const TemporalFrameInputs& inputs,
+    IntelXessInputParams* outParams, const wchar_t** outReason = nullptr) {
+    if (!outParams) {
+        if (outReason) *outReason = L"null output params pointer";
+        return false;
+    }
+    if (!inputs.isValid(outReason)) return false;
+
+    outParams->jitterX = inputs.jitterX;
+    outParams->jitterY = inputs.jitterY;
+    outParams->motionScaleX = inputs.motionScaleX;
+    outParams->motionScaleY = inputs.motionScaleY;
+    outParams->depthInverted = inputs.depthInverted;
+    outParams->colorIsHdr = inputs.colorIsHdr;
+    outParams->motionIsLowRes = inputs.motionIsLowRes;
+    outParams->motionJittered = inputs.motionJittered;
+    outParams->reset = inputs.reset;
     return true;
 }
 

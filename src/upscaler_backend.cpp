@@ -1229,6 +1229,69 @@ unsigned DittoSrUpscalerBackend::recommendedJitterPhaseCount(unsigned configured
 }
 
 // -------------------------------------------------------------------------
+// IntelUpscalerBackend (Intel XeSS via D3D11/D3D12 bridge)
+// -------------------------------------------------------------------------
+
+bool IntelUpscalerBackend::isAvailable() const {
+    return engine_.isReady();
+}
+
+const wchar_t* IntelUpscalerBackend::unavailableReason() const {
+    if (engine_.isReady()) return L"";
+    const wchar_t* err = engine_.lastError();
+    if (err && err[0] != L'\0') return err;
+    if (!IntelXessEngine::filesPresent()) {
+        return L"libxess.dll not found beside dxgi.dll";
+    }
+    return L"Intel XeSS not initialized";
+}
+
+bool IntelUpscalerBackend::isModeSupported(UpscaleMode mode) const {
+    switch (mode) {
+    case UpscaleMode::Native:
+    case UpscaleMode::NativeAA:
+    case UpscaleMode::Quality:
+    case UpscaleMode::Balanced:
+    case UpscaleMode::Performance:
+    case UpscaleMode::UltraPerformance:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IntelUpscalerBackend::initialize(ID3D11Device* device, ID3D11DeviceContext* /*context*/) {
+    device_ = device;
+    if (!IntelXessEngine::filesPresent()) return false;
+    return engine_.initialize(device);
+}
+
+void IntelUpscalerBackend::shutdown() {
+    engine_.shutdown();
+    device_ = nullptr;
+}
+
+bool IntelUpscalerBackend::evaluate(ID3D11DeviceContext* context,
+    const TemporalFrameInputs& inputs,
+    ID3D11RenderTargetView* /*destinationRtv*/,
+    ID3D11Texture2D* destinationTexture) {
+    if (!isAvailable() || !context) return false;
+    ID3D11Texture2D* dest = destinationTexture ? destinationTexture : inputs.color;
+    return engine_.evaluate(context, inputs, dest);
+}
+
+void IntelUpscalerBackend::resetHistory() {
+    engine_.resetHistory();
+}
+
+unsigned IntelUpscalerBackend::recommendedJitterPhaseCount(unsigned configuredBasePhases,
+    uint32_t renderWidth, uint32_t renderHeight,
+    uint32_t outputWidth, uint32_t outputHeight) const {
+    return computeEffectiveJitterPhaseCount(
+        configuredBasePhases, renderWidth, renderHeight, outputWidth, outputHeight, 8u);
+}
+
+// -------------------------------------------------------------------------
 // UpscalerManager
 // -------------------------------------------------------------------------
 
@@ -1253,6 +1316,7 @@ bool UpscalerManager::initialize(ID3D11Device* device, ID3D11DeviceContext* cont
     taaBackend_.initialize(device, context);
     basicTaaBackend_.initialize(device, context);
     dittoSrBackend_.initialize(device, context);
+    intelBackend_.initialize(device, context);
     sharpenPass_.initialize(device, context);
 
     if (device) {
@@ -1277,6 +1341,7 @@ void UpscalerManager::shutdown() {
     taaBackend_.shutdown();
     basicTaaBackend_.shutdown();
     dittoSrBackend_.shutdown();
+    intelBackend_.shutdown();
     sharpenPass_.shutdown();
 
     for (auto& slot : timingRing_) {
@@ -1311,6 +1376,8 @@ IUpscalerBackend* UpscalerManager::getBackendInstance(UpscalerBackend backend) {
         return &basicTaaBackend_;
     case UpscalerBackend::DittoSr:
         return &dittoSrBackend_;
+    case UpscalerBackend::IntelXess:
+        return &intelBackend_;
     default:
         return &nullBackend_;
     }
@@ -1330,6 +1397,8 @@ const IUpscalerBackend* UpscalerManager::getBackendInstance(UpscalerBackend back
         return &basicTaaBackend_;
     case UpscalerBackend::DittoSr:
         return &dittoSrBackend_;
+    case UpscalerBackend::IntelXess:
+        return &intelBackend_;
     default:
         return &nullBackend_;
     }
@@ -1349,6 +1418,8 @@ bool UpscalerManager::isBackendAvailable(UpscalerBackend backend) const {
         return basicTaaBackend_.isAvailable();
     case UpscalerBackend::DittoSr:
         return dittoSrBackend_.isAvailable();
+    case UpscalerBackend::IntelXess:
+        return intelBackend_.isAvailable();
     default:
         return false;
     }
@@ -1390,6 +1461,8 @@ const wchar_t* UpscalerManager::getBackendUnavailableReason(UpscalerBackend back
         return basicTaaBackend_.unavailableReason();
     case UpscalerBackend::DittoSr:
         return dittoSrBackend_.unavailableReason();
+    case UpscalerBackend::IntelXess:
+        return intelBackend_.unavailableReason();
     default:
         return L"Unknown backend";
     }
@@ -1407,6 +1480,9 @@ bool UpscalerManager::setBackend(UpscalerBackend backend) {
         return false;
     }
 
+    if (currentBackendType_ == UpscalerBackend::IntelXess && backend != UpscalerBackend::IntelXess) {
+        intelBackend_.releaseResources();
+    }
     currentBackendType_ = backend;
     pendingReset_ = true;
     evalCount_ = 0;
@@ -1698,6 +1774,8 @@ bool UpscalerManager::isBackendModeSupported(UpscalerBackend backendType) const 
         return basicTaaBackend_.isModeSupported(currentMode_);
     case UpscalerBackend::DittoSr:
         return dittoSrBackend_.isModeSupported(currentMode_);
+    case UpscalerBackend::IntelXess:
+        return intelBackend_.isModeSupported(currentMode_);
     default:
         return false;
     }

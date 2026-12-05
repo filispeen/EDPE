@@ -11194,7 +11194,8 @@ const wchar_t* cmpBackendName(edpe::UpscalerBackend b) {
            b == edpe::UpscalerBackend::AmdFsr ? L"FSR" :
            b == edpe::UpscalerBackend::Taa ? L"Modded TAA" :
            b == edpe::UpscalerBackend::BasicTaa ? L"TAA" :
-           b == edpe::UpscalerBackend::DittoSr ? L"DittoSR" : L"None";
+           b == edpe::UpscalerBackend::DittoSr ? L"DittoSR" :
+           b == edpe::UpscalerBackend::IntelXess ? L"XeSS" : L"None";
 }
 
 int cmpBackendId(edpe::UpscalerBackend b) {
@@ -11202,7 +11203,8 @@ int cmpBackendId(edpe::UpscalerBackend b) {
            b == edpe::UpscalerBackend::AmdFsr ? 2 :
            b == edpe::UpscalerBackend::Taa ? 3 :
            b == edpe::UpscalerBackend::BasicTaa ? 4 :
-           b == edpe::UpscalerBackend::DittoSr ? 6 : 0;
+           b == edpe::UpscalerBackend::DittoSr ? 6 :
+           b == edpe::UpscalerBackend::IntelXess ? 7 : 0;
 }
 
 void cmpFinish(edpe::UpscalerManager& up) {
@@ -11225,7 +11227,7 @@ static void advanceComparisonSequence() {
         if (!s_comparison_capture_requested.load(std::memory_order_acquire)) return;
         s.list.clear();
         if (up.isReconstructionActive()) {
-            for (auto b : { edpe::UpscalerBackend::NvidiaDlss, edpe::UpscalerBackend::AmdFsr, edpe::UpscalerBackend::DittoSr, edpe::UpscalerBackend::BasicTaa, edpe::UpscalerBackend::Taa }) {
+            for (auto b : { edpe::UpscalerBackend::NvidiaDlss, edpe::UpscalerBackend::AmdFsr, edpe::UpscalerBackend::IntelXess, edpe::UpscalerBackend::DittoSr, edpe::UpscalerBackend::BasicTaa, edpe::UpscalerBackend::Taa }) {
                 if (up.isBackendAvailable(b)) s.list.push_back(b);
             }
         }
@@ -12148,7 +12150,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         (activeBackend == edpe::UpscalerBackend::BasicTaa) ||
         ((activeBackend == edpe::UpscalerBackend::NvidiaDlss ||
           activeBackend == edpe::UpscalerBackend::AmdFsr ||
-          activeBackend == edpe::UpscalerBackend::DittoSr) &&
+          activeBackend == edpe::UpscalerBackend::DittoSr ||
+          activeBackend == edpe::UpscalerBackend::IntelXess) &&
          srcColorDesc.Format == inputFormat &&
          srcColorDesc.Usage == D3D11_USAGE_DEFAULT &&
          srcColorDesc.SampleDesc.Count == 1 &&
@@ -15185,13 +15188,14 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         edpe::JitterLogger::instance().setFlushIntervalMs(cfg.jitterLogFlushMs);
         edpe::JitterLogger::instance().setLoggingEnabled(cfg.devMode && cfg.jitterLogEnabled);
 
-        // Backend ids: 1 DLSS, 2 AMD FSR 3.1.2, 3 Modded TAA, 4 TAA, 5 AMD FSR 4.1.2, 6 DittoSR.
-        if (cfg.upscalerBackend >= 1 && cfg.upscalerBackend <= 6) {
+        // Backend ids: 1 DLSS, 2 AMD FSR 3.1.2, 3 Modded TAA, 4 TAA, 5 AMD FSR 4.1.2, 6 DittoSR, 7 Intel XeSS.
+        if (cfg.upscalerBackend >= 1 && cfg.upscalerBackend <= 7) {
             auto& upscaler = edpe::UpscalerManager::instance();
             const auto targetBackend = (cfg.upscalerBackend == 1) ? edpe::UpscalerBackend::NvidiaDlss :
                                        (cfg.upscalerBackend == 2 || cfg.upscalerBackend == 5) ? edpe::UpscalerBackend::AmdFsr :
                                        (cfg.upscalerBackend == 4) ? edpe::UpscalerBackend::BasicTaa :
                                        (cfg.upscalerBackend == 6) ? edpe::UpscalerBackend::DittoSr :
+                                       (cfg.upscalerBackend == 7) ? edpe::UpscalerBackend::IntelXess :
                                                                     edpe::UpscalerBackend::Taa;
             if (upscaler.isBackendAvailable(targetBackend)) {
                 if (targetBackend == edpe::UpscalerBackend::AmdFsr) {
@@ -16832,7 +16836,8 @@ void ContextCensusRefreshMipLodBias() {
         samplerMgr.setForceAniso16x(cfg.taaForceAniso16x);
         samplerMgr.setNativeTaaBiasGuard(nativeTaa);
     } else if (backend == edpe::UpscalerBackend::AmdFsr ||
-               backend == edpe::UpscalerBackend::DittoSr) {
+               backend == edpe::UpscalerBackend::DittoSr ||
+               backend == edpe::UpscalerBackend::IntelXess) {
         // Non-neural upscalers (FSR 3.1.2 / DittoSR) benefit from 16x anisotropy under negative
         // MipLODBias on grazing-angle 1-2px details; NVIDIA DLSS remains untouched in the else branch.
         samplerMgr.setForceAniso16x(true);

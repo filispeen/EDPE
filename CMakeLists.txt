@@ -158,6 +158,7 @@ add_library(EDPE_CORE STATIC
     src/fg_ui_pack_pass.cpp
     src/frame_limiter.cpp
     src/hud_debug_pass.cpp
+    src/intel_xess_engine.cpp
     src/linear_blit_pass.cpp
     src/loading_mesh.cpp
     src/log.cpp
@@ -484,6 +485,11 @@ add_test(NAME amd_fsr4_engine COMMAND amd_fsr4_engine_test)
 add_executable(dittosr_pass_test tests/dittosr_pass_test.cpp)
 target_link_libraries(dittosr_pass_test PRIVATE EDPE_CORE d3d11 dxgi)
 add_test(NAME dittosr_pass COMMAND dittosr_pass_test)
+
+# Intel XeSS logic & fail-open lifecycle unit test (no libxess.dll required).
+add_executable(xess_logic_test tests/xess_logic_test.cpp)
+target_link_libraries(xess_logic_test PRIVATE EDPE_CORE d3d11 dxgi)
+add_test(NAME xess_logic COMMAND xess_logic_test)
 
 add_executable(nvidia_sl_fg_test tests/nvidia_sl_fg_test.cpp)
 target_link_libraries(nvidia_sl_fg_test PRIVATE EDPE_CORE d3d11 dxgi)

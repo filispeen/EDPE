@@ -3,7 +3,7 @@
 # EDPE<br><sub>(Elite Dangerous Performance Enhanced)</sub>
 
 ![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/filispeen/EDPE/CI.yml?style=for-the-badge&color=rgba(0%2C%20143%2C%200%2C%200.8))
-[![Tests](https://img.shields.io/badge/tests-42%2F42%20Passing-brightgreen.svg?style=for-the-badge&color=rgba(0%2C%20143%2C%200%2C%200.8))]()
+[![Tests](https://img.shields.io/badge/tests-43%2F43%20Passing-brightgreen.svg?style=for-the-badge&color=rgba(0%2C%20143%2C%200%2C%200.8))]()
 
 ![GitHub Release](https://img.shields.io/github/v/release/filispeen/EDPE?include_prereleases&filter=EDPE%20v*&display_name=release&style=for-the-badge)
 ![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/filispeen/EDPE/total?style=for-the-badge&color=rgba(44%2C%2096%2C%20171%2C%200.8))
@@ -47,7 +47,7 @@ As of December 2026 (`feat/phase-16`), the working pipeline covers:
 | 13 | D3D11/D3D12 interoperability | Verified | Implemented shared NT handle texture/fence bridge (`D3D11D3D12Bridge`) and Flip-model D3D12 child overlay swapchain (`D3D12ProxyPresenter`). |
 | 14 | AMD FSR Frame Generation | Verified | Integrated official FidelityFX Frame Generation DX12 via `AmdFsrFgBackend`; verified in-game with UI packing and automatic menu stand-down. |
 | 15 | NVIDIA Streamline / DLSS-G | Verified | Integrated official Streamline v2.14.16 (`NvidiaStreamlineFgBackend`, Reflex/PCL/DLSS-G) with hardware capability gating and fail-open fallback. |
-| 16 | Intel XeSS, AMD FSR 4 & DittoSR | In Progress | **AMD FSR 4.1.2** verified in-game on Radeon RX 7000/9000 via `D3D11D3D12Bridge` ([#27](https://github.com/filispeen/EDPE/issues/27), thanks to **DoctorEvil**); **[DittoSR](https://github.com/Vancete/DittoSR)** implemented natively on D3D11 SM 5.0 (`DittoSrPass`); **Intel XeSS** (XMX on Arc, DP4a fallback) remaining. |
+| 16 | Intel XeSS, AMD FSR 4 & DittoSR | Implemented | **AMD FSR 4.1.2** verified in-game via `D3D11D3D12Bridge` ([#27](https://github.com/filispeen/EDPE/issues/27), thanks to **DoctorEvil**); **[DittoSR](https://github.com/Vancete/DittoSR)** implemented natively on D3D11 SM 5.0 (`DittoSrPass`); **Intel XeSS** (`IntelXessEngine`, dynamic `libxess.dll` over `D3D11D3D12Bridge`, XMX on Intel Arc & DP4a everywhere) implemented. |
 | 17 | Low-latency integration | Planned | Planned standalone and FG-coupled latency pacing via NVIDIA Reflex and AMD Anti-Lag / Anti-Lag 2. |
 | 18 | NVIDIA DLSS-NR | Research | Investigating NGX Neural Rendering for reflections and lighting. |
 | 19 | Third-party mod compatibility | Prototype | Planned proxy DLL chaining and compatibility with ReShade, EDHM, and 3Dmigoto. |
@@ -179,7 +179,7 @@ Example `edpe.ini` matching the defaults in `src/config.h` (see [docs/runtime-su
 
 ```ini
 [Upscaler]
-; 0 = Native (Bypass), 1 = NVIDIA DLSS/DLAA, 2 = AMD FSR 3.1.2, 3 = Modded TAA (TAAv2), 4 = TAA, 5 = AMD FSR 4.1.2, 6 = DittoSR
+; 0 = Native (Bypass), 1 = NVIDIA DLSS/DLAA, 2 = AMD FSR 3.1.2, 3 = Modded TAA (TAAv2), 4 = TAA, 5 = AMD FSR 4.1.2, 6 = DittoSR, 7 = Intel XeSS
 Backend=0
 ; 0 = Native, 1 = Native AA, 2 = Quality, 3 = Balanced, 4 = Performance, 5 = Ultra Performance
 Mode=0
@@ -323,7 +323,7 @@ Build outputs:
 * `build/Release/dxgi.dll`: compiled proxy DLL
 * `build/stage/`: staged runtime files (`dxgi.dll`, plus `nvngx_dlss.dll`, `amd_fidelityfx_loader_dx12.dll` / `amd_fidelityfx_framegeneration_dx12.dll`, and `sl.*.dll` / `nvngx_dlssg.dll` when the optional vendor SDKs are present)
 
-Run the automated test suite (42 CTest targets when both NGX and Streamline SDKs are present; 41 otherwise):
+Run the automated test suite (43 CTest targets when both NGX and Streamline SDKs are present; 42 otherwise):
 
 ```powershell
 ctest --test-dir build -C Release --output-on-failure
@@ -338,7 +338,7 @@ python3 tests/check_linux_shaders.py
 Test targets in `CMakeLists.txt`:
 
 * **Math, Camera & Motion:** `temporal_math`, `camera_delta`, `motion_stage2`, `station_motion`, `motion_gpu`, `residual_flow`, `jitter_view_report`
-* **Upscaling, FSR 4, DittoSR, TAAv2 & Image Quality:** `temporal_inputs`, `upscaler_dejitter`, `fsr4_logic`, `guarded_call`, `amd_fsr4_engine`, `dittosr_pass`, `taa_motion_ghosting`, `sharpen_pass`, `linear_blit_pass`, `sampler_bias`, `capture_format`
+* **Upscaling, FSR 4, XeSS, DittoSR, TAAv2 & Image Quality:** `temporal_inputs`, `upscaler_dejitter`, `fsr4_logic`, `guarded_call`, `amd_fsr4_engine`, `xess_logic`, `dittosr_pass`, `taa_motion_ghosting`, `sharpen_pass`, `linear_blit_pass`, `sampler_bias`, `capture_format`
 * **UI, HUD & Overlay:** `ui_composite`, `hud_debug`, `ui_menu_size`, `loading_mesh`
 * **D3D11/D3D12 Interop & Frame Generation:** `d3d11_d3d12_bridge`, `d3d12_presenter`, `fg_backend`, `amd_fsr_fg`, `nvidia_sl_fg`, `fg_integration`, `ngx_streamline_interop` *(when NGX + Streamline SDKs are present)*
 * **Proxy, Hooks, Pacing & Platform Hardening:** `cb_map_bounce`, `gpu_vendor`, `clip_cursor_state`, `atomic_file`, `frame_limiter`, `dxbc_fanout`, `vtable_hook`, `crash_logger`, `system_info`, `renderdoc_support`, `proxy_smoke`, `proxy_shader_probe`, `proxy_alias_smoke`
@@ -386,6 +386,7 @@ EDPE/
 │   ├── fsr4_logic.h / guarded_call.h       # FSR 4 provider selection, fallback state, SEH call guard
 │   ├── gpu_vendor.h                        # GPU vendor classification with DXVK/Proton spoof guard
 │   ├── hud_debug_pass.cpp / .h             # HUD mask debug shader pass (with hud_debug_shader.h)
+│   ├── intel_xess_engine.cpp / .h          # Intel XeSS D3D11->D3D12 bridge engine (xess_logic.h)
 │   ├── input_hook.cpp / .h                 # WndProc and DirectInput interception
 │   ├── jitter_debug_pass.cpp / .h          # Subpixel jitter debug visualization pass
 │   ├── jitter_logger.cpp / .h              # Background jitter.log writer
@@ -412,7 +413,7 @@ EDPE/
 │   ├── ui_layer.cpp / .h                   # Live 3-layer cockpit HUD draw redirection & tonemap re-issue
 │   ├── upscaler_backend.cpp / .h           # IUpscalerBackend implementations (DLSS, FSR 3.1.2/4.1.2, DittoSR, TAA/TAAv2)
 │   └── weapon_motion.cpp / .h              # D3D11 Stream-Output first-person viewmodel motion tracker
-├── tests/                                  # 41 files (40 C++ suites + check_linux_shaders.py) -> 42 CTest targets
+├── tests/                                  # 42 files (41 C++ suites + check_linux_shaders.py) -> 43 CTest targets
 ├── tools/
 │   ├── bake_loading_mesh.py                # Bakes loading_character.fbx into EDPM binary
 │   ├── fetch_ffx_dx11.py                   # Fetches and builds FidelityFX DX11 SDK
