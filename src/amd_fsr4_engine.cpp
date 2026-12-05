@@ -595,6 +595,14 @@ bool Fsr4Engine::initialize(ID3D11Device* device) {
     return true;
 }
 
+void Fsr4Engine::releaseResources() {
+    if (!impl_) return;
+    impl_->destroyResources();
+    impl_->ownDepthSrv.Reset();
+    impl_->ownDepthSrvSource = nullptr;
+    impl_->resetPending = true;
+}
+
 void Fsr4Engine::shutdown() {
     if (!impl_) return;
     impl_->ready = false;
@@ -634,6 +642,7 @@ Fsr4Engine::Fsr4Engine() : impl_(std::make_unique<Impl>()) {}
 Fsr4Engine::~Fsr4Engine() = default;
 bool Fsr4Engine::filesPresent() { return false; }
 bool Fsr4Engine::initialize(ID3D11Device*) { return false; }
+void Fsr4Engine::releaseResources() {}
 void Fsr4Engine::shutdown() {}
 bool Fsr4Engine::isReady() const { return false; }
 const wchar_t* Fsr4Engine::lastError() const { return impl_ ? impl_->error : L""; }

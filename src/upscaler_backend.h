@@ -174,8 +174,8 @@ public:
 
 private:
     bool tryInitFsr4();
-    // Shuts the FSR 4 engine and its D3D12 device down while FSR 4 is not selected; selecting it initializes it again.
-    void releaseFsr4Engine();
+    // Releases FSR 4's FFX context and shared textures while keeping the probed D3D12 bridge alive.
+    void releaseFsr4Resources();
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -10,6 +10,7 @@
 //   frame-order      a different flat color every frame with a history reset: the output must be the current
 //                    frame's color, across more frames than the 4-slot ring (fence and slot reuse ordering)
 //   depth-r24g8      the second depth format seen in the game log works or fails cleanly
+//   release-res      releaseResources frees context/textures while keeping the bridge and 4.x provider alive
 //   reinit           shutdown and initialize three times with frames in between
 //   fail-open        invalid inputs return false with an error and do not break the next frame
 //   hdr-refused      HDR color input is refused with an explanation (FSR 4 does not support it yet)
@@ -277,6 +278,20 @@ CaseOutcome caseDepthR24(Env& e) {
     return pass();
 }
 
+CaseOutcome caseReleaseResources(Env& e) {
+    Frame f;
+    if (!e.makeFrame(f, 960, 540, 1920, 1080)) return fail("test texture creation");
+    const std::string before = e.engine.providerVersion();
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        e.engine.releaseResources();
+        if (!e.engine.isReady()) return fail("engine not ready after releaseResources");
+        if (before != e.engine.providerVersion()) return fail("provider version changed across releaseResources");
+        const std::string err = e.runFlat(f, kFlat, kFlatRgb, 8);
+        if (!err.empty()) return fail("cycle " + std::to_string(cycle) + ": " + err);
+    }
+    return pass();
+}
+
 CaseOutcome caseReinit(Env& e) {
     Frame f;
     if (!e.makeFrame(f, 960, 540, 1920, 1080)) return fail("test texture creation");
@@ -403,6 +418,7 @@ int main() {
         {"resize", caseResize},
         {"frame-order", caseFrameOrder},
         {"depth-r24g8", caseDepthR24},
+        {"release-res", caseReleaseResources},
         {"reinit", caseReinit},
         {"fail-open", caseFailOpen},
         {"hdr-refused", caseHdrRefused},

@@ -32,6 +32,11 @@ public:
     // Loads the FidelityFX DLLs and creates the D3D12 bridge on the adapter backing `device`.
     // The FFX upscaler context itself is created lazily on the first evaluate (sizes are not known yet).
     bool initialize(ID3D11Device* device);
+    // Releases the FFX upscale context and shared bridge textures to free VRAM while FSR 4 is not
+    // selected, keeping the D3D12 bridge and chosen 4.x provider alive. Avoiding a second D3D12
+    // device in the same process prevents FidelityFX SDK external-provider cache failures (such as
+    // under Wine/Proton amdxc64 + vkd3d-proton) when FSR 4 is selected later.
+    void releaseResources();
     void shutdown();
 
     bool isReady() const;

@@ -641,10 +641,11 @@ bool AmdUpscalerBackend::initialize(ID3D11Device* device, ID3D11DeviceContext* /
         EdpeLog(buf);
     } else if (Fsr4Engine::filesPresent()) {
         // Probe FSR 4 once at startup so the menu can show it as unavailable (with the reason) the way DLSS is,
-        // instead of discovering a refusal only after it was selected. The probe creates the D3D12 device, so it
-        // is released again unless FSR 4 is selected.
+        // instead of discovering a refusal only after it was selected. Keep the D3D12 bridge and chosen 4.x
+        // provider alive (shared textures and the FFX context are only allocated lazily on first evaluate):
+        // destroying and recreating ID3D12Device in the same process breaks external 4.x provider discovery under
+        // Wine/Proton (vkd3d-proton + amdxc64) due to FidelityFX SDK's static IAmdExtFfxApi cache.
         tryInitFsr4();
-        if (!impl_->fsr4State.isSelected()) releaseFsr4Engine();
     }
     return true;
 #else
@@ -655,7 +656,17 @@ bool AmdUpscalerBackend::initialize(ID3D11Device* device, ID3D11DeviceContext* /
 bool AmdUpscalerBackend::tryInitFsr4() {
     if (impl_->fsr4State.isEngineReady()) return true;
     if (!impl_->fsr4 || !impl_->fsr4Device) return false;
-    const bool ok = impl_->fsr4SkipReason[0] == L'\0' && impl_->fsr4->initialize(impl_->fsr4Device);
+    // If the D3D12 bridge and 4.x provider are already initialized (for example retrying after evaluate
+    // failures), drop only the FFX context and shared textures instead of recreating ID3D12Device.
+    bool ok = false;
+    if (impl_->fsr4SkipReason[0] == L'\0') {
+        if (impl_->fsr4->isReady()) {
+            impl_->fsr4->releaseResources();
+            ok = true;
+        } else {
+            ok = impl_->fsr4->initialize(impl_->fsr4Device);
+        }
+    }
     impl_->fsr4State.onInitResult(ok);
     if (ok) {
         EdpeLog(L"EDPE: FSR 4 available; the D3D11 FSR 3.1.2 path stays the fallback");
@@ -667,14 +678,9 @@ bool AmdUpscalerBackend::tryInitFsr4() {
     return false;
 }
 
-void AmdUpscalerBackend::releaseFsr4Engine() {
+void AmdUpscalerBackend::releaseFsr4Resources() {
     if (!impl_->fsr4) return;
-    const bool wasReady = impl_->fsr4State.isEngineReady();
-    impl_->fsr4->shutdown();  // also frees the device of an engine that FSR 4 failures disabled
-    impl_->fsr4State.onEngineReleased();
-    if (wasReady) {
-        EdpeLog(L"EDPE: FSR 4 engine released while FSR 4 is not selected; it initializes again when selected");
-    }
+    impl_->fsr4->releaseResources();
 }
 
 void AmdUpscalerBackend::setFsr4Selected(bool selected) {
@@ -683,7 +689,7 @@ void AmdUpscalerBackend::setFsr4Selected(bool selected) {
     if (selected) {
         if (impl_->fsr4State.needsInit()) tryInitFsr4();
     } else {
-        releaseFsr4Engine();
+        releaseFsr4Resources();
     }
     resetHistory();  // the two providers keep separate histories
 }
@@ -776,6 +782,7 @@ bool AmdUpscalerBackend::evaluate(ID3D11DeviceContext* context,
             EdpeLog(buf);
         }
         if (failure.disabled) {
+            releaseFsr4Resources();
             wchar_t buf[200];
             swprintf_s(buf, L"EDPE: FSR 4 disabled after %d consecutive failures; using FSR 3.1.2",
                        fsr4::kMaxConsecutiveFailures);
