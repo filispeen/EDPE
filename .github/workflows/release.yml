@@ -87,7 +87,7 @@ jobs:
           $pkgDir = "EDPE-package"
           New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
 
-          # Copy staged runtime DLLs (dxgi, DLSS, FidelityFX FG, Streamline)
+          # Copy staged runtime DLLs (dxgi, DLSS, FidelityFX FG/FSR4, Intel XeSS, Streamline)
           Copy-Item "build/stage/*.dll" -Destination "$pkgDir/" -Force
 
           # Copy documentation and default configuration

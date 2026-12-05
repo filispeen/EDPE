@@ -290,12 +290,13 @@ Requirements:
 * Windows 10/11 x64
 * Visual Studio 2022 with **Desktop development with C++** (MSVC x64 toolchain and Windows SDK)
 * CMake 3.25 or newer
-* Python 3 (CMake runs `tools/fetch_ffx_dx11.py` automatically if `external/ffx-dx11` is missing, and runs `tools/bake_loading_mesh.py` to bake `src/assets/loading_character.fbx`)
+* Python 3 (CMake runs `tools/fetch_ffx_dx11.py` if `external/ffx-dx11` is missing, runs `tools/fetch_xess_runtime.py` if `external/xess/libxess.dll` is missing when `EDPE_AUTO_FETCH_XESS=ON`, and runs `tools/bake_loading_mesh.py` to bake `src/assets/loading_character.fbx`)
 * `external/imgui` Git submodule
 * Optional: NVIDIA NGX / DLSS SDK (`v310.9.16`) under `external/DLSS` (if omitted, CMake builds without DLAA/DLSS support)
 * Optional: AMD FidelityFX SDK v2.4.0 under `external/ffx-sdk` (`python tools/fetch_fsr4_runtime.py --ffx-only` fetches it with a sparse checkout of `Kits/FidelityFX/api`, `framegeneration`, `upscalers` and `signedbin`; CI runs the same script). If the frame generation headers are present, it enables `EDPE_ENABLE_FFX_FG` / `amd_fidelityfx_framegeneration_dx12.dll` runtime staging. If the `upscalers` headers and the signed `amd_fidelityfx_upscaler_dx12.dll` are also present, it enables AMD FSR 4.1.2 (`EDPE_ENABLE_FFX_FSR4`); otherwise the FSR 4.1.2 menu entry stays greyed out. CMake logs `FSR 4: enabled` or `FSR 4: disabled` with the missing inputs; `-DEDPE_REQUIRE_FSR4=ON` turns missing inputs into a configure error (CI sets it, so a broken SDK layout cannot pass as the inert stub). The signed DLLs are never committed.
 * Optional: Agility SDK `D3D12Core.dll` (Microsoft.Direct3D.D3D12 1.616.1) at `external/agility/D3D12Core.dll` (`python tools/fetch_fsr4_runtime.py --agility-only` downloads it from NuGet and checks a pinned SHA-256). If present it is staged under `D3D12/` and the D3D11-D3D12 bridge uses it; without it the bridge uses the system D3D12 runtime.
 * Optional: NVIDIA Streamline SDK under `external/streamline` (if present, enables `EDPE_ENABLE_STREAMLINE` / `sl.*.dll` runtime staging)
+* Optional: Intel XeSS SDK 3.0.2 runtime (`external/xess/libxess.dll`). Fetched automatically during CMake configure (`-DEDPE_AUTO_FETCH_XESS=ON`, default) or manually via `python tools/fetch_xess_runtime.py` with pinned SHA-256 verification. Pass `-DEDPE_AUTO_FETCH_XESS=OFF` for offline builds or `-DEDPE_REQUIRE_XESS=ON` (used by CI) to fail configure if `libxess.dll` is missing.
 
 Clone and initialize submodules:
 
@@ -321,7 +322,7 @@ cmake --build build --config Release --parallel
 Build outputs:
 
 * `build/Release/dxgi.dll`: compiled proxy DLL
-* `build/stage/`: staged runtime files (`dxgi.dll`, plus `nvngx_dlss.dll`, `amd_fidelityfx_loader_dx12.dll` / `amd_fidelityfx_framegeneration_dx12.dll`, and `sl.*.dll` / `nvngx_dlssg.dll` when the optional vendor SDKs are present)
+* `build/stage/`: staged runtime files (`dxgi.dll`, plus `nvngx_dlss.dll`, `amd_fidelityfx_loader_dx12.dll` / `amd_fidelityfx_framegeneration_dx12.dll` / `amd_fidelityfx_upscaler_dx12.dll`, `libxess.dll`, and `sl.*.dll` / `nvngx_dlssg.dll` when the optional vendor SDKs are present)
 
 Run the automated test suite (43 CTest targets when both NGX and Streamline SDKs are present; 42 otherwise):
 
@@ -348,7 +349,7 @@ Test targets in `CMakeLists.txt`:
 ```text
 EDPE/
 ├── external/
-│   └── imgui/                              # Dear ImGui submodule (plus optional DLSS / ffx-dx11 / ffx-sdk / streamline SDKs)
+│   └── imgui/                              # Dear ImGui submodule (plus optional DLSS / ffx-dx11 / ffx-sdk / streamline / xess SDKs)
 ├── src/
 │   ├── assets/
 │   │   └── loading_character.fbx           # Source mesh baked into loading_dancer.bin
@@ -418,6 +419,7 @@ EDPE/
 │   ├── bake_loading_mesh.py                # Bakes loading_character.fbx into EDPM binary
 │   ├── fetch_ffx_dx11.py                   # Fetches and builds FidelityFX DX11 SDK
 │   ├── fetch_fsr4_runtime.py               # Fetches FidelityFX v2.4.0 signedbin & Agility SDK D3D12Core.dll
+│   ├── fetch_xess_runtime.py               # Fetches official Intel XeSS SDK 3.0.2 runtime (libxess.dll)
 │   ├── rdoc_export.py                      # RenderDoc capture export helper
 │   └── ngx_probe/                          # Standalone hardware NGX diagnostic probe
 ├── docs/                                   # Architecture specs, reverse-engineering notes, input contracts

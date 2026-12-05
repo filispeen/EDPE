@@ -115,6 +115,36 @@ else()
     set(EDPE_HAVE_STREAMLINE FALSE)
 endif()
 
+# Intel XeSS runtime (external/xess/libxess.dll): loaded dynamically at runtime through the D3D11/D3D12 bridge.
+# When EDPE_AUTO_FETCH_XESS is ON (default) and libxess.dll is missing, CMake fetches the official Intel XeSS SDK
+# redistributable automatically via tools/fetch_xess_runtime.py.
+set(XESS_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/xess")
+option(EDPE_AUTO_FETCH_XESS "Automatically download official Intel XeSS runtime (libxess.dll) when missing" ON)
+option(EDPE_REQUIRE_XESS "Fail the configure step when Intel XeSS runtime (libxess.dll) is missing" OFF)
+if(EDPE_AUTO_FETCH_XESS AND NOT EXISTS "${XESS_SDK_DIR}/libxess.dll")
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        message(STATUS "Fetching Intel XeSS runtime (libxess.dll)...")
+        execute_process(
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/fetch_xess_runtime.py"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            RESULT_VARIABLE XESS_FETCH_RES
+        )
+        if(NOT XESS_FETCH_RES EQUAL 0)
+            message(WARNING "tools/fetch_xess_runtime.py exited with code ${XESS_FETCH_RES}; Intel XeSS runtime will not be staged")
+        endif()
+    endif()
+endif()
+if(EXISTS "${XESS_SDK_DIR}/libxess.dll")
+    set(EDPE_HAVE_XESS TRUE)
+    message(STATUS "Intel XeSS runtime: found (${XESS_SDK_DIR}/libxess.dll)")
+elseif(EDPE_REQUIRE_XESS)
+    message(FATAL_ERROR "EDPE_REQUIRE_XESS is ON but ${XESS_SDK_DIR}/libxess.dll is missing (run tools/fetch_xess_runtime.py)")
+else()
+    set(EDPE_HAVE_XESS FALSE)
+    message(STATUS "Intel XeSS runtime: not found (build succeeds; place libxess.dll next to dxgi.dll or run tools/fetch_xess_runtime.py)")
+endif()
+
 set(LOADING_CHAR_FBX "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/loading_character.fbx")
 set(LOADING_DANCER_BIN "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/loading_dancer.bin")
 if(EXISTS "${LOADING_CHAR_FBX}")
@@ -276,6 +306,11 @@ if(EDPE_HAVE_STREAMLINE AND EXISTS "${STREAMLINE_SDK_DIR}/bin/x64/sl.interposer.
                     "${STREAMLINE_SDK_DIR}/bin/x64/${_sl_dll}" "${_edpe_bin_dir}/")
         endif()
     endforeach()
+endif()
+if(EDPE_HAVE_XESS AND EXISTS "${XESS_SDK_DIR}/libxess.dll")
+    list(APPEND _edpe_runtime_dll_cmds
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${XESS_SDK_DIR}/libxess.dll" "${_edpe_bin_dir}/")
 endif()
 add_custom_target(edpe_runtime_dlls ${_edpe_runtime_dll_cmds})
 
@@ -574,6 +609,11 @@ if(EDPE_HAVE_STREAMLINE AND EXISTS "${STREAMLINE_SDK_DIR}/bin/x64/sl.interposer.
                     "${STREAMLINE_SDK_DIR}/bin/x64/${_sl_dll}" "${EDPE_STAGE}/${_sl_dll}")
         endif()
     endforeach()
+endif()
+if(EDPE_HAVE_XESS AND EXISTS "${XESS_SDK_DIR}/libxess.dll")
+    add_custom_command(TARGET proxy_stage POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${XESS_SDK_DIR}/libxess.dll" "${EDPE_STAGE}/libxess.dll")
 endif()
 add_test(NAME proxy_alias_smoke COMMAND "${EDPE_STAGE}/proxy_smoke.exe"
     "${EDPE_STAGE}/dxgi.dll" "${EDPE_STAGE}/edpe.log")
