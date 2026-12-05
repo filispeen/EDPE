@@ -196,8 +196,10 @@ private:
 
     bool isIntercepting_ = false;
     bool isTonemapReissuing_ = false;
+    bool hasHdrDraws_ = false;
     bool hasMultiplyDraws_ = false;
     bool multLayerCleared_ = false;
+    bool blackFloorKnownZero_ = false;
     UINT width_ = 0;
     UINT height_ = 0;
 

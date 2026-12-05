@@ -12857,20 +12857,22 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         bool upscalerEvalOk = false;
         const bool preAllowBackbufferWrite = (s_diag_eval_stage == 1) || chosenIsBackbuffer;
         if (activeBackend == edpe::UpscalerBackend::Taa) {
-            const auto gfxWarn = edpe::Config::readEliteGraphicsWarnings();
             static bool s_logged_ldr_aa_warn = false;
-            if (!isHdrColor && gfxWarn.aaMode > 0 && !s_logged_ldr_aa_warn) {
-                s_logged_ldr_aa_warn = true;
-                wchar_t warnMsg[256];
-                swprintf_s(warnMsg,
-                    L"EDPE: Warning: TAA is running on the LDR Pass 53 route while Elite in-game AA (AAMode=%d) is active; disable in-game FXAA/SMAA to avoid shimmering.",
-                    gfxWarn.aaMode);
-                EdpeLog(warnMsg);
-            }
             static bool s_logged_checkerboard_warn = false;
-            if (gfxWarn.terrainCheckerboard && !s_logged_checkerboard_warn) {
-                s_logged_checkerboard_warn = true;
-                EdpeLog(L"EDPE: Warning: TerrainCheckerboardRenderingEnabled is active in Elite graphics config; disable it to prevent planetary terrain shimmer with TAA.");
+            if ((!isHdrColor && !s_logged_ldr_aa_warn) || !s_logged_checkerboard_warn) {
+                const auto gfxWarn = edpe::Config::readEliteGraphicsWarnings();
+                if (!isHdrColor && gfxWarn.aaMode > 0 && !s_logged_ldr_aa_warn) {
+                    s_logged_ldr_aa_warn = true;
+                    wchar_t warnMsg[256];
+                    swprintf_s(warnMsg,
+                        L"EDPE: Warning: TAA is running on the LDR Pass 53 route while Elite in-game AA (AAMode=%d) is active; disable in-game FXAA/SMAA to avoid shimmering.",
+                        gfxWarn.aaMode);
+                    EdpeLog(warnMsg);
+                }
+                if (gfxWarn.terrainCheckerboard && !s_logged_checkerboard_warn) {
+                    s_logged_checkerboard_warn = true;
+                    EdpeLog(L"EDPE: Warning: TerrainCheckerboardRenderingEnabled is active in Elite graphics config; disable it to prevent planetary terrain shimmer with TAA.");
+                }
             }
         }
         const bool useTaaZeroCopy =
@@ -14862,10 +14864,12 @@ void STDMETHODCALLTYPE observedPSSetSamplers(
     ID3D11SamplerState* const* ppSamplers) {
     const PSSetSamplersFn forward = resolveOriginalPSSetSamplers(context);
     if (!forward) return;
-    if (ppSamplers && NumSamplers > 0 && NumSamplers <= D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT &&
+    auto& biasMgr = edpe::SamplerBiasManager::instance();
+    if (biasMgr.isRemapActive() && ppSamplers && NumSamplers > 0 &&
+        NumSamplers <= D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT &&
         !g_is_evaluating_upscaler.load(std::memory_order_relaxed)) {
-        ID3D11SamplerState* remapped[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT]{};
-        if (edpe::SamplerBiasManager::instance().remapSamplers(NumSamplers, ppSamplers, remapped)) {
+        ID3D11SamplerState* remapped[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+        if (biasMgr.remapSamplers(NumSamplers, ppSamplers, remapped)) {
             forward(context, StartSlot, NumSamplers, remapped);
             return;
         }

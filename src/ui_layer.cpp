@@ -781,8 +781,10 @@ void UiLayer::shutdown() {
 
     isIntercepting_ = false;
     isTonemapReissuing_ = false;
+    hasHdrDraws_ = false;
     hasMultiplyDraws_ = false;
     multLayerCleared_ = false;
+    blackFloorKnownZero_ = false;
     viewportModified_ = false;
     width_ = 0;
     height_ = 0;
@@ -876,6 +878,7 @@ void UiLayer::beginFrame(ID3D11DeviceContext* context) {
         context->ClearRenderTargetView(multLayerRtv_.Get(), clearMult);
         multLayerCleared_ = true;
     }
+    hasHdrDraws_ = false;
     hasMultiplyDraws_ = false;
 }
 

@@ -44,6 +44,10 @@ public:
     void setNativeTaaBiasGuard(bool enable);
     bool getNativeTaaBiasGuard() const;
 
+    bool isRemapActive() const noexcept {
+        return activeVariantKey_.load(std::memory_order_relaxed) != 0ull;
+    }
+
     bool remapSamplers(
         UINT numSamplers, ID3D11SamplerState* const* inSamplers, ID3D11SamplerState** outSamplers);
 
@@ -75,6 +79,7 @@ private:
         std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11SamplerState>> variants;
     };
 
+    void refreshActiveVariantKey() noexcept;
     ID3D11SamplerState* getOrCreateVariantLocked(
         uint32_t entryIdx, int biasQ, bool forceAniso16x, bool nativeBiasGuard);
 
@@ -85,6 +90,7 @@ private:
     std::atomic<float> targetBiasFloat_{0.0f};
     std::atomic<bool> forceAniso16x_{false};
     std::atomic<bool> nativeTaaBiasGuard_{false};
+    std::atomic<uint64_t> activeVariantKey_{0};
     std::atomic<uint32_t> remappedCallCount_{0};
 
     std::array<HashSlot, kHashTableSize> hashTable_{};
