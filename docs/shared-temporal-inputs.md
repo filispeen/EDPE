@@ -35,7 +35,7 @@ flowchart TD
 ## 2. Shared Structures (`src/temporal_inputs.h`)
 
 ### `UpscalerBackend` & `UpscaleMode`
-- `UpscalerBackend`: `None = 0`, `NvidiaDlss = 1`, `AmdFsr = 2`, `Taa = 3` (Phase 16 will add `IntelXess`, `AmdFsr4`, `DittoSr`).
+- `UpscalerBackend`: `None = 0`, `NvidiaDlss = 1`, `AmdFsr = 2` (FSR 3.1.2 D3D11 & FSR 4.1.2 D3D12 bridge), `Taa = 3` (Modded TAA / TAAv2), `BasicTaa = 4` (classic TAA), `DittoSr = 5` (native D3D11 SM 5.0 DittoSR; `edpe.ini` `Backend=6`). Phase 16A will add `IntelXess`.
 - `UpscaleMode`: `Native (1.0×)`, `NativeAA (1.0×)`, `Quality (1.5×)`, `Balanced (1.7×)`, `Performance (2.0×)`, `UltraPerformance (3.0×)`.
 - `calculateRenderResolution()` computes even-aligned render dimensions capped to output dimensions.
 - `selectModeByRatio(renderWidth, outputWidth)` maps Cobra's actual `<SSAAMultiplier>` render ratio back to the matching `UpscaleMode` (`>=0.62` Quality, `>=0.54` Balanced, `>=0.42` Performance, else UltraPerformance).
@@ -44,7 +44,7 @@ flowchart TD
 ### `TemporalFrameInputs`
 - **Primary resources:** `color` / `colorSrv`, `depth` / `depthSrv`, `prevDepthSrv`, `motionVectors` / `motionSrv`.
 - **Semantic & auxiliary masks:**
-  - `reactiveMask` / `reactiveMaskSrv` (`DXGI_FORMAT_R8_UNORM`, render resolution) from `MotionPass` (consumed by AMD FSR 3.1.2 and TAAv2).
+  - `reactiveMask` / `reactiveMaskSrv` (`DXGI_FORMAT_R8_UNORM`, render resolution) from `MotionPass` (consumed by AMD FSR 3.1.2/4.1.2, DittoSR, and TAAv2).
   - `motionClass` / `motionClassSrv` (`DXGI_FORMAT_R8_UINT`, render resolution) from `MotionPass` (consumed by TAAv2 and `ResidualFlowPass`).
   - Optional `transparencyMask` / `exposure`.
 - **Dimensions & timing:** `renderWidth`, `renderHeight`, `outputWidth`, `outputHeight`, `frameTimeMs`, `sharpness`, `reset`.

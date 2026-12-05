@@ -10731,7 +10731,9 @@ static void captureEmissiveRtv3ForReactive(ID3D11DeviceContext* context, unsigne
     auto& upscaler = edpe::UpscalerManager::instance();
     if (!upscaler.isReconstructionActive()) return;
     const auto backend = upscaler.getBackend();
-    if (backend != edpe::UpscalerBackend::Taa && backend != edpe::UpscalerBackend::AmdFsr) return;
+    if (backend != edpe::UpscalerBackend::Taa &&
+        backend != edpe::UpscalerBackend::AmdFsr &&
+        backend != edpe::UpscalerBackend::DittoSr) return;
 
     D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
     motion_color_source->GetDesc(&rtvDesc);
@@ -11190,14 +11192,16 @@ const wchar_t* cmpBackendName(edpe::UpscalerBackend b) {
     return b == edpe::UpscalerBackend::NvidiaDlss ? L"DLSS" :
            b == edpe::UpscalerBackend::AmdFsr ? L"FSR" :
            b == edpe::UpscalerBackend::Taa ? L"Modded TAA" :
-           b == edpe::UpscalerBackend::BasicTaa ? L"TAA" : L"None";
+           b == edpe::UpscalerBackend::BasicTaa ? L"TAA" :
+           b == edpe::UpscalerBackend::DittoSr ? L"DittoSR" : L"None";
 }
 
 int cmpBackendId(edpe::UpscalerBackend b) {
     return b == edpe::UpscalerBackend::NvidiaDlss ? 1 :
            b == edpe::UpscalerBackend::AmdFsr ? 2 :
            b == edpe::UpscalerBackend::Taa ? 3 :
-           b == edpe::UpscalerBackend::BasicTaa ? 4 : 0;
+           b == edpe::UpscalerBackend::BasicTaa ? 4 :
+           b == edpe::UpscalerBackend::DittoSr ? 6 : 0;
 }
 
 void cmpFinish(edpe::UpscalerManager& up) {
@@ -11220,7 +11224,7 @@ static void advanceComparisonSequence() {
         if (!s_comparison_capture_requested.load(std::memory_order_acquire)) return;
         s.list.clear();
         if (up.isReconstructionActive()) {
-            for (auto b : { edpe::UpscalerBackend::NvidiaDlss, edpe::UpscalerBackend::AmdFsr, edpe::UpscalerBackend::BasicTaa, edpe::UpscalerBackend::Taa }) {
+            for (auto b : { edpe::UpscalerBackend::NvidiaDlss, edpe::UpscalerBackend::AmdFsr, edpe::UpscalerBackend::DittoSr, edpe::UpscalerBackend::BasicTaa, edpe::UpscalerBackend::Taa }) {
                 if (up.isBackendAvailable(b)) s.list.push_back(b);
             }
         }
@@ -12142,7 +12146,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         (activeBackend == edpe::UpscalerBackend::Taa) ||
         (activeBackend == edpe::UpscalerBackend::BasicTaa) ||
         ((activeBackend == edpe::UpscalerBackend::NvidiaDlss ||
-          activeBackend == edpe::UpscalerBackend::AmdFsr) &&
+          activeBackend == edpe::UpscalerBackend::AmdFsr ||
+          activeBackend == edpe::UpscalerBackend::DittoSr) &&
          srcColorDesc.Format == inputFormat &&
          srcColorDesc.Usage == D3D11_USAGE_DEFAULT &&
          srcColorDesc.SampleDesc.Count == 1 &&
@@ -12445,12 +12450,14 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 const bool clampCockpit = !onFootActive;
                 const bool wantReactiveMask =
                     (activeBackend == edpe::UpscalerBackend::Taa) ||
-                    (activeBackend == edpe::UpscalerBackend::AmdFsr);
+                    (activeBackend == edpe::UpscalerBackend::AmdFsr) ||
+                    (activeBackend == edpe::UpscalerBackend::DittoSr);
                 const bool wantMotionClass =
                     want_motion_class_debug ||
                     (activeBackend == edpe::UpscalerBackend::Taa) ||
                     (s_residual_flow_enabled.load(std::memory_order_relaxed) &&
-                     activeBackend == edpe::UpscalerBackend::AmdFsr);
+                     (activeBackend == edpe::UpscalerBackend::AmdFsr ||
+                      activeBackend == edpe::UpscalerBackend::DittoSr));
                 ID3D11ShaderResourceView* weaponMotionSrv = nullptr;
                 if (!eval_reset &&
                     s_weapon_motion.isInitialized() &&
@@ -12561,7 +12568,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         bool residualFlowRan = false;
         const bool backendUsesResidualFlow =
             (activeBackend == edpe::UpscalerBackend::Taa ||
-             activeBackend == edpe::UpscalerBackend::AmdFsr);
+             activeBackend == edpe::UpscalerBackend::AmdFsr ||
+             activeBackend == edpe::UpscalerBackend::DittoSr);
         if (!s_zero_motion_vectors.load(std::memory_order_relaxed) &&
             s_residual_flow_enabled.load(std::memory_order_relaxed) &&
             backendUsesResidualFlow) {
@@ -12644,7 +12652,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                              srcColorDesc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS);
     inputs.colorIsHdr = isHdrColor;
 
-    if ((activeBackend == edpe::UpscalerBackend::Taa || activeBackend == edpe::UpscalerBackend::AmdFsr) &&
+    if ((activeBackend == edpe::UpscalerBackend::Taa ||
+         activeBackend == edpe::UpscalerBackend::AmdFsr ||
+         activeBackend == edpe::UpscalerBackend::DittoSr) &&
         motion_pass && need_motion) {
         inputs.reactiveMask = motion_pass->reactiveMaskTexture();
         inputs.reactiveMaskSrv = motion_pass->reactiveMask();
@@ -12859,6 +12869,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         }
         const bool canDeferSharpen =
             (activeBackend != edpe::UpscalerBackend::Taa) &&
+            (activeBackend != edpe::UpscalerBackend::DittoSr) &&
             (inputs.sharpness > 0.0f) &&
             !isHdrColor &&
             (useTaaZeroCopy || (evalDestination == s_dlss_output_texture.Get() && s_dlss_output_srv != nullptr)) &&
@@ -15173,12 +15184,13 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         edpe::JitterLogger::instance().setFlushIntervalMs(cfg.jitterLogFlushMs);
         edpe::JitterLogger::instance().setLoggingEnabled(cfg.devMode && cfg.jitterLogEnabled);
 
-        // Backend ids: 1 DLSS, 2 AMD FSR 3.1.2, 3 Modded TAA, 4 TAA, 5 AMD FSR 4.1.2 (the AMD FSR backend with the FSR 4 provider).
-        if (cfg.upscalerBackend >= 1 && cfg.upscalerBackend <= 5) {
+        // Backend ids: 1 DLSS, 2 AMD FSR 3.1.2, 3 Modded TAA, 4 TAA, 5 AMD FSR 4.1.2, 6 DittoSR.
+        if (cfg.upscalerBackend >= 1 && cfg.upscalerBackend <= 6) {
             auto& upscaler = edpe::UpscalerManager::instance();
             const auto targetBackend = (cfg.upscalerBackend == 1) ? edpe::UpscalerBackend::NvidiaDlss :
                                        (cfg.upscalerBackend == 2 || cfg.upscalerBackend == 5) ? edpe::UpscalerBackend::AmdFsr :
                                        (cfg.upscalerBackend == 4) ? edpe::UpscalerBackend::BasicTaa :
+                                       (cfg.upscalerBackend == 6) ? edpe::UpscalerBackend::DittoSr :
                                                                     edpe::UpscalerBackend::Taa;
             if (upscaler.isBackendAvailable(targetBackend)) {
                 if (targetBackend == edpe::UpscalerBackend::AmdFsr) {
@@ -15190,6 +15202,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             }
         }
         ContextCensusApplyTaaSettings();
+        ContextCensusApplyDittoSrSettings();
         edpe::FgRuntime::instance().applyConfig(
             cfg.frameGenBackend,
             cfg.frameGenMultiplier,
@@ -16834,6 +16847,18 @@ void ContextCensusApplyTaaSettings() {
     ts.debugView = cfg.devMode ? std::clamp(cfg.taaDebugView, 0, 4) : 0;
     edpe::UpscalerManager::instance().setTaaSettings(ts);
     ContextCensusRefreshMipLodBias();
+}
+
+void ContextCensusApplyDittoSrSettings() {
+    const auto& cfg = edpe::Config::instance();
+    edpe::DittoSrSettings ds{};
+    ds.frameWeight = cfg.dittoSrFrameWeight;
+    ds.sharpness = cfg.dittoSrSharpness;
+    ds.sharpenMode = cfg.dittoSrSharpenMode;
+    ds.antiShimmer = cfg.dittoSrAntiShimmer;
+    ds.history10Bit = cfg.dittoSrHistory10Bit;
+    ds.debugView = cfg.devMode ? std::clamp(cfg.dittoSrDebugView, 0, 4) : 0;
+    edpe::UpscalerManager::instance().setDittoSrSettings(ds);
 }
 
 void ContextCensusSetZeroMotion(bool zero) {

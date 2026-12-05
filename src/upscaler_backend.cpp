@@ -1172,6 +1172,63 @@ unsigned BasicTaaUpscalerBackend::recommendedJitterPhaseCount(unsigned configure
 }
 
 // -------------------------------------------------------------------------
+// DittoSrUpscalerBackend (Native D3D11 SM 5.0)
+// -------------------------------------------------------------------------
+
+bool DittoSrUpscalerBackend::isAvailable() const {
+    return pass_.isInitialized();
+}
+
+const wchar_t* DittoSrUpscalerBackend::unavailableReason() const {
+    if (pass_.isInitialized()) return L"";
+    const wchar_t* err = pass_.lastError();
+    return (err && err[0] != L'\0') ? err : L"DittoSR D3D11 compute shaders not initialized";
+}
+
+bool DittoSrUpscalerBackend::isModeSupported(UpscaleMode mode) const {
+    switch (mode) {
+    case UpscaleMode::Native:
+    case UpscaleMode::NativeAA:
+    case UpscaleMode::Quality:
+    case UpscaleMode::Balanced:
+    case UpscaleMode::Performance:
+    case UpscaleMode::UltraPerformance:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool DittoSrUpscalerBackend::initialize(ID3D11Device* device, ID3D11DeviceContext* /*context*/) {
+    device_ = device;
+    return pass_.initialize(device);
+}
+
+void DittoSrUpscalerBackend::shutdown() {
+    pass_.shutdown();
+    device_ = nullptr;
+}
+
+bool DittoSrUpscalerBackend::evaluate(ID3D11DeviceContext* context,
+    const TemporalFrameInputs& inputs,
+    ID3D11RenderTargetView* /*destinationRtv*/,
+    ID3D11Texture2D* destinationTexture) {
+    if (!isAvailable() || !context) return false;
+    return pass_.evaluate(context, inputs, destinationTexture);
+}
+
+void DittoSrUpscalerBackend::resetHistory() {
+    pass_.resetHistory();
+}
+
+unsigned DittoSrUpscalerBackend::recommendedJitterPhaseCount(unsigned configuredBasePhases,
+    uint32_t renderWidth, uint32_t renderHeight,
+    uint32_t outputWidth, uint32_t outputHeight) const {
+    return computeEffectiveJitterPhaseCount(
+        configuredBasePhases, renderWidth, renderHeight, outputWidth, outputHeight, 8u);
+}
+
+// -------------------------------------------------------------------------
 // UpscalerManager
 // -------------------------------------------------------------------------
 
@@ -1195,6 +1252,7 @@ bool UpscalerManager::initialize(ID3D11Device* device, ID3D11DeviceContext* cont
     amdBackend_.initialize(device, context);
     taaBackend_.initialize(device, context);
     basicTaaBackend_.initialize(device, context);
+    dittoSrBackend_.initialize(device, context);
     sharpenPass_.initialize(device, context);
 
     if (device) {
@@ -1218,6 +1276,7 @@ void UpscalerManager::shutdown() {
     amdBackend_.shutdown();
     taaBackend_.shutdown();
     basicTaaBackend_.shutdown();
+    dittoSrBackend_.shutdown();
     sharpenPass_.shutdown();
 
     for (auto& slot : timingRing_) {
@@ -1250,6 +1309,8 @@ IUpscalerBackend* UpscalerManager::getBackendInstance(UpscalerBackend backend) {
         return &taaBackend_;
     case UpscalerBackend::BasicTaa:
         return &basicTaaBackend_;
+    case UpscalerBackend::DittoSr:
+        return &dittoSrBackend_;
     default:
         return &nullBackend_;
     }
@@ -1267,6 +1328,8 @@ const IUpscalerBackend* UpscalerManager::getBackendInstance(UpscalerBackend back
         return &taaBackend_;
     case UpscalerBackend::BasicTaa:
         return &basicTaaBackend_;
+    case UpscalerBackend::DittoSr:
+        return &dittoSrBackend_;
     default:
         return &nullBackend_;
     }
@@ -1284,6 +1347,8 @@ bool UpscalerManager::isBackendAvailable(UpscalerBackend backend) const {
         return taaBackend_.isAvailable();
     case UpscalerBackend::BasicTaa:
         return basicTaaBackend_.isAvailable();
+    case UpscalerBackend::DittoSr:
+        return dittoSrBackend_.isAvailable();
     default:
         return false;
     }
@@ -1323,6 +1388,8 @@ const wchar_t* UpscalerManager::getBackendUnavailableReason(UpscalerBackend back
         return taaBackend_.unavailableReason();
     case UpscalerBackend::BasicTaa:
         return basicTaaBackend_.unavailableReason();
+    case UpscalerBackend::DittoSr:
+        return dittoSrBackend_.unavailableReason();
     default:
         return L"Unknown backend";
     }
@@ -1465,7 +1532,9 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
     {
         EvaluatingUpscalerGuard evalGuard;
         evalSuccess = backend->evaluate(context, inputs, destinationRtv, destinationTexture);
-        if (evalSuccess && inputs.sharpness > 0.0f && currentBackendType_ != UpscalerBackend::Taa) {
+        if (evalSuccess && inputs.sharpness > 0.0f &&
+            currentBackendType_ != UpscalerBackend::Taa &&
+            currentBackendType_ != UpscalerBackend::DittoSr) {
             ID3D11Texture2D* sharpenTarget = destinationTexture ? destinationTexture : inputs.color;
             if (sharpenTarget &&
                 !sharpenPass_.apply(context, sharpenTarget, inputs.sharpness, inputs.colorIsHdr, callerRestoresState)) {
@@ -1582,7 +1651,9 @@ bool UpscalerManager::evaluateBackend(UpscalerBackend backendType,
     {
         EvaluatingUpscalerGuard evalGuard;
         evalSuccess = backend->evaluate(context, inputs, destinationRtv, destinationTexture);
-        if (evalSuccess && inputs.sharpness > 0.0f && backendType != UpscalerBackend::Taa) {
+        if (evalSuccess && inputs.sharpness > 0.0f &&
+            backendType != UpscalerBackend::Taa &&
+            backendType != UpscalerBackend::DittoSr) {
             ID3D11Texture2D* sharpenTarget = destinationTexture ? destinationTexture : inputs.color;
             if (!sharpenPass_.apply(context, sharpenTarget, inputs.sharpness, inputs.colorIsHdr)) {
                 static bool s_sharpenFailLogged = false;
@@ -1625,6 +1696,8 @@ bool UpscalerManager::isBackendModeSupported(UpscalerBackend backendType) const 
         return taaBackend_.isModeSupported(currentMode_);
     case UpscalerBackend::BasicTaa:
         return basicTaaBackend_.isModeSupported(currentMode_);
+    case UpscalerBackend::DittoSr:
+        return dittoSrBackend_.isModeSupported(currentMode_);
     default:
         return false;
     }

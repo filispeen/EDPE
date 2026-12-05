@@ -285,10 +285,21 @@ int main() {
     if (std::wcscmp(edpe::getUpscalerBackendName(edpe::UpscalerBackend::BasicTaa), L"TAA") != 0) return 81;
     if (std::fabs(edpe::Config::getTargetSsaaMultiplier(4, 1) - 1.0f) > 1e-5f) return 81;
 
-    // Manager should know about both Modded TAA and classic TAA
+    edpe::DittoSrUpscalerBackend dittoBackend;
+    if (dittoBackend.backendType() != edpe::UpscalerBackend::DittoSr) return 81;
+    if (std::wcscmp(dittoBackend.name(), L"DittoSR") != 0) return 81;
+    if (!dittoBackend.isModeSupported(edpe::UpscaleMode::NativeAA)) return 81;
+    if (!dittoBackend.isModeSupported(edpe::UpscaleMode::Quality)) return 81;
+    if (!dittoBackend.isModeSupported(edpe::UpscaleMode::UltraPerformance)) return 81;
+    if (dittoBackend.evaluate(nullptr, inputs, nullptr, nullptr)) return 81;
+    if (std::wcscmp(edpe::getUpscalerBackendName(edpe::UpscalerBackend::DittoSr), L"DittoSR") != 0) return 81;
+    if (std::fabs(edpe::Config::getTargetSsaaMultiplier(6, 2) - 0.666667f) > 1e-4f) return 81;
+
+    // Manager should know about Modded TAA, classic TAA, and DittoSR
     const wchar_t* taaReason = manager.getBackendUnavailableReason(edpe::UpscalerBackend::Taa);
     const wchar_t* basicTaaReason = manager.getBackendUnavailableReason(edpe::UpscalerBackend::BasicTaa);
-    if (!taaReason || !basicTaaReason) return 79;
+    const wchar_t* dittoReason = manager.getBackendUnavailableReason(edpe::UpscalerBackend::DittoSr);
+    if (!taaReason || !basicTaaReason || !dittoReason) return 79;
 
     // -------------------------------------------------------------------------
     // Test 10: TemporalFrameInputs fail-open validation

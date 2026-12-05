@@ -58,6 +58,13 @@ VKD3D_TARGETS: list[tuple[str, str, str, str, list[str]]] = [
     ("src/ui_blur_pass.cpp", "kUiBlurVsHlsl", "vs_main", "vs_4_0", []),
     ("src/ui_blur_pass.cpp", "kUiBlurPsHlsl", "ps_main", "ps_4_0", []),
     ("src/weapon_motion_shader.h", "kWeaponMotionRasterShader", "ps_main", "ps_5_0", []),
+    ("src/dittosr_shader.h", "kDittoSrConvertHlsl", "main", "cs_5_0", []),
+    ("src/dittosr_shader.h", "kDittoSrMotionHlsl", "main", "cs_5_0", []),
+    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", []),
+    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["ANTI_SHIMMER=1"]),
+    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["FUSED_MOTION=1"]),
+    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["FUSED_MOTION=1", "ANTI_SHIMMER=1"]),
+    ("src/dittosr_shader.h", "kDittoSrSharpenHlsl", "main", "cs_5_0", []),
 ]
 
 
@@ -207,6 +214,9 @@ def check_vkd3d_compile(timeout_sec: int, require_vkd3d: bool, vkd3d_bin: str | 
             if not hlsl:
                 errors.append(f"{rel}: shader symbol '{sym}' not found for vkd3d-compiler test")
                 continue
+            if rel == "src/dittosr_shader.h" and sym != "kDittoSrCommonHlsl":
+                common_hlsl = cache[rel].get("kDittoSrCommonHlsl", "")
+                hlsl = common_hlsl + "\n" + hlsl
 
             prefix = "".join(f"#define {d.replace('=', ' ')}\n" for d in defines)
             in_path = Path(tmp) / f"{sym}_{entry}.hlsl"

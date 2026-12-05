@@ -110,6 +110,28 @@ public:
         taaForceAniso16x = GetPrivateProfileIntW(L"TAA", L"ForceAniso16x", 1, path.c_str()) != 0;
         taaDebugView = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"TAA", L"DebugView", 0, path.c_str())), 0, 4);
 
+        wchar_t dittoBuf[64]{};
+        GetPrivateProfileStringW(L"DittoSR", L"FrameWeight", L"2.00", dittoBuf, 64, path.c_str());
+        dittoSrFrameWeight = static_cast<float>(_wtof(dittoBuf));
+        if (!std::isfinite(dittoSrFrameWeight)) dittoSrFrameWeight = 2.0f;
+        dittoSrFrameWeight = std::clamp(dittoSrFrameWeight, 0.25f, 4.0f);
+
+        GetPrivateProfileStringW(L"DittoSR", L"Sharpness", L"0.60", dittoBuf, 64, path.c_str());
+        dittoSrSharpness = static_cast<float>(_wtof(dittoBuf));
+        if (!std::isfinite(dittoSrSharpness)) dittoSrSharpness = 0.60f;
+        dittoSrSharpness = std::clamp(dittoSrSharpness, 0.0f, 1.0f);
+
+        dittoSrSharpenMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"DittoSR", L"SharpenMode", 0, path.c_str())), 0, 2);
+
+        GetPrivateProfileStringW(L"DittoSR", L"AntiShimmer", L"-1.00", dittoBuf, 64, path.c_str());
+        dittoSrAntiShimmer = static_cast<float>(_wtof(dittoBuf));
+        if (!std::isfinite(dittoSrAntiShimmer)) dittoSrAntiShimmer = -1.0f;
+        if (dittoSrAntiShimmer < 0.0f) dittoSrAntiShimmer = -1.0f;
+        else dittoSrAntiShimmer = std::clamp(dittoSrAntiShimmer, 0.0f, 0.90f);
+
+        dittoSrHistory10Bit = GetPrivateProfileIntW(L"DittoSR", L"History10Bit", 1, path.c_str()) != 0;
+        dittoSrDebugView = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"DittoSR", L"DebugView", 0, path.c_str())), 0, 4);
+
         frameGenBackend = GetPrivateProfileIntW(L"FrameGeneration", L"Backend", 0, path.c_str());
         if (frameGenBackend < 0 || frameGenBackend > 2) frameGenBackend = 0;
         frameGenMultiplier = GetPrivateProfileIntW(L"FrameGeneration", L"Multiplier", 2, path.c_str());
@@ -376,6 +398,14 @@ public:
         appendFloat("RcasSharpness", "%.2f", taaRcasSharpness);
         appendBool("ForceAniso16x", taaForceAniso16x);
         appendInt("DebugView", taaDebugView);
+
+        appendSection("DittoSR");
+        appendFloat("FrameWeight", "%.2f", dittoSrFrameWeight);
+        appendFloat("Sharpness", "%.2f", dittoSrSharpness);
+        appendInt("SharpenMode", dittoSrSharpenMode);
+        appendFloat("AntiShimmer", "%.2f", dittoSrAntiShimmer);
+        appendBool("History10Bit", dittoSrHistory10Bit);
+        appendInt("DebugView", dittoSrDebugView);
 
         appendSection("FrameGeneration");
         appendInt("Backend", frameGenBackend);
@@ -881,6 +911,12 @@ public:
     float taaRcasSharpness = 0.30f;
     bool taaForceAniso16x = true;
     int taaDebugView = 0; // 0=Off, 1=Disocclusion, 2=ThinFeatureLock, 3=LumaInstability, 4=SampleCount
+    float dittoSrFrameWeight = 2.0f;
+    float dittoSrSharpness = 0.60f;
+    int dittoSrSharpenMode = 0; // 0=CAS, 1=RCAS, 2=Off
+    float dittoSrAntiShimmer = -1.0f; // <0=Auto, 0=Off, 0..0.90=manual
+    bool dittoSrHistory10Bit = true;
+    int dittoSrDebugView = 0; // 0=Off, 1=Motion, 2=NewFrameShare, 3=Stability, 4=ClipCutConf
     bool autoSyncEliteConfig = true;
     bool preserveNativeUi = true;
     bool preserveCockpitHud = true;

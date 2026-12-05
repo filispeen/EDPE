@@ -15,7 +15,8 @@ enum class UpscalerBackend : uint32_t {
     NvidiaDlss = 1,
     AmdFsr = 2,
     Taa = 3,      // Modded TAA (EDPE TAAv2 multi-pass pipeline)
-    BasicTaa = 4  // TAA (classic lightweight single-pass TAA)
+    BasicTaa = 4, // TAA (classic lightweight single-pass TAA)
+    DittoSr = 5   // DittoSR (native D3D11 SM 5.0 temporal upscaler)
 };
 
 // Target reconstruction mode.
@@ -35,6 +36,7 @@ inline const wchar_t* getUpscalerBackendName(UpscalerBackend backend) {
     case UpscalerBackend::AmdFsr: return L"AMD FSR";
     case UpscalerBackend::Taa: return L"Modded TAA";
     case UpscalerBackend::BasicTaa: return L"TAA";
+    case UpscalerBackend::DittoSr: return L"DittoSR";
     default: return L"Unknown";
     }
 }

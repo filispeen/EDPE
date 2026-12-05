@@ -151,6 +151,7 @@ add_library(EDPE_CORE STATIC
     src/crash_logger.cpp
     src/d3d12_bridge.cpp
     src/d3d12_presenter.cpp
+    src/dittosr_pass.cpp
     src/dxbc_hash.cpp
     src/fg_backend.cpp
     src/fg_integration.cpp
@@ -478,6 +479,11 @@ add_executable(amd_fsr4_engine_test tests/amd_fsr4_engine_test.cpp)
 target_link_libraries(amd_fsr4_engine_test PRIVATE EDPE_CORE d3d11 dxgi dxguid)
 add_dependencies(amd_fsr4_engine_test edpe_runtime_dlls)
 add_test(NAME amd_fsr4_engine COMMAND amd_fsr4_engine_test)
+
+# DittoSR native D3D11 pass unit + WARP GPU smoke test.
+add_executable(dittosr_pass_test tests/dittosr_pass_test.cpp)
+target_link_libraries(dittosr_pass_test PRIVATE EDPE_CORE d3d11 dxgi)
+add_test(NAME dittosr_pass COMMAND dittosr_pass_test)
 
 add_executable(nvidia_sl_fg_test tests/nvidia_sl_fg_test.cpp)
 target_link_libraries(nvidia_sl_fg_test PRIVATE EDPE_CORE d3d11 dxgi)

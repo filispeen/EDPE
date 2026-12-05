@@ -3,7 +3,7 @@
 # EDPE<br><sub>(Elite Dangerous Performance Enhanced)</sub>
 
 ![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/filispeen/EDPE/CI.yml?style=for-the-badge&color=rgba(0%2C%20143%2C%200%2C%200.8))
-[![Tests](https://img.shields.io/badge/tests-37%2F37%20Passing-brightgreen.svg?style=for-the-badge&color=rgba(0%2C%20143%2C%200%2C%200.8))]()
+[![Tests](https://img.shields.io/badge/tests-42%2F42%20Passing-brightgreen.svg?style=for-the-badge&color=rgba(0%2C%20143%2C%200%2C%200.8))]()
 
 ![GitHub Release](https://img.shields.io/github/v/release/filispeen/EDPE?include_prereleases&filter=EDPE%20v*&display_name=release&style=for-the-badge)
 ![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/filispeen/EDPE/total?style=for-the-badge&color=rgba(44%2C%2096%2C%20171%2C%200.8))
@@ -18,14 +18,14 @@
 
 EDPE is a `dxgi.dll` proxy for the 2D Direct3D 11 renderer in Elite Dangerous (Cobra engine). It intercepts DXGI and Direct3D 11 calls to add temporal anti-aliasing, Super Resolution upscaling, native-resolution HUD preservation, and Frame Generation without modifying game binaries, gameplay, or network code.
 
-## Current status (`v0.8.0`)
+## Current status (`v0.8.x` / Phase 16)
 
-As of November 2026 (`v0.8.0`), the working pipeline covers:
+As of December 2026 (`feat/phase-16`), the working pipeline covers:
 
 * **DXGI / D3D11 proxy & hot-path hardening:** `dxgi.dll` forwards system DXGI calls (with optional third-party chaining via `[Proxy] ChainDxgiDll`), hooks `IDXGIFactory::CreateSwapChain`, `IDXGISwapChain::Present`, and `D3D11CreateDevice` / `D3D11CreateDeviceAndSwapChain` via IAT and `LiveCopy` vtable hooks, and writes `edpe.log` on a dedicated background thread. Adaptive constant-buffer `Map(WRITE_DISCARD)` bouncing (`CbMapBounce`) avoids slow CPU reads from DXVK/WC-BAR memory, `SamplerBiasManager` adjusts `MipLODBias` lock-free for Super Resolution (with optional 16x anisotropy), and `gpu_vendor.h` guards against DXVK/Proton vendor-ID spoofing.
 * **Scene depth & camera tracking:** Reversed-Z scene depth discovery (`DSV #2`, `DXGI_FORMAT_R32G8X24_TYPELESS`, $B=0.025$) and once-per-frame parsing of the 5376-byte `CB0` camera buffer, with a 2nd-order kinematic filter and projection fallback to reject auxiliary eye, mirror, canopy reflection, and sagittal probes.
 * **Subpixel projection jitter & multi-source compute motion pipeline:** Halton `(2,3)` projection jitter injected via the upstream Cobra camera hook (`cobra_camera_inject.h`, with fail-open `WriteFaultTracker` and clean unjitter flush) or D3D11 `CB0` fallback (`[Jitter] Mode=auto|d3d11|upstream`), with viewmodel sub-pass coherence and scaled 208-byte `cb0` support. The compute `MotionPass` (`8x8`) outputs `OutMotion` (`R16G16_FLOAT`), canonical `OutDepth` (`R32_FLOAT`), 8-class `OutClass` (`R8_UINT`), and `OutReactive` (`R8_UNORM`), combining rigid camera+depth reprojection, analytical skybox/star rotation at infinity, cockpit stencil `0x80` tile validation (`cs_cockpit_tiles`), D3D11 Stream-Output first-person viewmodel tracking (`WeaponMotionTracker`), Supercruise planetary tracking (`CelestialMotionTracker`), rotating starport rigid-body tracking (`StationMotionTracker`), and an optional 5-pass sparse coarse-to-fine optical flow pass (`ResidualFlowPass`) for unvectored moving ships, SRVs, and NPCs.
-* **Temporal reconstruction backends (`IUpscalerBackend`):** Backend-neutral `TemporalFrameInputs` feed NVIDIA DLAA and DLSS Super Resolution (NGX Project ID `48d353f3-d07b-4048-876b-09f8622f5a27`, presets `Auto`, `E`, `J`, `K`, `L`, `M`), AMD FSR 3.1.2 Native AA and Super Resolution (native D3D11 compute with configurable `FsrVelocityFactor`), and **native D3D11 TAAv2** (`TaaPass`: `cs_taa_prepass` -> quarter-res `cs_taa_patch_div` -> `cs_taa_resolve` + non-feedback instability-aware `PostRCAS`). Paired with standalone post-upscale `SharpenPass`, automatic render-scale detection, and `Custom.*.fxcfg` `<SSAAMultiplier>` syncing.
+* **Temporal reconstruction backends (`IUpscalerBackend`):** Backend-neutral `TemporalFrameInputs` feed NVIDIA DLAA and DLSS Super Resolution (NGX Project ID `48d353f3-d07b-4048-876b-09f8622f5a27`, presets `Auto`, `E`, `J`, `K`, `L`, `M`), AMD FSR 3.1.2 Native AA and Super Resolution (native D3D11 compute with configurable `FsrVelocityFactor`), **AMD FSR 4.1.2** (working in-game on Radeon RX 7000/9000 via `Fsr4Engine` and `D3D11D3D12Bridge`, contributed by **DoctorEvil**), **DittoSR 0.7.0** (native D3D11 SM 5.0 4-pass compute temporal upscaler with fused 1x motion and perceptual CAS/RCAS sharpening, MIT-licensed, zero external DLLs), classic single-pass **TAA**, and **Modded TAA (TAAv2)** (`TaaPass`: `cs_taa_prepass` -> quarter-res `cs_taa_patch_div` -> `cs_taa_resolve` + non-feedback instability-aware `PostRCAS`). Paired with standalone post-upscale `SharpenPass`, automatic render-scale detection, and `Custom.*.fxcfg` `<SSAAMultiplier>` syncing.
 * **Native-resolution 3-layer UI & cockpit HUD (`UiLayer` & `UiCompositePass`):** Clean pre-HUD scene color goes to the upscaler while cockpit holographic draws redirect live into native-resolution `hdrLayerTex_` (`R16G16B16A16_FLOAT`), `ldrLayerTex_` (`R8G8B8A8_UNORM`), and `multLayerTex_` (`R8G8B8A8_UNORM`) layers with Cobra tonemap re-issue (`T(H)` + black-floor subtraction), 3D hologram shader remapping, supercruise speed bar GS expansion, and post-upscale on-foot helmet visor delta compositing.
 * **D3D11-to-D3D12 interop & Frame Generation (`FgRuntime`, `D3D11D3D12Bridge`, `D3D12ProxyPresenter`):** Zero-copy shared NT handle depth/motion/HUD-less transfers plus premultiplied `RGBA16F` UI packing (`FgUiPackPass`) to a Flip-model D3D12 child overlay swapchain. Supports **AMD FSR Frame Generation** (verified in-game, `2x` scaling with `0.08 ms` bridge copy and automatic menu/loading stand-down) and **NVIDIA Streamline DLSS-G** (capability-gated prototype for RTX 40+ with clean fail-open fallback).
 * **Pacing, diagnostics & extras:** Asynchronous post-`Present` **Game FPS Limiter** (`FrameLimiter`, high-resolution waitable timer, `10..500` FPS), custom animated **Loading Screen Mesh Replacer** (`loading_mesh.cpp`), DirectInput/`WndProc`/`ClipCursor` input isolation, Wine-safe atomic config writes, SEH crash minidump logging, RenderDoc In-App API & D3D11/D3D12/Vulkan debug markers, Dear ImGui menu (`F5`, ProggyForever vector font), Performance Telemetry HUD (`F7`, 120-sample frametime graph, NVML GPU/VRAM polling, `Presented FPS (+FG)`), sequential comparison capture (`comparison/`), and `DEV=1` developer panels (`TAAv2`, `MotionClassDebugPass`, `FgDebugView`, `F9` `jitter_view.log`).
@@ -47,7 +47,7 @@ As of November 2026 (`v0.8.0`), the working pipeline covers:
 | 13 | D3D11/D3D12 interoperability | Verified | Implemented shared NT handle texture/fence bridge (`D3D11D3D12Bridge`) and Flip-model D3D12 child overlay swapchain (`D3D12ProxyPresenter`). |
 | 14 | AMD FSR Frame Generation | Verified | Integrated official FidelityFX Frame Generation DX12 via `AmdFsrFgBackend`; verified in-game with UI packing and automatic menu stand-down. |
 | 15 | NVIDIA Streamline / DLSS-G | Verified | Integrated official Streamline v2.14.16 (`NvidiaStreamlineFgBackend`, Reflex/PCL/DLSS-G) with hardware capability gating and fail-open fallback. |
-| 16 | Intel XeSS, AMD FSR 4 & DittoSR | In Progress | Planned Intel XeSS (XMX on Arc, DP4a fallback), AMD FSR 4 (4.1.2 for RX 7000/9000, [#27](https://github.com/filispeen/EDPE/issues/27)), and [DittoSR](https://github.com/Vancete/DittoSR) (lightweight MIT-licensed alternative compared with FSR 3.1.2) Native AA and Super Resolution via D3D11/D3D12 interop. |
+| 16 | Intel XeSS, AMD FSR 4 & DittoSR | In Progress | **AMD FSR 4.1.2** verified in-game on Radeon RX 7000/9000 via `D3D11D3D12Bridge` ([#27](https://github.com/filispeen/EDPE/issues/27), thanks to **DoctorEvil**); **[DittoSR](https://github.com/Vancete/DittoSR)** implemented natively on D3D11 SM 5.0 (`DittoSrPass`); **Intel XeSS** (XMX on Arc, DP4a fallback) remaining. |
 | 17 | Low-latency integration | Planned | Planned standalone and FG-coupled latency pacing via NVIDIA Reflex and AMD Anti-Lag / Anti-Lag 2. |
 | 18 | NVIDIA DLSS-NR | Research | Investigating NGX Neural Rendering for reflections and lighting. |
 | 19 | Third-party mod compatibility | Prototype | Planned proxy DLL chaining and compatibility with ReShade, EDHM, and 3Dmigoto. |
@@ -79,18 +79,21 @@ flowchart TD
     Census --> SharedInputs
     Swapchain --> SharedInputs
 
-    subgraph Backends["IUpscalerBackend (D3D11 Reconstruction)"]
+    subgraph Backends["IUpscalerBackend (Reconstruction)"]
         Nvidia["NVIDIA NGX<br/>(DLAA / DLSS SR)"]
-        Amd["AMD FidelityFX<br/>(FSR 3.1.2 Native AA / SR)"]
-        Taa["Native D3D11 TAAv2<br/>(Prepass -> PatchDiv -> Resolve -> PostRCAS)"]
+        Amd["AMD FidelityFX<br/>(FSR 3.1.2 D3D11 / FSR 4.1.2 D3D12 Bridge)"]
+        Ditto["DittoSR 0.7.0<br/>(Native D3D11 SM 5.0 4-Pass Compute)"]
+        Taa["Native D3D11 TAA / TAAv2<br/>(Prepass -> PatchDiv -> Resolve -> PostRCAS)"]
     end
 
     SharedInputs --> Nvidia
     SharedInputs --> Amd
+    SharedInputs --> Ditto
     SharedInputs --> Taa
 
     Nvidia --> Post["SharpenPass & UiCompositePass<br/>3-Layer Native HUD (HDR/LDR/Mult),<br/>Tonemap Re-Issue, Visor Delta & Menus"]
     Amd --> Post
+    Ditto --> Post
     Taa --> Post
 
     Post --> Overlay["Dear ImGui Menu (F5) & Perf HUD (F7)<br/>Debug Views (Jitter, MotionClass, HUD, TAAv2)"]
@@ -108,7 +111,7 @@ flowchart TD
 |:---|:---|:---|
 | **Proxy & Runtime Hooks** | Intercepts DXGI/D3D11 creation, `Map`/`Unmap`, `OMSetRenderTargets`, `PSSetSamplers`, and `Present` with `CbMapBounce` WC-BAR buffering and lock-free `SamplerBiasManager` mip-bias remapping. | [docs/runtime-subsystems-and-config.md](https://github.com/filispeen/EDPE/blob/master/docs/runtime-subsystems-and-config.md) |
 | **Motion Pipeline** | Combines rigid camera+depth, skybox rotation, cockpit tiles, Stream-Output viewmodels, Supercruise planets, rotating stations, and optional 5-pass `ResidualFlowPass` into shared `OutMotion`/`OutDepth`/`OutClass`/`OutReactive` textures. | [docs/motion-pipeline-architecture.md](https://github.com/filispeen/EDPE/blob/master/docs/motion-pipeline-architecture.md) |
-| **Upscaler Backends** | Evaluates NVIDIA DLAA/DLSS SR, AMD FSR 3.1.2, or multi-pass compute TAAv2 (strictly isolating temporal history from `PostRCAS`/debug views) from `TemporalFrameInputs`. | [docs/taa-v2-architecture.md](https://github.com/filispeen/EDPE/blob/master/docs/taa-v2-architecture.md), [docs/shared-temporal-inputs.md](https://github.com/filispeen/EDPE/blob/master/docs/shared-temporal-inputs.md) |
+| **Upscaler Backends** | Evaluates NVIDIA DLAA/DLSS SR, AMD FSR 3.1.2 / 4.1.2 (via `D3D11D3D12Bridge`), native D3D11 DittoSR 0.7.0, classic TAA, or multi-pass compute TAAv2 from `TemporalFrameInputs`. | [docs/taa-v2-architecture.md](https://github.com/filispeen/EDPE/blob/master/docs/taa-v2-architecture.md), [docs/shared-temporal-inputs.md](https://github.com/filispeen/EDPE/blob/master/docs/shared-temporal-inputs.md) |
 | **Native UI & HUD** | Redirects cockpit holographic draws into native-resolution `HDR`/`LDR`/`Mult` layers (`UiLayer`), replays Cobra's tonemapper, and composites menus and HUD over the reconstructed frame (`UiCompositePass`). | [docs/runtime-subsystems-and-config.md](https://github.com/filispeen/EDPE/blob/master/docs/runtime-subsystems-and-config.md) |
 | **D3D12 Interop & FG** | Shares D3D11 depth, motion, HUD-less color, and packed `RGBA16F` UI over NT handles and shared fences to `AmdFsrFgBackend` or `NvidiaStreamlineFgBackend` on a Flip-model child overlay swapchain. | [docs/phase-13-d3d11-d3d12-interop-research.md](https://github.com/filispeen/EDPE/blob/master/docs/phase-13-d3d11-d3d12-interop-research.md) |
 
@@ -151,7 +154,7 @@ To uninstall, delete or rename `dxgi.dll` and any accompanying vendor SDK DLLs i
 Inside the `F5` menu:
 
 * `HUD & UI Scaling`: toggle the Performance HUD, pick one of 8 anchor positions (or drag the HUD directly while the menu is open), and adjust `HUD Scale` and `UI Scale` (`0.50x` to `2.50x`).
-* `Upscaler & Image Quality`: switch between `Native (Bypass)`, `NVIDIA DLSS / DLAA`, `AMD FSR (Native AA / SR)`, and `TAA (Temporal Anti-Aliasing)`, choose the DLSS preset (`Auto`, `E (CNN Fast)`, `J`, `K`, `L`, `M`), adjust sharpening (`0.00` to `1.00`), `MipLODBias` offset, `FSR Velocity Factor`, and toggle `Preserve Native UI` / `Preserve Cockpit HUD`.
+* `Upscaler & Image Quality`: switch between `Native (Bypass)`, `NVIDIA DLSS / DLAA`, `AMD FSR 3.1.2`, `AMD FSR 4.1.2 (D3D12 bridge)`, `DittoSR (Native AA / SR, D3D11)`, `TAA`, and `Modded TAA`, choose the DLSS preset (`Auto`, `E (CNN Fast)`, `J`, `K`, `L`, `M`), adjust sharpening (`0.00` to `1.00`), `MipLODBias` offset, `FSR Velocity Factor`, DittoSR controls (`Frame Weight`, `Sharpness`, `Sharpen Filter`, `Anti-Shimmer`, `10-bit History`), and toggle `Preserve Native UI` / `Preserve Cockpit HUD`.
 * `Frame Generation`: switch between `Off`, `AMD FSR Frame Generation`, and `NVIDIA DLSS-G` (availability and multiplier options are capability-driven; shows `Rendered FPS`, `Presented FPS`, `Total Generated`, `D3D12 Copy` latency, and live status).
 * `Game FPS Limiter`: cap rendered game FPS asynchronously after `Present` (`0 = Off`, `10..500` FPS) without interfering with Frame Generation pacing.
 * `HUD Tonemapping Tuning`: fine-tune native HUD composite tonemapping parameters.
@@ -176,7 +179,7 @@ Example `edpe.ini` matching the defaults in `src/config.h` (see [docs/runtime-su
 
 ```ini
 [Upscaler]
-; 0 = Native (Bypass), 1 = NVIDIA DLSS/DLAA, 2 = AMD FSR 3.1.2, 3 = Modded TAA (TAAv2), 4 = TAA, 5 = AMD FSR 4.1.2
+; 0 = Native (Bypass), 1 = NVIDIA DLSS/DLAA, 2 = AMD FSR 3.1.2, 3 = Modded TAA (TAAv2), 4 = TAA, 5 = AMD FSR 4.1.2, 6 = DittoSR
 Backend=0
 ; 0 = Native, 1 = Native AA, 2 = Quality, 3 = Balanced, 4 = Performance, 5 = Ultra Performance
 Mode=0
@@ -198,6 +201,17 @@ LockMaxGamma=2.25
 RcasSharpness=0.30
 ForceAniso16x=1
 ; DebugView (DEV=1 only): 0=Off, 1=Disocclusion, 2=ThinFeatureLock, 3=LumaInstability, 4=SampleCount
+DebugView=0
+
+[DittoSR]
+FrameWeight=2.00
+Sharpness=0.60
+; 0 = CAS (Default), 1 = RCAS (Robust), 2 = Off
+SharpenMode=0
+; -1.00 = Auto, 0.00 = Off, 0.01..0.90 = manual
+AntiShimmer=-1.00
+History10Bit=1
+; DebugView (DEV=1 only): 0=Off, 1=Motion, 2=NewFrameShare, 3=Stability, 4=Clip/Cut/Conf
 DebugView=0
 
 [FrameGeneration]
@@ -307,7 +321,7 @@ Build outputs:
 * `build/Release/dxgi.dll`: compiled proxy DLL
 * `build/stage/`: staged runtime files (`dxgi.dll`, plus `nvngx_dlss.dll`, `amd_fidelityfx_loader_dx12.dll` / `amd_fidelityfx_framegeneration_dx12.dll`, and `sl.*.dll` / `nvngx_dlssg.dll` when the optional vendor SDKs are present)
 
-Run the automated test suite (37 CTest targets when both NGX and Streamline SDKs are present; 36 otherwise):
+Run the automated test suite (42 CTest targets when both NGX and Streamline SDKs are present; 41 otherwise):
 
 ```powershell
 ctest --test-dir build -C Release --output-on-failure
@@ -322,7 +336,7 @@ python3 tests/check_linux_shaders.py
 Test targets in `CMakeLists.txt`:
 
 * **Math, Camera & Motion:** `temporal_math`, `camera_delta`, `motion_stage2`, `station_motion`, `motion_gpu`, `residual_flow`, `jitter_view_report`
-* **Upscaling, TAAv2 & Image Quality:** `temporal_inputs`, `upscaler_dejitter`, `taa_motion_ghosting`, `sharpen_pass`, `sampler_bias`, `capture_format`
+* **Upscaling, FSR 4, DittoSR, TAAv2 & Image Quality:** `temporal_inputs`, `upscaler_dejitter`, `fsr4_logic`, `guarded_call`, `amd_fsr4_engine`, `dittosr_pass`, `taa_motion_ghosting`, `sharpen_pass`, `linear_blit_pass`, `sampler_bias`, `capture_format`
 * **UI, HUD & Overlay:** `ui_composite`, `hud_debug`, `ui_menu_size`, `loading_mesh`
 * **D3D11/D3D12 Interop & Frame Generation:** `d3d11_d3d12_bridge`, `d3d12_presenter`, `fg_backend`, `amd_fsr_fg`, `nvidia_sl_fg`, `fg_integration`, `ngx_streamline_interop` *(when NGX + Streamline SDKs are present)*
 * **Proxy, Hooks, Pacing & Platform Hardening:** `cb_map_bounce`, `gpu_vendor`, `clip_cursor_state`, `atomic_file`, `frame_limiter`, `dxbc_fanout`, `vtable_hook`, `crash_logger`, `system_info`, `renderdoc_support`, `proxy_smoke`, `proxy_shader_probe`, `proxy_alias_smoke`
@@ -338,6 +352,7 @@ EDPE/
 │   │   └── loading_character.fbx           # Source mesh baked into loading_dancer.bin
 │   ├── shaders/
 │   │   └── ui_layer_composite_cs.hlsl      # Compute shader for 3-layer native UI compositing
+│   ├── amd_fsr4_engine.cpp / .h            # AMD FSR 4.1.2 D3D11->D3D12 bridge engine (by DoctorEvil)
 │   ├── amd_fsr_fg_backend.cpp / .h         # AMD FidelityFX Frame Generation DX12 backend
 │   ├── atomic_file.h                       # Wine-safe atomic file writer
 │   ├── camera_delta.h                      # Camera motion delta and reset detection
@@ -354,6 +369,8 @@ EDPE/
 │   ├── d3d12_bridge.cpp / .h               # D3D11/D3D12 shared NT handle texture and fence bridge
 │   ├── d3d12_presenter.cpp / .h            # Flip-model D3D12 child overlay proxy swapchain
 │   ├── d3d_compile_flags.h                 # Wine/Proton-safe D3DCompile optimization flags
+│   ├── dittosr_pass.cpp / .h               # Native D3D11 SM 5.0 DittoSR 0.7.0 temporal upscaler
+│   ├── dittosr_shader.h                    # Embedded DittoSR 0.7.0 HLSL compute shaders
 │   ├── dinput_proxy.h                      # DirectInput8 isolation when menu is active
 │   ├── dllmain.cpp                         # DLL entry point
 │   ├── dxbc_hash.cpp / dxbc_fanout.h       # DXBC shader hashing and draw fanout
@@ -364,6 +381,7 @@ EDPE/
 │   ├── fg_integration.cpp / .h             # Live FgRuntime DXGI Present / UI / Bridge integration
 │   ├── fg_ui_pack_pass.cpp / .h            # Premultiplied RGBA16F UI packing pass for FG
 │   ├── frame_limiter.cpp / .h              # Async post-Present high-res waitable timer FPS limiter
+│   ├── fsr4_logic.h / guarded_call.h       # FSR 4 provider selection, fallback state, SEH call guard
 │   ├── gpu_vendor.h                        # GPU vendor classification with DXVK/Proton spoof guard
 │   ├── hud_debug_pass.cpp / .h             # HUD mask debug shader pass (with hud_debug_shader.h)
 │   ├── input_hook.cpp / .h                 # WndProc and DirectInput interception
@@ -390,12 +408,13 @@ EDPE/
 │   ├── ui.cpp / .h                         # Dear ImGui F5 menu, snapshot windows, hotkeys
 │   ├── ui_composite_pass.cpp / .h          # Native UI and HUD composite pass
 │   ├── ui_layer.cpp / .h                   # Live 3-layer cockpit HUD draw redirection & tonemap re-issue
-│   ├── upscaler_backend.cpp / .h           # IUpscalerBackend implementations (DLSS, FSR 3.1.2, TAAv2)
+│   ├── upscaler_backend.cpp / .h           # IUpscalerBackend implementations (DLSS, FSR 3.1.2/4.1.2, DittoSR, TAA/TAAv2)
 │   └── weapon_motion.cpp / .h              # D3D11 Stream-Output first-person viewmodel motion tracker
-├── tests/                                  # 36 files (35 C++ suites + check_linux_shaders.py) -> 37 CTest targets
+├── tests/                                  # 41 files (40 C++ suites + check_linux_shaders.py) -> 42 CTest targets
 ├── tools/
 │   ├── bake_loading_mesh.py                # Bakes loading_character.fbx into EDPM binary
 │   ├── fetch_ffx_dx11.py                   # Fetches and builds FidelityFX DX11 SDK
+│   ├── fetch_fsr4_runtime.py               # Fetches FidelityFX v2.4.0 signedbin & Agility SDK D3D12Core.dll
 │   ├── rdoc_export.py                      # RenderDoc capture export helper
 │   └── ngx_probe/                          # Standalone hardware NGX diagnostic probe
 ├── docs/                                   # Architecture specs, reverse-engineering notes, input contracts
@@ -422,6 +441,8 @@ EDPE/
 
 ## Acknowledgments
 
+* **DoctorEvil**: AMD FSR 4.1.2 D3D11/D3D12 bridge implementation, resource lifecycle optimization, and runtime packaging (`Fsr4Engine`, `fsr4_logic.h`, `fetch_fsr4_runtime.py`)
+* [Vancete/DittoSR](https://github.com/Vancete/DittoSR) (MIT License, derived from Qualcomm Snapdragon GSR 2 under BSD 3-Clause): native D3D11 SM 5.0 temporal upscaler shaders and algorithm
 * [characterecho-sean/edvr-unofficial-patch](https://github.com/characterecho-sean/edvr-unofficial-patch): reference for depth discovery and motion injection in Cobra
 * [ocornut/imgui](https://github.com/ocornut/imgui): Dear ImGui overlay
 * NVIDIA NGX SDK and AMD FidelityFX SDK

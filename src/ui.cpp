@@ -535,7 +535,8 @@ void queueComparisonItemInternal(ID3D11DeviceContext* context, const wchar_t* na
                 if (backendId > 0) {
                     const auto backend = (backendId == 1) ? edpe::UpscalerBackend::NvidiaDlss :
                                          (backendId == 2) ? edpe::UpscalerBackend::AmdFsr :
-                                         (backendId == 4) ? edpe::UpscalerBackend::BasicTaa : edpe::UpscalerBackend::Taa;
+                                         (backendId == 4) ? edpe::UpscalerBackend::BasicTaa :
+                                         (backendId == 6) ? edpe::UpscalerBackend::DittoSr : edpe::UpscalerBackend::Taa;
                     upscalerMs = edpe::UpscalerManager::instance().getBackendGpuTimeMs(backend);
                 }
                 ui.overlay_items.push_back({copy, rtv, name ? name : L"", now, backendId, upscalerMs});
@@ -1567,7 +1568,13 @@ bool initializeUi(IDXGISwapChain* swap_chain) {
             edpe::UpscalerManager::instance().isBackendAvailable(edpe::UpscalerBackend::BasicTaa)) {
             edpe::UpscalerManager::instance().setBackend(edpe::UpscalerBackend::BasicTaa);
             edpe::UpscalerManager::instance().setMode(edpe::UpscaleMode::NativeAA);
+        } else if (cfg.upscalerBackend == 6 &&
+            edpe::UpscalerManager::instance().isBackendAvailable(edpe::UpscalerBackend::DittoSr)) {
+            edpe::UpscalerManager::instance().setBackend(edpe::UpscalerBackend::DittoSr);
+            const int m = (cfg.upscaleMode >= 1 && cfg.upscaleMode <= 5) ? cfg.upscaleMode : 1;
+            edpe::UpscalerManager::instance().setMode(static_cast<edpe::UpscaleMode>(m));
         }
+        ContextCensusApplyDittoSrSettings();
         ContextCensusRefreshMipLodBias();
         edpe::FgRuntime::instance().startCapabilitiesProbeAsync(ui.device);
         if (ui.font_proggy_forever && ui.font_proggy_forever->OwnerAtlas &&
@@ -2088,18 +2095,20 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             auto& upscaler = edpe::UpscalerManager::instance();
             const bool nvidia_available = upscaler.isBackendAvailable(edpe::UpscalerBackend::NvidiaDlss);
             const bool amd_available = upscaler.isBackendAvailable(edpe::UpscalerBackend::AmdFsr);
+            const bool dittosr_available = upscaler.isBackendAvailable(edpe::UpscalerBackend::DittoSr);
             bool backend_active = (upscaler.getBackend() != edpe::UpscalerBackend::None);
             bool nvidia_active = (upscaler.getBackend() == edpe::UpscalerBackend::NvidiaDlss);
             bool amd_active = (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr);
             bool taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::Taa);
             bool basic_taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa);
+            bool dittosr_active = (upscaler.getBackend() == edpe::UpscalerBackend::DittoSr);
             const auto& cached_tel = edpe::PerfTracker::instance().getCachedTelemetry();
 
             // =========================================================================
             // TAB 1: UPSCALING & FPS
             // =========================================================================
             if ((isDrawer || ui.active_tab == 0)) {
-                const bool showUpCard = matchesFilter("upscaler dlss dlaa fsr taa sharpening mip native ui cockpit");
+                const bool showUpCard = matchesFilter("upscaler dlss dlaa fsr dittosr taa sharpening mip native ui cockpit");
                 const bool showFgCard = matchesFilter("frame generation fg dlss-g fsr reflex mfg");
                 const bool showLimCard = matchesFilter("fps limiter cap async timer presets");
                 drawDrawerSection("UPSCALING & FPS", showUpCard || showFgCard || showLimCard);
@@ -2164,15 +2173,17 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             nvidia_available ? "NVIDIA DLSS / DLAA" : "NVIDIA DLSS / DLAA (unavailable)",
                             amd_available ? "AMD FSR 3.1.2 (Native AA / SR)" : "AMD FSR 3.1.2 (unavailable)",
                             fsr4_available ? "AMD FSR 4.1.2 (Native AA / SR, D3D12 bridge)" : "AMD FSR 4.1.2 (unavailable)",
+                            dittosr_available ? "DittoSR (Native AA / SR, D3D11)" : "DittoSR (unavailable)",
                             "TAA",
                             "Modded TAA"
                         };
-                        const bool upscaler_avail[] = { true, nvidia_available, amd_available, fsr4_available, true, true };
+                        const bool upscaler_avail[] = { true, nvidia_available, amd_available, fsr4_available, dittosr_available, true, true };
                         int current_backend_idx = (upscaler.getBackend() == edpe::UpscalerBackend::NvidiaDlss) ? 1 :
                                                   (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr)
                                                       ? (upscaler.isFsr4Selected() ? 3 : 2) :
-                                                  (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa) ? 4 :
-                                                  (upscaler.getBackend() == edpe::UpscalerBackend::Taa) ? 5 : 0;
+                                                  (upscaler.getBackend() == edpe::UpscalerBackend::DittoSr) ? 4 :
+                                                  (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa) ? 5 :
+                                                  (upscaler.getBackend() == edpe::UpscalerBackend::Taa) ? 6 : 0;
 
                         bool backendChanged = false;
                         if (ImGui::BeginCombo("Upscaler Backend", upscaler_items[current_backend_idx])) {
@@ -2189,7 +2200,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                         ? upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::NvidiaDlss)
                                         : (i == 3)
                                             ? upscaler.getFsr4UnavailableReason()
-                                            : upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::AmdFsr);
+                                            : (i == 4)
+                                                ? upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::DittoSr)
+                                                : upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::AmdFsr);
                                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                                         ImGui::SetTooltip("%ls", reasonW);
                                     }
@@ -2229,14 +2242,21 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 if (!was_fsr) upscaler.setMode(edpe::UpscaleMode::NativeAA);
                                 cfg.upscalerBackend = 5;
                                 cfg.save();
-                            } else if (current_backend_idx == 4) {
+                            } else if (current_backend_idx == 4 && dittosr_available) {
+                                restartFgForSwitch();
+                                upscaler.setFsr4Selected(false);
+                                upscaler.setBackend(edpe::UpscalerBackend::DittoSr);
+                                upscaler.setMode(edpe::UpscaleMode::NativeAA);
+                                cfg.upscalerBackend = 6;
+                                cfg.save();
+                            } else if (current_backend_idx == 5) {
                                 restartFgForSwitch();
                                 upscaler.setFsr4Selected(false);
                                 upscaler.setBackend(edpe::UpscalerBackend::BasicTaa);
                                 upscaler.setMode(edpe::UpscaleMode::NativeAA);
                                 cfg.upscalerBackend = 4;
                                 cfg.save();
-                            } else if (current_backend_idx == 5) {
+                            } else if (current_backend_idx == 6) {
                                 restartFgForSwitch();
                                 upscaler.setFsr4Selected(false);
                                 upscaler.setBackend(edpe::UpscalerBackend::Taa);
@@ -2256,6 +2276,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             amd_active = (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr);
                             taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::Taa);
                             basic_taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa);
+                            dittosr_active = (upscaler.getBackend() == edpe::UpscalerBackend::DittoSr);
                             ContextCensusRefreshMipLodBias();
                             edpe::PerfTracker::instance().updateCachedStats();
                         }
@@ -2363,8 +2384,83 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             setItemTooltipAllowDisabled("Controls FSR history weight drop during camera motion. 0.50 (default) balances stability and foliage anti-ghosting; 0.00 keeps maximum history, 1.00 = FSR SDK default.");
                         }
 
+                        if (dittosr_active) {
+                            float curFw = cfg.dittoSrFrameWeight;
+                            if (sliderFloat("DittoSR Frame Weight", &curFw, 0.25f, 4.00f, "%.2f", mStyle, uiScale)) {
+                                cfg.dittoSrFrameWeight = std::clamp(curFw, 0.25f, 4.00f);
+                                ContextCensusApplyDittoSrSettings();
+                            }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            if (std::fabs(curFw - 2.00f) > 0.01f) {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Reset##DittoFw")) {
+                                    cfg.dittoSrFrameWeight = 2.00f;
+                                    ContextCensusApplyDittoSrSettings();
+                                    cfg.save();
+                                }
+                            }
+                            setItemTooltipAllowDisabled("New frame share multiplier (0.25..4.00, default 2.00). Lower is steadier; higher is crisper in motion.");
+
+                            const char* sharpen_modes[] = { "CAS (Default)", "RCAS (Robust)", "Off" };
+                            int curSm = std::clamp(cfg.dittoSrSharpenMode, 0, 2);
+                            if (ImGui::Combo("DittoSR Sharpen Filter", &curSm, sharpen_modes, IM_ARRAYSIZE(sharpen_modes))) {
+                                cfg.dittoSrSharpenMode = curSm;
+                                ContextCensusApplyDittoSrSettings();
+                                cfg.save();
+                            }
+
+                            bool autoAs = (cfg.dittoSrAntiShimmer < 0.0f);
+                            if (toggleSwitch("DittoSR Anti-Shimmer Auto", &autoAs, mStyle, uiScale)) {
+                                cfg.dittoSrAntiShimmer = autoAs ? -1.0f : 0.60f;
+                                ContextCensusApplyDittoSrSettings();
+                                cfg.save();
+                            }
+                            if (!autoAs) {
+                                float curAs = std::clamp(cfg.dittoSrAntiShimmer, 0.0f, 0.90f);
+                                if (sliderFloat("DittoSR Anti-Shimmer", &curAs, 0.0f, 0.90f, "%.2f", mStyle, uiScale)) {
+                                    cfg.dittoSrAntiShimmer = std::clamp(curAs, 0.0f, 0.90f);
+                                    ContextCensusApplyDittoSrSettings();
+                                }
+                                if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            }
+
+                            bool hist10 = cfg.dittoSrHistory10Bit;
+                            if (toggleSwitch("DittoSR 10-bit History (RGB10A2)", &hist10, mStyle, uiScale)) {
+                                cfg.dittoSrHistory10Bit = hist10;
+                                ContextCensusApplyDittoSrSettings();
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled("Stores temporal history in RGB10A2 (half bandwidth) instead of RGBA16F.");
+
+                            if (cfg.devMode) {
+                                const char* ditto_dbg[] = { "Off", "Motion", "New Frame Share", "Stability", "Clip / Cut / Conf" };
+                                int curDbg = std::clamp(cfg.dittoSrDebugView, 0, 4);
+                                if (ImGui::Combo("DittoSR Debug View (DEV)", &curDbg, ditto_dbg, IM_ARRAYSIZE(ditto_dbg))) {
+                                    cfg.dittoSrDebugView = curDbg;
+                                    ContextCensusApplyDittoSrSettings();
+                                    cfg.save();
+                                }
+                            }
+                        }
+
                         if (!backend_active) ImGui::BeginDisabled();
-                        if (taa_active) {
+                        if (dittosr_active) {
+                            float curDSharp = cfg.dittoSrSharpness;
+                            if (sliderFloat("DittoSR Sharpness", &curDSharp, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
+                                cfg.dittoSrSharpness = std::clamp(curDSharp, 0.0f, 1.0f);
+                                ContextCensusApplyDittoSrSettings();
+                            }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            if (std::fabs(curDSharp - 0.60f) > 0.005f) {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Reset##DittoSharp")) {
+                                    cfg.dittoSrSharpness = 0.60f;
+                                    ContextCensusApplyDittoSrSettings();
+                                    cfg.save();
+                                }
+                            }
+                            setItemTooltipAllowDisabled("0.00 = soft, 0.60 = as reconstructed (default, skips CAS pass), 1.00 = sharpened.");
+                        } else if (taa_active) {
                             float curRcas = cfg.taaRcasSharpness;
                             if (sliderFloat("Modded TAA RCAS Sharpness", &curRcas, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
                                 cfg.taaRcasSharpness = std::clamp(curRcas, 0.0f, 1.0f);

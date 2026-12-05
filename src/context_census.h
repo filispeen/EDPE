@@ -108,6 +108,7 @@ void ContextCensusSetSharpness(float sharpness);
 float ContextCensusGetSharpness();
 void ContextCensusRefreshMipLodBias();
 void ContextCensusApplyTaaSettings();
+void ContextCensusApplyDittoSrSettings();
 void ContextCensusGetSceneRenderSize(UINT* outWidth, UINT* outHeight);
 void ContextCensusGetReconOutputSize(UINT* width, UINT* height);
 void ContextCensusRequestComparisonCapture();

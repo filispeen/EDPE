@@ -1,6 +1,6 @@
 # EDPE Status — Elite Dangerous Performance Enhanced
 
-**Last updated:** 2026-11-20
+**Last updated:** 2026-12-05
 
 This file documents **verified facts only**. Unverified claims, hypotheses, or speculative results are not recorded here. See `AGENTS.md` and `PLAN.md` for project governance and roadmap.
 
@@ -8,7 +8,7 @@ This file documents **verified facts only**. Unverified claims, hypotheses, or s
 
 ## Repository
 
-- **Target version:** `v0.8.0` (branch `feat/phases-13-15-frame-generation`; build version string injected by CI from Git tag when released)
+- **Target version:** `v0.8.x` (branch `feat/phase-16`; build version string injected by CI from Git tag when released)
 - **Git tags:** `v0.0.1` (initial roadmap), `v0.1.0` (verified in-game NVIDIA DLAA), `v0.2.1` (verified in-game DLSS SR, native UI protection, auto render scaling), `v0.3.5` (verified in-game AMD FSR 3.1.2 Native AA & SR, Performance HUD, input leak isolation), `v0.4.0` (verified in-game native D3D11 TAA reconstruction backend, HUD scaling and mouse dragging), `v0.4.1` (verified in-game native TAA stabilization, subpixel de-jittering, Karis clipping, cockpit depth stabilization), `v0.4.4` (verified in-game analytical skybox/star rotational motion vectors at infinity, elimination of star erasure during ship maneuvers, star bloom/corona motion coherence and artifact resolution across all reconstruction backends), `v0.4.6` (verified in-game canopy reflection sub-camera filtering, elimination of TAA docked station pulsing, adaptive stationary variance scaling, Performance HUD mouse cursor isolation when overlay is closed), `v0.4.7` (HOTAS/DirectInput isolation), `v0.4.8` (hot-path CPU overhead elimination), `v0.4.9` (crash logger and diagnostics subsystem), `v0.4.10` (AMD driver 26.10.1 FSR fix & UI scale slider), `v0.5.0` (cross-device scene rendering & DXGI Keyed Mutex, native UI composite pass, auxiliary camera/eye probe filtering, 2nd-order kinematic probe filter, pilot camera projection fallback, sharpening control), `v0.6.0` (real-time frametime graph in Performance HUD, multi-backend automated comparison benchmark with warmup & HUD stamp, 66.66ms telemetry & profiler rate limiting, DEV mode toggle in edpe.ini gating F8/F9 binds, sticky window footer with interactive author link), `v0.7.0-rc1`–`v0.7.0-rc3` / `v0.7.0` (cockpit holographic HUD live draw redirection & compute composite `UiLayer`, HUD debug view in F8 debug window, ImGui overlay refactor with ProggyForever vector font, cross-device Keyed Mutex synchronization, color source debounce, `CodeHook`/`VTableHook` D3D11 hook hot-path CPU optimization, EDO row-major deferred lighting/shadow/clustered CB2 jitter fixes, distant decal & on-foot hangar camera/HUD fixes), `v0.7.1` (hot-path CPU/GPU optimization, Preset E, `EnableProfiler=1` sub-pass profiling), `v0.7.2` (on-foot tool/rifle viewmodel sub-pass jitter coherence and 208B scaled `cb0` support, planetary ring HUD-layer isolation, on-foot helmet visor post-upscale delta composition, Smooth Motion auxiliary device isolation and context hook race hardening), `v0.7.3`–`v0.7.5-rc1` (Linux/Wine/Proton startup & ABI hardening, RenderDoc In-App API & debug annotations, linear-light HUD tonemapped composite `T(H) + F*T`, bloom/flare ghosting fixes, built-in FXAA/MLAA/SMAA blocking during reconstruction)
 - **Build artifacts:** Consolidated `dxgi.dll` deployed beside `EliteDangerous64.exe`; staged in `build/stage/`
 - **Source:** `src/` contains modular C++ modules (`capture_format.h`, `camera_delta.h`, `temporal_inputs.h`, `upscaler_backend.h/.cpp`, `motion_pass.cpp`, `ngx_context.cpp`, `ui_layer.cpp`, `ui_composite_pass.cpp`, `renderdoc_support.cpp`, `d3d12_bridge.cpp`, `d3d12_presenter.cpp`, `fg_backend.cpp`, `fg_ui_pack_pass.cpp`, `amd_fsr_fg_backend.cpp`, `nvidia_sl_fg_backend.cpp`, `fg_integration.cpp`, `vtable_hook.h`, `code_hook.h`, `crash_logger.cpp`, `version.cpp`, etc.); `tools/` contains standalone probes
@@ -36,7 +36,7 @@ This file documents **verified facts only**. Unverified claims, hypotheses, or s
 | 13. D3D11/D3D12 interoperability | **Implemented & verified in-game (v0.8.0)** | `D3D11D3D12Bridge` (shared NT handles + `ID3D12Fence`/`ID3D11Fence` sync) and `D3D12ProxyPresenter` (child `WS_CHILD` Flip-model D3D12 swapchain overlay, resize recovery, RenderDoc safety guard). Measured in-game D3D12 copy overhead ~0.08 ms at 2560×1440. |
 | 14. AMD Frame Generation | **Verified & working in-game (v0.8.0)** | `AmdFsrFgBackend` integrates official AMD FidelityFX Frame Generation DX12 (`ffxConfigure` + `ffxDispatch` PrepareV2/FG), premultiplied `RGBA16F` UI packing (`FgUiPackPass`), and `FgRuntime`. Verified in Elite Dangerous Odyssey on RTX 3060 with `AMD FSR Frame Generation (2x)` and automatic pause/menu stand-down. |
 | 15. NVIDIA Streamline / DLSS Frame Generation | **Prototype implemented; capability-gated (v0.8.0)** | `NvidiaStreamlineFgBackend` integrates official Streamline v2.14.16 (`slInit`, `Reflex`, `PCL`, `DLSS-G`). Hardware capability probe verified on RTX 3060 (`Reflex=eOk`, `PCL=eOk`, `DLSS_G=eErrorNoSupportedAdapterFound`), failing open cleanly without black screens; live DLSS-G generation remains to be tested on RTX 40+ hardware. |
-| 16. Intel XeSS, AMD FSR 4 & DittoSR upscaling | **Planned / Research** | Intel XeSS 1.3+ (XMX on Intel Arc, DP4a fallback on NVIDIA/AMD), AMD FSR 4 (4.1.2 on Radeon RX 7000/9000 via AMD signed DX12 DLLs, optional Agility SDK `D3D12Core.dll` with system runtime fallback; requested in [#27](https://github.com/filispeen/EDPE/issues/27)), and [DittoSR](https://github.com/Vancete/DittoSR) (MIT-licensed lightweight temporal upscaler built on GSR 2 as a DX12 FidelityFX API provider, evaluated against FSR 3.1.2). All run Native AA and Super Resolution over the Phase 13 D3D11/D3D12 interop bridge as separate upscaler options (greyed out when unsupported). |
+| 16. Intel XeSS, AMD FSR 4 & DittoSR upscaling | **In Progress (FSR 4.1.2 verified; DittoSR implemented)** | **AMD FSR 4.1.2** (`Fsr4Engine`, `fsr4_logic.h`, `tools/fetch_fsr4_runtime.py`, contributed by **DoctorEvil**) is verified and working in-game on Radeon RX 7000/9000 over `D3D11D3D12Bridge` with automatic fallback to FSR 3.1.2 and lazy VRAM release. **[DittoSR 0.7.0](https://github.com/Vancete/DittoSR)** (`DittoSrPass`, `DittoSrUpscalerBackend`) is implemented natively on D3D11 SM 5.0 (4-pass compute: convert, motion/fused-1x, upscale, perceptual CAS/RCAS sharpen; MIT-licensed, zero external DLLs). **Intel XeSS 1.3+** (XMX/DP4a over D3D12 bridge) remains planned. |
 | 17. Low-Latency Framework (NVIDIA Reflex & AMD Anti-Lag) | **Planned / Architecture defined** | Standalone and FG-coupled input latency minimization. NVIDIA Reflex SDK (Low Latency / Boost, marker insertion, sleep pacing) and AMD Anti-Lag / Anti-Lag 2 SDK. Pacing controls in edpe.ini and telemetry HUD integration. |
 | 18. NVIDIA DLSS-NR | **Planned** | Research phase for G-buffer normal/roughness extraction and NGX neural rendering integration. |
 | 19. Third-party mod compatibility (ReShade, EDHM, 3Dmigoto) | **Planned / Architecture defined** | Proxy DLL chaining architecture for transparent co-existence with ReShade and EDHM (3Dmigoto). Non-destructive HUD heuristics resilient to shader overrides, post-upscale ReShade injection order, and depth buffer alignment. |
@@ -45,7 +45,7 @@ This file documents **verified facts only**. Unverified claims, hypotheses, or s
 
 ## Available diagnostics and controls
 
-- **F5 Overlay:** Toggles the Dear ImGui menu. Exposes Upscaler Backend (`Native`, `NVIDIA DLSS / DLAA`, `AMD FSR (Native AA / SR)`, `TAA`), Quality Mode (`Native AA`, `Quality`, `Balanced`, `Performance`, `Ultra Performance`), NVIDIA DLSS Preset (`Auto`, `E`, `J`, `K`, `L`, `M`), Frame Generation (`Off`, `AMD FSR Frame Generation`, `NVIDIA DLSS-G` with capability-driven availability/multiplier, Rendered vs Presented FPS, Total Generated, D3D12 Copy ms), RenderDoc controls, Elite `Custom.4.4.fxcfg` `<SSAAMultiplier>` auto-sync, asynchronous GPU timings, projection jitter status/controls, runtime temporal tuning overrides, and snapshot previews. Features a sticky bottom footer with hotkey status and clickable author link (`by FILISPEEN`). When hidden, passes through all inputs to the game without interference.
+- **F5 Overlay:** Toggles the Dear ImGui menu. Exposes Upscaler Backend (`Native`, `NVIDIA DLSS / DLAA`, `AMD FSR 3.1.2`, `AMD FSR 4.1.2`, `DittoSR`, `TAA`, `Modded TAA`), Quality Mode (`Native AA`, `Quality`, `Balanced`, `Performance`, `Ultra Performance`), NVIDIA DLSS Preset (`Auto`, `E`, `J`, `K`, `L`, `M`), Frame Generation (`Off`, `AMD FSR Frame Generation`, `NVIDIA DLSS-G` with capability-driven availability/multiplier, Rendered vs Presented FPS, Total Generated, D3D12 Copy ms), RenderDoc controls, Elite `Custom.4.4.fxcfg` `<SSAAMultiplier>` auto-sync, asynchronous GPU timings, projection jitter status/controls, runtime temporal tuning overrides, and snapshot previews. Features a sticky bottom footer with hotkey status and clickable author link (`by FILISPEEN`). When hidden, passes through all inputs to the game without interference.
 - **Performance Telemetry HUD (F7 / F5):** Real-time on-screen HUD displaying FPS, `Presented FPS (+FG)`, active Frame Gen backend/state, game frametime, upscaler frametime, total frametime, multi-curve rolling 120-sample frametime history graph (Game: White, Upscaler: Cyan, Total: Orange with 60 FPS / 30 FPS reference lines), current GPU adapter name, GPU usage %, and dedicated VRAM usage (GB & %). Numerical values are formatted with leading space padding for flicker-free reading, with 66.66 ms (~15 Hz) rate-limited display updates. Configurable anchor position (8 positions or manual drag), toggleable in F5 menu or via F7 hotkey, persisted in `edpe.ini`.
 - **Multi-Backend Comparison Benchmark:** Automated sequential capture across all upscaler backends with 5-second warmup per backend. Saves uncompressed comparison frames to `edpe-captures/comparison/` with optional HUD overlay & GPU reconstruction time stamp.
 - **Developer Mode Toggle (`DEV=0` / `DEV=1`):** Configurable in `edpe.ini`; defaults to `0` (clean gamer interface hiding diagnostic tools and gating F8/F9 binds).
@@ -63,14 +63,15 @@ Phases 13 & 14 (D3D11/D3D12 Interop & AMD FSR Frame Generation) are **Verified I
 
 The immediate next steps are:
 1. Validate `NvidiaStreamlineFgBackend` live frame generation on **Ada Lovelace (RTX 40+) / Blackwell hardware** with HAGS / vkd3d-proton.
-2. Proceed to **Phase 16 (Intel XeSS, AMD FSR 4, and DittoSR via D3D12 interop)** and **Phase 17 (Low Latency — standalone NVAPI Reflex & AMD Anti-Lag 2)**.
+2. Complete **Phase 16** (in-game visual/GPU benchmark of native D3D11 **DittoSR** against FSR 3.1.2, plus **Intel XeSS 1.3+** over `D3D11D3D12Bridge`) and proceed to **Phase 17 (Low Latency — standalone NVAPI Reflex & AMD Anti-Lag 2)**.
 
 ---
 
 ## Not yet demonstrated
 
 - Live NVIDIA DLSS-G multi-frame generation on RTX 40+/50+ hardware (`eErrorNoSupportedAdapterFound` on RTX 3060 test GPU).
-- Intel XeSS, AMD FSR 4, and DittoSR (Phase 16), standalone NVAPI Reflex / AMD Anti-Lag 2 (Phase 17), DLSS-NR (Phase 18), and ReShade/EDHM/3Dmigoto proxy chaining (Phase 19).
+- Live in-game visual & GPU timing benchmark of **DittoSR** (implemented natively on D3D11 SM 5.0, awaiting in-game capture validation).
+- Intel XeSS (Phase 16A), standalone NVAPI Reflex / AMD Anti-Lag 2 (Phase 17), DLSS-NR (Phase 18), and ReShade/EDHM/3Dmigoto proxy chaining (Phase 19).
 
 ---
 
@@ -197,6 +198,19 @@ Per `docs/render-pipeline-observations.md` (2026-10-15 in-game visual analysis &
 
 ---
 
+## Phase 16: AMD FSR 4.1.2 & DittoSR — IN PROGRESS
+
+- **Phase 16B — AMD FSR 4.1.2 (Verified In-Game, contributed by DoctorEvil):**
+  - `Fsr4Engine` (`src/amd_fsr4_engine.cpp/.h`) dispatches AMD's signed `amd_fidelityfx_loader_dx12.dll` + `amd_fidelityfx_upscaler_dx12.dll` (FidelityFX SDK v2.4.0, fetched via `tools/fetch_fsr4_runtime.py`) over `D3D11D3D12Bridge`, with optional Agility SDK `D3D12/D3D12Core.dll` and system D3D12 runtime fallback.
+  - Selects the highest `4.x` provider exposed by the AMD runtime (`fsr4_logic.h`), refuses to run `3.x` under the FSR 4.1.2 label, guards provider calls via `guarded_call.h`, releases FSR 4 shared textures/context when inactive to save VRAM, and falls back seamlessly to native D3D11 FSR 3.1.2 on HDR input or evaluation failures.
+  - Unit & smoke tested via `fsr4_logic`, `guarded_call`, and `amd_fsr4_engine`.
+- **Phase 16C — DittoSR 0.7.0 (Implemented Natively on D3D11 SM 5.0):**
+  - `DittoSrPass` (`src/dittosr_pass.cpp/.h`, `src/dittosr_shader.h`) and `DittoSrUpscalerBackend` run DittoSR's 4 compute passes (`convert`, `motion` [fused at 1x Native AA], `upscale` [with optional anti-shimmer and temporal clip box], and perceptual `CAS`/`RCAS` `sharpen`) directly on Elite Dangerous's D3D11 device — zero D3D12 interop copy overhead and zero external DLLs.
+  - Wired into `UpscalerBackend::DittoSr` (`Backend=6`), `edpe.ini` `[DittoSR]`, `F5` UI controls (`Frame Weight`, `Sharpness`, `Sharpen Filter`, `Anti-Shimmer`, `10-bit History`, `DEV=1` debug views), `F7` HUD, reactive mask / emissive pipeline, and comparison capture.
+  - Unit & WARP GPU tested via `dittosr_pass` and statically validated for Wine/Proton via `tests/check_linux_shaders.py`.
+
+---
+
 ## Failure Behavior — IMPLEMENTED & TESTED
 
 - **Upscaler / Frame Generation failure:** disable affected backend, disable jitter/proxy swapchain, restore original frame, Present normally
@@ -245,7 +259,7 @@ Per `docs/render-pipeline-observations.md` (2026-10-15 in-game visual analysis &
 ## Next Verified Milestones (per PLAN.md order)
 
 1. **Phase 15 (Hardware Validation) — NVIDIA DLSS-G on Ada RTX 40+ / Blackwell:** Verify live DLSS Frame Generation & Multi Frame Generation on supported GPUs.
-2. **Phase 16 — Intel XeSS, AMD FSR 4 & DittoSR:** Native AA and Super Resolution via Phase 13 D3D11/D3D12 interop (XeSS XMX/DP4a, FSR 4.1.2 for RX 7000/9000 per [#27](https://github.com/filispeen/EDPE/issues/27), and [DittoSR](https://github.com/Vancete/DittoSR) evaluated against FSR 3.1.2).
+2. **Phase 16 — Intel XeSS, AMD FSR 4 & DittoSR:** AMD FSR 4.1.2 verified in-game (thanks to **DoctorEvil**); native D3D11 DittoSR implemented (in-game benchmark vs FSR 3.1.2 pending); Intel XeSS (XMX/DP4a via D3D12 interop) remaining.
 3. **Phase 17 — Low-Latency Framework:** Standalone and FG-coupled input lag minimization via NVIDIA Reflex (NVAPI / Streamline) and AMD Anti-Lag / Anti-Lag 2 SDK integration.
 4. **Phase 18–19 — NVIDIA DLSS-NR & Third-Party Mod Compatibility:** Neural rendering research and proxy DLL chaining for ReShade, EDHM, and 3Dmigoto.
 
