@@ -336,7 +336,8 @@ struct IntelXessEngine::Impl {
         if (bridgeReady) return true;
         if (!ready || bridgeFailed || !device) return false;
 
-        if (!bridge.initialize(device.Get())) {
+        const std::wstring agilityDir = D3D11D3D12Bridge::stagedAgilitySdkDir();
+        if (!bridge.initialize(device.Get(), agilityDir.empty() ? nullptr : agilityDir.c_str())) {
             setError(L"D3D11/D3D12 interop bridge initialization failed for XeSS");
             bridgeFailed = true;
             ready = false;
@@ -607,6 +608,8 @@ struct IntelXessEngine::Impl {
             appliedVelScaleY = in.motionScaleY;
         }
 
+        bridge.waitSlotExternalWaitsOnD3D11(ctx4.Get(), bridge.nextAllocatorSlot());
+
         uint32_t slotIndex = 0;
         ID3D12GraphicsCommandList* cl = bridge.beginCommandList(slotIndex);
         if (!cl) { setError(L"bridge command list unavailable"); return false; }
@@ -724,6 +727,31 @@ bool IntelXessEngine::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
     out->depthUav = slot.depthUav.Get();
     out->depthSrv = slot.depthSrv.Get();
     return true;
+}
+
+bool IntelXessEngine::getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const {
+    if (!out || !impl_ || !impl_->ready || !impl_->bridgeReady ||
+        impl_->lastOutputSlot >= D3D11D3D12Bridge::kAllocatorCount) {
+        return false;
+    }
+    ID3D12Device* dev12 = impl_->bridge.d3d12Device();
+    const XessSlot& slot = impl_->slots[impl_->lastOutputSlot];
+    if (!dev12 || !slot.output.isValid()) return false;
+    out->d3d12Device = dev12;
+    out->slot = impl_->lastOutputSlot;
+    out->motionD3D11 = slot.motion.d3d11.Get();
+    out->motionD3D12 = slot.motion.d3d12.Get();
+    out->depthD3D11 = slot.depth.d3d11.Get();
+    out->depthD3D12 = slot.depth.d3d12.Get();
+    out->outputD3D11 = slot.output.d3d11.Get();
+    out->outputD3D12 = slot.output.d3d12.Get();
+    return true;
+}
+
+void IntelXessEngine::recordSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) {
+    if (impl_) {
+        impl_->bridge.recordSlotExternalFence(slot, fence, value);
+    }
 }
 
 } // namespace edpe

@@ -9,12 +9,46 @@
 #include "renderdoc_support.h"
 #include "system_dll.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <filesystem>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace edpe {
 
+struct SharedD3D12Device {
+    ID3D11Device* d3d11Key = nullptr; // Non-owning key; valid while any bridge holds device11_5_
+    LUID adapterLuid{};
+    Microsoft::WRL::ComPtr<ID3D12DeviceFactory> deviceFactory; // keeps the Agility runtime alive
+    Microsoft::WRL::ComPtr<ID3D12Device> device12;
+    bool usingAgilitySdk = false;
+    bool agilityAttempted = false;
+
+    ~SharedD3D12Device() {
+        // ID3D12SDKConfiguration1::FreeUnusedSDKs() is deliberately not called here (known d3d12.dll crash
+        // on subsequent ID3D12DeviceFactory::CreateDevice calls). Release device before factory.
+        device12.Reset();
+        deviceFactory.Reset();
+    }
+};
+
 namespace {
+
+std::mutex& sharedDeviceRegistryMutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::vector<std::weak_ptr<SharedD3D12Device>>& sharedDeviceRegistry() {
+    static std::vector<std::weak_ptr<SharedD3D12Device>> reg;
+    return reg;
+}
+
+bool sameLuid(LUID a, LUID b) {
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
 
 // Agility SDK version requested when the D3D12SDKVersion export cannot be read from the staged D3D12Core.dll
 // (Microsoft.Direct3D.D3D12 1.616.1).
@@ -102,6 +136,26 @@ HMODULE loadPinnedSystemD3D12() {
 
 } // namespace
 
+std::wstring D3D11D3D12Bridge::stagedAgilitySdkDir() {
+    wchar_t path[MAX_PATH]{};
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&D3D11D3D12Bridge::stagedAgilitySdkDir),
+            &self) ||
+        !self || GetModuleFileNameW(self, path, MAX_PATH) == 0) {
+        return {};
+    }
+    const auto dir = std::filesystem::path(path).parent_path() / L"D3D12";
+    std::error_code ec;
+    if (!std::filesystem::exists(dir / L"D3D12Core.dll", ec)) {
+        return {};
+    }
+    std::wstring out = dir.wstring();
+    if (!out.empty() && out.back() != L'\\') out += L'\\';
+    return out;
+}
+
 D3D11D3D12Bridge::~D3D11D3D12Bridge() {
     shutdown();
 }
@@ -125,6 +179,11 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
         return false;
     }
 
+    DXGI_ADAPTER_DESC adapterDesc{};
+    if (FAILED(adapter->GetDesc(&adapterDesc))) {
+        adapterDesc.AdapterLuid = {};
+    }
+
     if (GetModuleHandleW(L"renderdoc.dll") != nullptr) {
         // Windows RenderDoc does not track mid-frame GPU updates across D3D11<->D3D12
         // OpenSharedHandle/OpenSharedFence; Phase 13B+ FG should fail-open under renderdoc.dll.
@@ -138,63 +197,113 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
         return false;
     }
 
-    auto createDevice = reinterpret_cast<PFN_D3D12CreateDevice>(
-        GetProcAddress(d3d12Module_, "D3D12CreateDevice"));
-    if (!createDevice) {
-        logBridgeFailure(L"GetProcAddress(D3D12CreateDevice)", HRESULT_FROM_WIN32(GetLastError()));
-        shutdown();
-        return false;
-    }
-
-    // Optional: create the device from a side-loaded Agility SDK runtime (D3D12Core.dll in
-    // agilitySdkDir). Falls back to the system runtime below if any step fails.
-    if (agilitySdkDir && agilitySdkDir[0]) {
-        using PFN_D3D12GetInterface = HRESULT(WINAPI*)(REFCLSID, REFIID, void**);
-        auto getInterface = reinterpret_cast<PFN_D3D12GetInterface>(
-            GetProcAddress(d3d12Module_, "D3D12GetInterface"));
-        Microsoft::WRL::ComPtr<ID3D12SDKConfiguration1> sdkConfig;
-        const std::string sdkPathUtf8 = toUtf8(agilitySdkDir);
-        if (sdkPathUtf8.empty()) {
-            EdpeLog(L"EDPE D3D12Bridge: Agility SDK path conversion to UTF-8 failed; using system D3D12");
-        } else if (!getInterface ||
-                   FAILED(getInterface(CLSID_D3D12SDKConfiguration, IID_PPV_ARGS(&sdkConfig)))) {
-            EdpeLog(L"EDPE D3D12Bridge: Agility SDK configuration interface unavailable; using system D3D12");
-        } else {
-            const UINT sdkVersion = readAgilitySdkVersion(agilitySdkDir);
-            const HRESULT fhr = sdkConfig->CreateDeviceFactory(
-                sdkVersion, sdkPathUtf8.c_str(), IID_PPV_ARGS(&deviceFactory_));
-            if (SUCCEEDED(fhr)) {
-                const HRESULT dhr = deviceFactory_->CreateDevice(
-                    adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device12_));
-                if (SUCCEEDED(dhr)) {
-                    usingAgilitySdk_ = true;
-                    // The factory also succeeds when the OS runtime already provides this version, so the
-                    // runtime's own report is logged instead of assuming a side-loaded D3D12Core.dll.
-                    UINT reported = 0;
-                    Microsoft::WRL::ComPtr<ID3D12DeviceConfiguration> deviceConfig;
-                    if (SUCCEEDED(deviceFactory_->QueryInterface(IID_PPV_ARGS(&deviceConfig))) && deviceConfig) {
-                        reported = deviceConfig->GetDesc().SDKVersion;
-                    }
-                    EdpeLog((L"EDPE D3D12Bridge: D3D12 device created through ID3D12DeviceFactory (requested SDK version " +
-                             std::to_wstring(sdkVersion) + L", runtime reports " + std::to_wstring(reported) + L")").c_str());
-                } else {
-                    logBridgeFailure(L"ID3D12DeviceFactory::CreateDevice", dhr);
-                    device12_.Reset();
-                    deviceFactory_.Reset();
+    const bool wantsAgility = (agilitySdkDir && agilitySdkDir[0]);
+    {
+        std::lock_guard<std::mutex> lock(sharedDeviceRegistryMutex());
+        auto& reg = sharedDeviceRegistry();
+        reg.erase(std::remove_if(reg.begin(), reg.end(),
+                                 [](const std::weak_ptr<SharedD3D12Device>& wp) { return wp.expired(); }),
+                  reg.end());
+        for (const auto& wp : reg) {
+            if (auto existing = wp.lock()) {
+                if (existing->d3d11Key == d3d11Device &&
+                    sameLuid(existing->adapterLuid, adapterDesc.AdapterLuid) &&
+                    existing->device12 &&
+                    SUCCEEDED(existing->device12->GetDeviceRemovedReason()) &&
+                    (!wantsAgility || existing->usingAgilitySdk || existing->agilityAttempted)) {
+                    sharedDevice_ = std::move(existing);
+                    device12_ = sharedDevice_->device12;
+                    usingAgilitySdk_ = sharedDevice_->usingAgilitySdk;
+                    break;
                 }
-            } else {
-                logBridgeFailure(L"ID3D12SDKConfiguration1::CreateDeviceFactory", fhr);
             }
         }
     }
 
-    if (!device12_) {
-        hr = createDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device12_));
-        if (FAILED(hr)) {
-            logBridgeFailure(L"D3D12CreateDevice(FL_12_0)", hr);
+    if (sharedDevice_) {
+        static bool s_loggedSharedReuse = false;
+        if (!s_loggedSharedReuse) {
+            s_loggedSharedReuse = true;
+            wchar_t msg[160]{};
+            std::swprintf(msg, 160, L"EDPE D3D12Bridge: reusing shared ID3D12Device (agilitySdk=%d)",
+                          usingAgilitySdk_ ? 1 : 0);
+            EdpeLog(msg);
+        }
+    } else {
+        auto createDevice = reinterpret_cast<PFN_D3D12CreateDevice>(
+            GetProcAddress(d3d12Module_, "D3D12CreateDevice"));
+        if (!createDevice) {
+            logBridgeFailure(L"GetProcAddress(D3D12CreateDevice)", HRESULT_FROM_WIN32(GetLastError()));
             shutdown();
             return false;
         }
+
+        auto created = std::make_shared<SharedD3D12Device>();
+        created->d3d11Key = d3d11Device;
+        created->adapterLuid = adapterDesc.AdapterLuid;
+        created->agilityAttempted = wantsAgility;
+
+        // Optional: create the device from a side-loaded Agility SDK runtime (D3D12Core.dll in
+        // agilitySdkDir). Falls back to the system runtime below if any step fails.
+        if (wantsAgility) {
+            using PFN_D3D12GetInterface = HRESULT(WINAPI*)(REFCLSID, REFIID, void**);
+            auto getInterface = reinterpret_cast<PFN_D3D12GetInterface>(
+                GetProcAddress(d3d12Module_, "D3D12GetInterface"));
+            Microsoft::WRL::ComPtr<ID3D12SDKConfiguration1> sdkConfig;
+            const std::string sdkPathUtf8 = toUtf8(agilitySdkDir);
+            if (sdkPathUtf8.empty()) {
+                EdpeLog(L"EDPE D3D12Bridge: Agility SDK path conversion to UTF-8 failed; using system D3D12");
+            } else if (!getInterface ||
+                       FAILED(getInterface(CLSID_D3D12SDKConfiguration, IID_PPV_ARGS(&sdkConfig)))) {
+                EdpeLog(L"EDPE D3D12Bridge: Agility SDK configuration interface unavailable; using system D3D12");
+            } else {
+                const UINT sdkVersion = readAgilitySdkVersion(agilitySdkDir);
+                const HRESULT fhr = sdkConfig->CreateDeviceFactory(
+                    sdkVersion, sdkPathUtf8.c_str(), IID_PPV_ARGS(&created->deviceFactory));
+                if (SUCCEEDED(fhr)) {
+                    const HRESULT dhr = created->deviceFactory->CreateDevice(
+                        adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&created->device12));
+                    if (SUCCEEDED(dhr)) {
+                        created->usingAgilitySdk = true;
+                        // The factory also succeeds when the OS runtime already provides this version, so the
+                        // runtime's own report is logged instead of assuming a side-loaded D3D12Core.dll.
+                        UINT reported = 0;
+                        Microsoft::WRL::ComPtr<ID3D12DeviceConfiguration> deviceConfig;
+                        if (SUCCEEDED(created->deviceFactory->QueryInterface(IID_PPV_ARGS(&deviceConfig))) && deviceConfig) {
+                            reported = deviceConfig->GetDesc().SDKVersion;
+                        }
+                        EdpeLog((L"EDPE D3D12Bridge: D3D12 device created through ID3D12DeviceFactory (requested SDK version " +
+                                 std::to_wstring(sdkVersion) + L", runtime reports " + std::to_wstring(reported) + L")").c_str());
+                    } else {
+                        logBridgeFailure(L"ID3D12DeviceFactory::CreateDevice", dhr);
+                        created->device12.Reset();
+                        created->deviceFactory.Reset();
+                    }
+                } else {
+                    logBridgeFailure(L"ID3D12SDKConfiguration1::CreateDeviceFactory", fhr);
+                }
+            }
+        }
+
+        if (!created->device12) {
+            hr = createDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&created->device12));
+            if (FAILED(hr)) {
+                logBridgeFailure(L"D3D12CreateDevice(FL_12_0)", hr);
+                shutdown();
+                return false;
+            }
+        }
+
+        sharedDevice_ = std::move(created);
+        device12_ = sharedDevice_->device12;
+        usingAgilitySdk_ = sharedDevice_->usingAgilitySdk;
+
+        std::lock_guard<std::mutex> lock(sharedDeviceRegistryMutex());
+        auto& reg = sharedDeviceRegistry();
+        reg.erase(std::remove_if(reg.begin(), reg.end(),
+                                 [](const std::weak_ptr<SharedD3D12Device>& wp) { return wp.expired(); }),
+                  reg.end());
+        reg.push_back(sharedDevice_);
     }
 
     D3D12_COMMAND_QUEUE_DESC qDesc{};
@@ -291,6 +400,11 @@ void D3D11D3D12Bridge::shutdown() {
     d11ToD12Fence12_.Reset();
     d12ToD11Fence11_.Reset();
     d12ToD11Fence12_.Reset();
+    for (auto& slotWaits : slotExternalWaits_) {
+        for (auto& ext : slotWaits) {
+            ext = {};
+        }
+    }
     cmdList_.Reset();
     for (auto& alloc : allocators_) {
         alloc.Reset();
@@ -299,11 +413,7 @@ void D3D11D3D12Bridge::shutdown() {
     overrideQueue_.Reset();
     queue_.Reset();
     device12_.Reset();
-    deviceFactory_.Reset();
-    // ID3D12SDKConfiguration1::FreeUnusedSDKs() is deliberately not called here, so D3D12Core.dll stays loaded for
-    // the process lifetime. Tried and rejected: after the call, the next initialize() in the same process still gets
-    // a device factory from CreateDeviceFactory, but ID3D12DeviceFactory::CreateDevice then crashes inside d3d12.dll.
-    // The bridge is re-initialized in normal use (resolution or backend changes).
+    sharedDevice_.reset();
     usingAgilitySdk_ = false;
     device11_5_.Reset();
     device11_ = nullptr;
@@ -445,6 +555,15 @@ ID3D12GraphicsCommandList* D3D11D3D12Bridge::beginCommandList(uint32_t& outSlot,
         }
     }
 
+    if (auto* q = activeQueue()) {
+        for (auto& ext : slotExternalWaits_[outSlot]) {
+            if (ext.fence && ext.value > 0 && ext.fence->GetCompletedValue() < ext.value) {
+                q->Wait(ext.fence.Get(), ext.value);
+            }
+            ext = {};
+        }
+    }
+
     if (FAILED(allocators_[outSlot]->Reset())) return nullptr;
     if (FAILED(cmdList_->Reset(allocators_[outSlot].Get(), nullptr))) return nullptr;
     return cmdList_.Get();
@@ -495,11 +614,60 @@ bool D3D11D3D12Bridge::waitOnD3D11(ID3D11DeviceContext4* ctx4, uint64_t d12DoneF
     return SUCCEEDED(ctx4->Wait(d12ToD11Fence11_.Get(), d12DoneFence));
 }
 
-bool D3D11D3D12Bridge::waitSlotOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot) const {
+void D3D11D3D12Bridge::recordSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) {
+    if (!initialized_ || !fence || value == 0 || slot >= kAllocatorCount) return;
+    if (fence->GetCompletedValue() >= value) return;
+
+    auto& slotWaits = slotExternalWaits_[slot];
+    for (auto& ext : slotWaits) {
+        if (ext.fence.Get() == fence) {
+            ext.value = (std::max)(ext.value, value);
+            return;
+        }
+    }
+    for (auto& ext : slotWaits) {
+        if (!ext.fence || ext.fence->GetCompletedValue() >= ext.value) {
+            ext.fence = fence;
+            ext.value = value;
+            return;
+        }
+    }
+    if (auto* q = activeQueue()) {
+        q->Wait(slotWaits[0].fence.Get(), slotWaits[0].value);
+    }
+    slotWaits[0].fence = fence;
+    slotWaits[0].value = value;
+}
+
+bool D3D11D3D12Bridge::waitSlotExternalWaitsOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot) {
+    if (!initialized_ || slot >= kAllocatorCount) return false;
+    auto* q = activeQueue();
+    bool needSync = false;
+    for (auto& ext : slotExternalWaits_[slot]) {
+        if (ext.fence && ext.value > 0) {
+            if (ext.fence->GetCompletedValue() < ext.value && q) {
+                q->Wait(ext.fence.Get(), ext.value);
+                needSync = true;
+            }
+        }
+        ext = {};
+    }
+    if (needSync && ctx4) {
+        const uint64_t syncVal = signalD3D12Queue();
+        if (syncVal != 0) {
+            return waitOnD3D11(ctx4, syncVal);
+        }
+    }
+    return true;
+}
+
+bool D3D11D3D12Bridge::waitSlotOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot) {
     if (!initialized_ || !ctx4 || slot >= kAllocatorCount) return false;
     const uint64_t fenceVal = allocatorFence_[slot];
-    if (fenceVal == 0) return true;
-    return waitOnD3D11(ctx4, fenceVal);
+    if (fenceVal != 0 && !waitOnD3D11(ctx4, fenceVal)) {
+        return false;
+    }
+    return waitSlotExternalWaitsOnD3D11(ctx4, slot);
 }
 
 void D3D11D3D12Bridge::waitGpuIdle() {
@@ -508,6 +676,14 @@ void D3D11D3D12Bridge::waitGpuIdle() {
     // A removed device never completes the fence, so there is no work left to wait for. Skipping the wait keeps
     // teardown after a device loss from stalling for the full timeout below on every call.
     if (device12_ && FAILED(device12_->GetDeviceRemovedReason())) return;
+    for (auto& slotWaits : slotExternalWaits_) {
+        for (auto& ext : slotWaits) {
+            if (ext.fence && ext.value > 0 && ext.fence->GetCompletedValue() < ext.value) {
+                q->Wait(ext.fence.Get(), ext.value);
+            }
+            ext = {};
+        }
+    }
     const uint64_t target = ++d12ToD11Value_;
     if (SUCCEEDED(q->Signal(d12ToD11Fence12_.Get(), target)) &&
         d12ToD11Fence12_->GetCompletedValue() < target) {

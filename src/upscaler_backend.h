@@ -15,9 +15,11 @@
 #include <wrl/client.h>
 
 struct ID3D11DeviceContext4;
+struct ID3D12Fence;
 
 namespace edpe {
 
+struct BridgeFrameOutputs;
 struct MotionPassExternalOutputs;
 
 // Diagnostics collected for each evaluation cycle (AGENTS.md diagnostics requirement).
@@ -72,6 +74,8 @@ public:
         MotionPassExternalOutputs* /*out*/) {
         return false;
     }
+    virtual bool getLatestBridgeFrameOutputs(BridgeFrameOutputs* /*out*/) const { return false; }
+    virtual void recordBridgeSlotExternalFence(uint32_t /*slot*/, ID3D12Fence* /*fence*/, uint64_t /*value*/) {}
 };
 
 // Null / Bypass backend: performs original game output without temporal reconstruction.
@@ -196,6 +200,8 @@ public:
         uint32_t renderWidth,
         uint32_t renderHeight,
         MotionPassExternalOutputs* out) override;
+    bool getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const override;
+    void recordBridgeSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) override;
 
 private:
     bool tryInitFsr4();
@@ -384,6 +390,12 @@ public:
         MotionPassExternalOutputs* out) override {
         return engine_.acquireSharedMotionDepthSlot(ctx4, renderWidth, renderHeight, out);
     }
+    bool getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const override {
+        return engine_.getLatestBridgeFrameOutputs(out);
+    }
+    void recordBridgeSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) override {
+        engine_.recordSlotExternalFence(slot, fence, value);
+    }
 
 private:
     IntelXessEngine engine_;
@@ -499,6 +511,8 @@ public:
         uint32_t renderWidth,
         uint32_t renderHeight,
         MotionPassExternalOutputs* out);
+    bool getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const;
+    void recordBridgeSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value);
 
     void requestReset() { pendingReset_ = true; }
 

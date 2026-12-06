@@ -6,9 +6,11 @@
 #include <memory>
 
 struct ID3D11DeviceContext4;
+struct ID3D12Fence;
 
 namespace edpe {
 
+struct BridgeFrameOutputs;
 struct MotionPassExternalOutputs;
 
 // Intel XeSS Super Resolution & Native AA engine using dynamically loaded libxess.dll
@@ -51,6 +53,8 @@ public:
                                       uint32_t renderW,
                                       uint32_t renderH,
                                       MotionPassExternalOutputs* out);
+    bool getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const;
+    void recordSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value);
 
 private:
     struct Impl;

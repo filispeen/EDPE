@@ -6,9 +6,11 @@
 #include <memory>
 
 struct ID3D11DeviceContext4;
+struct ID3D12Fence;
 
 namespace edpe {
 
+struct BridgeFrameOutputs;
 struct MotionPassExternalOutputs;
 
 // FSR 4 (ML upscaler) engine using the official signed FidelityFX DX12 DLLs through the D3D11/D3D12
@@ -62,6 +64,8 @@ public:
                                       uint32_t renderW,
                                       uint32_t renderH,
                                       MotionPassExternalOutputs* out);
+    bool getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const;
+    void recordSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value);
 
 private:
     struct Impl;

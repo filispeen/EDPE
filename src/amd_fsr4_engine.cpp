@@ -609,6 +609,8 @@ struct Fsr4Engine::Impl {
         Microsoft::WRL::ComPtr<ID3D11DeviceContext4> ctx4;
         if (!prepareFrame(context, in, dest, depthSrv, directDepthCopy, ctx4)) return false;
 
+        bridge.waitSlotExternalWaitsOnD3D11(ctx4.Get(), bridge.nextAllocatorSlot());
+
         uint32_t slotIndex = 0;
         ID3D12GraphicsCommandList* cl = bridge.beginCommandList(slotIndex);
         if (!cl) { setError(L"bridge command list unavailable"); return false; }
@@ -654,13 +656,7 @@ bool Fsr4Engine::initialize(ID3D11Device* device) {
     if (!impl_->loadDlls()) return false;
 
     // Use the side-loaded Agility SDK runtime if D3D12\D3D12Core.dll is staged next to the proxy.
-    std::wstring agilityDir;
-    const auto dir = moduleDirectory() / L"D3D12";
-    std::error_code ec;
-    if (std::filesystem::exists(dir / L"D3D12Core.dll", ec)) {
-        agilityDir = dir.wstring();
-        if (agilityDir.back() != L'\\') agilityDir += L'\\';
-    }
+    const std::wstring agilityDir = D3D11D3D12Bridge::stagedAgilitySdkDir();
     if (!impl_->bridge.initialize(device, agilityDir.empty() ? nullptr : agilityDir.c_str())) {
         impl_->setError(L"D3D11/D3D12 bridge initialization failed");
         return false;
@@ -760,6 +756,31 @@ bool Fsr4Engine::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
     return true;
 }
 
+bool Fsr4Engine::getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const {
+    if (!out || !impl_ || !impl_->ready ||
+        impl_->lastOutputSlot >= D3D11D3D12Bridge::kAllocatorCount) {
+        return false;
+    }
+    ID3D12Device* dev12 = impl_->bridge.d3d12Device();
+    const Fsr4Slot& slot = impl_->slots[impl_->lastOutputSlot];
+    if (!dev12 || !slot.output.isValid()) return false;
+    out->d3d12Device = dev12;
+    out->slot = impl_->lastOutputSlot;
+    out->motionD3D11 = slot.motion.d3d11.Get();
+    out->motionD3D12 = slot.motion.d3d12.Get();
+    out->depthD3D11 = slot.depth.d3d11.Get();
+    out->depthD3D12 = slot.depth.d3d12.Get();
+    out->outputD3D11 = slot.output.d3d11.Get();
+    out->outputD3D12 = slot.output.d3d12.Get();
+    return true;
+}
+
+void Fsr4Engine::recordSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) {
+    if (impl_) {
+        impl_->bridge.recordSlotExternalFence(slot, fence, value);
+    }
+}
+
 #else // FSR 4 support not compiled in: inert stub so callers need no #if.
 
 struct Fsr4Engine::Impl {
@@ -781,6 +802,8 @@ bool Fsr4Engine::wasLastEvalZeroCopy() const { return false; }
 ID3D11Texture2D* Fsr4Engine::latestOutputTexture() const { return nullptr; }
 ID3D11ShaderResourceView* Fsr4Engine::latestOutputSrv() const { return nullptr; }
 bool Fsr4Engine::acquireSharedMotionDepthSlot(ID3D11DeviceContext4*, uint32_t, uint32_t, MotionPassExternalOutputs*) { return false; }
+bool Fsr4Engine::getLatestBridgeFrameOutputs(BridgeFrameOutputs*) const { return false; }
+void Fsr4Engine::recordSlotExternalFence(uint32_t, ID3D12Fence*, uint64_t) {}
 
 #endif
 

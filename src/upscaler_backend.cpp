@@ -1,5 +1,6 @@
 #include "upscaler_backend.h"
 #include "context_census.h"
+#include "d3d12_bridge.h"
 #include "log.h"
 #include "ngx_context.h"
 #include "temporal_math.h"
@@ -746,6 +747,17 @@ bool AmdUpscalerBackend::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4
     MotionPassExternalOutputs* out) {
     if (!impl_ || !impl_->fsr4 || !isFsr4Running()) return false;
     return impl_->fsr4->acquireSharedMotionDepthSlot(ctx4, renderWidth, renderHeight, out);
+}
+
+bool AmdUpscalerBackend::getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const {
+    if (!impl_ || !impl_->fsr4 || !isFsr4Running()) return false;
+    return impl_->fsr4->getLatestBridgeFrameOutputs(out);
+}
+
+void AmdUpscalerBackend::recordBridgeSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) {
+    if (impl_ && impl_->fsr4) {
+        impl_->fsr4->recordSlotExternalFence(slot, fence, value);
+    }
 }
 
 const wchar_t* AmdUpscalerBackend::fsr4LastError() const {
@@ -1890,6 +1902,19 @@ bool UpscalerManager::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
     if (!ctx4 || !out || !isReconstructionActive()) return false;
     auto* backend = getBackendInstance(currentBackendType_);
     return backend ? backend->acquireSharedMotionDepthSlot(ctx4, renderWidth, renderHeight, out) : false;
+}
+
+bool UpscalerManager::getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const {
+    if (!out || !isReconstructionActive()) return false;
+    const auto* backend = getBackendInstance(currentBackendType_);
+    return backend ? backend->getLatestBridgeFrameOutputs(out) : false;
+}
+
+void UpscalerManager::recordBridgeSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) {
+    if (!isReconstructionActive()) return;
+    if (auto* backend = getBackendInstance(currentBackendType_)) {
+        backend->recordBridgeSlotExternalFence(slot, fence, value);
+    }
 }
 
 } // namespace edpe

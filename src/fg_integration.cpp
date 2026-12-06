@@ -6,6 +6,7 @@
 #include "motion_pass.h"
 #include "nvidia_sl_fg_backend.h"
 #include "renderdoc_support.h"
+#include "upscaler_backend.h"
 
 #include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
@@ -997,6 +998,15 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     in.isPauseOrMenu = !canGenerateThisFrame;
 
     const uint32_t slot = presenter_.nextSharedSlot();
+    BridgeFrameOutputs upscalerOut{};
+    const bool hasUpscalerBridge =
+        canGenerateThisFrame && UpscalerManager::instance().getLatestBridgeFrameOutputs(&upscalerOut);
+    const bool sameD3D12Device =
+        hasUpscalerBridge &&
+        upscalerOut.d3d12Device != nullptr &&
+        upscalerOut.d3d12Device == presenter_.bridge().d3d12Device();
+    bool borrowedUpscalerSlot = false;
+
     if (canGenerateThisFrame) {
         // Ensure D3D12 (PrepareV2 + FG Present) from the previous use of this ring slot
         // has finished reading shared bridge textures before D3D11 overwrites them.
@@ -1009,8 +1019,14 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
             snap.motionVectorsTex->GetDesc(&mvDesc);
             if (mvDesc.Width == renderW && mvDesc.Height == renderH &&
                 mvDesc.Format == DXGI_FORMAT_R16G16_FLOAT) {
-                ctx11->CopyResource(sharedMvec_[slot].d3d11.Get(), snap.motionVectorsTex);
-                in.motionVectors = sharedMvec_[slot].d3d12.Get();
+                if (sameD3D12Device && snap.motionVectorsTex == upscalerOut.motionD3D11 &&
+                    upscalerOut.motionD3D12) {
+                    in.motionVectors = upscalerOut.motionD3D12;
+                    borrowedUpscalerSlot = true;
+                } else {
+                    ctx11->CopyResource(sharedMvec_[slot].d3d11.Get(), snap.motionVectorsTex);
+                    in.motionVectors = sharedMvec_[slot].d3d12.Get();
+                }
             }
         }
         bool depthCopied = false;
@@ -1022,13 +1038,19 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
             snap.depthTex->GetDesc(&dDesc);
             if (dDesc.Width == renderW && dDesc.Height == renderH &&
                 dDesc.MipLevels == 1 && dDesc.ArraySize == 1 &&
-                dDesc.SampleDesc.Count == 1 &&
-                (dDesc.Format == DXGI_FORMAT_R32_FLOAT ||
-                 dDesc.Format == DXGI_FORMAT_R32_TYPELESS ||
-                 dDesc.Format == DXGI_FORMAT_D32_FLOAT)) {
-                ctx11->CopyResource(sharedDepth_[slot].d3d11.Get(), snap.depthTex);
-                in.depth = sharedDepth_[slot].d3d12.Get();
-                depthCopied = true;
+                dDesc.SampleDesc.Count == 1) {
+                if (sameD3D12Device && snap.depthTex == upscalerOut.depthD3D11 &&
+                    upscalerOut.depthD3D12 && dDesc.Format == DXGI_FORMAT_R32_FLOAT) {
+                    in.depth = upscalerOut.depthD3D12;
+                    depthCopied = true;
+                    borrowedUpscalerSlot = true;
+                } else if (dDesc.Format == DXGI_FORMAT_R32_FLOAT ||
+                           dDesc.Format == DXGI_FORMAT_R32_TYPELESS ||
+                           dDesc.Format == DXGI_FORMAT_D32_FLOAT) {
+                    ctx11->CopyResource(sharedDepth_[slot].d3d11.Get(), snap.depthTex);
+                    in.depth = sharedDepth_[slot].d3d12.Get();
+                    depthCopied = true;
+                }
             }
         }
         if (!depthCopied && extractDepthToShared(ctx11.Get(), snap.depthSrv, renderW, renderH, slot)) {
@@ -1039,8 +1061,21 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
             snap.hudlessColorTex->GetDesc(&hlDesc);
             if (hlDesc.Width == bbDesc.Width && hlDesc.Height == bbDesc.Height &&
                 areCopyCompatible(hlDesc.Format, cleanFormat)) {
-                ctx11->CopyResource(sharedHudless_[slot].d3d11.Get(), snap.hudlessColorTex);
-                in.hudlessColor = sharedHudless_[slot].d3d12.Get();
+                if (sameD3D12Device && snap.hudlessColorTex == upscalerOut.outputD3D11 &&
+                    upscalerOut.outputD3D12 && hlDesc.Format == cleanFormat) {
+                    in.hudlessColor = upscalerOut.outputD3D12;
+                    borrowedUpscalerSlot = true;
+                } else {
+                    ctx11->CopyResource(sharedHudless_[slot].d3d11.Get(), snap.hudlessColorTex);
+                    in.hudlessColor = sharedHudless_[slot].d3d12.Get();
+                }
+            }
+        }
+        if (borrowedUpscalerSlot) {
+            static bool s_loggedD3D12Handoff = false;
+            if (!s_loggedD3D12Handoff) {
+                s_loggedD3D12Handoff = true;
+                EdpeLog(L"EDPE FgRuntime: zero-copy D3D12 handoff active on shared ID3D12Device");
             }
         }
         // When hudlessColor is available, let both AMD FSR FG and NVIDIA DLSS-G derive
@@ -1096,6 +1131,19 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     const bool presentedOk = presenter_.presentFromD3D11Texture(
         ctx4.Get(), gameBackbuffer.Get(), syncInterval, flags, &presentHr, &copyMs, canGenerateThisFrame, &prepareMs);
     presenter_.setPrePresentCallback(nullptr, nullptr);
+
+    if (borrowedUpscalerSlot) {
+        auto& um = UpscalerManager::instance();
+        if (const uint64_t doneFence = presenter_.lastPresentDoneFence(); doneFence != 0) {
+            um.recordBridgeSlotExternalFence(
+                upscalerOut.slot, presenter_.bridge().d12ToD11Fence12(), doneFence);
+        }
+        ID3D12Fence* extFence = nullptr;
+        uint64_t extVal = 0;
+        if (presenter_.lastPresentedExternalFence(&extFence, &extVal)) {
+            um.recordBridgeSlotExternalFence(upscalerOut.slot, extFence, extVal);
+        }
+    }
 
     const bool isNv = (manager_.selectedBackend() == FrameGenerationBackend::NvidiaDlssG);
     nvidiaFgActive_.store(presentedOk && isNv, std::memory_order_relaxed);

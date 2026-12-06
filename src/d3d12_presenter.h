@@ -158,6 +158,16 @@ public:
     // the most recently presented ring slot, so the Direct queue waits only when that slot wraps.
     void recordCurrentSlotExternalFence(ID3D12Fence* fence, uint64_t value);
 
+    uint64_t lastPresentDoneFence() const { return lastPresentDoneFence_; }
+    bool lastPresentedExternalFence(ID3D12Fence** outFence, uint64_t* outValue) const {
+        if (lastPresentedSlot_ >= D3D11D3D12Bridge::kAllocatorCount) return false;
+        const auto& ext = slotExternalFence_[lastPresentedSlot_];
+        if (!ext.fence || ext.value == 0) return false;
+        if (outFence) *outFence = ext.fence.Get();
+        if (outValue) *outValue = ext.value;
+        return true;
+    }
+
     void setTelemetryTimingEnabled(bool enabled) {
         telemetryTimingEnabled_.store(enabled, std::memory_order_relaxed);
     }

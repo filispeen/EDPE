@@ -103,8 +103,11 @@ bool D3D12ProxyPresenter::initialize(ID3D11Device* d3d11Device,
         return false;
     }
 
-    if (!reuseBridge && !bridge_.initialize(d3d11Device)) {
-        return false;
+    if (!reuseBridge) {
+        const std::wstring agilityDir = D3D11D3D12Bridge::stagedAgilitySdkDir();
+        if (!bridge_.initialize(d3d11Device, agilityDir.empty() ? nullptr : agilityDir.c_str())) {
+            return false;
+        }
     }
 
     // Resolve system DXGI directly (System32 on Windows, DXVK/vkd3d-proton under Wine)
