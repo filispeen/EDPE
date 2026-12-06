@@ -12,6 +12,7 @@
 #ifdef _WIN32
 #include <d3d11_1.h>
 #include <wrl/client.h>
+#include <mutex>
 #endif
 
 namespace edpe {
@@ -167,6 +168,16 @@ struct WeaponCaptureShadowHint {
     uint32_t stencilRef = 0u;
 };
 
+struct ShipPoolEntry {
+    float pos[3]{0.0f, 0.0f, 0.0f};
+    float dynRadius = 0.0f;
+};
+
+struct TrackedShipSphere {
+    float pos[3]{0.0f, 0.0f, 0.0f};
+    float radius = 0.0f;
+};
+
 #ifdef _WIN32
 // Pure D3D11 Stream-Output first-person weapon motion & canonical depth tracker.
 // Captures post-VS clip positions for stencil-0x10 depth-writing draws into a bounded
@@ -247,6 +258,37 @@ public:
         vsCacheEpoch_.fetch_add(1u, std::memory_order_release);
     }
 
+    // Tracks active ship bounding spheres + bounced vb0/t33 snapshots for attaching
+    // ship child draws (cockpit, dorsal fins, headlights, thrusters, landing gear).
+    void setCurrentFrame(uint64_t frame) noexcept {
+        curFrame_.store(frame, std::memory_order_relaxed);
+    }
+    bool isShipPoolBounceWanted(uint64_t curFrame) const noexcept {
+        const uint64_t last = lastShipSeedFrame_.load(std::memory_order_acquire);
+        return last != 0u && curFrame <= last + 120ull;
+    }
+    ID3D11Resource* observedVb0Resource() const noexcept {
+        return observedVb0Res_.load(std::memory_order_acquire);
+    }
+    uint32_t observedVb0ByteWidth() const noexcept {
+        return observedVb0Bytes_.load(std::memory_order_acquire);
+    }
+    void invalidateObservedVb0(ID3D11Resource* resource) noexcept {
+        if (!resource) return;
+        ID3D11Resource* expectedVb0 = resource;
+        if (observedVb0Res_.compare_exchange_strong(expectedVb0, nullptr, std::memory_order_acq_rel)) {
+            observedVb0Bytes_.store(0u, std::memory_order_release);
+        }
+        ID3D11Resource* expectedT33 = resource;
+        observedT33Res_.compare_exchange_strong(expectedT33, nullptr, std::memory_order_acq_rel);
+    }
+    void* onVb0MapDiscard(ID3D11Resource* resource, ID3D11DeviceContext* context,
+                          void* realPtr, uint32_t byteWidth);
+    bool flushVb0BeforeUnmap(ID3D11Resource* resource, ID3D11DeviceContext* context);
+    void extractVb0AfterUnmap();
+    void updateVb0Snapshot(const void* data, size_t byteWidth);
+    void updateT33Snapshot(const uint8_t* data, size_t byteWidth, ID3D11Resource* res = nullptr);
+
     // Rasterize all matched current/previous draws into WeaponMotion (R16G16B16A16_FLOAT).
     bool resolve(ID3D11DeviceContext* context,
                  float jitterNowX, float jitterNowY,
@@ -286,6 +328,8 @@ private:
     static constexpr size_t kVsFrameCacheSize = 256u;
     static constexpr size_t kStateCacheSize = 64u;
     static constexpr size_t kMaxTrackedShipInstances = 32u;
+    static constexpr size_t kMaxTrackedShipSpheres = 16u;
+    static constexpr uint32_t kMaxVb0BounceBytes = 4u * 1024u * 1024u;
     struct MatchedPair {
         uint32_t curOffset;
         uint32_t prevOffset;
@@ -320,12 +364,36 @@ private:
     VsMotionClass classifyVsCached(ID3D11VertexShader* vs, uint64_t vsHash);
     void recordTrackedShipInstance(uint32_t startInstance) noexcept;
     bool isTrackedShipInstance(uint32_t startInstance) const noexcept;
+    void observeShipSeedBuffers(ID3D11DeviceContext* context, uint32_t startInstance, uint32_t instanceCount);
+    void recordTrackedShipSphereLocked(const float pos[3], float radius) noexcept;
+    bool isTrackedShipAttachmentDraw(uint32_t startInstance, uint32_t instanceCount) const;
     ID3D11GeometryShader* getOrCreateStreamOutGs(ID3D11VertexShader* vs, uint64_t vsHash);
     VsFrameCacheEntry vsFrameCache_[kVsFrameCacheSize]{};
     DsFrameCacheEntry dsFrameCache_[kStateCacheSize]{};
     BsFrameCacheEntry bsFrameCache_[kStateCacheSize]{};
     uint32_t trackedShipInstances_[2][kMaxTrackedShipInstances]{};
     uint32_t trackedShipInstanceCount_[2]{};
+    TrackedShipSphere trackedShipSpheres_[2][kMaxTrackedShipSpheres]{};
+    uint32_t trackedShipSphereCount_[2]{};
+    struct Vb0BounceLease {
+        ID3D11Resource* resource = nullptr;
+        ID3D11DeviceContext* context = nullptr;
+        void* realPtr = nullptr;
+        uint32_t byteWidth = 0u;
+        bool active = false;
+        bool flushed = false;
+        std::vector<uint8_t> ramBuffer;
+    };
+    mutable std::mutex shipPoolMutex_;
+    std::atomic<uint64_t> curFrame_{0u};
+    std::atomic<uint64_t> lastShipSeedFrame_{0u};
+    std::atomic<ID3D11Resource*> observedVb0Res_{nullptr};
+    std::atomic<uint32_t> observedVb0Bytes_{0u};
+    std::atomic<ID3D11Resource*> observedT33Res_{nullptr};
+    std::atomic<bool> vb0LeaseActive_{false};
+    Vb0BounceLease vb0Lease_{};
+    std::vector<uint32_t> vb0T33Indices_;
+    std::vector<ShipPoolEntry> t33Snapshot_;
     std::atomic<uint64_t> vsCacheEpoch_{1u};
     uint64_t seenVsCacheEpoch_ = 0u;
     std::unordered_map<uint64_t, VsMotionClass> vsClassCache_;

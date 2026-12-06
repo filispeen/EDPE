@@ -652,7 +652,11 @@ public:
                           uint64_t* outLeaseToken);
 
     // Called from observedUnmap AFTER forwarding to real Unmap when flushBeforeUnmap returned true.
-    void extractAfterUnmap(uint64_t leaseToken, uint64_t frame);
+    void extractAfterUnmap(uint64_t leaseToken, uint64_t frame,
+                           bool extractStationPoses = true,
+                           void (*onRawSnapshot)(void* user, ID3D11Resource* res,
+                                                 const uint8_t* data, size_t bytes) = nullptr,
+                           void* user = nullptr);
 
     // Solves rotating station rigid motion for the current frame and uploads to GPU SRV.
     // Always promotes current snapshot -> previous snapshot for the next frame.

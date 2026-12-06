@@ -216,6 +216,107 @@ int testShipSeedAndInstancePropagation(ID3D11Device* device, ID3D11DeviceContext
         tracker.matchedDrawCount() != 1u || tracker.matchedNpcDrawCount() != 0u) {
         return 226;
     }
+
+    // Frames 5-6 (on foot): Ship child attachments across separate startInstance blocks and
+    // instancing (cockpit 1 inst, 4x RCS thrusters 4 inst) are matched via bounced vb0 + t33
+    // dynamic bounding radii inside ShipSeed bounding spheres, while landing pad directly
+    // underneath (dynRadius == 0), static radar, and distant small props are rejected.
+    {
+        std::vector<std::uint8_t> vb0Data(16000u * 8u, 0u);
+        std::vector<std::uint8_t> t33Data(5000u * 336u, 0u);
+        auto writeVb0 = [&](std::uint32_t slot, std::uint32_t t33Idx) {
+            std::memcpy(vb0Data.data() + static_cast<std::size_t>(slot) * 8u, &t33Idx, sizeof(t33Idx));
+        };
+        auto writeT33 = [&](std::uint32_t t33Idx, float x, float y, float z, float dynRad) {
+            std::uint8_t* rec = t33Data.data() + static_cast<std::size_t>(t33Idx) * 336u;
+            const float pos[3] = {x, y, z};
+            std::memcpy(rec + 16u, pos, sizeof(pos));
+            std::memcpy(rec + 288u, &dynRad, sizeof(dynRad));
+        };
+        // Hull ShipSeed (startInstance=14534 -> t33[4560])
+        writeVb0(14534u, 4560u);
+        writeT33(4560u, -320.69f, 285.43f, 392.48f, 26.97f);
+        // Cockpit interior (startInstance=10351 -> t33[931], 1 inst)
+        writeVb0(10351u, 931u);
+        writeT33(931u, -319.01f, 286.01f, 391.27f, 4.37f);
+        // 4x RCS thrusters (startInstance=10294..10297 -> t33[834..837], 4 inst)
+        for (std::uint32_t k = 0; k < 4u; ++k) {
+            writeVb0(10294u + k, 834u + k);
+            writeT33(834u + k, -310.77f + static_cast<float>(k) * 0.5f, 305.67f, 397.92f, 0.41f);
+        }
+        // Static landing pad ONLY 4.6 m below ship center (dynRadius == 0 -> REJECT)
+        writeVb0(11163u, 1806u);
+        writeT33(1806u, -320.55f, 287.77f, 388.43f, 0.0f);
+        // Static distant radar (dynRadius == 0 -> REJECT)
+        writeVb0(11879u, 2667u);
+        writeT33(2667u, -178.72f, 365.05f, 355.81f, 0.0f);
+        // Distant dynamic small prop ~98 m away (outside ship sphere -> REJECT)
+        writeVb0(10500u, 506u);
+        writeT33(506u, -236.59f, 320.42f, 347.52f, 0.08f);
+
+        // Verify onVb0MapDiscard -> flushVb0BeforeUnmap -> extractVb0AfterUnmap round-trip
+        std::vector<std::uint8_t> vb0RealDest(vb0Data.size(), 0xAAu);
+        D3D11_BUFFER_DESC dynVbDesc{};
+        dynVbDesc.ByteWidth = static_cast<UINT>(vb0Data.size());
+        dynVbDesc.Usage = D3D11_USAGE_DYNAMIC;
+        dynVbDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        dynVbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        ComPtr<ID3D11Buffer> vb0DummyRes;
+        if (FAILED(device->CreateBuffer(&dynVbDesc, nullptr, &vb0DummyRes))) return 243;
+        void* bouncedPtr = tracker.onVb0MapDiscard(
+            vb0DummyRes.Get(), context, vb0RealDest.data(), static_cast<UINT>(vb0Data.size()));
+        if (!bouncedPtr || bouncedPtr == vb0RealDest.data()) return 244;
+        std::memcpy(bouncedPtr, vb0Data.data(), vb0Data.size());
+        if (!tracker.flushVb0BeforeUnmap(vb0DummyRes.Get(), context)) return 245;
+        if (std::memcmp(vb0RealDest.data(), vb0Data.data(), vb0Data.size()) != 0) return 246;
+        tracker.extractVb0AfterUnmap();
+        tracker.updateT33Snapshot(t33Data.data(), t33Data.size());
+
+        // Frame 5: ShipSeed first, then cockpit, 4x thrusters, landing pad, radar, distant prop.
+        tracker.setCurrentFrame(5u);
+        tracker.beginFrame(context, 4, 4, 0.025f, 0.0675f);
+        setupDraw(vsSeed.Get(), 0x05u);
+        if (!tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 1u, 0u, 0, 14534u, invokeInst, true, dsv.Get())) {
+            return 247;
+        }
+        setupDraw(vsExcl.Get(), 0x05u);
+        if (!tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 1u, 0u, 0, 10351u, invokeInst, true, dsv.Get())) {
+            return 248;
+        }
+        if (!tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 4u, 0u, 0, 10294u, invokeInst, true, dsv.Get())) {
+            return 249;
+        }
+        if (tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 1u, 0u, 0, 11163u, invokeInst, true, dsv.Get()) ||
+            tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 1u, 0u, 0, 11879u, invokeInst, true, dsv.Get()) ||
+            tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 1u, 0u, 0, 10500u, invokeInst, true, dsv.Get())) {
+            return 250;
+        }
+        if (tracker.capturedDrawCount() != 3u) return 251;
+
+        // Frame 6: Cockpit & 4x thrusters drawn BEFORE ShipSeed still match via prev-frame sphere.
+        tracker.setCurrentFrame(6u);
+        tracker.beginFrame(context, 4, 4, 0.025f, 0.0675f);
+        setupDraw(vsExcl.Get(), 0x05u);
+        if (!tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 1u, 0u, 0, 10351u, invokeInst, true, dsv.Get()) ||
+            !tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 4u, 0u, 0, 10294u, invokeInst, true, dsv.Get())) {
+            return 252;
+        }
+        if (tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 1u, 0u, 0, 11163u, invokeInst, true, dsv.Get())) {
+            return 253;
+        }
+        setupDraw(vsSeed.Get(), 0x05u);
+        if (!tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 1u, 0u, 0, 14534u, invokeInst, true, dsv.Get())) {
+            return 254;
+        }
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        if (!tracker.resolve(context, 0.0f, 0.0f, 0.0f, 0.0f, false, depthSrv.Get()) ||
+            tracker.matchedNpcDrawCount() != 3u || tracker.matchedDrawCount() != 3u) {
+            return 255;
+        }
+        if (!tracker.isShipPoolBounceWanted(6u) || tracker.isShipPoolBounceWanted(200u)) {
+            return 256;
+        }
+    }
     return 0;
 }
 

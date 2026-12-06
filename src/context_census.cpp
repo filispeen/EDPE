@@ -7244,6 +7244,7 @@ static void beginWeaponMotionFrameIfNeeded(ID3D11DeviceContext* context, unsigne
             h = dd.Height;
         }
         const float nearM = (s_camera_now.depthB > 0.0f) ? s_camera_now.depthB : edpe::kDefaultWorldNearM;
+        s_weapon_motion.setCurrentFrame(cur);
         s_weapon_motion.beginFrame(context, w, h, nearM, nearM);
         s_weapon_motion_on_foot = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
         s_weapon_motion_on_foot_atomic.store(s_weapon_motion_on_foot, std::memory_order_release);
@@ -8235,6 +8236,7 @@ enum class BounceBufferKind : uint8_t {
     SceneCb = 0,
     DotCb = 1,
     InstancePool = 2,
+    ShipVb0 = 3,
 };
 
 inline bool verifyBounceBufferDesc(ID3D11Resource* resource, UINT expectedWidth, BounceBufferKind kind) {
@@ -8256,7 +8258,19 @@ inline bool verifyBounceBufferDesc(ID3D11Resource* resource, UINT expectedWidth,
         return (desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0 &&
                desc.StructureByteStride == edpe::kInstancePoolStrideBytes;
     }
+    if (kind == BounceBufferKind::ShipVb0) {
+        return (desc.BindFlags & D3D11_BIND_VERTEX_BUFFER) != 0;
+    }
     return (desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) != 0;
+}
+
+inline bool isStationMotionPoolWanted(bool motionOrJitterActive) {
+    return s_station_motion_enabled.load(std::memory_order_relaxed) &&
+           motionOrJitterActive &&
+           edpe::cobra_camera::MapFocusPoller::isInShipOrFighterActive() &&
+           !edpe::cobra_camera::MapFocusPoller::isDockedOrLandedActive() &&
+           !edpe::cobra_camera::MapFocusPoller::isOnFootActive() &&
+           !edpe::cobra_camera::MapFocusPoller::isSupercruiseActive();
 }
 
 inline void clearRejectedResourceCache() {
@@ -8483,24 +8497,35 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
     ID3D11Resource* target = scene_map_target.load(std::memory_order_acquire);
     bool is_scene_cb = (resource == target);
     const bool jitterActive = ContextCensusIsJitterActive();
-    const bool stationMotionWanted =
-        s_station_motion_enabled.load(std::memory_order_relaxed) &&
-        (jitterActive || edpe::FgRuntime::instance().isMotionNeeded()) &&
-        edpe::cobra_camera::MapFocusPoller::isInShipOrFighterActive() &&
-        !edpe::cobra_camera::MapFocusPoller::isDockedOrLandedActive() &&
-        !edpe::cobra_camera::MapFocusPoller::isOnFootActive() &&
-        !edpe::cobra_camera::MapFocusPoller::isSupercruiseActive();
-    if (!is_scene_cb && !jitterActive && !stationMotionWanted && target != nullptr &&
+    const bool motionOrJitter = (jitterActive || edpe::FgRuntime::instance().isMotionNeeded());
+    const bool stationMotionWanted = isStationMotionPoolWanted(motionOrJitter);
+    const auto mapFrame = last_present_frame.load(std::memory_order_relaxed);
+    const bool shipPoolWanted = motionOrJitter && s_weapon_motion.isShipPoolBounceWanted(mapFrame);
+    const bool instancePoolWanted = stationMotionWanted || shipPoolWanted;
+    const bool is_ship_vb0 = shipPoolWanted && (resource == s_weapon_motion.observedVb0Resource());
+    if (!is_scene_cb && !jitterActive && !instancePoolWanted && !is_ship_vb0 && target != nullptr &&
         !vs_buffer_probe_active.load(std::memory_order_relaxed)) {
         return result;
     }
+    const bool trustCreateHooks = s_create_resource_hooks_active.load(std::memory_order_acquire);
+    if (is_ship_vb0) {
+        if (type == D3D11_MAP_WRITE_DISCARD && subresource == 0 && mapped && mapped->pData) {
+            const UINT vb0Bytes = s_weapon_motion.observedVb0ByteWidth();
+            if (trustCreateHooks || verifyBounceBufferDesc(resource, vb0Bytes, BounceBufferKind::ShipVb0)) {
+                mapped->pData = s_weapon_motion.onVb0MapDiscard(resource, context, mapped->pData, vb0Bytes);
+                return result;
+            }
+            s_weapon_motion.invalidateObservedVb0(resource);
+        } else {
+            return result;
+        }
+    }
     UINT dot_cb_bytes = (is_scene_cb || !jitterActive) ? 0u : getCachedDotCbByteWidth(resource);
-    UINT pool_bytes = (is_scene_cb || dot_cb_bytes > 0 || !stationMotionWanted) ? 0u : getCachedInstancePoolByteWidth(resource);
+    UINT pool_bytes = (is_scene_cb || dot_cb_bytes > 0 || !instancePoolWanted) ? 0u : getCachedInstancePoolByteWidth(resource);
     bool verified_desc = false;
 
     // Guard against COM pointer ABA reuse before trusting a cached buffer size or redirecting mapped->pData.
     // When CreateBuffer/CreateTexture2D hooks invalidate reused pointers on allocation, skip per-Map GetDesc().
-    const bool trustCreateHooks = s_create_resource_hooks_active.load(std::memory_order_acquire);
     if (is_scene_cb) {
         if (trustCreateHooks || verifyBounceBufferDesc(resource, 5376u, BounceBufferKind::SceneCb)) {
             verified_desc = true;
@@ -8569,7 +8594,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
                            desc.ByteWidth >= edpe::kInstancePoolStrideBytes * edpe::kMinInstancePoolRecords &&
                            desc.ByteWidth <= edpe::kInstancePoolStrideBytes * edpe::kMaxInstancePoolRecords) {
                     cacheInstancePoolResource(resource, desc.ByteWidth);
-                    if (stationMotionWanted) {
+                    if (instancePoolWanted) {
                         pool_bytes = desc.ByteWidth;
                         verified_desc = true;
                     }
@@ -8619,7 +8644,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
             trackMappedBuffer(resource, effectivePtr, dot_cb_bytes);
         }
     } else if (verified_desc && pool_bytes > 0 && type == D3D11_MAP_WRITE_DISCARD && subresource == 0 &&
-               mapped && mapped->pData && stationMotionWanted) {
+               mapped && mapped->pData && instancePoolWanted) {
         mapped->pData = s_station_motion.onMapDiscard(resource, context, mapped->pData, pool_bytes);
     }
     return result;
@@ -8631,16 +8656,30 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
     const auto unmap_frame = last_present_frame.load(std::memory_order_relaxed);
     auto forwardUnmap = [&]() {
         uint64_t stationLeaseToken = 0;
+        bool vb0Flushed = false;
         if (resource) {
             s_cb_map_bounce.onUnmap(
                 reinterpret_cast<uintptr_t>(resource),
                 reinterpret_cast<uintptr_t>(context));
             logCbMapBounceEvents();
             s_station_motion.flushBeforeUnmap(resource, context, &stationLeaseToken);
+            vb0Flushed = s_weapon_motion.flushVb0BeforeUnmap(resource, context);
         }
         if (forward) forward(context, resource, subresource);
         if (stationLeaseToken != 0) {
-            s_station_motion.extractAfterUnmap(stationLeaseToken, unmap_frame);
+            const bool motionOrJitterNow =
+                (ContextCensusIsJitterActive() || edpe::FgRuntime::instance().isMotionNeeded());
+            const bool stationWantedNow = isStationMotionPoolWanted(motionOrJitterNow);
+            const bool shipWantedNow = s_weapon_motion.isShipPoolBounceWanted(unmap_frame);
+            s_station_motion.extractAfterUnmap(
+                stationLeaseToken, unmap_frame, stationWantedNow,
+                shipWantedNow ? +[](void* u, ID3D11Resource* res, const uint8_t* d, size_t n) {
+                    static_cast<edpe::WeaponMotionTracker*>(u)->updateT33Snapshot(d, n, res);
+                } : nullptr,
+                &s_weapon_motion);
+        }
+        if (vb0Flushed) {
+            s_weapon_motion.extractVb0AfterUnmap();
         }
     };
     if (!s_in_edpe_present.load(std::memory_order_acquire) &&
@@ -8661,7 +8700,10 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 return;
             }
         }
-        if (resource != target && (isResourceCachedRejected(resource) || getCachedInstancePoolByteWidth(resource) > 0)) {
+        if (resource != target &&
+            (isResourceCachedRejected(resource) ||
+             getCachedInstancePoolByteWidth(resource) > 0 ||
+             resource == s_weapon_motion.observedVb0Resource())) {
             forwardUnmap();
             rearmHudDrawProbeFast(context);
             return;
@@ -10111,6 +10153,9 @@ void STDMETHODCALLTYPE observedUpdateSubresource(ID3D11DeviceContext* context,
         if (pDstResource == s_jittered_cb0_buffer.load(std::memory_order_relaxed) ||
             isCb0DeferredVpBuffer(pDstResource)) {
             clearCb0JitterStateForResource(pDstResource);
+        }
+        if (pDstResource == s_weapon_motion.observedVb0Resource() && pSrcData) {
+            s_weapon_motion.updateVb0Snapshot(pSrcData, s_weapon_motion.observedVb0ByteWidth());
         }
     }
     if (!s_in_edpe_present.load(std::memory_order_acquire) &&
@@ -17882,6 +17927,7 @@ void ContextCensusOnResourceCreated(ID3D11Resource* resource) {
     ID3D11Buffer* expectedTarget = static_cast<ID3D11Buffer*>(resource);
     scene_map_target.compare_exchange_strong(expectedTarget, nullptr, std::memory_order_acq_rel);
     invalidateCachedResource(resource);
+    s_weapon_motion.invalidateObservedVb0(resource);
 }
 
 void ContextCensusSetResourceCreateHooksActive(bool active) {

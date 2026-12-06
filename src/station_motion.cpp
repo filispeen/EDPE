@@ -149,24 +149,32 @@ bool StationMotionTracker::flushBeforeUnmap(ID3D11Resource* resource,
     return false;
 }
 
-void StationMotionTracker::extractAfterUnmap(uint64_t leaseToken, uint64_t frame) {
+void StationMotionTracker::extractAfterUnmap(
+    uint64_t leaseToken, uint64_t frame, bool extractStationPoses,
+    void (*onRawSnapshot)(void* user, ID3D11Resource* res, const uint8_t* data, size_t bytes),
+    void* user) {
     if (leaseToken == 0) return;
 
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& lease : leases_) {
         if (lease.active && lease.token == leaseToken) {
-            scratchPoses_.clear();
-            extractRigidInstancePoses(lease.ramBuffer.data(), lease.byteWidth, scratchPoses_);
+            if (onRawSnapshot && lease.byteWidth > 0 && lease.ramBuffer.size() >= lease.byteWidth) {
+                onRawSnapshot(user, lease.resource, lease.ramBuffer.data(), lease.byteWidth);
+            }
+            if (extractStationPoses) {
+                scratchPoses_.clear();
+                extractRigidInstancePoses(lease.ramBuffer.data(), lease.byteWidth, scratchPoses_);
 
-            // Track the largest active 336-byte pool written this frame; if the pool
-            // pointer switches, reset previous history so two pools never cross-match.
-            if (curSnapshotFrame_ != frame || scratchPoses_.size() >= curPoses_.size()) {
-                if (activePoolRes_ != nullptr && activePoolRes_ != lease.resource) {
-                    prevPoses_.clear();
+                // Track the largest active 336-byte pool written this frame; if the pool
+                // pointer switches, reset previous history so two pools never cross-match.
+                if (curSnapshotFrame_ != frame || scratchPoses_.size() >= curPoses_.size()) {
+                    if (activePoolRes_ != nullptr && activePoolRes_ != lease.resource) {
+                        prevPoses_.clear();
+                    }
+                    activePoolRes_ = lease.resource;
+                    curSnapshotFrame_ = frame;
+                    curPoses_.swap(scratchPoses_);
                 }
-                activePoolRes_ = lease.resource;
-                curSnapshotFrame_ = frame;
-                curPoses_.swap(scratchPoses_);
             }
 
             lease.resource = nullptr;
