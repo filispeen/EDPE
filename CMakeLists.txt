@@ -505,6 +505,12 @@ target_link_libraries(amd_fsr_fg_test PRIVATE EDPE_CORE d3d11 dxgi)
 add_dependencies(amd_fsr_fg_test edpe_runtime_dlls)
 add_test(NAME amd_fsr_fg COMMAND amd_fsr_fg_test)
 
+# AMD FSR FG pure version-negotiation & persistent-failure logic: CPU only, no GPU or SDK needed.
+add_executable(amd_fsr_fg_logic_test tests/amd_fsr_fg_logic_test.cpp)
+target_compile_features(amd_fsr_fg_logic_test PRIVATE cxx_std_20)
+target_include_directories(amd_fsr_fg_logic_test PRIVATE src)
+add_test(NAME amd_fsr_fg_logic COMMAND amd_fsr_fg_logic_test)
+
 # FSR 4 pure logic (failure gate, provider selection, input mapping): CPU only, no GPU or SDK needed.
 add_executable(fsr4_logic_test tests/fsr4_logic_test.cpp)
 target_compile_features(fsr4_logic_test PRIVATE cxx_std_20)
