@@ -16,38 +16,6 @@ namespace edpe {
 
 namespace {
 
-inline constexpr char kUiLayerBlackFloorCsHlsl[] = R"hlsl(
-Texture2D<float4>   tUi         : register(t0);
-Texture2D<float4>   tHdrUi      : register(t1);
-RWTexture2D<float4> uBlackFloor : register(u0);
-
-cbuffer CompositeParams : register(b0) {
-    uint2 outputSize;
-};
-
-[numthreads(1, 1, 1)]
-void cs_black_floor(uint3 id : SV_DispatchThreadID) {
-    int2 maxCoord = max(int2(outputSize) - int2(1, 1), int2(0, 0));
-    int3 corners[4] = {
-        int3(0, 0, 0),
-        int3(maxCoord.x, 0, 0),
-        int3(0, maxCoord.y, 0),
-        int3(maxCoord.x, maxCoord.y, 0)
-    };
-    float3 blackFloor = float3(0.0, 0.0, 0.0);
-    [unroll]
-    for (int ci = 0; ci < 4; ++ci) {
-        float4 hc = tHdrUi.Load(corners[ci]);
-        float4 uc = tUi.Load(corners[ci]);
-        if (hc.a >= 0.999 && all(hc.rgb <= 1e-5) && all(uc.rgb < 0.08)) {
-            blackFloor = uc.rgb;
-            break;
-        }
-    }
-    uBlackFloor[uint2(0, 0)] = float4(blackFloor, 0.0);
-}
-)hlsl";
-
 inline constexpr char kUiLayerCompositeCsHlsl[] = R"hlsl(
 Texture2D<float4>   tWorld      : register(t0); // Апскейлений 3D світ (після DLSS/FSR/TAA)
 Texture2D<float4>   tUi         : register(t1); // Тонемаплений колір UI (LdrLayer.rgb = T(H))
@@ -55,7 +23,6 @@ Texture2D<float4>   tMult       : register(t2); // Шар мультипліка
 Texture2D<float4>   tHdrUi      : register(t3); // Лінійний HDR-шар UI (RGB = емісія, A = Transmittance T = prod(1 - alpha))
 Texture2D<float4>   tVisorLdr   : register(t4); // Тонемаплена сцена + наекранний шолом (для дельта-композиту)
 Texture2D<float4>   tCleanLdr   : register(t5); // Тонемаплена сцена без шолома
-Texture2D<float4>   tBlackFloor : register(t6); // 1x1 рівень чорного UI для кадру
 SamplerState        sLinear     : register(s0);
 RWTexture2D<float4> uOut        : register(u0); // Вихідний буфер
 
@@ -70,8 +37,30 @@ cbuffer CompositeParams : register(b0) {
     float  uiGamma;
     float  bgAttenGamma;
     float  sharpenStrength;
-    float  _pad;
+    uint   skipBlackFloor;
 };
+
+bool checkBlackFloorCorner(int2 coord, inout float3 blackFloor) {
+    int3 cp = int3(coord, 0);
+    float4 hc = tHdrUi.Load(cp);
+    float4 uc = tUi.Load(cp);
+    if (hc.a >= 0.999 && all(hc.rgb <= 1e-5) && all(uc.rgb < 0.08)) {
+        blackFloor = uc.rgb;
+        return true;
+    }
+    return false;
+}
+
+float3 sampleUiBlackFloor() {
+    if (skipBlackFloor != 0) return float3(0.0, 0.0, 0.0);
+    int2 maxCoord = max(int2(outputSize) - int2(1, 1), int2(0, 0));
+    float3 blackFloor = float3(0.0, 0.0, 0.0);
+    if (checkBlackFloorCorner(int2(0, 0), blackFloor)) return blackFloor;
+    if (checkBlackFloorCorner(int2(maxCoord.x, 0), blackFloor)) return blackFloor;
+    if (checkBlackFloorCorner(int2(0, maxCoord.y), blackFloor)) return blackFloor;
+    checkBlackFloorCorner(int2(maxCoord.x, maxCoord.y), blackFloor);
+    return blackFloor;
+}
 
 #ifndef EDPE_NO_LDS
 groupshared float4 gsUiWorld[340];
@@ -170,7 +159,7 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     }
 
     float4 ui = tUi.Load(p);
-    float3 blackFloor = tBlackFloor.Load(int3(0, 0, 0)).rgb;
+    float3 blackFloor = sampleUiBlackFloor();
     float3 uiRaw = max(ui.rgb - blackFloor * transmittance, 0.0);
 
     float effUiBrightness = (uiBrightness > 0.0) ? uiBrightness : 1.0;
@@ -251,7 +240,6 @@ Texture2D<float4> tMult       : register(t2);
 Texture2D<float4> tHdrUi      : register(t3);
 Texture2D<float4> tVisorLdr   : register(t4);
 Texture2D<float4> tCleanLdr   : register(t5);
-Texture2D<float4> tBlackFloor : register(t6);
 SamplerState      sLinear     : register(s0);
 
 cbuffer CompositeParams : register(b0) {
@@ -265,8 +253,30 @@ cbuffer CompositeParams : register(b0) {
     float  uiGamma;
     float  bgAttenGamma;
     float  sharpenStrength;
-    float  _pad;
+    uint   skipBlackFloor;
 };
+
+bool checkBlackFloorCorner(int2 coord, inout float3 blackFloor) {
+    int3 cp = int3(coord, 0);
+    float4 hc = tHdrUi.Load(cp);
+    float4 uc = tUi.Load(cp);
+    if (hc.a >= 0.999 && all(hc.rgb <= 1e-5) && all(uc.rgb < 0.08)) {
+        blackFloor = uc.rgb;
+        return true;
+    }
+    return false;
+}
+
+float3 sampleUiBlackFloor() {
+    if (skipBlackFloor != 0) return float3(0.0, 0.0, 0.0);
+    int2 maxCoord = max(int2(outputSize) - int2(1, 1), int2(0, 0));
+    float3 blackFloor = float3(0.0, 0.0, 0.0);
+    if (checkBlackFloorCorner(int2(0, 0), blackFloor)) return blackFloor;
+    if (checkBlackFloorCorner(int2(maxCoord.x, 0), blackFloor)) return blackFloor;
+    if (checkBlackFloorCorner(int2(0, maxCoord.y), blackFloor)) return blackFloor;
+    checkBlackFloorCorner(int2(maxCoord.x, maxCoord.y), blackFloor);
+    return blackFloor;
+}
 
 struct VSOut {
     float4 pos : SV_Position;
@@ -332,7 +342,7 @@ float4 ps_main(VSOut pin) : SV_Target {
     }
 
     float4 ui = tUi.Load(p);
-    float3 blackFloor = tBlackFloor.Load(int3(0, 0, 0)).rgb;
+    float3 blackFloor = sampleUiBlackFloor();
     float3 uiRaw = max(ui.rgb - blackFloor * transmittance, 0.0);
 
     float effUiBrightness = (uiBrightness > 0.0) ? uiBrightness : 1.0;
@@ -470,7 +480,7 @@ UiLayer& UiLayer::instance() {
 
 bool UiLayer::initialize(ID3D11Device* device) {
     if (!device) return false;
-    if (device_.Get() == device && compositeCs_ && blackFloorCs_ && compositePs_ && coverageVs_ && constantBuffer_) {
+    if (device_.Get() == device && compositeCs_ && compositePs_ && coverageVs_ && constantBuffer_) {
         return true;
     }
     if (device_ && device_.Get() != device) {
@@ -478,7 +488,7 @@ bool UiLayer::initialize(ID3D11Device* device) {
     }
     device_ = device;
 
-    // Компіляція вбудованих обчислювальних шейдерів (рівень чорного + композитинг)
+    // Компіляція вбудованого обчислювального шейдера композитингу
     const UINT compileFlags = d3dCompileOptFlags();
     // vkd3d-shader 1.19 lacks indexed TGSM (groupshared) stores (E5017); disable LDS under Wine (Issue #33).
     const D3D_SHADER_MACRO wineMacros[] = {
@@ -486,35 +496,12 @@ bool UiLayer::initialize(ID3D11Device* device) {
         {nullptr, nullptr}
     };
     const D3D_SHADER_MACRO* csMacros = isWineShaderRuntime() ? wineMacros : nullptr;
-    Microsoft::WRL::ComPtr<ID3DBlob> csBlob, bfBlob;
+    Microsoft::WRL::ComPtr<ID3DBlob> csBlob;
     if (FAILED(edpe::compileShaderCached(kUiLayerCompositeCsHlsl, sizeof(kUiLayerCompositeCsHlsl) - 1,
             nullptr, csMacros, nullptr, "cs_main", "cs_5_0", compileFlags, 0, &csBlob, nullptr)) ||
         FAILED(device_->CreateComputeShader(
-            csBlob->GetBufferPointer(), csBlob->GetBufferSize(), nullptr, &compositeCs_)) ||
-        FAILED(edpe::compileShaderCached(kUiLayerBlackFloorCsHlsl, sizeof(kUiLayerBlackFloorCsHlsl) - 1,
-            nullptr, nullptr, nullptr, "cs_black_floor", "cs_5_0", compileFlags, 0, &bfBlob, nullptr)) ||
-        FAILED(device_->CreateComputeShader(
-            bfBlob->GetBufferPointer(), bfBlob->GetBufferSize(), nullptr, &blackFloorCs_))) {
+            csBlob->GetBufferPointer(), csBlob->GetBufferSize(), nullptr, &compositeCs_))) {
         return false;
-    }
-
-    // 1x1 буфер рівня чорного UI для кадру
-    {
-        D3D11_TEXTURE2D_DESC bfDesc{};
-        bfDesc.Width = 1;
-        bfDesc.Height = 1;
-        bfDesc.MipLevels = 1;
-        bfDesc.ArraySize = 1;
-        bfDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        bfDesc.SampleDesc.Count = 1;
-        bfDesc.Usage = D3D11_USAGE_DEFAULT;
-        bfDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-        if (FAILED(device_->CreateTexture2D(&bfDesc, nullptr, &blackFloorTex_)) ||
-            FAILED(device_->CreateShaderResourceView(blackFloorTex_.Get(), nullptr, &blackFloorSrv_)) ||
-            FAILED(device_->CreateUnorderedAccessView(blackFloorTex_.Get(), nullptr, &blackFloorUav_))) {
-            return false;
-        }
-        SetD3D11DebugName(blackFloorTex_.Get(), "EDPE_UiBlackFloor");
     }
 
     // Компіляція вершинного та піксельного шейдерів прямого RTV-композитингу
@@ -767,15 +754,12 @@ void UiLayer::shutdown() {
     coveragePs_.Reset();
     compositePs_.Reset();
     constantBuffer_.Reset();
-    blackFloorUav_.Reset();
-    blackFloorSrv_.Reset();
-    blackFloorTex_.Reset();
-    blackFloorCs_.Reset();
     compositeCs_.Reset();
     visorSampler_.Reset();
     visorLdrSrv_.Reset();
     cleanLdrSrv_.Reset();
     cbHasVisorDelta_ = false;
+    cbHasHdrDraws_ = false;
     cbValid_ = false;
     device_.Reset();
 
@@ -784,7 +768,6 @@ void UiLayer::shutdown() {
     hasHdrDraws_ = false;
     hasMultiplyDraws_ = false;
     multLayerCleared_ = false;
-    blackFloorKnownZero_ = false;
     viewportModified_ = false;
     width_ = 0;
     height_ = 0;
@@ -1018,7 +1001,6 @@ void UiLayer::beginIntercept(ID3D11DeviceContext* context, float jitterX, float 
 
     if (isHdr) {
         hasHdrDraws_ = true;
-        blackFloorKnownZero_ = false;
     }
     ID3D11RenderTargetView* targetRtv = isHdr ? hdrLayerRtv_.Get() : ldrLayerRtv_.Get();
     ID3D11BlendState* layerBlend = overrideBlend;
@@ -1246,7 +1228,6 @@ bool UiLayer::beginTonemapReissue(ID3D11DeviceContext* context,
     }
     EvaluatingUpscalerGuard guard;
     isTonemapReissuing_ = true;
-    blackFloorKnownZero_ = false;
 
     // Зберігаємо оригінальний стан шейдерних ресурсів (слоти t0..t4), RTV та в'юпорту гри
     savedToneViewportCount_ = 1;
@@ -1354,7 +1335,7 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
     const float clampedSharpen = std::clamp(sharpenStrength, 0.0f, 1.0f);
     if (cbValid_ && cbWidth_ == outputWidth && cbHeight_ == outputHeight &&
         cbHasMult_ == hasMultiplyDraws_ && cbDebugView_ == debugView &&
-        cbHasVisorDelta_ == hasVisorDelta &&
+        cbHasVisorDelta_ == hasVisorDelta && cbHasHdrDraws_ == hasHdrDraws_ &&
         cbUiBrightness_ == t.uiBrightness && cbUiGamma_ == t.uiGamma &&
         cbBgBrightness_ == t.bgBrightness && cbBgGamma_ == t.bgGamma &&
         cbBgAttenGamma_ == t.bgAttenGamma &&
@@ -1376,13 +1357,14 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
         fdata[8] = t.uiGamma;
         fdata[9] = t.bgAttenGamma;
         fdata[10] = clampedSharpen;
-        fdata[11] = 0.0f;
+        data[11] = hasHdrDraws_ ? 0u : 1u;
         context->Unmap(constantBuffer_.Get(), 0);
         cbWidth_ = outputWidth;
         cbHeight_ = outputHeight;
         cbHasMult_ = hasMultiplyDraws_;
         cbDebugView_ = debugView;
         cbHasVisorDelta_ = hasVisorDelta;
+        cbHasHdrDraws_ = hasHdrDraws_;
         cbUiBrightness_ = t.uiBrightness;
         cbUiGamma_ = t.uiGamma;
         cbBgBrightness_ = t.bgBrightness;
@@ -1393,56 +1375,6 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
     }
 }
 
-void UiLayer::updateBlackFloor(ID3D11DeviceContext* context, bool preserveCallerCsState) {
-    if (!context || !blackFloorCs_ || !blackFloorUav_ || !ldrLayerSrv_ || !hdrLayerSrv_) return;
-    if (!hasHdrDraws_) {
-        if (blackFloorKnownZero_) return;
-        static constexpr FLOAT kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        context->ClearUnorderedAccessViewFloat(blackFloorUav_.Get(), kZero);
-        blackFloorKnownZero_ = true;
-        return;
-    }
-    blackFloorKnownZero_ = false;
-
-    Microsoft::WRL::ComPtr<ID3D11ComputeShader> origCs;
-    Microsoft::WRL::ComPtr<ID3D11Buffer> origCb0;
-    ID3D11ShaderResourceView* origSrvs[2]{};
-    ID3D11UnorderedAccessView* origUav = nullptr;
-    if (preserveCallerCsState) {
-        context->CSGetShader(origCs.GetAddressOf(), nullptr, nullptr);
-        context->CSGetConstantBuffers(0, 1, origCb0.GetAddressOf());
-        context->CSGetShaderResources(0, 2, origSrvs);
-        context->CSGetUnorderedAccessViews(0, 1, &origUav);
-    }
-
-    ID3D11ShaderResourceView* srvs[2] = {ldrLayerSrv_.Get(), hdrLayerSrv_.Get()};
-    ID3D11UnorderedAccessView* uav = blackFloorUav_.Get();
-    ID3D11Buffer* cb0 = constantBuffer_.Get();
-    context->CSSetConstantBuffers(0, 1, &cb0);
-    context->CSSetShaderResources(0, 2, srvs);
-    context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-    context->CSSetShader(blackFloorCs_.Get(), nullptr, 0);
-    context->Dispatch(1, 1, 1);
-
-    ID3D11UnorderedAccessView* nullUav = nullptr;
-    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
-    context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-    context->CSSetShaderResources(0, 2, nullSrvs);
-    context->CSSetShader(nullptr, nullptr, 0);
-
-    if (preserveCallerCsState) {
-        ID3D11Buffer* restoreCb0 = origCb0.Get();
-        context->CSSetConstantBuffers(0, 1, &restoreCb0);
-        context->CSSetShaderResources(0, 2, origSrvs);
-        for (int i = 0; i < 2; ++i) {
-            if (origSrvs[i]) origSrvs[i]->Release();
-        }
-        context->CSSetUnorderedAccessViews(0, 1, &origUav, nullptr);
-        if (origUav) origUav->Release();
-        context->CSSetShader(origCs.Get(), nullptr, 0);
-    }
-}
-
 bool UiLayer::composite(ID3D11DeviceContext* context,
                         ID3D11ShaderResourceView* worldReconstruction,
                         ID3D11UnorderedAccessView* backbufferUav,
@@ -1450,7 +1382,7 @@ bool UiLayer::composite(ID3D11DeviceContext* context,
                         bool debugView,
                         float sharpenStrength) {
     if (!context || !worldReconstruction || !backbufferUav || !compositeCs_ ||
-        !blackFloorSrv_ || !hdrLayerSrv_ || !device_) return false;
+        !hdrLayerSrv_ || !device_) return false;
     if (!matchesDevice(context, device_.Get()) ||
         !matchesDevice(worldReconstruction, device_.Get()) ||
         !matchesDevice(backbufferUav, device_.Get())) {
@@ -1468,21 +1400,19 @@ bool UiLayer::composite(ID3D11DeviceContext* context,
         context->OMSetRenderTargets(1, &nullRtv, nullptr);
     }
 
-    // Оновлюємо константи та 1x1 рівень чорного UI
+    // Оновлюємо константи композитингу
     updateCompositeConstants(context, outputWidth, outputHeight, debugView, sharpenStrength);
-    updateBlackFloor(context, false);
 
-    // Біндимо ресурси (t0 = world, t1 = ldrUi, t2 = mult, t3 = hdrUi, t4 = visorLdr, t5 = cleanLdr, t6 = blackFloor)
-    ID3D11ShaderResourceView* srvs[7] = {
+    // Біндимо ресурси (t0 = world, t1 = ldrUi, t2 = mult, t3 = hdrUi, t4 = visorLdr, t5 = cleanLdr)
+    ID3D11ShaderResourceView* srvs[6] = {
         worldReconstruction,
         ldrLayerSrv_.Get(),
         multLayerSrv_.Get(),
         hdrLayerSrv_.Get(),
         visorLdrSrv_.Get(),
-        cleanLdrSrv_.Get(),
-        blackFloorSrv_.Get()
+        cleanLdrSrv_.Get()
     };
-    context->CSSetShaderResources(0, 7, srvs);
+    context->CSSetShaderResources(0, 6, srvs);
     ID3D11SamplerState* smp = visorSampler_.Get();
     context->CSSetSamplers(0, 1, &smp);
     context->CSSetUnorderedAccessViews(0, 1, &backbufferUav, nullptr);
@@ -1495,10 +1425,10 @@ bool UiLayer::composite(ID3D11DeviceContext* context,
     context->Dispatch(groupsX, groupsY, 1);
 
     // Розбіндинг
-    ID3D11ShaderResourceView* nullSrvs[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    ID3D11ShaderResourceView* nullSrvs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     ID3D11SamplerState* nullSmp = nullptr;
     ID3D11UnorderedAccessView* nullUav = nullptr;
-    context->CSSetShaderResources(0, 7, nullSrvs);
+    context->CSSetShaderResources(0, 6, nullSrvs);
     context->CSSetSamplers(0, 1, &nullSmp);
     context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
 
@@ -1516,7 +1446,7 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
                              bool callerRestoresState,
                              float sharpenStrength) {
     if (!context || !worldReconstruction || !targetRtv ||
-        !coverageVs_ || !compositePs_ || !blackFloorSrv_ || !hdrLayerSrv_ || !device_) {
+        !coverageVs_ || !compositePs_ || !hdrLayerSrv_ || !device_) {
         return false;
     }
     if (!matchesDevice(context, device_.Get()) ||
@@ -1527,7 +1457,6 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
     EvaluatingUpscalerGuard guard;
 
     updateCompositeConstants(context, outputWidth, outputHeight, debugView, sharpenStrength);
-    updateBlackFloor(context, !callerRestoresState);
 
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> origRtv;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> origDsv;
@@ -1544,7 +1473,7 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> origRs;
     D3D11_VIEWPORT origVp{};
     UINT origVpCount = 1;
-    ID3D11ShaderResourceView* origSrvs[7]{};
+    ID3D11ShaderResourceView* origSrvs[6]{};
     Microsoft::WRL::ComPtr<ID3D11SamplerState> origSampler;
     Microsoft::WRL::ComPtr<ID3D11Buffer> origPsCb0;
 
@@ -1559,7 +1488,7 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
         context->OMGetDepthStencilState(origDs.GetAddressOf(), &origStencilRef);
         context->RSGetState(origRs.GetAddressOf());
         context->RSGetViewports(&origVpCount, &origVp);
-        context->PSGetShaderResources(0, 7, origSrvs);
+        context->PSGetShaderResources(0, 6, origSrvs);
         context->PSGetSamplers(0, 1, origSampler.GetAddressOf());
         context->PSGetConstantBuffers(0, 1, origPsCb0.GetAddressOf());
     }
@@ -1579,16 +1508,15 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
     context->PSSetShader(compositePs_.Get(), nullptr, 0);
     context->GSSetShader(nullptr, nullptr, 0);
 
-    ID3D11ShaderResourceView* srvs[7] = {
+    ID3D11ShaderResourceView* srvs[6] = {
         worldReconstruction,
         ldrLayerSrv_.Get(),
         multLayerSrv_.Get(),
         hdrLayerSrv_.Get(),
         visorLdrSrv_.Get(),
-        cleanLdrSrv_.Get(),
-        blackFloorSrv_.Get()
+        cleanLdrSrv_.Get()
     };
-    context->PSSetShaderResources(0, 7, srvs);
+    context->PSSetShaderResources(0, 6, srvs);
     ID3D11SamplerState* smp = visorSampler_.Get();
     context->PSSetSamplers(0, 1, &smp);
     ID3D11Buffer* cb0 = constantBuffer_.Get();
@@ -1597,12 +1525,12 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
     context->Draw(3, 0);
 
     if (!callerRestoresState) {
-        ID3D11ShaderResourceView* nullSrvs[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-        context->PSSetShaderResources(0, 7, nullSrvs);
+        ID3D11ShaderResourceView* nullSrvs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        context->PSSetShaderResources(0, 6, nullSrvs);
         ID3D11RenderTargetView* nullRtv = nullptr;
         context->OMSetRenderTargets(1, &nullRtv, nullptr);
-        context->PSSetShaderResources(0, 7, origSrvs);
-        for (int i = 0; i < 7; ++i) {
+        context->PSSetShaderResources(0, 6, origSrvs);
+        for (int i = 0; i < 6; ++i) {
             if (origSrvs[i]) origSrvs[i]->Release();
         }
         ID3D11SamplerState* restoreSmp = origSampler.Get();

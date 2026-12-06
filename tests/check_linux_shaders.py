@@ -55,7 +55,6 @@ VKD3D_TARGETS: list[tuple[str, str, str, str, list[str]]] = [
     ("src/taa_shader.h", "kTaaBlitShader", "ps_taa_blit", "ps_5_0", []),
     ("src/taa_shader.h", "kBasicTaaResolveShader", "cs_basic_taa_resolve", "cs_5_0", []),
     ("src/ui_layer.cpp", "kUiLayerCompositeCsHlsl", "cs_main", "cs_5_0", ["EDPE_NO_LDS=1"]),
-    ("src/ui_layer.cpp", "kUiLayerBlackFloorCsHlsl", "cs_black_floor", "cs_5_0", []),
     ("src/ui_layer.cpp", "kUiLayerCompositePsHlsl", "ps_main", "ps_5_0", []),
     ("src/ui_blur_pass.cpp", "kUiBlurVsHlsl", "vs_main", "vs_4_0", []),
     ("src/ui_blur_pass.cpp", "kUiBlurPsHlsl", "ps_main", "ps_4_0", []),
