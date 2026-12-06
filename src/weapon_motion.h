@@ -124,6 +124,15 @@ inline void unjitterWeaponMotion(float& mvX, float& mvY,
     }
 }
 
+// Non-owning immediate-context shadow hint passed from D3D11 state hooks to skip COM getters.
+struct WeaponCaptureShadowHint {
+    bool hasVs = false;
+    void* vs = nullptr; // non-owning ID3D11VertexShader*; valid only while bound on immediate context
+    bool hasDs = false;
+    bool dsNonNull = false;
+    uint32_t stencilRef = 0u;
+};
+
 #ifdef _WIN32
 // Pure D3D11 Stream-Output first-person weapon motion & canonical depth tracker.
 // Captures post-VS clip positions for stencil-0x10 depth-writing draws into a bounded
@@ -183,7 +192,8 @@ public:
                                      UINT startInstance,
                                      DrawIndexedInstancedFn origDraw,
                                      bool onFoot = false,
-                                     ID3D11DepthStencilView* expectedDsv = nullptr);
+                                     ID3D11DepthStencilView* expectedDsv = nullptr,
+                                     const WeaponCaptureShadowHint* shadowHint = nullptr);
     bool captureDrawIndexed(ID3D11DeviceContext* context,
                             ID3D11Texture2D* expectedDepthTex,
                             UINT indexCount,
@@ -191,7 +201,8 @@ public:
                             INT baseVertex,
                             DrawIndexedFn origDraw,
                             bool onFoot = false,
-                            ID3D11DepthStencilView* expectedDsv = nullptr);
+                            ID3D11DepthStencilView* expectedDsv = nullptr,
+                            const WeaponCaptureShadowHint* shadowHint = nullptr);
 
     void notifyVertexShaderCreated() noexcept {
         vsCacheEpoch_.fetch_add(1u, std::memory_order_release);
@@ -233,8 +244,14 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depthTex_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depthDsv_;
 
-    static constexpr size_t kVsFrameCacheSize = 64u;
+    static constexpr size_t kVsFrameCacheSize = 256u;
     static constexpr size_t kStateCacheSize = 64u;
+    struct MatchedPair {
+        uint32_t curOffset;
+        uint32_t prevOffset;
+        uint32_t vertexCount;
+        bool isSkinnedNpc;
+    };
     struct VsFrameCacheEntry {
         ID3D11VertexShader* vs = nullptr;
         uint64_t hash = 0;
@@ -269,6 +286,9 @@ private:
     std::unordered_map<uint64_t, bool> skinnedVsCache_;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11GeometryShader>> soGsCache_;
     std::vector<CapturedDraw> draws_[2];
+    std::vector<MatchedPair> resolveWeaponPairs_;
+    std::vector<MatchedPair> resolveNpcPairs_;
+    std::vector<uint8_t> resolveUsedPrev_;
     uint32_t curSlot_ = 0;
     uint32_t writeCursorBytes_ = 0;
     UINT width_ = 0;

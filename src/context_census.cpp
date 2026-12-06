@@ -9,6 +9,7 @@
 #include "motion_pass.h"
 #include "residual_flow_pass.h"
 #include "weapon_motion.h"
+#include "context_state_shadow.h"
 #include "celestial_motion.h"
 #include "station_motion.h"
 #include "shader_probe.h"
@@ -59,6 +60,7 @@
 namespace {
 constexpr size_t kVSSetConstantBuffers = 7;
 constexpr size_t kPSSetSamplers = 10;
+constexpr size_t kVSSetShader = 11;
 constexpr size_t kDrawIndexed = 12;
 constexpr size_t kDraw = 13;
 constexpr size_t kMap = 14;
@@ -67,9 +69,12 @@ constexpr size_t kDrawIndexedInstanced = 20;
 constexpr size_t kDrawInstanced = 21;
 constexpr size_t kOMSetRenderTargets = 33;
 constexpr size_t kOMSetRenderTargetsAndUnorderedAccessViews = 34;
+constexpr size_t kOMSetDepthStencilState = 36;
 constexpr size_t kUpdateSubresource = 48;
 constexpr size_t kExecuteCommandList = 58;
+constexpr size_t kClearState = 110;
 constexpr size_t kFinishCommandList = 114;
+constexpr size_t kSwapDeviceContextState = 131;
 constexpr unsigned kPairFirstSample = 100;
 constexpr unsigned kPairSecondSample = 101;
 constexpr unsigned kAlternateProjectionSample = 102;
@@ -86,6 +91,13 @@ using VSSetConstantBuffersFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UI
     UINT, ID3D11Buffer* const*);
 using PSSetSamplersFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT,
     UINT, ID3D11SamplerState* const*);
+using VSSetShaderFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11VertexShader*,
+    ID3D11ClassInstance* const*, UINT);
+using OMSetDepthStencilStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,
+    ID3D11DepthStencilState*, UINT);
+using ClearStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*);
+using SwapDeviceContextStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*,
+    ID3DDeviceContextState*, ID3DDeviceContextState**);
 using DrawIndexedFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
 using DrawFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
 using MapFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*,
@@ -105,6 +117,14 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
     ID3D11DeviceContext* context, UINT numRTVs, ID3D11RenderTargetView* const* targets,
     ID3D11DepthStencilView* dsv, UINT uavStartSlot, UINT numUAVs,
     ID3D11UnorderedAccessView* const* uavs, const UINT* initialCounts);
+void STDMETHODCALLTYPE observedVSSetShader(
+    ID3D11DeviceContext* context, ID3D11VertexShader* pVertexShader,
+    ID3D11ClassInstance* const* ppClassInstances, UINT NumClassInstances);
+void STDMETHODCALLTYPE observedOMSetDepthStencilState(
+    ID3D11DeviceContext* context, ID3D11DepthStencilState* pDepthStencilState, UINT StencilRef);
+void STDMETHODCALLTYPE observedClearState(ID3D11DeviceContext* context);
+void STDMETHODCALLTYPE observedSwapDeviceContextState(
+    ID3D11DeviceContext1* context, ID3DDeviceContextState* pState, ID3DDeviceContextState** ppPreviousState);
 void STDMETHODCALLTYPE observedExecuteCommandList(
     ID3D11DeviceContext* context, ID3D11CommandList* pCommandList, BOOL restoreContextState);
 HRESULT STDMETHODCALLTYPE observedFinishCommandList(
@@ -126,6 +146,14 @@ DrawInstancedFn resolveOriginalDrawInstanced(ID3D11DeviceContext* context);
 std::atomic<OMSetRenderTargetsAndUnorderedAccessViewsFn> original_om_uav{nullptr};
 std::atomic<OMSetRenderTargetsAndUnorderedAccessViewsFn> original_deferred_om_uav{nullptr};
 std::atomic<OMSetRenderTargetsAndUnorderedAccessViewsFn> s_primary_orig_om_uav{nullptr};
+std::atomic<VSSetShaderFn> original_vs_set_shader{nullptr};
+std::atomic<VSSetShaderFn> s_primary_orig_vs_shader{nullptr};
+std::atomic<OMSetDepthStencilStateFn> original_om_set_ds{nullptr};
+std::atomic<OMSetDepthStencilStateFn> s_primary_orig_om_ds{nullptr};
+std::atomic<ClearStateFn> original_clear_state{nullptr};
+std::atomic<ClearStateFn> s_primary_orig_clear_state{nullptr};
+std::atomic<SwapDeviceContextStateFn> original_swap_ctx_state{nullptr};
+std::atomic<SwapDeviceContextStateFn> s_primary_orig_swap_ctx_state{nullptr};
 std::atomic<ExecuteCommandListFn> original_execute_command_list{nullptr};
 std::atomic<ExecuteCommandListFn> original_deferred_execute_command_list{nullptr};
 std::atomic<FinishCommandListFn> original_finish_command_list{nullptr};
@@ -191,6 +219,10 @@ struct HookedTableEntry {
     ExecuteCommandListFn orig_exec = nullptr;
     FinishCommandListFn orig_finish = nullptr;
     PSSetSamplersFn orig_ps_samplers = nullptr;
+    VSSetShaderFn orig_vs_set_shader = nullptr;
+    OMSetDepthStencilStateFn orig_om_set_ds = nullptr;
+    ClearStateFn orig_clear_state = nullptr;
+    SwapDeviceContextStateFn orig_swap_ctx_state = nullptr;
     MapFn orig_map = nullptr;
     UnmapFn orig_unmap = nullptr;
     UpdateSubresourceFn orig_update_subresource = nullptr;
@@ -233,6 +265,33 @@ static std::atomic<ID3D11DeviceContext*> s_primary_hook_ctx{nullptr};
 static std::atomic<void**> s_primary_live_table{nullptr};
 static std::atomic<edpe::VTableHook*> s_primary_vtable_hook{nullptr};
 static std::atomic<bool> s_primary_live_mode{false};
+static edpe::ContextShadowState s_primary_shadow_state{};
+static std::atomic<uint64_t> s_shadow_vs_epoch{1u};
+static uint64_t s_seen_shadow_vs_epoch = 0u;
+
+static inline void syncPrimaryShadowEpoch() noexcept {
+    const uint64_t epoch = s_shadow_vs_epoch.load(std::memory_order_acquire);
+    if (s_seen_shadow_vs_epoch != epoch) {
+        s_primary_shadow_state.invalidate();
+        s_seen_shadow_vs_epoch = epoch;
+    }
+}
+
+static inline void invalidatePrimaryShadowIfCtx(ID3D11DeviceContext* context) noexcept {
+    if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        s_primary_shadow_state.invalidate();
+    }
+}
+
+static inline const edpe::WeaponCaptureShadowHint* getPrimaryShadowHint(
+    ID3D11DeviceContext* context, edpe::WeaponCaptureShadowHint& scratch) noexcept {
+    if (!context || context != s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    syncPrimaryShadowEpoch();
+    scratch = s_primary_shadow_state.snapshot();
+    return &scratch;
+}
 static std::atomic<bool> s_any_pipeline_sample_active{false};
 static std::atomic<unsigned long long> s_scene_window_closed_frame{~0ull};
 static std::atomic<unsigned long long> s_last_jitter_active_frame{~0ull};
@@ -2135,6 +2194,12 @@ static inline edpe::VsProjectionCb lookupOrFetchVsProjCb(ID3D11VertexShader* vs)
 
 static inline edpe::VsProjectionCb getFastBoundVsProjCb(ID3D11DeviceContext* context) {
     if (!context) return edpe::VsProjectionCb::Unknown;
+    if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        syncPrimaryShadowEpoch();
+        if (s_primary_shadow_state.vsValid) {
+            return lookupOrFetchVsProjCb(s_primary_shadow_state.vs);
+        }
+    }
     ID3D11VertexShader* vs = nullptr;
     context->VSGetShader(&vs, nullptr, nullptr);
     const edpe::VsProjectionCb projCb = lookupOrFetchVsProjCb(vs);
@@ -6833,6 +6898,7 @@ enum class SubZone : size_t {
     OmRtvScan,
     OmDsvSeen,
     DeferredCb0Vp,
+    WeaponCapture,
     Count
 };
 
@@ -6866,6 +6932,34 @@ public:
     }
     SubProfScope(const SubProfScope&) = delete;
     SubProfScope& operator=(const SubProfScope&) = delete;
+private:
+    SubZone zone_;
+    long long start_{0};
+    bool active_{false};
+};
+
+class SubProfSampledScope {
+public:
+    explicit SubProfSampledScope(SubZone z) noexcept : zone_(z) {
+        static thread_local uint32_t s_sample_ctr = 0u;
+        if (((++s_sample_ctr & 15u) == 0u) && edpe::Profiler::instance().isEnabled()) {
+            active_ = true;
+            LARGE_INTEGER qpc{};
+            QueryPerformanceCounter(&qpc);
+            start_ = qpc.QuadPart;
+        }
+    }
+    ~SubProfSampledScope() {
+        if (active_) {
+            LARGE_INTEGER qpc{};
+            QueryPerformanceCounter(&qpc);
+            const size_t idx = static_cast<size_t>(zone_);
+            s_sub_prof.ticks[idx].fetch_add((qpc.QuadPart - start_) * 16, std::memory_order_relaxed);
+            s_sub_prof.calls[idx].fetch_add(16u, std::memory_order_relaxed);
+        }
+    }
+    SubProfSampledScope(const SubProfSampledScope&) = delete;
+    SubProfSampledScope& operator=(const SubProfSampledScope&) = delete;
 private:
     SubZone zone_;
     long long start_{0};
@@ -7168,6 +7262,7 @@ static void tryCaptureDynamicViewmodelDrawInstanced(ID3D11DeviceContext* context
     if (!edpe::UpscalerManager::instance().isReconstructionActive() &&
         !edpe::FgRuntime::instance().isMotionNeeded()) return;
 
+    SubProfSampledScope subProfWm(SubZone::WeaponCapture);
     const auto cur = last_present_frame.load(std::memory_order_relaxed);
     if (s_weapon_motion_frame_atomic.load(std::memory_order_acquire) != cur) {
         std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
@@ -7177,10 +7272,12 @@ static void tryCaptureDynamicViewmodelDrawInstanced(ID3D11DeviceContext* context
     if (!onFoot && instance_count > 1u) return;
     ID3D11Texture2D* depthTex = s_scene_depth_raw.load(std::memory_order_acquire);
     if (depthTex) {
+        edpe::WeaponCaptureShadowHint shadowScratch{};
+        const edpe::WeaponCaptureShadowHint* shadowHint = getPrimaryShadowHint(context, shadowScratch);
         s_weapon_motion.captureDrawIndexedInstanced(
             context, depthTex, index_count, instance_count,
             start_index, base_vertex, start_instance, forward, onFoot,
-            s_scene_depth_dsv_raw.load(std::memory_order_acquire));
+            s_scene_depth_dsv_raw.load(std::memory_order_acquire), shadowHint);
     }
 }
 
@@ -7191,6 +7288,7 @@ static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     if (s_upscale_evaluated_this_frame || index_count < 3u || index_count > 250000u) return;
     if (!edpe::UpscalerManager::instance().isReconstructionActive() &&
         !edpe::FgRuntime::instance().isMotionNeeded()) return;
+    SubProfSampledScope subProfWm(SubZone::WeaponCapture);
     const auto cur = last_present_frame.load(std::memory_order_relaxed);
     if (s_weapon_motion_frame_atomic.load(std::memory_order_acquire) != cur) {
         std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
@@ -7198,10 +7296,12 @@ static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     }
     ID3D11Texture2D* depthTex = s_scene_depth_raw.load(std::memory_order_acquire);
     if (depthTex) {
+        edpe::WeaponCaptureShadowHint shadowScratch{};
+        const edpe::WeaponCaptureShadowHint* shadowHint = getPrimaryShadowHint(context, shadowScratch);
         s_weapon_motion.captureDrawIndexed(
             context, depthTex, index_count, start_index, base_vertex,
             forward, s_weapon_motion_on_foot_atomic.load(std::memory_order_acquire),
-            s_scene_depth_dsv_raw.load(std::memory_order_acquire));
+            s_scene_depth_dsv_raw.load(std::memory_order_acquire), shadowHint);
     }
 }
 
@@ -7244,6 +7344,9 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
     if (forward && instance_count == 1u && index_count >= 1000u) {
         if (edpe::LoadingMeshReplacer::instance().tryReplaceDrawIndexedInstanced(
                 context, index_count, instance_count, start_index, base_vertex, start_instance, forward)) {
+            if (immediate) {
+                invalidatePrimaryShadowIfCtx(context);
+            }
             return;
         }
     }
@@ -7728,6 +7831,12 @@ static inline bool areDrawAndOmHooksIntact(void** tbl, bool checkVsCb) {
     if (checkVsCb && tbl[kVSSetConstantBuffers] != reinterpret_cast<void*>(&observedVSSetConstantBuffers)) {
         return false;
     }
+    if (s_primary_orig_vs_shader.load(std::memory_order_relaxed) &&
+        (tbl[kVSSetShader] != reinterpret_cast<void*>(&observedVSSetShader) ||
+         tbl[kOMSetDepthStencilState] != reinterpret_cast<void*>(&observedOMSetDepthStencilState) ||
+         tbl[kClearState] != reinterpret_cast<void*>(&observedClearState))) {
+        return false;
+    }
     if (keepPersistentDrawIndexedInstancedHook() &&
         tbl[kDrawIndexedInstanced] != reinterpret_cast<void*>(&observedDrawIndexedInstanced)) {
         return false;
@@ -7814,6 +7923,18 @@ void rearmHudDrawProbe(ID3D11DeviceContext* activeCtx) {
         rearmSlotOnEntry(i, kOMSetRenderTargets, reinterpret_cast<void*>(&observedOMSetRenderTargets), 0);
         rearmSlotOnEntry(i, kOMSetRenderTargetsAndUnorderedAccessViews,
             reinterpret_cast<void*>(&observedOMSetRenderTargetsAndUnorderedAccessViews), 0);
+        if (s_hooked_tables[i].orig_vs_set_shader) {
+            rearmSlotOnEntry(i, kVSSetShader, reinterpret_cast<void*>(&observedVSSetShader), 0);
+        }
+        if (s_hooked_tables[i].orig_om_set_ds) {
+            rearmSlotOnEntry(i, kOMSetDepthStencilState, reinterpret_cast<void*>(&observedOMSetDepthStencilState), 0);
+        }
+        if (s_hooked_tables[i].orig_clear_state) {
+            rearmSlotOnEntry(i, kClearState, reinterpret_cast<void*>(&observedClearState), 0);
+        }
+        if (s_hooked_tables[i].orig_swap_ctx_state) {
+            rearmSlotOnEntry(i, kSwapDeviceContextState, reinterpret_cast<void*>(&observedSwapDeviceContextState), 0);
+        }
         if (vsProbeActive || (!isLiveCopy && hudProbeActive)) {
             rearmSlotOnEntry(i, kVSSetConstantBuffers,
                 reinterpret_cast<void*>(&observedVSSetConstantBuffers), 0);
@@ -11701,6 +11822,7 @@ struct ScopedD3D11PipelineState {
         if (rs) rs->Release();
         if (blend) blend->Release();
         if (ds) ds->Release();
+        invalidatePrimaryShadowIfCtx(ctx);
         abandonAmortizedAndRearmHudProbe(ctx);
     }
 
@@ -11767,6 +11889,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         return;
     }
 
+    invalidatePrimaryShadowIfCtx(context);
     std::lock_guard<std::recursive_mutex> sceneLock(g_scene_ctx_mutex);
     ID3D11DeviceContext* presentCtx = context;
     ID3D11Texture2D* presentBackbuffer = backbuffer;
@@ -14985,6 +15108,107 @@ void STDMETHODCALLTYPE observedPSSetSamplers(
     forward(context, StartSlot, NumSamplers, ppSamplers);
 }
 
+static VSSetShaderFn resolveOriginalVSSetShader(ID3D11DeviceContext* context) {
+    if (!context) return original_vs_set_shader.load(std::memory_order_acquire);
+    if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        if (const auto fast = s_primary_orig_vs_shader.load(std::memory_order_acquire)) {
+            return fast;
+        }
+    }
+    return resolveContextOriginalSlot(context, kVSSetShader,
+        reinterpret_cast<void*>(&observedVSSetShader), original_vs_set_shader);
+}
+
+static OMSetDepthStencilStateFn resolveOriginalOMSetDepthStencilState(ID3D11DeviceContext* context) {
+    if (!context) return original_om_set_ds.load(std::memory_order_acquire);
+    if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        if (const auto fast = s_primary_orig_om_ds.load(std::memory_order_acquire)) {
+            return fast;
+        }
+    }
+    return resolveContextOriginalSlot(context, kOMSetDepthStencilState,
+        reinterpret_cast<void*>(&observedOMSetDepthStencilState), original_om_set_ds);
+}
+
+static ClearStateFn resolveOriginalClearState(ID3D11DeviceContext* context) {
+    if (!context) return original_clear_state.load(std::memory_order_acquire);
+    if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        if (const auto fast = s_primary_orig_clear_state.load(std::memory_order_acquire)) {
+            return fast;
+        }
+    }
+    return resolveContextOriginalSlot(context, kClearState,
+        reinterpret_cast<void*>(&observedClearState), original_clear_state);
+}
+
+static SwapDeviceContextStateFn resolveOriginalSwapDeviceContextState(ID3D11DeviceContext* context) {
+    if (!context) return original_swap_ctx_state.load(std::memory_order_acquire);
+    if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        if (const auto fast = s_primary_orig_swap_ctx_state.load(std::memory_order_acquire)) {
+            return fast;
+        }
+    }
+    return resolveContextOriginalSlot(context, kSwapDeviceContextState,
+        reinterpret_cast<void*>(&observedSwapDeviceContextState), original_swap_ctx_state);
+}
+
+void STDMETHODCALLTYPE observedVSSetShader(
+    ID3D11DeviceContext* context,
+    ID3D11VertexShader* pVertexShader,
+    ID3D11ClassInstance* const* ppClassInstances,
+    UINT NumClassInstances) {
+    const VSSetShaderFn forward = resolveOriginalVSSetShader(context);
+    if (forward) {
+        forward(context, pVertexShader, ppClassInstances, NumClassInstances);
+    }
+    if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        syncPrimaryShadowEpoch();
+        if (g_is_evaluating_upscaler.load(std::memory_order_relaxed)) {
+            s_primary_shadow_state.invalidate();
+        } else {
+            s_primary_shadow_state.onVSSetShader(pVertexShader);
+        }
+    }
+}
+
+void STDMETHODCALLTYPE observedOMSetDepthStencilState(
+    ID3D11DeviceContext* context,
+    ID3D11DepthStencilState* pDepthStencilState,
+    UINT StencilRef) {
+    const OMSetDepthStencilStateFn forward = resolveOriginalOMSetDepthStencilState(context);
+    if (forward) {
+        forward(context, pDepthStencilState, StencilRef);
+    }
+    if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        syncPrimaryShadowEpoch();
+        if (g_is_evaluating_upscaler.load(std::memory_order_relaxed)) {
+            s_primary_shadow_state.invalidate();
+        } else {
+            s_primary_shadow_state.onOMSetDepthStencilState(pDepthStencilState, StencilRef);
+        }
+    }
+}
+
+void STDMETHODCALLTYPE observedClearState(ID3D11DeviceContext* context) {
+    const ClearStateFn forward = resolveOriginalClearState(context);
+    if (forward) {
+        forward(context);
+    }
+    invalidatePrimaryShadowIfCtx(context);
+}
+
+void STDMETHODCALLTYPE observedSwapDeviceContextState(
+    ID3D11DeviceContext1* context,
+    ID3DDeviceContextState* pState,
+    ID3DDeviceContextState** ppPreviousState) {
+    auto* baseCtx = reinterpret_cast<ID3D11DeviceContext*>(context);
+    const SwapDeviceContextStateFn forward = resolveOriginalSwapDeviceContextState(baseCtx);
+    if (forward) {
+        forward(context, pState, ppPreviousState);
+    }
+    invalidatePrimaryShadowIfCtx(baseCtx);
+}
+
 void STDMETHODCALLTYPE observedExecuteCommandList(
     ID3D11DeviceContext* context,
     ID3D11CommandList* pCommandList,
@@ -15008,6 +15232,9 @@ void STDMETHODCALLTYPE observedExecuteCommandList(
         if (!forward) forward = original_execute_command_list.load(std::memory_order_acquire);
     }
     if (forward) forward(context, pCommandList, restoreContextState);
+    if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        s_primary_shadow_state.onExecuteCommandList(restoreContextState != FALSE);
+    }
 }
 
 HRESULT STDMETHODCALLTYPE observedFinishCommandList(
@@ -15531,6 +15758,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         EdpeLog(hook_msg);
     }
     if (!(flags & DXGI_PRESENT_TEST) && observed_swap_chain == swap_chain) {
+        s_primary_shadow_state.invalidate();
         rearmContextHooks();
         auto* context = observed_context.load(std::memory_order_acquire);
         if (context) {
@@ -16119,7 +16347,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             const float rtvTex = static_cast<float>(s_sub_prof.omRtvTexProbe.exchange(0, std::memory_order_relaxed)) / 120.0f;
             wchar_t subMsg[512];
             swprintf_s(subMsg,
-                L"EDPE PROFILE_SUB (120f avg) frame=%llu | mapMiss=%.3f(%.1f) u208=%.3f(%.1f) uAux=%.3f(%.1f) uDrv=%.3f(%.1f) u5376=%.3f(%.1f) jit=%.3f(%.1f) | omRtv=%.3f(%.1f) rtvMiss=%.1f texProbe=%.1f omDsv=%.3f(%.1f) defVp=%.3f(%.1f)",
+                L"EDPE PROFILE_SUB (120f avg) frame=%llu | mapMiss=%.3f(%.1f) u208=%.3f(%.1f) uAux=%.3f(%.1f) uDrv=%.3f(%.1f) u5376=%.3f(%.1f) jit=%.3f(%.1f) | omRtv=%.3f(%.1f) rtvMiss=%.1f texProbe=%.1f omDsv=%.3f(%.1f) defVp=%.3f(%.1f) wmCap=%.3f(%.1f)",
                 frame,
                 subMs(SubZone::MapMiss), subCalls(SubZone::MapMiss),
                 subMs(SubZone::Unmap208), subCalls(SubZone::Unmap208),
@@ -16130,7 +16358,8 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                 subMs(SubZone::OmRtvScan), subCalls(SubZone::OmRtvScan),
                 rtvMiss, rtvTex,
                 subMs(SubZone::OmDsvSeen), subCalls(SubZone::OmDsvSeen),
-                subMs(SubZone::DeferredCb0Vp), subCalls(SubZone::DeferredCb0Vp));
+                subMs(SubZone::DeferredCb0Vp), subCalls(SubZone::DeferredCb0Vp),
+                subMs(SubZone::WeaponCapture), subCalls(SubZone::WeaponCapture));
             EdpeLog(subMsg);
         }
     }
@@ -16696,6 +16925,26 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
                     reinterpret_cast<void*>(&observedPSSetSamplers),
                     reinterpret_cast<void*>(entry.orig_ps_samplers));
             }
+            if (entry.orig_vs_set_shader) {
+                patchSlot(entry.table, kVSSetShader,
+                    reinterpret_cast<void*>(&observedVSSetShader),
+                    reinterpret_cast<void*>(entry.orig_vs_set_shader));
+            }
+            if (entry.orig_om_set_ds) {
+                patchSlot(entry.table, kOMSetDepthStencilState,
+                    reinterpret_cast<void*>(&observedOMSetDepthStencilState),
+                    reinterpret_cast<void*>(entry.orig_om_set_ds));
+            }
+            if (entry.orig_clear_state) {
+                patchSlot(entry.table, kClearState,
+                    reinterpret_cast<void*>(&observedClearState),
+                    reinterpret_cast<void*>(entry.orig_clear_state));
+            }
+            if (entry.orig_swap_ctx_state) {
+                patchSlot(entry.table, kSwapDeviceContextState,
+                    reinterpret_cast<void*>(&observedSwapDeviceContextState),
+                    reinterpret_cast<void*>(entry.orig_swap_ctx_state));
+            }
             if (entry.orig_map) {
                 patchSlot(entry.table, kMap,
                     reinterpret_cast<void*>(&observedMap),
@@ -16747,6 +16996,15 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     s_primary_live_mode.store(false, std::memory_order_release);
     s_primary_orig_om.store(nullptr, std::memory_order_release);
     s_primary_orig_om_uav.store(nullptr, std::memory_order_release);
+    s_primary_orig_vs_shader.store(nullptr, std::memory_order_release);
+    s_primary_orig_om_ds.store(nullptr, std::memory_order_release);
+    s_primary_orig_clear_state.store(nullptr, std::memory_order_release);
+    s_primary_orig_swap_ctx_state.store(nullptr, std::memory_order_release);
+    original_vs_set_shader.store(nullptr, std::memory_order_release);
+    original_om_set_ds.store(nullptr, std::memory_order_release);
+    original_clear_state.store(nullptr, std::memory_order_release);
+    original_swap_ctx_state.store(nullptr, std::memory_order_release);
+    s_primary_shadow_state.invalidate();
     s_primary_ctx_data.store(nullptr, std::memory_order_release);
     s_any_pipeline_sample_active.store(false, std::memory_order_release);
     s_scene_window_closed_frame.store(~0ull, std::memory_order_release);
@@ -17337,6 +17595,46 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
     }
 
     if (is_immediate) {
+        void* fwdVsShader = nullptr;
+        if (vtHook->hook(context, kVSSetShader,
+                reinterpret_cast<void*>(&observedVSSetShader), &fwdVsShader, mode)) {
+            entry.orig_vs_set_shader = reinterpret_cast<VSSetShaderFn>(fwdVsShader);
+            if (!original_vs_set_shader.load(std::memory_order_relaxed)) {
+                original_vs_set_shader.store(entry.orig_vs_set_shader, std::memory_order_release);
+            }
+        }
+        void* fwdOmDs = nullptr;
+        if (vtHook->hook(context, kOMSetDepthStencilState,
+                reinterpret_cast<void*>(&observedOMSetDepthStencilState), &fwdOmDs, mode)) {
+            entry.orig_om_set_ds = reinterpret_cast<OMSetDepthStencilStateFn>(fwdOmDs);
+            if (!original_om_set_ds.load(std::memory_order_relaxed)) {
+                original_om_set_ds.store(entry.orig_om_set_ds, std::memory_order_release);
+            }
+        }
+        void* fwdClearState = nullptr;
+        if (vtHook->hook(context, kClearState,
+                reinterpret_cast<void*>(&observedClearState), &fwdClearState, mode)) {
+            entry.orig_clear_state = reinterpret_cast<ClearStateFn>(fwdClearState);
+            if (!original_clear_state.load(std::memory_order_relaxed)) {
+                original_clear_state.store(entry.orig_clear_state, std::memory_order_release);
+            }
+        }
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext1> ctx1;
+        if (SUCCEEDED(context->QueryInterface(__uuidof(ID3D11DeviceContext1),
+                reinterpret_cast<void**>(ctx1.GetAddressOf()))) &&
+            reinterpret_cast<void*>(ctx1.Get()) == reinterpret_cast<void*>(context) &&
+            entry.original_table && entry.original_table[kSwapDeviceContextState] != nullptr &&
+            (mode != edpe::HookMode::LiveCopy || vtHook->isValidStubSlot(kSwapDeviceContextState))) {
+            void* fwdSwap = nullptr;
+            if (vtHook->hook(context, kSwapDeviceContextState,
+                    reinterpret_cast<void*>(&observedSwapDeviceContextState), &fwdSwap, mode)) {
+                entry.orig_swap_ctx_state = reinterpret_cast<SwapDeviceContextStateFn>(fwdSwap);
+                if (!original_swap_ctx_state.load(std::memory_order_relaxed)) {
+                    original_swap_ctx_state.store(entry.orig_swap_ctx_state, std::memory_order_release);
+                }
+            }
+        }
+
         entry.orig_map = reinterpret_cast<MapFn>(vtHook->liveStubForSlot(kMap));
         entry.orig_unmap = reinterpret_cast<UnmapFn>(vtHook->liveStubForSlot(kUnmap));
         entry.orig_update_subresource = reinterpret_cast<UpdateSubresourceFn>(vtHook->liveStubForSlot(kUpdateSubresource));
@@ -17410,6 +17708,11 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
         s_primary_live_mode.store(mode == edpe::HookMode::LiveCopy, std::memory_order_release);
         s_primary_orig_om.store(entry.orig_om, std::memory_order_release);
         s_primary_orig_om_uav.store(entry.orig_om_uav, std::memory_order_release);
+        s_primary_orig_vs_shader.store(entry.orig_vs_set_shader, std::memory_order_release);
+        s_primary_orig_om_ds.store(entry.orig_om_set_ds, std::memory_order_release);
+        s_primary_orig_clear_state.store(entry.orig_clear_state, std::memory_order_release);
+        s_primary_orig_swap_ctx_state.store(entry.orig_swap_ctx_state, std::memory_order_release);
+        s_primary_shadow_state.invalidate();
         s_primary_ctx_data.store(getOrCreateContextData(context), std::memory_order_release);
         s_primary_hook_ctx.store(context, std::memory_order_release);
     }
@@ -17529,5 +17832,6 @@ void ContextCensusSetResourceCreateHooksActive(bool active) {
 }
 
 void ContextCensusOnVertexShaderCreated() {
+    s_shadow_vs_epoch.fetch_add(1u, std::memory_order_release);
     s_weapon_motion.notifyVertexShaderCreated();
 }

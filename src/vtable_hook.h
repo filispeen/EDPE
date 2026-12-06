@@ -583,6 +583,7 @@ public:
 
     bool isInitialized() const { return m_initialized; }
     HookMode mode() const { return m_mode; }
+    bool isValidStubSlot(size_t slotIndex) const { return slotIndex < kTableSlots && m_validStubSlot[slotIndex]; }
     void* instance() const { return m_instance; }
     void** originalTable() const { return m_vtable; }
     void** activeTable() const { return (m_mode == HookMode::LiveCopy && m_privateTable) ? m_privateTable : m_vtable; }
