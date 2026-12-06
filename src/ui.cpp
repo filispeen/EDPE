@@ -2800,6 +2800,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                         static_cast<unsigned long long>(fgTel.totalGeneratedFrames),
                                         fgTel.d3d12CopyMs,
                                         fgTel.d3d12PrepareMs);
+                            if (fgTel.inGameVsyncActive) {
+                                ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
+                                ImGui::TextWrapped("Warning: In-game Vertical Sync (VSync) is ON. Disable VSync in Elite's Graphics -> Display settings to avoid half-rate / 60 Hz locks with Frame Generation.");
+                                ImGui::PopStyleColor();
+                            }
                         } else if (fgTel.statusMessage[0] != L'\0' && wcscmp(fgTel.statusMessage, L"Off") != 0) {
                             ImGui::TextColored(pal.statusWarn, "FG Notice: %ls", fgTel.statusMessage);
                         }

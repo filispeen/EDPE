@@ -49,6 +49,7 @@ struct FgRuntimeTelemetry {
     FrameGenerationBackend activeBackend = FrameGenerationBackend::Off;
     bool active = false;
     bool pausedForMenu = false;
+    bool inGameVsyncActive = false;
     bool exclusiveFullscreenBlocked = false;
     bool renderDocBlocked = false;
     bool initFailed = false;

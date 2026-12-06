@@ -638,6 +638,7 @@ void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
     missedSnapLogCount_ = 0;
 
     telemetry_.active = false;
+    telemetry_.inGameVsyncActive = false;
     telemetry_.activeBackend = FrameGenerationBackend::Off;
     telemetry_.generatedFramesThisCycle = 0;
     telemetry_.presentedFramesThisCycle = 1;
@@ -1196,6 +1197,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     telemetry_.active = presentedOk;
     telemetry_.activeBackend = manager_.selectedBackend();
     telemetry_.pausedForMenu = in.isPauseOrMenu;
+    telemetry_.inGameVsyncActive = (presentedOk && syncInterval > 0);
     telemetry_.generatedFramesThisCycle = mgrDiag.generatedFramesThisCycle;
     telemetry_.presentedFramesThisCycle = mgrDiag.presentedFramesThisCycle;
     telemetry_.totalGeneratedFrames = mgrDiag.totalGeneratedFrames;
