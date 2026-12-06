@@ -1,6 +1,8 @@
 #include "motion_class_debug_pass.h"
 #include "motion_class_debug_shader.h"
 
+#include "d3d_compile_flags.h"
+#include "shader_cache.h"
 #include <d3dcompiler.h>
 #include <cstring>
 
@@ -21,13 +23,14 @@ bool MotionClassDebugPass::initialize(ID3D11Device* device, ID3D11DeviceContext*
     if (FAILED(device1->CreateDeviceContextState(flags, &level, 1, D3D11_SDK_VERSION,
             __uuidof(ID3D11Device1), nullptr, &state_))) return false;
 
+    const UINT compileFlags = edpe::d3dCompileOptFlags();
     Microsoft::WRL::ComPtr<ID3DBlob> vsBlob, psBlob, csBlob;
-    if (FAILED(D3DCompile(kMotionClassDebugShader, sizeof(kMotionClassDebugShader) - 1,
-            nullptr, nullptr, nullptr, "vs_main", "vs_5_0", 0, 0, &vsBlob, nullptr)) ||
-        FAILED(D3DCompile(kMotionClassDebugShader, sizeof(kMotionClassDebugShader) - 1,
-            nullptr, nullptr, nullptr, "ps_main", "ps_5_0", 0, 0, &psBlob, nullptr)) ||
-        FAILED(D3DCompile(kMotionClassHistogramShader, sizeof(kMotionClassHistogramShader) - 1,
-            nullptr, nullptr, nullptr, "cs_main", "cs_5_0", 0, 0, &csBlob, nullptr)) ||
+    if (FAILED(edpe::compileShaderCached(kMotionClassDebugShader, sizeof(kMotionClassDebugShader) - 1,
+            nullptr, nullptr, nullptr, "vs_main", "vs_5_0", compileFlags, 0, &vsBlob, nullptr)) ||
+        FAILED(edpe::compileShaderCached(kMotionClassDebugShader, sizeof(kMotionClassDebugShader) - 1,
+            nullptr, nullptr, nullptr, "ps_main", "ps_5_0", compileFlags, 0, &psBlob, nullptr)) ||
+        FAILED(edpe::compileShaderCached(kMotionClassHistogramShader, sizeof(kMotionClassHistogramShader) - 1,
+            nullptr, nullptr, nullptr, "cs_main", "cs_5_0", compileFlags, 0, &csBlob, nullptr)) ||
         FAILED(device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(),
             nullptr, &vertexShader_)) ||
         FAILED(device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(),
@@ -48,8 +51,9 @@ bool MotionClassDebugPass::initialize(ID3D11Device* device, ID3D11DeviceContext*
 
     D3D11_BUFFER_DESC cbDesc{};
     cbDesc.ByteWidth = 16;
-    cbDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbDesc.Usage = D3D11_USAGE_DYNAMIC;
     cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &constants_)) ||
         FAILED(device->CreateBuffer(&cbDesc, nullptr, &histConstants_))) {
         shutdown();
@@ -144,7 +148,13 @@ bool MotionClassDebugPass::render(ID3D11DeviceContext* context,
     context_->ClearUnorderedAccessViewUint(histUav_.Get(), zero);
     const UINT stride = 4u;
     const uint32_t histCb[4] = {classWidth, classHeight, stride, 0u};
-    context_->UpdateSubresource(histConstants_.Get(), 0, nullptr, histCb, 0, 0);
+    {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context_->Map(histConstants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
+            std::memcpy(mapped.pData, histCb, sizeof(histCb));
+            context_->Unmap(histConstants_.Get(), 0);
+        }
+    }
     ID3D11Buffer* hcb = histConstants_.Get();
     ID3D11UnorderedAccessView* huav = histUav_.Get();
     context_->CSSetShader(histShader_.Get(), nullptr, 0);
@@ -170,7 +180,13 @@ bool MotionClassDebugPass::render(ID3D11DeviceContext* context,
         opacity,
         isHdr ? 1.0f : 0.0f
     };
-    context_->UpdateSubresource(constants_.Get(), 0, nullptr, cb, 0, 0);
+    {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
+            std::memcpy(mapped.pData, cb, sizeof(cb));
+            context_->Unmap(constants_.Get(), 0);
+        }
+    }
     const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(outputWidth),
         static_cast<float>(outputHeight), 0.0f, 1.0f};
     ID3D11ShaderResourceView* srvs[2] = {inputColorSrv, classMapSrv};

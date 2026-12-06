@@ -2,6 +2,7 @@
 #include "renderdoc_support.h"
 
 #include <shlobj.h>
+#include <cstring>
 #include <fstream>
 #include <string>
 
@@ -24,8 +25,9 @@ bool CelestialMotionTracker::initialize(ID3D11Device* device) {
     if (!device || device_) return false;
     D3D11_BUFFER_DESC desc{};
     desc.ByteWidth = kMaxCelestialBodies * sizeof(CelestialRecord);
-    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.Usage = D3D11_USAGE_DYNAMIC;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
     desc.StructureByteStride = sizeof(CelestialRecord);
     if (FAILED(device->CreateBuffer(&desc, nullptr, &buffer_))) {
@@ -107,7 +109,12 @@ bool CelestialMotionTracker::pushRecord(const CelestialRecord& record) {
 
 bool CelestialMotionTracker::upload(ID3D11DeviceContext* context) {
     if (!context || !buffer_ || count_ == 0 || !isSupercruise()) return false;
-    context->UpdateSubresource(buffer_.Get(), 0, nullptr, records_.data(), 0, 0);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
+        return false;
+    }
+    std::memcpy(mapped.pData, records_.data(), count_ * sizeof(CelestialRecord));
+    context->Unmap(buffer_.Get(), 0);
     return true;
 }
 

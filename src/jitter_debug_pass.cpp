@@ -1,9 +1,12 @@
 #include "jitter_debug_pass.h"
 #include "jitter_debug_shader.h"
 
+#include "d3d_compile_flags.h"
+#include "shader_cache.h"
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace edpe {
 
@@ -38,13 +41,14 @@ bool JitterDebugPass::initialize(ID3D11Device* device, ID3D11DeviceContext* cont
         state_.Reset();
     }
 
+    const UINT compileFlags = edpe::d3dCompileOptFlags();
     Microsoft::WRL::ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
-    if (FAILED(D3DCompile(kJitterDebugShader, sizeof(kJitterDebugShader) - 1, nullptr, nullptr,
-            nullptr, "vs_main", "vs_5_0", 0, 0, &vsBlob, &errBlob))) {
+    if (FAILED(edpe::compileShaderCached(kJitterDebugShader, sizeof(kJitterDebugShader) - 1, nullptr, nullptr,
+            nullptr, "vs_main", "vs_5_0", compileFlags, 0, &vsBlob, &errBlob))) {
         return false;
     }
-    if (FAILED(D3DCompile(kJitterDebugShader, sizeof(kJitterDebugShader) - 1, nullptr, nullptr,
-            nullptr, "ps_main", "ps_5_0", 0, 0, &psBlob, &errBlob))) {
+    if (FAILED(edpe::compileShaderCached(kJitterDebugShader, sizeof(kJitterDebugShader) - 1, nullptr, nullptr,
+            nullptr, "ps_main", "ps_5_0", compileFlags, 0, &psBlob, &errBlob))) {
         return false;
     }
 
@@ -74,8 +78,9 @@ bool JitterDebugPass::initialize(ID3D11Device* device, ID3D11DeviceContext* cont
 
     D3D11_BUFFER_DESC bufDesc{};
     bufDesc.ByteWidth = sizeof(JitterDebugConstantBufferData);
-    bufDesc.Usage = D3D11_USAGE_DEFAULT;
+    bufDesc.Usage = D3D11_USAGE_DYNAMIC;
     bufDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bufDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(device->CreateBuffer(&bufDesc, nullptr, &constantBuffer_))) {
         return false;
     }
@@ -221,7 +226,13 @@ bool JitterDebugPass::render(ID3D11DeviceContext* context,
     cbData.debugMode[2] = isHdr ? 1.0f : 0.0f;
     cbData.debugMode[3] = 0.0f;
 
-    context_->UpdateSubresource(constantBuffer_.Get(), 0, nullptr, &cbData, 0, 0);
+    {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context_->Map(constantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
+            std::memcpy(mapped.pData, &cbData, sizeof(cbData));
+            context_->Unmap(constantBuffer_.Get(), 0);
+        }
+    }
 
     Microsoft::WRL::ComPtr<ID3DDeviceContextState> prior;
     if (state_) {

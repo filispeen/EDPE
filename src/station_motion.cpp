@@ -17,8 +17,9 @@ bool StationMotionTracker::initialize(ID3D11Device* device) {
 
     D3D11_BUFFER_DESC desc{};
     desc.ByteWidth = sizeof(CelestialRecord);
-    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.Usage = D3D11_USAGE_DYNAMIC;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
     desc.StructureByteStride = sizeof(CelestialRecord);
     if (FAILED(device->CreateBuffer(&desc, nullptr, &buffer_))) {
@@ -222,7 +223,11 @@ bool StationMotionTracker::solveAndUpload(ID3D11DeviceContext* context,
         return false;
     }
 
-    context->UpdateSubresource(buffer_.Get(), 0, nullptr, &sol.record, 0, 0);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(context->Map(buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
+        std::memcpy(mapped.pData, &sol.record, sizeof(sol.record));
+        context->Unmap(buffer_.Get(), 0);
+    }
     active_ = true;
     lastInlierCount_ = sol.inlierCount;
     lastRotationDeg_ = sol.rotationDeg;

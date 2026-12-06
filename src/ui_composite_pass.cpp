@@ -2,6 +2,7 @@
 #include <cstring>
 #include "ui_composite_shader.h"
 
+#include "d3d_compile_flags.h"
 #include <cstdint>
 #include <d3dcompiler.h>
 #include "shader_cache.h"
@@ -41,11 +42,12 @@ bool UiCompositePass::initialize(ID3D11Device* device, ID3D11DeviceContext* cont
         return false;
     }
 
+    const UINT compileFlags = edpe::d3dCompileOptFlags();
     Microsoft::WRL::ComPtr<ID3DBlob> vertexCode, pixelCode;
     if (FAILED(edpe::compileShaderCached(kUiCompositeShader, sizeof(kUiCompositeShader) - 1, nullptr, nullptr,
-            nullptr, "vs_main", "vs_5_0", 0, 0, &vertexCode, nullptr)) ||
+            nullptr, "vs_main", "vs_5_0", compileFlags, 0, &vertexCode, nullptr)) ||
         FAILED(edpe::compileShaderCached(kUiCompositeShader, sizeof(kUiCompositeShader) - 1, nullptr, nullptr,
-            nullptr, "ps_main", "ps_5_0", 0, 0, &pixelCode, nullptr)) ||
+            nullptr, "ps_main", "ps_5_0", compileFlags, 0, &pixelCode, nullptr)) ||
         FAILED(device->CreateVertexShader(vertexCode->GetBufferPointer(),
             vertexCode->GetBufferSize(), nullptr, &vertexShader_)) ||
         FAILED(device->CreatePixelShader(pixelCode->GetBufferPointer(),
