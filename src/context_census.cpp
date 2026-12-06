@@ -12742,7 +12742,22 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_prev_eval_jitter_y = jy;
     } else {
         const DXGI_FORMAT bbFormat = concreteLdrColorFormat(backbufferDesc.Format);
-        const DXGI_FORMAT outFormat = isHdrColor ? concreteLdrColorFormat(srcColorDesc.Format) : bbFormat;
+        auto sanitizeUpscalerOutputFormat = [](DXGI_FORMAT fmt) -> DXGI_FORMAT {
+            switch (fmt) {
+            case DXGI_FORMAT_B8G8R8A8_UNORM:
+            case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            case DXGI_FORMAT_B8G8R8X8_UNORM:
+            case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+            case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+                return DXGI_FORMAT_R8G8B8A8_UNORM;
+            default:
+                return fmt;
+            }
+        };
+        const DXGI_FORMAT outFormat = isHdrColor
+            ? concreteLdrColorFormat(srcColorDesc.Format)
+            : sanitizeUpscalerOutputFormat(bbFormat);
 
         if (s_dlss_output_texture) {
             D3D11_TEXTURE2D_DESC cur{};
@@ -13096,7 +13111,33 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         /*hdr=*/false,
                         /*callerRestoresState=*/true);
                 if (!directBlitSharpened) {
-                    context->CopyResource(backbuffer, resolvedWorldTex);
+                    bool formatMatchesBb = (resolvedWorldTex == backbuffer);
+                    if (!formatMatchesBb && resolvedWorldTex) {
+                        if (resolvedWorldTex == s_dlss_output_texture.Get()) {
+                            formatMatchesBb = (outFormat == bbFormat);
+                        } else {
+                            D3D11_TEXTURE2D_DESC rwDesc{};
+                            resolvedWorldTex->GetDesc(&rwDesc);
+                            formatMatchesBb = (concreteLdrColorFormat(rwDesc.Format) == bbFormat);
+                        }
+                    }
+                    if (!formatMatchesBb && s_backbuffer_rtv && resolvedWorldSrv) {
+                        if (!s_linear_blit_pass || s_linear_blit_pass->device() != device.Get()) {
+                            auto blitPass = std::make_unique<edpe::LinearBlitPass>();
+                            if (blitPass->initialize(device.Get())) {
+                                s_linear_blit_pass = std::move(blitPass);
+                            }
+                        }
+                        if (s_linear_blit_pass && s_linear_blit_pass->device() == device.Get()) {
+                            s_linear_blit_pass->blit(
+                                context, resolvedWorldSrv, s_backbuffer_rtv.Get(),
+                                backbufferDesc.Width, backbufferDesc.Height, /*callerRestoresState=*/true);
+                        } else {
+                            context->CopyResource(backbuffer, resolvedWorldTex);
+                        }
+                    } else {
+                        context->CopyResource(backbuffer, resolvedWorldTex);
+                    }
                 }
             };
             if (canCompositeUi) {

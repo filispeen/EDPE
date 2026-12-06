@@ -183,9 +183,20 @@ bool DittoSrPass::initialize(ID3D11Device* device) {
     return true;
 }
 
-void DittoSrPass::shutdown() {
+void DittoSrPass::releaseResources() {
     releaseTextures();
     stagingOut_ = {};
+    cachedDirectDestTex_ = nullptr;
+    cachedDirectDestFmt_ = DXGI_FORMAT_UNKNOWN;
+    cachedDirectOutUav_.Reset();
+    resetPending_ = true;
+    cur_ = 0;
+    prevJit_[0] = 0.0f;
+    prevJit_[1] = 0.0f;
+}
+
+void DittoSrPass::shutdown() {
+    releaseResources();
     csConvert_.Reset();
     csMotion_.Reset();
     csUpscale_.Reset();
@@ -197,12 +208,9 @@ void DittoSrPass::shutdown() {
     sampler_.Reset();
     device_ = nullptr;
     initialized_ = false;
-    resetPending_ = true;
-    cur_ = 0;
-    prevJit_[0] = 0.0f;
-    prevJit_[1] = 0.0f;
-    cachedSupportFmt_ = DXGI_FORMAT_UNKNOWN;
-    cachedSupportOk_ = false;
+    for (auto& entry : supportCache_) {
+        entry = {};
+    }
 }
 
 bool DittoSrPass::makeTex(Tex& t, uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
@@ -284,8 +292,9 @@ bool DittoSrPass::ensureStagingOutput(uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
 }
 
 bool DittoSrPass::supportsTypedUavStore(DXGI_FORMAT fmt) {
-    if (fmt == cachedSupportFmt_) return cachedSupportOk_;
-    cachedSupportFmt_ = fmt;
+    for (const auto& entry : supportCache_) {
+        if (entry.fmt == fmt) return entry.ok;
+    }
     const DXGI_FORMAT viewFmt = dittoSrViewFormat(fmt, true);
     UINT s1 = 0;
     D3D11_FEATURE_DATA_FORMAT_SUPPORT2 fs2{viewFmt, 0};
@@ -294,13 +303,17 @@ bool DittoSrPass::supportsTypedUavStore(DXGI_FORMAT fmt) {
         ((s1 & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) != 0) &&
         SUCCEEDED(device_->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &fs2, sizeof(fs2))) &&
         ((fs2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0);
-    cachedSupportOk_ = ok;
+    for (size_t i = 3; i > 0; --i) {
+        supportCache_[i] = supportCache_[i - 1];
+    }
+    supportCache_[0] = {fmt, ok};
     return ok;
 }
 
 bool DittoSrPass::evaluate(ID3D11DeviceContext* context,
                            const TemporalFrameInputs& inputs,
-                           ID3D11Texture2D* destinationTexture) {
+                           ID3D11Texture2D* destinationTexture,
+                           bool callerRestoresState) {
     if (!initialized_ || !device_ || !context) return false;
     const uint32_t rw = inputs.renderWidth;
     const uint32_t rh = inputs.renderHeight;
@@ -349,14 +362,25 @@ bool DittoSrPass::evaluate(ID3D11DeviceContext* context,
         ((destDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0) &&
         supportsTypedUavStore(uavFmt);
 
-    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> directOutUav;
+    bool usingDirectOut = false;
     ID3D11UnorderedAccessView* vOut = nullptr;
     if (directUav) {
-        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
-        ud.Format = uavFmt;
-        ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-        if (SUCCEEDED(device_->CreateUnorderedAccessView(destTex, &ud, &directOutUav))) {
-            vOut = directOutUav.Get();
+        if (cachedDirectDestTex_ == destTex && cachedDirectDestFmt_ == uavFmt && cachedDirectOutUav_) {
+            vOut = cachedDirectOutUav_.Get();
+            usingDirectOut = true;
+        } else {
+            cachedDirectOutUav_.Reset();
+            cachedDirectDestTex_ = nullptr;
+            cachedDirectDestFmt_ = DXGI_FORMAT_UNKNOWN;
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.Format = uavFmt;
+            ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+            if (SUCCEEDED(device_->CreateUnorderedAccessView(destTex, &ud, &cachedDirectOutUav_))) {
+                cachedDirectDestTex_ = destTex;
+                cachedDirectDestFmt_ = uavFmt;
+                vOut = cachedDirectOutUav_.Get();
+                usingDirectOut = true;
+            }
         }
     }
     if (!vOut) {
@@ -373,7 +397,9 @@ bool DittoSrPass::evaluate(ID3D11DeviceContext* context,
 
     const DXGI_FORMAT histFmt = settings_.history10Bit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
     const bool useAntiShimmer = (settings_.antiShimmer != 0.0f);
-    const DXGI_FORMAT stabFmt = useAntiShimmer ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_FLOAT;
+    const DXGI_FORMAT preferredStabFmt = useAntiShimmer ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM;
+    const DXGI_FORMAT fallbackStabFmt = useAntiShimmer ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_FLOAT;
+    const DXGI_FORMAT stabFmt = supportsTypedUavStore(preferredStabFmt) ? preferredStabFmt : fallbackStabFmt;
 
     bool resized = false;
     if (!ensureTextures(context, rw, rh, ow, oh, histFmt, stabFmt, &resized)) {
@@ -407,7 +433,9 @@ bool DittoSrPass::evaluate(ID3D11DeviceContext* context,
     context->Unmap(cb_.Get(), 0);
 
     SavedComputeState saved;
-    saved.save(context);
+    if (!callerRestoresState) {
+        saved.save(context);
+    }
 
     ID3D11Buffer* cbRaw = cb_.Get();
     ID3D11SamplerState* sampRaw = sampler_.Get();
@@ -485,9 +513,17 @@ bool DittoSrPass::evaluate(ID3D11DeviceContext* context,
         runPass(csSharpen_.Get(), s, u, (ow + 7u) / 8u, (oh + 7u) / 8u);
     }
 
-    saved.restore(context);
+    if (!callerRestoresState) {
+        saved.restore(context);
+    } else {
+        ID3D11UnorderedAccessView* nullUavs[kDittoUavs]{};
+        ID3D11ShaderResourceView* nullSrvs[kDittoSrvs]{};
+        context->CSSetUnorderedAccessViews(0, kDittoUavs, nullUavs, nullptr);
+        context->CSSetShaderResources(0, kDittoSrvs, nullSrvs);
+        context->CSSetShader(nullptr, nullptr, 0);
+    }
 
-    if (!directOutUav && stagingOut_.res) {
+    if (!usingDirectOut && stagingOut_.res) {
         context->CopyResource(destTex, stagingOut_.res.Get());
     }
     return true;

@@ -20,12 +20,14 @@ struct TaaSettings {
 class TaaPass {
 public:
     static constexpr DXGI_FORMAT kHistoryFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    static constexpr DXGI_FORMAT kAuxFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
     TaaPass() = default;
     ~TaaPass() = default;
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context);
     void shutdown();
+    void releaseResources();
 
     bool render(ID3D11DeviceContext* context,
         ID3D11ShaderResourceView* currentFrameSrv,
@@ -91,7 +93,7 @@ public:
 
 private:
     bool ensureRenderResources(uint32_t renderWidth, uint32_t renderHeight);
-    bool ensureOutputResources(uint32_t width, uint32_t height, DXGI_FORMAT format);
+    bool ensureOutputResources(uint32_t width, uint32_t height, DXGI_FORMAT format, bool needAux = true);
     bool ensurePostTexture(bool needPost);
     bool ensurePrevDepthTexture(uint32_t renderWidth, uint32_t renderHeight);
 

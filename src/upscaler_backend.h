@@ -316,10 +316,12 @@ public:
 
     void setSettings(const DittoSrSettings& settings) { pass_.setSettings(settings); }
     const DittoSrSettings& getSettings() const { return pass_.getSettings(); }
+    void setCallerRestoresState(bool restores) { callerRestoresState_ = restores; }
 
 private:
     DittoSrPass pass_;
     ID3D11Device* device_ = nullptr;
+    bool callerRestoresState_ = false;
 };
 
 // Intel XeSS Super Resolution & Native AA backend (D3D11->D3D12 bridge via libxess.dll).

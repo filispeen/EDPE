@@ -289,6 +289,7 @@ class DittoSrPass {
 public:
     bool initialize(ID3D11Device* device);
     void shutdown();
+    void releaseResources();
 
     bool isInitialized() const { return initialized_; }
     const wchar_t* lastError() const { return lastError_; }
@@ -304,7 +305,8 @@ public:
 
     bool evaluate(ID3D11DeviceContext* context,
                   const TemporalFrameInputs& inputs,
-                  ID3D11Texture2D* destinationTexture);
+                  ID3D11Texture2D* destinationTexture,
+                  bool callerRestoresState = false);
 
 private:
     struct Tex {
@@ -353,8 +355,14 @@ private:
     Tex expo_[2];
     Tex stagingOut_;
 
-    DXGI_FORMAT cachedSupportFmt_ = DXGI_FORMAT_UNKNOWN;
-    bool cachedSupportOk_ = false;
+    struct FormatSupportEntry {
+        DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+        bool ok = false;
+    };
+    FormatSupportEntry supportCache_[4]{};
+    ID3D11Texture2D* cachedDirectDestTex_ = nullptr;
+    DXGI_FORMAT cachedDirectDestFmt_ = DXGI_FORMAT_UNKNOWN;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> cachedDirectOutUav_;
 };
 
 } // namespace edpe

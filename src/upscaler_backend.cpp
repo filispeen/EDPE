@@ -1230,7 +1230,7 @@ bool DittoSrUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     ID3D11RenderTargetView* /*destinationRtv*/,
     ID3D11Texture2D* destinationTexture) {
     if (!isAvailable() || !context) return false;
-    return pass_.evaluate(context, inputs, destinationTexture);
+    return pass_.evaluate(context, inputs, destinationTexture, callerRestoresState_);
 }
 
 void DittoSrUpscalerBackend::resetHistory() {
@@ -1623,6 +1623,7 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
     bool evalSuccess = false;
     {
         EvaluatingUpscalerGuard evalGuard;
+        dittoSrBackend_.setCallerRestoresState(callerRestoresState);
         evalSuccess = backend->evaluate(context, inputs, destinationRtv, destinationTexture);
         if (evalSuccess && inputs.sharpness > 0.0f &&
             currentBackendType_ != UpscalerBackend::Taa &&
@@ -1742,6 +1743,7 @@ bool UpscalerManager::evaluateBackend(UpscalerBackend backendType,
     bool evalSuccess = false;
     {
         EvaluatingUpscalerGuard evalGuard;
+        dittoSrBackend_.setCallerRestoresState(false);
         evalSuccess = backend->evaluate(context, inputs, destinationRtv, destinationTexture);
         if (evalSuccess && inputs.sharpness > 0.0f &&
             backendType != UpscalerBackend::Taa &&

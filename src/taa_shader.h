@@ -483,7 +483,7 @@ cbuffer TaaResolveCB : register(b0) {
 
 Texture2D<float4> g_CurrColor    : register(t0); // Render-res color (jittered)
 Texture2D<float4> g_HistoryColor : register(t1); // Output-res R16G16B16A16_FLOAT (prev frame)
-Texture2D<float4> g_HistoryAux   : register(t2); // Output-res R16G16B16A16_FLOAT (sampleCount, lockLife, oscillation, prevSignedDelta)
+Texture2D<float4> g_HistoryAux   : register(t2); // Output-res R8G8B8A8_UNORM (sampleCount/64, lockLife, oscillation, 0)
 Texture2D<float4> g_Prepass      : register(t3); // Render-res RG=dilatedMvUV, B=disocc, A=thinFeature
 Texture2D<uint>   g_MotionClass  : register(t4); // Render-res R8_UINT
 Texture2D<float>  g_ReactiveMask : register(t5); // Render-res R8_UNORM
@@ -491,7 +491,7 @@ Texture2D<float4> g_PrevPrepass  : register(t6); // Previous-frame Prepass for 2
 Texture2D<float2> g_PatchDiv     : register(t7); // Half-res unvectored-motion patch divergence
 
 RWTexture2D<float4> g_OutColor   : register(u0); // Output-res R16G16B16A16_FLOAT
-RWTexture2D<float4> g_OutAux     : register(u1); // Output-res R16G16B16A16_FLOAT
+RWTexture2D<float4> g_OutAux     : register(u1); // Output-res R8G8B8A8_UNORM
 
 SamplerState g_LinearClamp : register(s0);
 SamplerState g_PointClamp  : register(s1);
@@ -778,7 +778,7 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     if (gammaAndReset.z > 0.5f) {
         float3 outRgb = TonemapInverse(YCoCgToRGB(filteredCurr), effectiveHdr);
         g_OutColor[px] = float4(outRgb, centerAlpha);
-        g_OutAux[px]   = float4(1.0f, 0.0f, 0.0f, 0.0f);
+        g_OutAux[px]   = float4(1.0f / 64.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
 
@@ -798,11 +798,11 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     } else if (isExactStatHistory) {
         histTm  = TonemapForward(g_HistoryColor.Load(int3(px, 0)).rgb, effectiveHdr);
         prevAux = g_HistoryAux.Load(int3(px, 0));
-        prevSamples = prevAux.x;
+        prevSamples = prevAux.x * 64.0f;
     } else {
         histTm  = SampleHistoryCatmullRom(prevUV, effectiveHdr);
         prevAux = g_HistoryAux.SampleLevel(g_LinearClamp, prevUV, 0.0f);
-        prevSamples = prevAux.x;
+        prevSamples = prevAux.x * 64.0f;
         if (velMagPx > 0.85f) {
             // Point-min sampleCount across 2x2 footprint in faster motion (>0.85px) so high history counts
             // never bleed across silhouettes, while sub-pixel (<0.85px) thin features keep their count.
@@ -811,8 +811,8 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
             float s10 = g_HistoryAux.Load(int3(clamp(auxBase + int2(1, 0), int2(0, 0), maxOutPx), 0)).x;
             float s01 = g_HistoryAux.Load(int3(clamp(auxBase + int2(0, 1), int2(0, 0), maxOutPx), 0)).x;
             float s11 = g_HistoryAux.Load(int3(clamp(auxBase + int2(1, 1), int2(0, 0), maxOutPx), 0)).x;
-            float minSamples = min(min(s00, s10), min(s01, s11));
-            prevSamples = lerp(prevAux.x, minSamples, saturate((velMagPx - 0.85f) * 2.0f));
+            float minSamples = min(min(s00, s10), min(s01, s11)) * 64.0f;
+            prevSamples = lerp(prevSamples, minSamples, saturate((velMagPx - 0.85f) * 2.0f));
         }
     }
 
@@ -830,7 +830,6 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
 
     float prevLockLife    = prevAux.y;
     float prevOsc         = prevAux.z;
-    float prevSignedDelta = prevAux.w;
 
     // 3. 2D Vector velocity shock + Thin-feature lock update
     float velShock = 0.0f;
@@ -983,7 +982,6 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     float unvectoredFlag = saturate(patchDiv + neighborShifted + clipExcursion);
     float rawInstab = saturate((lumaDiff - 0.04f) * 6.0f) * (1.0f - disocc) * (1.0f - reactive) * (1.0f - unvectoredFlag);
     float oscillation = lerp(prevOsc * 0.85f, rawInstab, 0.35f) * (1.0f - unvectoredFlag);
-    float currDelta = centerYCoCg.x - histYCoCg.x;
 
     // 5. Progressive convergence + Resample-Blur Compensation + Clip Rejection
     float clipReject = saturate((maUnit - excThresh) * 0.45f) * significantClip * (1.0f - thinProtect);
@@ -1047,7 +1045,7 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     }
 
     g_OutColor[px] = float4(outRgb, centerAlpha);
-    g_OutAux[px]   = float4(newSamples, lockLife, oscillation, currDelta);
+    g_OutAux[px]   = float4(newSamples * (1.0f / 64.0f), lockLife, oscillation, 0.0f);
 }
 )";
 
@@ -1138,7 +1136,7 @@ void cs_taa_post_rcas(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThr
 #endif
 
     float4 aux = g_TaaAux.Load(int3(px, 0));
-    float sampleGate = saturate((aux.x - 1.0f) * 0.25f + 0.20f);
+    float sampleGate = saturate((aux.x * 64.0f - 1.0f) * 0.25f + 0.20f);
     float effSharp = saturate(g_Sharpness) * (1.0f - saturate(aux.z * 1.25f)) * sampleGate;
 
     float3 minRGB = min(cTm, min(min(nTm, sTm), min(wTm, eTm)));
@@ -1211,7 +1209,7 @@ float4 applyInlinePostRcas(int2 px, int2 maxPx, float sharpness) {
     float3 eTm = TonemapForwardBlit(g_DisplayColor.Load(int3(clamp(px + int2( 1, 0), int2(0, 0), maxPx), 0)).rgb);
 
     float4 aux = g_Aux.Load(int3(px, 0));
-    float sampleGate = saturate((aux.x - 1.0f) * 0.25f + 0.20f);
+    float sampleGate = saturate((aux.x * 64.0f - 1.0f) * 0.25f + 0.20f);
     float effSharp = saturate(sharpness) * (1.0f - saturate(aux.z * 1.25f)) * sampleGate;
 
     float3 minRGB = min(cTm, min(min(nTm, sTm), min(wTm, eTm)));
@@ -1250,7 +1248,7 @@ float3 computeDebugColor(int2 px, float2 uv) {
         return lerp(float3(bg, bg, bg), float3(1.0f, 0.25f, 0.85f), v);
     } else if (debugInfo.x == 4u) {
         // 4 = SampleCount (red 0 -> yellow 0.5 -> green 1.0 over 1..16)
-        float t = saturate((aux.x - 1.0f) / 15.0f);
+        float t = saturate((aux.x * 64.0f - 1.0f) / 15.0f);
         float3 lowMid = lerp(float3(0.95f, 0.10f, 0.10f), float3(0.95f, 0.85f, 0.10f), saturate(t * 2.0f));
         float3 midHi  = lerp(float3(0.95f, 0.85f, 0.10f), float3(0.10f, 0.90f, 0.25f), saturate((t - 0.5f) * 2.0f));
         float3 heat   = (t < 0.5f) ? lowMid : midHi;

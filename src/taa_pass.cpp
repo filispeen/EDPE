@@ -302,24 +302,7 @@ bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
     return true;
 }
 
-void TaaPass::shutdown() {
-    prepassCs_.Reset();
-    patchDivCs_.Reset();
-    resolveCs_.Reset();
-    postRcasCs_.Reset();
-    debugCs_.Reset();
-    basicResolveCs_.Reset();
-    blitVs_.Reset();
-    blitPs_.Reset();
-    linearSampler_.Reset();
-    pointSampler_.Reset();
-    prepassCb_.Reset();
-    patchDivCb_.Reset();
-    resolveCb_.Reset();
-    postRcasCb_.Reset();
-    blitCb_.Reset();
-    basicResolveCb_.Reset();
-
+void TaaPass::releaseResources() {
     for (int i = 0; i < 2; ++i) {
         prepassTex_[i].Reset();
         prepassSrv_[i].Reset();
@@ -350,7 +333,6 @@ void TaaPass::shutdown() {
     hasPrevPrepass_ = false;
     cachedDestRtv_.Reset();
     cachedDestTexture_ = nullptr;
-    device_ = nullptr;
     renderWidth_ = 0;
     renderHeight_ = 0;
     patchWidth_ = 0;
@@ -363,6 +345,28 @@ void TaaPass::shutdown() {
     historyFormat_ = DXGI_FORMAT_UNKNOWN;
     resetRequested_ = true;
     framesSinceReset_ = 0;
+}
+
+void TaaPass::shutdown() {
+    prepassCs_.Reset();
+    patchDivCs_.Reset();
+    resolveCs_.Reset();
+    postRcasCs_.Reset();
+    debugCs_.Reset();
+    basicResolveCs_.Reset();
+    blitVs_.Reset();
+    blitPs_.Reset();
+    linearSampler_.Reset();
+    pointSampler_.Reset();
+    prepassCb_.Reset();
+    patchDivCb_.Reset();
+    resolveCb_.Reset();
+    postRcasCb_.Reset();
+    blitCb_.Reset();
+    basicResolveCb_.Reset();
+
+    releaseResources();
+    device_ = nullptr;
 }
 
 bool TaaPass::ensureRenderResources(uint32_t renderWidth, uint32_t renderHeight) {
@@ -472,7 +476,7 @@ bool TaaPass::ensurePrevDepthTexture(uint32_t renderWidth, uint32_t renderHeight
     return true;
 }
 
-bool TaaPass::ensureOutputResources(uint32_t width, uint32_t height, DXGI_FORMAT format) {
+bool TaaPass::ensureOutputResources(uint32_t width, uint32_t height, DXGI_FORMAT format, bool needAux) {
     if (!device_ || width == 0 || height == 0 || format == DXGI_FORMAT_UNKNOWN) return false;
 
     if (historyTexture_[0] || historyTexture_[1]) {
@@ -501,7 +505,10 @@ bool TaaPass::ensureOutputResources(uint32_t width, uint32_t height, DXGI_FORMAT
         }
     }
 
-    if (!historyTexture_[0] || !historyTexture_[1] || !historyAuxTex_[0] || !historyAuxTex_[1]) {
+    const bool needHistoryAlloc = (!historyTexture_[0] || !historyTexture_[1]);
+    const bool needAuxAlloc = needAux && (!historyAuxTex_[0] || !historyAuxTex_[1]);
+
+    if (needHistoryAlloc || needAuxAlloc) {
         D3D11_TEXTURE2D_DESC td{};
         td.Width = width;
         td.Height = height;
@@ -510,36 +517,52 @@ bool TaaPass::ensureOutputResources(uint32_t width, uint32_t height, DXGI_FORMAT
         td.Format = format;
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+
+        D3D11_TEXTURE2D_DESC auxDesc = td;
+        auxDesc.Format = kAuxFormat;
 
         for (int i = 0; i < 2; ++i) {
-            if (FAILED(device_->CreateTexture2D(&td, nullptr, &historyTexture_[i])) ||
-                FAILED(device_->CreateShaderResourceView(historyTexture_[i].Get(), nullptr, &historySrv_[i])) ||
-                FAILED(device_->CreateUnorderedAccessView(historyTexture_[i].Get(), nullptr, &historyUav_[i])) ||
-                FAILED(device_->CreateTexture2D(&td, nullptr, &historyAuxTex_[i])) ||
-                FAILED(device_->CreateShaderResourceView(historyAuxTex_[i].Get(), nullptr, &historyAuxSrv_[i])) ||
-                FAILED(device_->CreateUnorderedAccessView(historyAuxTex_[i].Get(), nullptr, &historyAuxUav_[i]))) {
-                for (int j = 0; j < 2; ++j) {
-                    historyTexture_[j].Reset();
-                    historySrv_[j].Reset();
-                    historyUav_[j].Reset();
-                    historyAuxTex_[j].Reset();
-                    historyAuxSrv_[j].Reset();
-                    historyAuxUav_[j].Reset();
+            if (needHistoryAlloc) {
+                if (FAILED(device_->CreateTexture2D(&td, nullptr, &historyTexture_[i])) ||
+                    FAILED(device_->CreateShaderResourceView(historyTexture_[i].Get(), nullptr, &historySrv_[i])) ||
+                    FAILED(device_->CreateUnorderedAccessView(historyTexture_[i].Get(), nullptr, &historyUav_[i]))) {
+                    for (int j = 0; j < 2; ++j) {
+                        historyTexture_[j].Reset();
+                        historySrv_[j].Reset();
+                        historyUav_[j].Reset();
+                        historyAuxTex_[j].Reset();
+                        historyAuxSrv_[j].Reset();
+                        historyAuxUav_[j].Reset();
+                    }
+                    return false;
                 }
-                return false;
+                SetD3D11DebugName(historyTexture_[i].Get(), i == 0 ? "EDPE_TaaHistory0" : "EDPE_TaaHistory1");
             }
-            SetD3D11DebugName(historyTexture_[i].Get(), i == 0 ? "EDPE_TaaHistory0" : "EDPE_TaaHistory1");
-            SetD3D11DebugName(historyAuxTex_[i].Get(), i == 0 ? "EDPE_TaaHistoryAux0" : "EDPE_TaaHistoryAux1");
+            if (needAuxAlloc) {
+                if (FAILED(device_->CreateTexture2D(&auxDesc, nullptr, &historyAuxTex_[i])) ||
+                    FAILED(device_->CreateShaderResourceView(historyAuxTex_[i].Get(), nullptr, &historyAuxSrv_[i])) ||
+                    FAILED(device_->CreateUnorderedAccessView(historyAuxTex_[i].Get(), nullptr, &historyAuxUav_[i]))) {
+                    for (int j = 0; j < 2; ++j) {
+                        historyAuxTex_[j].Reset();
+                        historyAuxSrv_[j].Reset();
+                        historyAuxUav_[j].Reset();
+                    }
+                    return false;
+                }
+                SetD3D11DebugName(historyAuxTex_[i].Get(), i == 0 ? "EDPE_TaaHistoryAux0" : "EDPE_TaaHistoryAux1");
+            }
         }
 
-        historyReadIdx_ = 0;
-        historyWidth_ = width;
-        historyHeight_ = height;
-        historyFormat_ = format;
+        if (needHistoryAlloc) {
+            historyReadIdx_ = 0;
+            historyWidth_ = width;
+            historyHeight_ = height;
+            historyFormat_ = format;
+            hasPrevDepthCopy_ = false;
+            hasPrevPrepass_ = false;
+        }
         resetRequested_ = true;
-        hasPrevDepthCopy_ = false;
-        hasPrevPrepass_ = false;
         framesSinceReset_ = 0;
     }
 
@@ -606,7 +629,7 @@ bool TaaPass::render(ID3D11DeviceContext* context,
     const uint32_t rH = (renderHeight > 0) ? renderHeight : height;
 
     if (!ensureRenderResources(rW, rH) ||
-        !ensureOutputResources(width, height, kHistoryFormat)) {
+        !ensureOutputResources(width, height, kHistoryFormat, /*needAux=*/true)) {
         return false;
     }
 
@@ -1076,7 +1099,7 @@ bool TaaPass::renderBasic(ID3D11DeviceContext* context,
     const uint32_t rW = (renderWidth > 0) ? renderWidth : width;
     const uint32_t rH = (renderHeight > 0) ? renderHeight : height;
 
-    if (!ensureOutputResources(width, height, kHistoryFormat)) {
+    if (!ensureOutputResources(width, height, kHistoryFormat, /*needAux=*/false)) {
         return false;
     }
 
