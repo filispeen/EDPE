@@ -236,7 +236,8 @@ bool NvidiaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
         colorIn, evalOut, depthIn, motionIn,
         inputs.renderWidth, inputs.renderHeight,
         inputs.outputWidth, inputs.outputHeight,
-        mode, NgxContext::get_preset());
+        mode, NgxContext::get_preset(),
+        inputs.reactiveMask);
 
     if (!evalOk) {
         return false;

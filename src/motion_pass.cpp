@@ -375,7 +375,8 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
     float emissiveReactiveScale,
     ID3D11ShaderResourceView* holoMask,
     bool keepPrevCanonicalDepth,
-    const MotionPassExternalOutputs* externalOutputs) {
+    const MotionPassExternalOutputs* externalOutputs,
+    bool conservativeReactive) {
     if (!device_ || !depth || !width || !height ||
         !(now.scaleX > 0 && now.scaleY > 0 && now.depthB > 0 &&
           previous.scaleX > 0 && previous.scaleY > 0) ||
@@ -401,7 +402,8 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
         (enableReactiveOutput ? 512 : 0) |
         (inSrv ? 1024 : 0) |
         (useEmissive ? 2048 : 0) |
-        (holoMask != nullptr ? 4096 : 0);
+        (holoMask != nullptr ? 4096 : 0) |
+        ((enableReactiveOutput && conservativeReactive) ? 8192 : 0);
     // Precompute relative view-space transform M_rel = R_prev^T * R_now,
     // t_rel = R_prev^T * (t_now - t_prev) in double precision on CPU to avoid
     // float32 cancellation during translation and halve per-pixel ALU.
@@ -590,7 +592,8 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     }
 
     if (enableClassOutput && !class_output_uav_) flags &= ~4;
-    if (enableReactiveOutput && !reactive_output_uav_) flags &= ~512;
+    if (enableReactiveOutput && !reactive_output_uav_) flags &= ~(512 | 8192);
+    if (!enableReactiveOutput) flags &= ~(512 | 8192);
     if (!emissiveColor || !enableReactiveOutput || !reactive_output_uav_) flags &= ~2048;
     if (!weaponMotion || !activeStencilSrv) flags &= ~16;
     if (!celestialRecords) flags &= ~32;

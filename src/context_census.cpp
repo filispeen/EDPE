@@ -11864,6 +11864,40 @@ void finalizeHudMaskForFrame(ID3D11DeviceContext* context, unsigned long long cu
     }
 }
 
+static void applySamplerAnisoPolicy(edpe::SamplerBiasManager& samplerMgr,
+                                    edpe::UpscalerBackend backend,
+                                    bool upscaleActive,
+                                    UINT renderW,
+                                    UINT outputW,
+                                    float liveBias,
+                                    bool taaForceAniso16x) {
+    if (!upscaleActive || backend == edpe::UpscalerBackend::None) {
+        samplerMgr.setForceAniso16x(false);
+        samplerMgr.setNativeTaaBiasGuard(false);
+        return;
+    }
+    if (backend == edpe::UpscalerBackend::Taa) {
+        const bool nativeTaa = (renderW == 0 || outputW == 0 || renderW >= outputW);
+        samplerMgr.setForceAniso16x(taaForceAniso16x);
+        samplerMgr.setNativeTaaBiasGuard(nativeTaa);
+    } else if (backend == edpe::UpscalerBackend::AmdFsr ||
+               backend == edpe::UpscalerBackend::DittoSr ||
+               backend == edpe::UpscalerBackend::IntelXess) {
+        samplerMgr.setForceAniso16x(true);
+        samplerMgr.setNativeTaaBiasGuard(false);
+    } else if (backend == edpe::UpscalerBackend::NvidiaDlss) {
+        // Pair sub-native negative MipLODBias with 16x AF (NVIDIA DLSS Guide §3.5) to prevent
+        // grazing-angle mip aliasing/pixelation on thin cables/struts, keeping native DLAA untouched.
+        const bool subNativeBias = (liveBias < -0.05f) ||
+                                   (renderW > 0 && outputW > 0 && renderW < outputW);
+        samplerMgr.setForceAniso16x(subNativeBias);
+        samplerMgr.setNativeTaaBiasGuard(false);
+    } else {
+        samplerMgr.setForceAniso16x(false);
+        samplerMgr.setNativeTaaBiasGuard(false);
+    }
+}
+
 void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendered,
     ID3D11Texture2D* backbuffer) {
     edpe::ScopedProfileTimer profTimer(edpe::ProfileZone::TemporalUpscale);
@@ -11991,14 +12025,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             : 0.0f;
         auto& samplerMgr = edpe::SamplerBiasManager::instance();
         samplerMgr.setTargetBias(liveBias);
-        if (upscale_active && activeBackend == edpe::UpscalerBackend::Taa) {
-            const bool nativeTaa = (depthDesc.Width == 0 || outW == 0 || depthDesc.Width >= outW);
-            samplerMgr.setForceAniso16x(edpe::Config::instance().taaForceAniso16x);
-            samplerMgr.setNativeTaaBiasGuard(nativeTaa);
-        } else {
-            samplerMgr.setForceAniso16x(false);
-            samplerMgr.setNativeTaaBiasGuard(false);
-        }
+        applySamplerAnisoPolicy(samplerMgr, activeBackend, upscale_active,
+            depthDesc.Width, outW, liveBias, edpe::Config::instance().taaForceAniso16x);
     }
     const bool hdrInput = edpe::Config::instance().hdrInput;
 
@@ -12636,9 +12664,12 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 // Do not feed MotionPass depth-disocclusion/emissive OutReactive into FSR 3.1.2
                 // or DittoSR: subpixel jitter on 1-2px thin geometry and static emissive lights
                 // triggers OutReactive=0.85..1.0 every frame, wiping temporal history and causing
-                // heavy 1-2px shimmering. Both FSR 3.1.2 and DittoSR have their own thin-feature-safe
-                // disocclusion and auto-reactive logic (like DLSS and FSR 4).
-                const bool wantReactiveMask = (activeBackend == edpe::UpscalerBackend::Taa);
+                // heavy 1-2px shimmering. For NVIDIA DLSS, feed conservative closer-occluder-only
+                // disocclusion (no emissives) via pInBiasCurrentColorMask so distant horizon
+                // disocclusions clear cleanly while thin foreground cables keep full temporal AA.
+                const bool isNvidiaBackend = (activeBackend == edpe::UpscalerBackend::NvidiaDlss);
+                const bool wantReactiveMask =
+                    (activeBackend == edpe::UpscalerBackend::Taa) || isNvidiaBackend;
                 const bool wantMotionClass =
                     want_motion_class_debug ||
                     (activeBackend == edpe::UpscalerBackend::Taa) ||
@@ -12700,7 +12731,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 const float emScale = s_emissive_reactive_scale.load(std::memory_order_relaxed);
                 const bool emEnabled = s_emissive_reactive_enabled.load(std::memory_order_relaxed) && (emScale > 0.0f);
                 ID3D11ShaderResourceView* emissiveSrv =
-                    (wantReactiveMask && emEnabled && !eval_reset && s_emissive_rtv3_srv &&
+                    (activeBackend == edpe::UpscalerBackend::Taa && emEnabled && !eval_reset &&
+                     s_emissive_rtv3_srv &&
                      s_emissive_rtv3_frame == rendered &&
                      s_emissive_rtv3_width == depthDesc.Width &&
                      s_emissive_rtv3_height == depthDesc.Height &&
@@ -12773,7 +12805,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     /*emissiveReactiveScale=*/emScale,
                     /*holoMask=*/holoMaskSrv,
                     /*keepPrevCanonicalDepth=*/keepPrevCanonical,
-                    /*externalOutputs=*/extMotionPtr);
+                    /*externalOutputs=*/extMotionPtr,
+                    /*conservativeReactive=*/isNvidiaBackend);
                 if (s_celestial_motion.isInitialized()) {
                     s_celestial_motion.beginFrame();
                 }
@@ -12878,7 +12911,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                              srcColorDesc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS);
     inputs.colorIsHdr = isHdrColor;
 
-    if (activeBackend == edpe::UpscalerBackend::Taa &&
+    if ((activeBackend == edpe::UpscalerBackend::Taa ||
+         activeBackend == edpe::UpscalerBackend::NvidiaDlss) &&
         motion_pass && need_motion) {
         inputs.reactiveMask = motion_pass->reactiveMaskTexture();
         inputs.reactiveMaskSrv = motion_pass->reactiveMask();
@@ -17268,21 +17302,8 @@ void ContextCensusRefreshMipLodBias() {
         oW,
         cfg.mipLodBiasOffset);
     samplerMgr.setTargetBias(bias);
-    if (backend == edpe::UpscalerBackend::Taa) {
-        const bool nativeTaa = (rW == 0 || oW == 0 || rW >= oW);
-        samplerMgr.setForceAniso16x(cfg.taaForceAniso16x);
-        samplerMgr.setNativeTaaBiasGuard(nativeTaa);
-    } else if (backend == edpe::UpscalerBackend::AmdFsr ||
-               backend == edpe::UpscalerBackend::DittoSr ||
-               backend == edpe::UpscalerBackend::IntelXess) {
-        // Non-neural upscalers (FSR 3.1.2 / DittoSR) benefit from 16x anisotropy under negative
-        // MipLODBias on grazing-angle 1-2px details; NVIDIA DLSS remains untouched in the else branch.
-        samplerMgr.setForceAniso16x(true);
-        samplerMgr.setNativeTaaBiasGuard(false);
-    } else {
-        samplerMgr.setForceAniso16x(false);
-        samplerMgr.setNativeTaaBiasGuard(false);
-    }
+    applySamplerAnisoPolicy(samplerMgr, backend, /*upscaleActive=*/true,
+        rW, oW, bias, cfg.taaForceAniso16x);
 }
 
 void ContextCensusApplyTaaSettings() {

@@ -842,7 +842,8 @@ bool NgxContext::evaluateDlss(ID3D11DeviceContext* context,
     uint32_t outputWidth,
     uint32_t outputHeight,
     UpscaleMode mode,
-    uint32_t preset) {
+    uint32_t preset,
+    ID3D11Resource* biasCurrentColorMask) {
 #if defined(EDPE_ENABLE_NGX) && EDPE_ENABLE_NGX
     if (!context || !colorIn || !outputUav || !depthIn || !motionIn) return false;
     const uint32_t usePreset = preset ? preset : g_ngx_state.preset;
@@ -865,7 +866,7 @@ bool NgxContext::evaluateDlss(ID3D11DeviceContext* context,
     ep.InReset = (params.inReset || g_ngx_state.reset_requested || slot.reset_requested) ? 1 : 0;
     ep.InMVScaleX = params.motionScaleX;
     ep.InMVScaleY = params.motionScaleY;
-    ep.pInBiasCurrentColorMask = nullptr;
+    ep.pInBiasCurrentColorMask = (!ep.InReset) ? biasCurrentColorMask : nullptr;
 
     ep.InPreExposure = 1.0f;
     ep.InExposureScale = 1.0f;
@@ -904,7 +905,7 @@ bool NgxContext::evaluateDlss(ID3D11DeviceContext* context,
     (void)context; (void)params; (void)colorIn; (void)outputUav;
     (void)depthIn; (void)motionIn;
     (void)renderWidth; (void)renderHeight; (void)outputWidth; (void)outputHeight;
-    (void)mode; (void)preset;
+    (void)mode; (void)preset; (void)biasCurrentColorMask;
     return false;
 #endif
 }

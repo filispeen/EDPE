@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <unordered_map>
 #include <vector>
 
@@ -33,6 +35,38 @@ inline constexpr float kDefaultWeaponNearM = 0.0675f;
 inline constexpr uint32_t kWeaponSoPoolBytes = 64u * 1024u * 1024u; // 64 MiB bounded pool (viewmodel + crowded concourse skinned NPCs)
 inline constexpr uint32_t kWeaponMaxSoVerticesPerDraw = 250000u;
 inline constexpr uint32_t kSkinnedNpcMaxInstancesPerDraw = 32u;
+
+enum class VsMotionClass : uint8_t {
+    None = 0,
+    SkinnedNpc = 1,
+    ShipSeed = 2,
+    ExcludedWorldT33T38 = 3,
+};
+
+// Matches DXBC header digest against 4 little-endian or byte-swapped words for
+// known parked/flying ship hull & panel vertex shaders (Cobra Mk IV on-foot captures):
+//   - VS 28587: cf00d00b-2929e894-5a14bf8a-4c37bb03 (rigid ship hull)
+//   - VS 27257: cff3798d-931c1d6d-838339a9-08edcfa5 (ship wings/fins/hatches)
+inline bool isShipSeedDxbc(const uint8_t* bytecode, size_t size) noexcept {
+    if (!bytecode || size < 20u || std::memcmp(bytecode, "DXBC", 4) != 0) {
+        return false;
+    }
+    uint32_t d[4]{};
+    std::memcpy(d, bytecode + 4, sizeof(d));
+    auto swap32 = [](uint32_t v) noexcept -> uint32_t {
+        return ((v & 0x000000FFu) << 24) |
+               ((v & 0x0000FF00u) << 8) |
+               ((v & 0x00FF0000u) >> 8) |
+               ((v & 0xFF000000u) >> 24);
+    };
+    auto matches = [&](uint32_t h0, uint32_t h1, uint32_t h2, uint32_t h3) noexcept -> bool {
+        if (d[0] == h0 && d[1] == h1 && d[2] == h2 && d[3] == h3) return true;
+        return d[0] == swap32(h0) && d[1] == swap32(h1) &&
+               d[2] == swap32(h2) && d[3] == swap32(h3);
+    };
+    return matches(0xcf00d00bu, 0x2929e894u, 0x5a14bf8au, 0x4c37bb03u) ||
+           matches(0xcff3798du, 0x931c1d6du, 0x838339a9u, 0x08edcfa5u);
+}
 
 // Known skinned character/NPC vertex shader FNV-1a hashes (EdpeShaderHash).
 inline bool isSkinnedNpcVertexShader(uint64_t vsHash) noexcept {
@@ -208,6 +242,11 @@ public:
         vsCacheEpoch_.fetch_add(1u, std::memory_order_release);
     }
 
+    void setVsMotionClassForTest(uint64_t vsHash, VsMotionClass cls) {
+        vsClassCache_[vsHash] = cls;
+        vsCacheEpoch_.fetch_add(1u, std::memory_order_release);
+    }
+
     // Rasterize all matched current/previous draws into WeaponMotion (R16G16B16A16_FLOAT).
     bool resolve(ID3D11DeviceContext* context,
                  float jitterNowX, float jitterNowY,
@@ -246,6 +285,7 @@ private:
 
     static constexpr size_t kVsFrameCacheSize = 256u;
     static constexpr size_t kStateCacheSize = 64u;
+    static constexpr size_t kMaxTrackedShipInstances = 32u;
     struct MatchedPair {
         uint32_t curOffset;
         uint32_t prevOffset;
@@ -255,7 +295,7 @@ private:
     struct VsFrameCacheEntry {
         ID3D11VertexShader* vs = nullptr;
         uint64_t hash = 0;
-        uint8_t state = 0; // 0=empty, 1=noHash, 2=nonSkinned, 3=skinned
+        uint8_t state = 0; // 0=empty, 1=noHash, 2=None, 3=SkinnedNpc, 4=ShipSeed, 5=ExcludedWorldT33T38
     };
     struct DsFrameCacheEntry {
         ID3D11DepthStencilState* ds = nullptr;
@@ -266,7 +306,7 @@ private:
         uint8_t state = 0; // 0=empty, 1=notOpaque, 2=opaque
     };
 
-    bool lookupVsFrameCached(ID3D11VertexShader* vs, uint64_t& outHash, bool& outSkinned);
+    bool lookupVsFrameCached(ID3D11VertexShader* vs, uint64_t& outHash, VsMotionClass& outClass);
     uint8_t lookupDsFlagsCached(ID3D11DepthStencilState* ds);
     bool isBlendStateOpaqueCached(ID3D11BlendState* bs);
     bool isOpaqueVisibleViewmodelDrawCached(ID3D11DeviceContext* context,
@@ -275,15 +315,20 @@ private:
                                             bool onFoot);
     bool isOpaqueVisibleSkinnedNpcDrawCached(ID3D11DeviceContext* context,
                                              ID3D11Texture2D* expectedDepthTex,
-                                             ID3D11DepthStencilView* expectedDsv);
-    bool isSkinnedNpcVsCached(ID3D11VertexShader* vs, uint64_t vsHash);
+                                             ID3D11DepthStencilView* expectedDsv,
+                                             bool rejectDynamicStencil = false);
+    VsMotionClass classifyVsCached(ID3D11VertexShader* vs, uint64_t vsHash);
+    void recordTrackedShipInstance(uint32_t startInstance) noexcept;
+    bool isTrackedShipInstance(uint32_t startInstance) const noexcept;
     ID3D11GeometryShader* getOrCreateStreamOutGs(ID3D11VertexShader* vs, uint64_t vsHash);
     VsFrameCacheEntry vsFrameCache_[kVsFrameCacheSize]{};
     DsFrameCacheEntry dsFrameCache_[kStateCacheSize]{};
     BsFrameCacheEntry bsFrameCache_[kStateCacheSize]{};
+    uint32_t trackedShipInstances_[2][kMaxTrackedShipInstances]{};
+    uint32_t trackedShipInstanceCount_[2]{};
     std::atomic<uint64_t> vsCacheEpoch_{1u};
     uint64_t seenVsCacheEpoch_ = 0u;
-    std::unordered_map<uint64_t, bool> skinnedVsCache_;
+    std::unordered_map<uint64_t, VsMotionClass> vsClassCache_;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11GeometryShader>> soGsCache_;
     std::vector<CapturedDraw> draws_[2];
     std::vector<MatchedPair> resolveWeaponPairs_;

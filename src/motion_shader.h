@@ -50,7 +50,7 @@ cbuffer Camera : register(b0) {
     float4 now0, now1, now2;
     float4 prev0, prev1, prev2; // prev0.x=translationStep, prev0.y=celestialDepthThresh, prev0.z=celestialCount, prev0.w=emissiveReactiveScale
     float4 scales;     // current X/Y, previous X/Y
-    float4 info;       // depthB, width, height, flags (bit0=hasPrevDepth, bit2=writeClass, bit3=reset, bit4=hasWeapon, bit5=hasCelestial, bit6=clampCockpit, bit8=hasCockpitTiles, bit9=writeReactive, bit10=inSrv, bit11=hasEmissive, bit12=hasHoloMask)
+    float4 info;       // depthB, width, height, flags (bit0=hasPrevDepth, bit2=writeClass, bit3=reset, bit4=hasWeapon, bit5=hasCelestial, bit6=clampCockpit, bit8=hasCockpitTiles, bit9=writeReactive, bit10=inSrv, bit11=hasEmissive, bit12=hasHoloMask, bit13=conservativeReactive)
     float4 jitterInfo; // jitterX, jitterY, prevJitterX, prevJitterY (render pixels)
 };
 Texture2D<float> sceneDepth : register(t0);
@@ -172,11 +172,15 @@ bool prevDepthMatchesEx(float2 prevRasterPx, float expectedDepth, int2 maxCoord,
     int2 clampedBase = clamp(base, int2(-1, -1), maxCoord);
     float2 gatherUv = (float2(clampedBase) + 1.0) * rcp(info.yz);
     float4 g = prevSceneDepth.GatherRed(pointSampler, gatherUv);
-    outMaxPrevD = max(max(g.x, g.y), max(g.z, g.w));
     float d00 = g.w;
     float d10 = g.z;
     float d01 = g.x;
     float d11 = g.y;
+    float s00 = (d00 > 0.0 && d00 <= 1.0 && isfinite(d00)) ? d00 : 0.0;
+    float s10 = (d10 > 0.0 && d10 <= 1.0 && isfinite(d10)) ? d10 : 0.0;
+    float s01 = (d01 > 0.0 && d01 <= 1.0 && isfinite(d01)) ? d01 : 0.0;
+    float s11 = (d11 > 0.0 && d11 <= 1.0 && isfinite(d11)) ? d11 : 0.0;
+    outMaxPrevD = max(max(s00, s10), max(s01, s11));
 
     float e00 = (d00 > 0.0 && d00 <= 1.0 && isfinite(d00)) ? abs(d00 - expectedDepth) : 1e30;
     float e10 = (d10 > 0.0 && d10 <= 1.0 && isfinite(d10)) ? abs(d10 - expectedDepth) : 1e30;
@@ -409,15 +413,16 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
 
     uint cfModeFlags = (uint)info.w;
     bool needClassOrReactive = ((cfModeFlags & 516u) != 0u); // bit2=writeClass, bit9=writeReactive
+    bool conservativeReactive = ((cfModeFlags & 8192u) != 0u); // bit13=closer-occluder-only reactive (DLSS)
     bool canClampDistance = inSrv ? (z < 3.5) : ((z < 10.0) || (z < 150.0 && !priorOffscreen));
     bool needWorldMatch = needClassOrReactive || (clampCockpit && canClampDistance);
 
     bool worldMatches = false;
     bool prevFootprintHasOccluder = false;
     float worldErr = 1e30;
+    float worldMaxPrevD = 0.0;
     if (hasPrevDepth && !priorOffscreen && needWorldMatch) {
         float2 prevSamplePx = priorPixel + jitterInfo.zw;
-        float worldMaxPrevD = 0.0;
         worldMatches = prevDepthMatchesEx(prevSamplePx, expectedPriorDepth, maxCoord, worldErr, worldMaxPrevD);
         if (needClassOrReactive && worldMatches && expectedPriorDepth > 0.0 && dot(worldMv, worldMv) >= 1.5625) {
             prevFootprintHasOccluder = (worldMaxPrevD > max(expectedPriorDepth * 1.35, 1e-5));
@@ -596,15 +601,24 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
     } else if (priorOffscreen) {
         res.pixelClass = kClassOffscreenFG;
         if (hasPrevDepth && movingPx) {
-            res.reactive = 0.85;
+            res.reactive = conservativeReactive ? 1.0 : 0.85;
         }
     } else if (hasPrevDepth && !worldMatches) {
         res.pixelClass = kClassDisoccluded;
-        // Grazing-angle distant floors and thin 2-3px rails routinely exceed prevDepthMatches's
-        // strict 1% tolerance (2-6% depth gradient per pixel). Only flag TAA reactive reset on
-        // genuine large depth jumps (>8% relative error) so distant thin geometry keeps AA active.
-        float taaDisocclTol = max(1e-6, 0.15 * expectedPriorDepth);
-        res.reactive = (worldErr > taaDisocclTol) ? 1.0 : 0.0;
+        if (conservativeReactive) {
+            // DLSS mode: only flag closer-occluder -> farther-surface disocclusions so
+            // sub-pixel foreground cables/antennas (prevDepth < expectedPriorDepth) keep AA active.
+            float closerThresh = movingPx
+                ? max(expectedPriorDepth * 1.35, 1e-5)
+                : max(expectedPriorDepth * 1.50, 5e-4);
+            res.reactive = (worldMaxPrevD > closerThresh) ? 1.0 : 0.0;
+        } else {
+            // Grazing-angle distant floors and thin 2-3px rails routinely exceed prevDepthMatches's
+            // strict 1% tolerance (2-6% depth gradient per pixel). Only flag TAA reactive reset on
+            // genuine large depth jumps (>15% relative error) so distant thin geometry keeps AA active.
+            float taaDisocclTol = max(1e-6, 0.15 * expectedPriorDepth);
+            res.reactive = (worldErr > taaDisocclTol) ? 1.0 : 0.0;
+        }
     } else {
         res.pixelClass = kClassWorld;
         if (prevFootprintHasOccluder) {
@@ -807,6 +821,25 @@ MotionResult reprojectRel(float2 pixelCenter, int2 pixCoord,
         if (priorRay.z <= 0.0) return res;
         float2 priorPixel = priorRay.xy * rcp(priorRay.z) * prevProjHalf.xy + prevProjHalf.zw;
         res.mv = priorPixel - rawPixel;
+        if (!isReset && (modeFlags & 512) != 0 && hasPrevDepth &&
+            priorPixel.x >= 0.0 && priorPixel.x < info.y &&
+            priorPixel.y >= 0.0 && priorPixel.y < info.z) {
+            int2 maxCoord = int2(info.y - 1.0, info.z - 1.0);
+            float2 prevSamplePx = priorPixel + jitterInfo.zw;
+            int2 base = clamp(int2(floor(prevSamplePx - 0.5)), int2(-1, -1), maxCoord);
+            float2 gatherUv = (float2(base) + 1.0) * rcp(info.yz);
+            float4 g = prevSceneDepth.GatherRed(pointSampler, gatherUv);
+            float d00 = (g.w > 0.0 && g.w <= 1.0 && isfinite(g.w)) ? g.w : 0.0;
+            float d10 = (g.z > 0.0 && g.z <= 1.0 && isfinite(g.z)) ? g.z : 0.0;
+            float d01 = (g.x > 0.0 && g.x <= 1.0 && isfinite(g.x)) ? g.x : 0.0;
+            float d11 = (g.y > 0.0 && g.y <= 1.0 && isfinite(g.y)) ? g.y : 0.0;
+            float maxPrevD = max(max(d00, d10), max(d01, d11));
+            float mv2 = dot(res.mv, res.mv);
+            float skyOcclThresh = max(celestialDepthThresh * 4.0, 2e-6);
+            if ((mv2 >= 0.25 && maxPrevD > skyOcclThresh) || (maxPrevD > 5e-4)) {
+                res.reactive = 1.0;
+            }
+        }
         return res;
     }
 

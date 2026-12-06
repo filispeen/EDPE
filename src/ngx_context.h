@@ -133,7 +133,8 @@ public:
         uint32_t outputWidth,
         uint32_t outputHeight,
         UpscaleMode mode,
-        uint32_t preset = 0);
+        uint32_t preset = 0,
+        ID3D11Resource* biasCurrentColorMask = nullptr);
 
     static bool evaluateDlaa(ID3D11DeviceContext* context,
         const NvidiaDlssInputParams& params,

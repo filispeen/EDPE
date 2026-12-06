@@ -57,7 +57,8 @@ public:
         float emissiveReactiveScale = 0.85f,
         ID3D11ShaderResourceView* holoMask = nullptr,
         bool keepPrevCanonicalDepth = false,
-        const MotionPassExternalOutputs* externalOutputs = nullptr);
+        const MotionPassExternalOutputs* externalOutputs = nullptr,
+        bool conservativeReactive = false);
     bool renderGpuCameras(ID3D11ShaderResourceView* depth, ID3D11Buffer* now,
         ID3D11Buffer* previous, UINT width, UINT height,
         float jitterX = 0.0f, float jitterY = 0.0f,
