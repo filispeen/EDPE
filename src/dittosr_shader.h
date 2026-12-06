@@ -237,6 +237,7 @@ float2 motionAt(int2 p, out float dmin) {
     int2 ds = int2(rs) - 1, best = int2(0, 0);
     dmin = depthAt(p, ds);  // (the centre unless a neighbour is strictly nearer)
     for (int i = 0; i < 9; i++) {
+        if (i == 4) continue;
         int2 q = int2(i % 3 - 1, i / 3 - 1);
         float dd = depthAt(p + q, ds);
         if (dd < dmin) { dmin = dd; best = q; }

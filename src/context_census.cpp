@@ -12632,7 +12632,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         bool residualFlowRan = false;
         const bool backendUsesResidualFlow =
             (activeBackend == edpe::UpscalerBackend::Taa ||
-             activeBackend == edpe::UpscalerBackend::AmdFsr ||
+             (activeBackend == edpe::UpscalerBackend::AmdFsr && !upscaler.isFsr4Running()) ||
              activeBackend == edpe::UpscalerBackend::DittoSr);
         if (!s_zero_motion_vectors.load(std::memory_order_relaxed) &&
             s_residual_flow_enabled.load(std::memory_order_relaxed) &&

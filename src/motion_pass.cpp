@@ -156,10 +156,13 @@ bool MotionPass::ensureCockpitTileShader() {
     if (cockpit_tile_cs_) return true;
     if (cockpit_tile_attempted_ || !device_) return false;
     cockpit_tile_attempted_ = true;
-    const D3D_SHADER_MACRO macrosTile[] = {
-        {"EDPE_COCKPIT_TILE_PASS", "1"},
-        {nullptr, nullptr}
-    };
+    D3D_SHADER_MACRO macrosTile[3]{};
+    int macroCount = 0;
+    macrosTile[macroCount++] = {"EDPE_COCKPIT_TILE_PASS", "1"};
+    if (isWineRuntime()) {
+        macrosTile[macroCount++] = {"EDPE_NO_LDS", "1"};
+    }
+    macrosTile[macroCount] = {nullptr, nullptr};
     return compileMotionComputeShader(device_.Get(), macrosTile, "cs_cockpit_tiles", L"cs_cockpit_tiles", cockpit_tile_cs_);
 }
 

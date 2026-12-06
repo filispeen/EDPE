@@ -63,6 +63,35 @@ StructuredBuffer<CelestialRecord> celestialRecords : register(t4);
 
 #ifdef EDPE_COCKPIT_TILE_PASS
 RWTexture2D<float4> OutCockpitTiles : register(u0);
+#ifdef EDPE_NO_LDS
+[numthreads(1, 1, 1)]
+void cs_cockpit_tiles(uint3 gid : SV_GroupID) {
+    float3 accum = float3(0.0, 0.0, 0.0);
+    uint2 baseCoord = gid.xy * 16u;
+    uint w = uint(info.y);
+    uint h = uint(info.z);
+    [loop]
+    for (uint dy = 0u; dy < 16u; ++dy) {
+        uint py = baseCoord.y + dy;
+        if (py >= h) break;
+        [loop]
+        for (uint dx = 0u; dx < 16u; ++dx) {
+            uint px = baseCoord.x + dx;
+            if (px >= w) break;
+            uint st = sceneStencil.Load(int3(px, py, 0)).g;
+            if ((st & kCockpitStencilBit) != 0u) {
+                float4 nwm = weaponMotion.Load(int3(px, py, 0));
+                if (nwm.w > 0.5 && nwm.w < 1.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= 90000.0) {
+                    accum += float3(nwm.xy, 1.0);
+                }
+            }
+        }
+    }
+    float cnt = accum.z;
+    float2 avg = (cnt > 0.5) ? (accum.xy / cnt) : float2(0.0, 0.0);
+    OutCockpitTiles[gid.xy] = float4(avg, cnt, (cnt > 0.5) ? 1.0 : 0.0);
+}
+#else
 groupshared float3 gsCockpitAccum[256];
 
 [numthreads(16, 16, 1)]
@@ -101,6 +130,7 @@ void cs_cockpit_tiles(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, u
         OutCockpitTiles[gid.xy] = float4(avg, cnt, (cnt > 0.5) ? 1.0 : 0.0);
     }
 }
+#endif
 #else
 Texture2D<float4> cockpitTileTex : register(t5);
 Texture2D<float3> emissiveTex : register(t6);
@@ -131,8 +161,9 @@ float2 sanitizeMotion(float2 mv) {
 //   1. 2x2 GatherRed best-of-4 around (prevRasterPx - 0.5) with 1% relative tolerance.
 //   2. Planar bilinear footprint when all 4 texels are in-bounds, finite, and > 0:
 //      verifies planarity |d00 + d11 - d10 - d01| <= tol and |bilinear - expected| <= tol.
-bool prevDepthMatches(float2 prevRasterPx, float expectedDepth, int2 maxCoord, out float outBestErr) {
+bool prevDepthMatchesEx(float2 prevRasterPx, float expectedDepth, int2 maxCoord, out float outBestErr, out float outMaxPrevD) {
     outBestErr = 1e30;
+    outMaxPrevD = 0.0;
     if (!(expectedDepth > 0.0) || !isfinite(expectedDepth)) return false;
     float2 raster = prevRasterPx - 0.5;
     int2 base = int2(floor(raster));
@@ -141,6 +172,7 @@ bool prevDepthMatches(float2 prevRasterPx, float expectedDepth, int2 maxCoord, o
     int2 clampedBase = clamp(base, int2(-1, -1), maxCoord);
     float2 gatherUv = (float2(clampedBase) + 1.0) * rcp(info.yz);
     float4 g = prevSceneDepth.GatherRed(pointSampler, gatherUv);
+    outMaxPrevD = max(max(g.x, g.y), max(g.z, g.w));
     float d00 = g.w;
     float d10 = g.z;
     float d01 = g.x;
@@ -165,6 +197,11 @@ bool prevDepthMatches(float2 prevRasterPx, float expectedDepth, int2 maxCoord, o
         return true;
     }
     return false;
+}
+
+bool prevDepthMatches(float2 prevRasterPx, float expectedDepth, int2 maxCoord, out float outBestErr) {
+    float unusedMaxPrevD = 0.0;
+    return prevDepthMatchesEx(prevRasterPx, expectedDepth, maxCoord, outBestErr, unusedMaxPrevD);
 }
 
 #if EDPE_MOTION_HAS_WEAPON
@@ -234,12 +271,11 @@ bool sampleCockpitNeighborMotion(int2 pixCoord, int2 maxCoord, out float2 outMv)
     return false;
 }
 
-bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, bool clampCockpit, out MotionResult outRes) {
+bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, bool clampCockpit, uint stencil, out MotionResult outRes) {
     outRes.mv = float2(0.0, 0.0);
     outRes.canonicalDepth = 0.0;
     outRes.pixelClass = kClassWeapon;
     outRes.reactive = 0.0;
-    uint stencil = sceneStencil.Load(int3(pixCoord, 0)).g;
     uint masked = stencil & (kWeaponStencilBit | kCockpitStencilBit);
     if (clampCockpit ? (masked == 0u) : (masked != kWeaponStencilBit)) return false;
     if (!clampCockpit) {
@@ -381,12 +417,10 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
     float worldErr = 1e30;
     if (hasPrevDepth && !priorOffscreen && needWorldMatch) {
         float2 prevSamplePx = priorPixel + jitterInfo.zw;
-        worldMatches = prevDepthMatches(prevSamplePx, expectedPriorDepth, maxCoord, worldErr);
+        float worldMaxPrevD = 0.0;
+        worldMatches = prevDepthMatchesEx(prevSamplePx, expectedPriorDepth, maxCoord, worldErr, worldMaxPrevD);
         if (needClassOrReactive && worldMatches && expectedPriorDepth > 0.0 && dot(worldMv, worldMv) >= 1.5625) {
-            int2 occBase = clamp(int2(floor(prevSamplePx - 0.5)), int2(-1, -1), maxCoord);
-            float4 occQuad = prevSceneDepth.GatherRed(pointSampler, (float2(occBase) + 1.0) * rcp(info.yz));
-            float maxPrevD = max(max(occQuad.x, occQuad.y), max(occQuad.z, occQuad.w));
-            prevFootprintHasOccluder = (maxPrevD > max(expectedPriorDepth * 1.35, 1e-5));
+            prevFootprintHasOccluder = (worldMaxPrevD > max(expectedPriorDepth * 1.35, 1e-5));
         }
     }
 
@@ -431,7 +465,7 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
         // During Headlook + flight, worldMatches fails and staticMatches fails on thin nacelle edges,
         // whereas rawPixel + shipMv lands directly on the same hull depth in the previous frame.
 #if EDPE_MOTION_HAS_WEAPON
-        if (hasWeapon && (!worldMatches || z < 1.5 || worldErr > 1e-4 * depth)) {
+        if (hasWeapon && (!worldMatches || z < 1.5)) {
             float2 shipMv = float2(0.0, 0.0);
             if (sampleCockpitNeighborMotion(pixCoord, maxCoord, shipMv)) {
                 float2 shipPrevPx = rawPixel + shipMv + jitterInfo.zw;
@@ -601,8 +635,9 @@ MotionResult reproject(float2 pixelCenter, int2 pixCoord,
 
 #if EDPE_MOTION_HAS_WEAPON
     if (hasWeapon) {
+        uint st = sceneStencil.Load(int3(pixCoord, 0)).g;
         MotionResult wmRes;
-        if (tryWeaponOverride(pixCoord, depth, depthB, isReset, clampCockpit, wmRes)) return wmRes;
+        if (tryWeaponOverride(pixCoord, depth, depthB, isReset, clampCockpit, st, wmRes)) return wmRes;
     }
 #endif
 
@@ -684,10 +719,14 @@ MotionResult reprojectRel(float2 pixelCenter, int2 pixCoord,
     bool hasHoloMask = (modeFlags & 4096) != 0;
 
     // 0. First-person weapon / viewmodel override (stencil 0x10 + valid WeaponMotion):
+    uint st = 0u;
+    bool stLoaded = false;
 #if EDPE_MOTION_HAS_WEAPON
     if (hasWeapon) {
+        st = sceneStencil.Load(int3(pixCoord, 0)).g;
+        stLoaded = true;
         MotionResult wmRes;
-        if (tryWeaponOverride(pixCoord, depth, depthB, isReset, clampCockpit, wmRes)) return wmRes;
+        if (tryWeaponOverride(pixCoord, depth, depthB, isReset, clampCockpit, st, wmRes)) return wmRes;
     }
 #endif
 
@@ -701,7 +740,9 @@ MotionResult reprojectRel(float2 pixelCenter, int2 pixCoord,
     //   - On foot (!clampCockpit): bit 0x10/0x80 or zView < 0.60m fallback when WeaponMotion
     //     did not cover the pixel.
     if (hasSceneStencil && depth > 0.0 && depth <= 1.0) {
-        uint st = sceneStencil.Load(int3(pixCoord, 0)).g;
+        if (!stLoaded) {
+            st = sceneStencil.Load(int3(pixCoord, 0)).g;
+        }
         if (clampCockpit && (st & kCockpitStencilBit) != 0u) {
             float2 fillMv = float2(0.0, 0.0);
 #if EDPE_MOTION_HAS_WEAPON
