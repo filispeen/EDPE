@@ -576,10 +576,9 @@ struct NvidiaStreamlineFgBackend::Impl {
                 if (state.inputsProcessingCompletionFence &&
                     state.lastPresentInputsProcessingCompletionFenceValue > 0 &&
                     self->presenter) {
-                    if (auto* q = self->presenter->bridge().commandQueue()) {
-                        q->Wait(static_cast<ID3D12Fence*>(state.inputsProcessingCompletionFence),
-                                state.lastPresentInputsProcessingCompletionFenceValue);
-                    }
+                    self->presenter->recordCurrentSlotExternalFence(
+                        static_cast<ID3D12Fence*>(state.inputsProcessingCompletionFence),
+                        state.lastPresentInputsProcessingCompletionFenceValue);
                 }
 
                 if (state.status != sl::DLSSGStatus::eOk && self->activeInLastEvaluate) {

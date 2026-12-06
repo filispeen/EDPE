@@ -651,12 +651,9 @@ bool AmdUpscalerBackend::initialize(ID3D11Device* device, ID3D11DeviceContext* /
         wchar_t buf[256];
         swprintf_s(buf, L"EDPE: FSR 4 not probed: %ls", impl_->fsr4SkipReason);
         EdpeLog(buf);
-    } else if (Fsr4Engine::filesPresent()) {
-        // Probe FSR 4 once at startup so the menu can show it as unavailable (with the reason) the way DLSS is,
-        // instead of discovering a refusal only after it was selected. Keep the D3D12 bridge and chosen 4.x
-        // provider alive (shared textures and the FFX context are only allocated lazily on first evaluate):
-        // destroying and recreating ID3D12Device in the same process breaks external 4.x provider discovery under
-        // Wine/Proton (vkd3d-proton + amdxc64) due to FidelityFX SDK's static IAmdExtFfxApi cache.
+    } else if (Fsr4Engine::filesPresent() && Config::instance().upscalerBackend == 5) {
+        // Initialize FSR 4 eagerly only when selected at startup (Backend=5); otherwise defer creating
+        // its D3D12 bridge/device until FSR 4 is selected or evaluated.
         tryInitFsr4();
     }
     return true;
@@ -722,6 +719,8 @@ bool AmdUpscalerBackend::isFsr4Selected() const { return impl_->fsr4State.isSele
 bool AmdUpscalerBackend::isFsr4Running() const { return impl_->fsr4State.running(); }
 
 bool AmdUpscalerBackend::isFsr4Capable() const { return impl_->fsr4State.isCapable(); }
+
+bool AmdUpscalerBackend::isFsr4ProbeAttempted() const { return impl_ && impl_->fsr4State.initTried(); }
 
 bool AmdUpscalerBackend::isFsr4VendorBlocked() const { return impl_->fsr4SkipReason[0] != L'\0'; }
 
@@ -1498,7 +1497,10 @@ void UpscalerManager::setFsr4Selected(bool selected) {
 }
 
 bool UpscalerManager::isFsr4Available() const {
-    return amdBackend_.isAvailable() && Fsr4Engine::filesPresent() && amdBackend_.isFsr4Capable();
+    return amdBackend_.isAvailable() &&
+           Fsr4Engine::filesPresent() &&
+           !amdBackend_.isFsr4VendorBlocked() &&
+           (amdBackend_.isFsr4Capable() || !amdBackend_.isFsr4ProbeAttempted());
 }
 
 const wchar_t* UpscalerManager::getFsr4UnavailableReason() const {
@@ -1507,7 +1509,8 @@ const wchar_t* UpscalerManager::getFsr4UnavailableReason() const {
     if (!Fsr4Engine::filesPresent()) {
         return L"amd_fidelityfx_loader_dx12.dll / amd_fidelityfx_upscaler_dx12.dll not found beside dxgi.dll (or FSR 4 not compiled in)";
     }
-    if (!amdBackend_.isFsr4Capable() || (amdBackend_.isFsr4Selected() && !amdBackend_.isFsr4Running())) {
+    if ((amdBackend_.isFsr4ProbeAttempted() && !amdBackend_.isFsr4Capable()) ||
+        (amdBackend_.isFsr4Selected() && !amdBackend_.isFsr4Running())) {
         return amdBackend_.fsr4LastError();
     }
     return L"";
@@ -1538,7 +1541,8 @@ bool UpscalerManager::setBackend(UpscalerBackend backend) {
     if (backend == currentBackendType_) return true;
 
     auto* instance = getBackendInstance(backend);
-    if (!instance->isAvailable()) {
+    if (!instance->isAvailable() ||
+        (backend == UpscalerBackend::IntelXess && !intelBackend_.ensureBridgeReady())) {
         wchar_t message[256];
         swprintf_s(message, L"EDPE: cannot select upscaler backend %ls: %ls",
             getUpscalerBackendName(backend), instance->unavailableReason());

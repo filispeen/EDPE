@@ -171,6 +171,7 @@ public:
     bool isFsr4Running() const;
     // The startup probe succeeded: this GPU and AMD's runtime offer a 4.x provider (selectable in the menu).
     bool isFsr4Capable() const;
+    bool isFsr4ProbeAttempted() const;
     // The provider that actually runs now, e.g. "FSR 4.1.2", "FSR 3.1.2", or "FSR 3.1.2 (FSR 4 unavailable)".
     std::string describeProvider() const;
     const wchar_t* fsr4LastError() const;
@@ -357,6 +358,7 @@ public:
         uint32_t outputWidth, uint32_t outputHeight) const override;
 
     std::string describeProvider() const { return engine_.providerLabel(); }
+    bool ensureBridgeReady() { return engine_.ensureBridgeReady(); }
     void setAllowZeroCopyOutput(bool allow) { engine_.setAllowZeroCopyOutput(allow); }
     bool wasLastEvalZeroCopy() const { return engine_.wasLastEvalZeroCopy(); }
     ID3D11Texture2D* latestOutputTexture() const { return engine_.latestOutputTexture(); }

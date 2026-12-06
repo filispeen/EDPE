@@ -155,14 +155,31 @@ bool canDirectCopyDepthTex(ID3D11Texture2D* depthTex, uint32_t width, uint32_t h
 // The shared textures rest in COMMON between uses. For the dispatch FSR reads color, depth and motion and writes
 // output; `forDispatch` false returns all four to COMMON.
 void transitionSlot(ID3D12GraphicsCommandList* cl, Fsr4Slot& slot, bool forDispatch) {
+    if (!cl) return;
     constexpr D3D12_RESOURCE_STATES kCommon = D3D12_RESOURCE_STATE_COMMON;
     constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     constexpr D3D12_RESOURCE_STATES kWrite = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    for (ID3D12Resource* input : {slot.color.d3d12.Get(), slot.depth.d3d12.Get(), slot.motion.d3d12.Get()}) {
-        D3D11D3D12Bridge::transitionResource(cl, input, forDispatch ? kCommon : kRead, forDispatch ? kRead : kCommon);
+    D3D12_RESOURCE_BARRIER barriers[4]{};
+    UINT count = 0;
+    auto push = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        if (!res || before == after) return;
+        D3D12_RESOURCE_BARRIER& b = barriers[count++];
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        b.Transition.pResource = res;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = before;
+        b.Transition.StateAfter = after;
+    };
+    const D3D12_RESOURCE_STATES inBefore = forDispatch ? kCommon : kRead;
+    const D3D12_RESOURCE_STATES inAfter = forDispatch ? kRead : kCommon;
+    push(slot.color.d3d12.Get(), inBefore, inAfter);
+    push(slot.depth.d3d12.Get(), inBefore, inAfter);
+    push(slot.motion.d3d12.Get(), inBefore, inAfter);
+    push(slot.output.d3d12.Get(), forDispatch ? kCommon : kWrite, forDispatch ? kWrite : kCommon);
+    if (count > 0) {
+        cl->ResourceBarrier(count, barriers);
     }
-    D3D11D3D12Bridge::transitionResource(cl, slot.output.d3d12.Get(), forDispatch ? kCommon : kWrite,
-                                         forDispatch ? kWrite : kCommon);
 }
 
 } // namespace

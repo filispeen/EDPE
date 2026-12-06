@@ -58,6 +58,7 @@ struct FgRuntimeTelemetry {
     float presentedFps = 0.0f;
     float fgGpuTimeMs = 0.0f;
     double d3d12CopyMs = 0.0;
+    double d3d12PrepareMs = 0.0;
     wchar_t statusMessage[256] = L"Off";
 };
 
@@ -207,6 +208,7 @@ private:
     uint32_t lastValidRenderH_ = 0;
     uint64_t missedSnapLogCount_ = 0;
     double lastCopyMs_ = 0.0;
+    double lastPrepareMs_ = 0.0;
     bool capabilitiesProbed_ = false;
     bool uiPackPassInitialized_ = false;
     bool amdDllAvailable_ = false;

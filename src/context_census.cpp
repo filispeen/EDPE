@@ -12773,7 +12773,6 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             !isHdrColor &&
             !s_cmp_seq.active &&
             !s_hud_debug_view.load(std::memory_order_relaxed) &&
-            !fg_active &&
             (outFormat == DXGI_FORMAT_R8G8B8A8_UNORM ||
              outFormat == DXGI_FORMAT_B8G8R8A8_UNORM ||
              outFormat == DXGI_FORMAT_R10G10B10A2_UNORM ||

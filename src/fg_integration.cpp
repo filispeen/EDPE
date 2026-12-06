@@ -1068,8 +1068,9 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     presenter_.setPrePresentCallback(&prePresentFgCallback, &evalCtx);
     HRESULT presentHr = E_FAIL;
     double copyMs = 0.0;
+    double prepareMs = 0.0;
     const bool presentedOk = presenter_.presentFromD3D11Texture(
-        ctx4.Get(), gameBackbuffer.Get(), syncInterval, flags, &presentHr, &copyMs, canGenerateThisFrame);
+        ctx4.Get(), gameBackbuffer.Get(), syncInterval, flags, &presentHr, &copyMs, canGenerateThisFrame, &prepareMs);
     presenter_.setPrePresentCallback(nullptr, nullptr);
 
     const bool isNv = (manager_.selectedBackend() == FrameGenerationBackend::NvidiaDlssG);
@@ -1083,6 +1084,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     reflexLimiterActive_.store(rlActive, std::memory_order_relaxed);
 
     lastCopyMs_ = copyMs;
+    lastPrepareMs_ = prepareMs;
 
     const auto& mgrDiag = manager_.diagnostics();
     telemetry_.active = presentedOk;
@@ -1095,6 +1097,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     telemetry_.presentedFps = mgrDiag.presentedFps;
     telemetry_.fgGpuTimeMs = mgrDiag.fgGpuTimeMs;
     telemetry_.d3d12CopyMs = lastCopyMs_;
+    telemetry_.d3d12PrepareMs = lastPrepareMs_;
     if (const auto* activeB = manager_.activeBackend()) {
         telemetry_.maxFramesToGenerate = activeB->maxFramesToGenerate();
         telemetry_.dynamicMfgSupported = activeB->isDynamicMfgSupported();

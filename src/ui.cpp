@@ -2796,9 +2796,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                         fgTel.renderedFps > 0.0f ? fgTel.renderedFps : cached_tel.fps,
                                         fgTel.presentedFps > 0.0f ? fgTel.presentedFps : cached_tel.fps,
                                         fgTel.generatedFramesThisCycle);
-                            ImGui::Text("Total Generated: %llu | D3D12 Copy: %.2f ms",
+                            ImGui::Text("Total Generated: %llu | D3D12 Copy: %.2f ms | FG Prep: %.2f ms",
                                         static_cast<unsigned long long>(fgTel.totalGeneratedFrames),
-                                        fgTel.d3d12CopyMs);
+                                        fgTel.d3d12CopyMs,
+                                        fgTel.d3d12PrepareMs);
                         } else if (fgTel.statusMessage[0] != L'\0' && wcscmp(fgTel.statusMessage, L"Off") != 0) {
                             ImGui::TextColored(pal.statusWarn, "FG Notice: %ls", fgTel.statusMessage);
                         }

@@ -20,9 +20,9 @@ public:
     // Cheap file check: true when libxess.dll sits beside dxgi.dll (or executable).
     static bool filesPresent();
 
-    // Loads libxess.dll, creates the D3D12 bridge on the adapter backing `device`,
-    // and probes context creation so unsupported drivers/GPUs fail open before selection.
+    // Loads libxess.dll and reads version info; D3D12 bridge creation is deferred until ensureBridgeReady().
     bool initialize(ID3D11Device* device);
+    bool ensureBridgeReady();
 
     // Releases the XeSS context and shared bridge textures to save VRAM when XeSS is inactive,
     // keeping the D3D12 bridge and loaded DLL alive for fast re-activation.

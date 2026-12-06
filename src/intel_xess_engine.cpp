@@ -120,14 +120,31 @@ bool canDirectCopyDepthTex(ID3D11Texture2D* depthTex, uint32_t width, uint32_t h
 }
 
 void transitionSlot(ID3D12GraphicsCommandList* cl, XessSlot& slot, bool forDispatch) {
+    if (!cl) return;
     constexpr D3D12_RESOURCE_STATES kCommon = D3D12_RESOURCE_STATE_COMMON;
     constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     constexpr D3D12_RESOURCE_STATES kWrite = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    for (ID3D12Resource* input : {slot.color.d3d12.Get(), slot.depth.d3d12.Get(), slot.motion.d3d12.Get()}) {
-        D3D11D3D12Bridge::transitionResource(cl, input, forDispatch ? kCommon : kRead, forDispatch ? kRead : kCommon);
+    D3D12_RESOURCE_BARRIER barriers[4]{};
+    UINT count = 0;
+    auto push = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        if (!res || before == after) return;
+        D3D12_RESOURCE_BARRIER& b = barriers[count++];
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        b.Transition.pResource = res;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = before;
+        b.Transition.StateAfter = after;
+    };
+    const D3D12_RESOURCE_STATES inBefore = forDispatch ? kCommon : kRead;
+    const D3D12_RESOURCE_STATES inAfter = forDispatch ? kRead : kCommon;
+    push(slot.color.d3d12.Get(), inBefore, inAfter);
+    push(slot.depth.d3d12.Get(), inBefore, inAfter);
+    push(slot.motion.d3d12.Get(), inBefore, inAfter);
+    push(slot.output.d3d12.Get(), forDispatch ? kCommon : kWrite, forDispatch ? kWrite : kCommon);
+    if (count > 0) {
+        cl->ResourceBarrier(count, barriers);
     }
-    D3D11D3D12Bridge::transitionResource(cl, slot.output.d3d12.Get(), forDispatch ? kCommon : kWrite,
-                                         forDispatch ? kWrite : kCommon);
 }
 
 struct XessApi {
@@ -149,6 +166,8 @@ struct IntelXessEngine::Impl {
     XessApi api{};
     xess::ContextHandle ctx = nullptr;
     bool ready = false;
+    bool bridgeReady = false;
+    bool bridgeFailed = false;
     bool resetPending = true;
     bool isIntelAdapter = false;
     wchar_t error[256] = L"";
@@ -236,6 +255,8 @@ struct IntelXessEngine::Impl {
         }
         device.Reset();
         ready = false;
+        bridgeReady = false;
+        bridgeFailed = false;
         evalCount = 0;
         error[0] = L'\0';
     }
@@ -289,11 +310,6 @@ struct IntelXessEngine::Impl {
             shutdown();
             return false;
         }
-        if (!bridge.initialize(dev)) {
-            setError(L"D3D11/D3D12 interop bridge initialization failed for XeSS");
-            shutdown();
-            return false;
-        }
 
         xess::Version ver{};
         if (api.getVersion) {
@@ -304,7 +320,22 @@ struct IntelXessEngine::Impl {
         const std::string formatted = xess::formatProviderLabel(ver, isIntelAdapter);
         std::snprintf(label, sizeof(label), "%s", formatted.c_str());
 
-        // Probe context creation immediately so unsupported GPUs/drivers fail open at startup.
+        ready = true;
+        error[0] = L'\0';
+        return true;
+    }
+
+    bool ensureBridgeReady() {
+        if (bridgeReady) return true;
+        if (!ready || bridgeFailed || !device) return false;
+
+        if (!bridge.initialize(device.Get())) {
+            setError(L"D3D11/D3D12 interop bridge initialization failed for XeSS");
+            bridgeFailed = true;
+            ready = false;
+            return false;
+        }
+
         xess::ContextHandle probeCtx = nullptr;
         std::atomic<bool> threw{false};
         const xess::Result probeRc = callGuarded(
@@ -313,19 +344,23 @@ struct IntelXessEngine::Impl {
             [](const char*) {});
         if (threw.load()) {
             setError(L"libxess.dll threw an exception during xessD3D12CreateContext");
-            shutdown();
+            bridge.shutdown();
+            bridgeFailed = true;
+            ready = false;
             return false;
         }
         if (probeRc != xess::RESULT_SUCCESS || !probeCtx) {
             setErrorRc(L"xessD3D12CreateContext failed", probeRc);
-            shutdown();
+            bridge.shutdown();
+            bridgeFailed = true;
+            ready = false;
             return false;
         }
         callGuarded(xess::RESULT_ERROR_UNKNOWN, nullptr,
             [&]() { return api.destroyContext(probeCtx); },
             [](const char*) {});
 
-        ready = true;
+        bridgeReady = true;
         error[0] = L'\0';
         wchar_t logMsg[256]{};
         std::swprintf(logMsg, 256, L"EDPE XeSS: initialized %hs over D3D11/D3D12 bridge", label);
@@ -497,6 +532,7 @@ struct IntelXessEngine::Impl {
     bool evaluate(ID3D11DeviceContext* context, const TemporalFrameInputs& in, ID3D11Texture2D* dest) {
         lastEvalZeroCopy = false;
         if (!ready || !context || !dest) return false;
+        if (!ensureBridgeReady()) return false;
         const wchar_t* reason = nullptr;
         if (!in.isValid(&reason)) { setError(reason ? reason : L"invalid temporal inputs"); return false; }
         if (!in.color || !in.motionVectors) { setError(L"color or motion vector texture missing"); return false; }
@@ -613,6 +649,7 @@ bool IntelXessEngine::filesPresent() {
 }
 
 bool IntelXessEngine::initialize(ID3D11Device* device) { return impl_->initialize(device); }
+bool IntelXessEngine::ensureBridgeReady() { return impl_->ensureBridgeReady(); }
 void IntelXessEngine::releaseResources() { impl_->releaseResources(); }
 void IntelXessEngine::shutdown() { impl_->shutdown(); }
 bool IntelXessEngine::isReady() const { return impl_->ready; }
