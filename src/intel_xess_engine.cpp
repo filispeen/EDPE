@@ -194,6 +194,7 @@ struct IntelXessEngine::Impl {
     bool allowZeroCopyOutput = false;
     bool lastEvalZeroCopy = false;
     uint32_t lastOutputSlot = UINT32_MAX;
+    uint64_t lastDoneFenceValue = 0;
 
     void setError(const wchar_t* msg) {
         const bool changed = std::wcscmp(error, msg) != 0;
@@ -224,6 +225,7 @@ struct IntelXessEngine::Impl {
         }
         lastEvalZeroCopy = false;
         lastOutputSlot = UINT32_MAX;
+        lastDoneFenceValue = 0;
     }
 
     void destroyXessContext() {
@@ -647,6 +649,7 @@ struct IntelXessEngine::Impl {
         if (!bridge.waitOnD3D11(ctx4.Get(), done)) { setError(L"D3D11 wait on D3D12 fence failed"); return false; }
 
         lastOutputSlot = slotIndex;
+        lastDoneFenceValue = done;
         if (allowZeroCopyOutput && slot.outputSrv) {
             lastEvalZeroCopy = true;
         } else {
@@ -739,6 +742,8 @@ bool IntelXessEngine::getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const
     if (!dev12 || !slot.output.isValid()) return false;
     out->d3d12Device = dev12;
     out->slot = impl_->lastOutputSlot;
+    out->doneFence = impl_->bridge.d12ToD11Fence12();
+    out->doneFenceValue = impl_->lastDoneFenceValue;
     out->motionD3D11 = slot.motion.d3d11.Get();
     out->motionD3D12 = slot.motion.d3d12.Get();
     out->depthD3D11 = slot.depth.d3d11.Get();

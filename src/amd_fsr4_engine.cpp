@@ -128,7 +128,7 @@ std::wstring widenUtf8(const std::string& text) {
 
 void ffxMessageToLog(uint32_t type, const wchar_t* message) {
     wchar_t buf[512]{};
-    std::swprintf(buf, 512, L"EDPE FSR4: [ffx %ls] %ls",
+    std::swprintf(buf, 512, L"EDPE FFX: [%ls] %ls",
                   type == FFX_API_MESSAGE_TYPE_ERROR ? L"error" : L"warning", message ? message : L"");
     EdpeLog(buf);
 }
@@ -218,6 +218,7 @@ struct Fsr4Engine::Impl {
     bool allowZeroCopyOutput = false;
     bool lastEvalZeroCopy = false;
     uint32_t lastOutputSlot = UINT32_MAX;
+    uint64_t lastDoneFenceValue = 0;
 
     void setError(const wchar_t* msg) {
         // Log only when the message changes so a persistent failure does not flood edpe.log.
@@ -336,6 +337,7 @@ struct Fsr4Engine::Impl {
         }
         lastEvalZeroCopy = false;
         lastOutputSlot = UINT32_MAX;
+        lastDoneFenceValue = 0;
         renderW = renderH = outputW = outputH = 0;
         colorFmt = motionFmt = outputFmt = DXGI_FORMAT_UNKNOWN;
     }
@@ -624,6 +626,7 @@ struct Fsr4Engine::Impl {
         if (!bridge.waitOnD3D11(ctx4.Get(), done)) { setError(L"D3D11 wait on D3D12 fence failed"); return false; }
 
         lastOutputSlot = slotIndex;
+        lastDoneFenceValue = done;
         if (allowZeroCopyOutput && slot.outputSrv) {
             lastEvalZeroCopy = true;
         } else {
@@ -766,6 +769,8 @@ bool Fsr4Engine::getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const {
     if (!dev12 || !slot.output.isValid()) return false;
     out->d3d12Device = dev12;
     out->slot = impl_->lastOutputSlot;
+    out->doneFence = impl_->bridge.d12ToD11Fence12();
+    out->doneFenceValue = impl_->lastDoneFenceValue;
     out->motionD3D11 = slot.motion.d3d11.Get();
     out->motionD3D12 = slot.motion.d3d12.Get();
     out->depthD3D11 = slot.depth.d3d11.Get();

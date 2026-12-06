@@ -663,6 +663,7 @@ static float s_world_zoom_fallback_world_scale_err = 1e30f;
 static bool s_last_committed_scene_cut = false;
 static bool s_last_committed_origin_reanchor = false;
 static bool s_last_committed_teleport_hold = false;
+static bool s_last_committed_camera_fallback = false;
 static bool s_last_fg_reset = false;
 static edpe::TeleportHoldState s_teleport_hold_state{};
 static unsigned s_cut_rejection_streak = 0;
@@ -978,6 +979,7 @@ inline void commitMainCamera(unsigned long long rendered_frame, bool& out_scene_
     out_scene_cut = false;
     s_last_committed_origin_reanchor = false;
     s_last_committed_teleport_hold = false;
+    s_last_committed_camera_fallback = false;
     if (haveNormalStaged || useWorldZoomFallback || useProbeOrientationFallback) {
         const edpe::CameraProjection committedCam = [&]() {
             if (haveNormalStaged && !useOrientationOnlyHold) {
@@ -1140,6 +1142,7 @@ inline void commitMainCamera(unsigned long long rendered_frame, bool& out_scene_
         static unsigned s_rot_jump_tokens = 0;
         static unsigned long long s_rot_jump_refill_frame = ~0ull;
         const bool prevWasFallback = s_prev_was_fallback && (rendered_frame <= s_prev_fallback_frame + 2);
+        s_last_committed_camera_fallback = prevWasFallback;
 
         if (!committedFromParseOk) {
             if (allowRefilledDiagLog(rendered_frame, s_block_commit_refill_frame, s_block_commit_tokens, 16, 120)) {
@@ -1202,6 +1205,7 @@ inline void commitMainCamera(unsigned long long rendered_frame, bool& out_scene_
         out_scene_cut = false;
         s_prev_was_fallback = true;
         s_prev_fallback_frame = rendered_frame;
+        s_last_committed_camera_fallback = true;
         if (s_prev_commit_deg >= 0.10f) {
             s_stall_prev_deg = s_prev_commit_deg;
         }
@@ -12969,10 +12973,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 
     s_last_temporal_inputs = inputs;
     s_last_temporal_inputs_frame = rendered;
-    s_last_fg_reset = eval_reset || origin_reanchor || s_last_committed_teleport_hold;
+    s_last_fg_reset = eval_reset || origin_reanchor || s_last_committed_teleport_hold || s_last_committed_camera_fallback;
     s_last_fg_motion_tex = motionTexture;
     s_last_fg_motion_frame = rendered;
-    s_last_fg_pause_menu = isPauseOrModalMenuActive(rendered);
+    s_last_fg_pause_menu = isPauseOrModalMenuActive(rendered) || is_loading_hologram_frame;
     s_last_fg_composite_path = 0;
     s_last_fg_has_hud_draws = false;
     s_last_fg_hudless_texture = (!needsPresentBlit && !isHdrColor && colorSource != backbuffer) ? activeColorInputTex : nullptr;

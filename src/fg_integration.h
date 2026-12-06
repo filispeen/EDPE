@@ -1,5 +1,6 @@
 #pragma once
 
+#include "amd_fsr_fg_logic.h"
 #include "fg_backend.h"
 #include "fg_ui_pack_pass.h"
 #include "temporal_math.h"
@@ -161,7 +162,7 @@ private:
                             uint32_t outW,
                             uint32_t outH);
     void releaseBridgeResources();
-    void shutdownLocked(bool keepBridge = false);
+    void shutdownLocked(bool keepBridge = false, const wchar_t* reason = nullptr);
     bool handleDeviceLostLocked();
     bool handleBackendFaultLocked();
     void joinProbeThread();
@@ -226,6 +227,7 @@ private:
     wchar_t amdUnavailableReason_[256]{};
     wchar_t dlssgUnavailableReason_[256]{};
 
+    fg_logic::PersistentEvalFailureGate evalFailureGate_{};
     FgRuntimeTelemetry telemetry_{};
 };
 

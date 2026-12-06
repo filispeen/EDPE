@@ -1,6 +1,7 @@
 #include "fg_integration.h"
 
 #include "amd_fsr_fg_backend.h"
+#include "amd_fsr_fg_logic.h"
 #include "context_census.h"
 #include "log.h"
 #include "motion_pass.h"
@@ -96,6 +97,14 @@ DXGI_FORMAT canonicalNonSrgbFormat(DXGI_FORMAT fmt) {
     }
 }
 
+bool isRunningUnderWine() {
+    static const bool s_wine = []() {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll && (GetProcAddress(ntdll, "wine_get_version") != nullptr);
+    }();
+    return s_wine;
+}
+
 bool areCopyCompatible(DXGI_FORMAT a, DXGI_FORMAT b) {
     return canonicalNonSrgbFormat(a) == canonicalNonSrgbFormat(b);
 }
@@ -159,6 +168,7 @@ void FgRuntime::applyConfig(int backendInt,
         // Clear prior init-failure latch when user switches backend selection.
         failedBackend_ = FrameGenerationBackend::Off;
         telemetry_.initFailed = false;
+        evalFailureGate_.reset();
     }
     configuredBackend_ = nextBackend;
     requestedMultiplier_ = static_cast<uint32_t>((std::max)(2, (std::min)(multiplier, 4)));
@@ -597,7 +607,15 @@ void FgRuntime::releaseBridgeResources() {
     uiPackPassInitialized_ = false;
 }
 
-void FgRuntime::shutdownLocked(bool keepBridge) {
+void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
+    if (presenter_.isInitialized() && reason && reason[0]) {
+        wchar_t msg[256]{};
+        std::swprintf(msg, 256,
+                      L"EDPE FG: tearing down proxy presenter (keepBridge=%d, reason=%ls)",
+                      keepBridge ? 1 : 0, reason);
+        EdpeLog(msg);
+    }
+    evalFailureGate_.reset();
     nvidiaFgActive_.store(false, std::memory_order_relaxed);
     reflexLimiterActive_.store(false, std::memory_order_relaxed);
     presenter_.setPrePresentCallback(nullptr, nullptr);
@@ -631,14 +649,14 @@ void FgRuntime::shutdownLocked(bool keepBridge) {
 void FgRuntime::shutdown() {
     joinProbeThread();
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    shutdownLocked(false);
+    shutdownLocked(false, L"shutdown");
 }
 
 void FgRuntime::restartForUpscalerChange() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!presenter_.isInitialized()) return;
     EdpeLog(L"EDPE FG: frame generation off for the upscaler change; it starts again on the next frame");
-    shutdownLocked(true);
+    shutdownLocked(true, L"upscaler change");
 }
 
 // When the frame generation D3D12 device is removed (GPU hang or reset), turn frame generation off and keep it off
@@ -655,7 +673,7 @@ bool FgRuntime::handleDeviceLostLocked() {
         static_cast<unsigned>(reason));
     EdpeLog(message);
     // Latch the failure after the teardown, so nothing that the teardown resets can clear it.
-    shutdownLocked(false);
+    shutdownLocked(false, L"D3D12 device lost");
     failedBackend_ = configuredBackend_;
     updateMotionNeededLocked();
     telemetry_.initFailed = true;
@@ -670,7 +688,7 @@ bool FgRuntime::handleBackendFaultLocked() {
     const IFrameGenerationBackend* backend = manager_.activeBackend();
     if (!backend || !backend->isFaulted()) return false;
     EdpeLog(L"EDPE FG: the frame generation provider failed; frame generation is off until it is selected again");
-    shutdownLocked(false);
+    shutdownLocked(false, L"backend fault");
     failedBackend_ = configuredBackend_;
     updateMotionNeededLocked();
     telemetry_.initFailed = true;
@@ -684,14 +702,14 @@ void FgRuntime::onResize(IDXGISwapChain* gameSwapChain) {
     if (!trackedSwapChain_ || trackedSwapChain_ == gameSwapChain) {
         // Turn off & release FG + proxy swapchain before DXGI ResizeBuffers per SL/FSR docs.
         // Keep the D3D12 bridge device alive so Streamline never sees a second slSetD3DDevice().
-        shutdownLocked(true);
+        shutdownLocked(true, L"swapchain resize");
     }
 }
 
 void FgRuntime::onSwapChainRelease(IUnknown* object) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (trackedSwapChain_ && static_cast<IUnknown*>(trackedSwapChain_) == object) {
-        shutdownLocked(false);
+        shutdownLocked(false, L"swapchain released");
     }
 }
 
@@ -813,7 +831,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
 
     if (configuredBackend_ == FrameGenerationBackend::Off || telemetry_.renderDocBlocked) {
         if (presenter_.isInitialized()) {
-            shutdownLocked(true);
+            shutdownLocked(true, telemetry_.renderDocBlocked ? L"RenderDoc active" : L"FG turned off");
         }
         if (telemetry_.renderDocBlocked && configuredBackend_ != FrameGenerationBackend::Off) {
             wcscpy_s(telemetry_.statusMessage, L"Disabled (Windows renderdoc.dll in-process)");
@@ -840,7 +858,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     BOOL isFullscreen = FALSE;
     if (SUCCEEDED(gameSwapChain->GetFullscreenState(&isFullscreen, nullptr)) && isFullscreen) {
         if (presenter_.isInitialized()) {
-            shutdownLocked(true);
+            shutdownLocked(true, L"exclusive fullscreen");
         }
         telemetry_.exclusiveFullscreenBlocked = true;
         std::wcsncpy(telemetry_.statusMessage,
@@ -886,7 +904,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
          presenter_.width() != bbDesc.Width ||
          presenter_.height() != bbDesc.Height ||
          presenter_.format() != cleanFormat)) {
-        shutdownLocked(true);
+        shutdownLocked(true, L"swapchain or backbuffer changed");
     }
 
     if (!presenter_.isInitialized()) {
@@ -939,7 +957,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
             telemetry_.initFailed = true;
             std::wcsncpy(telemetry_.statusMessage,
                          (reason && reason[0]) ? reason : L"FG backend init failed", 255);
-            shutdownLocked(true);
+            shutdownLocked(true, L"backend init failed");
             return;
         }
     }
@@ -1001,10 +1019,20 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     BridgeFrameOutputs upscalerOut{};
     const bool hasUpscalerBridge =
         canGenerateThisFrame && UpscalerManager::instance().getLatestBridgeFrameOutputs(&upscalerOut);
+    const bool wineRuntime = isRunningUnderWine();
     const bool sameD3D12Device =
+        !wineRuntime &&
         hasUpscalerBridge &&
         upscalerOut.d3d12Device != nullptr &&
         upscalerOut.d3d12Device == presenter_.bridge().d3d12Device();
+    if (wineRuntime && hasUpscalerBridge && upscalerOut.d3d12Device != nullptr &&
+        upscalerOut.d3d12Device == presenter_.bridge().d3d12Device()) {
+        static bool s_loggedWineBypass = false;
+        if (!s_loggedWineBypass) {
+            s_loggedWineBypass = true;
+            EdpeLog(L"EDPE FgRuntime: Wine/Proton detected; bypassing zero-copy D3D12 handoff to isolate DXVK/vkd3d-proton queues");
+        }
+    }
     bool borrowedUpscalerSlot = false;
 
     if (canGenerateThisFrame) {
@@ -1124,6 +1152,12 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
             : (requestedMultiplier_ > 1 ? requestedMultiplier_ - 1u : 1u);
     manager_.setRequestedExtraFrames(requestedExtra);
 
+    if (borrowedUpscalerSlot && upscalerOut.doneFence && upscalerOut.doneFenceValue > 0) {
+        if (ID3D12CommandQueue* pq = presenter_.bridge().commandQueue()) {
+            pq->Wait(upscalerOut.doneFence, upscalerOut.doneFenceValue);
+        }
+    }
+
     presenter_.setPrePresentCallback(&prePresentFgCallback, &evalCtx);
     HRESULT presentHr = E_FAIL;
     double copyMs = 0.0;
@@ -1182,7 +1216,45 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     // After the status copy above, so the failure message is not overwritten. This frame was presented already.
     const bool backendFaulted = handleBackendFaultLocked();
 
-    if (backendFaulted) {
+    bool latchedEvalFailure = false;
+    if (!backendFaulted && presentedOk && SUCCEEDED(presentHr)) {
+        if (!evalCtx.enabled || in.isPauseOrMenu || evalCtx.evalOk) {
+            evalFailureGate_.reset();
+        } else if (evalFailureGate_.onFailure()) {
+            wchar_t reasonBuf[256]{};
+            const wchar_t* reason = backendUnavailableReasonLocked(configuredBackend_);
+            if (reason && reason[0]) {
+                std::wcsncpy(reasonBuf, reason, 255);
+            }
+            wchar_t msg[384]{};
+            if (reasonBuf[0]) {
+                std::swprintf(msg, 384,
+                              L"EDPE FG: backend evaluate failed %u times in a row (%ls); turning frame generation off until reselected",
+                              fg_logic::kMaxConsecutiveEvalFailures, reasonBuf);
+            } else {
+                std::swprintf(msg, 384,
+                              L"EDPE FG: backend evaluate failed %u times in a row; turning frame generation off until reselected",
+                              fg_logic::kMaxConsecutiveEvalFailures);
+            }
+            EdpeLog(msg);
+
+            const FrameGenerationBackend failing = configuredBackend_;
+            shutdownLocked(false, L"persistent evaluate failure");
+            failedBackend_ = failing;
+            updateMotionNeededLocked();
+            telemetry_.initFailed = true;
+            if (reasonBuf[0]) {
+                std::swprintf(telemetry_.statusMessage, 256,
+                              L"Off: %.180ls. Select frame generation again to retry.", reasonBuf);
+            } else {
+                std::wcsncpy(telemetry_.statusMessage,
+                             L"Off: the frame generation provider failed. Select frame generation again to retry.", 255);
+            }
+            latchedEvalFailure = true;
+        }
+    }
+
+    if (backendFaulted || latchedEvalFailure) {
         if (outPresentedViaProxy) *outPresentedViaProxy = presentedOk && SUCCEEDED(presentHr);
     } else if (presentedOk && SUCCEEDED(presentHr)) {
         if (outPresentedViaProxy) *outPresentedViaProxy = true;
@@ -1190,7 +1262,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         // Fail open back to native D3D11 swapchain if proxy presentation ever fails.
         std::wstring msg = L"[EDPE][FG] Proxy present failed; falling back to native Present.";
         EdpeLog(msg.c_str());
-        shutdownLocked();
+        shutdownLocked(false, L"proxy present failed");
         if (outPresentedViaProxy) *outPresentedViaProxy = false;
     }
 }

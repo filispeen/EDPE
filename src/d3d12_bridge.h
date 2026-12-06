@@ -18,6 +18,8 @@ struct SharedD3D12Device;
 struct BridgeFrameOutputs {
     ID3D12Device* d3d12Device = nullptr;
     uint32_t slot = 0;
+    ID3D12Fence* doneFence = nullptr;
+    uint64_t doneFenceValue = 0;
     ID3D11Texture2D* motionD3D11 = nullptr;
     ID3D12Resource* motionD3D12 = nullptr;
     ID3D11Texture2D* depthD3D11 = nullptr;
