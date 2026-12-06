@@ -825,6 +825,9 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                                 const PerfOverlayOverride* override,
                                 ImTextureID blurTex,
                                 const ui_theme::FontSet* fonts) {
+    if (override == nullptr) {
+        hasLastWinRect_ = false;
+    }
     auto& cfg = edpe::Config::instance();
     const auto app = ui_theme::resolveAppearance(cfg);
     const auto& style = app.hud;
@@ -1531,6 +1534,11 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             (std::max)(winMin.y + 24.0f * scale, curWin->DC.CursorMaxPos.y + pad.y));
 
         if (override == nullptr) {
+            lastWinMin_[0] = winMin.x;
+            lastWinMin_[1] = winMin.y;
+            lastWinMax_[0] = winMax.x;
+            lastWinMax_[1] = winMax.y;
+            hasLastWinRect_ = true;
             static ImVec2 s_lastRenderedSize(-1.0f, -1.0f);
             const ImVec2 curSize(winMax.x - winMin.x, winMax.y - winMin.y);
             if ((cfg.perfOverlayPosX < 0.0f || cfg.perfOverlayPosY < 0.0f) && !s_isDraggingHud && s_lastRenderedSize.x > 0.0f) {
@@ -1550,6 +1558,15 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
     if (chosenFont) {
         ImGui::PopFont();
     }
+}
+
+bool PerfTracker::lastOverlayRect(float outMinMax[4]) const {
+    if (!hasLastWinRect_ || !outMinMax) return false;
+    outMinMax[0] = lastWinMin_[0];
+    outMinMax[1] = lastWinMin_[1];
+    outMinMax[2] = lastWinMax_[0];
+    outMinMax[3] = lastWinMax_[1];
+    return true;
 }
 
 } // namespace edpe

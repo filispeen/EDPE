@@ -42,6 +42,27 @@
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
 namespace {
+struct UiBlurCallbackState {
+    edpe::UiBlurPass* pass = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11Texture2D* backbuffer = nullptr;
+    ID3D11RenderTargetView* backbufferRtv = nullptr;
+    float radius = 0.0f;
+    D3D11_RECT rect{};
+    bool hasRect = false;
+};
+
+void runUiBlurCallback(const ImDrawList* /*parentList*/, const ImDrawCmd* cmd) {
+    const auto* st = cmd ? static_cast<const UiBlurCallbackState*>(cmd->UserCallbackData) : nullptr;
+    if (!st || !st->pass || !st->ctx || !st->backbuffer) return;
+    EvaluatingUpscalerGuard blurOwnDrawGuard;
+    st->pass->executeBlur(st->ctx, st->backbuffer, st->radius,
+                          st->hasRect ? &st->rect : nullptr, /*preserveState=*/false);
+    if (st->backbufferRtv) {
+        st->ctx->OMSetRenderTargets(1, &st->backbufferRtv, nullptr);
+    }
+}
+
 struct InputMessage {
     HWND window;
     UINT message;
@@ -1715,6 +1736,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool show_debug_view = false;
 
     if (!show_menu && !show_perf && !show_debug_view) {
+        ui.blur_pass.releaseTargets();
         std::lock_guard lock(input_mutex);
         pending_input.clear();
         return;
@@ -1754,21 +1776,40 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
     const auto app = edpe::ui_theme::resolveAppearance(cfg);
     ImTextureID blurTex = 0;
+    float blurRadius = 0.0f;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> blurBackbuffer;
+    D3D11_RECT blurDirtyRect{};
+    bool hasBlurDirtyRect = false;
+    auto unionBlurRect = [&](float minX, float minY, float maxX, float maxY) {
+        const LONG l = static_cast<LONG>(std::floor(minX));
+        const LONG t = static_cast<LONG>(std::floor(minY));
+        const LONG r = static_cast<LONG>(std::ceil(maxX));
+        const LONG b = static_cast<LONG>(std::ceil(maxY));
+        if (l >= r || t >= b) return;
+        if (!hasBlurDirtyRect) {
+            blurDirtyRect = {l, t, r, b};
+            hasBlurDirtyRect = true;
+        } else {
+            blurDirtyRect.left = (std::min)(blurDirtyRect.left, l);
+            blurDirtyRect.top = (std::min)(blurDirtyRect.top, t);
+            blurDirtyRect.right = (std::max)(blurDirtyRect.right, r);
+            blurDirtyRect.bottom = (std::max)(blurDirtyRect.bottom, b);
+        }
+    };
     const bool wantMenuBlur = draw_menu && app.menu.frostEnabled && app.menu.frostRadius > 0;
     const bool wantHudBlur  = show_perf && !overlay_capture_pending && app.hud.frostEnabled && app.hud.frostRadius > 0;
     if (wantMenuBlur || wantHudBlur) {
-        const float blurRadius = static_cast<float>((std::max)(
+        blurRadius = static_cast<float>((std::max)(
             wantMenuBlur ? app.menu.frostRadius : 0,
             wantHudBlur  ? app.hud.frostRadius  : 0));
-        ID3D11Texture2D* backbuffer = nullptr;
         if (SUCCEEDED(swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D),
-                                            reinterpret_cast<void**>(&backbuffer))) && backbuffer) {
-            EvaluatingUpscalerGuard blurOwnDrawGuard;
-            if (auto* blurredSrv = ui.blur_pass.captureAndBlur(ui.device, ui.context, backbuffer, blurRadius)) {
+                                            reinterpret_cast<void**>(blurBackbuffer.GetAddressOf()))) && blurBackbuffer) {
+            if (auto* blurredSrv = ui.blur_pass.prepare(ui.device, blurBackbuffer.Get(), blurRadius)) {
                 blurTex = reinterpret_cast<ImTextureID>(blurredSrv);
             }
-            backbuffer->Release();
         }
+    } else {
+        ui.blur_pass.releaseTargets();
     }
 
     ImGui_ImplDX11_NewFrame();
@@ -1787,6 +1828,12 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
         edpe::PerfTracker::instance().renderOverlay(
             draw_menu, cfg.perfOverlayCorner, hudScale, nullptr,
             wantHudBlur ? blurTex : 0, &ui.fonts);
+        if (wantHudBlur && blurTex != 0) {
+            float hudRect[4]{};
+            if (edpe::PerfTracker::instance().lastOverlayRect(hudRect)) {
+                unionBlurRect(hudRect[0], hudRect[1], hudRect[2], hudRect[3]);
+            }
+        }
     }
 
     const float uiScale = std::clamp(cfg.uiScale, 0.5f, 2.5f);
@@ -3900,6 +3947,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             drawWindowBackdropAndChrome(winDl, winPos, winMax, mStyle, uiScale,
                                         wantMenuBlur ? blurTex : 0, display);
             winDl->ChannelsMerge();
+            if (wantMenuBlur && blurTex != 0) {
+                unionBlurRect(winPos.x, winPos.y, winMax.x, winMax.y);
+            }
         }
         ImGui::End();
 
@@ -3986,6 +4036,22 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
         }
     } // if (draw_menu)
 
+
+    static UiBlurCallbackState s_blurCbState{};
+    if (blurTex != 0 && blurBackbuffer) {
+        s_blurCbState = UiBlurCallbackState{
+            &ui.blur_pass,
+            ui.context,
+            blurBackbuffer.Get(),
+            ui.backbuffer_rtv,
+            blurRadius,
+            blurDirtyRect,
+            hasBlurDirtyRect
+        };
+        ImDrawList* bgDl = ImGui::GetBackgroundDrawList();
+        bgDl->AddCallback(runUiBlurCallback, &s_blurCbState);
+        bgDl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+    }
 
     ImGui::Render();
 
