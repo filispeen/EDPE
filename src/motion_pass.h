@@ -19,6 +19,17 @@ enum class MotionPixelClass : uint8_t {
     Reset         = 7,
 };
 
+// Optional pre-allocated external D3D11 UAV targets (e.g. shared bridge textures) so MotionPass
+// can write motion vectors / canonical depth directly without an extra CopyResource.
+struct MotionPassExternalOutputs {
+    ID3D11Texture2D* motionTex = nullptr;
+    ID3D11UnorderedAccessView* motionUav = nullptr;
+    ID3D11ShaderResourceView* motionSrv = nullptr;
+    ID3D11Texture2D* depthTex = nullptr;
+    ID3D11UnorderedAccessView* depthUav = nullptr;
+    ID3D11ShaderResourceView* depthSrv = nullptr;
+};
+
 // GPU compute camera/depth motion pass outputting:
 //   - OutMotion (R16G16_FLOAT): prev - cur in render pixels, +Y down, no jitter
 //   - OutDepth  (R32_FLOAT):    canonical reversed-Z depth in world near scale
@@ -45,7 +56,8 @@ public:
         ID3D11ShaderResourceView* emissiveColor = nullptr,
         float emissiveReactiveScale = 0.85f,
         ID3D11ShaderResourceView* holoMask = nullptr,
-        bool keepPrevCanonicalDepth = false);
+        bool keepPrevCanonicalDepth = false,
+        const MotionPassExternalOutputs* externalOutputs = nullptr);
     bool renderGpuCameras(ID3D11ShaderResourceView* depth, ID3D11Buffer* now,
         ID3D11Buffer* previous, UINT width, UINT height,
         float jitterX = 0.0f, float jitterY = 0.0f,
@@ -54,10 +66,18 @@ public:
         ID3D11ShaderResourceView* prevDepth = nullptr,
         bool enableClassOutput = false);
 
-    ID3D11ShaderResourceView* output() const { return output_srv_.Get(); }
-    ID3D11Texture2D* outputTexture() const { return output_texture_.Get(); }
-    ID3D11ShaderResourceView* canonicalDepth() const { return depth_output_srv_[depth_write_idx_].Get(); }
-    ID3D11Texture2D* canonicalDepthTexture() const { return depth_output_texture_[depth_write_idx_].Get(); }
+    ID3D11ShaderResourceView* output() const {
+        return active_output_srv_ ? active_output_srv_ : output_srv_.Get();
+    }
+    ID3D11Texture2D* outputTexture() const {
+        return active_output_tex_ ? active_output_tex_ : output_texture_.Get();
+    }
+    ID3D11ShaderResourceView* canonicalDepth() const {
+        return active_depth_srv_ ? active_depth_srv_ : depth_output_srv_[depth_write_idx_].Get();
+    }
+    ID3D11Texture2D* canonicalDepthTexture() const {
+        return active_depth_tex_ ? active_depth_tex_ : depth_output_texture_[depth_write_idx_].Get();
+    }
     ID3D11ShaderResourceView* prevCanonicalDepth() const {
         return has_prev_canonical_depth_ ? depth_output_srv_[depth_write_idx_ ^ 1].Get() : nullptr;
     }
@@ -84,7 +104,8 @@ private:
         const float (&values)[36],
         ID3D11Buffer* now, ID3D11Buffer* previous, UINT width, UINT height,
         bool preserveContextState, bool enableClassOutput, bool enableReactiveOutput,
-        bool keepPrevCanonicalDepth = false);
+        bool keepPrevCanonicalDepth = false,
+        const MotionPassExternalOutputs* externalOutputs = nullptr);
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context_;
@@ -112,6 +133,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depth_output_texture_[2];
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depth_output_uav_[2];
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depth_output_srv_[2];
+    ID3D11Texture2D* active_output_tex_ = nullptr;
+    ID3D11ShaderResourceView* active_output_srv_ = nullptr;
+    ID3D11Texture2D* active_depth_tex_ = nullptr;
+    ID3D11ShaderResourceView* active_depth_srv_ = nullptr;
     int depth_write_idx_ = 0;
     bool depth_slot_valid_[2] = {false, false};
     bool has_prev_canonical_depth_ = false;

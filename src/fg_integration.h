@@ -14,6 +14,8 @@
 
 namespace edpe {
 
+struct MotionPassExternalOutputs;
+
 // Frame snapshot exported from ContextCensus to FgRuntime on Present().
 struct FgSceneSnapshot {
     bool valid = false;
@@ -123,6 +125,11 @@ public:
     bool isReflexFrameLimiterActive() const;
     void onMainSceneRenderStart();
 
+    bool acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+                                      uint32_t renderW,
+                                      uint32_t renderH,
+                                      MotionPassExternalOutputs* out);
+
     // Custom window message dispatcher invoked from edpeWndProc on gameHwnd's UI thread
     // so the WS_CHILD overlay HWND is created/resized/destroyed on the owning thread.
     static bool handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT* outResult);
@@ -195,6 +202,9 @@ private:
     std::array<SharedBridgeTexture, kSharedSlotCount> sharedMvec_{};
     std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, kSharedSlotCount> sharedUiUav_{};
     std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, kSharedSlotCount> sharedDepthUav_{};
+    std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, kSharedSlotCount> sharedDepthSrv_{};
+    std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, kSharedSlotCount> sharedMvecUav_{};
+    std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, kSharedSlotCount> sharedMvecSrv_{};
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> depthExtractCs_;
 
     std::atomic<bool> motionNeeded_{false};

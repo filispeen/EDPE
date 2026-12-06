@@ -14,7 +14,11 @@
 #include <string>
 #include <wrl/client.h>
 
+struct ID3D11DeviceContext4;
+
 namespace edpe {
+
+struct MotionPassExternalOutputs;
 
 // Diagnostics collected for each evaluation cycle (AGENTS.md diagnostics requirement).
 struct UpscalerDiagnostics {
@@ -61,6 +65,13 @@ public:
     virtual unsigned recommendedJitterPhaseCount(unsigned configuredBasePhases,
         uint32_t renderWidth, uint32_t renderHeight,
         uint32_t outputWidth, uint32_t outputHeight) const;
+
+    virtual bool acquireSharedMotionDepthSlot(ID3D11DeviceContext4* /*ctx4*/,
+        uint32_t /*renderWidth*/,
+        uint32_t /*renderHeight*/,
+        MotionPassExternalOutputs* /*out*/) {
+        return false;
+    }
 };
 
 // Null / Bypass backend: performs original game output without temporal reconstruction.
@@ -181,6 +192,10 @@ public:
     bool wasLastEvalFsr4ZeroCopy() const;
     ID3D11Texture2D* latestFsr4OutputTexture() const;
     ID3D11ShaderResourceView* latestFsr4OutputSrv() const;
+    bool acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+        uint32_t renderWidth,
+        uint32_t renderHeight,
+        MotionPassExternalOutputs* out) override;
 
 private:
     bool tryInitFsr4();
@@ -363,6 +378,12 @@ public:
     bool wasLastEvalZeroCopy() const { return engine_.wasLastEvalZeroCopy(); }
     ID3D11Texture2D* latestOutputTexture() const { return engine_.latestOutputTexture(); }
     ID3D11ShaderResourceView* latestOutputSrv() const { return engine_.latestOutputSrv(); }
+    bool acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+        uint32_t renderWidth,
+        uint32_t renderHeight,
+        MotionPassExternalOutputs* out) override {
+        return engine_.acquireSharedMotionDepthSlot(ctx4, renderWidth, renderHeight, out);
+    }
 
 private:
     IntelXessEngine engine_;
@@ -474,6 +495,10 @@ public:
         if (currentBackendType_ == UpscalerBackend::IntelXess) return intelBackend_.latestOutputSrv();
         return nullptr;
     }
+    bool acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+        uint32_t renderWidth,
+        uint32_t renderHeight,
+        MotionPassExternalOutputs* out);
 
     void requestReset() { pendingReset_ = true; }
 

@@ -2,6 +2,7 @@
 #include "fsr4_logic.h"
 
 #include "d3d12_bridge.h"
+#include "motion_pass.h"
 #include "d3d_compile_flags.h"
 #include "log.h"
 
@@ -138,6 +139,9 @@ struct Fsr4Slot {
     SharedBridgeTexture motion;
     SharedBridgeTexture output;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depthUav;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depthSrv;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> motionUav;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motionSrv;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outputSrv;
 };
 
@@ -321,6 +325,9 @@ struct Fsr4Engine::Impl {
         destroyContext();
         for (auto& s : slots) {
             s.depthUav.Reset();
+            s.depthSrv.Reset();
+            s.motionUav.Reset();
+            s.motionSrv.Reset();
             s.outputSrv.Reset();
             s.color.reset();
             s.depth.reset();
@@ -350,9 +357,21 @@ struct Fsr4Engine::Impl {
         for (auto& s : slots) {
             if (!bridge.createSharedTexture(in.renderWidth, in.renderHeight, cf, D3D11_BIND_SHADER_RESOURCE, s.color) ||
                 !bridge.createSharedTexture(in.renderWidth, in.renderHeight, DXGI_FORMAT_R32_FLOAT,
-                                            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, s.depth) ||
-                !bridge.createSharedTexture(in.renderWidth, in.renderHeight, mf, D3D11_BIND_SHADER_RESOURCE, s.motion) ||
-                !bridge.createSharedTexture(in.outputWidth, in.outputHeight, of,
+                                            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, s.depth)) {
+                setError(L"failed to create shared textures (format or UAV not supported for D3D12 sharing)");
+                destroyResources();
+                return false;
+            }
+            bool motionHasUav = bridge.createSharedTexture(
+                in.renderWidth, in.renderHeight, mf,
+                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, s.motion);
+            if (!motionHasUav &&
+                !bridge.createSharedTexture(in.renderWidth, in.renderHeight, mf, D3D11_BIND_SHADER_RESOURCE, s.motion)) {
+                setError(L"failed to create shared textures (format or UAV not supported for D3D12 sharing)");
+                destroyResources();
+                return false;
+            }
+            if (!bridge.createSharedTexture(in.outputWidth, in.outputHeight, of,
                                             D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, s.output)) {
                 setError(L"failed to create shared textures (format or UAV not supported for D3D12 sharing)");
                 destroyResources();
@@ -360,6 +379,11 @@ struct Fsr4Engine::Impl {
             }
             const HRESULT hr = device->CreateUnorderedAccessView(s.depth.d3d11.Get(), nullptr, &s.depthUav);
             if (FAILED(hr)) { setErrorF(L"CreateUnorderedAccessView(depth) failed", hr); destroyResources(); return false; }
+            device->CreateShaderResourceView(s.depth.d3d11.Get(), nullptr, &s.depthSrv);
+            if (motionHasUav) {
+                device->CreateUnorderedAccessView(s.motion.d3d11.Get(), nullptr, &s.motionUav);
+            }
+            device->CreateShaderResourceView(s.motion.d3d11.Get(), nullptr, &s.motionSrv);
             device->CreateShaderResourceView(s.output.d3d11.Get(), nullptr, &s.outputSrv);
         }
 
@@ -536,9 +560,13 @@ struct Fsr4Engine::Impl {
     void fillSharedInputs(ID3D11DeviceContext* context, const TemporalFrameInputs& in, Fsr4Slot& slot,
                           ID3D11ShaderResourceView* depthSrv, bool directDepthCopy) {
         context->CopyResource(slot.color.d3d11.Get(), in.color);
-        context->CopyResource(slot.motion.d3d11.Get(), in.motionVectors);
+        if (in.motionVectors != slot.motion.d3d11.Get()) {
+            context->CopyResource(slot.motion.d3d11.Get(), in.motionVectors);
+        }
         if (directDepthCopy) {
-            context->CopyResource(slot.depth.d3d11.Get(), in.depth);
+            if (in.depth != slot.depth.d3d11.Get()) {
+                context->CopyResource(slot.depth.d3d11.Get(), in.depth);
+            }
             return;
         }
         {
@@ -705,6 +733,33 @@ ID3D11ShaderResourceView* Fsr4Engine::latestOutputSrv() const {
     return impl_->slots[impl_->lastOutputSlot].outputSrv.Get();
 }
 
+bool Fsr4Engine::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+                                              uint32_t renderW,
+                                              uint32_t renderH,
+                                              MotionPassExternalOutputs* out) {
+    if (!impl_ || !out || !ctx4 || !impl_->ready || !impl_->upscaleCtx ||
+        impl_->renderW != renderW || impl_->renderH != renderH ||
+        impl_->motionFmt != DXGI_FORMAT_R16G16_FLOAT) {
+        return false;
+    }
+    const uint32_t slotIdx = impl_->bridge.nextAllocatorSlot();
+    const Fsr4Slot& slot = impl_->slots[slotIdx];
+    if (!slot.motion.d3d11 || !slot.motionUav || !slot.motionSrv ||
+        !slot.depth.d3d11 || !slot.depthUav || !slot.depthSrv) {
+        return false;
+    }
+    if (!impl_->bridge.waitSlotOnD3D11(ctx4, slotIdx)) {
+        return false;
+    }
+    out->motionTex = slot.motion.d3d11.Get();
+    out->motionUav = slot.motionUav.Get();
+    out->motionSrv = slot.motionSrv.Get();
+    out->depthTex = slot.depth.d3d11.Get();
+    out->depthUav = slot.depthUav.Get();
+    out->depthSrv = slot.depthSrv.Get();
+    return true;
+}
+
 #else // FSR 4 support not compiled in: inert stub so callers need no #if.
 
 struct Fsr4Engine::Impl {
@@ -725,6 +780,7 @@ void Fsr4Engine::setAllowZeroCopyOutput(bool) {}
 bool Fsr4Engine::wasLastEvalZeroCopy() const { return false; }
 ID3D11Texture2D* Fsr4Engine::latestOutputTexture() const { return nullptr; }
 ID3D11ShaderResourceView* Fsr4Engine::latestOutputSrv() const { return nullptr; }
+bool Fsr4Engine::acquireSharedMotionDepthSlot(ID3D11DeviceContext4*, uint32_t, uint32_t, MotionPassExternalOutputs*) { return false; }
 
 #endif
 

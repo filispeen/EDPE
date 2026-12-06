@@ -1349,5 +1349,88 @@ int main() {
         }
     }
 
+    // 3) Verify MotionPass direct-write into external shared UAV outputs and clean revert to internal outputs.
+    {
+        D3D11_TEXTURE2D_DESC extMvDesc{};
+        extMvDesc.Width = 4;
+        extMvDesc.Height = 4;
+        extMvDesc.MipLevels = extMvDesc.ArraySize = 1;
+        extMvDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
+        extMvDesc.SampleDesc.Count = 1;
+        extMvDesc.Usage = D3D11_USAGE_DEFAULT;
+        extMvDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+
+        D3D11_TEXTURE2D_DESC extDepthDesc = extMvDesc;
+        extDepthDesc.Format = DXGI_FORMAT_R32_FLOAT;
+
+        ComPtr<ID3D11Texture2D> extMvTex, extDepthTex, extDepthRb;
+        ComPtr<ID3D11UnorderedAccessView> extMvUav, extDepthUav;
+        ComPtr<ID3D11ShaderResourceView> extMvSrv, extDepthSrv;
+        if (FAILED(device->CreateTexture2D(&extMvDesc, nullptr, &extMvTex)) ||
+            FAILED(device->CreateUnorderedAccessView(extMvTex.Get(), nullptr, &extMvUav)) ||
+            FAILED(device->CreateShaderResourceView(extMvTex.Get(), nullptr, &extMvSrv)) ||
+            FAILED(device->CreateTexture2D(&extDepthDesc, nullptr, &extDepthTex)) ||
+            FAILED(device->CreateUnorderedAccessView(extDepthTex.Get(), nullptr, &extDepthUav)) ||
+            FAILED(device->CreateShaderResourceView(extDepthTex.Get(), nullptr, &extDepthSrv))) {
+            return 200;
+        }
+        extDepthDesc.Usage = D3D11_USAGE_STAGING;
+        extDepthDesc.BindFlags = 0;
+        extDepthDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(device->CreateTexture2D(&extDepthDesc, nullptr, &extDepthRb))) {
+            return 201;
+        }
+
+        edpe::CameraProjection extPrev{{1,0,0,0, 0,1,0,0, 0,0,1,0}, 1, 1, .025f};
+        auto extNow = extPrev;
+        extNow.worldFromView[3] = extNow.worldFromView[7] = 10.0f;
+
+        edpe::MotionPassExternalOutputs ext{};
+        ext.motionTex = extMvTex.Get();
+        ext.motionUav = extMvUav.Get();
+        ext.motionSrv = extMvSrv.Get();
+        ext.depthTex = extDepthTex.Get();
+        ext.depthUav = extDepthUav.Get();
+        ext.depthSrv = extDepthSrv.Get();
+
+        if (!pass.render(depth_view.Get(), extNow, extPrev, 4, 4,
+                0.0f, 0.0f, 0.0f, 0.0f, false, nullptr,
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/false, nullptr, nullptr, nullptr, 0u,
+                /*clampCockpit=*/true, /*enableReactiveOutput=*/false, /*inSrv=*/false,
+                nullptr, 0.85f, nullptr, /*keepPrevCanonicalDepth=*/false, &ext)) {
+            return 202;
+        }
+        if (pass.outputTexture() != extMvTex.Get() ||
+            pass.output() != extMvSrv.Get() ||
+            pass.canonicalDepthTexture() != extDepthTex.Get() ||
+            pass.canonicalDepth() != extDepthSrv.Get()) {
+            return 203;
+        }
+
+        context->CopyResource(readback.Get(), extMvTex.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 204;
+        const auto* extValid = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch + 4);
+        const bool extMvOk = (extValid[0] == 0x4000 && extValid[1] == 0xC000);
+        context->Unmap(readback.Get(), 0);
+        if (!extMvOk) return 205;
+
+        context->CopyResource(extDepthRb.Get(), extDepthTex.Get());
+        if (FAILED(context->Map(extDepthRb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 206;
+        const float extDepthVal = reinterpret_cast<const float*>(
+            static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch)[1];
+        context->Unmap(extDepthRb.Get(), 0);
+        if (std::fabs(extDepthVal - 0.0025f) > 1e-5f) return 207;
+
+        // Reverting to internal outputs on the next call must not return the external textures.
+        if (!pass.render(depth_view.Get(), extNow, extPrev, 4, 4)) return 208;
+        if (pass.outputTexture() == extMvTex.Get() ||
+            pass.canonicalDepthTexture() == extDepthTex.Get()) {
+            return 209;
+        }
+    }
+
     return 0;
 }

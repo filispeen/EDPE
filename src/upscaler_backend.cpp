@@ -740,6 +740,14 @@ ID3D11ShaderResourceView* AmdUpscalerBackend::latestFsr4OutputSrv() const {
     return (impl_ && impl_->fsr4) ? impl_->fsr4->latestOutputSrv() : nullptr;
 }
 
+bool AmdUpscalerBackend::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+    uint32_t renderWidth,
+    uint32_t renderHeight,
+    MotionPassExternalOutputs* out) {
+    if (!impl_ || !impl_->fsr4 || !isFsr4Running()) return false;
+    return impl_->fsr4->acquireSharedMotionDepthSlot(ctx4, renderWidth, renderHeight, out);
+}
+
 const wchar_t* AmdUpscalerBackend::fsr4LastError() const {
     if (impl_->fsr4SkipReason[0] != L'\0') return impl_->fsr4SkipReason;
     return impl_->fsr4 ? impl_->fsr4->lastError() : L"";
@@ -1873,6 +1881,15 @@ void UpscalerManager::setFsrVelocityFactor(float factor) {
 
 float UpscalerManager::getFsrVelocityFactor() const {
     return amdBackend_.getVelocityFactor();
+}
+
+bool UpscalerManager::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+    uint32_t renderWidth,
+    uint32_t renderHeight,
+    MotionPassExternalOutputs* out) {
+    if (!ctx4 || !out || !isReconstructionActive()) return false;
+    auto* backend = getBackendInstance(currentBackendType_);
+    return backend ? backend->acquireSharedMotionDepthSlot(ctx4, renderWidth, renderHeight, out) : false;
 }
 
 } // namespace edpe

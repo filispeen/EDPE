@@ -5,7 +5,11 @@
 #include <d3d11.h>
 #include <memory>
 
+struct ID3D11DeviceContext4;
+
 namespace edpe {
+
+struct MotionPassExternalOutputs;
 
 // FSR 4 (ML upscaler) engine using the official signed FidelityFX DX12 DLLs through the D3D11/D3D12
 // interop bridge.
@@ -54,6 +58,10 @@ public:
     bool wasLastEvalZeroCopy() const;
     ID3D11Texture2D* latestOutputTexture() const;
     ID3D11ShaderResourceView* latestOutputSrv() const;
+    bool acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+                                      uint32_t renderW,
+                                      uint32_t renderH,
+                                      MotionPassExternalOutputs* out);
 
 private:
     struct Impl;

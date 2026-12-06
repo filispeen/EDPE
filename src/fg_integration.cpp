@@ -3,6 +3,7 @@
 #include "amd_fsr_fg_backend.h"
 #include "context_census.h"
 #include "log.h"
+#include "motion_pass.h"
 #include "nvidia_sl_fg_backend.h"
 #include "renderdoc_support.h"
 
@@ -465,6 +466,7 @@ bool FgRuntime::ensureBridgeResources(ID3D11Device* dev11,
 
         if (!sharedDepth_[i].isValid() || sharedDepth_[i].width != renderW || sharedDepth_[i].height != renderH) {
             sharedDepthUav_[i].Reset();
+            sharedDepthSrv_[i].Reset();
             sharedDepth_[i].reset();
             if (!bridge.createSharedTexture(
                     renderW, renderH, DXGI_FORMAT_R32_FLOAT,
@@ -478,6 +480,7 @@ bool FgRuntime::ensureBridgeResources(ID3D11Device* dev11,
             if (FAILED(dev11->CreateUnorderedAccessView(sharedDepth_[i].d3d11.Get(), &uavDesc, &sharedDepthUav_[i]))) {
                 return false;
             }
+            dev11->CreateShaderResourceView(sharedDepth_[i].d3d11.Get(), nullptr, &sharedDepthSrv_[i]);
             char n11[64]{};
             char n12[64]{};
             std::snprintf(n11, sizeof(n11), "EDPE_FgSharedDepth_%u_D3D11", i);
@@ -487,13 +490,24 @@ bool FgRuntime::ensureBridgeResources(ID3D11Device* dev11,
         }
 
         if (!sharedMvec_[i].isValid() || sharedMvec_[i].width != renderW || sharedMvec_[i].height != renderH) {
+            sharedMvecUav_[i].Reset();
+            sharedMvecSrv_[i].Reset();
             sharedMvec_[i].reset();
-            if (!bridge.createSharedTexture(
+            const bool motionHasUav = bridge.createSharedTexture(
+                renderW, renderH, DXGI_FORMAT_R16G16_FLOAT,
+                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+                sharedMvec_[i]);
+            if (!motionHasUav &&
+                !bridge.createSharedTexture(
                     renderW, renderH, DXGI_FORMAT_R16G16_FLOAT,
                     D3D11_BIND_SHADER_RESOURCE,
                     sharedMvec_[i])) {
                 return false;
             }
+            if (motionHasUav) {
+                dev11->CreateUnorderedAccessView(sharedMvec_[i].d3d11.Get(), nullptr, &sharedMvecUav_[i]);
+            }
+            dev11->CreateShaderResourceView(sharedMvec_[i].d3d11.Get(), nullptr, &sharedMvecSrv_[i]);
             char n11[64]{};
             char n12[64]{};
             std::snprintf(n11, sizeof(n11), "EDPE_FgSharedMvec_%u_D3D11", i);
@@ -570,6 +584,9 @@ bool FgRuntime::extractDepthToShared(ID3D11DeviceContext* ctx,
 void FgRuntime::releaseBridgeResources() {
     for (auto& u : sharedUiUav_) u.Reset();
     for (auto& u : sharedDepthUav_) u.Reset();
+    for (auto& s : sharedDepthSrv_) s.Reset();
+    for (auto& u : sharedMvecUav_) u.Reset();
+    for (auto& s : sharedMvecSrv_) s.Reset();
     for (auto& s : sharedHudless_) s.reset();
     for (auto& s : sharedUi_) s.reset();
     for (auto& s : sharedDepth_) s.reset();
@@ -985,15 +1002,22 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         // has finished reading shared bridge textures before D3D11 overwrites them.
         presenter_.waitForSharedSlotOnD3D11(ctx4.Get(), slot);
 
-        D3D11_TEXTURE2D_DESC mvDesc{};
-        snap.motionVectorsTex->GetDesc(&mvDesc);
-        if (mvDesc.Width == renderW && mvDesc.Height == renderH &&
-            mvDesc.Format == DXGI_FORMAT_R16G16_FLOAT) {
-            ctx11->CopyResource(sharedMvec_[slot].d3d11.Get(), snap.motionVectorsTex);
+        if (snap.motionVectorsTex == sharedMvec_[slot].d3d11.Get()) {
             in.motionVectors = sharedMvec_[slot].d3d12.Get();
+        } else {
+            D3D11_TEXTURE2D_DESC mvDesc{};
+            snap.motionVectorsTex->GetDesc(&mvDesc);
+            if (mvDesc.Width == renderW && mvDesc.Height == renderH &&
+                mvDesc.Format == DXGI_FORMAT_R16G16_FLOAT) {
+                ctx11->CopyResource(sharedMvec_[slot].d3d11.Get(), snap.motionVectorsTex);
+                in.motionVectors = sharedMvec_[slot].d3d12.Get();
+            }
         }
         bool depthCopied = false;
-        if (snap.depthTex) {
+        if (snap.depthTex && snap.depthTex == sharedDepth_[slot].d3d11.Get()) {
+            in.depth = sharedDepth_[slot].d3d12.Get();
+            depthCopied = true;
+        } else if (snap.depthTex) {
             D3D11_TEXTURE2D_DESC dDesc{};
             snap.depthTex->GetDesc(&dDesc);
             if (dDesc.Width == renderW && dDesc.Height == renderH &&
@@ -1160,6 +1184,39 @@ const wchar_t* FgRuntime::backendUnavailableReasonLocked(FrameGenerationBackend 
         if (dlssgUnavailableReason_[0]) return dlssgUnavailableReason_;
     }
     return L"";
+}
+
+bool FgRuntime::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+                                             uint32_t renderW,
+                                             uint32_t renderH,
+                                             MotionPassExternalOutputs* out) {
+    if (!ctx4 || !out || !renderW || !renderH) return false;
+    if (!motionNeeded_.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (configuredBackend_ == FrameGenerationBackend::Off ||
+        !motionNeeded_.load(std::memory_order_relaxed) ||
+        !presenter_.isInitialized() || !cachedDev11_) {
+        return false;
+    }
+    const uint32_t slot = presenter_.nextSharedSlot();
+    if (!sharedMvec_[slot].isValid() ||
+        sharedMvec_[slot].width != renderW ||
+        sharedMvec_[slot].height != renderH ||
+        !sharedMvecUav_[slot] || !sharedMvecSrv_[slot] ||
+        !sharedDepth_[slot].isValid() ||
+        sharedDepth_[slot].width != renderW ||
+        sharedDepth_[slot].height != renderH ||
+        !sharedDepthUav_[slot] || !sharedDepthSrv_[slot]) {
+        return false;
+    }
+    presenter_.waitForSharedSlotOnD3D11(ctx4, slot);
+    out->motionTex = sharedMvec_[slot].d3d11.Get();
+    out->motionUav = sharedMvecUav_[slot].Get();
+    out->motionSrv = sharedMvecSrv_[slot].Get();
+    out->depthTex = sharedDepth_[slot].d3d11.Get();
+    out->depthUav = sharedDepthUav_[slot].Get();
+    out->depthSrv = sharedDepthSrv_[slot].Get();
+    return true;
 }
 
 } // namespace edpe

@@ -2,6 +2,7 @@
 #include "xess_logic.h"
 
 #include "d3d12_bridge.h"
+#include "motion_pass.h"
 #include "d3d_compile_flags.h"
 #include "gpu_vendor.h"
 #include "guarded_call.h"
@@ -105,6 +106,9 @@ struct XessSlot {
     SharedBridgeTexture motion;
     SharedBridgeTexture output;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depthUav;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depthSrv;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> motionUav;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motionSrv;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outputSrv;
 };
 
@@ -209,6 +213,9 @@ struct IntelXessEngine::Impl {
     void releaseSlots() {
         for (auto& s : slots) {
             s.depthUav.Reset();
+            s.depthSrv.Reset();
+            s.motionUav.Reset();
+            s.motionSrv.Reset();
             s.outputSrv.Reset();
             s.color.reset();
             s.depth.reset();
@@ -428,9 +435,19 @@ struct IntelXessEngine::Impl {
             const UINT depthBind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
             const UINT outBind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
             if (!bridge.createSharedTexture(in.renderWidth, in.renderHeight, cFmt, colorBind, s.color) ||
-                !bridge.createSharedTexture(in.renderWidth, in.renderHeight, DXGI_FORMAT_R32_FLOAT, depthBind, s.depth) ||
-                !bridge.createSharedTexture(in.renderWidth, in.renderHeight, mFmt, colorBind, s.motion) ||
-                !bridge.createSharedTexture(in.outputWidth, in.outputHeight, oFmt, outBind, s.output)) {
+                !bridge.createSharedTexture(in.renderWidth, in.renderHeight, DXGI_FORMAT_R32_FLOAT, depthBind, s.depth)) {
+                releaseSlots();
+                setError(L"failed to allocate shared D3D11/D3D12 textures for XeSS");
+                return false;
+            }
+            const bool motionHasUav = bridge.createSharedTexture(in.renderWidth, in.renderHeight, mFmt, depthBind, s.motion);
+            if (!motionHasUav &&
+                !bridge.createSharedTexture(in.renderWidth, in.renderHeight, mFmt, colorBind, s.motion)) {
+                releaseSlots();
+                setError(L"failed to allocate shared D3D11/D3D12 textures for XeSS");
+                return false;
+            }
+            if (!bridge.createSharedTexture(in.outputWidth, in.outputHeight, oFmt, outBind, s.output)) {
                 releaseSlots();
                 setError(L"failed to allocate shared D3D11/D3D12 textures for XeSS");
                 return false;
@@ -440,6 +457,11 @@ struct IntelXessEngine::Impl {
                 setError(L"failed to create depth UAV for XeSS");
                 return false;
             }
+            device->CreateShaderResourceView(s.depth.d3d11.Get(), nullptr, &s.depthSrv);
+            if (motionHasUav) {
+                device->CreateUnorderedAccessView(s.motion.d3d11.Get(), nullptr, &s.motionUav);
+            }
+            device->CreateShaderResourceView(s.motion.d3d11.Get(), nullptr, &s.motionSrv);
             device->CreateShaderResourceView(s.output.d3d11.Get(), nullptr, &s.outputSrv);
         }
 
@@ -496,9 +518,13 @@ struct IntelXessEngine::Impl {
     void fillSharedInputs(ID3D11DeviceContext* context, const TemporalFrameInputs& in,
                           XessSlot& slot, ID3D11ShaderResourceView* depthSrv, bool directDepthCopy) {
         context->CopyResource(slot.color.d3d11.Get(), in.color);
-        context->CopyResource(slot.motion.d3d11.Get(), in.motionVectors);
+        if (in.motionVectors != slot.motion.d3d11.Get()) {
+            context->CopyResource(slot.motion.d3d11.Get(), in.motionVectors);
+        }
         if (directDepthCopy) {
-            context->CopyResource(slot.depth.d3d11.Get(), in.depth);
+            if (in.depth != slot.depth.d3d11.Get()) {
+                context->CopyResource(slot.depth.d3d11.Get(), in.depth);
+            }
             return;
         }
 
@@ -671,6 +697,33 @@ ID3D11Texture2D* IntelXessEngine::latestOutputTexture() const {
 ID3D11ShaderResourceView* IntelXessEngine::latestOutputSrv() const {
     if (!wasLastEvalZeroCopy()) return nullptr;
     return impl_->slots[impl_->lastOutputSlot].outputSrv.Get();
+}
+
+bool IntelXessEngine::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+                                                   uint32_t renderW,
+                                                   uint32_t renderH,
+                                                   MotionPassExternalOutputs* out) {
+    if (!impl_ || !out || !ctx4 || !impl_->ready || !impl_->bridgeReady || !impl_->ctx ||
+        impl_->renderW != renderW || impl_->renderH != renderH ||
+        impl_->motionFmt != DXGI_FORMAT_R16G16_FLOAT) {
+        return false;
+    }
+    const uint32_t slotIdx = impl_->bridge.nextAllocatorSlot();
+    const XessSlot& slot = impl_->slots[slotIdx];
+    if (!slot.motion.d3d11 || !slot.motionUav || !slot.motionSrv ||
+        !slot.depth.d3d11 || !slot.depthUav || !slot.depthSrv) {
+        return false;
+    }
+    if (!impl_->bridge.waitSlotOnD3D11(ctx4, slotIdx)) {
+        return false;
+    }
+    out->motionTex = slot.motion.d3d11.Get();
+    out->motionUav = slot.motionUav.Get();
+    out->motionSrv = slot.motionSrv.Get();
+    out->depthTex = slot.depth.d3d11.Get();
+    out->depthUav = slot.depthUav.Get();
+    out->depthSrv = slot.depthSrv.Get();
+    return true;
 }
 
 } // namespace edpe

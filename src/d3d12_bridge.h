@@ -91,6 +91,9 @@ public:
     // Enqueues a pure GPU-side wait on D3D11 for a prior D3D12 submission fence value.
     bool waitOnD3D11(ID3D11DeviceContext4* ctx4, uint64_t d12DoneFence) const;
 
+    // Enqueues a pure GPU-side wait on D3D11 for the given allocator ring slot's last D3D12 work.
+    bool waitSlotOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot) const;
+
     // Blocks CPU until all previously submitted D3D12 work completes (used on resize/shutdown).
     void waitGpuIdle();
 

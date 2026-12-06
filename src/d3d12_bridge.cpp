@@ -495,6 +495,13 @@ bool D3D11D3D12Bridge::waitOnD3D11(ID3D11DeviceContext4* ctx4, uint64_t d12DoneF
     return SUCCEEDED(ctx4->Wait(d12ToD11Fence11_.Get(), d12DoneFence));
 }
 
+bool D3D11D3D12Bridge::waitSlotOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot) const {
+    if (!initialized_ || !ctx4 || slot >= kAllocatorCount) return false;
+    const uint64_t fenceVal = allocatorFence_[slot];
+    if (fenceVal == 0) return true;
+    return waitOnD3D11(ctx4, fenceVal);
+}
+
 void D3D11D3D12Bridge::waitGpuIdle() {
     ID3D12CommandQueue* q = activeQueue();
     if (!q || !d12ToD11Fence12_ || !fenceEvent_) return;

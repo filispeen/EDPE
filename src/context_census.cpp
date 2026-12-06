@@ -12721,6 +12721,41 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 s_last_celestial_count.store(celestialCount, std::memory_order_relaxed);
                 ID3D11ShaderResourceView* motionPrevDepthSrv =
                     (wantMotionClass || wantReactiveMask || clampCockpit) ? prevDepthSrv : nullptr;
+                const bool keepPrevCanonical = (activeBackend == edpe::UpscalerBackend::Taa);
+                const bool willRunResidualFlow =
+                    !s_zero_motion_vectors.load(std::memory_order_relaxed) &&
+                    s_residual_flow_enabled.load(std::memory_order_relaxed) &&
+                    (activeBackend == edpe::UpscalerBackend::Taa ||
+                     (activeBackend == edpe::UpscalerBackend::AmdFsr && !upscaler.isFsr4Running()) ||
+                     activeBackend == edpe::UpscalerBackend::DittoSr);
+                edpe::MotionPassExternalOutputs extMotionOut{};
+                const edpe::MotionPassExternalOutputs* extMotionPtr = nullptr;
+                {
+                    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> ctx4;
+                    if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&ctx4))) && ctx4) {
+                        bool gotExt = upscaler.acquireSharedMotionDepthSlot(
+                            ctx4.Get(), depthDesc.Width, depthDesc.Height, &extMotionOut);
+                        if (!gotExt && edpe::FgRuntime::instance().isMotionNeeded()) {
+                            gotExt = edpe::FgRuntime::instance().acquireSharedMotionDepthSlot(
+                                ctx4.Get(), depthDesc.Width, depthDesc.Height, &extMotionOut);
+                        }
+                        if (gotExt) {
+                            if (willRunResidualFlow) {
+                                extMotionOut.motionTex = nullptr;
+                                extMotionOut.motionUav = nullptr;
+                                extMotionOut.motionSrv = nullptr;
+                            }
+                            if (keepPrevCanonical) {
+                                extMotionOut.depthTex = nullptr;
+                                extMotionOut.depthUav = nullptr;
+                                extMotionOut.depthSrv = nullptr;
+                            }
+                            if (extMotionOut.motionUav || extMotionOut.depthUav) {
+                                extMotionPtr = &extMotionOut;
+                            }
+                        }
+                    }
+                }
                 motion_pass->render(motion_depth_view.Get(),
                     s_camera_now, s_camera_previous, depthDesc.Width, depthDesc.Height,
                     jx, jy, prev_jx, prev_jy, eval_reset, motionPrevDepthSrv,
@@ -12737,7 +12772,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     /*emissiveColor=*/emissiveSrv,
                     /*emissiveReactiveScale=*/emScale,
                     /*holoMask=*/holoMaskSrv,
-                    /*keepPrevCanonicalDepth=*/(activeBackend == edpe::UpscalerBackend::Taa));
+                    /*keepPrevCanonicalDepth=*/keepPrevCanonical,
+                    /*externalOutputs=*/extMotionPtr);
                 if (s_celestial_motion.isInitialized()) {
                     s_celestial_motion.beginFrame();
                 }

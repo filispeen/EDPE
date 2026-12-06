@@ -261,6 +261,11 @@ bool MotionPass::ensureOutputs(UINT width, UINT height, bool needClassOutput, bo
         reactive_output_uav_.Reset();
         reactive_output_srv_.Reset();
 
+        active_output_tex_ = nullptr;
+        active_output_srv_ = nullptr;
+        active_depth_tex_ = nullptr;
+        active_depth_srv_ = nullptr;
+
         width_ = width;
         height_ = height;
     }
@@ -369,7 +374,8 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
     ID3D11ShaderResourceView* emissiveColor,
     float emissiveReactiveScale,
     ID3D11ShaderResourceView* holoMask,
-    bool keepPrevCanonicalDepth) {
+    bool keepPrevCanonicalDepth,
+    const MotionPassExternalOutputs* externalOutputs) {
     if (!device_ || !depth || !width || !height ||
         !(now.scaleX > 0 && now.scaleY > 0 && now.depthB > 0 &&
           previous.scaleX > 0 && previous.scaleY > 0) ||
@@ -452,7 +458,7 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
         useEmissive ? emissiveColor : nullptr,
         holoMask,
         values, nullptr, nullptr, width, height, preserveContextState, enableClassOutput, enableReactiveOutput,
-        keepPrevCanonicalDepth);
+        keepPrevCanonicalDepth, externalOutputs);
 }
 
 bool MotionPass::renderGpuCameras(ID3D11ShaderResourceView* depth,
@@ -499,7 +505,12 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     ID3D11ShaderResourceView* holoMask,
     const float (&values)[36], ID3D11Buffer* now, ID3D11Buffer* previous,
     UINT width, UINT height, bool preserveContextState, bool enableClassOutput, bool enableReactiveOutput,
-    bool keepPrevCanonicalDepth) {
+    bool keepPrevCanonicalDepth,
+    const MotionPassExternalOutputs* externalOutputs) {
+    active_output_tex_ = nullptr;
+    active_output_srv_ = nullptr;
+    active_depth_tex_ = nullptr;
+    active_depth_srv_ = nullptr;
     if (!device_ || !depth || !width || !height) return false;
     Microsoft::WRL::ComPtr<ID3D11Resource> resource;
     depth->GetResource(&resource);
@@ -647,9 +658,21 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
         ((flags & 2048) != 0) ? emissiveColor : nullptr,
         ((flags & 4096) != 0) ? holoMask : nullptr
     };
+    const bool useExtMotion =
+        (externalOutputs != nullptr &&
+         externalOutputs->motionTex != nullptr &&
+         externalOutputs->motionUav != nullptr &&
+         externalOutputs->motionSrv != nullptr);
+    const bool useExtDepth =
+        (!keepPrevCanonicalDepth &&
+         externalOutputs != nullptr &&
+         externalOutputs->depthTex != nullptr &&
+         externalOutputs->depthUav != nullptr &&
+         externalOutputs->depthSrv != nullptr);
+
     ID3D11UnorderedAccessView* uavs[4] = {
-        output_uav_.Get(),
-        depth_output_uav_[depth_write_idx_].Get(),
+        useExtMotion ? externalOutputs->motionUav : output_uav_.Get(),
+        useExtDepth ? externalOutputs->depthUav : depth_output_uav_[depth_write_idx_].Get(),
         (enableClassOutput && class_output_uav_) ? class_output_uav_.Get() : nullptr,
         (enableReactiveOutput && reactive_output_uav_) ? reactive_output_uav_.Get() : nullptr
     };
@@ -671,7 +694,13 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     context_->CSSetShaderResources(0, 8, srvs);
     context_->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
     context_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
-    depth_slot_valid_[depth_write_idx_] = true;
+    active_output_tex_ = useExtMotion ? externalOutputs->motionTex : output_texture_.Get();
+    active_output_srv_ = useExtMotion ? externalOutputs->motionSrv : output_srv_.Get();
+    active_depth_tex_ = useExtDepth ? externalOutputs->depthTex : depth_output_texture_[depth_write_idx_].Get();
+    active_depth_srv_ = useExtDepth ? externalOutputs->depthSrv : depth_output_srv_[depth_write_idx_].Get();
+    if (!useExtDepth) {
+        depth_slot_valid_[depth_write_idx_] = true;
+    }
 
     ID3D11UnorderedAccessView* empty_uavs[4] = {nullptr, nullptr, nullptr, nullptr};
     ID3D11ShaderResourceView* empty_srvs[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
@@ -689,6 +718,10 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
 }
 
 void MotionPass::clear(ID3D11DeviceContext* context) {
+    active_output_tex_ = nullptr;
+    active_output_srv_ = nullptr;
+    active_depth_tex_ = nullptr;
+    active_depth_srv_ = nullptr;
     depth_slot_valid_[0] = depth_slot_valid_[1] = false;
     has_prev_canonical_depth_ = false;
     if (!context || !output_uav_) return;
