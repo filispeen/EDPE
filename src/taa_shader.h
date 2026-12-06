@@ -188,10 +188,12 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
         int2 maxPrevPx = maxPx;
         float2 prevRasterPx = clamp(prevDepthUV, 0.0f, 1.0f) * renderRes.xy;
         int2 basePrev = int2(floor(prevRasterPx - 0.5f));
-        float pd00 = g_PrevDepth.Load(int3(clamp(basePrev + int2(0, 0), int2(0, 0), maxPrevPx), 0));
-        float pd10 = g_PrevDepth.Load(int3(clamp(basePrev + int2(1, 0), int2(0, 0), maxPrevPx), 0));
-        float pd01 = g_PrevDepth.Load(int3(clamp(basePrev + int2(0, 1), int2(0, 0), maxPrevPx), 0));
-        float pd11 = g_PrevDepth.Load(int3(clamp(basePrev + int2(1, 1), int2(0, 0), maxPrevPx), 0));
+        float2 prevGatherUV = (float2(basePrev) + 1.0f) * renderRes.zw;
+        float4 pd = g_PrevDepth.GatherRed(g_PointClamp, prevGatherUV);
+        float pd00 = pd.w;
+        float pd10 = pd.z;
+        float pd01 = pd.x;
+        float pd11 = pd.y;
 
         bool anyPrevSky = (pd00 <= 1e-6f) || (pd10 <= 1e-6f) || (pd01 <= 1e-6f) || (pd11 <= 1e-6f);
         bool allPrevSky = (pd00 <= 1e-6f) && (pd10 <= 1e-6f) && (pd01 <= 1e-6f) && (pd11 <= 1e-6f);
@@ -807,11 +809,9 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
             // Point-min sampleCount across 2x2 footprint in faster motion (>0.85px) so high history counts
             // never bleed across silhouettes, while sub-pixel (<0.85px) thin features keep their count.
             int2 auxBase = int2(floor(prevUV * outputRes.xy - 0.5f));
-            float s00 = g_HistoryAux.Load(int3(clamp(auxBase + int2(0, 0), int2(0, 0), maxOutPx), 0)).x;
-            float s10 = g_HistoryAux.Load(int3(clamp(auxBase + int2(1, 0), int2(0, 0), maxOutPx), 0)).x;
-            float s01 = g_HistoryAux.Load(int3(clamp(auxBase + int2(0, 1), int2(0, 0), maxOutPx), 0)).x;
-            float s11 = g_HistoryAux.Load(int3(clamp(auxBase + int2(1, 1), int2(0, 0), maxOutPx), 0)).x;
-            float minSamples = min(min(s00, s10), min(s01, s11)) * 64.0f;
+            float2 auxGatherUV = (float2(auxBase) + 1.0f) * outputRes.zw;
+            float4 s4 = g_HistoryAux.GatherRed(g_PointClamp, auxGatherUV);
+            float minSamples = min(min(s4.x, s4.y), min(s4.z, s4.w)) * 64.0f;
             prevSamples = lerp(prevSamples, minSamples, saturate((velMagPx - 0.85f) * 2.0f));
         }
     }
@@ -1125,9 +1125,10 @@ void cs_taa_post_rcas(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThr
     float3 sTm = gsRcasTmA[(ly + 1) * 10 + lx].rgb;
     float3 wTm = gsRcasTmA[ly * 10 + (lx - 1)].rgb;
     float3 eTm = gsRcasTmA[ly * 10 + (lx + 1)].rgb;
-    float4 center = float4(TonemapInverse(cTm, effectiveHdr), cTmA.a);
+    float centerA = cTmA.a;
 #else
     float4 center = g_TaaColor.Load(int3(px, 0));
+    float centerA = center.a;
     float3 cTm = TonemapForward(center.rgb, effectiveHdr);
     float3 nTm = TonemapForward(g_TaaColor.Load(int3(clamp(px + int2( 0, -1), int2(0, 0), maxPx), 0)).rgb, effectiveHdr);
     float3 sTm = TonemapForward(g_TaaColor.Load(int3(clamp(px + int2( 0,  1), int2(0, 0), maxPx), 0)).rgb, effectiveHdr);
@@ -1148,9 +1149,14 @@ void cs_taa_post_rcas(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThr
     float3 sharpenedTm = saturate((cTm + (nTm + sTm + wTm + eTm) * weight) / max(1.0f + 4.0f * weight, 1e-4f));
     float3 outRgb = TonemapInverse(sharpenedTm, effectiveHdr);
     if (!all(abs(outRgb) <= 3.402823e38f)) {
+#ifndef EDPE_NO_LDS
+        float3 fallback = TonemapInverse(cTm, effectiveHdr);
+        outRgb = !all(abs(fallback) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(fallback, 0.0f);
+#else
         outRgb = !all(abs(center.rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(center.rgb, 0.0f);
+#endif
     }
-    g_OutFinal[px] = float4(outRgb, center.a);
+    g_OutFinal[px] = float4(outRgb, centerA);
 }
 )";
 

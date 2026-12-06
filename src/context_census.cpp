@@ -12613,7 +12613,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     /*inSrv=*/inSrvActive,
                     /*emissiveColor=*/emissiveSrv,
                     /*emissiveReactiveScale=*/emScale,
-                    /*holoMask=*/holoMaskSrv);
+                    /*holoMask=*/holoMaskSrv,
+                    /*keepPrevCanonicalDepth=*/(activeBackend == edpe::UpscalerBackend::Taa));
                 if (s_celestial_motion.isInitialized()) {
                     s_celestial_motion.beginFrame();
                 }
@@ -12687,7 +12688,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     inputs.colorSrv = activeColorInputSrv;
     inputs.depth = useCanonicalDepth ? motion_pass->canonicalDepthTexture() : motion_depth.Get();
     inputs.depthSrv = useCanonicalDepth ? motion_pass->canonicalDepth() : motion_depth_view.Get();
-    inputs.prevDepthSrv = prevDepthSrv;
+    inputs.prevDepthSrv = (useCanonicalDepth && !eval_reset && motion_pass->prevCanonicalDepth())
+        ? motion_pass->prevCanonicalDepth()
+        : prevDepthSrv;
     inputs.motionVectors = motionTexture ? motionTexture.Get() : nullptr;
     inputs.motionSrv = (motion_pass && need_motion) ? activeMotionSrv : nullptr;
     inputs.renderWidth = depthDesc.Width;

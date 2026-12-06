@@ -25,8 +25,12 @@ public:
                 float prevJitterPxX, float prevJitterPxY,
                 bool reset);
 
-    ID3D11ShaderResourceView* output() const { return outMotionSrv_.Get(); }
-    ID3D11Texture2D* outputTexture() const { return outMotionTex_.Get(); }
+    ID3D11ShaderResourceView* output() const {
+        return activeOutputSrv_ ? activeOutputSrv_ : outMotionSrv_.Get();
+    }
+    ID3D11Texture2D* outputTexture() const {
+        return activeOutputTex_ ? activeOutputTex_.Get() : outMotionTex_.Get();
+    }
     bool isInitialized() const { return initialized_; }
 
 private:
@@ -64,6 +68,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> outMotionTex_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outMotionSrv_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> outMotionUav_;
+    ID3D11ShaderResourceView* activeOutputSrv_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> activeOutputTex_;
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;

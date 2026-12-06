@@ -1136,7 +1136,7 @@ const wchar_t* BasicTaaUpscalerBackend::unavailableReason() const {
 
 bool BasicTaaUpscalerBackend::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
     device_ = device;
-    return pass_.initialize(device, context);
+    return pass_.initialize(device, context, /*basicOnly=*/true);
 }
 
 void BasicTaaUpscalerBackend::shutdown() {

@@ -25,7 +25,7 @@ public:
     TaaPass() = default;
     ~TaaPass() = default;
 
-    bool initialize(ID3D11Device* device, ID3D11DeviceContext* context);
+    bool initialize(ID3D11Device* device, ID3D11DeviceContext* context, bool basicOnly = false);
     void shutdown();
     void releaseResources();
 
@@ -161,6 +161,10 @@ private:
     ID3D11Texture2D* cachedDestTexture_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> cachedDestRtv_;
 
+    ID3D11ShaderResourceView* cachedColorDescSrv_ = nullptr;
+    uint32_t cachedColorDescW_ = 0;
+    uint32_t cachedColorDescH_ = 0;
+    bool cachedColorIsFloat_ = false;
     bool resetRequested_ = true;
     uint32_t framesSinceReset_ = 0;
 };

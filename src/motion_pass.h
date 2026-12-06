@@ -44,7 +44,8 @@ public:
         bool inSrv = false,
         ID3D11ShaderResourceView* emissiveColor = nullptr,
         float emissiveReactiveScale = 0.85f,
-        ID3D11ShaderResourceView* holoMask = nullptr);
+        ID3D11ShaderResourceView* holoMask = nullptr,
+        bool keepPrevCanonicalDepth = false);
     bool renderGpuCameras(ID3D11ShaderResourceView* depth, ID3D11Buffer* now,
         ID3D11Buffer* previous, UINT width, UINT height,
         float jitterX = 0.0f, float jitterY = 0.0f,
@@ -55,8 +56,11 @@ public:
 
     ID3D11ShaderResourceView* output() const { return output_srv_.Get(); }
     ID3D11Texture2D* outputTexture() const { return output_texture_.Get(); }
-    ID3D11ShaderResourceView* canonicalDepth() const { return depth_output_srv_.Get(); }
-    ID3D11Texture2D* canonicalDepthTexture() const { return depth_output_texture_.Get(); }
+    ID3D11ShaderResourceView* canonicalDepth() const { return depth_output_srv_[depth_write_idx_].Get(); }
+    ID3D11Texture2D* canonicalDepthTexture() const { return depth_output_texture_[depth_write_idx_].Get(); }
+    ID3D11ShaderResourceView* prevCanonicalDepth() const {
+        return has_prev_canonical_depth_ ? depth_output_srv_[depth_write_idx_ ^ 1].Get() : nullptr;
+    }
     ID3D11ShaderResourceView* pixelClass() const { return class_output_srv_.Get(); }
     ID3D11Texture2D* pixelClassTexture() const { return class_output_texture_.Get(); }
     ID3D11ShaderResourceView* reactiveMask() const { return reactive_output_srv_.Get(); }
@@ -67,7 +71,8 @@ private:
     bool ensureFullComputeShader();
     bool ensureGpuComputeShader();
     bool ensureCockpitTileShader();
-    bool ensureOutputs(UINT width, UINT height, bool needClassOutput, bool needReactiveOutput);
+    bool ensureOutputs(UINT width, UINT height, bool needClassOutput, bool needReactiveOutput,
+        bool needPrevCanonicalDepth = false);
     bool ensureCockpitTileTexture(UINT width, UINT height);
     bool renderInternal(ID3D11ShaderResourceView* depth,
         ID3D11ShaderResourceView* prevDepth,
@@ -78,7 +83,8 @@ private:
         ID3D11ShaderResourceView* holoMask,
         const float (&values)[36],
         ID3D11Buffer* now, ID3D11Buffer* previous, UINT width, UINT height,
-        bool preserveContextState, bool enableClassOutput, bool enableReactiveOutput);
+        bool preserveContextState, bool enableClassOutput, bool enableReactiveOutput,
+        bool keepPrevCanonicalDepth = false);
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context_;
@@ -103,9 +109,12 @@ private:
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> output_uav_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> output_srv_;
 
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> depth_output_texture_;
-    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depth_output_uav_;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depth_output_srv_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> depth_output_texture_[2];
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depth_output_uav_[2];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depth_output_srv_[2];
+    int depth_write_idx_ = 0;
+    bool depth_slot_valid_[2] = {false, false};
+    bool has_prev_canonical_depth_ = false;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> class_output_texture_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> class_output_uav_;

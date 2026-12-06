@@ -41,6 +41,23 @@ float KarisLuma(float3 rgb) {
     return dot(tm, float3(0.25f, 0.50f, 0.25f));
 }
 
+void accumDepthTap(float d, float fgThresh, inout int nearMaxCount, inout float bgSum, inout int bgCount) {
+    if (d < 0.0f) return;
+    if (d >= fgThresh) {
+        ++nearMaxCount;
+    } else if (d > 0.0f) {
+        bgSum += d;
+        ++bgCount;
+    }
+}
+
+void accumDepthRow(float4 rowD, float fgThresh, inout int nearMaxCount, inout float bgSum, inout int bgCount) {
+    accumDepthTap(rowD.x, fgThresh, nearMaxCount, bgSum, bgCount);
+    accumDepthTap(rowD.y, fgThresh, nearMaxCount, bgSum, bgCount);
+    accumDepthTap(rowD.z, fgThresh, nearMaxCount, bgSum, bgCount);
+    accumDepthTap(rowD.w, fgThresh, nearMaxCount, bgSum, bgCount);
+}
+
 [numthreads(8, 8, 1)]
 void cs_rflow_pyr0(uint3 dtid : SV_DispatchThreadID) {
     int2 qp = int2(dtid.xy);
@@ -61,10 +78,16 @@ void cs_rflow_pyr0(uint3 dtid : SV_DispatchThreadID) {
     int validCount = 0;
     int eligCount = 0;
 
-    // Keep [loop] and avoid a 16-element local array (dGrid[16]) inside nested [unroll]:
-    // vkd3d-shader 1.19 hangs (>20s) on indexed local array writes inside 4x4 [unroll] (Issue #33).
+    // Keep [loop] and store loaded depths in 4 register vectors instead of an indexed local array:
+    // avoids vkd3d-shader 1.19 compile hangs (Issue #33) while eliminating a second 4x4 depth pass.
+    float4 dRow0 = float4(-1.0f, -1.0f, -1.0f, -1.0f);
+    float4 dRow1 = float4(-1.0f, -1.0f, -1.0f, -1.0f);
+    float4 dRow2 = float4(-1.0f, -1.0f, -1.0f, -1.0f);
+    float4 dRow3 = float4(-1.0f, -1.0f, -1.0f, -1.0f);
+
     [loop]
     for (int dy = 0; dy < 4; ++dy) {
+        float rd0 = -1.0f, rd1 = -1.0f, rd2 = -1.0f, rd3 = -1.0f;
         [loop]
         for (int dx = 0; dx < 4; ++dx) {
             int2 rp = basePx + int2(dx, dy);
@@ -80,6 +103,10 @@ void cs_rflow_pyr0(uint3 dtid : SV_DispatchThreadID) {
                 maxDepth = max(maxDepth, d);
                 minDepth = min(minDepth, d);
                 ++validCount;
+                if (dx == 0) rd0 = d;
+                else if (dx == 1) rd1 = d;
+                else if (dx == 2) rd2 = d;
+                else rd3 = d;
 
                 bool ok = (d > 1e-6f);
                 if (hasClass && ok) {
@@ -95,6 +122,11 @@ void cs_rflow_pyr0(uint3 dtid : SV_DispatchThreadID) {
                 }
             }
         }
+        float4 rowD = float4(rd0, rd1, rd2, rd3);
+        if (dy == 0) dRow0 = rowD;
+        else if (dy == 1) dRow1 = rowD;
+        else if (dy == 2) dRow2 = rowD;
+        else dRow3 = rowD;
     }
 
     float repDepth = maxDepth;
@@ -105,23 +137,10 @@ void cs_rflow_pyr0(uint3 dtid : SV_DispatchThreadID) {
         float bgSum = 0.0f;
         int bgCount = 0;
         float fgThresh = maxDepth * 0.70f;
-        [loop]
-        for (int dy2 = 0; dy2 < 4; ++dy2) {
-            [loop]
-            for (int dx2 = 0; dx2 < 4; ++dx2) {
-                int2 rp2 = basePx + int2(dx2, dy2);
-                if (rp2.x < rDims.x && rp2.y < rDims.y) {
-                    float d2 = g_CurrDepth.Load(int3(rp2, 0));
-                    if (!isfinite(d2)) d2 = 0.0f;
-                    if (d2 >= fgThresh) {
-                        ++nearMaxCount;
-                    } else if (d2 > 0.0f) {
-                        bgSum += d2;
-                        ++bgCount;
-                    }
-                }
-            }
-        }
+        accumDepthRow(dRow0, fgThresh, nearMaxCount, bgSum, bgCount);
+        accumDepthRow(dRow1, fgThresh, nearMaxCount, bgSum, bgCount);
+        accumDepthRow(dRow2, fgThresh, nearMaxCount, bgSum, bgCount);
+        accumDepthRow(dRow3, fgThresh, nearMaxCount, bgSum, bgCount);
         // Reject isolated <=1.25px thin wires/spikes (<6 of 16 pixels at foreground depth)
         // and mixed foreground/background depth-silhouette blocks (<14 of 16 at foreground depth)
         // so camera parallax across a depth edge never mixes luma or induces fake flow.
@@ -745,27 +764,25 @@ RWTexture2D<float2> g_OutMotion  : register(u0);
 
 SamplerState g_LinearClamp : register(s0);
 
-float evalFullSad(int2 px, int2 rMax, float2 mv, float2 jDelta) {
-    static const int2 kCross[5] = {
-        int2( 0,  0), int2(-1,  0), int2( 1,  0), int2( 0, -1), int2( 0,  1)
-    };
-    static const float kCrossW[5] = {
-        1.00f, 0.50f, 0.50f, 0.50f, 0.50f
-    };
-
-    float sad = 0.0f;
-    [unroll]
-    for (int i = 0; i < 5; ++i) {
-        int2 tp = clamp(px + kCross[i], int2(0, 0), rMax);
-        float cY = g_CurrLumaFull.Load(int3(tp, 0));
-        float2 prevUv = (float2(tp) + 0.5f + mv + jDelta) * renderRes.zw;
-        float pSad = 0.25f;
-        if (!any(prevUv < 0.0f) && !any(prevUv > 1.0f)) {
-            float pY = g_PrevLumaFull.SampleLevel(g_LinearClamp, prevUv, 0.0f);
-            pSad = abs(cY - pY);
-        }
-        sad += kCrossW[i] * pSad;
+float evalFullTap(int2 px, int2 off, int2 rMax, float cY, float2 shift) {
+    int2 tp = clamp(px + off, int2(0, 0), rMax);
+    float2 prevUv = (float2(tp) + 0.5f + shift) * renderRes.zw;
+    float pSad = 0.25f;
+    if (!any(prevUv < 0.0f) && !any(prevUv > 1.0f)) {
+        float pY = g_PrevLumaFull.SampleLevel(g_LinearClamp, prevUv, 0.0f);
+        pSad = abs(cY - pY);
     }
+    return pSad;
+}
+
+float evalFullSad(int2 px, int2 rMax, float2 mv, float2 jDelta, float c0, float4 cNb) {
+    float2 shift = mv + jDelta;
+    float sad =
+        1.00f * evalFullTap(px, int2( 0,  0), rMax, c0,    shift) +
+        0.50f * evalFullTap(px, int2(-1,  0), rMax, cNb.x, shift) +
+        0.50f * evalFullTap(px, int2( 1,  0), rMax, cNb.y, shift) +
+        0.50f * evalFullTap(px, int2( 0, -1), rMax, cNb.z, shift) +
+        0.50f * evalFullTap(px, int2( 0,  1), rMax, cNb.w, shift);
     return sad * (1.0f / 3.0f);
 }
 
@@ -853,10 +870,16 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
     if (agreeCount >= 3 && sumW > 1.0f) {
         float2 resMv = sumMv / sumW;
         int2 rMax = max(rDims - 1, int2(0, 0));
-        float fullBaseJ   = evalFullSad(px, rMax, baseMv, jitterDelta.xy);
-        float fullBaseNoJ = evalFullSad(px, rMax, baseMv, float2(0.0f, 0.0f));
+        float c0 = g_CurrLumaFull.Load(int3(clamp(px, int2(0, 0), rMax), 0));
+        float4 cNb = float4(
+            g_CurrLumaFull.Load(int3(clamp(px + int2(-1,  0), int2(0, 0), rMax), 0)),
+            g_CurrLumaFull.Load(int3(clamp(px + int2( 1,  0), int2(0, 0), rMax), 0)),
+            g_CurrLumaFull.Load(int3(clamp(px + int2( 0, -1), int2(0, 0), rMax), 0)),
+            g_CurrLumaFull.Load(int3(clamp(px + int2( 0,  1), int2(0, 0), rMax), 0)));
+        float fullBaseJ   = evalFullSad(px, rMax, baseMv, jitterDelta.xy, c0, cNb);
+        float fullBaseNoJ = evalFullSad(px, rMax, baseMv, float2(0.0f, 0.0f), c0, cNb);
         float fullBaseSad = min(fullBaseJ, fullBaseNoJ);
-        float fullResSad  = evalFullSad(px, rMax, baseMv + resMv, jitterDelta.xy);
+        float fullResSad  = evalFullSad(px, rMax, baseMv + resMv, jitterDelta.xy, c0, cNb);
         bool photoBetter  = (fullResSad < fullBaseSad * 0.55f && fullResSad < 0.055f &&
                              (fullBaseSad - fullResSad) > 0.015f);
         bool flatInterior = (fullBaseSad < 0.020f && fullResSad < 0.020f &&

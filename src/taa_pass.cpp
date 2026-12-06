@@ -228,34 +228,37 @@ struct ScopedTaaPipelineState {
 
 } // namespace
 
-bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
+bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context, bool basicOnly) {
     if (!device || !context || device_ ||
         device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0 ||
         context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
         return false;
     }
 
-    Microsoft::WRL::ComPtr<ID3DBlob> preBlob, divBlob, resBlob, rcasBlob, dbgBlob, basicBlob, vsBlob, psBlob;
-    if (!compileTaaShaderBlob(kTaaPrepassShader, sizeof(kTaaPrepassShader) - 1, "cs_taa_prepass", "cs_5_0", preBlob) ||
-        !compileTaaShaderBlob(kTaaPatchDivShader, sizeof(kTaaPatchDivShader) - 1, "cs_taa_patch_div", "cs_5_0", divBlob) ||
-        !compileTaaShaderBlob(kTaaResolveShader, sizeof(kTaaResolveShader) - 1, "cs_taa_resolve", "cs_5_0", resBlob) ||
-        !compileTaaShaderBlob(kTaaPostRcasShader, sizeof(kTaaPostRcasShader) - 1, "cs_taa_post_rcas", "cs_5_0", rcasBlob) ||
-        !compileTaaShaderBlob(kTaaBlitShader, sizeof(kTaaBlitShader) - 1, "cs_taa_debug", "cs_5_0", dbgBlob) ||
-        !compileTaaShaderBlob(kBasicTaaResolveShader, sizeof(kBasicTaaResolveShader) - 1, "cs_basic_taa_resolve", "cs_5_0", basicBlob) ||
+    Microsoft::WRL::ComPtr<ID3DBlob> basicBlob, vsBlob, psBlob;
+    if (!compileTaaShaderBlob(kBasicTaaResolveShader, sizeof(kBasicTaaResolveShader) - 1, "cs_basic_taa_resolve", "cs_5_0", basicBlob) ||
         !compileTaaShaderBlob(kTaaBlitShader, sizeof(kTaaBlitShader) - 1, "vs_taa_blit", "vs_5_0", vsBlob) ||
-        !compileTaaShaderBlob(kTaaBlitShader, sizeof(kTaaBlitShader) - 1, "ps_taa_blit", "ps_5_0", psBlob)) {
-        return false;
-    }
-
-    if (FAILED(device->CreateComputeShader(preBlob->GetBufferPointer(), preBlob->GetBufferSize(), nullptr, &prepassCs_)) ||
-        FAILED(device->CreateComputeShader(divBlob->GetBufferPointer(), divBlob->GetBufferSize(), nullptr, &patchDivCs_)) ||
-        FAILED(device->CreateComputeShader(resBlob->GetBufferPointer(), resBlob->GetBufferSize(), nullptr, &resolveCs_)) ||
-        FAILED(device->CreateComputeShader(rcasBlob->GetBufferPointer(), rcasBlob->GetBufferSize(), nullptr, &postRcasCs_)) ||
-        FAILED(device->CreateComputeShader(dbgBlob->GetBufferPointer(), dbgBlob->GetBufferSize(), nullptr, &debugCs_)) ||
+        !compileTaaShaderBlob(kTaaBlitShader, sizeof(kTaaBlitShader) - 1, "ps_taa_blit", "ps_5_0", psBlob) ||
         FAILED(device->CreateComputeShader(basicBlob->GetBufferPointer(), basicBlob->GetBufferSize(), nullptr, &basicResolveCs_)) ||
         FAILED(device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &blitVs_)) ||
         FAILED(device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &blitPs_))) {
         return false;
+    }
+
+    if (!basicOnly) {
+        Microsoft::WRL::ComPtr<ID3DBlob> preBlob, divBlob, resBlob, rcasBlob, dbgBlob;
+        if (!compileTaaShaderBlob(kTaaPrepassShader, sizeof(kTaaPrepassShader) - 1, "cs_taa_prepass", "cs_5_0", preBlob) ||
+            !compileTaaShaderBlob(kTaaPatchDivShader, sizeof(kTaaPatchDivShader) - 1, "cs_taa_patch_div", "cs_5_0", divBlob) ||
+            !compileTaaShaderBlob(kTaaResolveShader, sizeof(kTaaResolveShader) - 1, "cs_taa_resolve", "cs_5_0", resBlob) ||
+            !compileTaaShaderBlob(kTaaPostRcasShader, sizeof(kTaaPostRcasShader) - 1, "cs_taa_post_rcas", "cs_5_0", rcasBlob) ||
+            !compileTaaShaderBlob(kTaaBlitShader, sizeof(kTaaBlitShader) - 1, "cs_taa_debug", "cs_5_0", dbgBlob) ||
+            FAILED(device->CreateComputeShader(preBlob->GetBufferPointer(), preBlob->GetBufferSize(), nullptr, &prepassCs_)) ||
+            FAILED(device->CreateComputeShader(divBlob->GetBufferPointer(), divBlob->GetBufferSize(), nullptr, &patchDivCs_)) ||
+            FAILED(device->CreateComputeShader(resBlob->GetBufferPointer(), resBlob->GetBufferSize(), nullptr, &resolveCs_)) ||
+            FAILED(device->CreateComputeShader(rcasBlob->GetBufferPointer(), rcasBlob->GetBufferSize(), nullptr, &postRcasCs_)) ||
+            FAILED(device->CreateComputeShader(dbgBlob->GetBufferPointer(), dbgBlob->GetBufferSize(), nullptr, &debugCs_))) {
+            return false;
+        }
     }
 
     D3D11_SAMPLER_DESC sampDesc{};
@@ -284,12 +287,15 @@ bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
         return SUCCEEDED(device->CreateBuffer(&bd, nullptr, &outBuf));
     };
 
-    if (!makeCb(sizeof(TaaPrepassCB), prepassCb_) ||
-        !makeCb(sizeof(TaaPatchDivCB), patchDivCb_) ||
-        !makeCb(sizeof(TaaResolveCB), resolveCb_) ||
-        !makeCb(sizeof(TaaPostRcasCB), postRcasCb_) ||
-        !makeCb(sizeof(TaaBlitCB), blitCb_) ||
+    if (!makeCb(sizeof(TaaBlitCB), blitCb_) ||
         !makeCb(sizeof(BasicTaaCB), basicResolveCb_)) {
+        return false;
+    }
+    if (!basicOnly &&
+        (!makeCb(sizeof(TaaPrepassCB), prepassCb_) ||
+         !makeCb(sizeof(TaaPatchDivCB), patchDivCb_) ||
+         !makeCb(sizeof(TaaResolveCB), resolveCb_) ||
+         !makeCb(sizeof(TaaPostRcasCB), postRcasCb_))) {
         return false;
     }
 
@@ -333,6 +339,10 @@ void TaaPass::releaseResources() {
     hasPrevPrepass_ = false;
     cachedDestRtv_.Reset();
     cachedDestTexture_ = nullptr;
+    cachedColorDescSrv_ = nullptr;
+    cachedColorDescW_ = 0;
+    cachedColorDescH_ = 0;
+    cachedColorIsFloat_ = false;
     renderWidth_ = 0;
     renderHeight_ = 0;
     patchWidth_ = 0;
@@ -621,7 +631,7 @@ bool TaaPass::render(ID3D11DeviceContext* context,
     const CameraProjection* cameraNow,
     const CameraProjection* cameraPrev,
     bool callerRestoresState) {
-    if (!device_ || !context || !currentFrameSrv || width == 0 || height == 0) {
+    if (!device_ || !context || !currentFrameSrv || !prepassCs_ || !resolveCs_ || width == 0 || height == 0) {
         return false;
     }
 
@@ -635,16 +645,21 @@ bool TaaPass::render(ID3D11DeviceContext* context,
 
     bool effectiveHdr = colorIsHdr;
     if (!effectiveHdr) {
-        Microsoft::WRL::ComPtr<ID3D11Resource> colorRes;
-        currentFrameSrv->GetResource(&colorRes);
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> colorTex;
-        if (colorRes && SUCCEEDED(colorRes.As(&colorTex))) {
-            D3D11_TEXTURE2D_DESC cd{};
-            colorTex->GetDesc(&cd);
-            if (isFloatColorFormat(cd.Format)) {
-                effectiveHdr = true;
+        if (currentFrameSrv != cachedColorDescSrv_ || rW != cachedColorDescW_ || rH != cachedColorDescH_) {
+            cachedColorIsFloat_ = false;
+            Microsoft::WRL::ComPtr<ID3D11Resource> colorRes;
+            currentFrameSrv->GetResource(&colorRes);
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> colorTex;
+            if (colorRes && SUCCEEDED(colorRes.As(&colorTex))) {
+                D3D11_TEXTURE2D_DESC cd{};
+                colorTex->GetDesc(&cd);
+                cachedColorIsFloat_ = isFloatColorFormat(cd.Format);
             }
+            cachedColorDescSrv_ = currentFrameSrv;
+            cachedColorDescW_ = rW;
+            cachedColorDescH_ = rH;
         }
+        effectiveHdr = cachedColorIsFloat_;
     }
 
     const TaaSettings cfg = settings ? *settings : TaaSettings{};

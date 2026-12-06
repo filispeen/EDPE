@@ -170,6 +170,8 @@ void ResidualFlowPass::shutdown() {
     outMotionTex_.Reset();
     outMotionSrv_.Reset();
     outMotionUav_.Reset();
+    activeOutputSrv_ = nullptr;
+    activeOutputTex_.Reset();
     linearSampler_.Reset();
     cb_.Reset();
     pyr0Cs_.Reset();
@@ -217,6 +219,8 @@ bool ResidualFlowPass::ensureTargets(uint32_t width, uint32_t height) {
     outMotionTex_.Reset();
     outMotionSrv_.Reset();
     outMotionUav_.Reset();
+    activeOutputSrv_ = nullptr;
+    activeOutputTex_.Reset();
 
     for (int i = 0; i < 2; ++i) {
         if (!createRwTex2D(device_.Get(), width, height, DXGI_FORMAT_R8_UNORM,
@@ -379,18 +383,19 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
         context->CSSetShaderResources(0, 4, emptySrvs);
     }
 
-    // Pass 4: Full-res bilateral + consensus + photometric verification application
-    {
+    // Pass 4: Full-res bilateral + consensus + photometric verification application.
+    // On reset / first frame (!usePrev), baseMotionSrv is unchanged: skip the full-screen copy dispatch.
+    if (usePrev) {
         const float cbData[16] = {
             rW, rH, 1.0f / rW, 1.0f / rH,
             qW, qH, 1.0f / qW, 1.0f / qH,
-            usePrev ? 1.0f : 0.0f, reset ? 1.0f : 0.0f, motionClassSrv ? 1.0f : 0.0f, 0.0f,
+            1.0f, reset ? 1.0f : 0.0f, motionClassSrv ? 1.0f : 0.0f, 0.0f,
             jDeltaX, jDeltaY, 0.0f, 0.0f
         };
         uploadCb(cbData);
         ID3D11ShaderResourceView* srvs[6] = {
-            baseMotionSrv, currDepthSrv, motionClassSrv, usePrev ? refineSrv_.Get() : nullptr,
-            lumaFullSrv_[curSlot_].Get(), usePrev ? lumaFullSrv_[prevSlot].Get() : nullptr
+            baseMotionSrv, currDepthSrv, motionClassSrv, refineSrv_.Get(),
+            lumaFullSrv_[curSlot_].Get(), lumaFullSrv_[prevSlot].Get()
         };
         ID3D11UnorderedAccessView* uavs[1] = {outMotionUav_.Get()};
         context->CSSetShader(applyCs_.Get(), nullptr, 0);
@@ -401,6 +406,16 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
         context->Dispatch((width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
         context->CSSetUnorderedAccessViews(0, 1, emptyUavs, nullptr);
         context->CSSetShaderResources(0, 6, emptySrvs);
+        activeOutputSrv_ = outMotionSrv_.Get();
+        activeOutputTex_ = outMotionTex_;
+    } else {
+        activeOutputSrv_ = baseMotionSrv;
+        activeOutputTex_.Reset();
+        Microsoft::WRL::ComPtr<ID3D11Resource> baseRes;
+        baseMotionSrv->GetResource(&baseRes);
+        if (baseRes) {
+            baseRes.As(&activeOutputTex_);
+        }
     }
 
     context->CSSetSamplers(0, 1, &nullSmp);

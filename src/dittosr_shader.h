@@ -245,7 +245,9 @@ float2 motionAt(int2 p, out float dmin) {
     return motionOf(p, best);
 }
 
-#if !EDPE_NO_LDS
+#if EDPE_NO_LDS
+groupshared uint gsChangeSum;
+#else
 groupshared float gsHit[64], gsSeen[64];
 #endif
 
@@ -253,10 +255,10 @@ void change(uint li) {
     float e = encExposure();
     int2 r = int2(rs);
 #if EDPE_NO_LDS
-    if (li != 0) return;
-    float s = 0.0;
-    [loop] for (int cell = 0; cell < 16; cell++) {
-        int2 cp = int2(cell % 4, cell / 4);
+    if (li == 0) gsChangeSum = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (li < 16u) {
+        int2 cp = int2(int(li) % 4, int(li) / 4);
         float c = 0.0, n = 0.0;
         [loop] for (int i = 0; i < 16; i++) {
             float2 g = (float2(cp * 4 + int2(i % 4, i / 4)) + 0.5) / 16.0;
@@ -268,8 +270,12 @@ void change(uint li) {
             float d = abs(dot(cur - Hist.SampleLevel(linearClamp, puv, 0.0).rgb, float3(0.25, 0.5, 0.25)));
             c += step(0.1, d); n += 1.0;
         }
-        s += n > 0.0 ? c / n : 0.0;
+        float cellRatio = n > 0.0 ? c / n : 0.0;
+        InterlockedAdd(gsChangeSum, (uint)round(saturate(cellRatio) * 65536.0));
     }
+    GroupMemoryBarrierWithGroupSync();
+    if (li != 0) return;
+    float s = float(gsChangeSum) * (1.0 / 65536.0);
     ChangeOut[uint2(0, 0)] = reset > 0.5 ? 0.0 : s / 16.0;
 #else
     // (64 threads: 4 per cell, 4 points each)
@@ -299,7 +305,9 @@ void change(uint li) {
 #endif
 }
 
-#if !EDPE_NO_LDS
+#if EDPE_NO_LDS
+groupshared uint gsLogSum;
+#else
 groupshared float gsLog[64];
 groupshared float gsDepth[100];  // (the group's 8 x 8 and a pixel around: the depths, un-inverted)
 #endif
@@ -307,13 +315,20 @@ groupshared float gsDepth[100];  // (the group's 8 x 8 and a pixel around: the d
 void autoexp(uint li) {
     int2 r = int2(rs);
 #if EDPE_NO_LDS
-    if (li != 0) return;
-    float t = 0.0;
-    [loop] for (int k = 0; k < 1024; k++) {
+    if (li == 0) gsLogSum = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    float s = 0.0;
+    [loop] for (int i = 0; i < 16; i++) {
+        int k = (int)li * 16 + i;
         int2 q = int2((float2(k % 32, k / 32) + 0.5) / 32.0 * float2(r));
         float3 c = max(Color.Load(int3(q, 0)).rgb, 0.0) / max(preExposure, 1e-8);
-        t += log2(max(dot(c, float3(0.2126, 0.7152, 0.0722)), 1e-5));
+        s += log2(max(dot(c, float3(0.2126, 0.7152, 0.0722)), 1e-5));
     }
+    uint qSum = (uint)clamp(round((s + 300.0) * 512.0), 0.0, 1048575.0);
+    InterlockedAdd(gsLogSum, qSum);
+    GroupMemoryBarrierWithGroupSync();
+    if (li != 0) return;
+    float t = float(gsLogSum) * (1.0 / 512.0) - 64.0 * 300.0;
 #else
     float s = 0.0;
     for (int i = 0; i < 16; i++) {
