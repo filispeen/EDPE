@@ -123,6 +123,18 @@ void NvidiaUpscalerBackend::shutdown() {
     }
 }
 
+void NvidiaUpscalerBackend::releaseResources() {
+    outputTexture_.Reset();
+    outputUav_.Reset();
+    outputDevice_ = nullptr;
+    outputWidth_ = 0;
+    outputHeight_ = 0;
+    outputFormat_ = DXGI_FORMAT_UNKNOWN;
+    if (initialized_) {
+        NgxContext::releaseFeature();
+    }
+}
+
 bool NvidiaUpscalerBackend::ensureOutputTexture(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format) {
     const DXGI_FORMAT uavFormat = sanitizeConcreteUavFormat(format);
     if (outputTexture_ && outputUav_ && outputDevice_ == device &&
@@ -751,6 +763,17 @@ void AmdUpscalerBackend::shutdown() {
     impl_->lastErrorReason[0] = L'\0';
 }
 
+void AmdUpscalerBackend::releaseResources() {
+    if (!impl_) return;
+    releaseFsr4Resources();
+    impl_->destroyFsrContext();
+    impl_->outputTexture.Reset();
+    impl_->outputUav.Reset();
+    impl_->outputWidth = 0;
+    impl_->outputHeight = 0;
+    impl_->outputFormat = DXGI_FORMAT_UNKNOWN;
+}
+
 bool AmdUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     const TemporalFrameInputs& inputs,
     ID3D11RenderTargetView* destinationRtv,
@@ -977,6 +1000,19 @@ void TaaUpscalerBackend::shutdown() {
     pass_.shutdown();
 }
 
+void TaaUpscalerBackend::releaseResources() {
+    cachedColorSrv_.Reset();
+    cachedColorTex_ = nullptr;
+    cachedColorW_ = cachedColorH_ = 0;
+    cachedMotionSrv_.Reset();
+    cachedMotionTex_ = nullptr;
+    cachedMotionW_ = cachedMotionH_ = 0;
+    cachedDepthSrv_.Reset();
+    cachedDepthTex_ = nullptr;
+    cachedDepthW_ = cachedDepthH_ = 0;
+    pass_.releaseResources();
+}
+
 bool TaaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     const TemporalFrameInputs& inputs,
     ID3D11RenderTargetView* destinationRtv,
@@ -1115,6 +1151,16 @@ void BasicTaaUpscalerBackend::shutdown() {
     pass_.shutdown();
 }
 
+void BasicTaaUpscalerBackend::releaseResources() {
+    cachedColorSrv_.Reset();
+    cachedColorTex_ = nullptr;
+    cachedColorW_ = cachedColorH_ = 0;
+    cachedMotionSrv_.Reset();
+    cachedMotionTex_ = nullptr;
+    cachedMotionW_ = cachedMotionH_ = 0;
+    pass_.releaseResources();
+}
+
 bool BasicTaaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     const TemporalFrameInputs& inputs,
     ID3D11RenderTargetView* destinationRtv,
@@ -1223,6 +1269,10 @@ bool DittoSrUpscalerBackend::initialize(ID3D11Device* device, ID3D11DeviceContex
 void DittoSrUpscalerBackend::shutdown() {
     pass_.shutdown();
     device_ = nullptr;
+}
+
+void DittoSrUpscalerBackend::releaseResources() {
+    pass_.releaseResources();
 }
 
 bool DittoSrUpscalerBackend::evaluate(ID3D11DeviceContext* context,
@@ -1496,8 +1546,8 @@ bool UpscalerManager::setBackend(UpscalerBackend backend) {
         return false;
     }
 
-    if (currentBackendType_ == UpscalerBackend::IntelXess && backend != UpscalerBackend::IntelXess) {
-        intelBackend_.releaseResources();
+    if (auto* outgoing = getBackendInstance(currentBackendType_)) {
+        outgoing->releaseResources();
     }
     currentBackendType_ = backend;
     pendingReset_ = true;

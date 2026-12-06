@@ -150,6 +150,7 @@ void WeaponMotionTracker::shutdown() {
     draws_[0].clear();
     draws_[1].clear();
     width_ = height_ = 0;
+    pendingWidth_ = pendingHeight_ = 0;
     writeCursorBytes_ = 0;
     hasResolvedMotion_ = false;
     matchedDraws_ = 0;
@@ -314,9 +315,8 @@ void WeaponMotionTracker::beginFrame(ID3D11DeviceContext* context, UINT width, U
     hasResolvedMotion_ = false;
     matchedDraws_ = 0;
     matchedNpcDraws_ = 0;
-    if (device_ && width > 0 && height > 0) {
-        ensureTargets(width, height);
-    }
+    pendingWidth_ = width;
+    pendingHeight_ = height;
 }
 
 bool WeaponMotionTracker::recordCapturedDraw(const WeaponDrawIdentity& identity,
@@ -800,7 +800,7 @@ bool WeaponMotionTracker::resolve(ID3D11DeviceContext* context,
     hasResolvedMotion_ = false;
     matchedDraws_ = 0;
     matchedNpcDraws_ = 0;
-    if (!device_ || !context || !motionRtv_ || !depthDsv_) return false;
+    if (!device_ || !context || pendingWidth_ == 0 || pendingHeight_ == 0) return false;
 
     const auto& curDraws = draws_[curSlot_];
     const auto& prevDraws = draws_[curSlot_ ^ 1u];
@@ -834,6 +834,7 @@ bool WeaponMotionTracker::resolve(ID3D11DeviceContext* context,
         }
     }
     if (weaponPairs.empty() && npcPairs.empty()) return false;
+    if (!ensureTargets(pendingWidth_, pendingHeight_) || !motionRtv_ || !depthDsv_) return false;
 
     const float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     context->ClearRenderTargetView(motionRtv_.Get(), clearColor);

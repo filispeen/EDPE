@@ -458,27 +458,9 @@ bool FgRuntime::ensureBridgeResources(ID3D11Device* dev11,
             SetD3D12DebugName(sharedHudless_[i].d3d12.Get(), n12);
         }
 
-        if (!sharedUi_[i].isValid() || sharedUi_[i].width != outW || sharedUi_[i].height != outH) {
+        if (sharedUi_[i].isValid() && (sharedUi_[i].width != outW || sharedUi_[i].height != outH)) {
             sharedUiUav_[i].Reset();
             sharedUi_[i].reset();
-            if (!bridge.createSharedTexture(
-                    outW, outH, DXGI_FORMAT_R8G8B8A8_UNORM,
-                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
-                    sharedUi_[i])) {
-                return false;
-            }
-            D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-            uavDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-            if (FAILED(dev11->CreateUnorderedAccessView(sharedUi_[i].d3d11.Get(), &uavDesc, &sharedUiUav_[i]))) {
-                return false;
-            }
-            char n11[64]{};
-            char n12[64]{};
-            std::snprintf(n11, sizeof(n11), "EDPE_FgSharedUi_%u_D3D11", i);
-            std::snprintf(n12, sizeof(n12), "EDPE_FgSharedUi_%u_D3D12", i);
-            SetD3D11DebugName(sharedUi_[i].d3d11.Get(), n11);
-            SetD3D12DebugName(sharedUi_[i].d3d12.Get(), n12);
         }
 
         if (!sharedDepth_[i].isValid() || sharedDepth_[i].width != renderW || sharedDepth_[i].height != renderH) {
@@ -521,10 +503,45 @@ bool FgRuntime::ensureBridgeResources(ID3D11Device* dev11,
         }
     }
 
+    return ensureDepthExtractCs(dev11);
+}
+
+bool FgRuntime::ensureSharedUiSlot(ID3D11Device* dev11,
+                                     ID3D11DeviceContext* ctx11,
+                                     uint32_t slot,
+                                     uint32_t outW,
+                                     uint32_t outH) {
+    if (!dev11 || !ctx11 || slot >= kSharedSlotCount || !outW || !outH || !presenter_.isInitialized()) {
+        return false;
+    }
     if (!uiPackPassInitialized_) {
         uiPackPassInitialized_ = uiPackPass_.initialize(dev11, ctx11);
+        if (!uiPackPassInitialized_) return false;
     }
-    return ensureDepthExtractCs(dev11) && uiPackPassInitialized_;
+    if (!sharedUi_[slot].isValid() || sharedUi_[slot].width != outW || sharedUi_[slot].height != outH) {
+        sharedUiUav_[slot].Reset();
+        sharedUi_[slot].reset();
+        if (!presenter_.bridge().createSharedTexture(
+                outW, outH, DXGI_FORMAT_R8G8B8A8_UNORM,
+                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+                sharedUi_[slot])) {
+            return false;
+        }
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+        uavDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        if (FAILED(dev11->CreateUnorderedAccessView(sharedUi_[slot].d3d11.Get(), &uavDesc, &sharedUiUav_[slot]))) {
+            sharedUi_[slot].reset();
+            return false;
+        }
+        char n11[64]{};
+        char n12[64]{};
+        std::snprintf(n11, sizeof(n11), "EDPE_FgSharedUi_%u_D3D11", slot);
+        std::snprintf(n12, sizeof(n12), "EDPE_FgSharedUi_%u_D3D12", slot);
+        SetD3D11DebugName(sharedUi_[slot].d3d11.Get(), n11);
+        SetD3D12DebugName(sharedUi_[slot].d3d12.Get(), n12);
+    }
+    return sharedUi_[slot].isValid() && sharedUiUav_[slot] != nullptr;
 }
 
 bool FgRuntime::extractDepthToShared(ID3D11DeviceContext* ctx,
@@ -1009,14 +1026,15 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         // kBufferTypeUIColorAndAlpha with UI recomposition causes DLSS-G to treat
         // Pass 54 on-foot HUD pixels as non-UI and ghost/warp them.
         if (!in.hudlessColor && (snap.uiHdrSrv || snap.uiLdrSrv || snap.uiMultSrv)) {
-            if (uiPackPass_.pack(snap.uiHdrSrv,
-                                  snap.uiLdrSrv,
-                                  snap.uiMultSrv,
-                                  snap.uiMultSrv != nullptr,
-                                  bbDesc.Width,
-                                  bbDesc.Height,
-                                  sharedUi_[slot].d3d11.Get(),
-                                  sharedUiUav_[slot].Get())) {
+            if (ensureSharedUiSlot(dev11.Get(), ctx11.Get(), slot, bbDesc.Width, bbDesc.Height) &&
+                uiPackPass_.pack(snap.uiHdrSrv,
+                                 snap.uiLdrSrv,
+                                 snap.uiMultSrv,
+                                 snap.uiMultSrv != nullptr,
+                                 bbDesc.Width,
+                                 bbDesc.Height,
+                                 sharedUi_[slot].d3d11.Get(),
+                                 sharedUiUav_[slot].Get())) {
                 in.packedUiColorAndAlpha = sharedUi_[slot].d3d12.Get();
             }
         }

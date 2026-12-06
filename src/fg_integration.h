@@ -147,6 +147,11 @@ private:
                               uint32_t renderW,
                               uint32_t renderH,
                               uint32_t slot);
+    bool ensureSharedUiSlot(ID3D11Device* dev11,
+                            ID3D11DeviceContext* ctx11,
+                            uint32_t slot,
+                            uint32_t outW,
+                            uint32_t outH);
     void releaseBridgeResources();
     void shutdownLocked(bool keepBridge = false);
     bool handleDeviceLostLocked();

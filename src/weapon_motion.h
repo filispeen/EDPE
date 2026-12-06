@@ -273,6 +273,8 @@ private:
     uint32_t writeCursorBytes_ = 0;
     UINT width_ = 0;
     UINT height_ = 0;
+    UINT pendingWidth_ = 0;
+    UINT pendingHeight_ = 0;
     float worldNear_ = kDefaultWorldNearM;
     float weaponNear_ = kDefaultWeaponNearM;
     bool hasResolvedMotion_ = false;

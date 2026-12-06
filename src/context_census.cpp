@@ -12759,42 +12759,74 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             ? concreteLdrColorFormat(srcColorDesc.Format)
             : sanitizeUpscalerOutputFormat(bbFormat);
 
-        if (s_dlss_output_texture) {
-            D3D11_TEXTURE2D_DESC cur{};
-            s_dlss_output_texture->GetDesc(&cur);
-            if (cur.Width != outW || cur.Height != outH ||
-                cur.Format != outFormat) {
-                s_dlss_output_texture.Reset();
-                s_dlss_output_srv.Reset();
+        const bool useTaaZeroCopy =
+            (activeBackend == edpe::UpscalerBackend::Taa || activeBackend == edpe::UpscalerBackend::BasicTaa) &&
+            !isHdrColor &&
+            (outFormat == edpe::TaaPass::kHistoryFormat) &&
+            !s_cmp_seq.active &&
+            !s_hud_debug_view.load(std::memory_order_relaxed);
+        if (useTaaZeroCopy) {
+            upscaler.setTaaOutputFormat(outFormat);
+        }
+        const bool allowBridgeZeroCopy =
+            (activeBackend == edpe::UpscalerBackend::AmdFsr || activeBackend == edpe::UpscalerBackend::IntelXess) &&
+            !isHdrColor &&
+            !s_cmp_seq.active &&
+            !s_hud_debug_view.load(std::memory_order_relaxed) &&
+            !fg_active &&
+            (outFormat == DXGI_FORMAT_R8G8B8A8_UNORM ||
+             outFormat == DXGI_FORMAT_B8G8R8A8_UNORM ||
+             outFormat == DXGI_FORMAT_R10G10B10A2_UNORM ||
+             outFormat == DXGI_FORMAT_R16G16B16A16_FLOAT);
+        upscaler.setBridgeZeroCopyAllowed(allowBridgeZeroCopy);
+        const bool bridgeZeroCopyActive =
+            allowBridgeZeroCopy &&
+            !needsPresentBlit &&
+            (activeBackend == edpe::UpscalerBackend::IntelXess ||
+             (activeBackend == edpe::UpscalerBackend::AmdFsr && upscaler.isFsr4Running()));
+        const bool needDlssOutputTex = !useTaaZeroCopy && !bridgeZeroCopyActive;
+
+        if (!needDlssOutputTex) {
+            s_dlss_output_texture.Reset();
+            s_dlss_output_srv.Reset();
+        } else {
+            if (s_dlss_output_texture) {
+                D3D11_TEXTURE2D_DESC cur{};
+                s_dlss_output_texture->GetDesc(&cur);
+                if (cur.Width != outW || cur.Height != outH ||
+                    cur.Format != outFormat) {
+                    s_dlss_output_texture.Reset();
+                    s_dlss_output_srv.Reset();
+                }
+            }
+            if (!s_dlss_output_texture) {
+                D3D11_TEXTURE2D_DESC td = backbufferDesc;
+                td.Width = outW;
+                td.Height = outH;
+                td.Format = outFormat;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                UINT uavSupport = 0;
+                const bool canBindUav =
+                    SUCCEEDED(device->CheckFormatSupport(outFormat, &uavSupport)) &&
+                    (uavSupport & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) != 0;
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET |
+                               (canBindUav ? D3D11_BIND_UNORDERED_ACCESS : 0u);
+                td.CPUAccessFlags = td.MiscFlags = 0;
+                HRESULT hrOut = device->CreateTexture2D(&td, nullptr, &s_dlss_output_texture);
+                if (FAILED(hrOut) && (td.BindFlags & D3D11_BIND_UNORDERED_ACCESS)) {
+                    td.BindFlags &= ~D3D11_BIND_UNORDERED_ACCESS;
+                    hrOut = device->CreateTexture2D(&td, nullptr, &s_dlss_output_texture);
+                }
+                if (FAILED(hrOut) ||
+                    FAILED(device->CreateShaderResourceView(s_dlss_output_texture.Get(), nullptr, &s_dlss_output_srv))) {
+                    s_dlss_output_texture.Reset();
+                    s_dlss_output_srv.Reset();
+                } else {
+                    edpe::SetD3D11DebugName(s_dlss_output_texture.Get(), "EDPE_UpscalerOutput");
+                }
             }
         }
-        if (!s_dlss_output_texture) {
-            D3D11_TEXTURE2D_DESC td = backbufferDesc;
-            td.Width = outW;
-            td.Height = outH;
-            td.Format = outFormat;
-            td.Usage = D3D11_USAGE_DEFAULT;
-            UINT uavSupport = 0;
-            const bool canBindUav =
-                SUCCEEDED(device->CheckFormatSupport(outFormat, &uavSupport)) &&
-                (uavSupport & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) != 0;
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET |
-                           (canBindUav ? D3D11_BIND_UNORDERED_ACCESS : 0u);
-            td.CPUAccessFlags = td.MiscFlags = 0;
-            HRESULT hrOut = device->CreateTexture2D(&td, nullptr, &s_dlss_output_texture);
-            if (FAILED(hrOut) && (td.BindFlags & D3D11_BIND_UNORDERED_ACCESS)) {
-                td.BindFlags &= ~D3D11_BIND_UNORDERED_ACCESS;
-                hrOut = device->CreateTexture2D(&td, nullptr, &s_dlss_output_texture);
-            }
-            if (FAILED(hrOut) ||
-                FAILED(device->CreateShaderResourceView(s_dlss_output_texture.Get(), nullptr, &s_dlss_output_srv))) {
-                s_dlss_output_texture.Reset();
-                s_dlss_output_srv.Reset();
-            } else {
-                edpe::SetD3D11DebugName(s_dlss_output_texture.Get(), "EDPE_UpscalerOutput");
-            }
-        }
-        if (needsPresentBlit && (!s_dlss_output_texture || !s_dlss_output_srv)) {
+        if (needsPresentBlit && !useTaaZeroCopy && (!s_dlss_output_texture || !s_dlss_output_srv)) {
             return;
         }
         if (needsPresentBlit) {
@@ -12943,32 +12975,12 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 }
             }
         }
-        const bool useTaaZeroCopy =
-            (activeBackend == edpe::UpscalerBackend::Taa || activeBackend == edpe::UpscalerBackend::BasicTaa) &&
-            !isHdrColor &&
-            (outFormat == edpe::TaaPass::kHistoryFormat) &&
-            !s_cmp_seq.active &&
-            !s_hud_debug_view.load(std::memory_order_relaxed);
-        if (useTaaZeroCopy) {
-            upscaler.setTaaOutputFormat(outFormat);
-        }
-        const bool allowBridgeZeroCopy =
-            (activeBackend == edpe::UpscalerBackend::AmdFsr || activeBackend == edpe::UpscalerBackend::IntelXess) &&
-            !isHdrColor &&
-            !s_cmp_seq.active &&
-            !s_hud_debug_view.load(std::memory_order_relaxed) &&
-            !fg_active &&
-            (outFormat == DXGI_FORMAT_R8G8B8A8_UNORM ||
-             outFormat == DXGI_FORMAT_B8G8R8A8_UNORM ||
-             outFormat == DXGI_FORMAT_R10G10B10A2_UNORM ||
-             outFormat == DXGI_FORMAT_R16G16B16A16_FLOAT);
-        upscaler.setBridgeZeroCopyAllowed(allowBridgeZeroCopy);
         const bool canDeferSharpen =
             (activeBackend != edpe::UpscalerBackend::Taa) &&
             (activeBackend != edpe::UpscalerBackend::DittoSr) &&
             (inputs.sharpness > 0.0f) &&
             !isHdrColor &&
-            (useTaaZeroCopy || (evalDestination == s_dlss_output_texture.Get() && s_dlss_output_srv != nullptr)) &&
+            (useTaaZeroCopy || bridgeZeroCopyActive || (evalDestination == s_dlss_output_texture.Get() && s_dlss_output_srv != nullptr)) &&
             preAllowBackbufferWrite &&
             (needsPresentBlit
                 ? (s_recon_composite_rtv != nullptr && s_recon_composite_srv != nullptr && s_backbuffer_rtv != nullptr)
@@ -13299,7 +13311,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         }
 
         {
-            const bool evalToIntermediate = useTaaZeroCopy || (evalDestination == s_dlss_output_texture.Get());
+            const bool evalToIntermediate = useTaaZeroCopy || bridgeZeroCopyActive || (evalDestination == s_dlss_output_texture.Get());
             static bool s_path_state_valid = false;
             static ID3D11Texture2D* s_prev_color_source = nullptr;
             static DXGI_FORMAT s_prev_color_format = DXGI_FORMAT_UNKNOWN;

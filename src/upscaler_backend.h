@@ -49,6 +49,7 @@ public:
 
     virtual bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) = 0;
     virtual void shutdown() = 0;
+    virtual void releaseResources() {}
 
     virtual bool evaluate(ID3D11DeviceContext* context,
         const TemporalFrameInputs& inputs,
@@ -104,6 +105,7 @@ public:
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void shutdown() override;
+    void releaseResources() override;
 
     bool evaluate(ID3D11DeviceContext* context,
         const TemporalFrameInputs& inputs,
@@ -142,6 +144,7 @@ public:
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void shutdown() override;
+    void releaseResources() override;
 
     bool evaluate(ID3D11DeviceContext* context,
         const TemporalFrameInputs& inputs,
@@ -204,6 +207,7 @@ public:
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void shutdown() override;
+    void releaseResources() override;
 
     bool evaluate(ID3D11DeviceContext* context,
         const TemporalFrameInputs& inputs,
@@ -259,6 +263,7 @@ public:
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void shutdown() override;
+    void releaseResources() override;
 
     bool evaluate(ID3D11DeviceContext* context,
         const TemporalFrameInputs& inputs,
@@ -302,6 +307,7 @@ public:
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void shutdown() override;
+    void releaseResources() override;
 
     bool evaluate(ID3D11DeviceContext* context,
         const TemporalFrameInputs& inputs,
@@ -337,7 +343,7 @@ public:
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void shutdown() override;
-    void releaseResources() { engine_.releaseResources(); }
+    void releaseResources() override { engine_.releaseResources(); }
 
     bool evaluate(ID3D11DeviceContext* context,
         const TemporalFrameInputs& inputs,
