@@ -117,11 +117,9 @@ jobs:
             Copy-Item $symPath -Destination "$symbolsDir/" -Force
           }
 
+          $symbolsArchiveName = "EDPE($tag)-DEBUG.zip"
           $symbolsReadmeLines = @(
-            "EDPE Debug Symbols ($tag)"
-            "=========================="
-            ""
-            "This archive contains debug symbol files (dxgi.pdb and dxgi.map) for EDPE $tag."
+            "$symbolsArchiveName contains debug symbol files (dxgi.pdb and dxgi.map) for EDPE $tag."
             ""
             "In most cases, you do NOT need to download or install this archive."
             "It is only needed by the developer to analyze crashes or issues reported by users."
@@ -132,13 +130,15 @@ jobs:
           )
           Set-Content -Path "$symbolsDir/README.txt" -Value ($symbolsReadmeLines -join "`r`n") -Encoding utf8
 
-          $symbolsArchiveName = "EDPE($tag)-DEBUG.zip"
           Compress-Archive -Path "$symbolsDir/*" -DestinationPath $symbolsArchiveName -Force
           Write-Host "Created symbols archive: $symbolsArchiveName"
 
           Write-Host "Created archive: $archiveName (SHA-256: $sha256)"
           $cleanVersion = $tag -replace '^v', ''
           $tagMsg = if (Test-Path "tag-message.md") { (Get-Content -Path "tag-message.md" -Raw -Encoding utf8).Trim() } else { "EDPE Release $tag" }
+          $symbolsTipLines = @("> [!TIP]") + ($symbolsReadmeLines | ForEach-Object { if ($_ -eq "") { ">" } else { "> $_" } })
+          $releaseBody = "$tagMsg`n`n$($symbolsTipLines -join "`n")"
+          Set-Content -Path "release-body.md" -Value $releaseBody -Encoding utf8
           $delim = "NEXUS_EOF_$([guid]::NewGuid().ToString('N'))"
           "archive_name=$archiveName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "sha_file=$shaFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -160,7 +160,7 @@ jobs:
             ${{ steps.package.outputs.symbols_archive_name }}
           name: ${{ (inputs.prerelease || contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha')) && format('EDPE {0} (Pre-release)', github.ref_name) || format('EDPE {0}', github.ref_name) }}
           tag_name: ${{ github.ref_name }}
-          body_path: tag-message.md
+          body_path: release-body.md
           generate_release_notes: true
           draft: false
           prerelease: ${{ inputs.prerelease || contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
