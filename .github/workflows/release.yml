@@ -132,7 +132,7 @@ jobs:
           )
           Set-Content -Path "$symbolsDir/README.txt" -Value ($symbolsReadmeLines -join "`r`n") -Encoding utf8
 
-          $symbolsArchiveName = "EDPE($tag)-symbols.zip"
+          $symbolsArchiveName = "EDPE($tag)-DEBUG.zip"
           Compress-Archive -Path "$symbolsDir/*" -DestinationPath $symbolsArchiveName -Force
           Write-Host "Created symbols archive: $symbolsArchiveName"
 
