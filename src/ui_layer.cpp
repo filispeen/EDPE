@@ -1016,6 +1016,10 @@ void UiLayer::beginIntercept(ID3D11DeviceContext* context, float jitterX, float 
         }
     }
 
+    if (isHdr) {
+        hasHdrDraws_ = true;
+        blackFloorKnownZero_ = false;
+    }
     ID3D11RenderTargetView* targetRtv = isHdr ? hdrLayerRtv_.Get() : ldrLayerRtv_.Get();
     ID3D11BlendState* layerBlend = overrideBlend;
     if (!layerBlend) {
@@ -1242,6 +1246,7 @@ bool UiLayer::beginTonemapReissue(ID3D11DeviceContext* context,
     }
     EvaluatingUpscalerGuard guard;
     isTonemapReissuing_ = true;
+    blackFloorKnownZero_ = false;
 
     // Зберігаємо оригінальний стан шейдерних ресурсів (слоти t0..t4), RTV та в'юпорту гри
     savedToneViewportCount_ = 1;
@@ -1390,6 +1395,14 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
 
 void UiLayer::updateBlackFloor(ID3D11DeviceContext* context, bool preserveCallerCsState) {
     if (!context || !blackFloorCs_ || !blackFloorUav_ || !ldrLayerSrv_ || !hdrLayerSrv_) return;
+    if (!hasHdrDraws_) {
+        if (blackFloorKnownZero_) return;
+        static constexpr FLOAT kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        context->ClearUnorderedAccessViewFloat(blackFloorUav_.Get(), kZero);
+        blackFloorKnownZero_ = true;
+        return;
+    }
+    blackFloorKnownZero_ = false;
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> origCs;
     Microsoft::WRL::ComPtr<ID3D11Buffer> origCb0;

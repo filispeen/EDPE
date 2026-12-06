@@ -159,8 +159,8 @@ HRESULT STDMETHODCALLTYPE observedCreateDeferredContext(ID3D11Device* device,
 
 std::mutex s_device_track_mutex;
 // Non-owning identity pointers (never AddRef/Release during DLL_PROCESS_DETACH).
-ID3D11Device* s_primary_device = nullptr;
-ID3D11DeviceContext* s_primary_context = nullptr;
+std::atomic<ID3D11Device*> s_primary_device{nullptr};
+std::atomic<ID3D11DeviceContext*> s_primary_context{nullptr};
 LUID s_primary_luid{};
 bool s_has_primary_device = false;
 std::atomic<unsigned> s_device_create_call_count{0};
@@ -239,12 +239,15 @@ bool armShaderProbe() {
 }
 
 ID3D11Device* GetPrimaryD3D11Device() {
-    std::lock_guard lock(s_device_track_mutex);
-    return s_primary_device;
+    return s_primary_device.load(std::memory_order_acquire);
 }
 
 void SetPrimaryD3D11Device(ID3D11Device* device, ID3D11DeviceContext* context) {
     if (!device) return;
+    if (device == s_primary_device.load(std::memory_order_acquire) &&
+        (!context || context == s_primary_context.load(std::memory_order_acquire))) {
+        return;
+    }
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> immContext;
     if (context) {
         immContext = context;
@@ -252,17 +255,17 @@ void SetPrimaryD3D11Device(ID3D11Device* device, ID3D11DeviceContext* context) {
         device->GetImmediateContext(&immContext);
     }
     std::lock_guard lock(s_device_track_mutex);
-    s_primary_device = device;
+    s_primary_device.store(device, std::memory_order_release);
     if (immContext) {
-        s_primary_context = immContext.Get();
+        s_primary_context.store(immContext.Get(), std::memory_order_release);
     }
     s_has_primary_device = true;
 }
 
 void ResetPrimaryD3D11Device() {
     std::lock_guard lock(s_device_track_mutex);
-    s_primary_device = nullptr;
-    s_primary_context = nullptr;
+    s_primary_device.store(nullptr, std::memory_order_release);
+    s_primary_context.store(nullptr, std::memory_order_release);
     s_primary_luid = {};
     s_has_primary_device = false;
 }
@@ -423,13 +426,13 @@ void processDeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, UI
     {
         std::lock_guard lock(s_device_track_mutex);
         if (!s_has_primary_device) {
-            s_primary_device = device;
-            s_primary_context = immContext.Get();
+            s_primary_device.store(device, std::memory_order_release);
+            s_primary_context.store(immContext.Get(), std::memory_order_release);
             s_has_primary_device = true;
             isPrimary = true;
             primaryPtr = device;
         } else {
-            primaryPtr = s_primary_device;
+            primaryPtr = s_primary_device.load(std::memory_order_acquire);
             isPrimary = (device == primaryPtr);
         }
     }

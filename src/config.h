@@ -727,23 +727,81 @@ public:
 
     static EliteGraphicsWarnings readEliteGraphicsWarnings() {
         static ULONGLONG s_lastCheckTick = 0;
+        static std::filesystem::path s_gfxDir;
+        static std::filesystem::path s_cachedCfgPath;
+        static FILETIME s_lastWriteTime{};
+        static DWORD s_lastFileSize = 0;
+        static bool s_hasReadOnce = false;
         static EliteGraphicsWarnings s_cached{};
         const ULONGLONG now = GetTickCount64();
         if (s_lastCheckTick != 0 && (now - s_lastCheckTick) < 5000ull) {
             return s_cached;
         }
         s_lastCheckTick = now;
-        s_cached = {};
-        if (!edpe::isRunningInEliteProcess()) return s_cached;
-        const std::filesystem::path cfgPath = resolveEliteGraphicsConfigPath();
-        if (cfgPath.empty()) return s_cached;
-        std::ifstream inFile(cfgPath, std::ios::binary);
-        if (!inFile) return s_cached;
+        if (!edpe::isRunningInEliteProcess()) {
+            s_cached = {};
+            return s_cached;
+        }
+        if (s_gfxDir.empty()) {
+            wchar_t localAppData[MAX_PATH]{};
+            const DWORD envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+            if (!envLen || envLen >= MAX_PATH) {
+                s_cached = {};
+                return s_cached;
+            }
+            s_gfxDir = std::filesystem::path(localAppData) /
+                L"Frontier Developments" / L"Elite Dangerous" / L"Options" / L"Graphics";
+        }
+
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        bool haveAttr = false;
+        if (!s_cachedCfgPath.empty()) {
+            if (GetFileAttributesExW(s_cachedCfgPath.c_str(), GetFileExInfoStandard, &attr)) {
+                haveAttr = true;
+                if (s_hasReadOnce &&
+                    attr.ftLastWriteTime.dwLowDateTime == s_lastWriteTime.dwLowDateTime &&
+                    attr.ftLastWriteTime.dwHighDateTime == s_lastWriteTime.dwHighDateTime &&
+                    attr.nFileSizeLow == s_lastFileSize) {
+                    return s_cached;
+                }
+            } else {
+                s_cachedCfgPath.clear();
+            }
+        }
+        if (s_cachedCfgPath.empty()) {
+            s_cachedCfgPath = resolveEliteGraphicsConfigPathInDir(s_gfxDir);
+            if (s_cachedCfgPath.empty()) {
+                s_cached = {};
+                s_hasReadOnce = false;
+                return s_cached;
+            }
+            if (GetFileAttributesExW(s_cachedCfgPath.c_str(), GetFileExInfoStandard, &attr)) {
+                haveAttr = true;
+                if (s_hasReadOnce &&
+                    attr.ftLastWriteTime.dwLowDateTime == s_lastWriteTime.dwLowDateTime &&
+                    attr.ftLastWriteTime.dwHighDateTime == s_lastWriteTime.dwHighDateTime &&
+                    attr.nFileSizeLow == s_lastFileSize) {
+                    return s_cached;
+                }
+            }
+        }
+
+        std::ifstream inFile(s_cachedCfgPath, std::ios::binary);
+        if (!inFile) {
+            s_cached = {};
+            return s_cached;
+        }
         std::string content((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
+        s_cached = {};
         s_cached.aaMode = parseEliteAaModeXml(content);
         s_cached.terrainCheckerboard = parseEliteTerrainCheckerboardXml(content);
         s_cached.aoQuality = parseEliteAoQualityXml(content);
         s_cached.ssaaMultiplier = parseEliteSsaaMultiplierXml(content);
+        if (haveAttr) {
+            s_lastWriteTime = attr.ftLastWriteTime;
+            s_lastFileSize = attr.nFileSizeLow;
+            s_hasReadOnce = true;
+        }
         return s_cached;
     }
 
@@ -819,11 +877,11 @@ public:
         }
         s_lastCheckTick = now;
 
-        const std::filesystem::path dispPath = resolveEliteDisplaySettingsPath();
-        if (dispPath.empty()) return s_cached;
+        static const std::filesystem::path s_dispPath = resolveEliteDisplaySettingsPath();
+        if (s_dispPath.empty()) return s_cached;
 
         WIN32_FILE_ATTRIBUTE_DATA attr{};
-        if (GetFileAttributesExW(dispPath.c_str(), GetFileExInfoStandard, &attr)) {
+        if (GetFileAttributesExW(s_dispPath.c_str(), GetFileExInfoStandard, &attr)) {
             if (s_hasReadOnce &&
                 attr.ftLastWriteTime.dwLowDateTime == s_lastWriteTime.dwLowDateTime &&
                 attr.ftLastWriteTime.dwHighDateTime == s_lastWriteTime.dwHighDateTime &&
@@ -834,7 +892,7 @@ public:
             s_lastFileSize = attr.nFileSizeLow;
         }
 
-        std::ifstream inFile(dispPath, std::ios::binary);
+        std::ifstream inFile(s_dispPath, std::ios::binary);
         if (!inFile) return s_cached;
         std::string content((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
         s_cached = parseEliteDisplaySettingsXml(content);
