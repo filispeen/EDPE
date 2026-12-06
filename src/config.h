@@ -26,18 +26,24 @@ extern const char* const kBuildConfig;
 extern const char* const kEnabledSdks;
 
 inline bool isRunningInEliteProcess() {
-    wchar_t modulePath[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
-    if (!len || len >= MAX_PATH) return false;
-    std::wstring filename = std::filesystem::path(modulePath).filename().wstring();
-    for (auto& ch : filename) ch = static_cast<wchar_t>(towlower(ch));
-    return filename.find(L"elitedangerous") != std::wstring::npos;
+    static const bool s_inElite = []() {
+        wchar_t modulePath[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
+        if (!len || len >= MAX_PATH) return false;
+        std::wstring filename = std::filesystem::path(modulePath).filename().wstring();
+        for (auto& ch : filename) ch = static_cast<wchar_t>(towlower(ch));
+        return filename.find(L"elitedangerous") != std::wstring::npos;
+    }();
+    return s_inElite;
 }
 
 // Used to apply Proton/Wine on Linux compatibility defaults (e.g. DirectInput keyboard proxy).
 inline bool isRunningUnderWine() {
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+    static const bool s_underWine = []() {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+    }();
+    return s_underWine;
 }
 
 class Config {

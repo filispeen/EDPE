@@ -39,8 +39,11 @@ namespace {
 constexpr const char* kEdpeProjectId = "48d353f3-d07b-4048-876b-09f8622f5a27";
 
 bool isRunningUnderWine() {
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    return ntdll && (GetProcAddress(ntdll, "wine_get_version") != nullptr);
+    static const bool s_underWine = []() {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll && (GetProcAddress(ntdll, "wine_get_version") != nullptr);
+    }();
+    return s_underWine;
 }
 
 std::wstring directoryOfModule(HMODULE mod) {

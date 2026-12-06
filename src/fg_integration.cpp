@@ -133,6 +133,7 @@ FgRuntime::FgRuntime() {
         std::wcsncpy(dlssgUnavailableReason_, sl->unavailableReason(), 255);
     }
     manager_.registerBackend(std::move(sl));
+    telemetry_.renderDocBlocked = D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc();
 }
 
 FgRuntime::~FgRuntime() {
@@ -173,6 +174,15 @@ void FgRuntime::applyConfig(int backendInt,
     }
     if (auto* b = manager_.getBackend(FrameGenerationBackend::AmdFsrFg)) {
         b->setDebugView(fgDebugView_);
+    }
+
+    if (configuredBackend_ == FrameGenerationBackend::Off && !presenter_.isInitialized()) {
+        telemetry_.exclusiveFullscreenBlocked = false;
+        telemetry_.renderDocBlocked = D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc();
+        wcscpy_s(telemetry_.statusMessage, L"Off");
+        fastOffReady_.store(true, std::memory_order_release);
+    } else {
+        fastOffReady_.store(false, std::memory_order_release);
     }
 }
 
@@ -756,6 +766,9 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
                           bool overlayMenuVisible) {
     if (outPresentedViaProxy) *outPresentedViaProxy = false;
     if (!gameSwapChain || (flags & DXGI_PRESENT_TEST)) return;
+    if (fastOffReady_.load(std::memory_order_acquire)) {
+        return;
+    }
 
     std::lock_guard<std::recursive_mutex> lock(mutex_);
 
@@ -768,10 +781,13 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
             shutdownLocked(true);
         }
         if (telemetry_.renderDocBlocked && configuredBackend_ != FrameGenerationBackend::Off) {
-            std::wcsncpy(telemetry_.statusMessage,
-                         L"Disabled (Windows renderdoc.dll in-process)", 255);
+            wcscpy_s(telemetry_.statusMessage, L"Disabled (Windows renderdoc.dll in-process)");
+            fastOffReady_.store(false, std::memory_order_release);
         } else {
-            std::wcsncpy(telemetry_.statusMessage, L"Off", 255);
+            wcscpy_s(telemetry_.statusMessage, L"Off");
+            if (configuredBackend_ == FrameGenerationBackend::Off && !presenter_.isInitialized()) {
+                fastOffReady_.store(true, std::memory_order_release);
+            }
         }
         return;
     }

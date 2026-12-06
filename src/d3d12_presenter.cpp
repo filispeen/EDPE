@@ -80,7 +80,8 @@ D3D12ProxyPresenter::~D3D12ProxyPresenter() {
 bool D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc() {
     // Windows renderdoc.dll cannot track mid-frame cross-API OpenSharedHandle updates;
     // Linux/Proton Vulkan capture (librenderdoc.so) attaches below DXVK/vkd3d-proton.
-    return GetModuleHandleW(L"renderdoc.dll") != nullptr;
+    static const bool s_rdocBlocked = (GetModuleHandleW(L"renderdoc.dll") != nullptr);
+    return s_rdocBlocked;
 }
 
 bool D3D12ProxyPresenter::initialize(ID3D11Device* d3d11Device,

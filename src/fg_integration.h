@@ -192,6 +192,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> depthExtractCs_;
 
     std::atomic<bool> motionNeeded_{false};
+    std::atomic<bool> fastOffReady_{true};
     std::atomic<bool> nvidiaFgActive_{false};
     std::atomic<bool> reflexLimiterActive_{false};
     std::atomic<float> frameLimitFps_{0.0f};

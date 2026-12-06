@@ -527,8 +527,8 @@ void processDeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, UI
 
 namespace edpe {
 bool isSmoothMotionDetected() {
-    return s_smooth_motion_detected.load(std::memory_order_relaxed) ||
-           GetModuleHandleW(L"NvPresent64.dll") != nullptr;
+    static const bool s_nvPresent = (GetModuleHandleW(L"NvPresent64.dll") != nullptr);
+    return s_smooth_motion_detected.load(std::memory_order_relaxed) || s_nvPresent;
 }
 void installD3D11Hooks() {
     if (!edpe::isRunningInEliteProcess()) return;
