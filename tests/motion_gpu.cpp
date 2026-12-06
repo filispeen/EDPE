@@ -317,6 +317,312 @@ int testShipSeedAndInstancePropagation(ID3D11Device* device, ID3D11DeviceContext
             return 256;
         }
     }
+
+    // Frame 7: In-space (onFoot=false) instanced (instanceCount=2) ExcludedWorldT33T38 ship attachment capture.
+    {
+        tracker.setCurrentFrame(7u);
+        tracker.beginFrame(context, 4, 4, 0.025f, 0.0675f);
+        setupDraw(vsExcl.Get(), 0x05u);
+        if (!tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 2u, 0u, 0, 10294u, invokeInst, false, dsv.Get())) {
+            return 257;
+        }
+        if (tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 2u, 0u, 0, 11163u, invokeInst, false, dsv.Get())) {
+            return 258;
+        }
+        setupDraw(vsSeed.Get(), 0x05u);
+        if (!tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 1u, 0u, 0, 14534u, invokeInst, false, dsv.Get())) {
+            return 259;
+        }
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        if (!tracker.resolve(context, 0.0f, 0.0f, 0.0f, 0.0f, false, depthSrv.Get()) ||
+            tracker.capturedDrawCount() != 2u ||
+            tracker.matchedDrawCount() != 1u ||
+            tracker.matchedNpcDrawCount() != 1u) {
+            return 260;
+        }
+    }
+
+    // Frame 8: Second in-space (onFoot=false) frame with matching instanceCount=2 matches both draws.
+    {
+        tracker.setCurrentFrame(8u);
+        tracker.beginFrame(context, 4, 4, 0.025f, 0.0675f);
+        setupDraw(vsExcl.Get(), 0x05u);
+        if (!tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 2u, 0u, 0, 10294u, invokeInst, false, dsv.Get())) {
+            return 261;
+        }
+        setupDraw(vsSeed.Get(), 0x05u);
+        if (!tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 3u, 1u, 0u, 0, 14534u, invokeInst, false, dsv.Get())) {
+            return 262;
+        }
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        if (!tracker.resolve(context, 0.0f, 0.0f, 0.0f, 0.0f, false, depthSrv.Get()) ||
+            tracker.capturedDrawCount() != 2u ||
+            tracker.matchedDrawCount() != 2u ||
+            tracker.matchedNpcDrawCount() != 2u) {
+            return 263;
+        }
+    }
+    return 0;
+}
+
+int testTriangleStripWithCut(ID3D11Device* device, ID3D11DeviceContext* context) {
+    constexpr UINT W = 8;
+    constexpr UINT H = 8;
+
+    const char* vsSrc = R"(
+cbuffer ShiftCB : register(b0) {
+    float4 shift;
+};
+float4 main(float4 pos : POSITION) : SV_Position {
+    return float4(pos.xy + shift.xy, shift.z, 1.0f);
+}
+)";
+    const char* psSrc = R"(
+float4 main() : SV_Target {
+    return float4(1.0f, 1.0f, 1.0f, 1.0f);
+}
+)";
+    ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
+    if (FAILED(D3DCompile(vsSrc, std::strlen(vsSrc), nullptr, nullptr, nullptr,
+                          "main", "vs_5_0", 0, 0, &vsBlob, &errBlob)) ||
+        FAILED(D3DCompile(psSrc, std::strlen(psSrc), nullptr, nullptr, nullptr,
+                          "main", "ps_5_0", 0, 0, &psBlob, &errBlob))) {
+        return 270;
+    }
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    if (FAILED(device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs)) ||
+        FAILED(device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps))) {
+        return 271;
+    }
+    const std::uint64_t vsHash = 0x51A1C0FFEE000001ull;
+    vs->SetPrivateData(kEdpeShaderHashGuid, sizeof(vsHash), &vsHash);
+    vs->SetPrivateData(kEdpeVertexBytecodeGuid,
+                       static_cast<UINT>(vsBlob->GetBufferSize()), vsBlob->GetBufferPointer());
+    D3D11_INPUT_ELEMENT_DESC ilDesc{"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    ComPtr<ID3D11InputLayout> il;
+    if (FAILED(device->CreateInputLayout(&ilDesc, 1, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &il))) {
+        return 272;
+    }
+
+    // Two disjoint 3x3-pixel strips separated by 0xFFFF primitive restart cut on 8x8 target.
+    struct Vertex { float x, y, z, w; };
+    const Vertex verts[8] = {
+        {-1.00f,  1.00f, 0.0f, 1.0f},
+        {-0.25f,  1.00f, 0.0f, 1.0f},
+        {-1.00f,  0.25f, 0.0f, 1.0f},
+        {-0.25f,  0.25f, 0.0f, 1.0f},
+        { 0.00f,  0.00f, 0.0f, 1.0f},
+        { 0.75f,  0.00f, 0.0f, 1.0f},
+        { 0.00f, -0.75f, 0.0f, 1.0f},
+        { 0.75f, -0.75f, 0.0f, 1.0f},
+    };
+    const std::uint16_t indices[9] = {0u, 1u, 2u, 3u, 0xFFFFu, 4u, 5u, 6u, 7u};
+
+    D3D11_BUFFER_DESC vbDesc{};
+    vbDesc.ByteWidth = sizeof(verts);
+    vbDesc.Usage = D3D11_USAGE_IMMUTABLE;
+    vbDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA vbInit{verts, 0, 0};
+
+    D3D11_BUFFER_DESC ibDesc{};
+    ibDesc.ByteWidth = sizeof(indices);
+    ibDesc.Usage = D3D11_USAGE_IMMUTABLE;
+    ibDesc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA ibInit{indices, 0, 0};
+
+    D3D11_BUFFER_DESC cbDesc{};
+    cbDesc.ByteWidth = 16;
+    cbDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+
+    ComPtr<ID3D11Buffer> vb, ib, cb;
+    if (FAILED(device->CreateBuffer(&vbDesc, &vbInit, &vb)) ||
+        FAILED(device->CreateBuffer(&ibDesc, &ibInit, &ib)) ||
+        FAILED(device->CreateBuffer(&cbDesc, nullptr, &cb))) {
+        return 273;
+    }
+
+    D3D11_TEXTURE2D_DESC dsDesc{};
+    dsDesc.Width = W;
+    dsDesc.Height = H;
+    dsDesc.MipLevels = dsDesc.ArraySize = 1;
+    dsDesc.Format = DXGI_FORMAT_R24G8_TYPELESS;
+    dsDesc.SampleDesc.Count = 1;
+    dsDesc.Usage = D3D11_USAGE_DEFAULT;
+    dsDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> dsTex;
+    if (FAILED(device->CreateTexture2D(&dsDesc, nullptr, &dsTex))) return 274;
+
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+    dsvDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    if (FAILED(device->CreateDepthStencilView(dsTex.Get(), &dsvDesc, &dsv))) return 275;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> depthSrv;
+    if (FAILED(device->CreateShaderResourceView(dsTex.Get(), &srvDesc, &depthSrv))) return 276;
+
+    D3D11_TEXTURE2D_DESC rtDesc{};
+    rtDesc.Width = W;
+    rtDesc.Height = H;
+    rtDesc.MipLevels = rtDesc.ArraySize = 1;
+    rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rtDesc.SampleDesc.Count = 1;
+    rtDesc.Usage = D3D11_USAGE_DEFAULT;
+    rtDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> rtTex;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    if (FAILED(device->CreateTexture2D(&rtDesc, nullptr, &rtTex)) ||
+        FAILED(device->CreateRenderTargetView(rtTex.Get(), nullptr, &rtv))) {
+        return 277;
+    }
+
+    D3D11_DEPTH_STENCIL_DESC dsStateDesc{};
+    dsStateDesc.DepthEnable = TRUE;
+    dsStateDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    dsStateDesc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    dsStateDesc.StencilEnable = TRUE;
+    dsStateDesc.StencilReadMask = 0xFFu;
+    dsStateDesc.StencilWriteMask = 0xFFu;
+    dsStateDesc.FrontFace.StencilFailOp = D3D11_STENCIL_OP_REPLACE;
+    dsStateDesc.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_REPLACE;
+    dsStateDesc.FrontFace.StencilPassOp = D3D11_STENCIL_OP_REPLACE;
+    dsStateDesc.FrontFace.StencilFunc = D3D11_COMPARISON_ALWAYS;
+    dsStateDesc.BackFace = dsStateDesc.FrontFace;
+    ComPtr<ID3D11DepthStencilState> dsState;
+    if (FAILED(device->CreateDepthStencilState(&dsStateDesc, &dsState))) return 278;
+
+    D3D11_RASTERIZER_DESC rsDesc{};
+    rsDesc.FillMode = D3D11_FILL_SOLID;
+    rsDesc.CullMode = D3D11_CULL_NONE;
+    ComPtr<ID3D11RasterizerState> rsState;
+    if (FAILED(device->CreateRasterizerState(&rsDesc, &rsState))) return 279;
+
+    D3D11_BLEND_DESC bsDesc{};
+    bsDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    ComPtr<ID3D11BlendState> bsState;
+    if (FAILED(device->CreateBlendState(&bsDesc, &bsState))) return 280;
+
+    edpe::WeaponMotionTracker tracker;
+    if (!tracker.initialize(device)) return 281;
+
+    const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H), 0.0f, 1.0f};
+    const float blendZero[4] = {0, 0, 0, 0};
+    auto setupStripDraw = [&]() {
+        ID3D11RenderTargetView* rtvs[1] = {rtv.Get()};
+        ID3D11Buffer* vbs[1] = {vb.Get()};
+        UINT stride = sizeof(Vertex);
+        UINT offset = 0;
+        ID3D11Buffer* cbs[1] = {cb.Get()};
+        context->OMSetRenderTargets(1, rtvs, dsv.Get());
+        context->OMSetDepthStencilState(dsState.Get(), 0x15u);
+        context->OMSetBlendState(bsState.Get(), blendZero, 0xFFFFFFFFu);
+        context->RSSetState(rsState.Get());
+        context->RSSetViewports(1, &vp);
+        context->IASetInputLayout(il.Get());
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        context->IASetVertexBuffers(0, 1, vbs, &stride, &offset);
+        context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        context->VSSetShader(vs.Get(), nullptr, 0);
+        context->VSSetConstantBuffers(0, 1, cbs);
+        context->PSSetShader(ps.Get(), nullptr, 0);
+    };
+    struct StripDrawInvoker {
+        static void STDMETHODCALLTYPE call(ID3D11DeviceContext* ctx, UINT indexCount, UINT instanceCount,
+                                           UINT startIndex, INT baseVertex, UINT startInstance) {
+            ctx->DrawIndexedInstanced(indexCount, instanceCount, startIndex, baseVertex, startInstance);
+        }
+    };
+    const edpe::WeaponMotionTracker::DrawIndexedInstancedFn invokeInst = &StripDrawInvoker::call;
+
+    // Frame 1: initial positions [0..2, 0..2] and [4..6, 4..6] at z = 0.25.
+    tracker.setCurrentFrame(1u);
+    tracker.beginFrame(context, W, H, 0.0f, 0.0f);
+    context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0u);
+    const float f1Cb[4] = {0.0f, 0.0f, 0.25f, 0.0f};
+    context->UpdateSubresource(cb.Get(), 0, nullptr, f1Cb, 0, 0);
+    setupStripDraw();
+    if (!tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 9u, 1u, 0u, 0, 0u, invokeInst, true, dsv.Get())) {
+        return 282;
+    }
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    if (tracker.resolve(context, 0.0f, 0.0f, 0.0f, 0.0f, false, depthSrv.Get()) ||
+        tracker.capturedDrawCount() != 1u) {
+        return 283;
+    }
+
+    // Frame 2: translate (+1.0 px right, +1.0 px down) => (+0.25 NDC X, -0.25 NDC Y) -> [1..3, 1..3] and [5..7, 5..7].
+    tracker.setCurrentFrame(2u);
+    tracker.beginFrame(context, W, H, 0.0f, 0.0f);
+    context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0u);
+    const float f2Cb[4] = {0.25f, -0.25f, 0.25f, 0.0f};
+    context->UpdateSubresource(cb.Get(), 0, nullptr, f2Cb, 0, 0);
+    setupStripDraw();
+    if (!tracker.captureDrawIndexedInstanced(context, dsTex.Get(), 9u, 1u, 0u, 0, 0u, invokeInst, true, dsv.Get())) {
+        return 284;
+    }
+    context->DrawIndexedInstanced(9u, 1u, 0u, 0, 0u);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    if (!tracker.resolve(context, 0.0f, 0.0f, 0.0f, 0.0f, false, depthSrv.Get()) ||
+        tracker.matchedDrawCount() != 1u || !tracker.weaponMotionTexture()) {
+        return 285;
+    }
+
+    D3D11_TEXTURE2D_DESC rbDesc{};
+    rbDesc.Width = W;
+    rbDesc.Height = H;
+    rbDesc.MipLevels = rbDesc.ArraySize = 1;
+    rbDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    rbDesc.SampleDesc.Count = 1;
+    rbDesc.Usage = D3D11_USAGE_STAGING;
+    rbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> rbTex;
+    if (FAILED(device->CreateTexture2D(&rbDesc, nullptr, &rbTex))) return 286;
+    context->CopyResource(rbTex.Get(), tracker.weaponMotionTexture());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(rbTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 287;
+    auto readPx = [&](UINT px, UINT py, float& mvx, float& mvy, float& w) {
+        const auto* row = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(mapped.pData) + py * mapped.RowPitch);
+        mvx = DirectX::PackedVector::XMConvertHalfToFloat(row[px * 4 + 0]);
+        mvy = DirectX::PackedVector::XMConvertHalfToFloat(row[px * 4 + 1]);
+        w = DirectX::PackedVector::XMConvertHalfToFloat(row[px * 4 + 3]);
+    };
+
+    // Strip 1 (both triangles): [1..3, 1..3]
+    const UINT s1Coords[4][2] = {{1, 1}, {3, 1}, {1, 3}, {3, 3}};
+    // Strip 2 (both triangles after 0xFFFF cut): [5..7, 5..7]
+    const UINT s2Coords[4][2] = {{5, 5}, {7, 5}, {5, 7}, {7, 7}};
+    for (int i = 0; i < 4; ++i) {
+        float x1, y1, w1, x2, y2, w2;
+        readPx(s1Coords[i][0], s1Coords[i][1], x1, y1, w1);
+        readPx(s2Coords[i][0], s2Coords[i][1], x2, y2, w2);
+        if (w1 < 0.5f || std::fabs(x1 - (-1.0f)) > 0.05f || std::fabs(y1 - (-1.0f)) > 0.05f) {
+            context->Unmap(rbTex.Get(), 0);
+            return 288;
+        }
+        if (w2 < 0.5f || std::fabs(x2 - (-1.0f)) > 0.05f || std::fabs(y2 - (-1.0f)) > 0.05f) {
+            context->Unmap(rbTex.Get(), 0);
+            return 289;
+        }
+    }
+    // Bridge & empty pixels outside strips must remain empty (weight == 0).
+    const UINT emptyCoords[4][2] = {{0, 0}, {4, 4}, {4, 2}, {2, 4}};
+    for (int i = 0; i < 4; ++i) {
+        float ex, ey, ew;
+        readPx(emptyCoords[i][0], emptyCoords[i][1], ex, ey, ew);
+        if (ew > 0.05f) {
+            context->Unmap(rbTex.Get(), 0);
+            return 290;
+        }
+    }
+    context->Unmap(rbTex.Get(), 0);
     return 0;
 }
 
@@ -1883,6 +2189,9 @@ int main() {
     }
 
     if (const int rc = testShipSeedAndInstancePropagation(device.Get(), context.Get()); rc != 0) {
+        return rc;
+    }
+    if (const int rc = testTriangleStripWithCut(device.Get(), context.Get()); rc != 0) {
         return rc;
     }
     if (const int rc = testConservativeReactiveDisocclusion(device.Get(), context.Get(), pass); rc != 0) {

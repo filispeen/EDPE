@@ -367,6 +367,11 @@ bool WeaponMotionTracker::lookupVsFrameCached(ID3D11VertexShader* vs,
                                               uint64_t& outHash,
                                               VsMotionClass& outClass) {
     if (!vs) return false;
+    const uint32_t epochNow = vsCacheEpoch_.load(std::memory_order_acquire);
+    if (vsFrameCacheLastEpoch_ != epochNow) {
+        std::memset(static_cast<void*>(vsFrameCache_), 0, sizeof(vsFrameCache_));
+        vsFrameCacheLastEpoch_ = epochNow;
+    }
     const uintptr_t addr = reinterpret_cast<uintptr_t>(vs);
     const size_t idx = ((addr >> 4) ^ (addr >> 13)) & (kVsFrameCacheSize - 1u);
     auto& entry = vsFrameCache_[idx];
@@ -528,13 +533,31 @@ void WeaponMotionTracker::recordTrackedShipInstance(uint32_t startInstance) noex
     }
 }
 
+void WeaponMotionTracker::resetTrackedShips() noexcept {
+    trackedShipInstanceCount_[0] = 0u;
+    trackedShipInstanceCount_[1] = 0u;
+    std::lock_guard<std::mutex> lock(shipPoolMutex_);
+    trackedShipSphereCount_[0] = 0u;
+    trackedShipSphereCount_[1] = 0u;
+}
+
 bool WeaponMotionTracker::isTrackedShipInstance(uint32_t startInstance) const noexcept {
     if (startInstance == 0u) return false;
-    for (uint32_t slot = 0u; slot < 2u; ++slot) {
-        const uint32_t count = trackedShipInstanceCount_[slot];
-        for (uint32_t i = 0u; i < count; ++i) {
-            if (trackedShipInstances_[slot][i] == startInstance) return true;
-        }
+    const uint32_t cur = curSlot_;
+    const uint32_t curCount = trackedShipInstanceCount_[cur];
+    for (uint32_t i = 0u; i < curCount; ++i) {
+        if (trackedShipInstances_[cur][i] == startInstance) return true;
+    }
+    bool allowPrevSlot = false;
+    {
+        std::lock_guard<std::mutex> lock(shipPoolMutex_);
+        allowPrevSlot = (t33Snapshot_.empty() && vb0T33Indices_.empty());
+    }
+    if (!allowPrevSlot) return false;
+    const uint32_t prev = cur ^ 1u;
+    const uint32_t prevCount = trackedShipInstanceCount_[prev];
+    for (uint32_t i = 0u; i < prevCount; ++i) {
+        if (trackedShipInstances_[prev][i] == startInstance) return true;
     }
     return false;
 }
@@ -689,13 +712,13 @@ void WeaponMotionTracker::observeShipSeedBuffers(ID3D11DeviceContext* context,
                 }
             }
         }
-        if (observedT33Res_.load(std::memory_order_relaxed) == nullptr) {
+        {
             Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> t33Srv;
             context->VSGetShaderResources(33u, 1u, t33Srv.GetAddressOf());
             if (t33Srv) {
                 Microsoft::WRL::ComPtr<ID3D11Resource> t33Res;
                 t33Srv->GetResource(t33Res.GetAddressOf());
-                if (t33Res) {
+                if (t33Res && t33Res.Get() != observedT33Res_.load(std::memory_order_relaxed)) {
                     observedT33Res_.store(t33Res.Get(), std::memory_order_release);
                 }
             }
@@ -716,14 +739,35 @@ void WeaponMotionTracker::observeShipSeedBuffers(ID3D11DeviceContext* context,
             continue;
         }
         const float rad = (std::isfinite(e.dynRadius) && e.dynRadius > 0.5f && e.dynRadius < 500.0f)
-            ? e.dynRadius : 25.0f;
+            ? e.dynRadius : 15.0f;
         recordTrackedShipSphereLocked(e.pos, rad);
     }
 }
 
-bool WeaponMotionTracker::isTrackedShipAttachmentDraw(uint32_t startInstance,
+bool WeaponMotionTracker::isTrackedShipAttachmentDraw(ID3D11DeviceContext* context,
+                                                      uint32_t startInstance,
                                                       uint32_t instanceCount) const {
-    if (instanceCount == 0u) return false;
+    if (instanceCount == 0u || !context) return false;
+    if (ID3D11Resource* expectedVb0 = observedVb0Res_.load(std::memory_order_acquire)) {
+        Microsoft::WRL::ComPtr<ID3D11Buffer> vb0;
+        UINT stride = 0u;
+        UINT off = 0u;
+        context->IAGetVertexBuffers(0u, 1u, vb0.GetAddressOf(), &stride, &off);
+        if (vb0.Get() != expectedVb0 || stride != 8u || off != 0u) {
+            return false;
+        }
+    }
+    if (ID3D11Resource* expectedT33 = observedT33Res_.load(std::memory_order_acquire)) {
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> t33Srv;
+        context->VSGetShaderResources(33u, 1u, t33Srv.GetAddressOf());
+        Microsoft::WRL::ComPtr<ID3D11Resource> t33Res;
+        if (t33Srv) {
+            t33Srv->GetResource(t33Res.GetAddressOf());
+        }
+        if (t33Res.Get() != expectedT33) {
+            return false;
+        }
+    }
     if (instanceCount == 1u && isTrackedShipInstance(startInstance)) return true;
 
     std::lock_guard<std::mutex> lock(shipPoolMutex_);
@@ -866,19 +910,30 @@ ID3D11GeometryShader* WeaponMotionTracker::getOrCreateStreamOutGs(
 }
 
 static uint32_t hashBufferIdentity(ID3D11DeviceContext* context, uint64_t vsHash,
-                                   bool isSkinnedNpc, uint32_t instanceCount) {
+                                   bool isSkinnedNpc, uint32_t instanceCount,
+                                   uint32_t startIndex, int32_t baseVertex) {
     Microsoft::WRL::ComPtr<ID3D11Buffer> ib;
     DXGI_FORMAT ibFmt = DXGI_FORMAT_UNKNOWN;
     UINT ibOff = 0;
     context->IAGetIndexBuffer(&ib, &ibFmt, &ibOff);
-    Microsoft::WRL::ComPtr<ID3D11Buffer> vb0;
-    UINT vbStride = 0, vbOff = 0;
-    context->IAGetVertexBuffers(0, 1, &vb0, &vbStride, &vbOff);
+    ID3D11Buffer* vbs[2]{};
+    UINT vbStrides[2]{};
+    UINT vbOffs[2]{};
+    context->IAGetVertexBuffers(0, 2, vbs, vbStrides, vbOffs);
     uint64_t h = vsHash;
     h ^= reinterpret_cast<uintptr_t>(ib.Get()) * 11400714819323198485ull;
     h ^= (static_cast<uint64_t>(ibOff) << 17);
-    h ^= reinterpret_cast<uintptr_t>(vb0.Get()) * 14029467366897019727ull;
-    h ^= (static_cast<uint64_t>(vbOff) << 7) ^ (static_cast<uint64_t>(vbStride) << 29);
+    for (UINT slot = 0; slot < 2; ++slot) {
+        if (vbs[slot]) {
+            h ^= reinterpret_cast<uintptr_t>(vbs[slot]) *
+                 (slot == 0 ? 14029467366897019727ull : 9650029242287828579ull);
+            h ^= (static_cast<uint64_t>(vbOffs[slot]) << (7 + slot * 11)) ^
+                 (static_cast<uint64_t>(vbStrides[slot]) << (29 + slot * 7));
+            vbs[slot]->Release();
+        }
+    }
+    h ^= static_cast<uint64_t>(startIndex) * 1609587929392839161ull;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(baseVertex)) * 2862933555777941757ull;
     if (isSkinnedNpc) {
         Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
         context->PSGetShader(&ps, nullptr, nullptr);
@@ -914,7 +969,7 @@ static bool captureDrawCommon(
     bool (*lookupVs)(void*, ID3D11VertexShader*, uint64_t&, VsMotionClass&),
     bool (*checkViewmodel)(void*, ID3D11DeviceContext*, ID3D11Texture2D*, ID3D11DepthStencilView*, bool),
     bool (*checkSkinnedNpc)(void*, ID3D11DeviceContext*, ID3D11Texture2D*, ID3D11DepthStencilView*, bool),
-    bool (*isShipAttach)(void*, uint32_t, uint32_t),
+    bool (*isShipAttach)(void*, ID3D11DeviceContext*, uint32_t, uint32_t),
     void (*recShipInst)(void*, uint32_t),
     void (*observeShipSeed)(void*, ID3D11DeviceContext*, uint32_t, uint32_t),
     ID3D11GeometryShader* (*getSoGs)(void*, ID3D11VertexShader*, uint64_t),
@@ -924,7 +979,6 @@ static bool captureDrawCommon(
     if (!device || !context || !soBuffer) return false;
     if (indexCount < 3u || indexCount > kWeaponMaxSoVerticesPerDraw) return false;
     if (instanceCount == 0u || instanceCount > kSkinnedNpcMaxInstancesPerDraw) return false;
-    if (!onFoot && instanceCount > 1u) return false;
 
     bool isSkinnedNpc = false;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vsCom;
@@ -958,7 +1012,7 @@ static bool captureDrawCommon(
         observeShipSeed(tracker, context, startInstance, instanceCount);
     } else if (vsClass == VsMotionClass::ExcludedWorldT33T38 &&
                !hasDynamicShadowStencil &&
-               isShipAttach(tracker, startInstance, instanceCount) &&
+               isShipAttach(tracker, context, startInstance, instanceCount) &&
                checkSkinnedNpc(tracker, context, expectedDepthTex, expectedDsv, true)) {
         isSkinnedNpc = true;
     } else {
@@ -996,7 +1050,8 @@ static bool captureDrawCommon(
     id.indexCount = indexCount;
     id.boneBase = (startIndex & 0xFFFFu) | ((static_cast<uint32_t>(baseVertex) & 0xFFFFu) << 16);
     id.signature = hashBufferIdentity(
-        context, vsHash, isSkinnedNpc || (vsClass == VsMotionClass::SkinnedNpc), instanceCount);
+        context, vsHash, isSkinnedNpc || (vsClass == VsMotionClass::SkinnedNpc), instanceCount,
+        startIndex, baseVertex);
     uint32_t ordinal = 1u;
     for (const auto& prevCap : curDraws) {
         if (prevCap.isSkinnedNpc == isSkinnedNpc &&
@@ -1059,8 +1114,8 @@ bool WeaponMotionTracker::captureDrawIndexedInstanced(
         [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool rejectDyn) {
             return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleSkinnedNpcDrawCached(ctx, depthTex, dsv, rejectDyn);
         },
-        [](void* t, uint32_t sInst, uint32_t iCnt) {
-            return static_cast<WeaponMotionTracker*>(t)->isTrackedShipAttachmentDraw(sInst, iCnt);
+        [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
+            return static_cast<WeaponMotionTracker*>(t)->isTrackedShipAttachmentDraw(ctx, sInst, iCnt);
         },
         [](void* t, uint32_t inst) {
             static_cast<WeaponMotionTracker*>(t)->recordTrackedShipInstance(inst);
@@ -1101,8 +1156,8 @@ bool WeaponMotionTracker::captureDrawIndexed(
         [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool rejectDyn) {
             return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleSkinnedNpcDrawCached(ctx, depthTex, dsv, rejectDyn);
         },
-        [](void* t, uint32_t sInst, uint32_t iCnt) {
-            return static_cast<WeaponMotionTracker*>(t)->isTrackedShipAttachmentDraw(sInst, iCnt);
+        [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
+            return static_cast<WeaponMotionTracker*>(t)->isTrackedShipAttachmentDraw(ctx, sInst, iCnt);
         },
         [](void* t, uint32_t inst) {
             static_cast<WeaponMotionTracker*>(t)->recordTrackedShipInstance(inst);

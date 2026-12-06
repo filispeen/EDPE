@@ -377,6 +377,10 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
     bool keepPrevCanonicalDepth,
     const MotionPassExternalOutputs* externalOutputs,
     bool conservativeReactive) {
+    active_output_tex_ = nullptr;
+    active_output_srv_ = nullptr;
+    active_depth_tex_ = nullptr;
+    active_depth_srv_ = nullptr;
     if (!device_ || !depth || !width || !height ||
         !(now.scaleX > 0 && now.scaleY > 0 && now.depthB > 0 &&
           previous.scaleX > 0 && previous.scaleY > 0) ||
@@ -468,6 +472,10 @@ bool MotionPass::renderGpuCameras(ID3D11ShaderResourceView* depth,
     float jitterX, float jitterY, float prevJitterX, float prevJitterY, bool reset,
     ID3D11ShaderResourceView* prevDepth,
     bool enableClassOutput) {
+    active_output_tex_ = nullptr;
+    active_output_srv_ = nullptr;
+    active_depth_tex_ = nullptr;
+    active_depth_srv_ = nullptr;
     if (!device_ || !now || !previous || !width || !height ||
         !std::isfinite(jitterX) || !std::isfinite(jitterY) ||
         !std::isfinite(prevJitterX) || !std::isfinite(prevJitterY)) return false;
@@ -703,6 +711,10 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     active_depth_srv_ = useExtDepth ? externalOutputs->depthSrv : depth_output_srv_[depth_write_idx_].Get();
     if (!useExtDepth) {
         depth_slot_valid_[depth_write_idx_] = true;
+    } else {
+        depth_slot_valid_[0] = false;
+        depth_slot_valid_[1] = false;
+        has_prev_canonical_depth_ = false;
     }
 
     ID3D11UnorderedAccessView* empty_uavs[4] = {nullptr, nullptr, nullptr, nullptr};

@@ -16,6 +16,7 @@ inline constexpr char kRFlowPyr0Shader[] = R"(
 #define isfinite(x) (abs(x) <= 3.402823e38)
 static const uint kClassSky           = 0u;
 static const uint kClassCockpitStatic = 2u;
+static const uint kClassDisoccluded   = 3u;
 static const uint kClassWeapon        = 4u;
 static const uint kClassCelestial     = 5u;
 static const uint kClassOffscreenFG   = 6u;
@@ -112,6 +113,7 @@ void cs_rflow_pyr0(uint3 dtid : SV_DispatchThreadID) {
                 if (hasClass && ok) {
                     uint cls = g_MotionClass.Load(int3(rp, 0));
                     if (cls == kClassSky || cls == kClassCockpitStatic ||
+                        cls == kClassDisoccluded ||
                         cls == kClassWeapon || cls == kClassCelestial ||
                         cls == kClassOffscreenFG || cls == kClassReset) {
                         ok = false;
@@ -741,6 +743,7 @@ inline constexpr char kRFlowApplyShader[] = R"(
 #define isfinite(x) (abs(x) <= 3.402823e38)
 static const uint kClassSky           = 0u;
 static const uint kClassCockpitStatic = 2u;
+static const uint kClassDisoccluded   = 3u;
 static const uint kClassWeapon        = 4u;
 static const uint kClassCelestial     = 5u;
 static const uint kClassOffscreenFG   = 6u;
@@ -814,6 +817,7 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
     if (hasClass) {
         uint cls = g_MotionClass.Load(int3(px, 0));
         if (cls == kClassSky || cls == kClassCockpitStatic ||
+            cls == kClassDisoccluded ||
             cls == kClassWeapon || cls == kClassCelestial ||
             cls == kClassOffscreenFG || cls == kClassReset) {
             g_OutMotion[px] = clamp(baseMv, -65504.0f, 65504.0f);
@@ -883,7 +887,8 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
         bool photoBetter  = (fullResSad < fullBaseSad * 0.55f && fullResSad < 0.055f &&
                              (fullBaseSad - fullResSad) > 0.015f);
         bool flatInterior = (fullBaseSad < 0.020f && fullResSad < 0.020f &&
-                             agreeCount >= 6 && cand[4].z > 0.60f);
+                             fullResSad <= fullBaseSad * 0.85f + 0.001f &&
+                             agreeCount >= 8 && cand[4].z > 0.75f);
         if (photoBetter || flatInterior) {
             outMv = baseMv + resMv;
         }

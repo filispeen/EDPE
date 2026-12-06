@@ -512,6 +512,8 @@ struct Fsr4Engine::Impl {
         } else {
             depthSrv = nullptr;
         }
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> keepInDepth(in.depth);
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> keepInMotion(in.motionVectors);
         if (!ensureResources(in, colorDesc, motionDesc, destDesc)) return false;
 
         if (FAILED(context->QueryInterface(IID_PPV_ARGS(&ctx4)))) { setError(L"ID3D11DeviceContext4 unavailable"); return false; }

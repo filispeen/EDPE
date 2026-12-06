@@ -364,7 +364,7 @@ bool UiBlurPass::executeBlur(ID3D11DeviceContext* ctx, ID3D11Texture2D* backbuff
 
     if (!useDirectSrv) {
         if (hasValidDirtyRect) {
-            const LONG pad = static_cast<LONG>(std::ceil(clampedRad * 2.0f)) + 8L;
+            const LONG pad = static_cast<LONG>(std::ceil(clampedRad * 2.25f)) + 20L;
             const LONG l = (std::max)(0L, dirtyRect->left - pad);
             const LONG t = (std::max)(0L, dirtyRect->top - pad);
             const LONG r = (std::min)(static_cast<LONG>(srcWidth_), dirtyRect->right + pad);

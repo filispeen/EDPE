@@ -63,7 +63,7 @@ PSOut ps_main(VSOut pin) {
         float sceneD = sceneDepth.Load(int3(int2(pin.pos.xy), 0));
         depthErr = abs(rawDepth - sceneD);
         if (!(sceneD > 0.0) || !isfinite(sceneD) ||
-            depthErr > max(2e-5, 0.002 * max(rawDepth, sceneD))) {
+            depthErr > max(1e-6, 0.002 * max(rawDepth, sceneD))) {
             discard;
         }
     }

@@ -592,6 +592,8 @@ struct IntelXessEngine::Impl {
             if (!depthSrv) { setError(L"depth SRV unavailable"); return false; }
             if (!ensureDepthShader()) return false;
         }
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> keepInDepth(in.depth);
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> keepInMotion(in.motionVectors);
         if (!ensureResources(in, colorDesc, motionDesc, destDesc)) return false;
 
         Microsoft::WRL::ComPtr<ID3D11DeviceContext4> ctx4;

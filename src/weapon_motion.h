@@ -288,6 +288,7 @@ public:
     void extractVb0AfterUnmap();
     void updateVb0Snapshot(const void* data, size_t byteWidth);
     void updateT33Snapshot(const uint8_t* data, size_t byteWidth, ID3D11Resource* res = nullptr);
+    void resetTrackedShips() noexcept;
 
     // Rasterize all matched current/previous draws into WeaponMotion (R16G16B16A16_FLOAT).
     bool resolve(ID3D11DeviceContext* context,
@@ -366,7 +367,9 @@ private:
     bool isTrackedShipInstance(uint32_t startInstance) const noexcept;
     void observeShipSeedBuffers(ID3D11DeviceContext* context, uint32_t startInstance, uint32_t instanceCount);
     void recordTrackedShipSphereLocked(const float pos[3], float radius) noexcept;
-    bool isTrackedShipAttachmentDraw(uint32_t startInstance, uint32_t instanceCount) const;
+    bool isTrackedShipAttachmentDraw(ID3D11DeviceContext* context,
+                                     uint32_t startInstance, uint32_t instanceCount) const;
+    uint32_t vsFrameCacheLastEpoch_{0u};
     ID3D11GeometryShader* getOrCreateStreamOutGs(ID3D11VertexShader* vs, uint64_t vsHash);
     VsFrameCacheEntry vsFrameCache_[kVsFrameCacheSize]{};
     DsFrameCacheEntry dsFrameCache_[kStateCacheSize]{};

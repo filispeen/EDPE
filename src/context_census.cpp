@@ -1292,6 +1292,7 @@ Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_depth_view;
 Microsoft::WRL::ComPtr<ID3D11Texture2D> s_motion_prev_depth;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_motion_prev_depth_view;
 bool s_has_motion_prev_depth = false;
+unsigned long long s_motion_depth_swapped_frame = ~0ull;
 Microsoft::WRL::ComPtr<ID3D11RenderTargetView> motion_color_source;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_color_view;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_color_snapshot;
@@ -2114,9 +2115,25 @@ struct CachedShaderHashSet {
 };
 static CachedShaderHashSet s_vs_hash_cache[kShaderHashCacheSets]{};
 static CachedShaderHashSet s_ps_hash_cache[kShaderHashCacheSets]{};
+static std::atomic<uint32_t> s_vs_hash_cache_epoch{1u};
+static std::atomic<uint32_t> s_vs_hash_cache_flushed_epoch{1u};
+
+static inline void syncVsHashCacheEpoch() noexcept {
+    const uint32_t epoch = s_vs_hash_cache_epoch.load(std::memory_order_acquire);
+    uint32_t flushed = s_vs_hash_cache_flushed_epoch.load(std::memory_order_relaxed);
+    if (flushed != epoch &&
+        s_vs_hash_cache_flushed_epoch.compare_exchange_strong(
+            flushed, epoch, std::memory_order_acq_rel)) {
+        std::memset(static_cast<void*>(s_vs_hash_cache), 0, sizeof(s_vs_hash_cache));
+    }
+}
+
 static inline std::uint64_t lookupOrFetchShaderHash(ID3D11DeviceChild* shader,
     CachedShaderHashSet (&cache)[kShaderHashCacheSets]) {
     if (!shader) return 0;
+    if (&cache[0] == &s_vs_hash_cache[0]) {
+        syncVsHashCacheEpoch();
+    }
     const uintptr_t p = reinterpret_cast<uintptr_t>(shader);
     const size_t setIdx = ((p >> 4) ^ (p >> 13)) & (kShaderHashCacheSets - 1);
     CachedShaderHashSet& set = cache[setIdx];
@@ -2153,6 +2170,7 @@ static inline std::uint64_t lookupOrFetchShaderHash(ID3D11DeviceChild* shader,
 
 static inline edpe::VsProjectionCb lookupOrFetchVsProjCb(ID3D11VertexShader* vs) {
     if (!vs) return edpe::VsProjectionCb::Unknown;
+    syncVsHashCacheEpoch();
     const uintptr_t p = reinterpret_cast<uintptr_t>(vs);
     const size_t setIdx = ((p >> 4) ^ (p >> 13)) & (kShaderHashCacheSets - 1);
     CachedShaderHashSet& set = s_vs_hash_cache[setIdx];
@@ -7274,7 +7292,6 @@ static void tryCaptureDynamicViewmodelDrawInstanced(ID3D11DeviceContext* context
         beginWeaponMotionFrameIfNeeded(context, cur);
     }
     const bool onFoot = s_weapon_motion_on_foot_atomic.load(std::memory_order_acquire);
-    if (!onFoot && instance_count > 1u) return;
     ID3D11Texture2D* depthTex = s_scene_depth_raw.load(std::memory_order_acquire);
     if (depthTex) {
         edpe::WeaponCaptureShadowHint shadowScratch{};
@@ -7842,6 +7859,10 @@ static inline bool areDrawAndOmHooksIntact(void** tbl, bool checkVsCb) {
          tbl[kClearState] != reinterpret_cast<void*>(&observedClearState))) {
         return false;
     }
+    if (s_primary_orig_swap_ctx_state.load(std::memory_order_relaxed) &&
+        tbl[kSwapDeviceContextState] != reinterpret_cast<void*>(&observedSwapDeviceContextState)) {
+        return false;
+    }
     if (keepPersistentDrawIndexedInstancedHook() &&
         tbl[kDrawIndexedInstanced] != reinterpret_cast<void*>(&observedDrawIndexedInstanced)) {
         return false;
@@ -7887,7 +7908,13 @@ void rearmHudDrawProbe(ID3D11DeviceContext* activeCtx) {
         for (size_t i = 0; i < tblCount; ++i) {
             if (s_hooked_tables[i].context == activeCtx &&
                 s_context_vtable_hooks[i] && s_context_vtable_hooks[i]->isInitialized()) {
+                void** const vptrBefore = *reinterpret_cast<void***>(activeCtx);
                 s_context_vtable_hooks[i]->reclaimLive(activeCtx);
+                void** const vptrAfter = *reinterpret_cast<void***>(activeCtx);
+                if (vptrBefore != vptrAfter &&
+                    activeCtx == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+                    s_primary_shadow_state.invalidate();
+                }
                 const bool entryIsLive = (s_context_vtable_hooks[i]->mode() == edpe::HookMode::LiveCopy);
                 const bool entryCheckVsCb = vsProbeActive || (!entryIsLive && hudProbeActiveNow);
                 if (areDrawAndOmHooksIntact(s_hooked_tables[i].table, entryCheckVsCb)) {
@@ -7921,24 +7948,42 @@ void rearmHudDrawProbe(ID3D11DeviceContext* activeCtx) {
     for (size_t i = 0; i < tblCount; ++i) {
         if (!s_hooked_tables[i].is_immediate) continue;
         bool isLiveCopy = false;
+        void** const vptrBefore = s_hooked_tables[i].context
+            ? *reinterpret_cast<void***>(s_hooked_tables[i].context) : nullptr;
         if (s_context_vtable_hooks[i] && s_context_vtable_hooks[i]->isInitialized()) {
             s_context_vtable_hooks[i]->reclaimLive(s_hooked_tables[i].context);
             isLiveCopy = (s_context_vtable_hooks[i]->mode() == edpe::HookMode::LiveCopy);
         }
+        void** const vptrAfter = s_hooked_tables[i].context
+            ? *reinterpret_cast<void***>(s_hooked_tables[i].context) : nullptr;
+        bool shadowSlotRepatched = (vptrBefore != vptrAfter);
+        auto checkShadowRepatch = [&](size_t slot, void* expectedFn) {
+            if (s_hooked_tables[i].table && s_hooked_tables[i].table[slot] != expectedFn) {
+                shadowSlotRepatched = true;
+            }
+        };
         rearmSlotOnEntry(i, kOMSetRenderTargets, reinterpret_cast<void*>(&observedOMSetRenderTargets), 0);
         rearmSlotOnEntry(i, kOMSetRenderTargetsAndUnorderedAccessViews,
             reinterpret_cast<void*>(&observedOMSetRenderTargetsAndUnorderedAccessViews), 0);
         if (s_hooked_tables[i].orig_vs_set_shader) {
+            checkShadowRepatch(kVSSetShader, reinterpret_cast<void*>(&observedVSSetShader));
             rearmSlotOnEntry(i, kVSSetShader, reinterpret_cast<void*>(&observedVSSetShader), 0);
         }
         if (s_hooked_tables[i].orig_om_set_ds) {
+            checkShadowRepatch(kOMSetDepthStencilState, reinterpret_cast<void*>(&observedOMSetDepthStencilState));
             rearmSlotOnEntry(i, kOMSetDepthStencilState, reinterpret_cast<void*>(&observedOMSetDepthStencilState), 0);
         }
         if (s_hooked_tables[i].orig_clear_state) {
+            checkShadowRepatch(kClearState, reinterpret_cast<void*>(&observedClearState));
             rearmSlotOnEntry(i, kClearState, reinterpret_cast<void*>(&observedClearState), 0);
         }
         if (s_hooked_tables[i].orig_swap_ctx_state) {
+            checkShadowRepatch(kSwapDeviceContextState, reinterpret_cast<void*>(&observedSwapDeviceContextState));
             rearmSlotOnEntry(i, kSwapDeviceContextState, reinterpret_cast<void*>(&observedSwapDeviceContextState), 0);
+        }
+        if (shadowSlotRepatched &&
+            s_hooked_tables[i].context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+            s_primary_shadow_state.invalidate();
         }
         if (vsProbeActive || (!isLiveCopy && hudProbeActive)) {
             rearmSlotOnEntry(i, kVSSetConstantBuffers,
@@ -11553,6 +11598,10 @@ static unsigned long long s_last_temporal_inputs_frame = ~0ull;
 static unsigned long long s_last_completed_rendered_frame = ~0ull;
 static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_last_fg_hudless_texture;
 static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_last_fg_motion_tex;
+static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_last_fg_motion_srv;
+static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_last_fg_depth_tex;
+static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_last_fg_depth_srv;
+static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_last_fg_color_srv;
 static unsigned long long s_last_fg_motion_frame = ~0ull;
 static bool s_last_fg_pause_menu = false;
 static int s_last_fg_composite_path = 0;
@@ -11768,7 +11817,7 @@ struct ScopedD3D11PipelineState {
     ID3D11Buffer* psCbs[4]{};
     ID3D11Buffer* csCbs[4]{};
     ID3D11ShaderResourceView* psSrvs[8]{};
-    ID3D11ShaderResourceView* csSrvs[8]{};
+    ID3D11ShaderResourceView* csSrvs[11]{};
     ID3D11UnorderedAccessView* csUavs[D3D11_PS_CS_UAV_REGISTER_COUNT]{};
     ID3D11SamplerState* psSamps[4]{};
     ID3D11SamplerState* csSamps[4]{};
@@ -11798,7 +11847,7 @@ struct ScopedD3D11PipelineState {
         ctx->PSGetConstantBuffers(0, 4, psCbs);
         ctx->CSGetConstantBuffers(0, 4, csCbs);
         ctx->PSGetShaderResources(0, 8, psSrvs);
-        ctx->CSGetShaderResources(0, 8, csSrvs);
+        ctx->CSGetShaderResources(0, 11, csSrvs);
         ctx->CSGetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, csUavs);
         ctx->PSGetSamplers(0, 4, psSamps);
         ctx->CSGetSamplers(0, 4, csSamps);
@@ -11820,9 +11869,10 @@ struct ScopedD3D11PipelineState {
         if (!ctx) return;
         rearmContextHooks();
         ID3D11ShaderResourceView* nullSrvs[8]{};
+        ID3D11ShaderResourceView* nullCsSrvs[11]{};
         ID3D11UnorderedAccessView* nullUavs[D3D11_PS_CS_UAV_REGISTER_COUNT]{};
         ctx->PSSetShaderResources(0, 8, nullSrvs);
-        ctx->CSSetShaderResources(0, 8, nullSrvs);
+        ctx->CSSetShaderResources(0, 11, nullCsSrvs);
         ctx->CSSetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, nullUavs, nullptr);
         if (rawSetOm) {
             ID3D11RenderTargetView* nullRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
@@ -11841,7 +11891,7 @@ struct ScopedD3D11PipelineState {
         ctx->PSSetConstantBuffers(0, 4, psCbs);
         ctx->CSSetConstantBuffers(0, 4, csCbs);
         ctx->PSSetShaderResources(0, 8, psSrvs);
-        ctx->CSSetShaderResources(0, 8, csSrvs);
+        ctx->CSSetShaderResources(0, 11, csSrvs);
         ctx->CSSetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, csUavs, nullptr);
         ctx->PSSetSamplers(0, 4, psSamps);
         ctx->CSSetSamplers(0, 4, csSamps);
@@ -11954,8 +12004,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     auto& upscaler = edpe::UpscalerManager::instance();
     const bool upscale_active = upscaler.isReconstructionActive();
     const bool fg_active = edpe::FgRuntime::instance().isMotionNeeded();
+    const bool motion_class_debug = edpe::Config::instance().devMode && s_motion_class_debug_view.load(std::memory_order_relaxed);
     const bool debug_view_active = s_jitter_debug_view.load(std::memory_order_relaxed) ||
-                                   s_hud_debug_view.load(std::memory_order_relaxed);
+                                   s_hud_debug_view.load(std::memory_order_relaxed) ||
+                                   motion_class_debug;
     if ((!upscale_active && !debug_view_active && !fg_active) || !context || !backbuffer) return;
 
     // P2: Disable TAA accumulation on Galaxy Map, System Map, Orrery, and FSS (GuiFocus 6..9)
@@ -12298,6 +12350,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_motion_prev_depth.Reset();
         s_motion_prev_depth_view.Reset();
         s_has_motion_prev_depth = false;
+        s_motion_depth_swapped_frame = ~0ull;
         s_cached_hdr_rtv0 = nullptr;
         motion_pass.reset();
         s_motion_pass_failed_device = nullptr;
@@ -12317,6 +12370,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_last_reconstructed_output.Reset();
         s_last_fg_hudless_texture.Reset();
         s_last_fg_motion_tex.Reset();
+        s_last_fg_motion_srv.Reset();
+        s_last_fg_depth_tex.Reset();
+        s_last_fg_depth_srv.Reset();
+        s_last_fg_color_srv.Reset();
         s_backbuffer_copy.Reset();
         s_backbuffer_copy_srv.Reset();
         s_backbuffer_copy_rtv.Reset();
@@ -12489,6 +12546,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             s_motion_prev_depth.Reset();
             s_motion_prev_depth_view.Reset();
             s_has_motion_prev_depth = false;
+            s_motion_depth_swapped_frame = ~0ull;
         }
     }
 
@@ -12519,6 +12577,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             }
         }
         s_has_motion_prev_depth = false;
+        s_motion_depth_swapped_frame = ~0ull;
     }
 
     ScopedD3D11PipelineState stateGuard(context);
@@ -12664,24 +12723,29 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     ID3D11ShaderResourceView* activeMotionSrv = nullptr;
     ID3D11ShaderResourceView* prevDepthSrv = nullptr;
     if (need_motion) {
-        if (s_motion_prev_depth && s_motion_prev_depth_view) {
-            std::swap(motion_depth, s_motion_prev_depth);
-            std::swap(motion_depth_view, s_motion_prev_depth_view);
-            if (s_has_motion_prev_depth && !eval_reset) {
-                prevDepthSrv = s_motion_prev_depth_view.Get();
+        if (s_motion_depth_swapped_frame != rendered) {
+            if (s_motion_prev_depth && s_motion_prev_depth_view) {
+                std::swap(motion_depth, s_motion_prev_depth);
+                std::swap(motion_depth_view, s_motion_prev_depth_view);
+                if (s_has_motion_prev_depth && !eval_reset) {
+                    prevDepthSrv = s_motion_prev_depth_view.Get();
+                }
             }
+            if (!sameD3D11Device(motion_depth.Get(), device.Get()) ||
+                !sameD3D11Device(scene_depth_source.Get(), device.Get())) {
+                return;
+            }
+            {
+                edpe::ScopedRenderDocEvent rdocEvent(context, L"EDPE: DepthCopy");
+                s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::DepthCopy);
+                context->CopyResource(motion_depth.Get(), scene_depth_source.Get());
+                s_gpu_pass_timer.endZone(context, edpe::GpuProfileZone::DepthCopy);
+            }
+            s_has_motion_prev_depth = (s_motion_prev_depth && s_motion_prev_depth_view);
+            s_motion_depth_swapped_frame = rendered;
+        } else if (s_has_motion_prev_depth && !eval_reset && s_motion_prev_depth_view) {
+            prevDepthSrv = s_motion_prev_depth_view.Get();
         }
-        if (!sameD3D11Device(motion_depth.Get(), device.Get()) ||
-            !sameD3D11Device(scene_depth_source.Get(), device.Get())) {
-            return;
-        }
-        {
-            edpe::ScopedRenderDocEvent rdocEvent(context, L"EDPE: DepthCopy");
-            s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::DepthCopy);
-            context->CopyResource(motion_depth.Get(), scene_depth_source.Get());
-            s_gpu_pass_timer.endZone(context, edpe::GpuProfileZone::DepthCopy);
-        }
-        s_has_motion_prev_depth = (s_motion_prev_depth && s_motion_prev_depth_view);
 
         if (!motion_pass) {
             if (s_motion_pass_failed_device == device.Get()) return;
@@ -12695,6 +12759,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             s_motion_pass_failed_device = nullptr;
         }
 
+        bool motionOk = true;
         {
             edpe::ScopedRenderDocEvent rdocEvent(context, L"EDPE: MotionPass");
             s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::MotionPass);
@@ -12723,13 +12788,24 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     want_motion_class_debug ||
                     (activeBackend == edpe::UpscalerBackend::Taa) ||
                     (s_residual_flow_enabled.load(std::memory_order_relaxed) &&
-                     (activeBackend == edpe::UpscalerBackend::AmdFsr ||
+                     ((activeBackend == edpe::UpscalerBackend::AmdFsr && !upscaler.isFsr4Running()) ||
                       activeBackend == edpe::UpscalerBackend::DittoSr));
+                if (eval_reset || origin_reanchor) {
+                    s_weapon_motion.resetTrackedShips();
+                }
                 ID3D11ShaderResourceView* weaponMotionSrv = nullptr;
                 if (!eval_reset &&
                     s_weapon_motion.isInitialized() &&
                     s_weapon_motion_frame == rendered &&
                     s_weapon_motion.capturedDrawCount() > 0u) {
+                    struct EvalGuard {
+                        bool prev;
+                        EvalGuard() noexcept
+                            : prev(g_is_evaluating_upscaler.exchange(true, std::memory_order_acq_rel)) {}
+                        ~EvalGuard() noexcept {
+                            g_is_evaluating_upscaler.store(prev, std::memory_order_release);
+                        }
+                    } wmEvalGuard;
                     const bool vmJittered = (jx != 0.0f || jy != 0.0f || prev_jx != 0.0f || prev_jy != 0.0f);
                     if (s_weapon_motion.resolve(context, jx, jy, prev_jx, prev_jy, vmJittered,
                                                 motion_depth_view.Get())) {
@@ -12837,7 +12913,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         }
                     }
                 }
-                motion_pass->render(motion_depth_view.Get(),
+                motionOk = motion_pass->render(motion_depth_view.Get(),
                     s_camera_now, s_camera_previous, depthDesc.Width, depthDesc.Height,
                     jx, jy, prev_jx, prev_jy, eval_reset, motionPrevDepthSrv,
                     /*preserveContextState=*/false,
@@ -12864,11 +12940,11 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         }
 
         static bool s_first_motion_dispatch_logged = false;
-        if (!s_first_motion_dispatch_logged && motion_pass->output()) {
+        if (!s_first_motion_dispatch_logged && motionOk && motion_pass->output()) {
             s_first_motion_dispatch_logged = true;
             EdpeLog(L"EDPE: MotionPass first dispatch completed");
         }
-        if (!motion_pass->output()) return;
+        if (!motionOk || !motion_pass->output()) return;
 
         activeMotionSrv = motion_pass->output();
         bool residualFlowRan = false;
@@ -12924,16 +13000,23 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         motion_pass->canonicalDepthTexture() &&
         motion_pass->canonicalDepth();
 
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> activeDepthTex =
+        useCanonicalDepth ? motion_pass->canonicalDepthTexture() : motion_depth.Get();
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> activeDepthSrv =
+        useCanonicalDepth ? motion_pass->canonicalDepth() : motion_depth_view.Get();
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> activeMotionView =
+        (motion_pass && need_motion) ? activeMotionSrv : nullptr;
+
     edpe::TemporalFrameInputs inputs{};
     inputs.color = activeColorInputTex;
     inputs.colorSrv = activeColorInputSrv;
-    inputs.depth = useCanonicalDepth ? motion_pass->canonicalDepthTexture() : motion_depth.Get();
-    inputs.depthSrv = useCanonicalDepth ? motion_pass->canonicalDepth() : motion_depth_view.Get();
+    inputs.depth = activeDepthTex.Get();
+    inputs.depthSrv = activeDepthSrv.Get();
     inputs.prevDepthSrv = (useCanonicalDepth && !eval_reset && motion_pass->prevCanonicalDepth())
         ? motion_pass->prevCanonicalDepth()
         : prevDepthSrv;
     inputs.motionVectors = motionTexture ? motionTexture.Get() : nullptr;
-    inputs.motionSrv = (motion_pass && need_motion) ? activeMotionSrv : nullptr;
+    inputs.motionSrv = activeMotionView.Get();
     inputs.renderWidth = depthDesc.Width;
     inputs.renderHeight = depthDesc.Height;
     inputs.outputWidth = outW;
@@ -12980,6 +13063,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     s_last_fg_composite_path = 0;
     s_last_fg_has_hud_draws = false;
     s_last_fg_hudless_texture = (!needsPresentBlit && !isHdrColor && colorSource != backbuffer) ? activeColorInputTex : nullptr;
+    s_last_fg_depth_tex = activeDepthTex;
+    s_last_fg_depth_srv = activeDepthSrv;
+    s_last_fg_motion_srv = activeMotionView;
+    s_last_fg_color_srv = activeColorInputSrv;
 
     if (!upscale_active) {
         s_camera_reset = false;
@@ -13026,6 +13113,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         const bool bridgeZeroCopyActive =
             allowBridgeZeroCopy &&
             !needsPresentBlit &&
+            (bbFormat == outFormat) &&
             (activeBackend == edpe::UpscalerBackend::IntelXess ||
              (activeBackend == edpe::UpscalerBackend::AmdFsr && upscaler.isFsr4Running()));
         const bool needDlssOutputTex = !useTaaZeroCopy && !bridgeZeroCopyActive;
@@ -13822,10 +13910,10 @@ void renderJitterDebugView(ID3D11DeviceContext* context, unsigned long long rend
     bool reset = true;
     bool isHdr = false;
 
-    if (s_last_temporal_inputs_frame == rendered && s_last_temporal_inputs.colorSrv != nullptr) {
-        inputColorSrv = s_last_temporal_inputs.colorSrv;
-        motionSrv = s_last_temporal_inputs.motionSrv;
-        depthSrv = s_last_temporal_inputs.depthSrv;
+    if (s_last_temporal_inputs_frame == rendered && s_last_fg_color_srv != nullptr) {
+        inputColorSrv = s_last_fg_color_srv.Get();
+        motionSrv = s_last_fg_motion_srv.Get();
+        depthSrv = s_last_fg_depth_srv.Get();
         renderW = s_last_temporal_inputs.renderWidth ? s_last_temporal_inputs.renderWidth : bbDesc.Width;
         renderH = s_last_temporal_inputs.renderHeight ? s_last_temporal_inputs.renderHeight : bbDesc.Height;
         jx = s_last_temporal_inputs.jitterX;
@@ -13836,7 +13924,7 @@ void renderJitterDebugView(ID3D11DeviceContext* context, unsigned long long rend
             reset = true;
         }
         isHdr = s_last_temporal_inputs.colorIsHdr;
-    } else if (s_last_temporal_inputs.colorSrv != nullptr &&
+    } else if (s_last_fg_color_srv != nullptr &&
                rendered > s_last_temporal_inputs_frame &&
                rendered - s_last_temporal_inputs_frame <= 2) {
         if (s_debug_last_output && s_debug_last_output_frame == s_last_temporal_inputs_frame) {
@@ -13855,9 +13943,9 @@ void renderJitterDebugView(ID3D11DeviceContext* context, unsigned long long rend
         // Cobra periodically runs a 1-frame secondary probe (~once per second) or drops a frame:
         // retain previous valid HDR scene and motion inputs smoothly with zero jitter instead of
         // violently switching to the SDR backbuffer copy and resetting history, which caused a 1-frame flash.
-        inputColorSrv = s_last_temporal_inputs.colorSrv;
-        motionSrv = s_last_temporal_inputs.motionSrv;
-        depthSrv = s_last_temporal_inputs.depthSrv;
+        inputColorSrv = s_last_fg_color_srv.Get();
+        motionSrv = s_last_fg_motion_srv.Get();
+        depthSrv = s_last_fg_depth_srv.Get();
         renderW = s_last_temporal_inputs.renderWidth ? s_last_temporal_inputs.renderWidth : bbDesc.Width;
         renderH = s_last_temporal_inputs.renderHeight ? s_last_temporal_inputs.renderHeight : bbDesc.Height;
         jx = 0.0f;
@@ -14148,7 +14236,9 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
     const bool reconstruction_active =
         upscale_active ||
         s_jitter_debug_view.load(std::memory_order_relaxed) ||
-        s_hud_debug_view.load(std::memory_order_relaxed);
+        s_hud_debug_view.load(std::memory_order_relaxed) ||
+        (edpe::Config::instance().devMode && s_motion_class_debug_view.load(std::memory_order_relaxed)) ||
+        edpe::FgRuntime::instance().isMotionNeeded();
     const auto current_frame = last_present_frame.load(std::memory_order_relaxed);
     bool is_scene_device_ctx = true;
     if (motion_color_source && motion_color_frame == current_frame) {
@@ -15538,6 +15628,35 @@ void rearmContextHooks() {
             patchSlot(entry.table, kPSSetSamplers, entry.table[kPSSetSamplers],
                 reinterpret_cast<void*>(&observedPSSetSamplers));
         }
+        bool shadowRepatched = false;
+        if (entry.orig_vs_set_shader &&
+            entry.table[kVSSetShader] != reinterpret_cast<void*>(&observedVSSetShader)) {
+            patchSlot(entry.table, kVSSetShader, entry.table[kVSSetShader],
+                reinterpret_cast<void*>(&observedVSSetShader));
+            shadowRepatched = true;
+        }
+        if (entry.orig_om_set_ds &&
+            entry.table[kOMSetDepthStencilState] != reinterpret_cast<void*>(&observedOMSetDepthStencilState)) {
+            patchSlot(entry.table, kOMSetDepthStencilState, entry.table[kOMSetDepthStencilState],
+                reinterpret_cast<void*>(&observedOMSetDepthStencilState));
+            shadowRepatched = true;
+        }
+        if (entry.orig_clear_state &&
+            entry.table[kClearState] != reinterpret_cast<void*>(&observedClearState)) {
+            patchSlot(entry.table, kClearState, entry.table[kClearState],
+                reinterpret_cast<void*>(&observedClearState));
+            shadowRepatched = true;
+        }
+        if (entry.orig_swap_ctx_state &&
+            entry.table[kSwapDeviceContextState] != reinterpret_cast<void*>(&observedSwapDeviceContextState)) {
+            patchSlot(entry.table, kSwapDeviceContextState, entry.table[kSwapDeviceContextState],
+                reinterpret_cast<void*>(&observedSwapDeviceContextState));
+            shadowRepatched = true;
+        }
+        if (shadowRepatched &&
+            entry.context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+            s_primary_shadow_state.invalidate();
+        }
         if (map_active && entry.orig_map &&
             entry.table[kMap] != reinterpret_cast<void*>(&observedMap)) {
             patchSlot(entry.table, kMap, entry.table[kMap],
@@ -16845,6 +16964,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_motion_prev_depth.Reset();
         s_motion_prev_depth_view.Reset();
         s_has_motion_prev_depth = false;
+        s_motion_depth_swapped_frame = ~0ull;
         s_cached_hdr_rtv0 = nullptr;
         s_scene_depth_raw.store(nullptr, std::memory_order_release);
     scene_depth_source.Reset();
@@ -16875,6 +16995,10 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_last_reconstructed_output.Reset();
         s_last_fg_hudless_texture.Reset();
         s_last_fg_motion_tex.Reset();
+        s_last_fg_motion_srv.Reset();
+        s_last_fg_depth_tex.Reset();
+        s_last_fg_depth_srv.Reset();
+        s_last_fg_color_srv.Reset();
         s_backbuffer_copy.Reset();
         s_backbuffer_copy_srv.Reset();
         s_backbuffer_copy_rtv.Reset();
@@ -17894,13 +18018,13 @@ bool ContextCensusGetFgSnapshot(edpe::FgSceneSnapshot* outSnapshot) {
     if (rendered == ~0ull || s_last_temporal_inputs_frame != rendered || s_last_fg_motion_frame != rendered) {
         return false;
     }
-    if (!s_last_temporal_inputs.depthSrv || !s_last_fg_motion_tex) {
+    if (!s_last_fg_depth_tex || !s_last_fg_depth_srv || !s_last_fg_motion_tex) {
         return false;
     }
     outSnapshot->valid = true;
     outSnapshot->hudlessColorTex = s_last_fg_hudless_texture.Get();
-    outSnapshot->depthTex = s_last_temporal_inputs.depth;
-    outSnapshot->depthSrv = s_last_temporal_inputs.depthSrv;
+    outSnapshot->depthTex = s_last_fg_depth_tex.Get();
+    outSnapshot->depthSrv = s_last_fg_depth_srv.Get();
     outSnapshot->motionVectorsTex = s_last_fg_motion_tex.Get();
     if (s_last_fg_composite_path == 1 && s_last_fg_has_hud_draws) {
         auto& uiLayer = edpe::UiLayer::instance();
@@ -17940,5 +18064,6 @@ void ContextCensusSetResourceCreateHooksActive(bool active) {
 
 void ContextCensusOnVertexShaderCreated() {
     s_shadow_vs_epoch.fetch_add(1u, std::memory_order_release);
+    s_vs_hash_cache_epoch.fetch_add(1u, std::memory_order_release);
     s_weapon_motion.notifyVertexShaderCreated();
 }

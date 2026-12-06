@@ -718,7 +718,9 @@ std::string AmdUpscalerBackend::describeProvider() const {
 
 bool AmdUpscalerBackend::isFsr4Selected() const { return impl_->fsr4State.isSelected(); }
 
-bool AmdUpscalerBackend::isFsr4Running() const { return impl_->fsr4State.running(); }
+bool AmdUpscalerBackend::isFsr4Running() const {
+    return impl_->fsr4State.running() && !impl_->fsr4State.isHdrFallback();
+}
 
 bool AmdUpscalerBackend::isFsr4Capable() const { return impl_->fsr4State.isCapable(); }
 

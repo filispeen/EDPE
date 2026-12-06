@@ -2303,11 +2303,12 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 cfg.save();
                             } else if (current_backend_idx == 4 && intel_available) {
                                 restartFgForSwitch();
-                                upscaler.setFsr4Selected(false);
-                                upscaler.setBackend(edpe::UpscalerBackend::IntelXess);
-                                upscaler.setMode(edpe::UpscaleMode::NativeAA);
-                                cfg.upscalerBackend = 7;
-                                cfg.save();
+                                if (upscaler.setBackend(edpe::UpscalerBackend::IntelXess)) {
+                                    upscaler.setFsr4Selected(false);
+                                    upscaler.setMode(edpe::UpscaleMode::NativeAA);
+                                    cfg.upscalerBackend = 7;
+                                    cfg.save();
+                                }
                             } else if (current_backend_idx == 5 && dittosr_available) {
                                 restartFgForSwitch();
                                 upscaler.setFsr4Selected(false);
