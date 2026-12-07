@@ -92,12 +92,15 @@ bool MotionPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) 
         FAILED(device->CheckFormatSupport(DXGI_FORMAT_R32_FLOAT, &depth_support)) ||
         !(depth_support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) return false;
 
-    const D3D_SHADER_MACRO macrosBase[] = {
-        {"EDPE_MOTION_HAS_WEAPON", "0"},
-        {"EDPE_MOTION_HAS_CELESTIAL", "0"},
-        {"EDPE_MOTION_GPU_CAMERAS", "0"},
-        {nullptr, nullptr}
-    };
+    D3D_SHADER_MACRO macrosBase[5]{};
+    int baseMacroCount = 0;
+    macrosBase[baseMacroCount++] = {"EDPE_MOTION_HAS_WEAPON", "0"};
+    macrosBase[baseMacroCount++] = {"EDPE_MOTION_HAS_CELESTIAL", "0"};
+    macrosBase[baseMacroCount++] = {"EDPE_MOTION_GPU_CAMERAS", "0"};
+    if (isWineRuntime()) {
+        macrosBase[baseMacroCount++] = {"EDPE_NO_GATHER", "1"};
+    }
+    macrosBase[baseMacroCount] = {nullptr, nullptr};
     if (!compileMotionComputeShader(device, macrosBase, "cs", L"cs_base", compute_)) {
         return false;
     }
@@ -130,12 +133,15 @@ bool MotionPass::ensureFullComputeShader() {
     if (compute_full_) return true;
     if (compute_full_attempted_ || !device_) return false;
     compute_full_attempted_ = true;
-    const D3D_SHADER_MACRO macrosFull[] = {
-        {"EDPE_MOTION_HAS_WEAPON", "1"},
-        {"EDPE_MOTION_HAS_CELESTIAL", "1"},
-        {"EDPE_MOTION_GPU_CAMERAS", "0"},
-        {nullptr, nullptr}
-    };
+    D3D_SHADER_MACRO macrosFull[5]{};
+    int fullMacroCount = 0;
+    macrosFull[fullMacroCount++] = {"EDPE_MOTION_HAS_WEAPON", "1"};
+    macrosFull[fullMacroCount++] = {"EDPE_MOTION_HAS_CELESTIAL", "1"};
+    macrosFull[fullMacroCount++] = {"EDPE_MOTION_GPU_CAMERAS", "0"};
+    if (isWineRuntime()) {
+        macrosFull[fullMacroCount++] = {"EDPE_NO_GATHER", "1"};
+    }
+    macrosFull[fullMacroCount] = {nullptr, nullptr};
     return compileMotionComputeShader(device_.Get(), macrosFull, "cs", L"cs_full", compute_full_);
 }
 
@@ -143,12 +149,15 @@ bool MotionPass::ensureGpuComputeShader() {
     if (compute_gpu_) return true;
     if (compute_gpu_attempted_ || !device_) return false;
     compute_gpu_attempted_ = true;
-    const D3D_SHADER_MACRO macrosGpu[] = {
-        {"EDPE_MOTION_HAS_WEAPON", "0"},
-        {"EDPE_MOTION_HAS_CELESTIAL", "0"},
-        {"EDPE_MOTION_GPU_CAMERAS", "1"},
-        {nullptr, nullptr}
-    };
+    D3D_SHADER_MACRO macrosGpu[5]{};
+    int gpuMacroCount = 0;
+    macrosGpu[gpuMacroCount++] = {"EDPE_MOTION_HAS_WEAPON", "0"};
+    macrosGpu[gpuMacroCount++] = {"EDPE_MOTION_HAS_CELESTIAL", "0"};
+    macrosGpu[gpuMacroCount++] = {"EDPE_MOTION_GPU_CAMERAS", "1"};
+    if (isWineRuntime()) {
+        macrosGpu[gpuMacroCount++] = {"EDPE_NO_GATHER", "1"};
+    }
+    macrosGpu[gpuMacroCount] = {nullptr, nullptr};
     return compileMotionComputeShader(device_.Get(), macrosGpu, "cs_gpu", L"cs_gpu", compute_gpu_);
 }
 

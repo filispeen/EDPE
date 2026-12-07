@@ -283,6 +283,64 @@ int main() {
         }
     }
 
+    // 6. Rotating large player ship (14 sub-parts, 120m span, 0.215 deg/frame co-rotating with camera)
+    //    must NOT trigger StationMotion.
+    {
+        const Quat4 qShip = axisAngleQuat(0.0, 1.0, 0.0, 0.215);
+        double rShip[9]{};
+        quatToMat3(qShip, rShip);
+
+        CameraProjection camPrev = makeIdentityCamera(0.0, 0.0, 0.0);
+        CameraProjection camNow = camPrev;
+        for (unsigned r = 0; r < 3; ++r) {
+            for (unsigned c = 0; c < 3; ++c) {
+                camNow.worldFromView[r * 4 + c] = static_cast<float>(rShip[r * 3 + c]);
+            }
+        }
+
+        std::vector<InstancePose> prevPoses, curPoses;
+        for (uint32_t i = 0; i < 18u; ++i) {
+            const double localP[3] = {
+                -30.0 + (i % 3) * 30.0,
+                -8.0 + (i % 2) * 16.0,
+                18.0 + static_cast<double>(i) * 6.5
+            };
+            double rotP[3]{};
+            rotateVec(rShip, localP, rotP);
+
+            const Quat4 baseQ = axisAngleQuat(0.0, 0.0, 1.0, static_cast<double>(i) * 7.0);
+            const Quat4 curQ = canonicalizeQuat(quatMul(qShip, baseQ));
+            uint32_t loP = 0, hiP = 0, loC = 0, hiC = 0;
+            packQuat(baseQ, loP, hiP);
+            packQuat(curQ, loC, hiC);
+
+            InstancePose pPrev{};
+            pPrev.slot = 10u + i;
+            pPrev.signature = 0x50000ull + i;
+            pPrev.scale = 1.0f;
+            pPrev.pos[0] = static_cast<float>(localP[0]);
+            pPrev.pos[1] = static_cast<float>(localP[1]);
+            pPrev.pos[2] = static_cast<float>(localP[2]);
+            pPrev.q = unpackInstanceQuat(loP, hiP);
+
+            InstancePose pCur = pPrev;
+            pCur.pos[0] = static_cast<float>(rotP[0]);
+            pCur.pos[1] = static_cast<float>(rotP[1]);
+            pCur.pos[2] = static_cast<float>(rotP[2]);
+            pCur.q = unpackInstanceQuat(loC, hiC);
+
+            prevPoses.push_back(pPrev);
+            curPoses.push_back(pCur);
+        }
+
+        const StationMotionSolution shipSol = solveRotatingStation(prevPoses, curPoses, camNow, camPrev, 3440, 1440);
+        if (shipSol.valid) {
+            std::printf("FAIL: rotating player ship falsely triggered StationMotion (inliers=%u rotDeg=%.4f)\n",
+                shipSol.inlierCount, shipSol.rotationDeg);
+            return 11;
+        }
+    }
+
     std::printf("PASS: station_motion_test\n");
     return 0;
 }

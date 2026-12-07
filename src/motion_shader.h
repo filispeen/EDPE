@@ -169,6 +169,16 @@ bool prevDepthMatchesEx(float2 prevRasterPx, float expectedDepth, int2 maxCoord,
     int2 base = int2(floor(raster));
     float tol = max(1e-6, 0.01 * expectedDepth);
 
+#ifdef EDPE_NO_GATHER
+    int2 c00 = clamp(base, int2(0, 0), maxCoord);
+    int2 c10 = clamp(base + int2(1, 0), int2(0, 0), maxCoord);
+    int2 c01 = clamp(base + int2(0, 1), int2(0, 0), maxCoord);
+    int2 c11 = clamp(base + int2(1, 1), int2(0, 0), maxCoord);
+    float d00 = prevSceneDepth.Load(int3(c00, 0));
+    float d10 = prevSceneDepth.Load(int3(c10, 0));
+    float d01 = prevSceneDepth.Load(int3(c01, 0));
+    float d11 = prevSceneDepth.Load(int3(c11, 0));
+#else
     int2 clampedBase = clamp(base, int2(-1, -1), maxCoord);
     float2 gatherUv = (float2(clampedBase) + 1.0) * rcp(info.yz);
     float4 g = prevSceneDepth.GatherRed(pointSampler, gatherUv);
@@ -176,6 +186,7 @@ bool prevDepthMatchesEx(float2 prevRasterPx, float expectedDepth, int2 maxCoord,
     float d10 = g.z;
     float d01 = g.x;
     float d11 = g.y;
+#endif
     float s00 = (d00 > 0.0 && d00 <= 1.0 && isfinite(d00)) ? d00 : 0.0;
     float s10 = (d10 > 0.0 && d10 <= 1.0 && isfinite(d10)) ? d10 : 0.0;
     float s01 = (d01 > 0.0 && d01 <= 1.0 && isfinite(d01)) ? d01 : 0.0;
@@ -208,6 +219,7 @@ bool prevDepthMatches(float2 prevRasterPx, float expectedDepth, int2 maxCoord, o
     return prevDepthMatchesEx(prevRasterPx, expectedDepth, maxCoord, outBestErr, unusedMaxPrevD);
 }
 
+)" R"(
 #if EDPE_MOTION_HAS_WEAPON
 bool sampleCockpitNeighborMotion(int2 pixCoord, int2 maxCoord, out float2 outMv) {
     outMv = float2(0.0, 0.0);
@@ -481,8 +493,20 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                     if (!shipMatches) {
                         int2 scShip = clamp(int2(floor(shipPrevPx)), 0, maxCoord);
                         float shipTol = max(1e-5, 0.025 * depth);
-                        // Ring 1: 3x3 (-1..1) via 4x GatherRed
+                        // Ring 1: 3x3 (-1..1)
                         {
+#ifdef EDPE_NO_GATHER
+                            [unroll]
+                            for (int ry = -1; ry <= 1; ++ry) {
+                                [unroll]
+                                for (int rx = -1; rx <= 1; ++rx) {
+                                    float pd = prevSceneDepth.Load(int3(clamp(scShip + int2(rx, ry), int2(0, 0), maxCoord), 0));
+                                    if (pd > 0.0 && pd <= 1.0 && isfinite(pd)) {
+                                        shipErr = min(shipErr, abs(pd - depth));
+                                    }
+                                }
+                            }
+#else
                             float2 invDim = float2(1.0 / info.y, 1.0 / info.z);
                             float2 gBase = float2(scShip);
                             float4 g0 = prevSceneDepth.GatherRed(pointSampler, gBase * invDim);
@@ -495,6 +519,7 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                             float4 e3 = (g3 > 0.0) ? ((g3 <= 1.0) ? (isfinite(g3) ? abs(g3 - depth) : 1e30) : 1e30) : 1e30;
                             float4 em = min(min(e0, e1), min(e2, e3));
                             shipErr = min(shipErr, min(min(em.x, em.y), min(em.z, em.w)));
+#endif
                         }
                         // Ring 2: 8 perimeter taps at radius 2
                         if (shipErr > shipTol) {
@@ -550,6 +575,18 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
             if (!staticMatches && !wasOccludedByCloser && z < 1.5) {
                 float staticTol = max(1e-5, 0.0175 * depth);
                 {
+#ifdef EDPE_NO_GATHER
+                    [unroll]
+                    for (int sy = -1; sy <= 1; ++sy) {
+                        [unroll]
+                        for (int sx = -1; sx <= 1; ++sx) {
+                            float pd = prevSceneDepth.Load(int3(clamp(sc + int2(sx, sy), int2(0, 0), maxCoord), 0));
+                            if (pd > 0.0 && pd <= 1.0 && isfinite(pd)) {
+                                staticErr = min(staticErr, abs(pd - depth));
+                            }
+                        }
+                    }
+#else
                     float2 invDim = float2(1.0 / info.y, 1.0 / info.z);
                     float2 gBase = float2(sc);
                     float4 g0 = prevSceneDepth.GatherRed(pointSampler, gBase * invDim);
@@ -562,6 +599,7 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                     float4 e3 = (g3 > 0.0) ? ((g3 <= 1.0) ? (isfinite(g3) ? abs(g3 - depth) : 1e30) : 1e30) : 1e30;
                     float4 em = min(min(e0, e1), min(e2, e3));
                     staticErr = min(staticErr, min(min(em.x, em.y), min(em.z, em.w)));
+#endif
                 }
                 // Inside close cockpit (z < 1.5m), also check +-2px cardinal neighbors to survive
                 // 1-2px cockpit jolt / head-sway at elevator start/stop without leaking world MVs.
@@ -827,12 +865,23 @@ MotionResult reprojectRel(float2 pixelCenter, int2 pixCoord,
             int2 maxCoord = int2(info.y - 1.0, info.z - 1.0);
             float2 prevSamplePx = priorPixel + jitterInfo.zw;
             int2 base = clamp(int2(floor(prevSamplePx - 0.5)), int2(-1, -1), maxCoord);
+#ifdef EDPE_NO_GATHER
+            float r00 = prevSceneDepth.Load(int3(clamp(base, int2(0, 0), maxCoord), 0));
+            float r10 = prevSceneDepth.Load(int3(clamp(base + int2(1, 0), int2(0, 0), maxCoord), 0));
+            float r01 = prevSceneDepth.Load(int3(clamp(base + int2(0, 1), int2(0, 0), maxCoord), 0));
+            float r11 = prevSceneDepth.Load(int3(clamp(base + int2(1, 1), int2(0, 0), maxCoord), 0));
+            float d00 = (r00 > 0.0 && r00 <= 1.0 && isfinite(r00)) ? r00 : 0.0;
+            float d10 = (r10 > 0.0 && r10 <= 1.0 && isfinite(r10)) ? r10 : 0.0;
+            float d01 = (r01 > 0.0 && r01 <= 1.0 && isfinite(r01)) ? r01 : 0.0;
+            float d11 = (r11 > 0.0 && r11 <= 1.0 && isfinite(r11)) ? r11 : 0.0;
+#else
             float2 gatherUv = (float2(base) + 1.0) * rcp(info.yz);
             float4 g = prevSceneDepth.GatherRed(pointSampler, gatherUv);
             float d00 = (g.w > 0.0 && g.w <= 1.0 && isfinite(g.w)) ? g.w : 0.0;
             float d10 = (g.z > 0.0 && g.z <= 1.0 && isfinite(g.z)) ? g.z : 0.0;
             float d01 = (g.x > 0.0 && g.x <= 1.0 && isfinite(g.x)) ? g.x : 0.0;
             float d11 = (g.y > 0.0 && g.y <= 1.0 && isfinite(g.y)) ? g.y : 0.0;
+#endif
             float maxPrevD = max(max(d00, d10), max(d01, d11));
             float mv2 = dot(res.mv, res.mv);
             float skyOcclThresh = max(celestialDepthThresh * 4.0, 2e-6);

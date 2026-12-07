@@ -23,11 +23,11 @@ namespace edpe {
 inline constexpr uint32_t kInstancePoolStrideBytes = 336u;
 inline constexpr uint32_t kMinInstancePoolRecords = 64u;
 inline constexpr uint32_t kMaxInstancePoolRecords = 32768u;
-inline constexpr uint32_t kMinStationClusterInliers = 12u;
-inline constexpr float kMinStationSpatialSpanM = 40.0f;
+inline constexpr uint32_t kMinStationClusterInliers = 16u;
+inline constexpr float kMinStationSpatialSpanM = 180.0f;
 inline constexpr float kMinStationRotDegPerFrame = 0.015f;
 inline constexpr uint32_t kMinStationConsecutiveFrames = 3u;
-inline constexpr float kMaxStationRotDegPerFrame = 4.0f;
+inline constexpr float kMaxStationRotDegPerFrame = 0.5f;
 inline constexpr float kStationMinDepthZ = 8.0f;
 
 struct Quat4 {
@@ -590,6 +590,7 @@ inline StationMotionSolution solveRotatingStation(
     // Verify refined RMS residual across all inliers.
     double sumErrSq = 0.0;
     double meanDist = 0.0;
+    double maxDist = 0.0;
     for (size_t idx : inliers) {
         const MatchedPair& mp = pairs[idx];
         const InstancePose& cur = curPoses[mp.curIdx];
@@ -602,6 +603,7 @@ inline StationMotionSolution solveRotatingStation(
         const double ez = pz - prev.pos[2];
         sumErrSq += ex * ex + ey * ey + ez * ez;
         meanDist += mp.distToCam;
+        if (mp.distToCam > maxDist) maxDist = mp.distToCam;
     }
     const double rmsErr = std::sqrt(sumErrSq * invN);
     meanDist *= invN;
@@ -612,6 +614,22 @@ inline StationMotionSolution solveRotatingStation(
     CelestialRecord record{};
     if (!buildStationMotionRecord(refR, refT, bMin, bMax, camNow, camPrev, width, height, &record)) {
         return sol;
+    }
+
+    // Reject near-camera rigid clusters that co-rotate with the player's own camera
+    // (e.g. exterior hull/attachments on a large player ship during pitch/roll/yaw).
+    if (maxDist < 220.0) {
+        const double viewTrace = static_cast<double>(record.relRow0[0]) +
+                                 static_cast<double>(record.relRow1[1]) +
+                                 static_cast<double>(record.relRow2[2]);
+        const double viewRotDeg = std::acos(std::clamp((viewTrace - 1.0) * 0.5, -1.0, 1.0)) * 57.29577951308232;
+        const double viewTransM = std::sqrt(
+            static_cast<double>(record.relRow0[3]) * record.relRow0[3] +
+            static_cast<double>(record.relRow1[3]) * record.relRow1[3] +
+            static_cast<double>(record.relRow2[3]) * record.relRow2[3]);
+        if (viewRotDeg < 0.02 && viewTransM < 0.25) {
+            return sol;
+        }
     }
 
     sol.valid = true;

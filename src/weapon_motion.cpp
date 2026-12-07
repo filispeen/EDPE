@@ -738,8 +738,10 @@ void WeaponMotionTracker::observeShipSeedBuffers(ID3D11DeviceContext* context,
         if (!std::isfinite(e.pos[0]) || !std::isfinite(e.pos[1]) || !std::isfinite(e.pos[2])) {
             continue;
         }
-        const float rad = (std::isfinite(e.dynRadius) && e.dynRadius > 0.5f && e.dynRadius < 500.0f)
-            ? e.dynRadius : 15.0f;
+        if (!std::isfinite(e.dynRadius) || e.dynRadius >= 125.0f) {
+            continue;
+        }
+        const float rad = (e.dynRadius > 0.5f) ? e.dynRadius : 15.0f;
         recordTrackedShipSphereLocked(e.pos, rad);
     }
 }
@@ -781,7 +783,7 @@ bool WeaponMotionTracker::isTrackedShipAttachmentDraw(ID3D11DeviceContext* conte
         const uint32_t t33Idx = vb0T33Indices_[startInstance + k];
         if (t33Idx >= t33Snapshot_.size()) return false;
         const ShipPoolEntry& e = t33Snapshot_[t33Idx];
-        if (!std::isfinite(e.dynRadius) || e.dynRadius <= 0.05f || e.dynRadius >= 500.0f ||
+        if (!std::isfinite(e.dynRadius) || e.dynRadius <= 0.05f || e.dynRadius >= 125.0f ||
             !std::isfinite(e.pos[0]) || !std::isfinite(e.pos[1]) || !std::isfinite(e.pos[2])) {
             return false;
         }

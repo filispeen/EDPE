@@ -38,9 +38,9 @@ ALLOWED_O3_FILES = {
 # (relative_path, symbol_name, entry_point, profile, extra_defines)
 VKD3D_TARGETS: list[tuple[str, str, str, str, list[str]]] = [
     ("src/motion_shader.h", "kMotionShader", "cs", "cs_5_0",
-     ["EDPE_MOTION_HAS_WEAPON=0", "EDPE_MOTION_HAS_CELESTIAL=0", "EDPE_MOTION_GPU_CAMERAS=0"]),
+     ["EDPE_MOTION_HAS_WEAPON=0", "EDPE_MOTION_HAS_CELESTIAL=0", "EDPE_MOTION_GPU_CAMERAS=0", "EDPE_NO_GATHER=1"]),
     ("src/motion_shader.h", "kMotionShader", "cs", "cs_5_0",
-     ["EDPE_MOTION_HAS_WEAPON=1", "EDPE_MOTION_HAS_CELESTIAL=1", "EDPE_MOTION_GPU_CAMERAS=0"]),
+     ["EDPE_MOTION_HAS_WEAPON=1", "EDPE_MOTION_HAS_CELESTIAL=1", "EDPE_MOTION_GPU_CAMERAS=0", "EDPE_NO_GATHER=1"]),
     ("src/motion_shader.h", "kMotionShader", "cs_cockpit_tiles", "cs_5_0",
      ["EDPE_COCKPIT_TILE_PASS=1", "EDPE_NO_LDS=1"]),
     ("src/residual_flow_shader.h", "kRFlowPyr0Shader", "cs_rflow_pyr0", "cs_5_0", []),
