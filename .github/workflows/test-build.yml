@@ -329,6 +329,7 @@ jobs:
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_CHANNEL_ID: ${{ env['tbuild-ch-id'] || vars['tbuild-ch-id'] || vars.TBUILD_CH_ID || secrets['tbuild-ch-id'] || secrets.TBUILD_CH_ID }}
+          NOTIFY_ROLE_ID: ${{ env['notify-test-role'] || vars['notify-test-role'] || vars.NOTIFY_TEST_ROLE || secrets['notify-test-role'] || secrets.NOTIFY_TEST_ROLE }}
           EDPE_VERSION: ${{ steps.build_info.outputs.edpe_version }}
           BASE_TAG: ${{ steps.build_info.outputs.base_tag }}
           PREV_SHA: ${{ steps.release.outputs.prev_sha }}
@@ -418,7 +419,7 @@ jobs:
           }
           $fields += @{ name = "SHA-256"; value = "``$($env:ARCHIVE_SHA256)``"; inline = $false }
 
-          $payload = @{
+          $payloadObj = @{
             embeds = @(
               @{
                 title = "EDPE $($env:EDPE_VERSION) (Test Build)"
@@ -429,7 +430,18 @@ jobs:
                 footer = @{ text = "EDPE Isolated Test Build" }
               }
             )
-          } | ConvertTo-Json -Depth 6
+          }
+          $roleId = "$($env:NOTIFY_ROLE_ID)".Trim()
+          if ($roleId) {
+            $cleanRoleId = ($roleId -replace '[^\d]', '')
+            if ($cleanRoleId) {
+              $payloadObj.content = "<@&$cleanRoleId>"
+              $payloadObj.allowed_mentions = @{ roles = @($cleanRoleId) }
+            } else {
+              $payloadObj.content = $roleId
+            }
+          }
+          $payload = $payloadObj | ConvertTo-Json -Depth 6
 
           $headers = @{
             "Authorization" = "Bot $($env:DISCORD_BOT_TOKEN)"
