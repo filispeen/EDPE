@@ -301,10 +301,15 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Failed to create rolling release '$tag'." }
           }
 
+          $prevSha = ""
           $existingAssets = gh release view $tag --repo "${{ github.repository }}" --json assets --jq ".assets[].name"
+          $prefixPattern = '^EDPE-' + [regex]::Escape($env:ASSET_PREFIX) + '-([0-9a-fA-F]{7,40})\.zip$'
           foreach ($asset in $existingAssets) {
             $assetName = "$asset".Trim()
             if ($assetName -and $assetName -like "EDPE-$($env:ASSET_PREFIX)-*" -and $assetName -ne $env:ARCHIVE_NAME) {
+              if (-not $prevSha -and $assetName -match $prefixPattern) {
+                $prevSha = $matches[1]
+              }
               Write-Host "Removing previous asset for $($env:ASSET_PREFIX): $assetName"
               gh release delete-asset $tag $assetName --repo "${{ github.repository }}" --yes
             }
@@ -317,6 +322,130 @@ jobs:
           $assetUrl = "${{ github.server_url }}/${{ github.repository }}/releases/download/$tag/$($env:ARCHIVE_NAME)"
           "url=$releaseUrl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "asset_url=$assetUrl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prev_sha=$prevSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Notify Discord (Test Build)
+        shell: pwsh
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_CHANNEL_ID: ${{ env['tbuild-ch-id'] || vars['tbuild-ch-id'] || vars.TBUILD_CH_ID || secrets['tbuild-ch-id'] || secrets.TBUILD_CH_ID }}
+          EDPE_VERSION: ${{ steps.build_info.outputs.edpe_version }}
+          BASE_TAG: ${{ steps.build_info.outputs.base_tag }}
+          PREV_SHA: ${{ steps.release.outputs.prev_sha }}
+          BRANCH_NAME: ${{ steps.build_info.outputs.branch_name }}
+          PRIMARY_ISSUE: ${{ steps.build_info.outputs.primary_issue }}
+          ARCHIVE_NAME: ${{ steps.package.outputs.archive_name }}
+          ARCHIVE_SHA256: ${{ steps.package.outputs.sha256 }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
+          ASSET_URL: ${{ steps.release.outputs.asset_url }}
+          ARTIFACT_URL: ${{ steps.upload_artifact.outputs.artifact-url }}
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          if (-not $env:DISCORD_BOT_TOKEN -or -not $env:DISCORD_CHANNEL_ID) {
+            Write-Host "DISCORD_BOT_TOKEN or tbuild-ch-id not set; skipping Discord post."
+            return
+          }
+
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+          $commitBase = ""
+          if ($env:PREV_SHA) {
+            git rev-parse --verify "$($env:PREV_SHA)^{commit}" 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              git merge-base --is-ancestor $env:PREV_SHA HEAD 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                $commitBase = $env:PREV_SHA
+              }
+            }
+          }
+          if (-not $commitBase -and $env:BASE_TAG -and $env:BASE_TAG -ne "v0.0.0") {
+            git rev-parse --verify "$($env:BASE_TAG)^{commit}" 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              $commitBase = $env:BASE_TAG
+            }
+          }
+
+          $rawCommits = @()
+          if ($commitBase) {
+            $rawCommits = @(git log "$commitBase..HEAD" --no-merges --pretty=format:"%h%x09%s" 2>$null | Where-Object { $_.Trim() -ne "" })
+            if ($rawCommits.Count -eq 0) {
+              $rawCommits = @(git log "$commitBase..HEAD" --pretty=format:"%h%x09%s" 2>$null | Where-Object { $_.Trim() -ne "" })
+            }
+          }
+          if ($rawCommits.Count -eq 0) {
+            $rawCommits = @(git log -1 --pretty=format:"%h%x09%s" 2>$null | Where-Object { $_.Trim() -ne "" })
+          }
+
+          $formatCommit = {
+            param([string]$line)
+            $parts = $line -split "`t", 2
+            $sha = $parts[0].Trim()
+            $msg = if ($parts.Count -gt 1) { $parts[1].Trim() } else { "" }
+            $url = "$($env:SERVER_URL)/$($env:REPO)/commit/$sha"
+            "**[[$sha](<$url>)]:** $msg"
+          }
+
+          $commitLines = @()
+          if ($rawCommits.Count -le 5) {
+            foreach ($c in $rawCommits) {
+              $commitLines += (& $formatCommit $c)
+            }
+          } else {
+            for ($i = 0; $i -lt 4; $i++) {
+              $commitLines += (& $formatCommit $rawCommits[$i])
+            }
+            $commitLines += ". . ."
+            $commitLines += (& $formatCommit $rawCommits[$rawCommits.Count - 1])
+          }
+
+          $description = ($commitLines -join "`n")
+          if ($description.Length -gt 3500) {
+            $description = $description.Substring(0, 3500) + "`n..."
+          }
+
+          $artifactUrl = if ($env:ARTIFACT_URL) { $env:ARTIFACT_URL } else { "$($env:SERVER_URL)/$($env:REPO)/actions/runs/$($env:RUN_ID)" }
+          $downloadValue = "[Direct Download]($($env:ASSET_URL)) | [Artifact]($artifactUrl)"
+
+          $fields = @(
+            @{ name = "Archive"; value = "``$($env:ARCHIVE_NAME)``"; inline = $true }
+            @{ name = "Download"; value = $downloadValue; inline = $true }
+          )
+          if ($env:PRIMARY_ISSUE) {
+            $issueUrl = "$($env:SERVER_URL)/$($env:REPO)/issues/$($env:PRIMARY_ISSUE)"
+            $fields += @{ name = "Issue"; value = "[#$($env:PRIMARY_ISSUE)]($issueUrl)"; inline = $true }
+          }
+          $fields += @{ name = "SHA-256"; value = "``$($env:ARCHIVE_SHA256)``"; inline = $false }
+
+          $payload = @{
+            embeds = @(
+              @{
+                title = "EDPE $($env:EDPE_VERSION) (Test Build)"
+                url = $env:RELEASE_URL
+                description = $description
+                color = 0x3498DB
+                fields = $fields
+                footer = @{ text = "EDPE Isolated Test Build" }
+              }
+            )
+          } | ConvertTo-Json -Depth 6
+
+          $headers = @{
+            "Authorization" = "Bot $($env:DISCORD_BOT_TOKEN)"
+            "User-Agent"    = "EDPE-TestBuild-Notifier/1.0"
+          }
+
+          try {
+            Invoke-RestMethod -Method Post `
+              -Uri "https://discord.com/api/v10/channels/$($env:DISCORD_CHANNEL_ID)/messages" `
+              -Headers $headers `
+              -ContentType "application/json; charset=utf-8" `
+              -Body ([System.Text.Encoding]::UTF8.GetBytes($payload)) | Out-Null
+            Write-Host "Posted test build announcement to Discord channel $($env:DISCORD_CHANNEL_ID)."
+          } catch {
+            Write-Warning "Failed to notify Discord: $_"
+          }
 
       - name: Notify Linked Issue (Final Result)
         if: ${{ always() && steps.issue_start.outputs.comment_ids != '' }}
