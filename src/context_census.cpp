@@ -7242,6 +7242,9 @@ static std::atomic<unsigned long long> s_weapon_motion_frame_atomic{~0ull};
 static bool s_weapon_motion_on_foot = false;
 static std::atomic<bool> s_weapon_motion_on_foot_atomic{false};
 static bool s_weapon_motion_logged_active = false;
+static float s_last_viewmodel_depth_b = 0.0f;
+static float s_frame_weapon_near_m = edpe::kDefaultWorldNearM;
+static float s_last_viewmodel_near_scale = 1.0f;
 static std::atomic<bool> s_scene_depth_bound{false};
 static std::atomic<ID3D11Texture2D*> s_scene_depth_raw{nullptr};
 static std::atomic<ID3D11DepthStencilView*> s_scene_depth_dsv_raw{nullptr};
@@ -7266,9 +7269,14 @@ static void beginWeaponMotionFrameIfNeeded(ID3D11DeviceContext* context, unsigne
             h = dd.Height;
         }
         const float nearM = (s_camera_now.depthB > 0.0f) ? s_camera_now.depthB : edpe::kDefaultWorldNearM;
+        const bool onFoot = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
+        const float weaponNearM = onFoot
+            ? ((s_last_viewmodel_depth_b > nearM + 1e-3f) ? s_last_viewmodel_depth_b : edpe::kDefaultWeaponNearM)
+            : nearM;
+        s_frame_weapon_near_m = weaponNearM;
         s_weapon_motion.setCurrentFrame(cur);
-        s_weapon_motion.beginFrame(context, w, h, nearM, nearM);
-        s_weapon_motion_on_foot = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
+        s_weapon_motion.beginFrame(context, w, h, nearM, weaponNearM);
+        s_weapon_motion_on_foot = onFoot;
         s_weapon_motion_on_foot_atomic.store(s_weapon_motion_on_foot, std::memory_order_release);
         s_weapon_motion_frame = cur;
         s_weapon_motion_frame_atomic.store(cur, std::memory_order_release);
@@ -9997,6 +10005,17 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 ++s_ustat.parseFail;
             }
 
+            if (is_subpass_camera && edpe::cobra_camera::MapFocusPoller::isOnFootActive()) {
+                const float worldNearRef =
+                    (s_has_staged_camera && s_staged_camera_frame == cur_frame && s_staged_camera.depthB > 0.0f)
+                        ? s_staged_camera.depthB
+                        : ((s_camera_now.depthB > 0.0f) ? s_camera_now.depthB : edpe::kDefaultWorldNearM);
+                if (parsed_camera.depthB >= 0.04f && parsed_camera.depthB <= 0.15f &&
+                    parsed_camera.depthB > worldNearRef + 1e-3f) {
+                    s_last_viewmodel_depth_b = parsed_camera.depthB;
+                }
+            }
+
             const bool jitter_candidate = is_main_camera;
 
             // Phase 5: Projection jitter injection into words 1080..1095
@@ -11606,6 +11625,8 @@ static unsigned long long s_last_fg_motion_frame = ~0ull;
 static bool s_last_fg_pause_menu = false;
 static int s_last_fg_composite_path = 0;
 static bool s_last_fg_has_hud_draws = false;
+static bool s_last_fg_motion_dilated = false;
+static std::atomic<bool> s_fg_dilate_mvec{true};
 
 static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_debounced_offscreen_color;
 static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_pending_offscreen_color;
@@ -12371,6 +12392,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_last_fg_hudless_texture.Reset();
         s_last_fg_motion_tex.Reset();
         s_last_fg_motion_srv.Reset();
+        s_last_fg_motion_dilated = false;
+        s_last_viewmodel_depth_b = 0.0f;
+        s_frame_weapon_near_m = edpe::kDefaultWorldNearM;
+        s_last_viewmodel_near_scale = 1.0f;
         s_last_fg_depth_tex.Reset();
         s_last_fg_depth_srv.Reset();
         s_last_fg_color_srv.Reset();
@@ -12719,6 +12744,15 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                              s_jitter_debug_view.load(std::memory_order_relaxed) ||
                              want_motion_class_debug ||
                              edpe::FgRuntime::instance().isMotionNeeded();
+    const auto& fgRt = edpe::FgRuntime::instance();
+    const bool wantFgDilate =
+        s_fg_dilate_mvec.load(std::memory_order_relaxed) &&
+        fgRt.isMotionNeeded() &&
+        fgRt.configuredBackend() == edpe::FrameGenerationBackend::NvidiaDlssG &&
+        !fgRt.isInitFailed() &&
+        !s_zero_motion_vectors.load(std::memory_order_relaxed);
+    ID3D11UnorderedAccessView* fgDilateOutUav = nullptr;
+    ID3D11Texture2D* fgDilateOutTex = nullptr;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> motionTexture;
     ID3D11ShaderResourceView* activeMotionSrv = nullptr;
     ID3D11ShaderResourceView* prevDepthSrv = nullptr;
@@ -12765,6 +12799,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::MotionPass);
             if (s_zero_motion_vectors.load(std::memory_order_relaxed)) {
                 motion_pass->clear(context);
+                s_last_viewmodel_near_scale = 1.0f;
                 s_last_emissive_reactive_active.store(false, std::memory_order_relaxed);
                 s_last_celestial_count.store(0u, std::memory_order_relaxed);
             } else {
@@ -12885,18 +12920,40 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     (activeBackend == edpe::UpscalerBackend::Taa ||
                      (activeBackend == edpe::UpscalerBackend::AmdFsr && !upscaler.isFsr4Running()) ||
                      activeBackend == edpe::UpscalerBackend::DittoSr);
+                const bool strictOnFoot = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
+                const float worldNearM = (s_camera_now.depthB > 0.0f) ? s_camera_now.depthB : edpe::kDefaultWorldNearM;
+                float vmNearScale = 1.0f;
+                if (strictOnFoot) {
+                    const float weaponNearM =
+                        (s_weapon_motion_frame == rendered && s_weapon_motion.capturedDrawCount() > 0u)
+                            ? s_frame_weapon_near_m
+                            : ((s_last_viewmodel_depth_b > worldNearM + 1e-3f)
+                                   ? s_last_viewmodel_depth_b
+                                   : edpe::kDefaultWeaponNearM);
+                    if (weaponNearM > worldNearM + 1e-3f) {
+                        vmNearScale = std::clamp(worldNearM / weaponNearM, 0.05f, 1.0f);
+                    }
+                }
+                s_last_viewmodel_near_scale = vmNearScale;
                 edpe::MotionPassExternalOutputs extMotionOut{};
                 const edpe::MotionPassExternalOutputs* extMotionPtr = nullptr;
                 {
                     Microsoft::WRL::ComPtr<ID3D11DeviceContext4> ctx4;
                     if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&ctx4))) && ctx4) {
-                        bool gotExt = upscaler.acquireSharedMotionDepthSlot(
+                        const bool extFromUpscaler = upscaler.acquireSharedMotionDepthSlot(
                             ctx4.Get(), depthDesc.Width, depthDesc.Height, &extMotionOut);
-                        if (!gotExt && edpe::FgRuntime::instance().isMotionNeeded()) {
-                            gotExt = edpe::FgRuntime::instance().acquireSharedMotionDepthSlot(
+                        const bool extFromFg =
+                            !extFromUpscaler && fgRt.isMotionNeeded() &&
+                            edpe::FgRuntime::instance().acquireSharedMotionDepthSlot(
                                 ctx4.Get(), depthDesc.Width, depthDesc.Height, &extMotionOut);
-                        }
-                        if (gotExt) {
+                        if (extFromUpscaler || extFromFg) {
+                            if (wantFgDilate && extFromFg && extMotionOut.motionUav && extMotionOut.motionTex) {
+                                fgDilateOutUav = extMotionOut.motionUav;
+                                fgDilateOutTex = extMotionOut.motionTex;
+                                extMotionOut.motionTex = nullptr;
+                                extMotionOut.motionUav = nullptr;
+                                extMotionOut.motionSrv = nullptr;
+                            }
                             if (willRunResidualFlow) {
                                 extMotionOut.motionTex = nullptr;
                                 extMotionOut.motionUav = nullptr;
@@ -12931,7 +12988,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     /*holoMask=*/holoMaskSrv,
                     /*keepPrevCanonicalDepth=*/keepPrevCanonical,
                     /*externalOutputs=*/extMotionPtr,
-                    /*conservativeReactive=*/isNvidiaBackend);
+                    /*conservativeReactive=*/isNvidiaBackend,
+                    /*viewmodelNearScale=*/s_last_viewmodel_near_scale);
                 if (s_celestial_motion.isInitialized()) {
                     s_celestial_motion.beginFrame();
                 }
@@ -13056,8 +13114,22 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 
     s_last_temporal_inputs = inputs;
     s_last_temporal_inputs_frame = rendered;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> fgMotionTex = motionTexture;
+    bool fgMotionDilated = false;
+    if (wantFgDilate && motion_pass && useCanonicalDepth && activeDepthSrv && activeMotionView) {
+        edpe::ScopedRenderDocEvent rdocDilate(context, L"EDPE: FgDilateMvec");
+        if (motion_pass->dilateMotionForFg(
+                activeDepthSrv.Get(), activeMotionView.Get(),
+                depthDesc.Width, depthDesc.Height,
+                fgDilateOutUav, /*preserveContextState=*/false)) {
+            fgMotionTex = fgDilateOutTex ? fgDilateOutTex : motion_pass->fgDilatedMotionTexture();
+            fgMotionDilated = (fgMotionTex != nullptr);
+        }
+    }
+
     s_last_fg_reset = eval_reset || origin_reanchor || s_last_committed_teleport_hold || s_last_committed_camera_fallback;
-    s_last_fg_motion_tex = motionTexture;
+    s_last_fg_motion_tex = fgMotionTex;
+    s_last_fg_motion_dilated = fgMotionDilated;
     s_last_fg_motion_frame = rendered;
     s_last_fg_pause_menu = isPauseOrModalMenuActive(rendered) || is_loading_hologram_frame;
     s_last_fg_composite_path = 0;
@@ -15818,6 +15890,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             cfg.frameGenDynamicMfg,
             cfg.frameGenDynamicTargetFps,
             cfg.frameGenReflexBoost);
+        s_fg_dilate_mvec.store(cfg.frameGenDilateMvec, std::memory_order_relaxed);
         edpe::FrameLimiter::instance().configure(cfg.gameFpsLimit);
         auto& dancer = edpe::LoadingMeshReplacer::instance();
         dancer.setEnabled(cfg.loadingScreenDancer);
@@ -16996,6 +17069,10 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_last_fg_hudless_texture.Reset();
         s_last_fg_motion_tex.Reset();
         s_last_fg_motion_srv.Reset();
+        s_last_fg_motion_dilated = false;
+        s_last_viewmodel_depth_b = 0.0f;
+        s_frame_weapon_near_m = edpe::kDefaultWorldNearM;
+        s_last_viewmodel_near_scale = 1.0f;
         s_last_fg_depth_tex.Reset();
         s_last_fg_depth_srv.Reset();
         s_last_fg_color_srv.Reset();
@@ -18047,6 +18124,8 @@ bool ContextCensusGetFgSnapshot(edpe::FgSceneSnapshot* outSnapshot) {
     outSnapshot->isPauseOrMenu = s_last_fg_pause_menu;
     outSnapshot->cameraNow = s_last_temporal_inputs.cameraNow;
     outSnapshot->cameraPrevious = s_last_temporal_inputs.cameraPrevious;
+    outSnapshot->motionVectorsDilated = s_last_fg_motion_dilated;
+    outSnapshot->viewmodelNearScale = s_last_viewmodel_near_scale;
     return true;
 }
 

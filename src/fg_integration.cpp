@@ -14,6 +14,7 @@
 #include "shader_cache.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -215,9 +216,13 @@ bool FgRuntime::fgDebugView() const {
 }
 
 void FgRuntime::updateMotionNeededLocked() {
+    const bool failed = (configuredBackend_ != FrameGenerationBackend::Off &&
+                         configuredBackend_ == failedBackend_);
+    configuredBackendAtomic_.store(configuredBackend_, std::memory_order_relaxed);
+    initFailedAtomic_.store(failed, std::memory_order_relaxed);
     const bool needed =
         configuredBackend_ != FrameGenerationBackend::Off &&
-        configuredBackend_ != failedBackend_ &&
+        !failed &&
         !D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc();
     motionNeeded_.store(needed, std::memory_order_relaxed);
 }
@@ -636,6 +641,9 @@ void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
     lastValidRenderW_ = 0;
     lastValidRenderH_ = 0;
     missedSnapLogCount_ = 0;
+    hasLoggedDlssgInputs_ = false;
+    lastLoggedDlssgDilated_ = false;
+    lastLoggedViewmodelNearScale_ = 1.0f;
 
     telemetry_.active = false;
     telemetry_.inGameVsyncActive = false;
@@ -1133,8 +1141,24 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         in.motionScaleY = snap.motionScaleY;
         in.cameraNow = snap.cameraNow;
         in.cameraPrevious = snap.cameraPrevious;
+        in.motionVectorsDilated = snap.motionVectorsDilated;
         in.isPauseOrMenu = !(in.depth != nullptr && in.motionVectors != nullptr);
         evalCtx.enabled = true;
+        if (manager_.selectedBackend() == FrameGenerationBackend::NvidiaDlssG) {
+            if (!hasLoggedDlssgInputs_ ||
+                snap.motionVectorsDilated != lastLoggedDlssgDilated_ ||
+                std::fabs(snap.viewmodelNearScale - lastLoggedViewmodelNearScale_) > 1e-3f) {
+                hasLoggedDlssgInputs_ = true;
+                lastLoggedDlssgDilated_ = snap.motionVectorsDilated;
+                lastLoggedViewmodelNearScale_ = snap.viewmodelNearScale;
+                wchar_t dlssgMsg[160]{};
+                std::swprintf(dlssgMsg, 160,
+                              L"EDPE FgRuntime: DLSS-G inputs dilated=%d viewmodelNearScale=%.4f",
+                              snap.motionVectorsDilated ? 1 : 0,
+                              snap.viewmodelNearScale);
+                EdpeLog(dlssgMsg);
+            }
+        }
     } else {
         in.cameraNow.worldFromView[0] = 1.0f;
         in.cameraNow.worldFromView[5] = 1.0f;

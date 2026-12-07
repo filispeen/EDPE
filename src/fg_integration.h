@@ -42,6 +42,8 @@ struct FgSceneSnapshot {
     bool isPauseOrMenu = false;
     CameraProjection cameraNow{};
     CameraProjection cameraPrevious{};
+    bool motionVectorsDilated = false;
+    float viewmodelNearScale = 1.0f;
 };
 
 struct FgRuntimeTelemetry {
@@ -86,6 +88,12 @@ public:
 
     // True when ContextCensus must generate depth + camera motion vectors even if SR is Bypass.
     bool isMotionNeeded() const;
+    FrameGenerationBackend configuredBackend() const noexcept {
+        return configuredBackendAtomic_.load(std::memory_order_relaxed);
+    }
+    bool isInitFailed() const noexcept {
+        return initFailedAtomic_.load(std::memory_order_relaxed);
+    }
 
     // Called from observedPresent after UiOnPresent(). If *outPresentedViaProxy is true,
     // observedPresent must skip original(gameSwapChain->Present) for this frame.
@@ -210,6 +218,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> depthExtractCs_;
 
     std::atomic<bool> motionNeeded_{false};
+    std::atomic<FrameGenerationBackend> configuredBackendAtomic_{FrameGenerationBackend::Off};
+    std::atomic<bool> initFailedAtomic_{false};
     std::atomic<bool> fastOffReady_{true};
     std::atomic<bool> nvidiaFgActive_{false};
     std::atomic<bool> reflexLimiterActive_{false};
@@ -221,6 +231,9 @@ private:
     uint64_t missedSnapLogCount_ = 0;
     double lastCopyMs_ = 0.0;
     double lastPrepareMs_ = 0.0;
+    bool hasLoggedDlssgInputs_ = false;
+    bool lastLoggedDlssgDilated_ = false;
+    float lastLoggedViewmodelNearScale_ = 1.0f;
     bool capabilitiesProbed_ = false;
     bool uiPackPassInitialized_ = false;
     bool amdDllAvailable_ = false;

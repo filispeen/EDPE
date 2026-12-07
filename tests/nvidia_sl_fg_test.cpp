@@ -79,6 +79,11 @@ int runUnitChecks() {
     REQUIRE(backend.backendType() == edpe::FrameGenerationBackend::NvidiaDlssG);
     uint32_t genCount = 99;
     edpe::FrameGenerationInputs dummy{};
+    REQUIRE(!dummy.motionVectorsDilated);
+    REQUIRE(!edpe::shouldMarkSlMotionVectorsDilated(dummy));
+    dummy.motionVectorsDilated = true;
+    REQUIRE(edpe::shouldMarkSlMotionVectorsDilated(dummy));
+    dummy.motionVectorsDilated = false;
     REQUIRE(!backend.evaluate(nullptr, dummy, true, 1, &genCount));
     REQUIRE(genCount == 0);
 

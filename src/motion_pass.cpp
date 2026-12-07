@@ -116,7 +116,7 @@ bool MotionPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) 
     if (FAILED(device->CreateSamplerState(&sampDesc, &point_sampler_))) return false;
 
     D3D11_BUFFER_DESC desc{};
-    desc.ByteWidth = 36 * sizeof(float);
+    desc.ByteWidth = 40 * sizeof(float);
     desc.Usage = D3D11_USAGE_DYNAMIC;
     desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -175,6 +175,17 @@ bool MotionPass::ensureCockpitTileShader() {
     return compileMotionComputeShader(device_.Get(), macrosTile, "cs_cockpit_tiles", L"cs_cockpit_tiles", cockpit_tile_cs_);
 }
 
+bool MotionPass::ensureFgDilateShader() {
+    if (fg_dilate_cs_) return true;
+    if (fg_dilate_attempted_ || !device_) return false;
+    fg_dilate_attempted_ = true;
+    const D3D_SHADER_MACRO macrosDilate[] = {
+        {"EDPE_FG_DILATE_PASS", "1"},
+        {nullptr, nullptr},
+    };
+    return compileMotionComputeShader(device_.Get(), macrosDilate, "cs_fg_dilate_mvec", L"cs_fg_dilate_mvec", fg_dilate_cs_);
+}
+
 bool MotionPass::ensureCockpitTileTexture(UINT width, UINT height) {
     if (!device_ || !width || !height) return false;
     const UINT tileW = (width + 15u) / 16u;
@@ -214,6 +225,48 @@ bool MotionPass::ensureCockpitTileTexture(UINT width, UINT height) {
     cockpit_tile_w_ = tileW;
     cockpit_tile_h_ = tileH;
     SetD3D11DebugName(cockpit_tile_tex_.Get(), "EDPE_CockpitMotionTiles");
+    return true;
+}
+
+bool MotionPass::ensureFgDilatedOutput(UINT width, UINT height) {
+    if (!device_ || !width || !height) return false;
+    if (fg_dilated_tex_ && fg_dilated_uav_ && fg_dilated_srv_ &&
+        fg_dilated_w_ == width && fg_dilated_h_ == height) {
+        return true;
+    }
+
+    fg_dilated_tex_.Reset();
+    fg_dilated_uav_.Reset();
+    fg_dilated_srv_.Reset();
+    fg_dilated_w_ = 0;
+    fg_dilated_h_ = 0;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = width;
+    td.Height = height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R16G16_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.SampleDesc.Quality = 0;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+    if (FAILED(device_->CreateTexture2D(&td, nullptr, &tex)) ||
+        FAILED(device_->CreateUnorderedAccessView(tex.Get(), nullptr, &uav)) ||
+        FAILED(device_->CreateShaderResourceView(tex.Get(), nullptr, &srv))) {
+        return false;
+    }
+
+    fg_dilated_tex_ = tex;
+    fg_dilated_uav_ = uav;
+    fg_dilated_srv_ = srv;
+    fg_dilated_w_ = width;
+    fg_dilated_h_ = height;
+    SetD3D11DebugName(fg_dilated_tex_.Get(), "EDPE_FgDilatedMotion");
     return true;
 }
 
@@ -269,6 +322,12 @@ bool MotionPass::ensureOutputs(UINT width, UINT height, bool needClassOutput, bo
         reactive_output_texture_.Reset();
         reactive_output_uav_.Reset();
         reactive_output_srv_.Reset();
+
+        fg_dilated_tex_.Reset();
+        fg_dilated_uav_.Reset();
+        fg_dilated_srv_.Reset();
+        fg_dilated_w_ = 0;
+        fg_dilated_h_ = 0;
 
         active_output_tex_ = nullptr;
         active_output_srv_ = nullptr;
@@ -385,7 +444,8 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
     ID3D11ShaderResourceView* holoMask,
     bool keepPrevCanonicalDepth,
     const MotionPassExternalOutputs* externalOutputs,
-    bool conservativeReactive) {
+    bool conservativeReactive,
+    float viewmodelNearScale) {
     active_output_tex_ = nullptr;
     active_output_srv_ = nullptr;
     active_depth_tex_ = nullptr;
@@ -426,7 +486,7 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
         : (static_cast<double>(now.worldFromView[7]) - static_cast<double>(previous.worldFromView[7]));
     const double dz = zeroTranslation ? 0.0
         : (static_cast<double>(now.worldFromView[11]) - static_cast<double>(previous.worldFromView[11]));
-    float values[36]{};
+    float values[40]{};
     for (unsigned r = 0; r < 3; ++r) {
         const double p0 = static_cast<double>(previous.worldFromView[0 * 4 + r]);
         const double p1 = static_cast<double>(previous.worldFromView[1 * 4 + r]);
@@ -465,6 +525,10 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
     values[33] = jitterY;
     values[34] = prevJitterX;
     values[35] = prevJitterY;
+    values[36] = std::isfinite(viewmodelNearScale) ? std::clamp(viewmodelNearScale, 0.05f, 1.0f) : 1.0f;
+    values[37] = 0.0f;
+    values[38] = 0.0f;
+    values[39] = 0.0f;
     return renderInternal(depth,
         (prevDepth && !reset) ? prevDepth : nullptr,
         useWeapon ? weaponMotion : nullptr,
@@ -501,7 +565,7 @@ bool MotionPass::renderGpuCameras(ID3D11ShaderResourceView* depth,
         ((prevDepth && !reset) ? 1 : 0) |
         (enableClassOutput ? 4 : 0) |
         (reset ? 8 : 0);
-    float values[36]{};
+    float values[40]{};
     values[29] = static_cast<float>(width);
     values[30] = static_cast<float>(height);
     values[31] = static_cast<float>(modeFlags);
@@ -509,6 +573,7 @@ bool MotionPass::renderGpuCameras(ID3D11ShaderResourceView* depth,
     values[33] = jitterY;
     values[34] = prevJitterX;
     values[35] = prevJitterY;
+    values[36] = 1.0f;
     return renderInternal(depth,
         (prevDepth && !reset) ? prevDepth : nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -522,7 +587,7 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     ID3D11ShaderResourceView* celestialRecords,
     ID3D11ShaderResourceView* emissiveColor,
     ID3D11ShaderResourceView* holoMask,
-    const float (&values)[36], ID3D11Buffer* now, ID3D11Buffer* previous,
+    const float (&values)[40], ID3D11Buffer* now, ID3D11Buffer* previous,
     UINT width, UINT height, bool preserveContextState, bool enableClassOutput, bool enableReactiveOutput,
     bool keepPrevCanonicalDepth,
     const MotionPassExternalOutputs* externalOutputs) {
@@ -578,8 +643,8 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
         has_prev_canonical_depth_ = false;
     }
 
-    float patched[36];
-    for (int i = 0; i < 36; ++i) patched[i] = values[i];
+    float patched[40];
+    for (int i = 0; i < 40; ++i) patched[i] = values[i];
     int flags = static_cast<int>(patched[31] + 0.1f);
 
     // Bind a cached X32_TYPELESS_G8X24_UINT stencil view on the R32G8X24_TYPELESS scene depth
@@ -741,6 +806,131 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     return true;
 }
 
+bool MotionPass::dilateMotionForFg(ID3D11ShaderResourceView* srcDepthSrv,
+                                   ID3D11ShaderResourceView* srcMotionSrv,
+                                   UINT width, UINT height,
+                                   ID3D11UnorderedAccessView* externalOutUav,
+                                   bool preserveContextState) {
+    if (!device_ || !context_ || !srcDepthSrv || !srcMotionSrv || !width || !height) {
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC depthSrvDesc{};
+    srcDepthSrv->GetDesc(&depthSrvDesc);
+    if (depthSrvDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
+        (depthSrvDesc.Format != DXGI_FORMAT_R32_FLOAT &&
+         depthSrvDesc.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS &&
+         depthSrvDesc.Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)) {
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC motionSrvDesc{};
+    srcMotionSrv->GetDesc(&motionSrvDesc);
+    if (motionSrvDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
+        motionSrvDesc.Format != DXGI_FORMAT_R16G16_FLOAT) {
+        return false;
+    }
+
+    auto validateTex2d = [&](ID3D11Resource* res) -> bool {
+        if (!res) return false;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+        if (FAILED(res->QueryInterface(IID_PPV_ARGS(&tex))) || !tex) return false;
+        Microsoft::WRL::ComPtr<ID3D11Device> owner;
+        tex->GetDevice(&owner);
+        if (owner.Get() != device_.Get()) return false;
+        D3D11_TEXTURE2D_DESC td{};
+        tex->GetDesc(&td);
+        return td.Width == width && td.Height == height &&
+               td.MipLevels == 1 && td.ArraySize == 1 && td.SampleDesc.Count == 1;
+    };
+
+    Microsoft::WRL::ComPtr<ID3D11Resource> depthRes;
+    srcDepthSrv->GetResource(&depthRes);
+    Microsoft::WRL::ComPtr<ID3D11Resource> motionRes;
+    srcMotionSrv->GetResource(&motionRes);
+    if (!validateTex2d(depthRes.Get()) || !validateTex2d(motionRes.Get())) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Resource> outRes;
+    if (externalOutUav != nullptr) {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+        externalOutUav->GetDesc(&uavDesc);
+        if (uavDesc.ViewDimension != D3D11_UAV_DIMENSION_TEXTURE2D ||
+            uavDesc.Format != DXGI_FORMAT_R16G16_FLOAT) {
+            return false;
+        }
+        externalOutUav->GetResource(&outRes);
+        if (!validateTex2d(outRes.Get())) {
+            return false;
+        }
+        if (outRes.Get() == depthRes.Get() || outRes.Get() == motionRes.Get()) {
+            return false;
+        }
+    }
+
+    if (!ensureFgDilateShader()) {
+        return false;
+    }
+
+    ID3D11UnorderedAccessView* targetUav = externalOutUav;
+    if (externalOutUav != nullptr) {
+        fg_dilated_tex_.Reset();
+        fg_dilated_uav_.Reset();
+        fg_dilated_srv_.Reset();
+        fg_dilated_w_ = 0;
+        fg_dilated_h_ = 0;
+    } else {
+        if (!ensureFgDilatedOutput(width, height)) {
+            return false;
+        }
+        if (static_cast<ID3D11Resource*>(fg_dilated_tex_.Get()) == depthRes.Get() ||
+            static_cast<ID3D11Resource*>(fg_dilated_tex_.Get()) == motionRes.Get()) {
+            return false;
+        }
+        targetUav = fg_dilated_uav_.Get();
+    }
+
+    float values[40]{};
+    values[29] = static_cast<float>(width);
+    values[30] = static_cast<float>(height);
+    {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
+            return false;
+        }
+        std::memcpy(mapped.pData, values, sizeof(values));
+        context_->Unmap(constants_.Get(), 0);
+    }
+
+    Microsoft::WRL::ComPtr<ID3DDeviceContextState> prior;
+    const bool swappedState = preserveContextState && (state_ != nullptr);
+    if (swappedState) {
+        context_->SwapDeviceContextState(state_.Get(), &prior);
+    }
+
+    ID3D11Buffer* cb = constants_.Get();
+    ID3D11ShaderResourceView* srvs[2] = {srcDepthSrv, srcMotionSrv};
+    context_->CSSetShader(fg_dilate_cs_.Get(), nullptr, 0);
+    context_->CSSetConstantBuffers(0, 1, &cb);
+    context_->CSSetShaderResources(0, 2, srvs);
+    context_->CSSetUnorderedAccessViews(0, 1, &targetUav, nullptr);
+    context_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+
+    ID3D11Buffer* nullCb = nullptr;
+    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
+    ID3D11UnorderedAccessView* nullUav = nullptr;
+    context_->CSSetShader(nullptr, nullptr, 0);
+    context_->CSSetConstantBuffers(0, 1, &nullCb);
+    context_->CSSetShaderResources(0, 2, nullSrvs);
+    context_->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+
+    if (swappedState) {
+        context_->SwapDeviceContextState(prior.Get(), nullptr);
+    }
+    return true;
+}
+
 void MotionPass::clear(ID3D11DeviceContext* context) {
     active_output_tex_ = nullptr;
     active_output_srv_ = nullptr;
@@ -748,8 +938,12 @@ void MotionPass::clear(ID3D11DeviceContext* context) {
     active_depth_srv_ = nullptr;
     depth_slot_valid_[0] = depth_slot_valid_[1] = false;
     has_prev_canonical_depth_ = false;
-    if (!context || !output_uav_) return;
+    if (!context) return;
     const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (fg_dilated_uav_) {
+        context->ClearUnorderedAccessViewFloat(fg_dilated_uav_.Get(), zero);
+    }
+    if (!output_uav_) return;
     context->ClearUnorderedAccessViewFloat(output_uav_.Get(), zero);
     if (class_output_uav_) {
         const UINT resetCls[4] = {

@@ -1074,7 +1074,7 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     consts.motionVectors3D = sl::Boolean::eFalse;
     consts.reset = (inputs.reset || impl_->forceResetNext) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     consts.orthographicProjection = sl::Boolean::eFalse;
-    consts.motionVectorsDilated = sl::Boolean::eFalse;
+    consts.motionVectorsDilated = shouldMarkSlMotionVectorsDilated(inputs) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     consts.motionVectorsJittered = sl::Boolean::eFalse;
 
     if (impl_->sl.slSetConstants(consts, *token, impl_->viewport) != sl::Result::eOk) {

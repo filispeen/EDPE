@@ -7,6 +7,10 @@
 
 namespace edpe {
 
+inline bool shouldMarkSlMotionVectorsDilated(const FrameGenerationInputs& inputs) noexcept {
+    return inputs.motionVectorsDilated;
+}
+
 // Capability & runtime diagnostics snapshot from NVIDIA Streamline (Phase 15).
 struct StreamlineStatusSnapshot {
     bool interposerFound = false;
