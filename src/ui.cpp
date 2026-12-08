@@ -3601,7 +3601,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if ((isDrawer || ui.active_tab == 4)) {
                 auto& rdoc = edpe::RenderDocBridge::instance();
                 rdoc.refresh();
-                const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg dlss-g diagnostics depth separation camerafar hudless lifecycle");
+                const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg dlss-g diagnostics depth separation camerafar hudless lifecycle mvec scale proj fence");
                 const bool showDbgKeysCard = matchesFilter("profiler keybinds shortcuts f5 f7 f9");
                 const bool showRdocCard = (rdoc.isAvailable() || rdoc.isVulkanLayerActive() || cfg.devMode) &&
                     matchesFilter("renderdoc capture annotations vulkan replay");
@@ -3716,6 +3716,33 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 diagChanged = true;
                             }
                             if (toggleSwitch("CameraFar = FLT_MAX (Infinite)##dlssg_diag", &diagOpts.useInfiniteCameraFar, mStyle.useSwitches, mStyle, uiScale)) {
+                                diagChanged = true;
+                            }
+
+                            static const char* const kMvecScaleLabels[] = {
+                                "1/W (Default)", "-1/W (Negated)", "2/W (NDC)", "0 (Zero MVec)"
+                            };
+                            int mvScaleIdx = static_cast<int>(diagOpts.mvecScaleMode);
+                            if (mvScaleIdx < 0 || mvScaleIdx >= IM_ARRAYSIZE(kMvecScaleLabels)) mvScaleIdx = 0;
+                            if (ImGui::Combo("MVec Scale##dlssg_diag", &mvScaleIdx, kMvecScaleLabels, IM_ARRAYSIZE(kMvecScaleLabels))) {
+                                diagOpts.mvecScaleMode = static_cast<edpe::DlssgMvecScaleMode>(mvScaleIdx);
+                                diagChanged = true;
+                            }
+
+                            static const char* const kProjMatLabels[] = {
+                                "Normal (Row-Major)", "Transposed"
+                            };
+                            int projMatIdx = static_cast<int>(diagOpts.projMatrixMode);
+                            if (projMatIdx < 0 || projMatIdx >= IM_ARRAYSIZE(kProjMatLabels)) projMatIdx = 0;
+                            if (ImGui::Combo("Proj Matrices##dlssg_diag", &projMatIdx, kProjMatLabels, IM_ARRAYSIZE(kProjMatLabels))) {
+                                diagOpts.projMatrixMode = static_cast<edpe::DlssgProjMatrixMode>(projMatIdx);
+                                diagChanged = true;
+                            }
+
+                            if (toggleSwitch("Tag Depth Buffer##dlssg_diag", &diagOpts.tagDepth, mStyle.useSwitches, mStyle, uiScale)) {
+                                diagChanged = true;
+                            }
+                            if (toggleSwitch("Immediate Fence Wait (933e2dad)##dlssg_diag", &diagOpts.immediateFenceWait, mStyle.useSwitches, mStyle, uiScale)) {
                                 diagChanged = true;
                             }
 

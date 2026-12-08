@@ -107,6 +107,10 @@ int runUnitChecks() {
     REQUIRE(defaultDiag.tagLifecycle == edpe::DlssgTagLifecycle::ValidUntilPresent);
     REQUIRE(defaultDiag.tagHudless);
     REQUIRE(!defaultDiag.useInfiniteCameraFar);
+    REQUIRE(defaultDiag.mvecScaleMode == edpe::DlssgMvecScaleMode::DefaultInvSize);
+    REQUIRE(defaultDiag.projMatrixMode == edpe::DlssgProjMatrixMode::Normal);
+    REQUIRE(defaultDiag.tagDepth);
+    REQUIRE(!defaultDiag.immediateFenceWait);
     REQUIRE(backend.diagOptions() == defaultDiag);
     REQUIRE(!backend.wasCameraFarAutoReverted());
 
@@ -124,6 +128,12 @@ int runUnitChecks() {
     REQUIRE(std::strcmp(edpe::dlssgCameraMatrixModeToString(edpe::DlssgCameraMatrixMode::IdentityClipToPrev), "IdentityClipToPrev") == 0);
     REQUIRE(std::strcmp(edpe::dlssgTagLifecycleToString(edpe::DlssgTagLifecycle::ValidUntilPresent), "ValidUntilPresent") == 0);
     REQUIRE(std::strcmp(edpe::dlssgTagLifecycleToString(edpe::DlssgTagLifecycle::OnlyValidNow), "OnlyValidNow") == 0);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplier(edpe::DlssgMvecScaleMode::DefaultInvSize) - 1.0f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplier(edpe::DlssgMvecScaleMode::NegatedInvSize) + 1.0f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplier(edpe::DlssgMvecScaleMode::Ndc2xInvSize) - 2.0f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplier(edpe::DlssgMvecScaleMode::Zero)) < 1e-6f);
+    REQUIRE(std::strcmp(edpe::dlssgMvecScaleModeToString(edpe::DlssgMvecScaleMode::Zero), "0") == 0);
+    REQUIRE(std::strcmp(edpe::dlssgProjMatrixModeToString(edpe::DlssgProjMatrixMode::Transposed), "Transposed") == 0);
 
     edpe::FrameGenerationInputs hudInputs{};
     hudInputs.hudlessColor = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x1000));
@@ -135,12 +145,26 @@ int runUnitChecks() {
     hudInputs.hudlessColor = nullptr;
     REQUIRE(!edpe::shouldTagSlHudless(true, hudInputs, defaultDiag));
 
+    edpe::FrameGenerationInputs depthInputs{};
+    depthInputs.depth = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x2000));
+    edpe::DlssgDiagOptions depthOff = defaultDiag;
+    depthOff.tagDepth = false;
+    REQUIRE(edpe::shouldTagSlDepth(true, depthInputs, defaultDiag));
+    REQUIRE(!edpe::shouldTagSlDepth(false, depthInputs, defaultDiag));
+    REQUIRE(!edpe::shouldTagSlDepth(true, depthInputs, depthOff));
+    depthInputs.depth = nullptr;
+    REQUIRE(!edpe::shouldTagSlDepth(true, depthInputs, defaultDiag));
+
     edpe::DlssgDiagOptions customDiag{};
     customDiag.depthSeparationPreset = edpe::DlssgDepthSepPreset::Sep0_05;
     customDiag.cameraMatrixMode = edpe::DlssgCameraMatrixMode::IdentityClipToPrev;
     customDiag.tagLifecycle = edpe::DlssgTagLifecycle::OnlyValidNow;
     customDiag.tagHudless = false;
     customDiag.useInfiniteCameraFar = true;
+    customDiag.mvecScaleMode = edpe::DlssgMvecScaleMode::Zero;
+    customDiag.projMatrixMode = edpe::DlssgProjMatrixMode::Transposed;
+    customDiag.tagDepth = false;
+    customDiag.immediateFenceWait = true;
     backend.setDiagOptions(customDiag);
     REQUIRE(backend.diagOptions() == customDiag);
     backend.setDiagOptions(defaultDiag);

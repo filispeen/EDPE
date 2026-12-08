@@ -32,12 +32,28 @@ enum class DlssgTagLifecycle : uint32_t {
     OnlyValidNow = 1
 };
 
+enum class DlssgMvecScaleMode : uint32_t {
+    DefaultInvSize = 0,
+    NegatedInvSize = 1,
+    Ndc2xInvSize = 2,
+    Zero = 3
+};
+
+enum class DlssgProjMatrixMode : uint32_t {
+    Normal = 0,
+    Transposed = 1
+};
+
 struct DlssgDiagOptions {
     DlssgDepthSepPreset depthSeparationPreset = DlssgDepthSepPreset::SdkDefault40;
     DlssgCameraMatrixMode cameraMatrixMode = DlssgCameraMatrixMode::Full;
     DlssgTagLifecycle tagLifecycle = DlssgTagLifecycle::ValidUntilPresent;
     bool tagHudless = true;
     bool useInfiniteCameraFar = false;
+    DlssgMvecScaleMode mvecScaleMode = DlssgMvecScaleMode::DefaultInvSize;
+    DlssgProjMatrixMode projMatrixMode = DlssgProjMatrixMode::Normal;
+    bool tagDepth = true;
+    bool immediateFenceWait = false;
 
     bool operator==(const DlssgDiagOptions&) const = default;
 };
@@ -76,6 +92,40 @@ inline const char* dlssgTagLifecycleToString(DlssgTagLifecycle lifecycle) noexce
     case DlssgTagLifecycle::ValidUntilPresent: return "ValidUntilPresent";
     case DlssgTagLifecycle::OnlyValidNow: return "OnlyValidNow";
     default: return "ValidUntilPresent";
+    }
+}
+
+inline float resolveDlssgMvecScaleMultiplier(DlssgMvecScaleMode mode) noexcept {
+    switch (mode) {
+    case DlssgMvecScaleMode::DefaultInvSize: return 1.0f;
+    case DlssgMvecScaleMode::NegatedInvSize: return -1.0f;
+    case DlssgMvecScaleMode::Ndc2xInvSize: return 2.0f;
+    case DlssgMvecScaleMode::Zero: return 0.0f;
+    default: return 1.0f;
+    }
+}
+
+inline bool shouldTagSlDepth(bool effectiveEnable,
+                             const FrameGenerationInputs& inputs,
+                             const DlssgDiagOptions& opts) noexcept {
+    return effectiveEnable && (inputs.depth != nullptr) && opts.tagDepth;
+}
+
+inline const char* dlssgMvecScaleModeToString(DlssgMvecScaleMode mode) noexcept {
+    switch (mode) {
+    case DlssgMvecScaleMode::DefaultInvSize: return "1/W";
+    case DlssgMvecScaleMode::NegatedInvSize: return "-1/W";
+    case DlssgMvecScaleMode::Ndc2xInvSize: return "2/W";
+    case DlssgMvecScaleMode::Zero: return "0";
+    default: return "1/W";
+    }
+}
+
+inline const char* dlssgProjMatrixModeToString(DlssgProjMatrixMode mode) noexcept {
+    switch (mode) {
+    case DlssgProjMatrixMode::Normal: return "Normal";
+    case DlssgProjMatrixMode::Transposed: return "Transposed";
+    default: return "Normal";
     }
 }
 

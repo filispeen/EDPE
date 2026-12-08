@@ -140,6 +140,15 @@ sl::float4x4 toSlMatrix(const float (&m)[16]) {
     return out;
 }
 
+sl::float4x4 toSlMatrixTransposed(const float (&m)[16]) {
+    sl::float4x4 out{};
+    out.setRow(0, {m[0], m[4], m[8],  m[12]});
+    out.setRow(1, {m[1], m[5], m[9],  m[13]});
+    out.setRow(2, {m[2], m[6], m[10], m[14]});
+    out.setRow(3, {m[3], m[7], m[11], m[15]});
+    return out;
+}
+
 sl::float4x4 makeIdentitySlMatrix() {
     sl::float4x4 out{};
     out.setRow(0, {1.0f, 0.0f, 0.0f, 0.0f});
@@ -584,14 +593,18 @@ struct NvidiaStreamlineFgBackend::Impl {
         lastLoggedHasFence = hasFence;
         lastLoggedStatusMask = statusMask;
 
-        wchar_t diagBuf[320]{};
+        wchar_t diagBuf[384]{};
         std::swprintf(
-            diagBuf, 320,
-            L"[EDPE][SL] DLSS-G diag: depthSep=%.4g camMat=%S lifecycle=%S hudless=%d camNear=%.4f camFar=%.3g dilated=%d fence=%d status=%S presented=%u",
+            diagBuf, 384,
+            L"[EDPE][SL] DLSS-G diag: depthSep=%.4g camMat=%S proj=%S mvScale=%S lifecycle=%S depth=%d hudless=%d immFence=%d camNear=%.4f camFar=%.3g dilated=%d fence=%d status=%S presented=%u",
             resolveDlssgDepthSeparation(diagOpts_.depthSeparationPreset),
             dlssgCameraMatrixModeToString(diagOpts_.cameraMatrixMode),
+            dlssgProjMatrixModeToString(diagOpts_.projMatrixMode),
+            dlssgMvecScaleModeToString(diagOpts_.mvecScaleMode),
             dlssgTagLifecycleToString(diagOpts_.tagLifecycle),
+            diagOpts_.tagDepth ? 1 : 0,
             diagOpts_.tagHudless ? 1 : 0,
+            diagOpts_.immediateFenceWait ? 1 : 0,
             cameraNear,
             resolveDlssgCameraFar(diagOpts_.useInfiniteCameraFar),
             dilated ? 1 : 0,
@@ -637,9 +650,16 @@ struct NvidiaStreamlineFgBackend::Impl {
                 if (state.inputsProcessingCompletionFence &&
                     state.lastPresentInputsProcessingCompletionFenceValue > 0 &&
                     self->presenter) {
-                    self->presenter->recordCurrentSlotExternalFence(
-                        static_cast<ID3D12Fence*>(state.inputsProcessingCompletionFence),
-                        state.lastPresentInputsProcessingCompletionFenceValue);
+                    if (self->diagOpts_.immediateFenceWait) {
+                        if (auto* q = self->presenter->bridge().commandQueue()) {
+                            q->Wait(static_cast<ID3D12Fence*>(state.inputsProcessingCompletionFence),
+                                    state.lastPresentInputsProcessingCompletionFenceValue);
+                        }
+                    } else {
+                        self->presenter->recordCurrentSlotExternalFence(
+                            static_cast<ID3D12Fence*>(state.inputsProcessingCompletionFence),
+                            state.lastPresentInputsProcessingCompletionFenceValue);
+                    }
                 }
 
                 const uint32_t statusMask = static_cast<uint32_t>(state.status);
@@ -1163,8 +1183,13 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     impl_->hasEvalDiagSample = true;
 
     sl::Constants consts{};
-    consts.cameraViewToClip = toSlMatrix(camMats.viewToClip);
-    consts.clipToCameraView = toSlMatrix(camMats.clipToView);
+    if (impl_->diagOpts_.projMatrixMode == DlssgProjMatrixMode::Transposed) {
+        consts.cameraViewToClip = toSlMatrixTransposed(camMats.viewToClip);
+        consts.clipToCameraView = toSlMatrixTransposed(camMats.clipToView);
+    } else {
+        consts.cameraViewToClip = toSlMatrix(camMats.viewToClip);
+        consts.clipToCameraView = toSlMatrix(camMats.clipToView);
+    }
     if (impl_->diagOpts_.cameraMatrixMode == DlssgCameraMatrixMode::IdentityClipToPrev) {
         const sl::float4x4 identity = makeIdentitySlMatrix();
         consts.clipToPrevClip = identity;
@@ -1176,7 +1201,8 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     consts.jitterOffset = sl::float2(inputs.jitterX, inputs.jitterY);
     const float invW = (inputs.renderWidth > 0) ? (1.0f / static_cast<float>(inputs.renderWidth)) : 1.0f;
     const float invH = (inputs.renderHeight > 0) ? (1.0f / static_cast<float>(inputs.renderHeight)) : 1.0f;
-    consts.mvecScale = sl::float2(inputs.motionScaleX * invW, inputs.motionScaleY * invH);
+    const float mvMul = resolveDlssgMvecScaleMultiplier(impl_->diagOpts_.mvecScaleMode);
+    consts.mvecScale = sl::float2(inputs.motionScaleX * invW * mvMul, inputs.motionScaleY * invH * mvMul);
     consts.cameraPos = sl::float3(camMats.position.x, camMats.position.y, camMats.position.z);
     consts.cameraUp = sl::float3(camMats.up.x, camMats.up.y, camMats.up.z);
     consts.cameraRight = sl::float3(camMats.right.x, camMats.right.y, camMats.right.z);
@@ -1240,10 +1266,11 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
         (impl_->diagOpts_.tagLifecycle == DlssgTagLifecycle::OnlyValidNow)
             ? sl::ResourceLifecycle::eOnlyValidNow
             : sl::ResourceLifecycle::eValidUntilPresent;
+    const bool attachDepth = shouldTagSlDepth(effectiveEnable, inputs, impl_->diagOpts_);
     const bool attachHudless = shouldTagSlHudless(effectiveEnable, inputs, impl_->diagOpts_);
 
     sl::Resource depthRes{sl::ResourceType::eTex2d,
-                          effectiveEnable ? inputs.depth : nullptr,
+                          attachDepth ? inputs.depth : nullptr,
                           D3D12_RESOURCE_STATE_COMMON};
     depthRes.width = inputs.renderWidth;
     depthRes.height = inputs.renderHeight;
@@ -1271,9 +1298,9 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     uiRes.nativeFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
     const sl::ResourceTag tags[] = {
-        sl::ResourceTag{(effectiveEnable && inputs.depth) ? &depthRes : nullptr,
+        sl::ResourceTag{attachDepth ? &depthRes : nullptr,
                         sl::kBufferTypeDepth, tagLife,
-                        (effectiveEnable && inputs.depth) ? &renderExtent : nullptr},
+                        attachDepth ? &renderExtent : nullptr},
         sl::ResourceTag{(effectiveEnable && inputs.motionVectors) ? &mvecRes : nullptr,
                         sl::kBufferTypeMotionVectors, tagLife,
                         (effectiveEnable && inputs.motionVectors) ? &renderExtent : nullptr},
