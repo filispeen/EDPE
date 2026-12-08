@@ -596,11 +596,12 @@ struct NvidiaStreamlineFgBackend::Impl {
         wchar_t diagBuf[384]{};
         std::swprintf(
             diagBuf, 384,
-            L"[EDPE][SL] DLSS-G diag: depthSep=%.4g camMat=%S proj=%S mvScale=%S lifecycle=%S depth=%d hudless=%d immFence=%d camNear=%.4f camFar=%.3g dilated=%d fence=%d status=%S presented=%u",
+            L"[EDPE][SL] DLSS-G diag: depthSep=%.4g camMat=%S proj=%S mvScale=%S camMot=%d lifecycle=%S depth=%d hudless=%d immFence=%d camNear=%.4f camFar=%.3g dilated=%d fence=%d status=%S presented=%u",
             resolveDlssgDepthSeparation(diagOpts_.depthSeparationPreset),
             dlssgCameraMatrixModeToString(diagOpts_.cameraMatrixMode),
             dlssgProjMatrixModeToString(diagOpts_.projMatrixMode),
             dlssgMvecScaleModeToString(diagOpts_.mvecScaleMode),
+            diagOpts_.cameraMotionIncluded ? 1 : 0,
             dlssgTagLifecycleToString(diagOpts_.tagLifecycle),
             diagOpts_.tagDepth ? 1 : 0,
             diagOpts_.tagHudless ? 1 : 0,
@@ -1201,8 +1202,9 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     consts.jitterOffset = sl::float2(inputs.jitterX, inputs.jitterY);
     const float invW = (inputs.renderWidth > 0) ? (1.0f / static_cast<float>(inputs.renderWidth)) : 1.0f;
     const float invH = (inputs.renderHeight > 0) ? (1.0f / static_cast<float>(inputs.renderHeight)) : 1.0f;
-    const float mvMul = resolveDlssgMvecScaleMultiplier(impl_->diagOpts_.mvecScaleMode);
-    consts.mvecScale = sl::float2(inputs.motionScaleX * invW * mvMul, inputs.motionScaleY * invH * mvMul);
+    const float mvMulX = resolveDlssgMvecScaleMultiplierX(impl_->diagOpts_.mvecScaleMode);
+    const float mvMulY = resolveDlssgMvecScaleMultiplierY(impl_->diagOpts_.mvecScaleMode);
+    consts.mvecScale = sl::float2(inputs.motionScaleX * invW * mvMulX, inputs.motionScaleY * invH * mvMulY);
     consts.cameraPos = sl::float3(camMats.position.x, camMats.position.y, camMats.position.z);
     consts.cameraUp = sl::float3(camMats.up.x, camMats.up.y, camMats.up.z);
     consts.cameraRight = sl::float3(camMats.right.x, camMats.right.y, camMats.right.z);
@@ -1212,7 +1214,8 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     consts.cameraFOV = camMats.verticalFovRad;
     consts.cameraAspectRatio = camMats.aspectRatio;
     consts.depthInverted = sl::Boolean::eTrue;
-    consts.cameraMotionIncluded = sl::Boolean::eTrue;
+    consts.cameraMotionIncluded =
+        impl_->diagOpts_.cameraMotionIncluded ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     consts.motionVectors3D = sl::Boolean::eFalse;
     consts.reset = (inputs.reset || impl_->forceResetNext) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     consts.orthographicProjection = sl::Boolean::eFalse;

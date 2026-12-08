@@ -3720,12 +3720,15 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
 
                             static const char* const kMvecScaleLabels[] = {
-                                "1/W (Default)", "-1/W (Negated)", "2/W (NDC)", "0 (Zero MVec)"
+                                "1/W (Default)", "-1/W (Negated)", "2/W (NDC)", "0 (Zero MVec)", "+1/W, -1/H (Flip Y)"
                             };
                             int mvScaleIdx = static_cast<int>(diagOpts.mvecScaleMode);
                             if (mvScaleIdx < 0 || mvScaleIdx >= IM_ARRAYSIZE(kMvecScaleLabels)) mvScaleIdx = 0;
                             if (ImGui::Combo("MVec Scale##dlssg_diag", &mvScaleIdx, kMvecScaleLabels, IM_ARRAYSIZE(kMvecScaleLabels))) {
                                 diagOpts.mvecScaleMode = static_cast<edpe::DlssgMvecScaleMode>(mvScaleIdx);
+                                diagChanged = true;
+                            }
+                            if (toggleSwitch("Camera Motion Included##dlssg_diag", &diagOpts.cameraMotionIncluded, mStyle.useSwitches, mStyle, uiScale)) {
                                 diagChanged = true;
                             }
 

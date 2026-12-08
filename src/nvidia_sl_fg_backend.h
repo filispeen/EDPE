@@ -36,7 +36,8 @@ enum class DlssgMvecScaleMode : uint32_t {
     DefaultInvSize = 0,
     NegatedInvSize = 1,
     Ndc2xInvSize = 2,
-    Zero = 3
+    Zero = 3,
+    FlipYInvSize = 4
 };
 
 enum class DlssgProjMatrixMode : uint32_t {
@@ -54,6 +55,7 @@ struct DlssgDiagOptions {
     DlssgProjMatrixMode projMatrixMode = DlssgProjMatrixMode::Normal;
     bool tagDepth = true;
     bool immediateFenceWait = false;
+    bool cameraMotionIncluded = true;
 
     bool operator==(const DlssgDiagOptions&) const = default;
 };
@@ -95,12 +97,24 @@ inline const char* dlssgTagLifecycleToString(DlssgTagLifecycle lifecycle) noexce
     }
 }
 
-inline float resolveDlssgMvecScaleMultiplier(DlssgMvecScaleMode mode) noexcept {
+inline float resolveDlssgMvecScaleMultiplierX(DlssgMvecScaleMode mode) noexcept {
     switch (mode) {
     case DlssgMvecScaleMode::DefaultInvSize: return 1.0f;
     case DlssgMvecScaleMode::NegatedInvSize: return -1.0f;
     case DlssgMvecScaleMode::Ndc2xInvSize: return 2.0f;
     case DlssgMvecScaleMode::Zero: return 0.0f;
+    case DlssgMvecScaleMode::FlipYInvSize: return 1.0f;
+    default: return 1.0f;
+    }
+}
+
+inline float resolveDlssgMvecScaleMultiplierY(DlssgMvecScaleMode mode) noexcept {
+    switch (mode) {
+    case DlssgMvecScaleMode::DefaultInvSize: return 1.0f;
+    case DlssgMvecScaleMode::NegatedInvSize: return -1.0f;
+    case DlssgMvecScaleMode::Ndc2xInvSize: return 2.0f;
+    case DlssgMvecScaleMode::Zero: return 0.0f;
+    case DlssgMvecScaleMode::FlipYInvSize: return -1.0f;
     default: return 1.0f;
     }
 }
@@ -117,6 +131,7 @@ inline const char* dlssgMvecScaleModeToString(DlssgMvecScaleMode mode) noexcept 
     case DlssgMvecScaleMode::NegatedInvSize: return "-1/W";
     case DlssgMvecScaleMode::Ndc2xInvSize: return "2/W";
     case DlssgMvecScaleMode::Zero: return "0";
+    case DlssgMvecScaleMode::FlipYInvSize: return "1/W,-1/H";
     default: return "1/W";
     }
 }

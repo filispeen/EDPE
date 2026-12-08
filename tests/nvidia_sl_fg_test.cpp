@@ -111,6 +111,7 @@ int runUnitChecks() {
     REQUIRE(defaultDiag.projMatrixMode == edpe::DlssgProjMatrixMode::Normal);
     REQUIRE(defaultDiag.tagDepth);
     REQUIRE(!defaultDiag.immediateFenceWait);
+    REQUIRE(defaultDiag.cameraMotionIncluded);
     REQUIRE(backend.diagOptions() == defaultDiag);
     REQUIRE(!backend.wasCameraFarAutoReverted());
 
@@ -128,11 +129,18 @@ int runUnitChecks() {
     REQUIRE(std::strcmp(edpe::dlssgCameraMatrixModeToString(edpe::DlssgCameraMatrixMode::IdentityClipToPrev), "IdentityClipToPrev") == 0);
     REQUIRE(std::strcmp(edpe::dlssgTagLifecycleToString(edpe::DlssgTagLifecycle::ValidUntilPresent), "ValidUntilPresent") == 0);
     REQUIRE(std::strcmp(edpe::dlssgTagLifecycleToString(edpe::DlssgTagLifecycle::OnlyValidNow), "OnlyValidNow") == 0);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplier(edpe::DlssgMvecScaleMode::DefaultInvSize) - 1.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplier(edpe::DlssgMvecScaleMode::NegatedInvSize) + 1.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplier(edpe::DlssgMvecScaleMode::Ndc2xInvSize) - 2.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplier(edpe::DlssgMvecScaleMode::Zero)) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::DefaultInvSize) - 1.0f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::DefaultInvSize) - 1.0f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::NegatedInvSize) + 1.0f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::NegatedInvSize) + 1.0f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::Ndc2xInvSize) - 2.0f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::Ndc2xInvSize) - 2.0f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::Zero)) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::Zero)) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::FlipYInvSize) - 1.0f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::FlipYInvSize) + 1.0f) < 1e-6f);
     REQUIRE(std::strcmp(edpe::dlssgMvecScaleModeToString(edpe::DlssgMvecScaleMode::Zero), "0") == 0);
+    REQUIRE(std::strcmp(edpe::dlssgMvecScaleModeToString(edpe::DlssgMvecScaleMode::FlipYInvSize), "1/W,-1/H") == 0);
     REQUIRE(std::strcmp(edpe::dlssgProjMatrixModeToString(edpe::DlssgProjMatrixMode::Transposed), "Transposed") == 0);
 
     edpe::FrameGenerationInputs hudInputs{};
@@ -165,6 +173,7 @@ int runUnitChecks() {
     customDiag.projMatrixMode = edpe::DlssgProjMatrixMode::Transposed;
     customDiag.tagDepth = false;
     customDiag.immediateFenceWait = true;
+    customDiag.cameraMotionIncluded = false;
     backend.setDiagOptions(customDiag);
     REQUIRE(backend.diagOptions() == customDiag);
     backend.setDiagOptions(defaultDiag);
