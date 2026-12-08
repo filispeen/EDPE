@@ -3,6 +3,7 @@
 #include "amd_fsr_fg_logic.h"
 #include "fg_backend.h"
 #include "fg_ui_pack_pass.h"
+#include "nvidia_sl_fg_backend.h"
 #include "temporal_math.h"
 
 #include <d3d11_4.h>
@@ -128,6 +129,9 @@ public:
     bool isBackendAvailable(FrameGenerationBackend backend) const;
     void setFgDebugView(bool enabled);
     bool fgDebugView() const;
+    void setDlssgDiagOptions(const DlssgDiagOptions& opts);
+    DlssgDiagOptions dlssgDiagOptions() const;
+    bool wasDlssgCameraFarAutoReverted() const;
     const wchar_t* backendUnavailableReason(FrameGenerationBackend backend) const;
 
     void setTelemetryTimingEnabled(bool enabled);
@@ -234,6 +238,14 @@ private:
     bool hasLoggedDlssgInputs_ = false;
     bool lastLoggedDlssgDilated_ = false;
     float lastLoggedViewmodelNearScale_ = 1.0f;
+    DXGI_FORMAT lastLoggedHudlessFmt_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT lastLoggedBbRawFmt_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT lastLoggedBbCleanFmt_ = DXGI_FORMAT_UNKNOWN;
+    uint32_t lastLoggedDlssgRenderW_ = 0;
+    uint32_t lastLoggedDlssgRenderH_ = 0;
+    uint32_t lastLoggedDlssgOutW_ = 0;
+    uint32_t lastLoggedDlssgOutH_ = 0;
+    bool lastLoggedDlssgHdr_ = false;
     bool capabilitiesProbed_ = false;
     bool uiPackPassInitialized_ = false;
     bool amdDllAvailable_ = false;

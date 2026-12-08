@@ -2,6 +2,7 @@
 
 #include "fg_backend.h"
 
+#include <cfloat>
 #include <cstdint>
 #include <memory>
 
@@ -9,6 +10,73 @@ namespace edpe {
 
 inline bool shouldMarkSlMotionVectorsDilated(const FrameGenerationInputs& inputs) noexcept {
     return inputs.motionVectorsDilated;
+}
+
+// In-memory DEV diagnostic toggles for NVIDIA Streamline DLSS-G A/B testing (Issue #51).
+// Never serialized to edpe.ini; defaults match production behavior.
+enum class DlssgDepthSepPreset : uint32_t {
+    SdkDefault40 = 0,
+    Sep5 = 1,
+    Sep0_5 = 2,
+    Sep0_05 = 3,
+    Sep0_005 = 4
+};
+
+enum class DlssgCameraMatrixMode : uint32_t {
+    Full = 0,
+    IdentityClipToPrev = 1
+};
+
+enum class DlssgTagLifecycle : uint32_t {
+    ValidUntilPresent = 0,
+    OnlyValidNow = 1
+};
+
+struct DlssgDiagOptions {
+    DlssgDepthSepPreset depthSeparationPreset = DlssgDepthSepPreset::SdkDefault40;
+    DlssgCameraMatrixMode cameraMatrixMode = DlssgCameraMatrixMode::Full;
+    DlssgTagLifecycle tagLifecycle = DlssgTagLifecycle::ValidUntilPresent;
+    bool tagHudless = true;
+    bool useInfiniteCameraFar = false;
+
+    bool operator==(const DlssgDiagOptions&) const = default;
+};
+
+inline float resolveDlssgDepthSeparation(DlssgDepthSepPreset preset) noexcept {
+    switch (preset) {
+    case DlssgDepthSepPreset::SdkDefault40: return 40.0f;
+    case DlssgDepthSepPreset::Sep5: return 5.0f;
+    case DlssgDepthSepPreset::Sep0_5: return 0.5f;
+    case DlssgDepthSepPreset::Sep0_05: return 0.05f;
+    case DlssgDepthSepPreset::Sep0_005: return 0.005f;
+    default: return 40.0f;
+    }
+}
+
+inline float resolveDlssgCameraFar(bool useInfiniteCameraFar) noexcept {
+    return useInfiniteCameraFar ? FLT_MAX : 1.0e6f;
+}
+
+inline bool shouldTagSlHudless(bool effectiveEnable,
+                               const FrameGenerationInputs& inputs,
+                               const DlssgDiagOptions& opts) noexcept {
+    return effectiveEnable && (inputs.hudlessColor != nullptr) && opts.tagHudless;
+}
+
+inline const char* dlssgCameraMatrixModeToString(DlssgCameraMatrixMode mode) noexcept {
+    switch (mode) {
+    case DlssgCameraMatrixMode::Full: return "Full";
+    case DlssgCameraMatrixMode::IdentityClipToPrev: return "IdentityClipToPrev";
+    default: return "Full";
+    }
+}
+
+inline const char* dlssgTagLifecycleToString(DlssgTagLifecycle lifecycle) noexcept {
+    switch (lifecycle) {
+    case DlssgTagLifecycle::ValidUntilPresent: return "ValidUntilPresent";
+    case DlssgTagLifecycle::OnlyValidNow: return "OnlyValidNow";
+    default: return "ValidUntilPresent";
+    }
 }
 
 // Capability & runtime diagnostics snapshot from NVIDIA Streamline (Phase 15).
@@ -28,6 +96,8 @@ struct StreamlineStatusSnapshot {
     int32_t lastReflexSupportCode = -1;
     int32_t lastSlResult = 0;
     uint64_t estimatedVramBytes = 0;
+    bool hasInputsCompletionFence = false;
+    bool cameraFarAutoReverted = false;
     char slVersion[32]{};
     char dlssgVersion[32]{};
     char reflexVersion[32]{};
@@ -75,6 +145,11 @@ public:
     void setDebugView(bool enabled) override;
     bool isDebugViewEnabled() const override;
     bool presentsRealFrame() const override;
+
+    // In-memory DEV diagnostic controls (Issue #51).
+    void setDiagOptions(const DlssgDiagOptions& opts);
+    DlssgDiagOptions diagOptions() const;
+    bool wasCameraFarAutoReverted() const;
 
     // Invokes slReflexSleep for the current frame token when Reflex is active.
     bool reflexSleepCurrentFrame();
