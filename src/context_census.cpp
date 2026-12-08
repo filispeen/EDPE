@@ -8655,28 +8655,46 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         bool dot_modified = false;
                         bool dot_already_upstream = false;
                         edpe::NdcOffset existing_ndc_offset{};
-                        const bool has_existing_dot_ndc =
+                        const UINT dotRenderW = (active_render_width > 0) ? active_render_width : 1280u;
+                        const UINT dotRenderH = (active_render_height > 0) ? active_render_height : 720u;
+                        const float maxSubpixelNdcX = 1.5f / static_cast<float>(dotRenderW);
+                        const float maxSubpixelNdcY = 1.5f / static_cast<float>(dotRenderH);
+                        const bool upstreamRouteActive = isUpstreamJitterRouteActive();
+                        const bool valid_existing_dot_ndc =
                             edpe::estimateEliteTransposeBlockNdcOffset(local_dot16, &existing_ndc_offset) &&
-                            std::isfinite(existing_ndc_offset.x) && std::isfinite(existing_ndc_offset.y) &&
-                            (std::fabs(existing_ndc_offset.x) > 1e-6f || std::fabs(existing_ndc_offset.y) > 1e-6f) &&
-                            std::fabs(existing_ndc_offset.x) <= 0.05f && std::fabs(existing_ndc_offset.y) <= 0.05f;
+                            std::isfinite(existing_ndc_offset.x) && std::isfinite(existing_ndc_offset.y);
+                        const bool has_geometric_non_ortho_ndc =
+                            valid_existing_dot_ndc &&
+                            (std::fabs(existing_ndc_offset.x) > maxSubpixelNdcX ||
+                             std::fabs(existing_ndc_offset.y) > maxSubpixelNdcY);
+                        const bool has_existing_dot_ndc =
+                            valid_existing_dot_ndc &&
+                            !has_geometric_non_ortho_ndc &&
+                            (std::fabs(existing_ndc_offset.x) > 1e-6f || std::fabs(existing_ndc_offset.y) > 1e-6f);
                         const bool deferVpForLargeTranslation =
                             winJitActive && edpe::hasLargeEliteTransposeTranslation(local_dot16);
                         if (deferVpForLargeTranslation) {
-                            if (has_existing_dot_ndc) {
-                                float unjittered_block[16]{};
-                                const edpe::ProjectionJitter unjitter{0.0f, 0.0f, -existing_ndc_offset.x, -existing_ndc_offset.y};
-                                if (edpe::jitterEliteDotProjectionBlock(local_dot16, unjittered_block, unjitter)) {
-                                    std::memcpy(local_dot16, unjittered_block, sizeof(unjittered_block));
-                                    dot_modified = true;
+                            if (has_geometric_non_ortho_ndc && upstreamRouteActive) {
+                                s_dot208_jit_ok = true;
+                                applyMatrixJitterTracking();
+                            } else {
+                                if (has_existing_dot_ndc) {
+                                    float unjittered_block[16]{};
+                                    const edpe::ProjectionJitter unjitter{0.0f, 0.0f, -existing_ndc_offset.x, -existing_ndc_offset.y};
+                                    if (edpe::jitterEliteDotProjectionBlock(local_dot16, unjittered_block, unjitter)) {
+                                        std::memcpy(local_dot16, unjittered_block, sizeof(unjittered_block));
+                                        dot_modified = true;
+                                    }
                                 }
+                                s_dot208_deferred_vp = true;
+                                applyDeferredVpTracking();
                             }
-                            s_dot208_deferred_vp = true;
-                            applyDeferredVpTracking();
                         } else {
-                            if (winJitActive && isUpstreamJitterRouteActive() && has_existing_dot_ndc &&
-                                std::fabs(existing_ndc_offset.x - curDotJit.ndcX) <= 5e-5f &&
-                                std::fabs(existing_ndc_offset.y - curDotJit.ndcY) <= 5e-5f) {
+                            if (winJitActive && upstreamRouteActive &&
+                                (has_geometric_non_ortho_ndc ||
+                                 (has_existing_dot_ndc &&
+                                  std::fabs(existing_ndc_offset.x - curDotJit.ndcX) <= 5e-5f &&
+                                  std::fabs(existing_ndc_offset.y - curDotJit.ndcY) <= 5e-5f))) {
                                 dot_already_upstream = true;
                                 s_dot208_jit_ok = true;
                                 applyMatrixJitterTracking();
