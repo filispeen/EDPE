@@ -140,6 +140,15 @@ sl::float4x4 toSlMatrix(const float (&m)[16]) {
     return out;
 }
 
+sl::float4x4 makeIdentitySlMatrix() {
+    sl::float4x4 out{};
+    out.setRow(0, {1.0f, 0.0f, 0.0f, 0.0f});
+    out.setRow(1, {0.0f, 1.0f, 0.0f, 0.0f});
+    out.setRow(2, {0.0f, 0.0f, 1.0f, 0.0f});
+    out.setRow(3, {0.0f, 0.0f, 0.0f, 1.0f});
+    return out;
+}
+
 struct SlApiTable {
     HMODULE interposer = nullptr;
     PFun_slInit* slInit = nullptr;
@@ -522,6 +531,7 @@ struct NvidiaStreamlineFgBackend::Impl {
     std::atomic<bool> reflexFrameLimiterActive{false};
     std::atomic<bool> renderSubmitStartedThisFrame{false};
 
+    DlssgDiagOptions diagOpts_{};
     StreamlineStatusSnapshot snapshot{};
 
 #if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
@@ -537,11 +547,59 @@ struct NvidiaStreamlineFgBackend::Impl {
     sl::DLSSGOptions cachedDlssgOpts{};
     uint64_t setOptionsCount = 0;
     uint64_t setOptionsErrorCount = 0;
+    uint64_t setConstantsErrorCount = 0;
+    uint64_t setTagErrorCount = 0;
     bool lastLoggedDebugFlag = false;
+    bool hasEvalDiagSample = false;
+    float lastEvalCameraNear = 0.0f;
+    bool lastEvalDilated = false;
+    bool hasLoggedDiagState = false;
+    DlssgDiagOptions lastLoggedDiagOpts{};
+    float lastLoggedCameraNear = 0.0f;
+    bool lastLoggedDilated = false;
+    bool lastLoggedHasFence = false;
+    uint32_t lastLoggedStatusMask = 0;
     Microsoft::WRL::ComPtr<ID3D12Device> slProxyDevice;
     Microsoft::WRL::ComPtr<IDXGIFactory4> slProxyFactory;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> slProxyQueue;
     bool swapChainWrapped = false;
+
+    void logDiagStateIfChanged(float cameraNear,
+                               bool dilated,
+                               uint32_t statusMask,
+                               bool hasFence,
+                               uint32_t presentedFrames) {
+        if (hasLoggedDiagState &&
+            diagOpts_ == lastLoggedDiagOpts &&
+            std::fabs(cameraNear - lastLoggedCameraNear) <= 1e-4f &&
+            dilated == lastLoggedDilated &&
+            hasFence == lastLoggedHasFence &&
+            statusMask == lastLoggedStatusMask) {
+            return;
+        }
+        hasLoggedDiagState = true;
+        lastLoggedDiagOpts = diagOpts_;
+        lastLoggedCameraNear = cameraNear;
+        lastLoggedDilated = dilated;
+        lastLoggedHasFence = hasFence;
+        lastLoggedStatusMask = statusMask;
+
+        wchar_t diagBuf[320]{};
+        std::swprintf(
+            diagBuf, 320,
+            L"[EDPE][SL] DLSS-G diag: depthSep=%.4g camMat=%S lifecycle=%S hudless=%d camNear=%.4f camFar=%.3g dilated=%d fence=%d status=%S presented=%u",
+            resolveDlssgDepthSeparation(diagOpts_.depthSeparationPreset),
+            dlssgCameraMatrixModeToString(diagOpts_.cameraMatrixMode),
+            dlssgTagLifecycleToString(diagOpts_.tagLifecycle),
+            diagOpts_.tagHudless ? 1 : 0,
+            cameraNear,
+            resolveDlssgCameraFar(diagOpts_.useInfiniteCameraFar),
+            dilated ? 1 : 0,
+            hasFence ? 1 : 0,
+            NvidiaStreamlineFgBackend::dlssgStatusToString(statusMask),
+            presentedFrames);
+        EdpeLog(diagBuf);
+    }
 
     static void onPrePresent(void* userCtx) {
         auto* self = static_cast<Impl*>(userCtx);
@@ -573,6 +631,9 @@ struct NvidiaStreamlineFgBackend::Impl {
                 self->snapshot.vsyncSupported =
                     (state.bIsVsyncSupportAvailable == sl::Boolean::eTrue);
 
+                const bool hasFence = (state.inputsProcessingCompletionFence != nullptr);
+                self->snapshot.hasInputsCompletionFence = hasFence;
+
                 if (state.inputsProcessingCompletionFence &&
                     state.lastPresentInputsProcessingCompletionFenceValue > 0 &&
                     self->presenter) {
@@ -581,21 +642,40 @@ struct NvidiaStreamlineFgBackend::Impl {
                         state.lastPresentInputsProcessingCompletionFenceValue);
                 }
 
+                const uint32_t statusMask = static_cast<uint32_t>(state.status);
                 if (state.status != sl::DLSSGStatus::eOk && self->activeInLastEvaluate) {
-                    wchar_t logBuf[256]{};
-                    std::swprintf(logBuf, 255,
-                                  L"[EDPE][Streamline] DLSS-G status error (%S); failing open to Off.",
-                                  NvidiaStreamlineFgBackend::dlssgStatusToString(
-                                      static_cast<uint32_t>(state.status)));
-                    EdpeLog(logBuf);
-                    if (self->sl.slDLSSGSetOptions) {
-                        sl::DLSSGOptions offOpts{};
-                        offOpts.mode = sl::DLSSGMode::eOff;
-                        offOpts.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-                        self->sl.slDLSSGSetOptions(self->viewport, offOpts);
+                    bool suppressFailOpen = false;
+                    if ((statusMask & (1u << 3)) != 0u && self->diagOpts_.useInfiniteCameraFar) {
+                        EdpeLog(L"[EDPE][Streamline] DLSS-G reported eFailCommonConstantsInvalid with CameraFar=FLT_MAX; auto-reverting to 1e6.");
+                        self->diagOpts_.useInfiniteCameraFar = false;
+                        self->snapshot.cameraFarAutoReverted = true;
+                        self->forceResetNext = true;
+                        suppressFailOpen = (statusMask == (1u << 3));
                     }
-                    self->hasCachedDlssgOpts = false;
-                    self->activeInLastEvaluate = false;
+                    if (!suppressFailOpen) {
+                        wchar_t logBuf[256]{};
+                        std::swprintf(logBuf, 255,
+                                      L"[EDPE][Streamline] DLSS-G status error (%S); failing open to Off.",
+                                      NvidiaStreamlineFgBackend::dlssgStatusToString(statusMask));
+                        EdpeLog(logBuf);
+                        if (self->sl.slDLSSGSetOptions) {
+                            sl::DLSSGOptions offOpts{};
+                            offOpts.mode = sl::DLSSGMode::eOff;
+                            offOpts.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+                            self->sl.slDLSSGSetOptions(self->viewport, offOpts);
+                        }
+                        self->hasCachedDlssgOpts = false;
+                        self->activeInLastEvaluate = false;
+                    }
+                }
+
+                if (self->hasEvalDiagSample) {
+                    self->logDiagStateIfChanged(
+                        self->lastEvalCameraNear,
+                        self->lastEvalDilated,
+                        statusMask,
+                        hasFence,
+                        state.numFramesActuallyPresented);
                 }
             }
         }
@@ -886,6 +966,14 @@ bool NvidiaStreamlineFgBackend::initialize(D3D12ProxyPresenter* presenter) {
     impl_->hasCachedDlssgOpts = false;
     impl_->cachedDlssgOpts = {};
     impl_->setOptionsErrorCount = 0;
+    impl_->setConstantsErrorCount = 0;
+    impl_->setTagErrorCount = 0;
+    impl_->hasEvalDiagSample = false;
+    impl_->lastEvalCameraNear = 0.0f;
+    impl_->lastEvalDilated = false;
+    impl_->hasLoggedDiagState = false;
+    impl_->snapshot.cameraFarAutoReverted = false;
+    impl_->snapshot.hasInputsCompletionFence = false;
     impl_->lastLoggedDebugFlag = false;
     impl_->applyReflexOptions(impl_->lowLatencyBoost
                                   ? sl::ReflexMode::eLowLatencyWithBoost
@@ -976,6 +1064,14 @@ void NvidiaStreamlineFgBackend::shutdown() {
     impl_->hasCachedDlssgOpts = false;
     impl_->cachedDlssgOpts = {};
     impl_->setOptionsErrorCount = 0;
+    impl_->setConstantsErrorCount = 0;
+    impl_->setTagErrorCount = 0;
+    impl_->hasEvalDiagSample = false;
+    impl_->lastEvalCameraNear = 0.0f;
+    impl_->lastEvalDilated = false;
+    impl_->hasLoggedDiagState = false;
+    impl_->snapshot.cameraFarAutoReverted = false;
+    impl_->snapshot.hasInputsCompletionFence = false;
     impl_->lastLoggedDebugFlag = false;
     impl_->lastAppliedReflexMode = 0;
     impl_->lastAppliedFrameLimitUs = 0;
@@ -1052,11 +1148,31 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
         return false;
     }
 
+    auto failEvaluate = [&](sl::Result rc) -> bool {
+        impl_->snapshot.lastSlResult = static_cast<int32_t>(rc);
+        impl_->activeInLastEvaluate = false;
+        if (impl_->sl.slPCLSetMarker && impl_->snapshot.pclSupported) {
+            impl_->sl.slPCLSetMarker(sl::PCLMarker::eRenderSubmitEnd, *token);
+        }
+        return false;
+    };
+
+    const bool mvecDilated = shouldMarkSlMotionVectorsDilated(inputs);
+    impl_->lastEvalCameraNear = camMats.nearPlane;
+    impl_->lastEvalDilated = mvecDilated;
+    impl_->hasEvalDiagSample = true;
+
     sl::Constants consts{};
     consts.cameraViewToClip = toSlMatrix(camMats.viewToClip);
     consts.clipToCameraView = toSlMatrix(camMats.clipToView);
-    consts.clipToPrevClip = toSlMatrix(camMats.clipToPrevClip);
-    consts.prevClipToClip = toSlMatrix(camMats.prevClipToClip);
+    if (impl_->diagOpts_.cameraMatrixMode == DlssgCameraMatrixMode::IdentityClipToPrev) {
+        const sl::float4x4 identity = makeIdentitySlMatrix();
+        consts.clipToPrevClip = identity;
+        consts.prevClipToClip = identity;
+    } else {
+        consts.clipToPrevClip = toSlMatrix(camMats.clipToPrevClip);
+        consts.prevClipToClip = toSlMatrix(camMats.prevClipToClip);
+    }
     consts.jitterOffset = sl::float2(inputs.jitterX, inputs.jitterY);
     const float invW = (inputs.renderWidth > 0) ? (1.0f / static_cast<float>(inputs.renderWidth)) : 1.0f;
     const float invH = (inputs.renderHeight > 0) ? (1.0f / static_cast<float>(inputs.renderHeight)) : 1.0f;
@@ -1066,7 +1182,7 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     consts.cameraRight = sl::float3(camMats.right.x, camMats.right.y, camMats.right.z);
     consts.cameraFwd = sl::float3(camMats.forward.x, camMats.forward.y, camMats.forward.z);
     consts.cameraNear = camMats.nearPlane;
-    consts.cameraFar = 1.0e6f; // Infinite reversed-Z
+    consts.cameraFar = resolveDlssgCameraFar(impl_->diagOpts_.useInfiniteCameraFar);
     consts.cameraFOV = camMats.verticalFovRad;
     consts.cameraAspectRatio = camMats.aspectRatio;
     consts.depthInverted = sl::Boolean::eTrue;
@@ -1074,11 +1190,45 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     consts.motionVectors3D = sl::Boolean::eFalse;
     consts.reset = (inputs.reset || impl_->forceResetNext) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     consts.orthographicProjection = sl::Boolean::eFalse;
-    consts.motionVectorsDilated = shouldMarkSlMotionVectorsDilated(inputs) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    consts.motionVectorsDilated = mvecDilated ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     consts.motionVectorsJittered = sl::Boolean::eFalse;
+    consts.minRelativeLinearDepthObjectSeparation =
+        resolveDlssgDepthSeparation(impl_->diagOpts_.depthSeparationPreset);
+    // consts.motionVectorsInvalidValue intentionally left as INVALID_FLOAT (all pixels have valid MVs).
 
-    if (impl_->sl.slSetConstants(consts, *token, impl_->viewport) != sl::Result::eOk) {
-        return false;
+    sl::Result constsRc = impl_->sl.slSetConstants(consts, *token, impl_->viewport);
+    if (constsRc != sl::Result::eOk && impl_->diagOpts_.useInfiniteCameraFar) {
+        wchar_t revertMsg[224]{};
+        std::swprintf(revertMsg, 224,
+                      L"[EDPE][SL] slSetConstants failed with CameraFar=FLT_MAX (rc=%S); retrying with 1e6.",
+                      slResultToString(constsRc));
+        EdpeLog(revertMsg);
+        consts.cameraFar = 1.0e6f;
+        const sl::Result retryRc = impl_->sl.slSetConstants(consts, *token, impl_->viewport);
+        if (retryRc == sl::Result::eOk) {
+            impl_->diagOpts_.useInfiniteCameraFar = false;
+            impl_->snapshot.cameraFarAutoReverted = true;
+            constsRc = retryRc;
+        } else {
+            wchar_t retryMsg[224]{};
+            std::swprintf(retryMsg, 224,
+                          L"[EDPE][SL] slSetConstants retry with CameraFar=1e6 also failed (rc=%S).",
+                          slResultToString(retryRc));
+            EdpeLog(retryMsg);
+            constsRc = retryRc;
+        }
+    }
+    if (constsRc != sl::Result::eOk) {
+        ++impl_->setConstantsErrorCount;
+        if (impl_->setConstantsErrorCount <= 8 || (impl_->setConstantsErrorCount % 120) == 0) {
+            wchar_t errMsg[224]{};
+            std::swprintf(errMsg, 224,
+                          L"[EDPE][SL] slSetConstants failed #%llu rc=%S",
+                          static_cast<unsigned long long>(impl_->setConstantsErrorCount),
+                          slResultToString(constsRc));
+            EdpeLog(errMsg);
+        }
+        return failEvaluate(constsRc);
     }
 
     // Tag depth, motion vectors, HUD-less, and premultiplied UI color/alpha.
@@ -1086,6 +1236,11 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     // Per SL DLSS-G §5.2, clear tags to null when paused/menus/disabled so stale buffers are ignored.
     const sl::Extent renderExtent{0u, 0u, inputs.renderWidth, inputs.renderHeight};
     const sl::Extent outExtent{0u, 0u, inputs.outputWidth, inputs.outputHeight};
+    const sl::ResourceLifecycle tagLife =
+        (impl_->diagOpts_.tagLifecycle == DlssgTagLifecycle::OnlyValidNow)
+            ? sl::ResourceLifecycle::eOnlyValidNow
+            : sl::ResourceLifecycle::eValidUntilPresent;
+    const bool attachHudless = shouldTagSlHudless(effectiveEnable, inputs, impl_->diagOpts_);
 
     sl::Resource depthRes{sl::ResourceType::eTex2d,
                           effectiveEnable ? inputs.depth : nullptr,
@@ -1102,7 +1257,7 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     mvecRes.nativeFormat = DXGI_FORMAT_R16G16_FLOAT;
 
     sl::Resource hudlessRes{sl::ResourceType::eTex2d,
-                            effectiveEnable ? inputs.hudlessColor : nullptr,
+                            attachHudless ? inputs.hudlessColor : nullptr,
                             D3D12_RESOURCE_STATE_COMMON};
     hudlessRes.width = inputs.outputWidth;
     hudlessRes.height = inputs.outputHeight;
@@ -1117,21 +1272,31 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
 
     const sl::ResourceTag tags[] = {
         sl::ResourceTag{(effectiveEnable && inputs.depth) ? &depthRes : nullptr,
-                        sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent,
+                        sl::kBufferTypeDepth, tagLife,
                         (effectiveEnable && inputs.depth) ? &renderExtent : nullptr},
         sl::ResourceTag{(effectiveEnable && inputs.motionVectors) ? &mvecRes : nullptr,
-                        sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent,
+                        sl::kBufferTypeMotionVectors, tagLife,
                         (effectiveEnable && inputs.motionVectors) ? &renderExtent : nullptr},
-        sl::ResourceTag{(effectiveEnable && inputs.hudlessColor) ? &hudlessRes : nullptr,
-                        sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent,
-                        (effectiveEnable && inputs.hudlessColor) ? &outExtent : nullptr},
+        sl::ResourceTag{attachHudless ? &hudlessRes : nullptr,
+                        sl::kBufferTypeHUDLessColor, tagLife,
+                        attachHudless ? &outExtent : nullptr},
         sl::ResourceTag{(effectiveEnable && inputs.packedUiColorAndAlpha) ? &uiRes : nullptr,
-                        sl::kBufferTypeUIColorAndAlpha, sl::ResourceLifecycle::eValidUntilPresent,
+                        sl::kBufferTypeUIColorAndAlpha, tagLife,
                         (effectiveEnable && inputs.packedUiColorAndAlpha) ? &outExtent : nullptr},
     };
-    if (impl_->sl.slSetTagForFrame(*token, impl_->viewport, tags,
-                                   static_cast<uint32_t>(std::size(tags)), cmdList) != sl::Result::eOk) {
-        return false;
+    const sl::Result tagRc = impl_->sl.slSetTagForFrame(
+        *token, impl_->viewport, tags, static_cast<uint32_t>(std::size(tags)), cmdList);
+    if (tagRc != sl::Result::eOk) {
+        ++impl_->setTagErrorCount;
+        if (impl_->setTagErrorCount <= 8 || (impl_->setTagErrorCount % 120) == 0) {
+            wchar_t errMsg[224]{};
+            std::swprintf(errMsg, 224,
+                          L"[EDPE][SL] slSetTagForFrame failed #%llu rc=%S",
+                          static_cast<unsigned long long>(impl_->setTagErrorCount),
+                          slResultToString(tagRc));
+            EdpeLog(errMsg);
+        }
+        return failEvaluate(tagRc);
     }
 
     sl::DLSSGOptions opts{};
@@ -1155,7 +1320,7 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     }
     const bool keepOverlayVisible = impl_->debugView && inputs.overlayMenuVisible;
     opts.enableUserInterfaceRecomposition =
-        (effectiveEnable && !keepOverlayVisible && inputs.hudlessColor && inputs.packedUiColorAndAlpha)
+        (effectiveEnable && !keepOverlayVisible && attachHudless && inputs.packedUiColorAndAlpha)
             ? sl::Boolean::eTrue
             : sl::Boolean::eFalse;
     opts.onErrorCallback = &slApiErrorCallback;
@@ -1287,6 +1452,29 @@ bool NvidiaStreamlineFgBackend::isDebugViewEnabled() const {
 bool NvidiaStreamlineFgBackend::presentsRealFrame() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return !impl_->debugView;
+}
+
+void NvidiaStreamlineFgBackend::setDiagOptions(const DlssgDiagOptions& opts) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    const bool changed = !(opts == impl_->diagOpts_);
+    if (changed) {
+        impl_->forceResetNext = true;
+    }
+    if (opts.useInfiniteCameraFar != impl_->diagOpts_.useInfiniteCameraFar ||
+        opts == DlssgDiagOptions{}) {
+        impl_->snapshot.cameraFarAutoReverted = false;
+    }
+    impl_->diagOpts_ = opts;
+}
+
+DlssgDiagOptions NvidiaStreamlineFgBackend::diagOptions() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->diagOpts_;
+}
+
+bool NvidiaStreamlineFgBackend::wasCameraFarAutoReverted() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->snapshot.cameraFarAutoReverted;
 }
 
 bool NvidiaStreamlineFgBackend::reflexSleepCurrentFrame() {

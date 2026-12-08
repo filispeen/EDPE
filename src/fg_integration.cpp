@@ -215,6 +215,35 @@ bool FgRuntime::fgDebugView() const {
     return fgDebugView_;
 }
 
+void FgRuntime::setDlssgDiagOptions(const DlssgDiagOptions& opts) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
+        static_cast<NvidiaStreamlineFgBackend*>(b)->setDiagOptions(opts);
+    }
+    evalFailureGate_.reset();
+    if (failedBackend_ == FrameGenerationBackend::NvidiaDlssG && dlssgCapAvailable_) {
+        failedBackend_ = FrameGenerationBackend::Off;
+        telemetry_.initFailed = false;
+        updateMotionNeededLocked();
+    }
+}
+
+DlssgDiagOptions FgRuntime::dlssgDiagOptions() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (const auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
+        return static_cast<const NvidiaStreamlineFgBackend*>(b)->diagOptions();
+    }
+    return DlssgDiagOptions{};
+}
+
+bool FgRuntime::wasDlssgCameraFarAutoReverted() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (const auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
+        return static_cast<const NvidiaStreamlineFgBackend*>(b)->wasCameraFarAutoReverted();
+    }
+    return false;
+}
+
 void FgRuntime::updateMotionNeededLocked() {
     const bool failed = (configuredBackend_ != FrameGenerationBackend::Off &&
                          configuredBackend_ == failedBackend_);
@@ -1093,9 +1122,11 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         if (!depthCopied && extractDepthToShared(ctx11.Get(), snap.depthSrv, renderW, renderH, slot)) {
             in.depth = sharedDepth_[slot].d3d12.Get();
         }
+        DXGI_FORMAT hudlessRawFmt = DXGI_FORMAT_UNKNOWN;
         if (snap.hudlessColorTex) {
             D3D11_TEXTURE2D_DESC hlDesc{};
             snap.hudlessColorTex->GetDesc(&hlDesc);
+            hudlessRawFmt = hlDesc.Format;
             if (hlDesc.Width == bbDesc.Width && hlDesc.Height == bbDesc.Height &&
                 areCopyCompatible(hlDesc.Format, cleanFormat)) {
                 if (sameD3D12Device && snap.hudlessColorTex == upscalerOut.outputD3D11 &&
@@ -1147,15 +1178,38 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         if (manager_.selectedBackend() == FrameGenerationBackend::NvidiaDlssG) {
             if (!hasLoggedDlssgInputs_ ||
                 snap.motionVectorsDilated != lastLoggedDlssgDilated_ ||
-                std::fabs(snap.viewmodelNearScale - lastLoggedViewmodelNearScale_) > 1e-3f) {
+                std::fabs(snap.viewmodelNearScale - lastLoggedViewmodelNearScale_) > 1e-3f ||
+                hudlessRawFmt != lastLoggedHudlessFmt_ ||
+                bbDesc.Format != lastLoggedBbRawFmt_ ||
+                cleanFormat != lastLoggedBbCleanFmt_ ||
+                renderW != lastLoggedDlssgRenderW_ ||
+                renderH != lastLoggedDlssgRenderH_ ||
+                bbDesc.Width != lastLoggedDlssgOutW_ ||
+                bbDesc.Height != lastLoggedDlssgOutH_ ||
+                in.isHdr != lastLoggedDlssgHdr_) {
                 hasLoggedDlssgInputs_ = true;
                 lastLoggedDlssgDilated_ = snap.motionVectorsDilated;
                 lastLoggedViewmodelNearScale_ = snap.viewmodelNearScale;
-                wchar_t dlssgMsg[160]{};
-                std::swprintf(dlssgMsg, 160,
-                              L"EDPE FgRuntime: DLSS-G inputs dilated=%d viewmodelNearScale=%.4f",
-                              snap.motionVectorsDilated ? 1 : 0,
-                              snap.viewmodelNearScale);
+                lastLoggedHudlessFmt_ = hudlessRawFmt;
+                lastLoggedBbRawFmt_ = bbDesc.Format;
+                lastLoggedBbCleanFmt_ = cleanFormat;
+                lastLoggedDlssgRenderW_ = renderW;
+                lastLoggedDlssgRenderH_ = renderH;
+                lastLoggedDlssgOutW_ = bbDesc.Width;
+                lastLoggedDlssgOutH_ = bbDesc.Height;
+                lastLoggedDlssgHdr_ = in.isHdr;
+                wchar_t dlssgMsg[256]{};
+                std::swprintf(
+                    dlssgMsg, 256,
+                    L"EDPE FgRuntime: DLSS-G inputs dilated=%d viewmodelNearScale=%.4f hudlessFmt=%u bbRawFmt=%u bbCleanFmt=%u render=%ux%u out=%ux%u hdr=%d",
+                    snap.motionVectorsDilated ? 1 : 0,
+                    snap.viewmodelNearScale,
+                    static_cast<unsigned>(hudlessRawFmt),
+                    static_cast<unsigned>(bbDesc.Format),
+                    static_cast<unsigned>(cleanFormat),
+                    renderW, renderH,
+                    bbDesc.Width, bbDesc.Height,
+                    in.isHdr ? 1 : 0);
                 EdpeLog(dlssgMsg);
             }
         }

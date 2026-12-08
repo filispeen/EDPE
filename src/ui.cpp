@@ -3601,7 +3601,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if ((isDrawer || ui.active_tab == 4)) {
                 auto& rdoc = edpe::RenderDocBridge::instance();
                 rdoc.refresh();
-                const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg");
+                const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg dlss-g diagnostics depth separation camerafar hudless lifecycle");
                 const bool showDbgKeysCard = matchesFilter("profiler keybinds shortcuts f5 f7 f9");
                 const bool showRdocCard = (rdoc.isAvailable() || rdoc.isVulkanLayerActive() || cfg.devMode) &&
                     matchesFilter("renderdoc capture annotations vulkan replay");
@@ -3672,6 +3672,74 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             TextDisabledWrapped("Dims and desaturates the game view while highlighting subpixel jitter pixels in green.");
                         } else {
                             ImGui::TextDisabled("No debug view active.");
+                        }
+
+                        if (cfg.devMode) {
+                            ImGui::Spacing();
+                            ImGui::Separator();
+                            ImGui::TextDisabled("DLSS-G Diagnostics (DEV) - in-memory only");
+#if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
+                            auto diagOpts = edpe::FgRuntime::instance().dlssgDiagOptions();
+                            bool diagChanged = false;
+
+                            static const char* const kDepthSepLabels[] = {
+                                "40.0 (SDK Default)", "5.0", "0.5", "0.05", "0.005"
+                            };
+                            int depthSepIdx = static_cast<int>(diagOpts.depthSeparationPreset);
+                            if (depthSepIdx < 0 || depthSepIdx >= IM_ARRAYSIZE(kDepthSepLabels)) depthSepIdx = 0;
+                            if (ImGui::Combo("Depth Separation##dlssg_diag", &depthSepIdx, kDepthSepLabels, IM_ARRAYSIZE(kDepthSepLabels))) {
+                                diagOpts.depthSeparationPreset = static_cast<edpe::DlssgDepthSepPreset>(depthSepIdx);
+                                diagChanged = true;
+                            }
+
+                            static const char* const kCamMatLabels[] = {
+                                "Full (clipToPrevClip)", "Identity clipToPrevClip"
+                            };
+                            int camMatIdx = static_cast<int>(diagOpts.cameraMatrixMode);
+                            if (camMatIdx < 0 || camMatIdx >= IM_ARRAYSIZE(kCamMatLabels)) camMatIdx = 0;
+                            if (ImGui::Combo("Camera Matrices##dlssg_diag", &camMatIdx, kCamMatLabels, IM_ARRAYSIZE(kCamMatLabels))) {
+                                diagOpts.cameraMatrixMode = static_cast<edpe::DlssgCameraMatrixMode>(camMatIdx);
+                                diagChanged = true;
+                            }
+
+                            static const char* const kLifecycleLabels[] = {
+                                "ValidUntilPresent (Default)", "OnlyValidNow (Sync Copy)"
+                            };
+                            int lifeIdx = static_cast<int>(diagOpts.tagLifecycle);
+                            if (lifeIdx < 0 || lifeIdx >= IM_ARRAYSIZE(kLifecycleLabels)) lifeIdx = 0;
+                            if (ImGui::Combo("Tag Lifecycle##dlssg_diag", &lifeIdx, kLifecycleLabels, IM_ARRAYSIZE(kLifecycleLabels))) {
+                                diagOpts.tagLifecycle = static_cast<edpe::DlssgTagLifecycle>(lifeIdx);
+                                diagChanged = true;
+                            }
+
+                            if (toggleSwitch("Tag HUDLess Color##dlssg_diag", &diagOpts.tagHudless, mStyle.useSwitches, mStyle, uiScale)) {
+                                diagChanged = true;
+                            }
+                            if (toggleSwitch("CameraFar = FLT_MAX (Infinite)##dlssg_diag", &diagOpts.useInfiniteCameraFar, mStyle.useSwitches, mStyle, uiScale)) {
+                                diagChanged = true;
+                            }
+
+                            if (ImGui::Button("Reset DLSS-G Diag")) {
+                                diagOpts = edpe::DlssgDiagOptions{};
+                                diagChanged = true;
+                            }
+
+                            if (diagChanged) {
+                                edpe::FgRuntime::instance().setDlssgDiagOptions(diagOpts);
+                            }
+
+                            if (edpe::FgRuntime::instance().wasDlssgCameraFarAutoReverted()) {
+                                ImGui::PushTextWrapPos(0.0f);
+                                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f),
+                                                   "CameraFar=FLT_MAX was rejected by Streamline and auto-reverted to 1e6.");
+                                ImGui::PopTextWrapPos();
+                            }
+                            if (fgBackendForDebug != edpe::FrameGenerationBackend::NvidiaDlssG) {
+                                TextDisabledWrapped("NVIDIA DLSS-G is not currently active; diagnostic overrides apply when DLSS-G is enabled.");
+                            }
+#else
+                            ImGui::TextDisabled("Built without Streamline SDK (EDPE_ENABLE_STREAMLINE=0).");
+#endif
                         }
                     }
                     endCard(mStyle, uiScale);

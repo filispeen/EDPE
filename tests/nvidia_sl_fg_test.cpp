@@ -99,6 +99,52 @@ int runUnitChecks() {
     backend.setDebugView(false);
     REQUIRE(!backend.isDebugViewEnabled());
     REQUIRE(backend.presentsRealFrame());
+
+    // Issue #51 DLSS-G diagnostic helpers and in-memory options round-trip.
+    const edpe::DlssgDiagOptions defaultDiag{};
+    REQUIRE(defaultDiag.depthSeparationPreset == edpe::DlssgDepthSepPreset::SdkDefault40);
+    REQUIRE(defaultDiag.cameraMatrixMode == edpe::DlssgCameraMatrixMode::Full);
+    REQUIRE(defaultDiag.tagLifecycle == edpe::DlssgTagLifecycle::ValidUntilPresent);
+    REQUIRE(defaultDiag.tagHudless);
+    REQUIRE(!defaultDiag.useInfiniteCameraFar);
+    REQUIRE(backend.diagOptions() == defaultDiag);
+    REQUIRE(!backend.wasCameraFarAutoReverted());
+
+    REQUIRE(std::fabs(edpe::resolveDlssgDepthSeparation(edpe::DlssgDepthSepPreset::SdkDefault40) - 40.0f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgDepthSeparation(edpe::DlssgDepthSepPreset::Sep5) - 5.0f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgDepthSeparation(edpe::DlssgDepthSepPreset::Sep0_5) - 0.5f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgDepthSeparation(edpe::DlssgDepthSepPreset::Sep0_05) - 0.05f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgDepthSeparation(edpe::DlssgDepthSepPreset::Sep0_005) - 0.005f) < 1e-6f);
+    REQUIRE(std::fabs(edpe::resolveDlssgDepthSeparation(static_cast<edpe::DlssgDepthSepPreset>(99u)) - 40.0f) < 1e-6f);
+
+    REQUIRE(std::fabs(edpe::resolveDlssgCameraFar(false) - 1.0e6f) < 1.0f);
+    REQUIRE(edpe::resolveDlssgCameraFar(true) == FLT_MAX);
+
+    REQUIRE(std::strcmp(edpe::dlssgCameraMatrixModeToString(edpe::DlssgCameraMatrixMode::Full), "Full") == 0);
+    REQUIRE(std::strcmp(edpe::dlssgCameraMatrixModeToString(edpe::DlssgCameraMatrixMode::IdentityClipToPrev), "IdentityClipToPrev") == 0);
+    REQUIRE(std::strcmp(edpe::dlssgTagLifecycleToString(edpe::DlssgTagLifecycle::ValidUntilPresent), "ValidUntilPresent") == 0);
+    REQUIRE(std::strcmp(edpe::dlssgTagLifecycleToString(edpe::DlssgTagLifecycle::OnlyValidNow), "OnlyValidNow") == 0);
+
+    edpe::FrameGenerationInputs hudInputs{};
+    hudInputs.hudlessColor = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x1000));
+    edpe::DlssgDiagOptions hudOff = defaultDiag;
+    hudOff.tagHudless = false;
+    REQUIRE(edpe::shouldTagSlHudless(true, hudInputs, defaultDiag));
+    REQUIRE(!edpe::shouldTagSlHudless(false, hudInputs, defaultDiag));
+    REQUIRE(!edpe::shouldTagSlHudless(true, hudInputs, hudOff));
+    hudInputs.hudlessColor = nullptr;
+    REQUIRE(!edpe::shouldTagSlHudless(true, hudInputs, defaultDiag));
+
+    edpe::DlssgDiagOptions customDiag{};
+    customDiag.depthSeparationPreset = edpe::DlssgDepthSepPreset::Sep0_05;
+    customDiag.cameraMatrixMode = edpe::DlssgCameraMatrixMode::IdentityClipToPrev;
+    customDiag.tagLifecycle = edpe::DlssgTagLifecycle::OnlyValidNow;
+    customDiag.tagHudless = false;
+    customDiag.useInfiniteCameraFar = true;
+    backend.setDiagOptions(customDiag);
+    REQUIRE(backend.diagOptions() == customDiag);
+    backend.setDiagOptions(defaultDiag);
+    REQUIRE(backend.diagOptions() == defaultDiag);
     return 0;
 }
 
