@@ -223,6 +223,7 @@ jobs:
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_RELEASE_CHANNEL_ID }}
+          NOTIFY_ROLE_ID: ${{ env['notify-release-role'] || vars['notify-release-role'] || vars.NOTIFY_RELEASE_ROLE || secrets['notify-release-role'] || secrets.NOTIFY_RELEASE_ROLE }}
           RELEASE_TAG: ${{ steps.package.outputs.tag }}
           RELEASE_URL: ${{ steps.release.outputs.url }}
           ARCHIVE_NAME: ${{ steps.package.outputs.archive_name }}
@@ -254,7 +255,7 @@ jobs:
             $downloadValue += " | [Nexus Mods]($nexusUrl)"
           }
 
-          $payload = @{
+          $payloadObj = @{
             embeds = @(
               @{
                 title = $title
@@ -269,7 +270,18 @@ jobs:
                 footer = @{ text = "EDPE Automated Release" }
               }
             )
-          } | ConvertTo-Json -Depth 6
+          }
+          $roleId = "$($env:NOTIFY_ROLE_ID)".Trim()
+          if ($roleId) {
+            $cleanRoleId = ($roleId -replace '[^\d]', '')
+            if ($cleanRoleId) {
+              $payloadObj.content = "<@&$cleanRoleId>"
+              $payloadObj.allowed_mentions = @{ roles = @($cleanRoleId) }
+            } else {
+              $payloadObj.content = $roleId
+            }
+          }
+          $payload = $payloadObj | ConvertTo-Json -Depth 6
 
           $headers = @{
             "Authorization" = "Bot $($env:DISCORD_BOT_TOKEN)"
