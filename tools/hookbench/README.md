@@ -46,6 +46,10 @@ an upscaler were running.
 
 ## Build
 
+Requirements: 64-bit Windows, CMake ≥ 3.25, an MSVC x64 toolset (Visual Studio 2022 or
+BuildTools; developer shell not required — plain shells work). `EDPE_DXGI` builds with no
+SDK fetch step.
+
 CMake, under the existing probe option `EDPE_BUILD_PROBES` (OFF by default):
 
 ```powershell
@@ -104,6 +108,12 @@ it looks broken but is not. NVIDIA/Intel: untested so far — first runs there a
 `--sleep-ms` / present-mode thresholds may need per-vendor retuning.
 
 ## Use
+
+**Requirements:** tier-1 runs need only the built exe + `dxgi.dll` (what the commands below
+produce) and a desktop with a D3D11 adapter. No game, no SDK, no PresentMon, no python, no
+admin for tier-1 sweeps. `-Capture` adds: PresentMon (auto-discovered, see below), python
+(`python`, on PATH), and a real desktop session — it presents on screen. Elite must be closed
+for every mode (guard refuses otherwise).
 
 Elite must be closed. Builds come from the CMake build dir (`-BuildDir`, default: auto-detected
 `build-ninja` or `build` at repo root) or from named archives under `<repo>\builds\<name>`:
@@ -257,6 +267,10 @@ validates harness health and the FG lifecycle; an in-game capture stays definiti
 evidence.
 
 ## Bisect
+
+Requirements: `git` on PATH; the worktree is created automatically (submodules initialized by
+the script). The build needs the MSVC toolset; a plain shell is wrapped in vcvars when one is
+found, so no developer shell needed.
 
 `bisect-step.ps1` builds `dxgi.dll` at a commit (Release, in `<worktree>\build-bisect`) and runs
 the map/rt/mixed sweep against it; `bisect-run.ps1` is the `git bisect run` helper (0 good / 1
