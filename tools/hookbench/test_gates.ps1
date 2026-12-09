@@ -40,7 +40,9 @@ if (-not $autoDetected) {
 }
 
 # exe presence probe (NOT run.ps1's full resolution - that is run.ps1's job): bin\ here or
-# anywhere under -BuildDir. Drives only the SKIP decisions below.
+# anywhere under -BuildDir. Drives the SKIP decisions below, and case 4 passes it to run.ps1
+# as -BinDir: the exe gate fires before the build precheck by design, so case 4 can only
+# reach the precheck when run.ps1 is pointed at a resolvable exe outside the empty -BuildDir.
 $exeHere = Join-Path $here 'bin\hookbench.exe'
 $exeInBuild = ''
 if ($BuildDir -and (Test-Path $BuildDir)) {
@@ -52,13 +54,14 @@ $haveExe = (Test-Path $exeHere) -or [bool]$exeInBuild
 $fail = 0
 # run-run.ps1: capture ONLY run.ps1's own errors (file-redirected stderr, exit code), never the
 # child bench's native stderr ("feature level 0xb000" goes to stdout inside run.ps1 and is
-# harmless noise here). Returns @{err=...; exit=...}.
-function Invoke-Run([hashtable]$params) {
+# harmless noise here). Returns @{err=...; exit=...}. -WorkingDirectory defaults to the
+# isolated folder so gate cases run in the unresolved state regardless of the caller's cwd.
+function Invoke-Run([hashtable]$params, [string]$WorkingDirectory = $isol) {
     $errFile = Join-Path $tmp "err-$([guid]::NewGuid().ToString('N').Substring(0,8)).txt"
     $outFile = Join-Path $tmp "out-$([guid]::NewGuid().ToString('N').Substring(0,8)).txt"
     $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $run)
     foreach ($k in $params.Keys) { $argv += @("-$k", "$($params[$k])") }
-    $p = Start-Process powershell -ArgumentList $argv -WorkingDirectory (Get-Location).Path -PassThru -Wait `
+    $p = Start-Process powershell -ArgumentList $argv -WorkingDirectory $WorkingDirectory -PassThru -Wait `
         -RedirectStandardError $errFile -RedirectStandardOutput $outFile
     return @{ err = (Get-Content $errFile -Raw -ErrorAction SilentlyContinue); exit = $p.ExitCode }
 }

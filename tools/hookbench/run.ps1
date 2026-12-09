@@ -2,8 +2,8 @@
 Runs hookbench against the system DLLs and a set of EDPE builds, in interleaved order (every
 configuration once per round), and writes one JSON line per phase to results.jsonl.
 
-Each EDPE configuration gets its own folder under out\hookbench-runs with hookbench.exe, the
-build's dxgi.dll, and an edpe.ini that sets: no upscaler, no frame generation, DEV=0,
+Each EDPE configuration gets its own folder under out\runs with hookbench.exe, the build's
+dxgi.dll, and an edpe.ini that sets: no upscaler, no frame generation, DEV=0,
 AutoSyncEliteConfig=0 (so Elite's own files are never touched), and the fast-path switches.
 
 Standalone layout: everything lives in this repository. -BuildDir holds build folders (default:
@@ -25,12 +25,13 @@ param(
     # auto-detected from -BuildDir (one config named 'current'). Named archives live under
     # <repo>\builds\<name>; a name that is also a folder under -BuildDir resolves there as well.
     # Builds that have the [Pipeline] DrawHookFastPath / UnmapFastPath switches. Empty = auto: every
-    # selected build whose dxgi.dll contains DrawHookFastPath (same binary-grep class as the T1 export
+    # selected build whose dxgi.dll contains DrawHookFastPath (same binary-grep class as the
     # probe) splits into -fp-on/-fp-off; a build without the switch runs once. Explicit list overrides.
     [string[]]$SwitchBuilds = @(),
     # Folder containing the freshly built dxgi.dll (the CMake binary dir, e.g. 'build' or
-    # 'build-ninja'). Default: the first existing of build-ninja, build (repo root). Used when
-    # -Builds is empty and also as the lookup folder for names in -Builds.
+    # 'build-ninja'). Default: the newest existing build* dir at repo root that contains a
+    # dxgi.dll (build-ninja and build are checked first). Used when -Builds is empty and also
+    # as the lookup folder for names in -Builds.
     [string]$BuildDir = '',
     [int]$Rounds = 3,
     [int]$Frames = 300,
@@ -93,19 +94,32 @@ if ($Builds.Count -eq 1 -and $Builds[0] -match ',') { $Builds = $Builds[0] -spli
 if ($SwitchBuilds.Count -eq 1 -and $SwitchBuilds[0] -match ',') { $SwitchBuilds = $SwitchBuilds[0] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ } }
 $root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 
-# Build-dir auto-detect: explicit -BuildDir wins; else every existing CMake binary dir at repo
-# root. 'build-ninja' and 'build' are the documented generator folders; any other build* dir
-# with a dxgi.dll is found too, so the harness works from any checkout layout. An explicit
-# -BuildDir is normalized to an absolute path even when it already contains dxgi.dll, so
-# Resolve-BuildDll and the precheck below never join a relative path against the wrong $root
-# (the caller's cwd is not the repo root).
+# Build-dir auto-detect: explicit -BuildDir wins; else the newest CMake binary dir at repo root
+# containing a dxgi.dll. 'build-ninja' and 'build' (the documented generator folders) are checked
+# first, newest of those; then any other build* dir, newest first - newest-first makes the pick
+# deterministic instead of Get-ChildItem order. An explicit -BuildDir is normalized to an absolute
+# path even when it already contains dxgi.dll, so Resolve-BuildDll and the precheck below never
+# join a relative path against the wrong $root (the caller's cwd is not the repo root).
+function Find-BuildDir([string[]]$names) {
+    $found = @()
+    foreach ($n in $names) {
+        $d = Join-Path $root $n
+        if (Test-Path $d) { $found += Get-Item $d }
+    }
+    return @($found | Sort-Object LastWriteTime -Descending)
+}
 if (-not $BuildDir) {
-    foreach ($cand in @('build-ninja', 'build')) {
-        if (Test-Path (Join-Path $root "$cand\dxgi.dll")) { $BuildDir = Join-Path $root $cand; break }
-        if (Test-Path (Join-Path $root "$cand\Release\dxgi.dll")) { $BuildDir = Join-Path $root "$cand\Release"; break }
+    foreach ($d in (Find-BuildDir @('build-ninja', 'build'))) {
+        if (Test-Path (Join-Path $d.FullName 'dxgi.dll')) { $BuildDir = $d.FullName; break }
+        foreach ($cfg in @('Release', 'RelWithDebInfo', 'Debug')) {
+            if (Test-Path (Join-Path $d.FullName "$cfg\dxgi.dll")) { $BuildDir = Join-Path $d.FullName $cfg; break }
+        }
+        if ($BuildDir) { break }
     }
     if (-not $BuildDir) {
-        foreach ($d in (Get-ChildItem $root -Directory -Filter 'build*' -ErrorAction SilentlyContinue)) {
+        $others = @(Get-ChildItem $root -Directory -Filter 'build*' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notin @('build-ninja', 'build') } | Sort-Object LastWriteTime -Descending)
+        foreach ($d in $others) {
             if (Test-Path (Join-Path $d.FullName 'dxgi.dll')) { $BuildDir = $d.FullName; break }
             foreach ($cfg in @('Release', 'RelWithDebInfo', 'Debug')) {
                 if (Test-Path (Join-Path $d.FullName "$cfg\dxgi.dll")) { $BuildDir = Join-Path $d.FullName $cfg; break }
@@ -148,29 +162,26 @@ if ($Builds.Count -eq 0) {
 }
 
 # Gate order: missing exe and running Elite fail before build resolution - they are the two
-# conditions no configuration can work around. The exe is resolved relative to this folder first,
-# then -BuildDir and the auto-detect candidates (same search order as above) - a source-tree run
-# without a staged bin\ copy still works.
-$exe = Join-Path $PSScriptRoot 'bin\hookbench.exe'
-if (-not (Test-Path $exe)) {
-    $exeDirs = @()
-    if ($BuildDir) { $exeDirs += $BuildDir }
-    foreach ($cand in @('build-ninja', 'build')) {
-        $full = Join-Path $root $cand
-        if ((Test-Path $full) -and ($exeDirs -notcontains $full)) { $exeDirs += $full }
-    }
-    foreach ($d in (Get-ChildItem $root -Directory -Filter 'build*' -ErrorAction SilentlyContinue)) {
-        if (($exeDirs -notcontains $d.FullName) -and (Test-Path (Join-Path $d.FullName 'dxgi.dll'))) { $exeDirs += $d.FullName }
-    }
-    foreach ($d in $exeDirs) {
-        foreach ($sub in @('', 'Release', 'RelWithDebInfo', 'Debug')) {
-            $c = if ($sub) { Join-Path (Join-Path $d $sub) 'hookbench.exe' } else { Join-Path $d 'hookbench.exe' }
-            if (Test-Path $c) { $exe = $c; break }
-        }
-        if (Test-Path $exe) { break }
+# conditions no configuration can work around. The exe is resolved newest-first across bin\ here,
+# -BuildDir and every other build* dir at repo root (a stale bin\ copy must not beat a fresh
+# CMake output; the search must mirror auto-detect, else an unspecified -BuildDir whose exe
+# lives in a build* dir would throw the exe hint before reaching the build precheck).
+$BuildDir = [string]$BuildDir  # stays '' when neither given nor auto-detected
+$exeDirs = @((Join-Path $PSScriptRoot 'bin'), $BuildDir)
+foreach ($d in (Find-BuildDir @('build-ninja', 'build'))) { $exeDirs += $d.FullName }
+foreach ($d in (Get-ChildItem $root -Directory -Filter 'build*' -ErrorAction SilentlyContinue)) {
+    if ($exeDirs -notcontains $d.FullName) { $exeDirs += $d.FullName }
+}
+$exeCandidates = @()
+foreach ($d in $exeDirs) {
+    if (-not $d) { continue }
+    foreach ($sub in @('', 'Release', 'RelWithDebInfo', 'Debug')) {
+        $c = if ($sub) { Join-Path (Join-Path $d $sub) 'hookbench.exe' } else { Join-Path $d 'hookbench.exe' }
+        if (Test-Path $c) { $exeCandidates += Get-Item $c }
     }
 }
-if (-not (Test-Path $exe)) { throw "build hookbench first: cmake --build <build-dir> --target hookbench -DEDPE_BUILD_PROBES=ON" }
+$exe = if ($exeCandidates.Count -gt 0) { ($exeCandidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName } else { '' }
+if (-not $exe) { throw "build hookbench first: cmake --build <build-dir> --target hookbench -DEDPE_BUILD_PROBES=ON" }
 if (Get-Process EliteDangerous64 -ErrorAction SilentlyContinue) { throw 'Elite is running; close it first.' }
 
 # SelfTest: override params to run 3 short captures validating the harness.
@@ -205,21 +216,31 @@ $OutDir = (Resolve-Path $OutDir).Path
 if ($Replay) { $Replay = (Resolve-Path $Replay).Path }
 $results = Join-Path $OutDir 'results.jsonl'
 $work = Join-Path $PSScriptRoot 'out\runs'
-if (-not $FfxDir) {
-    # FidelityFX DLLs for tier-2/FG: EDPE's own fetcher puts them under external\FidelityFX.
-    # FfxDir accepts a folder containing amd_fidelityfx_upscaler_dx12.dll; the fetcher is the
-    # documented way to populate it. EDPE_TEST_DIR (driver-harness convention) is honored too.
-    $candidates = @()
-    if ($env:EDPE_TEST_DIR) { $candidates += Join-Path $env:EDPE_TEST_DIR 'builds' }
-    $candidates += (Join-Path $root 'external\FidelityFX')
-    foreach ($cand in $candidates) {
-        if (Test-Path (Join-Path $cand 'amd_fidelityfx_upscaler_dx12.dll')) { $FfxDir = $cand; break }
+# FFX is only consumed when tier-2/FG is active (New-RunDir's copy condition and the FG
+# preflight). Discovering it on a tier-1 run would cost time and, when absent, throw before
+# any launch - a tier-1 sweep must work without FidelityFX on the machine.
+$needFfx = $Tier2 -or ($Backend -ge 0) -or $SceneMrt
+# Resolve-FfxDir: find a folder with the FFX DLLs (EDPE_TEST_DIR, external\FidelityFX). The
+# upscaler DLL is required for tier-2/FG runs; the FG-FG DLL is checked at its copy site.
+function Resolve-FfxDir {
+    $cands = @()
+    if ($env:EDPE_TEST_DIR) { $cands += Join-Path $env:EDPE_TEST_DIR 'builds' }
+    $cands += (Join-Path $root 'external\FidelityFX')
+    foreach ($cand in $cands) {
+        if (Test-Path (Join-Path $cand 'amd_fidelityfx_upscaler_dx12.dll')) { return $cand }
         $newest = Get-ChildItem $cand -Directory -ErrorAction SilentlyContinue |
             Where-Object { Test-Path (Join-Path $_.FullName 'amd_fidelityfx_upscaler_dx12.dll') } |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($newest) { $FfxDir = $newest.FullName; break }
+        if ($newest) { return $newest.FullName }
     }
-    if (-not $FfxDir) { throw "No FidelityFX DLLs found (checked external\FidelityFX, EDPE_TEST_DIR\builds); run tools\fetch_ffx_dx11.py or pass -FfxDir." }
+    return ''
+}
+if ($needFfx -and -not $FfxDir) {
+    # FidelityFX DLLs for tier-2/FG: EDPE's own fetcher puts them under external\FidelityFX.
+    # FfxDir accepts a folder containing amd_fidelityfx_upscaler_dx12.dll; the fetcher is the
+    # documented way to populate it. EDPE_TEST_DIR (driver-harness convention) is honored too.
+    $FfxDir = Resolve-FfxDir
+    if (-not $FfxDir) { throw "tier-2/FG run needs FidelityFX DLLs (checked external\FidelityFX, EDPE_TEST_DIR\builds); run tools\fetch_ffx_dx11.py or pass -FfxDir." }
 }
 
 # PresentMon discovery (explicit param wins): PATH command, AMD Adrenalin bundle, winget/Intel candidates.
@@ -252,13 +273,13 @@ function New-RunDir([string]$name, [string]$build, [int]$draw, [int]$unmap, [str
         $src = Resolve-BuildDll $build
         if (-not $src) { throw "build '$build': no dxgi.dll under builds\$build or -BuildDir" }
         Copy-Item (Join-Path $src '*.dll') $dir -Force
-        if ($Tier2 -or $Backend -ge 0 -or $SceneMrt) {
+        if ($needFfx) {
             Copy-Item (Join-Path $FfxDir 'amd_fidelityfx_*.dll') $dir -Force
             Copy-Item (Join-Path $FfxDir 'D3D12') $dir -Recurse -Force
         }
-        # NOTE: plain DrawHook= has no reader in any EDPE ref (Q2 closed) and $dh was never
-        # interpolated into the ini below - dead fallback, removed. -DrawHooks/-Tier2 on a build
-        # without EDPE_BeginDrawHooksForTest now fails pre-launch (export probe, T1).
+        # NOTE: plain DrawHook= has no reader in any EDPE ref (audited 2026-12) and $dh was
+        # never interpolated into the ini below - dead fallback, removed. -DrawHooks/-Tier2 on
+        # a build without EDPE_BeginDrawHooksForTest now fails pre-launch (export probe).
         $ini = @"
 [Upscaler]
 Backend=$backend
@@ -284,8 +305,8 @@ DepthStencilTracking=$ds
 
 # Configuration list: name, build, switches.
 if (-not $SwitchBuilds) {
-    # Auto-detect fast-path switch builds (empty -SwitchBuilds): binary grep, same class as the T1
-    # probe - a match means the ini key name exists in the build; builds without it run once.
+    # Auto-detect fast-path switch builds (empty -SwitchBuilds): binary grep, same class as the
+    # export probe below - a match means the ini key name exists in the build; builds without it run once.
     $SwitchBuilds = @($Builds | Where-Object {
         $src = Resolve-BuildDll $_
         $dll = if ($src) { Join-Path $src 'dxgi.dll' } else { '' }
@@ -344,10 +365,11 @@ foreach ($c in $configs) {
 }
 
 # Export probe: -DrawHooks/-Tier2 need EDPE_BeginDrawHooksForTest in the build's dxgi.dll.
-# Plain DrawHook= has no reader in any EDPE ref (Q2 closed), so a non-export build cannot force
-# hooks via ini: fail-named before launch instead of exiting 7 mid-run. Q1 closed by dumpbin:
-# export tables verified over all archives, no ordinal-only misses. -SimpleMatch: a regex '.'
-# would match any byte and could pass a corrupted name, silently measuring unhooked.
+# Plain DrawHook= has no reader in any EDPE ref (binary-grep audit over the whole tree,
+# 2026-12), so a non-export build cannot force hooks via ini: fail-named before launch
+# instead of exiting 7 mid-run. The grep was cross-checked against dumpbin export tables over
+# every archived dxgi.dll: no ordinal-only misses, no false positives. -SimpleMatch: a regex
+# '.' would match any byte and could pass a corrupted name, silently measuring unhooked.
 if ($DrawHooks -or $Tier2) {
     foreach ($c in $configs) {
         if (-not $c.Build) { continue }
@@ -407,11 +429,12 @@ for ($r = 1; $r -le $Rounds; $r++) {
                     $fgPresent = if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent }
                     $fgPreflightError = $null
                     if ($fgPresent -gt 0) {
+                        if (-not $FfxDir) { $FfxDir = Resolve-FfxDir }
                         $fgDll = Join-Path $c.Dir 'amd_fidelityfx_framegeneration_dx12.dll'
                         if (-not (Test-Path $fgDll)) {
-                            $src = Join-Path $FfxDir 'amd_fidelityfx_framegeneration_dx12.dll'
-                            if (-not (Test-Path $src)) {
-                                $fgPreflightError = "FG capture needs amd_fidelityfx_framegeneration_dx12.dll in $FfxDir"
+                            $src = if ($FfxDir) { Join-Path $FfxDir 'amd_fidelityfx_framegeneration_dx12.dll' } else { '' }
+                            if (-not $src -or -not (Test-Path $src)) {
+                                $fgPreflightError = "FG capture needs amd_fidelityfx_framegeneration_dx12.dll (no FfxDir resolved; run tools\fetch_ffx_dx11.py or pass -FfxDir)"
                             } else {
                                 try { Copy-Item $src $c.Dir -Force } catch { $fgPreflightError = "copy FG DLL failed: $_" }
                             }
@@ -431,11 +454,11 @@ for ($r = 1; $r -le $Rounds; $r++) {
                     # is '<unknown>'); the analyzer filters by name.
                     $hb = $null
                     $captureStart = Get-Date
-                    # hookbench renders CaptureSeconds*240+60 frames at ~250fps (4ms sleep) plus warmup and the
-                    # pre-phase, so it runs a little past CaptureSeconds. The deadline is a backstop only: the
-                    # round passes as soon as PresentMon's --timed window closes and flushes a CSV with frames.
-                    $captureDeadline = $captureStart.AddSeconds($CaptureSeconds + 30)
+                    # The wrapper's --timed window is the real bound on PresentMon; hookbench itself
+                    # is stopped in the finally below. No separate deadline here (a second one would
+                    # be unenforced theater).
                     $status = 'unknown'
+                    $pmExit = -1  # -1 = the wrapper never reported an exit code (crashed); distinct from its documented 0/2/3
                     $lastHeartbeat = $null
                     $heartbeatFile = Join-Path $capDir "heartbeat-r$r-j$j.txt"
                     try {

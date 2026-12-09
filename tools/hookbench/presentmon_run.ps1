@@ -5,8 +5,8 @@
 # -OutFile: the folder must already exist (Resolve-Path fails otherwise) and any existing file is overwritten,
 # so a retry with the same name works from any shell. run.ps1 creates its folders itself.
 # Usage (ONE LINE each, paths relative to the repository root):
-#   direct, non-elevated, delay inline (works in any shell; OutFile folder must exist):
-#               powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Sleep 20; & 'tools\hookbench\presentmon_run.ps1' -OutFile 'out\<name>.csv' -DurationSeconds 60"
+#   direct, non-elevated, delay inline (works in any shell; create the out dir first):
+#               powershell -NoProfile -ExecutionPolicy Bypass -Command "New-Item -ItemType Directory -Force tools\hookbench\out | Out-Null; Start-Sleep 20; & 'tools\hookbench\presentmon_run.ps1' -OutFile 'tools\hookbench\out\<name>.csv' -DurationSeconds 60"
 #   elevated (name filter works there):
 #               powershell -NoProfile -ExecutionPolicy Bypass -File tools\hookbench\presentmon_run.ps1 -OutFile out\<name>.csv -DurationSeconds 60 -ProcessName EliteDangerous64.exe
 # Why this exists: PresentMon leaks its ETW trace session unless it is torn down explicitly, and Intel treats

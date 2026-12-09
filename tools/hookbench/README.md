@@ -73,8 +73,8 @@ scene depth, so each draw runs the weapon-motion capture checks that `DrawHookFa
 
 **Export probe:** `run.ps1 -DrawHooks`/`-Tier2` probes each build's `dxgi.dll` for
 `EDPE_BeginDrawHooksForTest` before launching and fails-named on a build without it. There is no
-ini fallback: plain `DrawHook=` has no reader in any EDPE ref (Q2 audit closed 2026-12-08,
-binary grep over the whole tree). The probe uses `-SimpleMatch` — a regex `.` would match any
+ini fallback: plain `DrawHook=` has no reader in any EDPE ref (binary-grep audit over the
+whole tree, 2026-12). The probe uses `-SimpleMatch` — a regex `.` would match any
 byte and could pass a corrupted name, silently measuring unhooked.
 
 `--scene-mrt 1` (or `run.ps1 -SceneMrt`) builds a Cobra-shaped main-scene pass: 4 MRT color
@@ -140,8 +140,9 @@ Direct `hookbench.exe` invocation (no ini generation):
 `run.ps1` params beyond `-Builds`/`-Rounds`:
 
 - `-BuildDir <dir>`: folder holding the built `dxgi.dll` (CMake binary dir; per-config
-  subfolders like `Release\` are resolved automatically). Default: first existing of
-  `build-ninja`, `build`.
+  subfolders like `Release\` are resolved automatically). Default: the newest existing
+  `build*` dir at repo root that contains a dxgi.dll (`build-ninja` and `build` checked
+  first, newest-first so the pick is deterministic).
 - `-Backend N`: overrides the ini `[Upscaler] Backend` value. 0=None (bypass), 1=NvidiaDlss,
   2=AmdFsr (FSR 3.1), 3=Taa (Modded TAA, reactive ON, no FFX DLLs), 4=BasicTaa upstream. On
   branches with FSR 4, Backend=4 is remapped to AMD FSR 4 (`AmdFsr4`). Reactive is requested only

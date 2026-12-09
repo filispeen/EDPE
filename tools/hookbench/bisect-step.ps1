@@ -16,7 +16,10 @@ param(
     [Parameter(Mandatory)][string]$Commit,
     [string]$Worktree = '',
     [int]$Rounds = 2,
-    [int]$Frames = 200
+    [int]$Frames = 200,
+    # CMake generator. Default: honor an existing build cache's generator; otherwise 'Visual
+    # Studio 17 2022' (Ninja is not assumed present).
+    [string]$Generator = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -25,25 +28,37 @@ if (-not $Worktree) {
     if (-not (Test-Path (Join-Path $Worktree '.git'))) {
         git -C $root worktree add -q --detach $Worktree $Commit
         if ($LASTEXITCODE -ne 0) { throw "could not create the bisect worktree $Worktree" }
+        # EDPE keeps imgui as a submodule; a new worktree must populate it or configure fails.
+        git -C $Worktree submodule update --init external/imgui | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "submodule init failed in $Worktree" }
     }
 }
 $sha = (git -C $Worktree rev-parse --short=7 $Commit).Trim()
 $build = Join-Path $Worktree 'build-bisect'
+$stamp = Join-Path $build 'bisect-sha.txt'
 
-if (-not (Test-Path (Join-Path $build 'Release\dxgi.dll'))) {
-    git -C $Worktree checkout -q --detach $sha
-    if ($LASTEXITCODE -ne 0) { throw "checkout $sha failed" }
+# Checkout FIRST, then rebuild unless the stamp proves this exact sha is already built. Keying
+# on file existence alone would measure a previous commit's DLL under the new sha (the
+# dirty-build misattribution class this harness exists to avoid).
+git -C $Worktree checkout -q --detach $sha
+if ($LASTEXITCODE -ne 0) { throw "checkout $sha failed" }
+if ((Get-Content $stamp -ErrorAction SilentlyContinue).Trim() -ne $sha) {
     if (-not (Test-Path (Join-Path $build 'CMakeCache.txt'))) {
-        cmake -S $Worktree -B $build -G 'Visual Studio 17 2022' -A x64 | Out-Null
+        if (-not $Generator) { $Generator = 'Visual Studio 17 2022' }
+        cmake -S $Worktree -B $build -G $Generator -A x64 | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
+    } elseif ($Generator) {
+        # Existing cache with a different generator: re-configure would clash; honor the cache.
+        Write-Host "note: honoring existing build-cache generator, ignoring -Generator $Generator"
     }
-    cmake --build $build --config Release --target EDPE_DXGI -- /m /v:minimal | Out-Null
+    cmake --build $build --config Release --target EDPE_DXGI | Out-Null
     if ($LASTEXITCODE -ne 0) {
         # Re-configure once: CMakeLists may have changed between commits.
         cmake -S $Worktree -B $build | Out-Null
-        cmake --build $build --config Release --target EDPE_DXGI -- /m /v:minimal | Select-Object -Last 20
+        cmake --build $build --config Release --target EDPE_DXGI | Select-Object -Last 20
         if ($LASTEXITCODE -ne 0) { throw "build of $sha failed" }
     }
+    Set-Content -Path $stamp -Value $sha -Encoding ascii
 }
 
 $out = Join-Path $PSScriptRoot "out\bisect\$sha"
