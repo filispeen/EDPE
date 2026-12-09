@@ -93,16 +93,31 @@ if ($Builds.Count -eq 1 -and $Builds[0] -match ',') { $Builds = $Builds[0] -spli
 if ($SwitchBuilds.Count -eq 1 -and $SwitchBuilds[0] -match ',') { $SwitchBuilds = $SwitchBuilds[0] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ } }
 $root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 
-# Build-dir auto-detect: explicit -BuildDir wins; else the first existing CMake binary dir at repo
-# root. 'build-ninja' is the documented default generator folder, 'build' the common alternative.
+# Build-dir auto-detect: explicit -BuildDir wins; else every existing CMake binary dir at repo
+# root. 'build-ninja' and 'build' are the documented generator folders; any other build* dir
+# with a dxgi.dll is found too, so the harness works from any checkout layout. An explicit
+# -BuildDir is normalized to an absolute path even when it already contains dxgi.dll, so
+# Resolve-BuildDll and the precheck below never join a relative path against the wrong $root
+# (the caller's cwd is not the repo root).
 if (-not $BuildDir) {
     foreach ($cand in @('build-ninja', 'build')) {
         if (Test-Path (Join-Path $root "$cand\dxgi.dll")) { $BuildDir = Join-Path $root $cand; break }
         if (Test-Path (Join-Path $root "$cand\Release\dxgi.dll")) { $BuildDir = Join-Path $root "$cand\Release"; break }
     }
-} elseif (-not [System.IO.Path]::IsPathRooted($BuildDir)) {
-    $BuildDir = (Resolve-Path (Join-Path $root $BuildDir) -ErrorAction SilentlyContinue).Path
-    if (-not $BuildDir) { throw "-BuildDir '$($PSBoundParameters['BuildDir'])' does not exist under $root" }
+    if (-not $BuildDir) {
+        foreach ($d in (Get-ChildItem $root -Directory -Filter 'build*' -ErrorAction SilentlyContinue)) {
+            if (Test-Path (Join-Path $d.FullName 'dxgi.dll')) { $BuildDir = $d.FullName; break }
+            foreach ($cfg in @('Release', 'RelWithDebInfo', 'Debug')) {
+                if (Test-Path (Join-Path $d.FullName "$cfg\dxgi.dll")) { $BuildDir = Join-Path $d.FullName $cfg; break }
+            }
+            if ($BuildDir) { break }
+        }
+    }
+} else {
+    $explicit = $BuildDir
+    if (-not [System.IO.Path]::IsPathRooted($explicit)) { $explicit = Join-Path $root $explicit }
+    $BuildDir = (Resolve-Path $explicit -ErrorAction SilentlyContinue).Path
+    if (-not $BuildDir) { throw "-BuildDir '$explicit' does not exist" }
     # Multi-config generators keep the DLL in a per-config subfolder; prefer Release.
     if (-not (Test-Path (Join-Path $BuildDir 'dxgi.dll'))) {
         foreach ($cfg in @('Release', 'RelWithDebInfo', 'Debug')) {
@@ -111,11 +126,17 @@ if (-not $BuildDir) {
     }
 }
 
-# Build name -> dxgi.dll folder: the build dir first (a freshly built dxgi.dll is always current;
-# an archive name that also lives in -BuildDir would otherwise shadow it with stale bits), then
-# named archives under <repo>\builds\<name> for multi-build A/B.
+# Build name -> dxgi.dll folder. 'current' (and any name matching an explicit -BuildDir's
+# folder) is the build dir itself. Every other name MUST be a staged archive under
+# <repo>\builds\<name>: if it is not, return '' and the precheck fails named. Never fall back
+# to the build dir for an unknown name - that would measure the current build under a wrong
+# label, silently.
 function Resolve-BuildDll([string]$name) {
-    if ($BuildDir -and (Test-Path (Join-Path $BuildDir 'dxgi.dll'))) { return $BuildDir }
+    if ($name -eq 'current') {
+        if ($BuildDir -and (Test-Path (Join-Path $BuildDir 'dxgi.dll'))) { return $BuildDir }
+        return ''
+    }
+    if ($BuildDir -and ((Split-Path $BuildDir -Leaf) -eq $name) -and (Test-Path (Join-Path $BuildDir 'dxgi.dll'))) { return $BuildDir }
     $arch = Join-Path $root "builds\$name\dxgi.dll"
     if (Test-Path $arch) { return (Split-Path $arch -Parent) }
     return ''
@@ -126,7 +147,29 @@ if ($Builds.Count -eq 0) {
     if ($BuildDir -and (Test-Path (Join-Path $BuildDir 'dxgi.dll'))) { $Builds = @('current') }
 }
 
+# Gate order: missing exe and running Elite fail before build resolution - they are the two
+# conditions no configuration can work around. The exe is resolved relative to this folder first,
+# then -BuildDir and the auto-detect candidates (same search order as above) - a source-tree run
+# without a staged bin\ copy still works.
 $exe = Join-Path $PSScriptRoot 'bin\hookbench.exe'
+if (-not (Test-Path $exe)) {
+    $exeDirs = @()
+    if ($BuildDir) { $exeDirs += $BuildDir }
+    foreach ($cand in @('build-ninja', 'build')) {
+        $full = Join-Path $root $cand
+        if ((Test-Path $full) -and ($exeDirs -notcontains $full)) { $exeDirs += $full }
+    }
+    foreach ($d in (Get-ChildItem $root -Directory -Filter 'build*' -ErrorAction SilentlyContinue)) {
+        if (($exeDirs -notcontains $d.FullName) -and (Test-Path (Join-Path $d.FullName 'dxgi.dll'))) { $exeDirs += $d.FullName }
+    }
+    foreach ($d in $exeDirs) {
+        foreach ($sub in @('', 'Release', 'RelWithDebInfo', 'Debug')) {
+            $c = if ($sub) { Join-Path (Join-Path $d $sub) 'hookbench.exe' } else { Join-Path $d 'hookbench.exe' }
+            if (Test-Path $c) { $exe = $c; break }
+        }
+        if (Test-Path $exe) { break }
+    }
+}
 if (-not (Test-Path $exe)) { throw "build hookbench first: cmake --build <build-dir> --target hookbench -DEDPE_BUILD_PROBES=ON" }
 if (Get-Process EliteDangerous64 -ErrorAction SilentlyContinue) { throw 'Elite is running; close it first.' }
 
@@ -140,6 +183,10 @@ if ($SelfTest) {
     $CaptureSeconds = 5
     # First run (system) no FG, second run (current build) with FG. Handled in the config loop below.
 }
+
+# No builds at all (no -Builds, no build dir with dxgi.dll): the sweep would silently run the
+# system baseline only. Fail named instead - a sweep without an EDPE config measures nothing.
+if ($Builds.Count -eq 0) { throw "no builds to measure: pass -Builds or -BuildDir (or build EDPE_DXGI into build-ninja/build)" }
 
 # A capture sweep must not orphan hookbench.exe or PresentMon: a leftover hookbench locks its own exe
 # (Copy-Item fails on the next run) and a leftover PresentMon holds the ETW session.
