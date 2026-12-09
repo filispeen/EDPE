@@ -43,6 +43,8 @@ VKD3D_TARGETS: list[tuple[str, str, str, str, list[str]]] = [
      ["EDPE_MOTION_HAS_WEAPON=1", "EDPE_MOTION_HAS_CELESTIAL=1", "EDPE_MOTION_GPU_CAMERAS=0", "EDPE_NO_GATHER=1"]),
     ("src/motion_shader.h", "kMotionShader", "cs_cockpit_tiles", "cs_5_0",
      ["EDPE_COCKPIT_TILE_PASS=1", "EDPE_NO_LDS=1"]),
+    ("src/motion_shader.h", "kMotionShader", "cs_fg_dilate_mvec", "cs_5_0",
+     ["EDPE_FG_DILATE_PASS=1"]),
     ("src/residual_flow_shader.h", "kRFlowPyr0Shader", "cs_rflow_pyr0", "cs_5_0", []),
     ("src/residual_flow_shader.h", "kRFlowPyr1Shader", "cs_rflow_pyr1", "cs_5_0", []),
     ("src/residual_flow_shader.h", "kRFlowCoarseShader", "cs_rflow_coarse", "cs_5_0", []),

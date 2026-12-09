@@ -105,6 +105,54 @@ int testCameraMatricesAgainstMotion() {
                      matMx, matMy, refMx, refMy);
         return fail("clipToPrevClip reprojection mismatch");
     }
+
+    // Large-coordinate (~5000 m) precision test: clipToPrevClip must match MotionPass + mvecScale (< 1e-5 UV).
+    edpe::CameraProjection farPrev = prev;
+    farPrev.worldFromView[3] = 5123.45f;
+    farPrev.worldFromView[7] = -4987.62f;
+    farPrev.worldFromView[11] = 5341.28f;
+    edpe::CameraProjection farNow = farPrev;
+    // Small yaw rotation (0.015 rad) + 0.35 m step at ~5000 m from origin.
+    const float ang = 0.015f;
+    const float ca = std::cos(ang), sa = std::sin(ang);
+    for (int row = 0; row < 3; ++row) {
+        const float rx = farPrev.worldFromView[row * 4 + 0];
+        const float rz = farPrev.worldFromView[row * 4 + 2];
+        farNow.worldFromView[row * 4 + 0] = rx * ca + rz * sa;
+        farNow.worldFromView[row * 4 + 2] = -rx * sa + rz * ca;
+    }
+    farNow.worldFromView[3] += 0.25f;
+    farNow.worldFromView[7] -= 0.15f;
+    farNow.worldFromView[11] += 0.20f;
+
+    edpe::FgCameraMatrices farMats{};
+    if (!edpe::computeFgCameraMatrices(farNow, farPrev, &farMats)) {
+        return fail("computeFgCameraMatrices failed at ~5000m");
+    }
+    float farRefMx = 0.0f, farRefMy = 0.0f;
+    if (!edpe::cameraDepthMotion(farNow, farPrev, W, H, px, py, rawDepth, &farRefMx, &farRefMy)) {
+        return fail("cameraDepthMotion failed at ~5000m");
+    }
+    const float* fm = farMats.clipToPrevClip;
+    const double fcx = ndcX * fm[0] + ndcY * fm[4] + rawDepth * fm[8] + fm[12];
+    const double fcy = ndcX * fm[1] + ndcY * fm[5] + rawDepth * fm[9] + fm[13];
+    const double fcw = ndcX * fm[3] + ndcY * fm[7] + rawDepth * fm[11] + fm[15];
+    if (fcw <= 0.0) return fail("clipToPrevClip produced non-positive W at ~5000m");
+
+    const double curUvX = (px + 0.5) / static_cast<double>(W);
+    const double curUvY = (py + 0.5) / static_cast<double>(H);
+    const double mvecScaleX = 1.0 / static_cast<double>(W);
+    const double mvecScaleY = 1.0 / static_cast<double>(H);
+    const double prevUvFromMotionX = curUvX + static_cast<double>(farRefMx) * mvecScaleX;
+    const double prevUvFromMotionY = curUvY + static_cast<double>(farRefMy) * mvecScaleY;
+    const double prevUvFromMatX = ((fcx / fcw) + 1.0) * 0.5;
+    const double prevUvFromMatY = (1.0 - (fcy / fcw)) * 0.5;
+    if (std::fabs(prevUvFromMatX - prevUvFromMotionX) >= 1e-5 ||
+        std::fabs(prevUvFromMatY - prevUvFromMotionY) >= 1e-5) {
+        std::fprintf(stderr, "~5000m UV mismatch: mat=(%.8f,%.8f) motion=(%.8f,%.8f)\n",
+                     prevUvFromMatX, prevUvFromMatY, prevUvFromMotionX, prevUvFromMotionY);
+        return fail("clipToPrevClip vs MotionPass+mvecScale mismatch at ~5000m");
+    }
     return 0;
 }
 

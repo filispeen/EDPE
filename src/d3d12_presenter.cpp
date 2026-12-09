@@ -237,6 +237,10 @@ void D3D12ProxyPresenter::shutdownInternal(bool keepBridge) {
     bufferCount_ = 0;
     swapChainFlags_ = 0;
     tearingSupported_ = false;
+    prePresentMarkerCb_ = nullptr;
+    postPresentMarkerCb_ = nullptr;
+    submitAbortedMarkerCb_ = nullptr;
+    presentMarkerUserCtx_ = nullptr;
     lastPresentDoneFence_ = 0;
     lastLoggedSyncInterval_ = ~0u;
     initialized_ = false;
@@ -524,14 +528,24 @@ bool D3D12ProxyPresenter::presentFromD3D11Texture(ID3D11DeviceContext4* ctx4,
     if (outGpuPrepareMs) *outGpuPrepareMs = 0.0;
 
     std::shared_lock lock(presentResizeMutex_);
+    auto abortSubmit = [&]() -> bool {
+        const auto abortCb = submitAbortedMarkerCb_;
+        void* const abortCtx = presentMarkerUserCtx_;
+        lock.unlock();
+        if (abortCb) {
+            abortCb(abortCtx);
+        }
+        return false;
+    };
+
     const uint32_t expectedSlot = bridge_.nextAllocatorSlot();
     if (!initialized_ || !ctx4 || !srcD3D11 || !swapChain_ ||
         !sharedInputs_[expectedSlot].isValid()) {
-        return false;
+        return abortSubmit();
     }
 
     const UINT bbIdx = swapChain_->GetCurrentBackBufferIndex();
-    if (bbIdx >= backBuffers_.size() || !backBuffers_[bbIdx]) return false;
+    if (bbIdx >= backBuffers_.size() || !backBuffers_[bbIdx]) return abortSubmit();
     ID3D12Resource* backBuffer = backBuffers_[bbIdx].Get();
 
     // 1. Wait on GPU for prior D3D12 Present/FG reads on this ring slot before overwriting it.
@@ -547,7 +561,7 @@ bool D3D12ProxyPresenter::presentFromD3D11Texture(ID3D11DeviceContext4* ctx4,
     uint32_t slot = 0;
     bool didCpuWait = false;
     auto* cmdList = bridge_.beginCommandList(slot, &didCpuWait);
-    if (!cmdList) return false;
+    if (!cmdList) return abortSubmit();
     if (didCpuWait) {
         const uint64_t waits = bridge_.cpuWaitCount();
         if (waits <= 4 || (waits % 60) == 0) {
@@ -612,7 +626,7 @@ bool D3D12ProxyPresenter::presentFromD3D11Texture(ID3D11DeviceContext4* ctx4,
     }
 
     if (bridge_.submitAfterD3D11Signal(ctx4, slot, true) == 0) {
-        return false;
+        return abortSubmit();
     }
 
     UINT presentFlags = flags;

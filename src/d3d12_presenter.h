@@ -199,9 +199,11 @@ public:
     using PresentMarkerCallback = void (*)(void* userCtx);
     void setPresentMarkerHooks(PresentMarkerCallback prePresent,
                                PresentMarkerCallback postPresent,
-                               void* userCtx) {
+                               void* userCtx,
+                               PresentMarkerCallback submitAborted = nullptr) {
         prePresentMarkerCb_ = prePresent;
         postPresentMarkerCb_ = postPresent;
+        submitAbortedMarkerCb_ = submitAborted;
         presentMarkerUserCtx_ = userCtx;
     }
 
@@ -247,6 +249,7 @@ private:
     void* prePresentUserCtx_ = nullptr;
     PresentMarkerCallback prePresentMarkerCb_ = nullptr;
     PresentMarkerCallback postPresentMarkerCb_ = nullptr;
+    PresentMarkerCallback submitAbortedMarkerCb_ = nullptr;
     void* presentMarkerUserCtx_ = nullptr;
     uint64_t lastPresentDoneFence_ = 0;
     UINT lastLoggedSyncInterval_ = ~0u;
