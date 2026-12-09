@@ -39,21 +39,39 @@ if (-not $autoDetected) {
     }
 }
 
-# exe presence probe (NOT run.ps1's full resolution - that is run.ps1's job): bin\ here or
-# anywhere under -BuildDir. Drives the SKIP decisions below, and case 4 passes it to run.ps1
-# as -BinDir: the exe gate fires before the build precheck by design, so case 4 can only
-# reach the precheck when run.ps1 is pointed at a resolvable exe outside the empty -BuildDir.
-# NOTE: case 4 passing depends on run.ps1's exe search mirroring build-dir auto-detect
-# (bin\, -BuildDir, every build* dir at repo root). If that search narrows, case 4 must
-# stage the exe explicitly.
-$exeHere = Join-Path $here 'bin\hookbench.exe'
-$exeInBuild = ''
-if ($BuildDir -and (Test-Path $BuildDir)) {
-    # Newest-first, like run.ps1's exe search: the probe must agree with what run.ps1 picks.
-    $found = @(Get-ChildItem $BuildDir -Recurse -Filter hookbench.exe -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
-    if ($found.Count) { $exeInBuild = $found[0].FullName }
+# exe presence probe: mirrors run.ps1's search order (bin\ here, then the build dirs it would
+# auto-detect: -BuildDir if given, else any build* dir at repo root holding a dxgi.dll, newest
+# first). Drives the SKIP decisions below. Cases 1/3/5/6 run WITHOUT -BuildDir on purpose, to
+# exercise the unresolved state; if this probe only looks under an explicit -BuildDir it will
+# disagree with run.ps1 on a machine where auto-detect finds a build (case 5 then fails because
+# run.ps1 resolves the exe and reaches the build precheck first).
+function Find-Exe($probeRoot) {
+    $c = Join-Path $probeRoot 'hookbench.exe'
+    if (Test-Path $c) { return (Get-Item $c) }
+    foreach ($sub in @('Release', 'RelWithDebInfo', 'Debug')) {
+        $c2 = Join-Path (Join-Path $probeRoot $sub) 'hookbench.exe'
+        if (Test-Path $c2) { return (Get-Item $c2) }
+    }
+    return $null
 }
-$haveExe = (Test-Path $exeHere) -or [bool]$exeInBuild
+$exeCandidates = @()
+$e0 = Find-Exe (Join-Path $here 'bin')
+if ($e0) { $exeCandidates += $e0 }
+if ($BuildDir -and (Test-Path $BuildDir)) {
+    # explicit -BuildDir: recursive, run.ps1 searches it whole.
+    $exeCandidates += @(Get-ChildItem $BuildDir -Recurse -Filter hookbench.exe -ErrorAction SilentlyContinue)
+} else {
+    # no -BuildDir: mirror run.ps1's auto-detect dirs (shallow + config subfolders).
+    foreach ($d in (Get-ChildItem $root -Directory -Filter 'build*' -ErrorAction SilentlyContinue)) {
+        if ((Test-Path (Join-Path $d.FullName 'dxgi.dll')) -or
+            (@('Release','RelWithDebInfo','Debug') | Where-Object { Test-Path (Join-Path $d.FullName "$_\dxgi.dll") }).Count) {
+            $e = Find-Exe $d.FullName
+            if ($e) { $exeCandidates += $e }
+        }
+    }
+}
+$exeCandidates = @($exeCandidates | Sort-Object LastWriteTime -Descending)
+$haveExe = $exeCandidates.Count -gt 0
 
 $fail = 0
 # run-run.ps1: capture ONLY run.ps1's own errors (file-redirected stderr, exit code), never the
