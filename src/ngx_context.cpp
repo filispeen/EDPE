@@ -428,7 +428,20 @@ bool NgxContext::initialize(ID3D11Device* device, ID3D11DeviceContext* context) 
         &common,
         NVSDK_NGX_Version_API);
 
+    auto cleanupPartialInit = []() {
+        if (g_ngx_params) {
+            NVSDK_NGX_D3D11_DestroyParameters(g_ngx_params);
+            g_ngx_params = nullptr;
+        }
+        if (g_ngx_device) {
+            NVSDK_NGX_D3D11_Shutdown1(g_ngx_device);
+            g_ngx_device = nullptr;
+        }
+        g_ngx_capture_overrides.store(false, std::memory_order_release);
+    };
+
     if (r != NVSDK_NGX_Result_Success) {
+        g_ngx_device = nullptr;
         g_ngx_capture_overrides.store(false, std::memory_order_release);
         if (GetModuleHandleW(L"renderdoc.dll") != nullptr) {
             swprintf_s(g_status_msg,
@@ -449,6 +462,7 @@ bool NgxContext::initialize(ID3D11Device* device, ID3D11DeviceContext* context) 
     if (r != NVSDK_NGX_Result_Success || !g_ngx_params) {
         swprintf_s(g_status_msg, L"NGX GetCapabilityParameters failed: 0x%08X", static_cast<unsigned>(r));
         EdpeLog(g_status_msg);
+        cleanupPartialInit();
         return false;
     }
 
@@ -465,6 +479,7 @@ bool NgxContext::initialize(ID3D11Device* device, ID3D11DeviceContext* context) 
             swprintf_s(g_status_msg, L"NGX SuperSampling unavailable (result=0x%08X)", static_cast<unsigned>(init_result));
         }
         EdpeLog(g_status_msg);
+        cleanupPartialInit();
         return false;
     }
 
