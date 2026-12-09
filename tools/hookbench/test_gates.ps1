@@ -49,8 +49,9 @@ if (-not $autoDetected) {
 $exeHere = Join-Path $here 'bin\hookbench.exe'
 $exeInBuild = ''
 if ($BuildDir -and (Test-Path $BuildDir)) {
-    $found = Get-ChildItem $BuildDir -Recurse -Filter hookbench.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($found) { $exeInBuild = $found.FullName }
+    # Newest-first, like run.ps1's exe search: the probe must agree with what run.ps1 picks.
+    $found = @(Get-ChildItem $BuildDir -Recurse -Filter hookbench.exe -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    if ($found.Count) { $exeInBuild = $found[0].FullName }
 }
 $haveExe = (Test-Path $exeHere) -or [bool]$exeInBuild
 

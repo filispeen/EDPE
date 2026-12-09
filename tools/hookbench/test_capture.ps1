@@ -21,7 +21,21 @@ $ErrorActionPreference = 'Continue'
 $here = $PSScriptRoot
 $wrapper = Join-Path $here 'presentmon_run.ps1'
 $analyzer = Join-Path $here 'present_mode_timeline.py'
-$hookbench = Join-Path $here 'bin\hookbench.exe'
+$hookbench = ''
+foreach ($sub in @('', 'Release', 'RelWithDebInfo', 'Debug')) {
+    $c = if ($sub) { Join-Path (Join-Path $here "bin\$sub") 'hookbench.exe' } else { Join-Path $here 'bin\hookbench.exe' }
+    if (Test-Path $c) { $hookbench = $c; break }
+}
+if (-not $hookbench) {
+    # Same newest-first search as run.ps1: bin\ here, then every build* dir at repo root.
+    $rootDir = Resolve-Path (Join-Path $here '..\..')
+    $cands = @()
+    foreach ($d in (Get-ChildItem $rootDir -Directory -Filter 'build*' -ErrorAction SilentlyContinue)) {
+        $cands += @(Get-ChildItem $d.FullName -Recurse -Filter hookbench.exe -ErrorAction SilentlyContinue)
+    }
+    $cands = @($cands | Sort-Object LastWriteTime -Descending)
+    if ($cands.Count) { $hookbench = $cands[0].FullName }
+}
 $tmp = Join-Path $env:TEMP 'opencode'
 New-Item -ItemType Directory -Force $tmp | Out-Null
 

@@ -54,11 +54,15 @@ function Test-SessionAlive([string]$name) {
     return ($q -match [regex]::Escape($name))
 }
 function Stop-PresentMon {
-    # Last-resort cleanup in finally: kill any live PresentMon and terminate the named session so no ETW trace
+    # Last-resort cleanup in finally: kill OUR live PresentMon and terminate the named session so no ETW trace
     # is orphaned on an error, Ctrl+C, or kill. --terminate_existing_session is the flag that frees a lingering
-    # session (--stop_existing_session only applies at startup and would leak it here).
+    # session (--stop_existing_session only applies at startup and would leak it here). Kill by OUR session name
+    # on the command line, never by image name: a parallel user's capture must survive our teardown.
     if ($pm) { try { if (-not $pm.HasExited) { Stop-Process -Id $pm.Id -Force } } catch {} }
-    Get-Process PresentMon-x64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-CimInstance Win32_Process -Filter "Name='PresentMon-x64.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like "*$SessionName*" } | ForEach-Object {
+            try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+        }
     & $PresentMon --terminate_existing_session --session_name $SessionName 2>&1 | Out-Null
     if (Test-SessionAlive $SessionName) { Write-Warning "finally: session $SessionName still alive after teardown; a leaked session may wedge later captures." }
 }
@@ -82,13 +86,17 @@ try {
     Write-Host "PresentMon: session=$SessionName duration=${DurationSeconds}s out=$OutFile"
     $pm = Start-Process -FilePath $PresentMon -ArgumentList $args -PassThru
     # Wait for the timed window plus a flush grace. --terminate_after_timed exits PresentMon on its own; if it
-    # ever lingers, kill by name so the session can be torn down below.
+    # ever lingers, kill by OUR session name so the session can be torn down below. Never kill by image name:
+    # that would nuke a parallel user's capture (the same rule as run.ps1's stray cleanup).
     $deadline = (Get-Date).AddSeconds($DurationSeconds + 5)
     while ((Get-Date) -lt $deadline -and -not $pm.HasExited) { Start-Sleep -Milliseconds 200 }
     if (-not $pm.HasExited) {
-        Get-Process PresentMon-x64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-CimInstance Win32_Process -Filter "Name='PresentMon-x64.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -like "*$SessionName*" } | ForEach-Object {
+                try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+            }
         $killDeadline = (Get-Date).AddSeconds(5)
-        while ((Get-Date) -lt $killDeadline -and (Get-Process PresentMon-x64 -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 100 }
+        while ((Get-Date) -lt $killDeadline -and -not $pm.HasExited) { Start-Sleep -Milliseconds 100 }
     }
 
     # Tear down the trace session with --terminate_existing_session. This is the flag that actually releases a
