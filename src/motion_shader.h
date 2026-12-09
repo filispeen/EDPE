@@ -92,6 +92,10 @@ Texture2D<uint2> sceneStencil : register(t3);
 StructuredBuffer<CelestialRecord> celestialRecords : register(t4);
 #endif
 
+float cockpitSkinnedMaxZ() {
+    return (((uint)info.w & 1024u) != 0u) ? 2.5 : 5.0;
+}
+
 #ifdef EDPE_COCKPIT_TILE_PASS
 RWTexture2D<float4> OutCockpitTiles : register(u0);
 #ifdef EDPE_NO_LDS
@@ -100,6 +104,8 @@ void cs_cockpit_tiles(uint3 gid : SV_GroupID) {
     float maxCockpitMvPx = max(64.0, 0.06 * max(info.y, info.z));
     float maxCockpitMvSq = maxCockpitMvPx * maxCockpitMvPx;
     float outlierThresh = max(16.0, 0.015 * max(info.y, info.z));
+    float near = info.x;
+    float maxCockpitZ = cockpitSkinnedMaxZ();
     float3 accum1 = float3(0.0, 0.0, 0.0);
     uint2 baseCoord = gid.xy * 16u;
     uint w = uint(info.y);
@@ -115,7 +121,12 @@ void cs_cockpit_tiles(uint3 gid : SV_GroupID) {
             uint st = sceneStencil.Load(int3(px, py, 0)).g;
             if ((st & kCockpitStencilBit) != 0u) {
                 float4 nwm = weaponMotion.Load(int3(px, py, 0));
-                if (nwm.w > 0.5 && nwm.w < 1.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq) {
+                bool nValid = (nwm.w > 0.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq);
+                if (nValid && nwm.w > 1.5) {
+                    float nd = sceneDepth.Load(int3(px, py, 0));
+                    nValid = (near > 0.0 && nd > 0.0 && nd <= 1.0 && isfinite(nd) && (near / nd) < maxCockpitZ);
+                }
+                if (nValid) {
                     accum1 += float3(nwm.xy, 1.0);
                 }
             }
@@ -139,9 +150,14 @@ void cs_cockpit_tiles(uint3 gid : SV_GroupID) {
             uint st = sceneStencil.Load(int3(px, py, 0)).g;
             if ((st & kCockpitStencilBit) != 0u) {
                 float4 nwm = weaponMotion.Load(int3(px, py, 0));
-                if (nwm.w > 0.5 && nwm.w < 1.5 && all(isfinite(nwm.xy)) &&
+                bool nValid = (nwm.w > 0.5 && all(isfinite(nwm.xy)) &&
                     dot(nwm.xy, nwm.xy) <= maxCockpitMvSq &&
-                    length(nwm.xy - tileAvg) <= outlierThresh) {
+                    length(nwm.xy - tileAvg) <= outlierThresh);
+                if (nValid && nwm.w > 1.5) {
+                    float nd = sceneDepth.Load(int3(px, py, 0));
+                    nValid = (near > 0.0 && nd > 0.0 && nd <= 1.0 && isfinite(nd) && (near / nd) < maxCockpitZ);
+                }
+                if (nValid) {
                     accum2 += float3(nwm.xy, 1.0);
                 }
             }
@@ -162,12 +178,19 @@ void cs_cockpit_tiles(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, u
     float maxCockpitMvPx = max(64.0, 0.06 * max(info.y, info.z));
     float maxCockpitMvSq = maxCockpitMvPx * maxCockpitMvPx;
     float outlierThresh = max(16.0, 0.015 * max(info.y, info.z));
+    float near = info.x;
+    float maxCockpitZ = cockpitSkinnedMaxZ();
     float3 val1 = float3(0.0, 0.0, 0.0);
     if (tid.x < uint(info.y) && tid.y < uint(info.z)) {
         uint st = sceneStencil.Load(int3(tid.xy, 0)).g;
         if ((st & kCockpitStencilBit) != 0u) {
             float4 nwm = weaponMotion.Load(int3(tid.xy, 0));
-            if (nwm.w > 0.5 && nwm.w < 1.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq) {
+            bool nValid = (nwm.w > 0.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq);
+            if (nValid && nwm.w > 1.5) {
+                float nd = sceneDepth.Load(int3(tid.xy, 0));
+                nValid = (near > 0.0 && nd > 0.0 && nd <= 1.0 && isfinite(nd) && (near / nd) < maxCockpitZ);
+            }
+            if (nValid) {
                 val1 = float3(nwm.xy, 1.0);
             }
         }
@@ -352,6 +375,8 @@ bool sampleCockpitNeighborMotion(int2 pixCoord, int2 maxCoord, out float2 outMv)
 
     float maxCockpitMvPx = max(64.0, 0.06 * max(info.y, info.z));
     float maxCockpitMvSq = maxCockpitMvPx * maxCockpitMvPx;
+    float near = info.x;
+    float maxCockpitZ = cockpitSkinnedMaxZ();
     static const int kRadii[5] = {8, 24, 64, 140, 260};
     static const int2 kDirs[8] = {
         int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
@@ -368,7 +393,12 @@ bool sampleCockpitNeighborMotion(int2 pixCoord, int2 maxCoord, out float2 outMv)
             uint st = sceneStencil.Load(int3(sc, 0)).g;
             if ((st & kCockpitStencilBit) == 0u) continue;
             float4 nwm = weaponMotion.Load(int3(sc, 0));
-            if (nwm.w > 0.5 && nwm.w < 1.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq) {
+            bool nValid = (nwm.w > 0.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq);
+            if (nValid && nwm.w > 1.5) {
+                float nd = sceneDepth.Load(int3(sc, 0));
+                nValid = (near > 0.0 && nd > 0.0 && nd <= 1.0 && isfinite(nd) && (near / nd) < maxCockpitZ);
+            }
+            if (nValid) {
                 sum += nwm.xy;
                 ++count;
             }
@@ -404,7 +434,7 @@ bool sampleWeaponNeighborMotion(int2 pixCoord, int2 maxCoord, float depthB, int 
             if (!(nd > 0.0 && nd <= 1.0 && isfinite(nd))) continue;
             if (!(depthB > 0.0 && (depthB / nd) < 0.60)) continue;
             float4 wm = weaponMotion.Load(int3(sc, 0));
-            if (wm.w > 0.5 && wm.w < 1.5 && all(isfinite(wm.xy)) && dot(wm.xy, wm.xy) <= 90000.0) {
+            if (wm.w > 0.5 && all(isfinite(wm.xy)) && dot(wm.xy, wm.xy) <= 90000.0) {
                 sum += wm.xy;
                 ++count;
             }
@@ -425,11 +455,17 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
     uint masked = stencil & (kWeaponStencilBit | kCockpitStencilBit);
     if (clampCockpit ? (masked == 0u) : (masked != kWeaponStencilBit)) return false;
     if (!clampCockpit) {
-        float zView = (depth > 0.0 && depth <= 1.0 && depthB > 0.0) ? (depthB / depth) : 1e30;
+        float zView = (depth > 0.0 && depth <= 1.0 && isfinite(depth) && depthB > 0.0) ? (depthB / depth) : 1e30;
         if (zView >= 0.60) return false;
     }
     float4 wm = weaponMotion.Load(int3(pixCoord, 0));
     if (wm.w <= 0.5 || !all(isfinite(wm.xyz))) return false;
+    float maxCockpitZ = cockpitSkinnedMaxZ();
+    if (wm.w > 1.5 && clampCockpit) {
+        if (!(depthB > 0.0 && depth > 0.0 && depth <= 1.0 && isfinite(depth) && (depthB / depth) < maxCockpitZ)) {
+            return false;
+        }
+    }
     float mv2 = dot(wm.xy, wm.xy);
     // Reject impossible single-frame jumps (>300 px) from swapped or mismatched draws.
     if (mv2 > 90000.0) return false;
@@ -438,9 +474,11 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
         float maxCockpitMvSq = maxCockpitMvPx * maxCockpitMvPx;
         if (mv2 > maxCockpitMvSq) return false;
         // For cockpit MVs > 6 px, verify consistency against nearby hull pixels.
-        // Fast path: if any +-24px cockpit neighbor agrees within 25 px, accept immediately.
+        // Fast path: if any +-24px cockpit neighbor agrees within outlierThresh, accept immediately.
         // Slow path (isolated specks/slivers): compare against nearest cockpit hull.
         if (mv2 > 36.0) {
+            float outlierThresh = max(16.0, 0.015 * max(info.y, info.z));
+            float outlierThreshSq = outlierThresh * outlierThresh;
             int2 maxCoord = int2(info.y - 1.0, info.z - 1.0);
             static const int2 kProbe[4] = {int2(24, 0), int2(-24, 0), int2(0, 24), int2(0, -24)};
             bool localAgreed = false;
@@ -449,9 +487,14 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
                 int2 sc = clamp(pixCoord + kProbe[i], int2(0, 0), maxCoord);
                 if ((sceneStencil.Load(int3(sc, 0)).g & kCockpitStencilBit) == 0u) continue;
                 float4 nwm = weaponMotion.Load(int3(sc, 0));
-                if (nwm.w > 0.5 && nwm.w < 1.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq) {
+                bool nValid = (nwm.w > 0.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq);
+                if (nValid && nwm.w > 1.5) {
+                    float nd = sceneDepth.Load(int3(sc, 0));
+                    nValid = (depthB > 0.0 && nd > 0.0 && nd <= 1.0 && isfinite(nd) && (depthB / nd) < maxCockpitZ);
+                }
+                if (nValid) {
                     float2 diff = wm.xy - nwm.xy;
-                    if (dot(diff, diff) <= 625.0) {
+                    if (dot(diff, diff) <= outlierThreshSq) {
                         localAgreed = true;
                         break;
                     }
@@ -461,13 +504,13 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
                 float2 nAvg = float2(0.0, 0.0);
                 if (sampleCockpitNeighborMotion(pixCoord, maxCoord, nAvg)) {
                     float2 diff = wm.xy - nAvg;
-                    if (dot(diff, diff) > 625.0) {
+                    if (dot(diff, diff) > outlierThreshSq) {
                         return false;
                     }
                 }
             }
         }
-    } else {
+    } else if (!clampCockpit) {
         // On foot: heal isolated 1-2 px silhouette/depth-tie contour seams where an
         // overlapping mesh leaked a bogus MV against mutually consistent surrounding weapon MVs.
         int2 dims = int2(info.y, info.z);
@@ -481,9 +524,9 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
             if (sc.x < 0 || sc.x >= dims.x || sc.y < 0 || sc.y >= dims.y) continue;
             if ((sceneStencil.Load(int3(sc, 0)).g & (kWeaponStencilBit | kCockpitStencilBit)) != kWeaponStencilBit) continue;
             float nd = sceneDepth.Load(int3(sc, 0));
-            if (!(nd > 0.0 && nd <= 1.0) || (depthB > 0.0 && (depthB / nd) >= 0.60)) continue;
+            if (!(depthB > 0.0 && nd > 0.0 && nd <= 1.0 && isfinite(nd) && (depthB / nd) < 0.60)) continue;
             float4 nwm = weaponMotion.Load(int3(sc, 0));
-            if (nwm.w > 0.5 && nwm.w < 1.5 && all(isfinite(nwm.xyz)) && dot(nwm.xy, nwm.xy) <= 90000.0) {
+            if (nwm.w > 0.5 && all(isfinite(nwm.xyz)) && dot(nwm.xy, nwm.xy) <= 90000.0) {
                 nSamples[nCount] = nwm.xy;
                 nSum += nwm.xy;
                 nCount++;
@@ -506,7 +549,9 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
         }
     }
     outRes.mv = wm.xy;
-    outRes.canonicalDepth = wm.z;
+    outRes.canonicalDepth = (wm.w < 1.5)
+        ? wm.z
+        : (clampCockpit ? depth : saturate(depth * extraParams.x));
     outRes.pixelClass = isReset ? kClassReset : kClassWeapon;
     return true;
 }
@@ -924,11 +969,20 @@ MotionResult reprojectRel(float2 pixelCenter, int2 pixCoord,
     //     During external Camera Suite translation, falls back to worldMv if worldMatches.
     //   - On foot (!clampCockpit): bit 0x10/0x80 or zView < 0.60m fallback when WeaponMotion
     //     did not cover the pixel.
+    bool skipCockpit0b = false;
     if (hasSceneStencil && depth > 0.0 && depth <= 1.0) {
         if (!stLoaded) {
             st = sceneStencil.Load(int3(pixCoord, 0)).g;
         }
-        if (clampCockpit && (st & kCockpitStencilBit) != 0u) {
+#if EDPE_MOTION_HAS_WEAPON
+        if (hasWeapon && clampCockpit && (st & kCockpitStencilBit) != 0u) {
+            float4 wm0b = weaponMotion.Load(int3(pixCoord, 0));
+            skipCockpit0b = (wm0b.w > 1.5 && all(isfinite(wm0b.xy)) &&
+                             depthB > 0.0 && depth > 0.0 && depth <= 1.0 && isfinite(depth) &&
+                             (depthB / depth) >= cockpitSkinnedMaxZ());
+        }
+#endif
+        if (clampCockpit && (st & kCockpitStencilBit) != 0u && !skipCockpit0b) {
             float2 fillMv = float2(0.0, 0.0);
 #if EDPE_MOTION_HAS_WEAPON
             int2 maxCoord = int2(info.y - 1.0, info.z - 1.0);

@@ -7242,8 +7242,11 @@ static std::atomic<unsigned long long> s_weapon_motion_frame_atomic{~0ull};
 static bool s_weapon_motion_on_foot = false;
 static std::atomic<bool> s_weapon_motion_on_foot_atomic{false};
 static bool s_weapon_motion_logged_active = false;
-static float s_last_viewmodel_depth_b = 0.0f;
-static float s_frame_weapon_near_m = edpe::kDefaultWorldNearM;
+static float              s_frame_viewmodel_depth_b = 0.0f;
+static unsigned long long s_frame_viewmodel_depth_b_frame = ~0ull;
+static bool               s_vm_jittered_cur = false;
+static unsigned long long s_vm_jittered_cur_frame = ~0ull;
+static bool               s_vm_jittered_prev = true;
 static float s_last_viewmodel_near_scale = 1.0f;
 static std::atomic<bool> s_scene_depth_bound{false};
 static std::atomic<ID3D11Texture2D*> s_scene_depth_raw{nullptr};
@@ -7270,12 +7273,8 @@ static void beginWeaponMotionFrameIfNeeded(ID3D11DeviceContext* context, unsigne
         }
         const float nearM = (s_camera_now.depthB > 0.0f) ? s_camera_now.depthB : edpe::kDefaultWorldNearM;
         const bool onFoot = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
-        const float weaponNearM = onFoot
-            ? ((s_last_viewmodel_depth_b > nearM + 1e-3f) ? s_last_viewmodel_depth_b : edpe::kDefaultWeaponNearM)
-            : nearM;
-        s_frame_weapon_near_m = weaponNearM;
         s_weapon_motion.setCurrentFrame(cur);
-        s_weapon_motion.beginFrame(context, w, h, nearM, weaponNearM);
+        s_weapon_motion.beginFrame(context, w, h, nearM, nearM);
         s_weapon_motion_on_foot = onFoot;
         s_weapon_motion_on_foot_atomic.store(s_weapon_motion_on_foot, std::memory_order_release);
         s_weapon_motion_frame = cur;
@@ -9053,6 +9052,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
             if (motion_color_frame == cur_frame && s_ustat.gbufStartIdx == 0) s_ustat.gbufStartIdx = s_ustat.total;
             bool is_main_camera = false;
             bool is_subpass_camera = false;
+            bool vmSubpassCandidate = false;
             float* mutable_unmap_words = static_cast<float*>(mapped_ptr);
             // Snapshot camera & projection blocks once into cached stack memory to avoid
             // repeated uncached reads from write-combined D3D11_MAP_WRITE_DISCARD buffers.
@@ -9803,6 +9803,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         if (distinctSubpassProjection) {
                             const auto* existingSubpass = s_scene_subpasses.find(
                                 cur_frame, parsed_camera.scaleX, parsed_camera.scaleY, parsed_camera.depthB);
+                            bool lockJitter = false;
                             if (existingSubpass) {
                                 // Keep the frame's locked sub-pass jitter decision across Z-prepass and G-buffer.
                                 if (existingSubpass->jittered) {
@@ -9847,12 +9848,34 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                                         EdpeLog(vmMsg);
                                     }
                                 }
-                                const bool lockJitter = s_scene_subpasses.recordOrGet(
+                                lockJitter = s_scene_subpasses.recordOrGet(
                                     cur_frame, parsed_camera.scaleX, parsed_camera.scaleY,
                                     parsed_camera.depthB, poseOk);
                                 if (lockJitter) {
                                     is_main_camera = true;
                                     is_subpass_camera = true;
+                                }
+                            }
+                            if (edpe::cobra_camera::MapFocusPoller::isOnFootActive()) {
+                                const float worldNearRef =
+                                    (nearRef != nullptr && nearRef->depthB > 1e-4f) ? nearRef->depthB :
+                                    (s_has_staged_camera && s_staged_camera_frame == cur_frame && s_staged_camera.depthB > 1e-4f) ? s_staged_camera.depthB :
+                                    (s_camera_now.scaleX > 0.0f && s_camera_now.depthB > 1e-4f) ? s_camera_now.depthB : edpe::kDefaultWorldNearM;
+                                if (parsed_camera.depthB >= 0.04f && parsed_camera.depthB <= 0.15f &&
+                                    parsed_camera.depthB > worldNearRef + 1e-3f) {
+                                    const bool subpassAccepted =
+                                        existingSubpass ? existingSubpass->jittered : lockJitter;
+                                    if (subpassAccepted) {
+                                        s_frame_viewmodel_depth_b = parsed_camera.depthB;
+                                        s_frame_viewmodel_depth_b_frame = cur_frame;
+                                        vmSubpassCandidate = true;
+                                    } else if (!existingSubpass && cb1EyeConfirmed &&
+                                               !(s_vm_jittered_cur_frame == cur_frame && s_vm_jittered_cur)) {
+                                        s_frame_viewmodel_depth_b = parsed_camera.depthB;
+                                        s_frame_viewmodel_depth_b_frame = cur_frame;
+                                        s_vm_jittered_cur = false;
+                                        s_vm_jittered_cur_frame = cur_frame;
+                                    }
                                 }
                             }
                         }
@@ -10003,17 +10026,6 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 }
             } else {
                 ++s_ustat.parseFail;
-            }
-
-            if (is_subpass_camera && edpe::cobra_camera::MapFocusPoller::isOnFootActive()) {
-                const float worldNearRef =
-                    (s_has_staged_camera && s_staged_camera_frame == cur_frame && s_staged_camera.depthB > 0.0f)
-                        ? s_staged_camera.depthB
-                        : ((s_camera_now.depthB > 0.0f) ? s_camera_now.depthB : edpe::kDefaultWorldNearM);
-                if (parsed_camera.depthB >= 0.04f && parsed_camera.depthB <= 0.15f &&
-                    parsed_camera.depthB > worldNearRef + 1e-3f) {
-                    s_last_viewmodel_depth_b = parsed_camera.depthB;
-                }
             }
 
             const bool jitter_candidate = is_main_camera;
@@ -10191,6 +10203,15 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 } else {
                     jitter_rejection_count.fetch_add(1, std::memory_order_relaxed);
                 }
+                }
+            }
+            if (vmSubpassCandidate) {
+                if (jitter_applied_this_unmap) {
+                    s_vm_jittered_cur = true;
+                    s_vm_jittered_cur_frame = cur_frame;
+                } else if (!(s_vm_jittered_cur_frame == cur_frame && s_vm_jittered_cur)) {
+                    s_vm_jittered_cur = false;
+                    s_vm_jittered_cur_frame = cur_frame;
                 }
             }
             if (!jitter_applied_this_unmap) {
@@ -11626,7 +11647,7 @@ static bool s_last_fg_pause_menu = false;
 static int s_last_fg_composite_path = 0;
 static bool s_last_fg_has_hud_draws = false;
 static bool s_last_fg_motion_dilated = false;
-static std::atomic<bool> s_fg_dilate_mvec{true};
+static std::atomic<bool> s_fg_dilate_mvec{false};
 
 static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_debounced_offscreen_color;
 static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_pending_offscreen_color;
@@ -12393,8 +12414,11 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_last_fg_motion_tex.Reset();
         s_last_fg_motion_srv.Reset();
         s_last_fg_motion_dilated = false;
-        s_last_viewmodel_depth_b = 0.0f;
-        s_frame_weapon_near_m = edpe::kDefaultWorldNearM;
+        s_frame_viewmodel_depth_b = 0.0f;
+        s_frame_viewmodel_depth_b_frame = ~0ull;
+        s_vm_jittered_cur = false;
+        s_vm_jittered_cur_frame = ~0ull;
+        s_vm_jittered_prev = true;
         s_last_viewmodel_near_scale = 1.0f;
         s_last_fg_depth_tex.Reset();
         s_last_fg_depth_srv.Reset();
@@ -12756,6 +12780,11 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     Microsoft::WRL::ComPtr<ID3D11Texture2D> motionTexture;
     ID3D11ShaderResourceView* activeMotionSrv = nullptr;
     ID3D11ShaderResourceView* prevDepthSrv = nullptr;
+    const bool strictOnFoot = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
+    const bool curVmJit = (strictOnFoot && s_vm_jittered_cur_frame == rendered)
+        ? s_vm_jittered_cur
+        : true;
+    const bool prevVmJit = s_vm_jittered_prev;
     if (need_motion) {
         if (s_motion_depth_swapped_frame != rendered) {
             if (s_motion_prev_depth && s_motion_prev_depth_view) {
@@ -12828,6 +12857,18 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 if (eval_reset || origin_reanchor) {
                     s_weapon_motion.resetTrackedShips();
                 }
+                const float worldNearM =
+                    (std::isfinite(s_camera_now.depthB) && s_camera_now.depthB > 0.0f)
+                        ? s_camera_now.depthB
+                        : edpe::kDefaultWorldNearM;
+                float weaponNearM = worldNearM;
+                float vmNearScale = 1.0f;
+                if (strictOnFoot &&
+                    s_frame_viewmodel_depth_b_frame == rendered &&
+                    s_frame_viewmodel_depth_b > worldNearM + 1e-3f) {
+                    weaponNearM = s_frame_viewmodel_depth_b;
+                    vmNearScale = std::clamp(worldNearM / weaponNearM, 0.05f, 1.0f);
+                }
                 ID3D11ShaderResourceView* weaponMotionSrv = nullptr;
                 if (!eval_reset &&
                     s_weapon_motion.isInitialized() &&
@@ -12841,8 +12882,14 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                             g_is_evaluating_upscaler.store(prev, std::memory_order_release);
                         }
                     } wmEvalGuard;
-                    const bool vmJittered = (jx != 0.0f || jy != 0.0f || prev_jx != 0.0f || prev_jy != 0.0f);
-                    if (s_weapon_motion.resolve(context, jx, jy, prev_jx, prev_jy, vmJittered,
+                    s_weapon_motion.setNearPlanes(worldNearM, weaponNearM);
+                    const float effJx     = curVmJit  ? jx      : 0.0f;
+                    const float effJy     = curVmJit  ? jy      : 0.0f;
+                    const float effPrevJx = prevVmJit ? prev_jx : 0.0f;
+                    const float effPrevJy = prevVmJit ? prev_jy : 0.0f;
+                    const bool  applyJitter =
+                        (effJx != 0.0f || effJy != 0.0f || effPrevJx != 0.0f || effPrevJy != 0.0f);
+                    if (s_weapon_motion.resolve(context, effJx, effJy, effPrevJx, effPrevJy, applyJitter,
                                                 motion_depth_view.Get())) {
                         weaponMotionSrv = s_weapon_motion.weaponMotionSrv();
                         if (!s_weapon_motion_logged_active) {
@@ -12920,20 +12967,6 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     (activeBackend == edpe::UpscalerBackend::Taa ||
                      (activeBackend == edpe::UpscalerBackend::AmdFsr && !upscaler.isFsr4Running()) ||
                      activeBackend == edpe::UpscalerBackend::DittoSr);
-                const bool strictOnFoot = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
-                const float worldNearM = (s_camera_now.depthB > 0.0f) ? s_camera_now.depthB : edpe::kDefaultWorldNearM;
-                float vmNearScale = 1.0f;
-                if (strictOnFoot) {
-                    const float weaponNearM =
-                        (s_weapon_motion_frame == rendered && s_weapon_motion.capturedDrawCount() > 0u)
-                            ? s_frame_weapon_near_m
-                            : ((s_last_viewmodel_depth_b > worldNearM + 1e-3f)
-                                   ? s_last_viewmodel_depth_b
-                                   : edpe::kDefaultWeaponNearM);
-                    if (weaponNearM > worldNearM + 1e-3f) {
-                        vmNearScale = std::clamp(worldNearM / weaponNearM, 0.05f, 1.0f);
-                    }
-                }
                 s_last_viewmodel_near_scale = vmNearScale;
                 edpe::MotionPassExternalOutputs extMotionOut{};
                 const edpe::MotionPassExternalOutputs* extMotionPtr = nullptr;
@@ -13144,6 +13177,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_camera_reset = false;
         s_prev_eval_jitter_x = jx;
         s_prev_eval_jitter_y = jy;
+        s_vm_jittered_prev = curVmJit;
     } else {
         const DXGI_FORMAT bbFormat = concreteLdrColorFormat(backbufferDesc.Format);
         auto sanitizeUpscalerOutputFormat = [](DXGI_FORMAT fmt) -> DXGI_FORMAT {
@@ -13424,6 +13458,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             s_camera_reset = false;
             s_prev_eval_jitter_x = jx;
             s_prev_eval_jitter_y = jy;
+            s_vm_jittered_prev = curVmJit;
             s_upscale_evaluated_this_frame = true;
             if (!chosenIsBackbuffer) {
                 s_last_offscreen_upscale_frame.store(rendered, std::memory_order_relaxed);
@@ -17070,8 +17105,11 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_last_fg_motion_tex.Reset();
         s_last_fg_motion_srv.Reset();
         s_last_fg_motion_dilated = false;
-        s_last_viewmodel_depth_b = 0.0f;
-        s_frame_weapon_near_m = edpe::kDefaultWorldNearM;
+        s_frame_viewmodel_depth_b = 0.0f;
+        s_frame_viewmodel_depth_b_frame = ~0ull;
+        s_vm_jittered_cur = false;
+        s_vm_jittered_cur_frame = ~0ull;
+        s_vm_jittered_prev = true;
         s_last_viewmodel_near_scale = 1.0f;
         s_last_fg_depth_tex.Reset();
         s_last_fg_depth_srv.Reset();

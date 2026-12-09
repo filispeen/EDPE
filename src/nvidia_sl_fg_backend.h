@@ -5,6 +5,7 @@
 #include <cfloat>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 
 namespace edpe {
 
@@ -142,6 +143,32 @@ inline const char* dlssgProjMatrixModeToString(DlssgProjMatrixMode mode) noexcep
     case DlssgProjMatrixMode::Transposed: return "Transposed";
     default: return "Normal";
     }
+}
+
+constexpr bool shouldSetSlRenderingGameFrames(bool isPauseOrMenu) noexcept {
+    return !isPauseOrMenu;
+}
+
+template <typename ConstsT>
+constexpr bool hasSlRenderingGameFramesField() noexcept {
+    return requires(ConstsT& c) { c.renderingGameFrames; };
+}
+
+template <typename ConstsT>
+inline void assignSlRenderingGameFrames(ConstsT& c, bool renderingGameFrames) noexcept {
+    if constexpr (requires { c.renderingGameFrames; }) {
+        using BoolT = std::remove_cvref_t<decltype(c.renderingGameFrames)>;
+        if constexpr (std::is_same_v<BoolT, bool>) {
+            c.renderingGameFrames = renderingGameFrames;
+        } else {
+            c.renderingGameFrames = renderingGameFrames ? BoolT::eTrue : BoolT::eFalse;
+        }
+    }
+}
+
+constexpr bool shouldTransposeSlReprojMatrices(const DlssgDiagOptions& diag) noexcept {
+    return diag.projMatrixMode == DlssgProjMatrixMode::Transposed &&
+           diag.cameraMatrixMode == DlssgCameraMatrixMode::Full;
 }
 
 // Capability & runtime diagnostics snapshot from NVIDIA Streamline (Phase 15).

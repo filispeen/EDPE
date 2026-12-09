@@ -723,18 +723,18 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
 
     if (useCockpitTiles) {
         ID3D11Buffer* tileCb = constants_.Get();
-        ID3D11ShaderResourceView* tileSrvs[2] = {weaponMotion, activeStencilSrv};
+        ID3D11ShaderResourceView* tileSrvs[4] = {depth, nullptr, weaponMotion, activeStencilSrv};
         ID3D11UnorderedAccessView* tileUav = cockpit_tile_uav_.Get();
         context_->CSSetShader(cockpit_tile_cs_.Get(), nullptr, 0);
         context_->CSSetConstantBuffers(0, 1, &tileCb);
-        context_->CSSetShaderResources(2, 2, tileSrvs);
+        context_->CSSetShaderResources(0, 4, tileSrvs);
         context_->CSSetUnorderedAccessViews(0, 1, &tileUav, nullptr);
         context_->Dispatch(cockpit_tile_w_, cockpit_tile_h_, 1u);
 
         ID3D11UnorderedAccessView* nullTileUav = nullptr;
-        ID3D11ShaderResourceView* nullTileSrvs[2] = {nullptr, nullptr};
+        ID3D11ShaderResourceView* nullTileSrvs[4] = {nullptr, nullptr, nullptr, nullptr};
         context_->CSSetUnorderedAccessViews(0, 1, &nullTileUav, nullptr);
-        context_->CSSetShaderResources(2, 2, nullTileSrvs);
+        context_->CSSetShaderResources(0, 4, nullTileSrvs);
     }
 
     ID3D11ShaderResourceView* srvs[8] = {

@@ -192,8 +192,8 @@ int main() {
         saved.renderDocAnnotations = false;
         saved.wrapDirectInputMouse = false;
         saved.wrapDirectInputKeyboard = true;
-        if (!saved.frameGenDilateMvec) return fail(78, "frameGenDilateMvec default must be true");
-        saved.frameGenDilateMvec = false;
+        if (saved.frameGenDilateMvec) return fail(78, "frameGenDilateMvec default must be false");
+        saved.frameGenDilateMvec = true;
         saved.gameFpsLimit = 120.0f;
         saved.uiPreset = 3;
         saved.uiColorTheme = 2;
@@ -254,7 +254,7 @@ int main() {
         if (loaded.wrapDirectInputMouse != saved.wrapDirectInputMouse) return fail(36, "wrapDirectInputMouse mismatch");
         if (loaded.wrapDirectInputKeyboard != saved.wrapDirectInputKeyboard) return fail(37, "wrapDirectInputKeyboard mismatch");
         if (loaded.frameGenDilateMvec != saved.frameGenDilateMvec) return fail(79, "frameGenDilateMvec round-trip mismatch");
-        if (saved.serializeIni().find("DilateMvec=0") == std::string::npos) return fail(82, "serializeIni missing DilateMvec=0");
+        if (saved.serializeIni().find("DilateMvec=1") == std::string::npos) return fail(82, "serializeIni missing DilateMvec=1");
         if (std::fabs(loaded.gameFpsLimit - saved.gameFpsLimit) > 0.1f) return fail(47, "gameFpsLimit mismatch");
         if (loaded.uiPreset != saved.uiPreset) return fail(58, "uiPreset mismatch");
         if (loaded.uiColorTheme != saved.uiColorTheme) return fail(59, "uiColorTheme mismatch");
@@ -298,7 +298,7 @@ int main() {
             return fail(73, "legacy [Overlay] corner/showPerfOverlay failed");
         }
         if (legacyLoaded.uiPreset != 0 || legacyLoaded.uiColorTheme != 1 || !legacyLoaded.uiFrostEnabled ||
-            legacyLoaded.uiMenuLayout != -1 || legacyLoaded.uiHudLayout != -1 || !legacyLoaded.frameGenDilateMvec) {
+            legacyLoaded.uiMenuLayout != -1 || legacyLoaded.uiHudLayout != -1 || legacyLoaded.frameGenDilateMvec) {
             return fail(74, "legacy INI missing [Appearance]/[FrameGeneration] must fall back to defaults");
         }
 

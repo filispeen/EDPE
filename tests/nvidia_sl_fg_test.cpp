@@ -178,6 +178,59 @@ int runUnitChecks() {
     REQUIRE(backend.diagOptions() == customDiag);
     backend.setDiagOptions(defaultDiag);
     REQUIRE(backend.diagOptions() == defaultDiag);
+
+    // Task 3: Streamline SDK contract helpers (renderingGameFrames + reprojection transpose).
+    REQUIRE(edpe::shouldSetSlRenderingGameFrames(false));
+    REQUIRE(!edpe::shouldSetSlRenderingGameFrames(true));
+
+    enum class MockBool : uint32_t { eFalse = 0, eTrue = 1 };
+    struct MockConstsEnum {
+        MockBool renderingGameFrames = MockBool::eFalse;
+    };
+    struct MockConstsBool {
+        bool renderingGameFrames = false;
+    };
+    struct MockConstsNoField {
+        int sentinel = 42;
+    };
+
+    REQUIRE(edpe::hasSlRenderingGameFramesField<MockConstsEnum>());
+    REQUIRE(edpe::hasSlRenderingGameFramesField<MockConstsBool>());
+    REQUIRE(!edpe::hasSlRenderingGameFramesField<MockConstsNoField>());
+
+    MockConstsEnum mcEnum{};
+    edpe::assignSlRenderingGameFrames(mcEnum, true);
+    REQUIRE(mcEnum.renderingGameFrames == MockBool::eTrue);
+    edpe::assignSlRenderingGameFrames(mcEnum, false);
+    REQUIRE(mcEnum.renderingGameFrames == MockBool::eFalse);
+
+    MockConstsBool mcBool{};
+    edpe::assignSlRenderingGameFrames(mcBool, true);
+    REQUIRE(mcBool.renderingGameFrames);
+    edpe::assignSlRenderingGameFrames(mcBool, false);
+    REQUIRE(!mcBool.renderingGameFrames);
+
+    MockConstsNoField mcNoField{};
+    edpe::assignSlRenderingGameFrames(mcNoField, true);
+    REQUIRE(mcNoField.sentinel == 42);
+
+    edpe::DlssgDiagOptions reprojDiag{};
+    reprojDiag.projMatrixMode = edpe::DlssgProjMatrixMode::Normal;
+    reprojDiag.cameraMatrixMode = edpe::DlssgCameraMatrixMode::Full;
+    REQUIRE(!edpe::shouldTransposeSlReprojMatrices(reprojDiag));
+
+    reprojDiag.projMatrixMode = edpe::DlssgProjMatrixMode::Normal;
+    reprojDiag.cameraMatrixMode = edpe::DlssgCameraMatrixMode::IdentityClipToPrev;
+    REQUIRE(!edpe::shouldTransposeSlReprojMatrices(reprojDiag));
+
+    reprojDiag.projMatrixMode = edpe::DlssgProjMatrixMode::Transposed;
+    reprojDiag.cameraMatrixMode = edpe::DlssgCameraMatrixMode::Full;
+    REQUIRE(edpe::shouldTransposeSlReprojMatrices(reprojDiag));
+
+    reprojDiag.projMatrixMode = edpe::DlssgProjMatrixMode::Transposed;
+    reprojDiag.cameraMatrixMode = edpe::DlssgCameraMatrixMode::IdentityClipToPrev;
+    REQUIRE(!edpe::shouldTransposeSlReprojMatrices(reprojDiag));
+
     return 0;
 }
 
