@@ -1,4 +1,5 @@
 #include "motion_pass.h"
+#include "elite_camera.h"
 #include <cstring>
 #include "motion_shader.h"
 #include "renderdoc_support.h"
@@ -558,7 +559,7 @@ bool MotionPass::renderGpuCameras(ID3D11ShaderResourceView* depth,
         buffer->GetDesc(&desc);
         Microsoft::WRL::ComPtr<ID3D11Device> owner;
         buffer->GetDevice(&owner);
-        if (owner.Get() != device_.Get() || desc.ByteWidth != 5376 ||
+        if (owner.Get() != device_.Get() || !edpe::isSceneCbByteWidth(desc.ByteWidth) ||
             !(desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)) return false;
     }
     const int modeFlags =

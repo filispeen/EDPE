@@ -165,7 +165,11 @@ static std::vector<UINT> patchHoloTokens(const std::vector<UINT>& t, HoloRemapKi
             tempAt = a;
             temp = t[a + 1];
         }
-        if (n == r.targetLength && std::equal(r.target, r.target + n, t.begin() + a)) {
+        const bool matchesTarget = (n == r.targetLength) && (
+            std::equal(r.target, r.target + n, t.begin() + a) ||
+            (kind == HoloRemapKind::kFrostedBase && n == 8u && r.target[7] == 332u &&
+             std::equal(r.target, r.target + 7u, t.begin() + a) && t[a + 7u] == 331u));
+        if (matchesTarget) {
             target = a;
             ++found;
         }
@@ -418,7 +422,7 @@ static std::vector<UINT> patchVisorPixelTokens(const std::vector<UINT>& t) {
         const UINT op = t[a] & 2047u;
         if (op == 89u && n == 4u && ((t[a + 1] & 0x003FF000u) == 0x00208000u)) {
             if (t[a + 2] == 13u) throw std::runtime_error("b13 occupied");
-            if (t[a + 2] == 1u && t[a + 3] >= 333u) hasCb1 = true;
+            if (t[a + 2] == 1u && t[a + 3] >= 332u) hasCb1 = true;
             if (t[a + 2] == 2u && t[a + 3] >= 9u) hasCb2 = true;
         } else if (op == 88u) {
             ++texCount;
@@ -443,7 +447,7 @@ static std::vector<UINT> patchVisorPixelTokens(const std::vector<UINT>& t) {
                     ++v3Reads;
                     if (op == 56u) { // mul ..., v3..., cb1[332]...
                         for (size_t k = a + 1; k + 2 < a + n; ++k) {
-                            if ((t[k] & 0x003FF000u) == 0x00208000u && t[k + 1] == 1u && t[k + 2] == 332u) {
+                            if ((t[k] & 0x003FF000u) == 0x00208000u && t[k + 1] == 1u && (t[k + 2] == 332u || t[k + 2] == 331u)) {
                                 hasCb332Mul = true;
                             }
                         }
@@ -747,7 +751,7 @@ inline bool parseVsProjOperand(const BYTE* chunkBase, size_t chunkWords,
         if (slotRep == 0u && (vecRep == 0u || vecRep == 3u)) {
             if (imm[0] == 0u && imm[1] >= 4u && imm[1] <= 7u) {
                 readsCb0Proj = true;
-            } else if (imm[0] == 1u && imm[1] >= 270u && imm[1] <= 273u) {
+            } else if (imm[0] == 1u && imm[1] >= 269u && imm[1] <= 273u) {
                 readsCb1Proj = true;
             }
         }
@@ -915,7 +919,7 @@ inline bool parsePsFrostedOperand(const BYTE* chunkBase, size_t chunkWords,
     if (opType == 1u && idxDim == 1u && reps[0] == 0u && imm[0] == svPosReg) {
         refsSvPos = true;
     } else if (opType == 8u && idxDim == 2u && reps[0] == 0u && reps[1] == 0u &&
-               imm[0] == 1u && imm[1] == 332u) {
+               imm[0] == 1u && (imm[1] == 332u || imm[1] == 331u)) {
         refsCb1_332 = true;
     } else if (opType == 7u && idxDim == 1u && reps[0] == 0u && imm[0] == 0u) {
         refsT0 = true;
@@ -996,7 +1000,7 @@ inline bool isFrostedBackdropPixelShader(const void* bytecode, size_t size) noex
                 const uint32_t opnd = dxbc_fanout_detail::readU32Unaligned(progBase + (p + 1u) * 4u);
                 const uint32_t slot = dxbc_fanout_detail::readU32Unaligned(progBase + (p + 2u) * 4u);
                 const uint32_t vecs = dxbc_fanout_detail::readU32Unaligned(progBase + (p + 3u) * 4u);
-                if ((opnd & 0x003FF000u) == 0x00208000u && slot == 1u && vecs >= 333u) {
+                if ((opnd & 0x003FF000u) == 0x00208000u && slot == 1u && vecs >= 332u) {
                     hasCb1_333 = true;
                 }
             } else if (op == 101u) { // dcl_output
