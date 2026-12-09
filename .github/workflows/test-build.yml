@@ -416,10 +416,12 @@ jobs:
             }
           }
 
+          $filesChanged = 0
           $linesAdded = 0
           $linesRemoved = 0
           if ($diffBase) {
-            $numstatLines = @(git diff --numstat $diffBase HEAD 2>$null)
+            $numstatLines = @(git diff --numstat $diffBase HEAD 2>$null | Where-Object { $_.Trim() -ne "" })
+            $filesChanged = $numstatLines.Count
             foreach ($line in $numstatLines) {
               $cols = $line -split "`t"
               if ($cols.Count -ge 2) {
@@ -440,7 +442,12 @@ jobs:
           if ($env:PRIMARY_ISSUE) {
             $issueUrl = "$($env:SERVER_URL)/$($env:REPO)/issues/$($env:PRIMARY_ISSUE)"
             $fields += @{ name = "Issue"; value = "[#$($env:PRIMARY_ISSUE)]($issueUrl)"; inline = $true }
+          } else {
+            $branchUrl = "$($env:SERVER_URL)/$($env:REPO)/tree/$($env:BRANCH_NAME)"
+            $fields += @{ name = "Branch"; value = "[``$($env:BRANCH_NAME)``]($branchUrl)"; inline = $true }
           }
+          $fileWord = if ($filesChanged -eq 1) { "file" } else { "files" }
+          $fields += @{ name = "Files Changed"; value = "${fence}`n$filesChanged $fileWord`n$fence"; inline = $true }
           $fields += @{ name = "Lines Added"; value = "${fence}diff`n+$linesAdded`n$fence"; inline = $true }
           $fields += @{ name = "Lines Removed"; value = "${fence}diff`n-$linesRemoved`n$fence"; inline = $true }
           $fields += @{ name = "SHA-256"; value = "``$($env:ARCHIVE_SHA256)``"; inline = $false }

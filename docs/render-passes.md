@@ -67,7 +67,7 @@ flowchart TD
   - **DSV #2:** `R32G8X24_TYPELESS` / `D32_FLOAT_S8X24_UINT` (Reversed-Z: near `1.0`, far `0.0`, $B = 0.025$)
 - **Companion Dynamic Object Trackers (see [`motion-pipeline-architecture.md`](motion-pipeline-architecture.md)):**
   - `WeaponMotionTracker` (`src/weapon_motion.cpp`): D3D11 Stream-Output capture of stencil `0x10` opaque first-person weapon/tool draws (24 MiB double-buffered SO pool).
-  - `CelestialMotionTracker` (`src/celestial_motion.cpp`): Supercruise planet body tracking (`Status.json` bit 4 gate, VS `0x72BDD292154158AD`).
+  - `CelestialMotionTracker` (`src/celestial_motion.cpp`): Supercruise planet body tracking (`Status.json` bit 4 gate, VS `0xE409CC47AB266661` on 4.5+ / `0x72BDD292154158AD` legacy).
   - `StationMotionTracker` (`src/station_motion.cpp`): Rigid-body cluster solver over Cobra's 336-byte `t33` instance pool for rotating starports.
   - `LoadingMeshReplacer` (`src/loading_mesh.cpp`): Optional skinned-mesh replacement for the `indexCount = 231870` loading hologram (`[LoadingScreen]`).
 
@@ -79,7 +79,7 @@ flowchart TD
 ### Pass 3: Live Native-Resolution Cockpit HUD & Menu Redirection (`UiLayer`)
 - **Modules:** [`src/ui_layer.h`](../src/ui_layer.h), [`src/ui_layer.cpp`](../src/ui_layer.cpp), [`src/shaders/ui_layer_composite_cs.hlsl`](../src/shaders/ui_layer_composite_cs.hlsl).
 - Intercepts matched Pass 35 cockpit holographic HUD draws and redirects them at **native output resolution** (with subpixel projection unjittering) into three offscreen layers: `hdrLayerTex_` (`R16G16B16A16_FLOAT`), `ldrLayerTex_` (`R8G8B8A8_UNORM`), and `multLayerTex_` (`R8G8B8A8_UNORM`).
-- Excludes frosted blurred-scene HUD backdrops (`0xA4D03619D631B186` / `0x0146ABCC53240479`, Issue #34) and pre-sky planetary rings (Issue #11) from `hdrLayerTex_`.
+- Excludes frosted blurred-scene HUD backdrops (`0x59A23EE4E4F29063` / `0x72B92CF7CB0182D0` on 4.5+; legacy `0xA4D03619D631B186` / `0x0146ABCC53240479`, Issue #34) and pre-sky planetary rings (Issue #11) from `hdrLayerTex_`.
 - Supports **Tonemap Re-issue** (`E = T(H)` + `blackFloorCs_`), **3D Hologram `cb13` remap** (`beginHoloRemap`), **Supercruise Bars Geometry Shader** (`beginSupercruiseBars`), and **On-foot Helmet Visor Delta** (`EID 18188`).
 
 ---
