@@ -617,6 +617,8 @@ bool camera_delta_disabled = false; // staging creation failed; log stays off
 bool camera_delta_announced = false;
 edpe::CameraDeltaTracker camera_delta_tracker;
 static edpe::CameraProjection s_camera_previous{};
+static std::atomic<UINT> s_scene_cb_bytes{static_cast<UINT>(edpe::kSceneCbBytesLegacy)};
+static std::atomic<int> s_cb5360_cam_shift{0}; // 0=auto-detect, -1=cam@928/uv@236/pos@960, +1=cam@932/uv@237/pos@964
 static edpe::CameraProjection s_camera_now{};
 static edpe::Vec3 s_last_valid_velocity{0.0f, 0.0f, 0.0f};
 static edpe::Vec3 s_prev_valid_velocity{0.0f, 0.0f, 0.0f};
@@ -849,9 +851,11 @@ inline bool isAuthoritativeMainSceneCamera(const float* words, size_t wordCount,
                                            bool checkStereoProbe = true,
                                            const float* world140 = nullptr,
                                            const float* skybox256 = nullptr) {
-    if (!words || wordCount != 5376 / sizeof(float)) return false;
+    if (!words || !edpe::isSceneCbWordCount(wordCount)) return false;
     if (parsed_camera.scaleX <= 0.0f || parsed_camera.scaleY <= 0.0f) return false;
 
+    const edpe::SceneCbLayout cbLayout =
+        edpe::resolveSceneCbLayout(wordCount, s_cb5360_cam_shift.load(std::memory_order_relaxed));
     const float* skyboxRot12 = skybox256 ? skybox256 : &words[256];
     const bool isCb1Subpass =
         !edpe::cobra_camera::frameWindow().mapModeActive.load(std::memory_order_relaxed) &&
@@ -865,8 +869,8 @@ inline bool isAuthoritativeMainSceneCamera(const float* words, size_t wordCount,
     // 1-5. Main-camera geometry validation (near plane depthB, perspective W,
     // viewport resolution/aspect, camera aspect ratio, rotation chirality/orthonormality):
     if (!edpe::isMainCameraGeometryValid(
-            parsed_camera, proj1080 ? proj1080 : &words[1080],
-            words[1328], words[1329], outW, outH)) {
+            parsed_camera, proj1080 ? proj1080 : &words[cbLayout.projWord],
+            words[cbLayout.vpWidthWord], words[cbLayout.vpHeightWord], outW, outH)) {
         return false;
     }
 
@@ -1644,7 +1648,9 @@ bool s_bloom_stab_has_last_cam = false;
 edpe::CameraProjection s_bloom_stab_prev_cam{};
 bool s_bloom_stab_has_prev_cam = false;
 static Microsoft::WRL::ComPtr<ID3D11Buffer> s_clean_camera_cb;
+static UINT s_clean_camera_cb_bytes = 0;
 static float s_last_clean_cb1_data[1344]{};
+static UINT s_last_clean_cb1_bytes = static_cast<UINT>(edpe::kSceneCbBytesLegacy);
 static bool s_has_clean_cb1_data = false;
 static bool s_clean_camera_cb_dirty = false;
 static unsigned long long s_clean_camera_frame = ~0ull;
@@ -2719,6 +2725,7 @@ void ps_s7(VSOut pin) { if ((loadStencilAt(pin.uv) & 0x80u) == 0u) discard; }
 
 static void resetHudMaskResources(ID3D11Device* newDevice = nullptr) {
     s_clean_camera_cb.Reset();
+    s_clean_camera_cb_bytes = 0;
     s_has_clean_cb1_data = false;
     s_clean_camera_cb_dirty = false;
     s_clean_camera_frame = ~0ull;
@@ -3694,16 +3701,23 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
             cb1_is_jittered = (orig_cb1 && jitteredRes && orig_cb1.Get() == jitteredRes &&
                                s_jitter_injected_frame == motion_color_frame && ContextCensusIsJitterActive());
             if (cb1_is_jittered && s_has_clean_cb1_data && s_clean_camera_frame == motion_color_frame) {
-                if (!s_clean_camera_cb) {
+                const UINT cleanBytes = edpe::isSceneCbByteWidth(s_last_clean_cb1_bytes)
+                    ? s_last_clean_cb1_bytes
+                    : s_scene_cb_bytes.load(std::memory_order_relaxed);
+                if (!s_clean_camera_cb || s_clean_camera_cb_bytes != cleanBytes) {
+                    s_clean_camera_cb.Reset();
+                    s_clean_camera_cb_bytes = 0;
                     Microsoft::WRL::ComPtr<ID3D11Device> dev;
                     context->GetDevice(&dev);
                     if (dev) {
                         D3D11_BUFFER_DESC cbd{};
-                        cbd.ByteWidth = 5376;
+                        cbd.ByteWidth = cleanBytes;
                         cbd.Usage = D3D11_USAGE_DYNAMIC;
                         cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
                         cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-                        dev->CreateBuffer(&cbd, nullptr, &s_clean_camera_cb);
+                        if (SUCCEEDED(dev->CreateBuffer(&cbd, nullptr, &s_clean_camera_cb))) {
+                            s_clean_camera_cb_bytes = cleanBytes;
+                        }
                         s_clean_camera_cb_dirty = true;
                     }
                 }
@@ -3713,7 +3727,7 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
                     if (map_fn && unmap_fn) {
                         D3D11_MAPPED_SUBRESOURCE mapped{};
                         if (SUCCEEDED(map_fn(context, s_clean_camera_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-                            std::memcpy(mapped.pData, s_last_clean_cb1_data, 5376);
+                            std::memcpy(mapped.pData, s_last_clean_cb1_data, cleanBytes);
                             unmap_fn(context, s_clean_camera_cb.Get(), 0);
                             s_clean_camera_cb_dirty = false;
                         }
@@ -6892,9 +6906,10 @@ void STDMETHODCALLTYPE observedVSSetConstantBuffers(ID3D11DeviceContext* context
     ID3D11Buffer* buffer = effective_buffers ? effective_buffers[1 - start] : nullptr;
     D3D11_BUFFER_DESC desc{};
     if (buffer) buffer->GetDesc(&desc);
-    const bool scene = desc.ByteWidth == 5376 && desc.Usage == D3D11_USAGE_DYNAMIC;
+    const bool scene = edpe::isSceneCbByteWidth(desc.ByteWidth) && desc.Usage == D3D11_USAGE_DYNAMIC;
     vs_scene_buffer_bound.store(scene, std::memory_order_relaxed);
     if (scene) {
+        s_scene_cb_bytes.store(desc.ByteWidth, std::memory_order_relaxed);
         const unsigned scene_bind = vs_scene_buffer_calls.fetch_add(1, std::memory_order_relaxed) + 1;
         ID3D11Buffer* expected = nullptr;
         if (vs_first_scene_buffer.compare_exchange_strong(expected, buffer, std::memory_order_relaxed)) {
@@ -7471,6 +7486,10 @@ static bool tryBlockBuiltinAntiAliasingDraw(ID3D11DeviceContext* context,
     if (!edpe::UpscalerManager::instance().isReconstructionActive()) {
         return false;
     }
+    // Fail-open: never strip the game's built-in FXAA/MLAA/SMAA if EDPE has no valid camera.
+    if (!s_has_staged_camera && s_camera_now.scaleX <= 0.0f) {
+        return false;
+    }
     const auto cur = last_present_frame.load(std::memory_order_relaxed);
     if (s_hdr_slot0_seen_frame != cur) {
         return false;
@@ -7635,14 +7654,18 @@ void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
                     ID3D11Resource* jitRes = s_jittered_cb1_buffer.load(std::memory_order_acquire);
                     flareCb1Jit = (flareOrigCb1 && jitRes && flareOrigCb1.Get() == jitRes &&
                                    s_jitter_injected_frame == motion_color_frame);
-                    if (flareCb1Jit && s_has_clean_cb1_data && s_clean_camera_frame == motion_color_frame && s_clean_camera_cb) {
+                    const UINT flareCleanBytes = edpe::isSceneCbByteWidth(s_last_clean_cb1_bytes)
+                        ? s_last_clean_cb1_bytes
+                        : s_scene_cb_bytes.load(std::memory_order_relaxed);
+                    if (flareCb1Jit && s_has_clean_cb1_data && s_clean_camera_frame == motion_color_frame &&
+                        s_clean_camera_cb && s_clean_camera_cb_bytes == flareCleanBytes) {
                         if (s_clean_camera_cb_dirty) {
                             const auto map_fn = resolveOriginalMap(context);
                             const auto unmap_fn = resolveOriginalUnmap(context);
                             if (map_fn && unmap_fn) {
                                 D3D11_MAPPED_SUBRESOURCE mapped{};
                                 if (SUCCEEDED(map_fn(context, s_clean_camera_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-                                    std::memcpy(mapped.pData, s_last_clean_cb1_data, 5376);
+                                    std::memcpy(mapped.pData, s_last_clean_cb1_data, flareCleanBytes);
                                     unmap_fn(context, s_clean_camera_cb.Get(), 0);
                                     s_clean_camera_cb_dirty = false;
                                 }
@@ -8569,6 +8592,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
             return result;
         }
     }
+    UINT scene_cb_bytes = s_scene_cb_bytes.load(std::memory_order_relaxed);
     UINT dot_cb_bytes = (is_scene_cb || !jitterActive) ? 0u : getCachedDotCbByteWidth(resource);
     UINT pool_bytes = (is_scene_cb || dot_cb_bytes > 0 || !instancePoolWanted) ? 0u : getCachedInstancePoolByteWidth(resource);
     bool verified_desc = false;
@@ -8576,7 +8600,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
     // Guard against COM pointer ABA reuse before trusting a cached buffer size or redirecting mapped->pData.
     // When CreateBuffer/CreateTexture2D hooks invalidate reused pointers on allocation, skip per-Map GetDesc().
     if (is_scene_cb) {
-        if (trustCreateHooks || verifyBounceBufferDesc(resource, 5376u, BounceBufferKind::SceneCb)) {
+        if (trustCreateHooks || verifyBounceBufferDesc(resource, scene_cb_bytes, BounceBufferKind::SceneCb)) {
             verified_desc = true;
         } else {
             ID3D11Buffer* expectedTarget = static_cast<ID3D11Buffer*>(target);
@@ -8616,9 +8640,11 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
                     reinterpret_cast<void**>(&buffer)))) {
                 D3D11_BUFFER_DESC desc{};
                 buffer->GetDesc(&desc);
-                if (desc.ByteWidth == 5376 && desc.Usage == D3D11_USAGE_DYNAMIC &&
+                if (edpe::isSceneCbByteWidth(desc.ByteWidth) && desc.Usage == D3D11_USAGE_DYNAMIC &&
                     (desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)) {
                     const bool had_target = (target != nullptr);
+                    scene_cb_bytes = desc.ByteWidth;
+                    s_scene_cb_bytes.store(scene_cb_bytes, std::memory_order_relaxed);
                     scene_map_target.store(buffer, std::memory_order_release);
                     if (probe_active) clearTrackedMappedBuffersExcept(buffer);
                     target = buffer;
@@ -8626,7 +8652,9 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
                     verified_desc = true;
                     if (!had_target && !scene_maps_before_bind.load(std::memory_order_relaxed)) {
                         scene_maps_before_bind.fetch_add(1, std::memory_order_relaxed);
-                        EdpeLog(L"EDPE: scene constant buffer target discovered via Map()");
+                        wchar_t msg[128];
+                        swprintf_s(msg, L"EDPE: scene constant buffer target discovered via Map() (bytes=%u)", scene_cb_bytes);
+                        EdpeLog(msg);
                     }
                 } else if ((isTransposeProjectionCbWidth(desc.ByteWidth) ||
                             (desc.ByteWidth >= 272 && desc.ByteWidth <= 4096)) &&
@@ -8664,11 +8692,11 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
             effectivePtr = s_cb_map_bounce.onMap(
                 reinterpret_cast<uintptr_t>(resource),
                 reinterpret_cast<uintptr_t>(context),
-                mapped->pData, 5376u, type == D3D11_MAP_WRITE_DISCARD, cur_frame);
+                mapped->pData, scene_cb_bytes, type == D3D11_MAP_WRITE_DISCARD, cur_frame);
             mapped->pData = effectivePtr;
             logCbMapBounceEvents();
         }
-        trackMappedBuffer(resource, effectivePtr, 5376);
+        trackMappedBuffer(resource, effectivePtr, scene_cb_bytes);
         scene_maps.fetch_add(1, std::memory_order_relaxed);
         scene_mapped_data.store(effectivePtr, std::memory_order_release);
         if (draw_indexed_calls.load(std::memory_order_relaxed) ||
@@ -8761,7 +8789,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
         void* mapped_ptr = popMappedBuffer(resource, &mapped_byte_width);
         if (!mapped_ptr && resource == target) {
             mapped_ptr = scene_mapped_data.exchange(nullptr, std::memory_order_acq_rel);
-            mapped_byte_width = 5376;
+            mapped_byte_width = s_scene_cb_bytes.load(std::memory_order_relaxed);
         }
         if (!mapped_ptr) {
             if (resource == target) {
@@ -9012,17 +9040,20 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
             }
             return;
         }
-        if (mapped_ptr && mapped_byte_width == 5376) {
+        if (mapped_ptr && edpe::isSceneCbByteWidth(mapped_byte_width)) {
             SubProfScope subProf5376(SubZone::Unmap5376);
             scene_unmaps.fetch_add(1, std::memory_order_relaxed);
             ++s_ustat.total;
+            const size_t cb_word_count = mapped_byte_width / sizeof(float);
+            int camShift5360 = s_cb5360_cam_shift.load(std::memory_order_relaxed);
+            edpe::SceneCbLayout cbLayout = edpe::resolveSceneCbLayout(cb_word_count, camShift5360);
             if (draw_probe_active.load(std::memory_order_relaxed)) {
                 unsigned long long camera = 14695981039346656037ull;
                 unsigned long long projection = camera;
                 const auto* data = static_cast<const unsigned char*>(mapped_ptr);
-                for (size_t i = 932 * 4; i < 944 * 4; ++i)
+                for (size_t i = cbLayout.camWord * sizeof(float); i < (cbLayout.camWord + 12u) * sizeof(float); ++i)
                     camera = (camera ^ data[i]) * 1099511628211ull;
-                for (size_t i = 1080 * 4; i < 1096 * 4; ++i)
+                for (size_t i = cbLayout.projWord * sizeof(float); i < (cbLayout.projWord + 16u) * sizeof(float); ++i)
                     projection = (projection ^ data[i]) * 1099511628211ull;
                 if (scene_hashed_writes.fetch_add(1, std::memory_order_relaxed) == 0) {
                     scene_first_camera_hash.store(camera, std::memory_order_relaxed);
@@ -9060,16 +9091,14 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
             static bool s_cb1_memo_matches_world = false;
             static edpe::CameraProjection s_cb1_memo_cam{};
 
-            alignas(16) float local_cam932[12];
             alignas(16) float local_proj1080[16];
             alignas(16) float local_world140[16];
             alignas(16) float local_skybox256[12];
             alignas(16) float local_origin1100[4];
-            std::memcpy(local_cam932, &mutable_unmap_words[932], sizeof(local_cam932));
-            std::memcpy(local_proj1080, &mutable_unmap_words[1080], sizeof(local_proj1080));
+            std::memcpy(local_proj1080, &mutable_unmap_words[cbLayout.projWord], sizeof(local_proj1080));
             std::memcpy(local_world140, &mutable_unmap_words[140], sizeof(local_world140));
             std::memcpy(local_skybox256, &mutable_unmap_words[256], sizeof(local_skybox256));
-            std::memcpy(local_origin1100, &mutable_unmap_words[1100], sizeof(local_origin1100));
+            std::memcpy(local_origin1100, &mutable_unmap_words[cbLayout.originWord], sizeof(local_origin1100));
             const bool memoSameProj =
                 (s_cb1_memo_frame == cur_frame &&
                  std::memcmp(local_proj1080, s_cb1_memo_proj1080, sizeof(local_proj1080)) == 0);
@@ -9097,7 +9126,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         upstream_cb1_had_jitter = true;
                     } else {
                         std::memcpy(local_proj1080, unjittered_block, sizeof(unjittered_block));
-                        std::memcpy(&mutable_unmap_words[1080], unjittered_block, sizeof(unjittered_block));
+                        std::memcpy(&mutable_unmap_words[cbLayout.projWord], unjittered_block, sizeof(unjittered_block));
                         const float invR0 = mutable_unmap_words[98 * 4 + 0];
                         const float invR5 = mutable_unmap_words[98 * 4 + 5];
                         if (std::isfinite(invR0) && std::isfinite(invR5) &&
@@ -9118,19 +9147,54 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                                 : s_camera_now;
                         if (unjitRefCam.scaleX > 0.1f) {
                             const float expectedUv0 = 2.0f / unjitRefCam.scaleX;
-                            const float uv0 = mutable_unmap_words[237 * 4];
+                            const float uv0 = mutable_unmap_words[cbLayout.uv2ViewWord];
                             if (std::isfinite(uv0) && std::fabs(uv0 - expectedUv0) <= 0.02f * expectedUv0) {
                                 alignas(16) float local_uv2view[16];
-                                std::memcpy(local_uv2view, &mutable_unmap_words[237 * 4], sizeof(local_uv2view));
+                                std::memcpy(local_uv2view, &mutable_unmap_words[cbLayout.uv2ViewWord], sizeof(local_uv2view));
                                 if (edpe::cobra_camera::unjitterRowMajorUvToViewBlock(local_uv2view, unjitRefCam)) {
-                                    mutable_unmap_words[237 * 4 + 3] = local_uv2view[3];
-                                    mutable_unmap_words[237 * 4 + 7] = local_uv2view[7];
+                                    mutable_unmap_words[cbLayout.uv2ViewWord + 3] = local_uv2view[3];
+                                    mutable_unmap_words[cbLayout.uv2ViewWord + 7] = local_uv2view[7];
                                 }
                             }
                         }
                     }
                 }
             }
+            // Auto-detect whether 5360-byte cb1 shifted cam/uv2view/camPos by -1 float4 (928/944/960)
+            // or kept them at legacy offsets (932/948/964) on the first valid camera pass.
+            if (cb_word_count == edpe::kSceneCbWords45 && camShift5360 == 0) {
+                alignas(16) float probe928[12];
+                alignas(16) float probe932[12];
+                std::memcpy(probe928, &mutable_unmap_words[928], sizeof(probe928));
+                std::memcpy(probe932, &mutable_unmap_words[932], sizeof(probe932));
+                edpe::CameraProjection probeCam{};
+                const bool ok928 = edpe::parseEliteCameraBlocks(probe928, local_proj1080, &probeCam, nullptr);
+                const bool ok932 = edpe::parseEliteCameraBlocks(probe932, local_proj1080, &probeCam, nullptr);
+                int detectedShift = 0;
+                if (ok928 && !ok932) {
+                    detectedShift = -1;
+                } else if (ok932 && !ok928) {
+                    detectedShift = 1;
+                } else if (ok928 && ok932) {
+                    const bool pos960 = edpe::hasMatchingEliteCb1CameraPositionAt(mutable_unmap_words, 960u, probe928);
+                    const bool pos964 = edpe::hasMatchingEliteCb1CameraPositionAt(mutable_unmap_words, 964u, probe932);
+                    if (pos960 && !pos964) detectedShift = -1;
+                    else if (pos964 && !pos960) detectedShift = 1;
+                }
+                if (detectedShift != 0) {
+                    camShift5360 = detectedShift;
+                    s_cb5360_cam_shift.store(detectedShift, std::memory_order_release);
+                    cbLayout = edpe::resolveSceneCbLayout(cb_word_count, camShift5360);
+                    wchar_t msg[192];
+                    swprintf_s(msg,
+                        L"EDPE: detected 5360-byte cb1 layout (cam@%zu, uv2view@%zu, camPos@%zu, proj@%zu, origin@%zu, rot@%zu, vp@%zu)",
+                        cbLayout.camWord, cbLayout.uv2ViewWord, cbLayout.camPosWord,
+                        cbLayout.projWord, cbLayout.originWord, cbLayout.rotWord, cbLayout.vpWidthWord);
+                    EdpeLog(msg);
+                }
+            }
+            alignas(16) float local_cam932[12];
+            std::memcpy(local_cam932, &mutable_unmap_words[cbLayout.camWord], sizeof(local_cam932));
             const float* words = mutable_unmap_words;
             int parse_fail_reason = 0;
             const bool memoSameCamProj =
@@ -9148,8 +9212,8 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 parsed_camera = s_cb1_memo_cam;
             } else {
                 parse_ok = edpe::parseEliteCameraWithCb1Fallback(
-                    local_cam932, local_proj1080, words, 5376 / sizeof(float),
-                    &parsed_camera, &parse_fail_reason, local_origin1100);
+                    local_cam932, local_proj1080, words, cb_word_count,
+                    &parsed_camera, &parse_fail_reason, local_origin1100, camShift5360);
                 s_cb1_memo_frame = cur_frame;
                 std::memcpy(s_cb1_memo_cam932, local_cam932, sizeof(local_cam932));
                 std::memcpy(s_cb1_memo_proj1080, local_proj1080, sizeof(local_proj1080));
@@ -9260,7 +9324,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                             }
                             row932ValidPos =
                                 (rowTrace > 2.85) ||
-                                edpe::hasMatchingEliteCb1CameraPosition(words, 5376 / sizeof(float), local_cam932);
+                                edpe::hasMatchingEliteCb1CameraPosition(words, cb_word_count, local_cam932, camShift5360);
                         }
                         float originX = 0.0f, originY = 0.0f, originZ = 0.0f;
                         const bool hasRenderOrigin =
@@ -9382,8 +9446,8 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                     static bool s_cb1_flt_staged_was_teleport = false;
                     const bool hasStagedNow = (s_has_staged_camera && s_staged_camera_frame == cur_frame);
                     const size_t curSubpassCnt = s_scene_subpasses.countForFrame(cur_frame);
-                    const float curVpW = words[1328];
-                    const float curVpH = words[1329];
+                    const float curVpW = words[cbLayout.vpWidthWord];
+                    const float curVpH = words[cbLayout.vpHeightWord];
                     const bool fltHit =
                         (parse_ok && memoSameCamProj &&
                          s_cut_rejection_streak == 0 &&
@@ -9430,7 +9494,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         edpe::matchesAnchorPrediction(parsed_camera, s_anchor_camera, s_last_valid_velocity, anchorDtRatio);
 
                     const bool cb1HasLiveEyePosPre =
-                        edpe::hasMatchingEliteCb1CameraPosition(words, 5376 / sizeof(float), local_cam932);
+                        edpe::hasMatchingEliteCb1CameraPosition(words, cb_word_count, local_cam932, camShift5360);
                     const bool skipOnFootIpdProbe =
                         cb1HasLiveEyePosPre && edpe::cobra_camera::MapFocusPoller::isOnFootActive();
                     const bool probe_vs_anchor = !skipOnFootIpdProbe &&
@@ -9479,7 +9543,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                             !isRearOrAuxiliaryProbe(parsed_camera, s_camera_now, s_last_valid_velocity, dtRatio) &&
                             edpe::cameraRotationTrace(parsed_camera, s_camera_now) > 2.985f &&
                             isAuthoritativeMainSceneCamera(
-                                words, 5376 / sizeof(float), parsed_camera,
+                                words, cb_word_count, parsed_camera,
                                 outW, outH, s_camera_now, s_last_valid_velocity, dtRatio, local_proj1080, false, local_world140, local_skybox256)) {
                             const bool haveProbeFb =
                                 (s_has_probe_fallback_camera && s_probe_fallback_frame == cur_frame);
@@ -9509,19 +9573,19 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         (!is_probe &&
                         ((!hasStagedForFrame &&
                           isAuthoritativeMainSceneCamera(
-                              words, 5376 / sizeof(float), parsed_camera,
+                              words, cb_word_count, parsed_camera,
                               outW, outH, s_camera_now, s_last_valid_velocity, dtRatio, local_proj1080, !allow_fallback_recovery, local_world140, local_skybox256)) ||
                          (hasStagedForFrame &&
                           (isAuthoritativeMainSceneCamera(
-                               words, 5376 / sizeof(float), parsed_camera,
+                               words, cb_word_count, parsed_camera,
                                outW, outH, s_staged_camera, {0.0f, 0.0f, 0.0f}, 1.0f, local_proj1080, true, local_world140, local_skybox256) ||
                            (promote_over_probe &&
                             isAuthoritativeMainSceneCamera(
-                                words, 5376 / sizeof(float), parsed_camera,
+                                words, cb_word_count, parsed_camera,
                                 outW, outH, s_camera_now, s_last_valid_velocity, dtRatio, local_proj1080, true, local_world140, local_skybox256)) ||
                            (!s_staged_from_in_scene && in_main_scene &&
                             isAuthoritativeMainSceneCamera(
-                                words, 5376 / sizeof(float), parsed_camera,
+                                words, cb_word_count, parsed_camera,
                                 outW, outH, s_camera_now, s_last_valid_velocity, dtRatio, local_proj1080, false, local_world140, local_skybox256))))));
 
                     float spCheckDist = 0.0f;
@@ -9951,7 +10015,8 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                                 s_clean_camera_frame != cur_frame &&
                                 (parse_ok || block_cam_ok) &&
                                 std::fabs(parsed_camera.depthB - nearRef->depthB) <= 1e-3f) {
-                                std::memcpy(s_last_clean_cb1_data, words, 5376);
+                                std::memcpy(s_last_clean_cb1_data, words, mapped_byte_width);
+                                s_last_clean_cb1_bytes = mapped_byte_width;
                                 s_has_clean_cb1_data = true;
                                 s_clean_camera_cb_dirty = true;
                                 s_clean_camera_frame = cur_frame;
@@ -10020,8 +10085,9 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                     if (!is_subpass_camera && s_preserve_native_ui.load(std::memory_order_relaxed) &&
                         (s_clean_camera_frame != cur_frame ||
                          (in_main_scene && s_clean_camera_in_scene_frame != cur_frame))) {
-                        std::memcpy(s_last_clean_cb1_data, mutable_words, 5376);
-                        std::memcpy(&s_last_clean_cb1_data[1080], local_proj1080, 16 * sizeof(float));
+                        std::memcpy(s_last_clean_cb1_data, mutable_words, mapped_byte_width);
+                        s_last_clean_cb1_bytes = mapped_byte_width;
+                        std::memcpy(&s_last_clean_cb1_data[cbLayout.projWord], local_proj1080, 16 * sizeof(float));
                         const float invR0 = s_last_clean_cb1_data[98 * 4 + 0];
                         const float invR5 = s_last_clean_cb1_data[98 * 4 + 5];
                         if (std::isfinite(invR0) && std::isfinite(invR5) &&
@@ -10034,7 +10100,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         }
                         if (parsed_camera.scaleX > 0.1f) {
                             edpe::cobra_camera::unjitterRowMajorUvToViewBlock(
-                                &s_last_clean_cb1_data[237 * 4], parsed_camera);
+                                &s_last_clean_cb1_data[cbLayout.uv2ViewWord], parsed_camera);
                         }
                         s_has_clean_cb1_data = true;
                         s_clean_camera_cb_dirty = true;
@@ -10096,7 +10162,8 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         if (!is_subpass_camera && s_preserve_native_ui.load(std::memory_order_relaxed) &&
                             (s_clean_camera_frame != cur_frame ||
                              (in_main_scene && s_clean_camera_in_scene_frame != cur_frame))) {
-                            std::memcpy(s_last_clean_cb1_data, mutable_words, 5376);
+                            std::memcpy(s_last_clean_cb1_data, mutable_words, mapped_byte_width);
+                            s_last_clean_cb1_bytes = mapped_byte_width;
                             s_has_clean_cb1_data = true;
                             s_clean_camera_cb_dirty = true;
                             s_clean_camera_frame = cur_frame;
@@ -10111,7 +10178,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                             s_reference_cb0_blocks_frame = cur_frame;
                         }
 
-                        std::memcpy(&mutable_words[1080], jitteredSrc, 16 * sizeof(float));
+                        std::memcpy(&mutable_words[cbLayout.projWord], jitteredSrc, 16 * sizeof(float));
                         {
                             float dxUv = 0.0f, dyUv = 0.0f;
                             computeUvJitterDelta(jitter, dxUv, dyUv);
@@ -10133,13 +10200,13 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                             }
                             if (parsed_camera.scaleX > 0.1f) {
                                 const float expectedUv0 = 2.0f / parsed_camera.scaleX;
-                                const float uv0 = mutable_words[237 * 4];
+                                const float uv0 = mutable_words[cbLayout.uv2ViewWord];
                                 if (std::isfinite(uv0) && std::fabs(uv0 - expectedUv0) <= 0.02f * expectedUv0) {
                                     alignas(16) float local_uv2view[16];
-                                    std::memcpy(local_uv2view, &mutable_words[237 * 4], sizeof(local_uv2view));
+                                    std::memcpy(local_uv2view, &mutable_unmap_words[cbLayout.uv2ViewWord], sizeof(local_uv2view));
                                     if (edpe::cobra_camera::repairRowMajorUvToViewBlock(local_uv2view, parsed_camera, dxUv, dyUv)) {
-                                        mutable_words[237 * 4 + 3] = local_uv2view[3];
-                                        mutable_words[237 * 4 + 7] = local_uv2view[7];
+                                        mutable_words[cbLayout.uv2ViewWord + 3] = local_uv2view[3];
+                                        mutable_words[cbLayout.uv2ViewWord + 7] = local_uv2view[7];
                                     }
                                 }
                             }
@@ -10465,8 +10532,12 @@ void beginVSBufferProbe(ID3D11DeviceContext* context, unsigned bind_ordinal) {
         initial->GetDesc(&initial_desc);
         initial->Release();
     }
-    vs_scene_buffer_bound.store(initial_desc.ByteWidth == 5376 &&
-        initial_desc.Usage == D3D11_USAGE_DYNAMIC, std::memory_order_relaxed);
+    const bool initial_scene = edpe::isSceneCbByteWidth(initial_desc.ByteWidth) &&
+        initial_desc.Usage == D3D11_USAGE_DYNAMIC;
+    if (initial_scene) {
+        s_scene_cb_bytes.store(initial_desc.ByteWidth, std::memory_order_relaxed);
+    }
+    vs_scene_buffer_bound.store(initial_scene, std::memory_order_relaxed);
     scene_map_target.store(vs_scene_buffer_bound.load(std::memory_order_relaxed)
         ? initial : nullptr, std::memory_order_release);
     vs_buffer_probe_active.store(true, std::memory_order_release);
@@ -10640,14 +10711,22 @@ void pollConstantBufferSamples(ID3D11DeviceContext* context) {
             D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped) : E_FAIL;
         if (SUCCEEDED(result) && mapped.pData) {
             const auto* values = static_cast<const float*>(mapped.pData);
+            D3D11_BUFFER_DESC sample_desc{};
+            sample.buffer->GetDesc(&sample_desc);
+            const size_t sample_bytes = edpe::isSceneCbByteWidth(sample_desc.ByteWidth)
+                ? static_cast<size_t>(sample_desc.ByteWidth)
+                : static_cast<size_t>(s_scene_cb_bytes.load(std::memory_order_relaxed));
+            const size_t sample_words = sample_bytes / sizeof(float);
+            const edpe::SceneCbLayout sampleLayout =
+                edpe::resolveSceneCbLayout(sample_words, s_cb5360_cam_shift.load(std::memory_order_relaxed));
             if (sample.bind == 0 || sample.bind == 51 || sample.bind == 3) {
                 unsigned long long hash = 14695981039346656037ull;
                 unsigned long long camera_hash = 14695981039346656037ull;
                 const auto* bytes = static_cast<const unsigned char*>(mapped.pData);
-                for (size_t i = 0; i < 5376; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
-                for (size_t i = 932 * sizeof(float); i < 944 * sizeof(float); ++i)
+                for (size_t i = 0; i < sample_bytes; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+                for (size_t i = sampleLayout.camWord * sizeof(float); i < (sampleLayout.camWord + 12u) * sizeof(float); ++i)
                     camera_hash = (camera_hash ^ bytes[i]) * 1099511628211ull;
-                for (size_t i = 1080 * sizeof(float); i < 1096 * sizeof(float); ++i)
+                for (size_t i = sampleLayout.projWord * sizeof(float); i < (sampleLayout.projWord + 16u) * sizeof(float); ++i)
                     camera_hash = (camera_hash ^ bytes[i]) * 1099511628211ull;
                 wchar_t message[128];
                 swprintf_s(message, L"EDPE: scene CB hash bind=%u fnv64=%016llX camera64=%016llX",
@@ -10676,28 +10755,30 @@ void pollConstantBufferSamples(ID3D11DeviceContext* context) {
                     used += swprintf_s(words + used, 192 - used, L"%08X", raw[i]);
                 EdpeLog(words);
             } else {
+                const size_t cw = sampleLayout.camWord;
+                const size_t pw = sampleLayout.projWord;
                 wchar_t message[320];
                 swprintf_s(message,
                     L"EDPE: scene CB sample bind=%u projectionZ=(%.9g,%.9g) projection2D=%.9g rows0=(%.6g,%.6g,%.6g,%.6g)",
-                    sample.bind, values[794], values[795], values[1094],
-                    values[932], values[933], values[934], values[935]);
+                    sample.bind, values[794], values[795], values[pw + 14],
+                    values[cw], values[cw + 1], values[cw + 2], values[cw + 3]);
                 EdpeLog(message);
                 swprintf_s(message, L"EDPE: scene CB rows1 bind=%u (%.6g,%.6g,%.6g,%.6g) rows2=(%.6g,%.6g,%.6g,%.6g)",
-                    sample.bind, values[936], values[937], values[938], values[939],
-                    values[940], values[941], values[942], values[943]);
+                    sample.bind, values[cw + 4], values[cw + 5], values[cw + 6], values[cw + 7],
+                    values[cw + 8], values[cw + 9], values[cw + 10], values[cw + 11]);
                 EdpeLog(message);
                 swprintf_s(message,
                     L"EDPE: scene CB 2D xy bind=%u x=(%.9g,%.9g,%.9g,%.9g) y=(%.9g,%.9g,%.9g,%.9g)",
-                    sample.bind, values[1080], values[1081], values[1082], values[1083],
-                    values[1084], values[1085], values[1086], values[1087]);
+                    sample.bind, values[pw], values[pw + 1], values[pw + 2], values[pw + 3],
+                    values[pw + 4], values[pw + 5], values[pw + 6], values[pw + 7]);
                 EdpeLog(message);
                 swprintf_s(message,
                     L"EDPE: scene CB 2D zw bind=%u z=(%.9g,%.9g,%.9g,%.9g) w=(%.9g,%.9g,%.9g,%.9g)",
-                    sample.bind, values[1088], values[1089], values[1090], values[1091],
-                    values[1092], values[1093], values[1094], values[1095]);
+                    sample.bind, values[pw + 8], values[pw + 9], values[pw + 10], values[pw + 11],
+                    values[pw + 12], values[pw + 13], values[pw + 14], values[pw + 15]);
                 EdpeLog(message);
                 edpe::CameraProjection camera{};
-                const bool parsed = edpe::parseEliteCamera(values, 5376 / sizeof(float), &camera);
+                const bool parsed = edpe::parseEliteCamera(values, sample_words, &camera);
                 if (motion_pair_active && parsed &&
                     (sample.bind == kPairFirstSample || sample.bind == kPairSecondSample)) {
                     const unsigned slot = sample.bind - kPairFirstSample;
@@ -10705,16 +10786,16 @@ void pollConstantBufferSamples(ID3D11DeviceContext* context) {
                     motion_camera_frames[slot] = sample.after_present;
                 }
                 edpe::NdcOffset native{};
-                const bool have_native = edpe::estimateEliteBlockNdcOffset(values + 1080, &native);
+                const bool have_native = edpe::estimateEliteBlockNdcOffset(values + pw, &native);
                 swprintf_s(message,
                     L"EDPE: scene camera candidate afterPresent=%llu bind=%u valid=%u scale=(%.9g,%.9g) depthB=%.9g nativeNdc=(%.3g,%.3g) nativeValid=%u",
                     sample.after_present, sample.bind, parsed, camera.scaleX, camera.scaleY, camera.depthB,
                     native.x, native.y, have_native);
                 EdpeLog(message);
-                if (sample.bind == 6) for (size_t offset = 0; offset < 5376 / sizeof(float); offset += 32) {
+                if (sample.bind == 6) for (size_t offset = 0; offset < sample_words; offset += 32) {
                     wchar_t words[320];
                     int used = swprintf_s(words, L"EDPE: scene CB hex %04zu ", offset);
-                    for (size_t i = 0; i < 32; ++i)
+                    for (size_t i = 0; i < 32 && offset + i < sample_words; ++i)
                         used += swprintf_s(words + used, 320 - used, L"%08X",
                             std::bit_cast<unsigned>(values[offset + i]));
                     EdpeLog(words);
@@ -10778,10 +10859,11 @@ void takeCameraDeltaSource(ID3D11DeviceContext* context, unsigned long long fram
     if (!buffer) return;
     D3D11_BUFFER_DESC desc{};
     buffer->GetDesc(&desc);
-    if (desc.ByteWidth != 5376 || desc.Usage != D3D11_USAGE_DYNAMIC) {
+    if (!edpe::isSceneCbByteWidth(desc.ByteWidth) || desc.Usage != D3D11_USAGE_DYNAMIC) {
         buffer->Release();
         return;
     }
+    s_scene_cb_bytes.store(desc.ByteWidth, std::memory_order_relaxed);
     if (!scene_map_target.load(std::memory_order_acquire)) {
         scene_map_target.store(buffer, std::memory_order_release);
     }
@@ -10839,9 +10921,11 @@ void pollCameraDeltaRing(ID3D11DeviceContext* context) {
             D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped) : E_FAIL;
         if (result == DXGI_ERROR_WAS_STILL_DRAWING) return;
         if (SUCCEEDED(result) && mapped.pData) {
+            D3D11_BUFFER_DESC ring_desc{};
+            slot.staging->GetDesc(&ring_desc);
             edpe::CameraProjection camera{};
             const bool parsed = edpe::parseEliteCamera(static_cast<const float*>(mapped.pData),
-                5376 / sizeof(float), &camera);
+                ring_desc.ByteWidth / sizeof(float), &camera);
             ctx->Unmap(slot.staging.Get(), 0);
             logCameraDelta(slot.frame, parsed, camera);
         } else {
@@ -10886,7 +10970,7 @@ void logBoundConstantBuffers(ID3D11DeviceContext* context, size_t depth_index,
             if (stage == 0 && desc.Usage == D3D11_USAGE_DYNAMIC &&
                 ((bind_ordinal == 2 && slot == 2 && desc.ByteWidth == 48) ||
                  ((bind_ordinal == 3 || bind_ordinal == 4 || bind_ordinal == 6) &&
-                  slot == 1 && desc.ByteWidth == 5376)))
+                  slot == 1 && edpe::isSceneCbByteWidth(desc.ByteWidth))))
                 queueConstantBufferSample(context, buffers[slot], desc, bind_ordinal);
             buffers[slot]->Release();
         }
@@ -10902,7 +10986,7 @@ void queueCameraPairSample(ID3D11DeviceContext* context, unsigned sample_label) 
     }
     D3D11_BUFFER_DESC desc{};
     buffer->GetDesc(&desc);
-    if (desc.ByteWidth == 5376 && desc.Usage == D3D11_USAGE_DYNAMIC)
+    if (edpe::isSceneCbByteWidth(desc.ByteWidth) && desc.Usage == D3D11_USAGE_DYNAMIC)
         queueConstantBufferSample(context, buffer, desc, sample_label);
     else
         EdpeLog(L"EDPE: adjacent camera sample unavailable (unexpected buffer)");
