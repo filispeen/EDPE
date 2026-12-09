@@ -373,24 +373,6 @@ int main() {
         REQUIRE(nvViaProxy);
     }
 
-    // Verify DLSS-G diagnostic options round-trip and that init-failure latch is preserved when DLSS-G is unsupported.
-    const edpe::DlssgDiagOptions defaultDlssgDiag{};
-    REQUIRE(fg.dlssgDiagOptions() == defaultDlssgDiag);
-    REQUIRE(!fg.wasDlssgCameraFarAutoReverted());
-    edpe::DlssgDiagOptions testDlssgDiag{};
-    testDlssgDiag.depthSeparationPreset = edpe::DlssgDepthSepPreset::Sep0_5;
-    testDlssgDiag.cameraMatrixMode = edpe::DlssgCameraMatrixMode::IdentityClipToPrev;
-    testDlssgDiag.tagLifecycle = edpe::DlssgTagLifecycle::OnlyValidNow;
-    testDlssgDiag.tagHudless = false;
-    testDlssgDiag.useInfiniteCameraFar = true;
-    fg.setDlssgDiagOptions(testDlssgDiag);
-    REQUIRE(fg.dlssgDiagOptions() == testDlssgDiag);
-    if (!nvAvail) {
-        REQUIRE(fg.telemetry().initFailed);
-    }
-    fg.setDlssgDiagOptions(defaultDlssgDiag);
-    REQUIRE(fg.dlssgDiagOptions() == defaultDlssgDiag);
-
     std::printf("Testing teardown...\n");
     REQUIRE(!fg.fgDebugView());
     fg.setFgDebugView(true);

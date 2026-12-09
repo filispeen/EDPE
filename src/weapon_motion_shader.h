@@ -50,15 +50,11 @@ PSOut ps_main(VSOut pin) {
 
     float2 curPx  = float2((curNdc.x  + 1.0) * 0.5 * viewport.x, (1.0 - curNdc.y)  * 0.5 * viewport.y);
     float2 prevPx = float2((prevNdc.x + 1.0) * 0.5 * viewport.x, (1.0 - prevNdc.y) * 0.5 * viewport.y);
-    // Reject mirrored left/right draw swaps (det < 0) and extreme mesh distortion,
-    // using rotation-invariant Jacobian column lengths so fast weapon/hand rotations are preserved.
+    // Reject mirrored left/right draw swaps (det < 0 or flipped X/Y axes) and extreme mesh distortion.
     float2 dPrevX = ddx(prevPx);
     float2 dPrevY = ddy(prevPx);
     float det = dPrevX.x * dPrevY.y - dPrevX.y * dPrevY.x;
-    float lenX = length(dPrevX);
-    float lenY = length(dPrevY);
-    if (!validW || !isfinite(det) || !isfinite(lenX) || !isfinite(lenY) ||
-        det < 0.2 || det > 5.0 || lenX < 0.25 || lenX > 4.0 || lenY < 0.25 || lenY > 4.0) {
+    if (!validW || !isfinite(det) || det < 0.2 || det > 5.0 || dPrevX.x < 0.25 || dPrevY.y < 0.25) {
         discard;
     }
     float rawDepth = saturate(pin.curClip.z / max(pin.curClip.w, 1e-6));

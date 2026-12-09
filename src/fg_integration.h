@@ -3,7 +3,6 @@
 #include "amd_fsr_fg_logic.h"
 #include "fg_backend.h"
 #include "fg_ui_pack_pass.h"
-#include "nvidia_sl_fg_backend.h"
 #include "temporal_math.h"
 
 #include <d3d11_4.h>
@@ -43,8 +42,6 @@ struct FgSceneSnapshot {
     bool isPauseOrMenu = false;
     CameraProjection cameraNow{};
     CameraProjection cameraPrevious{};
-    bool motionVectorsDilated = false;
-    float viewmodelNearScale = 1.0f;
 };
 
 struct FgRuntimeTelemetry {
@@ -89,12 +86,6 @@ public:
 
     // True when ContextCensus must generate depth + camera motion vectors even if SR is Bypass.
     bool isMotionNeeded() const;
-    FrameGenerationBackend configuredBackend() const noexcept {
-        return configuredBackendAtomic_.load(std::memory_order_relaxed);
-    }
-    bool isInitFailed() const noexcept {
-        return initFailedAtomic_.load(std::memory_order_relaxed);
-    }
 
     // Called from observedPresent after UiOnPresent(). If *outPresentedViaProxy is true,
     // observedPresent must skip original(gameSwapChain->Present) for this frame.
@@ -129,9 +120,6 @@ public:
     bool isBackendAvailable(FrameGenerationBackend backend) const;
     void setFgDebugView(bool enabled);
     bool fgDebugView() const;
-    void setDlssgDiagOptions(const DlssgDiagOptions& opts);
-    DlssgDiagOptions dlssgDiagOptions() const;
-    bool wasDlssgCameraFarAutoReverted() const;
     const wchar_t* backendUnavailableReason(FrameGenerationBackend backend) const;
 
     void setTelemetryTimingEnabled(bool enabled);
@@ -222,8 +210,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> depthExtractCs_;
 
     std::atomic<bool> motionNeeded_{false};
-    std::atomic<FrameGenerationBackend> configuredBackendAtomic_{FrameGenerationBackend::Off};
-    std::atomic<bool> initFailedAtomic_{false};
     std::atomic<bool> fastOffReady_{true};
     std::atomic<bool> nvidiaFgActive_{false};
     std::atomic<bool> reflexLimiterActive_{false};
@@ -235,17 +221,6 @@ private:
     uint64_t missedSnapLogCount_ = 0;
     double lastCopyMs_ = 0.0;
     double lastPrepareMs_ = 0.0;
-    bool hasLoggedDlssgInputs_ = false;
-    bool lastLoggedDlssgDilated_ = false;
-    float lastLoggedViewmodelNearScale_ = 1.0f;
-    DXGI_FORMAT lastLoggedHudlessFmt_ = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT lastLoggedBbRawFmt_ = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT lastLoggedBbCleanFmt_ = DXGI_FORMAT_UNKNOWN;
-    uint32_t lastLoggedDlssgRenderW_ = 0;
-    uint32_t lastLoggedDlssgRenderH_ = 0;
-    uint32_t lastLoggedDlssgOutW_ = 0;
-    uint32_t lastLoggedDlssgOutH_ = 0;
-    bool lastLoggedDlssgHdr_ = false;
     bool capabilitiesProbed_ = false;
     bool uiPackPassInitialized_ = false;
     bool amdDllAvailable_ = false;

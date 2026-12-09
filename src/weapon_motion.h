@@ -215,16 +215,6 @@ public:
                     float worldNear = kDefaultWorldNearM,
                     float weaponNear = kDefaultWeaponNearM);
 
-    void setNearPlanes(float worldNearM, float weaponNearM) noexcept {
-        if (std::isfinite(worldNearM) && worldNearM > 0.0f) {
-            worldNear_ = worldNearM;
-        }
-        weaponNear_ = (std::isfinite(weaponNearM) && weaponNearM > 0.0f) ? weaponNearM : worldNear_;
-    }
-
-    float worldNear() const noexcept { return worldNear_; }
-    float weaponNear() const noexcept { return weaponNear_; }
-
     // Record a captured post-VS draw into the current frame's bounded SO pool.
     // Returns false if the pool budget (24 MiB) is exhausted.
     bool recordCapturedDraw(const WeaponDrawIdentity& identity,

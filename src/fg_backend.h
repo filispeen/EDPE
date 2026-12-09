@@ -53,7 +53,6 @@ struct FrameGenerationInputs {
     bool isHdr = false;
     bool isPauseOrMenu = false;
     bool overlayMenuVisible = false;
-    bool motionVectorsDilated = false;
 
     CameraProjection cameraNow{};
     CameraProjection cameraPrevious{};

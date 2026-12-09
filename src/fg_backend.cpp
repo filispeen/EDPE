@@ -16,36 +16,57 @@ bool isFiniteMatrix(const float* m, size_t count) {
     return true;
 }
 
-void mulMat4RowMajorDouble(const double (&a)[16], const double (&b)[16], double (&out)[16]) {
-    double tmp[16]{};
+void mulMat4RowMajor(const float (&a)[16], const float (&b)[16], float (&out)[16]) {
+    float tmp[16]{};
     for (int r = 0; r < 4; ++r) {
         for (int c = 0; c < 4; ++c) {
             double sum = 0.0;
             for (int k = 0; k < 4; ++k) {
-                sum += a[r * 4 + k] * b[k * 4 + c];
+                sum += static_cast<double>(a[r * 4 + k]) * static_cast<double>(b[k * 4 + c]);
             }
-            tmp[r * 4 + c] = sum;
+            tmp[r * 4 + c] = static_cast<float>(sum);
         }
     }
     std::copy_n(tmp, 16, out);
 }
 
-void buildProjAndInvProjDouble(const CameraProjection& cam, double (&viewToClip)[16], double (&clipToView)[16]) {
+// Builds worldFromView (4x4 row-vector: p_world = p_view * W) and viewFromWorld (orthonormal inverse).
+void buildCameraRigidPair(const CameraProjection& cam, float (&worldFromView)[16], float (&viewFromWorld)[16]) {
+    const float* w = cam.worldFromView;
+    // worldFromView stores column vectors in rows 0..2, col 3 = translation.
+    // For row-vector convention p_world = [x y z 1] * M:
+    worldFromView[0] = w[0];  worldFromView[1] = w[4];  worldFromView[2] = w[8];   worldFromView[3] = 0.0f;
+    worldFromView[4] = w[1];  worldFromView[5] = w[5];  worldFromView[6] = w[9];   worldFromView[7] = 0.0f;
+    worldFromView[8] = w[2];  worldFromView[9] = w[6];  worldFromView[10] = w[10]; worldFromView[11] = 0.0f;
+    worldFromView[12] = w[3]; worldFromView[13] = w[7]; worldFromView[14] = w[11]; worldFromView[15] = 1.0f;
+
+    // Orthonormal rotation transpose = R^T; translation = -C * R^T.
+    const float tx = -(w[3] * w[0] + w[7] * w[4] + w[11] * w[8]);
+    const float ty = -(w[3] * w[1] + w[7] * w[5] + w[11] * w[9]);
+    const float tz = -(w[3] * w[2] + w[7] * w[6] + w[11] * w[10]);
+
+    viewFromWorld[0] = w[0];  viewFromWorld[1] = w[1];  viewFromWorld[2] = w[2];   viewFromWorld[3] = 0.0f;
+    viewFromWorld[4] = w[4];  viewFromWorld[5] = w[5];  viewFromWorld[6] = w[6];   viewFromWorld[7] = 0.0f;
+    viewFromWorld[8] = w[8];  viewFromWorld[9] = w[9];  viewFromWorld[10] = w[10]; viewFromWorld[11] = 0.0f;
+    viewFromWorld[12] = tx;   viewFromWorld[13] = ty;   viewFromWorld[14] = tz;    viewFromWorld[15] = 1.0f;
+}
+
+void buildProjAndInvProj(const CameraProjection& cam, float (&viewToClip)[16], float (&clipToView)[16]) {
     // Row-vector infinite reversed-Z +Z forward:
     // [x y z 1] * P = [x*sx, y*sy, depthB, z] -> after /w (= z): (x*sx/z, y*sy/z, depthB/z)
-    std::fill_n(viewToClip, 16, 0.0);
-    viewToClip[0] = static_cast<double>(cam.scaleX);
-    viewToClip[5] = static_cast<double>(cam.scaleY);
-    viewToClip[11] = 1.0;                            // w_clip = z_view
-    viewToClip[14] = static_cast<double>(cam.depthB); // z_clip = depthB
+    std::fill_n(viewToClip, 16, 0.0f);
+    viewToClip[0] = cam.scaleX;
+    viewToClip[5] = cam.scaleY;
+    viewToClip[11] = 1.0f;       // w_clip = z_view
+    viewToClip[14] = cam.depthB; // z_clip = depthB
 
     // Inverse: [nx, ny, nz, 1] * invP = [nx/sx, ny/sy, 1, nz/depthB] -> after /w (= nz/depthB):
     // view = [nx*depthB/(sx*nz), ny*depthB/(sy*nz), depthB/nz]
-    std::fill_n(clipToView, 16, 0.0);
-    clipToView[0] = 1.0 / static_cast<double>(cam.scaleX);
-    clipToView[5] = 1.0 / static_cast<double>(cam.scaleY);
-    clipToView[11] = 1.0 / static_cast<double>(cam.depthB);
-    clipToView[14] = 1.0;
+    std::fill_n(clipToView, 16, 0.0f);
+    clipToView[0] = 1.0f / cam.scaleX;
+    clipToView[5] = 1.0f / cam.scaleY;
+    clipToView[11] = 1.0f / cam.depthB;
+    clipToView[14] = 1.0f;
 }
 
 class StubUnavailableFgBackend : public IFrameGenerationBackend {
@@ -133,66 +154,29 @@ bool computeFgCameraMatrices(const CameraProjection& now,
         return false;
     }
 
-    double nowProj[16]{}, nowInvProj[16]{};
-    double prevProj[16]{}, prevInvProj[16]{};
-    buildProjAndInvProjDouble(now, nowProj, nowInvProj);
-    buildProjAndInvProjDouble(previous, prevProj, prevInvProj);
+    float nowProj[16]{}, nowInvProj[16]{};
+    float prevProj[16]{}, prevInvProj[16]{};
+    buildProjAndInvProj(now, nowProj, nowInvProj);
+    buildProjAndInvProj(previous, prevProj, prevInvProj);
 
-    // Compose relative view transforms in double precision using relative camera
-    // displacement d = t_now - t_prev to prevent float32 cancellation at large world coords.
-    const float* nw = now.worldFromView;
-    const float* pw = previous.worldFromView;
-    const double dx = static_cast<double>(nw[3]) - static_cast<double>(pw[3]);
-    const double dy = static_cast<double>(nw[7]) - static_cast<double>(pw[7]);
-    const double dz = static_cast<double>(nw[11]) - static_cast<double>(pw[11]);
+    float nowWorldFromView[16]{}, nowViewFromWorld[16]{};
+    float prevWorldFromView[16]{}, prevViewFromWorld[16]{};
+    buildCameraRigidPair(now, nowWorldFromView, nowViewFromWorld);
+    buildCameraRigidPair(previous, prevWorldFromView, prevViewFromWorld);
 
-    double vNowToPrev[16]{};
-    double vPrevToNow[16]{};
-    for (int r = 0; r < 3; ++r) {
-        const double nr0 = static_cast<double>(nw[r]);
-        const double nr1 = static_cast<double>(nw[r + 4]);
-        const double nr2 = static_cast<double>(nw[r + 8]);
-        for (int c = 0; c < 3; ++c) {
-            const double pc0 = static_cast<double>(pw[c]);
-            const double pc1 = static_cast<double>(pw[c + 4]);
-            const double pc2 = static_cast<double>(pw[c + 8]);
-            const double rot = nr0 * pc0 + nr1 * pc1 + nr2 * pc2;
-            vNowToPrev[r * 4 + c] = rot;
-            vPrevToNow[c * 4 + r] = rot;
-        }
-    }
-    for (int c = 0; c < 3; ++c) {
-        vNowToPrev[12 + c] = dx * static_cast<double>(pw[c]) +
-                             dy * static_cast<double>(pw[c + 4]) +
-                             dz * static_cast<double>(pw[c + 8]);
-        vPrevToNow[12 + c] = -(dx * static_cast<double>(nw[c]) +
-                               dy * static_cast<double>(nw[c + 4]) +
-                               dz * static_cast<double>(nw[c + 8]));
-    }
-    vNowToPrev[15] = 1.0;
-    vPrevToNow[15] = 1.0;
+    // clipNow -> viewNow -> world -> viewPrev -> clipPrev
+    float t1[16]{}, t2[16]{};
+    mulMat4RowMajor(nowInvProj, nowWorldFromView, t1);
+    mulMat4RowMajor(t1, prevViewFromWorld, t2);
+    mulMat4RowMajor(t2, prevProj, outMatrices->clipToPrevClip);
 
-    // clipNow -> viewNow -> viewPrev -> clipPrev
-    double t1[16]{}, clipToPrevClipD[16]{}, prevClipToClipD[16]{};
-    mulMat4RowMajorDouble(nowInvProj, vNowToPrev, t1);
-    mulMat4RowMajorDouble(t1, prevProj, clipToPrevClipD);
+    // clipPrev -> viewPrev -> world -> viewNow -> clipNow
+    mulMat4RowMajor(prevInvProj, prevWorldFromView, t1);
+    mulMat4RowMajor(t1, nowViewFromWorld, t2);
+    mulMat4RowMajor(t2, nowProj, outMatrices->prevClipToClip);
 
-    // clipPrev -> viewPrev -> viewNow -> clipNow
-    mulMat4RowMajorDouble(prevInvProj, vPrevToNow, t1);
-    mulMat4RowMajorDouble(t1, nowProj, prevClipToClipD);
-
-    for (int i = 0; i < 16; ++i) {
-        outMatrices->viewToClip[i] = static_cast<float>(nowProj[i]);
-        outMatrices->clipToView[i] = static_cast<float>(nowInvProj[i]);
-        outMatrices->clipToPrevClip[i] = static_cast<float>(clipToPrevClipD[i]);
-        outMatrices->prevClipToClip[i] = static_cast<float>(prevClipToClipD[i]);
-    }
-    if (!isFiniteMatrix(outMatrices->viewToClip, 16) ||
-        !isFiniteMatrix(outMatrices->clipToView, 16) ||
-        !isFiniteMatrix(outMatrices->clipToPrevClip, 16) ||
-        !isFiniteMatrix(outMatrices->prevClipToClip, 16)) {
-        return false;
-    }
+    std::copy_n(nowProj, 16, outMatrices->viewToClip);
+    std::copy_n(nowInvProj, 16, outMatrices->clipToView);
 
     outMatrices->position = cameraPosition(now);
     outMatrices->right = cameraRight(now);
