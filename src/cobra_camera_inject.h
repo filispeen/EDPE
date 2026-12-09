@@ -22,11 +22,16 @@
 
 namespace edpe::cobra_camera {
 
-// RVA constants in EliteDangerous64.exe (Odyssey 4.3.1.1):
-//   0x05921F0 : view-constant refresh entry (FUN_1405921f0)
-//   0x0592300 : mid-function tangent / matrix finalizer site
-constexpr uintptr_t kViewConstRefreshEntryRva = 0x05921F0;
-constexpr uintptr_t kViewConstRefreshSiteRva  = 0x0592300;
+// RVA constants in EliteDangerous64.exe:
+//   Odyssey 4.5.0.0 ("Law & Disorder"):
+//     0x0594B10 : view-constant refresh entry (FUN_140594b10, camera in R8 / param_3)
+//   Odyssey 4.3.1.1 (legacy):
+//     0x05921F0 : view-constant refresh entry (FUN_1405921f0, camera in RCX / param_1)
+//     0x0592300 : mid-function tangent / matrix finalizer site
+constexpr uintptr_t kViewConstRefreshEntryRva45     = 0x0594B10;
+constexpr uintptr_t kViewConstRefreshEntryRvaLegacy = 0x05921F0;
+constexpr uintptr_t kViewConstRefreshEntryRva       = kViewConstRefreshEntryRva45;
+constexpr uintptr_t kViewConstRefreshSiteRva        = 0x0592300;
 
 // Deferred lighting shader hashes (Pass 35 / Deferred lighting CB2 slot 2):
 constexpr uint64_t kDeferredLightingVsHash = 0x7E38A6AA1269C901ull;
@@ -176,20 +181,21 @@ inline bool verifyRefreshFunctionBytes(const uint8_t* code, size_t maxBytes) noe
     const uint8_t b0 = code[0];
     const uint8_t b1 = code[1];
     const bool validPrologue =
-        (b0 == 0x48 && (b1 == 0x89 || b1 == 0x83 || b1 == 0x8B || b1 == 0x81)) ||
+        (b0 == 0x48 && (b1 == 0x89 || b1 == 0x83 || b1 == 0x8B || b1 == 0x81 || b1 == 0x85)) ||
         (b0 == 0x40 && (b1 >= 0x50 && b1 <= 0x57)) ||
         (b0 == 0x4C && (b1 == 0x8B || b1 == 0x89));
     if (!validPrologue) return false;
 
     const size_t scanLimit = (std::min)(maxBytes, static_cast<size_t>(1024));
     bool hasFlagsWitness = false;  // +0x250
-    bool hasBoundsWitness = false; // +0x28C / +0x290 / +0x228 / +0x22C / +0x264
+    bool hasBoundsWitness = false; // +0x28C / +0x290 / +0x220 / +0x230 / +0x228 / +0x22C / +0x264
     for (size_t i = 0; i + 4 <= scanLimit; ++i) {
         uint32_t disp = 0;
         std::memcpy(&disp, code + i, sizeof(disp));
         if (disp == 0x00000250u) {
             hasFlagsWitness = true;
         } else if (disp == 0x0000028Cu || disp == 0x00000290u ||
+                   disp == 0x00000220u || disp == 0x00000230u ||
                    disp == 0x00000228u || disp == 0x0000022Cu ||
                    disp == 0x00000264u) {
             hasBoundsWitness = true;
@@ -1000,10 +1006,20 @@ inline bool applyTransientCameraBoundJitter(uint8_t* camera, RefreshTls& tls) no
 
     auto validBounds = [&](float bx, float by) -> bool {
         if (!std::isfinite(bx) || !std::isfinite(by)) return false;
+        const float targetAspect = static_cast<float>(rw) / static_cast<float>(rh);
+        // Verified in FUN_1404f42b0: camera+0x28C/+0x290 are normalized off-axis frustum shift
+        // factors (0.0 for centered 2D cameras) and camera+0x260 holds the camera aspect ratio.
+        if (std::fabs(bx) <= 0.5f && std::fabs(by) <= 0.5f) {
+            float camAspect = 0.0f;
+            if (sehReadF32(camera + 0x260, &camAspect) &&
+                std::isfinite(camAspect) && camAspect > 0.1f &&
+                std::fabs(camAspect - targetAspect) <= 0.12f * targetAspect) {
+                return true;
+            }
+        }
         if (std::fabs(bx) < 0.05f || std::fabs(bx) > 5.0f) return false;
         if (std::fabs(by) < 0.05f || std::fabs(by) > 5.0f) return false;
         const float camAspect = std::fabs(bx / by);
-        const float targetAspect = static_cast<float>(rw) / static_cast<float>(rh);
         return std::fabs(camAspect - targetAspect) <= 0.12f * targetAspect;
     };
 
@@ -1121,7 +1137,8 @@ inline bool buildRefreshStubs(
     void* resumeTrampoline,
     uint8_t** outRelay,
     uint8_t** outStubA,
-    uint8_t** outStubB) {
+    uint8_t** outStubB,
+    bool cameraInR8 = false) {
     if (!page || pageSize < 384 || !resumeTrampoline) return false;
     std::memset(page, 0xCC, pageSize);
 
@@ -1165,6 +1182,9 @@ inline bool buildRefreshStubs(
     emitA({0x48, 0x89, 0x54, 0x24, 0x10});       // mov [rsp+0x10], rdx
     emitA({0x4C, 0x89, 0x44, 0x24, 0x18});       // mov [rsp+0x18], r8
     emitA({0x4C, 0x89, 0x4C, 0x24, 0x20});       // mov [rsp+0x20], r9
+    if (cameraInR8) {
+        emitA({0x4C, 0x89, 0xC1});               // mov rcx, r8 (camera = param_3 in FUN_140594b10)
+    }
     emitA({0x48, 0x8B, 0x14, 0x24});             // mov rdx, [rsp] (realRet)
     emitA({0x48, 0x83, 0xEC, 0x28});             // sub rsp, 0x28 (32B shadow + 16B align)
     emitA({0x48, 0xB8});                         // mov rax, imm64 (&refreshPre)
@@ -1402,11 +1422,23 @@ public:
 
         // 1. Verify exact .pdata function entry, prologue, AND camera field offset witnesses
         //    bounded by the function's own RUNTIME_FUNCTION span before touching executable memory.
-        auto* refreshTarget = reinterpret_cast<uint8_t*>(baseAddr + kViewConstRefreshEntryRva);
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(refreshTarget, &mbi, sizeof(mbi)) &&
-            mbi.State == MEM_COMMIT &&
-            (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+        struct RefreshHookCandidate {
+            uintptr_t rva;
+            bool cameraInR8;
+        };
+        constexpr RefreshHookCandidate kCandidates[] = {
+            { kViewConstRefreshEntryRva45,     true  },
+            { kViewConstRefreshEntryRvaLegacy, false },
+        };
+        bool installed = false;
+        for (const auto& cand : kCandidates) {
+            auto* refreshTarget = reinterpret_cast<uint8_t*>(baseAddr + cand.rva);
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(refreshTarget, &mbi, sizeof(mbi)) ||
+                mbi.State != MEM_COMMIT ||
+                !(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+                continue;
+            }
             const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             const size_t availBytes = (regionEnd > reinterpret_cast<uintptr_t>(refreshTarget))
                 ? static_cast<size_t>(regionEnd - reinterpret_cast<uintptr_t>(refreshTarget))
@@ -1422,35 +1454,45 @@ public:
                 rtFn->EndAddress,
                 &funcBytes);
             const size_t scanBytes = exactEntry ? (std::min)(availBytes, funcBytes) : 0;
-            if (exactEntry && verifyRefreshFunctionBytes(refreshTarget, scanBytes)) {
-                g_gate.store(0, std::memory_order_release);
-                constexpr size_t kStubPageSize = 512;
-                m_stubPage = static_cast<uint8_t*>(CodeHook::allocateNear(refreshTarget, kStubPageSize));
-                if (m_stubPage) {
-                    void* resumeTramp = nullptr;
-                    uint8_t* relay = nullptr;
-                    uint8_t* stubA = nullptr;
-                    uint8_t* stubB = nullptr;
-                    m_refreshHook.setHoldOpen(true);
-                    if (m_refreshHook.prepareTrampoline(refreshTarget, &resumeTramp)) {
-                        if (buildRefreshStubs(m_stubPage, kStubPageSize, resumeTramp, &relay, &stubA, &stubB) &&
-                            m_refreshHook.commitPatch(relay)) {
-                            m_viewRefreshHooked.store(true, std::memory_order_release);
-                            g_gate.store(1, std::memory_order_release);
-                            EdpeLog(L"EDPE: Cobra view-constant refresh hook installed (gate-first, RVA 0x5921F0)");
-                        } else {
-                            m_refreshHook.discardPrepared();
-                            VirtualFree(m_stubPage, 0, MEM_RELEASE);
-                            m_stubPage = nullptr;
-                        }
+            if (!exactEntry || !verifyRefreshFunctionBytes(refreshTarget, scanBytes)) {
+                continue;
+            }
+            g_gate.store(0, std::memory_order_release);
+            constexpr size_t kStubPageSize = 512;
+            m_stubPage = static_cast<uint8_t*>(CodeHook::allocateNear(refreshTarget, kStubPageSize));
+            if (m_stubPage) {
+                void* resumeTramp = nullptr;
+                uint8_t* relay = nullptr;
+                uint8_t* stubA = nullptr;
+                uint8_t* stubB = nullptr;
+                m_refreshHook.setHoldOpen(true);
+                if (m_refreshHook.prepareTrampoline(refreshTarget, &resumeTramp)) {
+                    if (buildRefreshStubs(m_stubPage, kStubPageSize, resumeTramp,
+                                          &relay, &stubA, &stubB, cand.cameraInR8) &&
+                        m_refreshHook.commitPatch(relay)) {
+                        m_viewRefreshHooked.store(true, std::memory_order_release);
+                        g_gate.store(1, std::memory_order_release);
+                        wchar_t msg[160];
+                        swprintf_s(msg,
+                            L"EDPE: Cobra view-constant refresh hook installed (gate-first, RVA 0x%llX, cam=%s)",
+                            static_cast<unsigned long long>(cand.rva),
+                            cand.cameraInR8 ? L"R8" : L"RCX");
+                        EdpeLog(msg);
+                        installed = true;
+                        break;
                     } else {
+                        m_refreshHook.discardPrepared();
                         VirtualFree(m_stubPage, 0, MEM_RELEASE);
                         m_stubPage = nullptr;
                     }
+                } else {
+                    VirtualFree(m_stubPage, 0, MEM_RELEASE);
+                    m_stubPage = nullptr;
                 }
-            } else {
-                EdpeLog(L"EDPE: Cobra view-constant refresh entry/witness mismatch; using D3D11 CB fallback");
             }
+        }
+        if (!installed) {
+            EdpeLog(L"EDPE: Cobra view-constant refresh entry/witness mismatch; using D3D11 CB fallback");
         }
 
         return isViewRefreshUsable();

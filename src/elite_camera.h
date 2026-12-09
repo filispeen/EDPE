@@ -8,7 +8,55 @@
 
 namespace edpe {
 
-// Experimental parser for the observed 5376-byte 2D scene constant buffer.
+inline constexpr size_t kSceneCbBytesLegacy = 5376u; // Elite Dangerous <= 4.4 (336 float4s)
+inline constexpr size_t kSceneCbBytes45     = 5360u; // Elite Dangerous 4.5+  (335 float4s)
+inline constexpr size_t kSceneCbWordsLegacy = kSceneCbBytesLegacy / sizeof(float); // 1344
+inline constexpr size_t kSceneCbWords45     = kSceneCbBytes45 / sizeof(float);     // 1340
+
+inline constexpr bool isSceneCbByteWidth(size_t byteWidth) {
+    return byteWidth == kSceneCbBytesLegacy || byteWidth == kSceneCbBytes45;
+}
+
+inline constexpr bool isSceneCbWordCount(size_t wordCount) {
+    return wordCount == kSceneCbWordsLegacy || wordCount == kSceneCbWords45;
+}
+
+struct SceneCbLayout {
+    size_t byteWidth    = kSceneCbBytesLegacy;
+    size_t wordCount    = kSceneCbWordsLegacy;
+    size_t camWord      = 932u;  // cb1[233..235] (<=4.4) or cb1[232..234] (4.5 if shifted)
+    size_t uv2ViewWord  = 948u;  // cb1[237..240] (<=4.4) or cb1[236..239] (4.5 if shifted)
+    size_t camPosWord   = 964u;  // cb1[241]      (<=4.4) or cb1[240]      (4.5 if shifted)
+    size_t projWord     = 1080u; // cb1[270..273] (<=4.4) or cb1[269..272] (4.5)
+    size_t originWord   = 1100u; // cb1[275]      (<=4.4) or cb1[274]      (4.5)
+    size_t rotWord      = 1108u; // cb1[277..279] (<=4.4) or cb1[276..278] (4.5)
+    size_t vpWidthWord  = 1328u; // cb1[332].x    (<=4.4) or cb1[331].x    (4.5)
+    size_t vpHeightWord = 1329u; // cb1[332].y    (<=4.4) or cb1[331].y    (4.5)
+};
+
+// camShift5360:
+//   -1 -> 5360-byte cb1 has cam/uv2view/camPos shifted by -1 float4 (rows 232/236/240)
+//   +1 -> 5360-byte cb1 keeps cam/uv2view/camPos at legacy rows (rows 233/237/241)
+//    0 -> default to shifted (-1) before runtime auto-detection latches
+inline constexpr SceneCbLayout resolveSceneCbLayout(size_t wordCount, int camShift5360 = -1) {
+    SceneCbLayout l{};
+    if (wordCount == kSceneCbWords45) {
+        l.byteWidth    = kSceneCbBytes45;
+        l.wordCount    = kSceneCbWords45;
+        const bool shiftCam = (camShift5360 <= 0);
+        l.camWord      = shiftCam ? 928u : 932u;
+        l.uv2ViewWord  = shiftCam ? 944u : 948u;
+        l.camPosWord   = shiftCam ? 960u : 964u;
+        l.projWord     = 1076u;
+        l.originWord   = 1096u;
+        l.rotWord      = 1104u;
+        l.vpWidthWord  = 1324u;
+        l.vpHeightWord = 1325u;
+    }
+    return l;
+}
+
+// Experimental parser for the observed 5376/5360-byte 2D scene constant buffer.
 // It checks the measured relation between camera rows 932-943 and block 1080-1095.
 // failReason (optional): 1 args, 2 nonfinite rows, 3 nonfinite block, 4 axis length,
 // 5 axis dot, 6 scale or depthB, 7 x column, 8 y column, 9 z column, 10 w column, 11 tail words.
@@ -69,26 +117,37 @@ inline bool parseEliteCameraBlocks(const float* cam932, const float* proj1080,
     return true;
 }
 
-inline bool hasMatchingEliteCb1CameraPosition(const float* words, size_t count,
+inline bool hasMatchingEliteCb1CameraPositionAt(const float* words, size_t camPosWord,
     const float* cam932) {
-    if (!words || count != 5376 / sizeof(float) || !cam932) return false;
-    float cam241[4]{};
+    float camPos[4]{};
     for (size_t i = 0; i < 4; ++i) {
-        cam241[i] = words[964 + i];
-        if (!std::isfinite(cam241[i])) return false;
+        camPos[i] = words[camPosWord + i];
+        if (!std::isfinite(camPos[i])) return false;
     }
-    if (std::fabs(cam241[3]) > 0.002f) return false;
-    if (std::fabs(cam241[0]) <= 1e-4f && std::fabs(cam241[1]) <= 1e-4f &&
-        std::fabs(cam241[2]) <= 1e-4f) {
+    if (std::fabs(camPos[3]) > 0.002f) return false;
+    if (std::fabs(camPos[0]) <= 1e-4f && std::fabs(camPos[1]) <= 1e-4f &&
+        std::fabs(camPos[2]) <= 1e-4f) {
         return false;
     }
     for (size_t axis = 0; axis < 3; ++axis) {
         const float pos = cam932[axis * 4 + 3];
         if (!std::isfinite(pos)) return false;
         const float tol = std::max(1e-2f, 1e-4f * std::fabs(pos));
-        if (std::fabs(cam241[axis] - pos) > tol) return false;
+        if (std::fabs(camPos[axis] - pos) > tol) return false;
     }
     return true;
+}
+
+inline bool hasMatchingEliteCb1CameraPosition(const float* words, size_t count,
+    const float* cam932, int camShift5360 = 0) {
+    if (!words || !isSceneCbWordCount(count) || !cam932) return false;
+    if (count == kSceneCbWords45) {
+        if (camShift5360 < 0) return hasMatchingEliteCb1CameraPositionAt(words, 960u, cam932);
+        if (camShift5360 > 0) return hasMatchingEliteCb1CameraPositionAt(words, 964u, cam932);
+        return hasMatchingEliteCb1CameraPositionAt(words, 960u, cam932) ||
+               hasMatchingEliteCb1CameraPositionAt(words, 964u, cam932);
+    }
+    return hasMatchingEliteCb1CameraPositionAt(words, 964u, cam932);
 }
 
 // Extracts the vertex-shader scene render origin from cb1[275].xyz (words 1100..1102).
@@ -112,11 +171,12 @@ inline bool extractEliteRenderOrigin(const float* origin1100,
 
 inline bool parseEliteCameraWithCb1Fallback(const float* cam932, const float* proj1080,
     const float* words, size_t count, CameraProjection* camera, int* failReason = nullptr,
-    const float* origin1100 = nullptr) {
+    const float* origin1100 = nullptr, int camShift5360 = 0) {
+    const SceneCbLayout layout = resolveSceneCbLayout(count, camShift5360);
     auto applyRenderOrigin = [&]() {
         const float* originSrc = origin1100
             ? origin1100
-            : ((words && count == 5376 / sizeof(float)) ? &words[1100] : nullptr);
+            : ((words && isSceneCbWordCount(count)) ? &words[layout.originWord] : nullptr);
         float ox = 0.0f, oy = 0.0f, oz = 0.0f;
         if (extractEliteRenderOrigin(originSrc, &ox, &oy, &oz)) {
             camera->worldFromView[3] = ox;
@@ -132,13 +192,13 @@ inline bool parseEliteCameraWithCb1Fallback(const float* cam932, const float* pr
     }
     // On planetary surfaces, Cobra stores the local-horizon/cubemap basis in cam932's
     // 3x3 rotation while keeping the true camera world position in cam932[3,7,11] (and
-    // cb1[241].xyz) and the active pass's view rotation rows in cb1[277..279] (words 1108..1119).
+    // cb1[241/240].xyz) and the active pass's view rotation rows in cb1[277..279 / 276..278].
     if ((primaryReason == 7 || primaryReason == 8 || primaryReason == 10) &&
-        hasMatchingEliteCb1CameraPosition(words, count, cam932)) {
+        hasMatchingEliteCb1CameraPosition(words, count, cam932, camShift5360)) {
         float rot277[12]{};
         bool finite277 = true;
         for (size_t i = 0; i < 12; ++i) {
-            rot277[i] = words[1108 + i];
+            rot277[i] = words[layout.rotWord + i];
             if (!std::isfinite(rot277[i])) {
                 finite277 = false;
                 break;
@@ -166,12 +226,20 @@ inline bool parseEliteCameraWithCb1Fallback(const float* cam932, const float* pr
 
 inline bool parseEliteCamera(const float* words, size_t count, CameraProjection* camera,
     int* failReason = nullptr) {
-    if (!words || count != 5376 / sizeof(float) || !camera) {
+    if (!words || !isSceneCbWordCount(count) || !camera) {
         if (failReason) *failReason = 1;
         return false;
     }
+    if (count == kSceneCbWords45) {
+        if (parseEliteCameraWithCb1Fallback(
+                &words[928], &words[1076], words, count, camera, failReason, &words[1096], -1)) {
+            return true;
+        }
+        return parseEliteCameraWithCb1Fallback(
+            &words[932], &words[1076], words, count, camera, failReason, &words[1096], 1);
+    }
     return parseEliteCameraWithCb1Fallback(
-        &words[932], &words[1080], words, count, camera, failReason);
+        &words[932], &words[1080], words, count, camera, failReason, &words[1100], 0);
 }
 
 // Extracts the Main World Camera inverse projection scales from cb1[35..38] (words 140..155):
@@ -221,7 +289,7 @@ inline bool extractEliteWorldProjectionScalesFromBlock16(const float* block16,
 
 inline bool extractEliteWorldProjectionScales(const float* words, size_t count,
     float* outWorldScaleX, float* outWorldScaleY, float* outWorldDepthB) {
-    if (!words || count != 5376 / sizeof(float)) return false;
+    if (!words || !isSceneCbWordCount(count)) return false;
     float local16[16]{};
     for (size_t i = 0; i < 16; ++i) local16[i] = words[140 + i];
     return extractEliteWorldProjectionScalesFromBlock16(
@@ -310,7 +378,7 @@ inline bool matchesEliteWorldProjectionScalesFromBlock16(const float* block16,
 
 inline bool matchesEliteWorldProjectionScales(const float* words, size_t count,
     const CameraProjection& parsedCam) {
-    if (!words || count != 5376 / sizeof(float)) return false;
+    if (!words || !isSceneCbWordCount(count)) return false;
     float local16[16]{};
     float localSkybox12[12]{};
     for (size_t i = 0; i < 16; ++i) local16[i] = words[140 + i];
@@ -344,7 +412,7 @@ inline bool isEliteSubpassVersusWorldBlock16(const float* block16,
 
 inline bool isEliteSubpassVersusWorldCb1(const float* words, size_t count,
     const CameraProjection& parsedCam) {
-    if (!words || count != 5376 / sizeof(float)) return false;
+    if (!words || !isSceneCbWordCount(count)) return false;
     float local16[16]{};
     float localSkybox12[12]{};
     for (size_t i = 0; i < 16; ++i) local16[i] = words[140 + i];

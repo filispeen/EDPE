@@ -100,6 +100,7 @@ public:
         return byteWidth == 192u ||
                byteWidth == 208u ||
                (byteWidth >= 272u && byteWidth <= 4096u) ||
+               byteWidth == 5360u ||
                byteWidth == 5376u;
     }
 
