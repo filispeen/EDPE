@@ -43,8 +43,9 @@ param(
     # EDPE scene capture to replay for the parsed buffer kinds (see hookbench --replay). Empty = synthetic content.
     [string]$Replay = '',
     # Tier 2: run with the FSR 4 backend (Backend=4, Performance) and ask EDPE to install its draw hooks
-    # (needs a build whose dxgi.dll exports EDPE_BeginDrawHooksForTest; the export probe fails named
-    # when it is absent). The FidelityFX and D3D12 DLLs are copied from -FfxDir.
+    # (needs a build whose dxgi.dll exports EDPE_BeginDrawHooksForTest; the capability probe degrades an
+    # export-less build to tier-1 - renamed '-tier1(no-export)', loud on stdout). The FidelityFX and
+    # D3D12 DLLs are copied from -FfxDir.
     [switch]$Tier2,
     # ini [Upscaler] Backend value: 0=None (bypass), 1=NvidiaDlss, 2=AmdFsr (FSR 3.1),
     # 3=Taa (Modded TAA, reactive ON, no FFX DLLs), 4=BasicTaa. Overrides -Tier2's implicit 4.
@@ -81,7 +82,9 @@ param(
     [int]$CaptureFgCycle = 0,
     # With -Capture: pass --fg-present N to hookbench so it arms EDPE's real FG runtime (EDPE_TestFgPresent)
     # on its swapchain every N frames and tears it down, exercising the actual D3D12 proxy presenter lifecycle
-    # game-free. Needs a build whose dxgi.dll exports EDPE_TestFgPresent; the export probe fails named otherwise.
+    # game-free. Needs a build whose dxgi.dll exports EDPE_TestFgPresent; on an export-less build the FG
+    # request is dropped to 0 per config (loud on stdout, recorded in capture-status JSON) so the baseline
+    # present-path capture still runs.
     [int]$CaptureFgPresent = 0,
     # Self-test: run 3 short captures (system no-FG, -BuildDir no-FG, -BuildDir with-FG) to validate the
     # harness is healthy before real measurements. Checks that all three produce CSVs, FG config shows
@@ -163,15 +166,24 @@ if ($Builds.Count -eq 0) {
 
 # Gate order: missing exe and running Elite fail before build resolution - they are the two
 # conditions no configuration can work around. The exe is resolved newest-first across bin\ here,
-# -BuildDir and every other build* dir at repo root (a stale bin\ copy must not beat a fresh
-# CMake output; the search must mirror auto-detect, else an unspecified -BuildDir whose exe
-# lives in a build* dir would throw the exe hint before reaching the build precheck).
+# -BuildDir and the CMake binary dirs at repo root ('build-ninja', 'build' plus any other dir
+# whose own name or a Release/RelWithDebInfo/Debug subfolder holds a dxgi.dll - the config-
+# folder probe, not a recursive scan, so huge trees stay cheap). A stale bin\ copy must not beat
+# a fresh CMake output; the search must cover -BuildDir even when it is not named build*, else
+# callers that stage the exe outside bin\ (bisect-step.ps1, test_gates.ps1) hit the exe hint
+# before reaching the build precheck.
 $BuildDir = [string]$BuildDir  # stays '' when neither given nor auto-detected
-$exeDirs = @((Join-Path $PSScriptRoot 'bin'), $BuildDir)
-foreach ($d in (Find-BuildDir @('build-ninja', 'build'))) { $exeDirs += $d.FullName }
-foreach ($d in (Get-ChildItem $root -Directory -Filter 'build*' -ErrorAction SilentlyContinue)) {
-    if ($exeDirs -notcontains $d.FullName) { $exeDirs += $d.FullName }
+function Find-BuildDllDirs {
+    $dirs = @()
+    foreach ($d in (Get-ChildItem $root -Directory -Filter 'build*' -ErrorAction SilentlyContinue)) {
+        if (Test-Path (Join-Path $d.FullName 'dxgi.dll')) { $dirs += $d.FullName; continue }
+        foreach ($cfg in @('Release', 'RelWithDebInfo', 'Debug')) {
+            if (Test-Path (Join-Path $d.FullName "$cfg\dxgi.dll")) { $dirs += (Join-Path $d.FullName $cfg); break }
+        }
+    }
+    return $dirs
 }
+$exeDirs = @((Join-Path $PSScriptRoot 'bin'), $BuildDir) + @(Find-BuildDllDirs)
 $exeCandidates = @()
 foreach ($d in $exeDirs) {
     if (-not $d) { continue }
@@ -278,8 +290,9 @@ function New-RunDir([string]$name, [string]$build, [int]$draw, [int]$unmap, [str
             Copy-Item (Join-Path $FfxDir 'D3D12') $dir -Recurse -Force
         }
         # NOTE: plain DrawHook= has no reader in any EDPE ref (audited 2026-12) and $dh was
-        # never interpolated into the ini below - dead fallback, removed. -DrawHooks/-Tier2 on
-        # a build without EDPE_BeginDrawHooksForTest now fails pre-launch (export probe).
+        # never interpolated into the ini below - dead fallback, removed. Tier-2 requests on a
+        # build without EDPE_BeginDrawHooksForTest degrade to tier-1 before this point (the
+        # capability probe strips the flags), so the ini here is always tier-consistent.
         $ini = @"
 [Upscaler]
 Backend=$backend
@@ -364,25 +377,51 @@ foreach ($c in $configs) {
     if (-not (Resolve-BuildDll $c.Build)) { throw "config '$($c.Name)': build '$($c.Build)' has no dxgi.dll (not under builds\$($c.Build), not in -BuildDir '$BuildDir')" }
 }
 
-# Export probe: -DrawHooks/-Tier2 need EDPE_BeginDrawHooksForTest in the build's dxgi.dll.
-# Plain DrawHook= has no reader in any EDPE ref (binary-grep audit over the whole tree,
-# 2026-12), so a non-export build cannot force hooks via ini: fail-named before launch
-# instead of exiting 7 mid-run. The grep was cross-checked against dumpbin export tables over
-# every archived dxgi.dll: no ordinal-only misses, no false positives. -SimpleMatch: a regex
-# '.' would match any byte and could pass a corrupted name, silently measuring unhooked.
+# Capability probe (graceful degradation): tier-2 requests (-DrawHooks/-Tier2) need
+# EDPE_BeginDrawHooksForTest in the build's dxgi.dll. Master builds do not export it yet
+# (arrives with the FG-teardown work), so instead of aborting the sweep we DEGRADE each
+# export-less config to tier-1: draw hooks and scene-mrt are stripped from its launch, the
+# config is renamed '-tier1(no-export)', and every record it writes carries tier2:false +
+# skip_reason. Degrading must stay LOUD in the artifacts - a silent downgrade would compare
+# tier-1 numbers against tier-2 labels. The grep was cross-checked against dumpbin export
+# tables over every archived dxgi.dll: no ordinal-only misses, no false positives.
+# -SimpleMatch: a regex '.' would match any byte and could pass a corrupted name.
+$exportCache = @{}
+function Test-BuildExport([string]$build, [string]$name) {
+    $key = "$build|$name"
+    if ($exportCache.ContainsKey($key)) { return $exportCache[$key] }
+    $src = Resolve-BuildDll $build
+    if (-not $src) { return $false }  # precheck above already threw for checked classes
+    $has = [bool](Select-String -Path (Join-Path $src 'dxgi.dll') -Pattern $name -SimpleMatch -Quiet -ErrorAction SilentlyContinue)
+    $exportCache[$key] = $has
+    return $has
+}
 if ($DrawHooks -or $Tier2) {
     foreach ($c in $configs) {
-        if (-not $c.Build) { continue }
-        $src = Resolve-BuildDll $c.Build
-        if (-not $src) { continue }  # precheck above already threw for checked classes
-        $dll = Join-Path $src 'dxgi.dll'
-        if (-not (Select-String -Path $dll -Pattern 'EDPE_BeginDrawHooksForTest' -SimpleMatch -Quiet -ErrorAction SilentlyContinue)) {
-            throw "config '$($c.Name)': build '$($c.Build)' lacks EDPE_BeginDrawHooksForTest; -DrawHooks/-Tier2 unsupported on it (needs a build with the test-hook exports)"
+        if (-not $c.Build) { continue }  # system config never runs tier-2
+        if (-not (Test-BuildExport $c.Build 'EDPE_BeginDrawHooksForTest')) {
+            $c | Add-Member Tier2Ok $false -Force
+        } else {
+            $c | Add-Member Tier2Ok $true -Force
         }
     }
+} else {
+    foreach ($c in $configs) { $c | Add-Member Tier2Ok $false -Force }
 }
 
 foreach ($c in $configs) {
+    if (($DrawHooks -or $Tier2) -and $c.Build -and $c.PSObject.Properties['Tier2Ok'] -and -not $c.Tier2Ok) {
+        # Degrade: strip tier-2 requests from this config and mark the name. The label is what
+        # summarize.py groups by, so a degraded run can never masquerade as tier-2 evidence.
+        # Only tier-2 REQUESTS degrade: a plain sweep (no -DrawHooks/-Tier2) runs everything it
+        # asks for, so nothing is downgraded and no rename happens. One loud line per degraded
+        # config, once (not per round): the name change is visible in every artifact too.
+        Write-Host "SKIP tier-2 $($c.Name): build '$($c.Build)' lacks EDPE_BeginDrawHooksForTest - degrading to tier-1"
+        $c | Add-Member Name "$($c.Name)-tier1(no-export)" -Force
+        $c | Add-Member SkipReason 'EDPE_BeginDrawHooksForTest missing' -Force
+    } else {
+        $c | Add-Member SkipReason '' -Force
+    }
     $mb = if ($c.PSObject.Properties['Mb']) { $c.Mb } else { 'auto' }
     $ds = if ($c.PSObject.Properties['Ds']) { $c.Ds } else { 1 }
     $c | Add-Member Dir (New-RunDir $c.Name $c.Build $c.Draw $c.Unmap $mb $ds) -Force
@@ -408,9 +447,13 @@ for ($r = 1; $r -le $Rounds; $r++) {
                 $extra = @()
                 if ($Mix) { $extra += @('--mix', $Mix) }
                 if ($Replay) { $extra += @('--replay', $Replay) }
-                if ($Tier2 -or $DrawHooks) { $extra += @('--draw-hooks', '1') }
-                if ($SceneDraws -ge 0) { $extra += @('--scene-draws', "$SceneDraws") }
-                if ($SceneMrt) { $extra += @('--scene-mrt', '1') }
+                # Tier-2 flags only for configs whose build exports the test hooks; a degraded
+                # config (SkipReason set) runs tier-1 only - the flags are stripped, its name
+                # says '-tier1(no-export)', and every record carries tier2:false + skip_reason.
+                $cTier2 = ($Tier2 -or $DrawHooks) -and (-not $c.SkipReason)
+                if ($cTier2) { $extra += @('--draw-hooks', '1') }
+                if ($cTier2 -and $SceneDraws -ge 0) { $extra += @('--scene-draws', "$SceneDraws") }
+                if ($cTier2 -and $SceneMrt) { $extra += @('--scene-mrt', '1') }
                 if ($Preset) { $extra += @('--preset', $Preset) }
 
                 if ($Capture) {
@@ -423,25 +466,35 @@ for ($r = 1; $r -le $Rounds; $r++) {
                     $skipReason = $null
                     if (-not (Test-Path $PresentMon)) { $skipReason = "PresentMon not found: $PresentMon" }
                     if (-not $skipReason -and -not (Get-Command python -ErrorAction SilentlyContinue)) { $skipReason = 'python not found' }
-                    # Preflight: -CaptureFgPresent (or per-config FgPresent in SelfTest) arms EDPE's real FG
-                    # runtime, which loads the FidelityFX FG backend DLL on the next Present. If that DLL is missing,
-                    # EDPE hangs during FG init and no frames ever present: PresentMon records nothing. Copy it here
-                    # so every capture with FG works without -Tier2. Harmless when the build does not export
-                    # EDPE_TestFgPresent. If it cannot be copied, mark this config failed and continue: one bad
-                    # config must not abort the whole sweep.
+                    # FG request (per-config FgPresent from SelfTest, or global -CaptureFgPresent) arms
+                    # EDPE's real FG runtime via EDPE_TestFgPresent. Two graceful degradations, both loud
+                    # and recorded (fg_skip in capture-status JSON), never fatal:
+                    #  - build lacks the export: drop the FG request to 0, capture the baseline present path;
+                    #  - export present but FFX FG DLL missing: EDPE would hang in FG init and PresentMon
+                    #    would record nothing, so skip this config's capture with the reason named.
                     $fgPresent = if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent }
+                    $fgSkip = ''
                     if (-not $skipReason -and $fgPresent -gt 0) {
-                        if (-not $FfxDir) { $FfxDir = Resolve-FfxDir }
-                        $fgDll = Join-Path $c.Dir 'amd_fidelityfx_framegeneration_dx12.dll'
-                        if (-not (Test-Path $fgDll)) {
-                            $src = if ($FfxDir) { Join-Path $FfxDir 'amd_fidelityfx_framegeneration_dx12.dll' } else { '' }
-                            if (-not $src -or -not (Test-Path $src)) {
-                                $skipReason = "FG capture needs amd_fidelityfx_framegeneration_dx12.dll (no FfxDir resolved; run tools\fetch_ffx_dx11.py or pass -FfxDir)"
-                            } else {
-                                try { Copy-Item $src $c.Dir -Force } catch { $skipReason = "copy FG DLL failed: $_" }
+                        if (-not (Test-BuildExport $c.Build 'EDPE_TestFgPresent')) {
+                            # Probed per config: -Builds can name archives under builds\<name>, so
+                            # hardcoding 'current' would probe the wrong dll. The check is cached per
+                            # build, so this costs one grep per distinct build, not per round.
+                            Write-Host "SKIP FG $($c.Name) r${r}: build '$($c.Build)' lacks EDPE_TestFgPresent - capturing baseline present path"
+                            $fgPresent = 0
+                        } else {
+                            if (-not $FfxDir) { $FfxDir = Resolve-FfxDir }
+                            $fgDll = Join-Path $c.Dir 'amd_fidelityfx_framegeneration_dx12.dll'
+                            if (-not (Test-Path $fgDll)) {
+                                $src = if ($FfxDir) { Join-Path $FfxDir 'amd_fidelityfx_framegeneration_dx12.dll' } else { '' }
+                                if (-not $src -or -not (Test-Path $src)) {
+                                    $fgSkip = "FG capture needs amd_fidelityfx_framegeneration_dx12.dll (no FfxDir resolved; run tools\fetch_ffx_dx11.py or pass -FfxDir)"
+                                } else {
+                                    try { Copy-Item $src $c.Dir -Force } catch { $fgSkip = "copy FG DLL failed: $_" }
+                                }
                             }
                         }
                     }
+                    if ($fgSkip) { $skipReason = $fgSkip }
                     if ($skipReason) { Write-Host "SKIP $($c.Name) r${r} jitter ${j}: $skipReason"; continue }
                     $capDir = Join-Path $c.Dir "capture-r$r-j$j"
                     New-Item -ItemType Directory -Force $capDir | Out-Null
@@ -519,6 +572,14 @@ for ($r = 1; $r -le $Rounds; $r++) {
                             csv = if (Test-Path $pmOut) { Split-Path $pmOut -Leaf } else { $null }
                             ms_elapsed = [int]$elapsed
                             heartbeat_last = $lastHeartbeat
+                            # FG truth for this capture: what was requested vs armed, and why any gap.
+                            # fgPresent=0 with a nonzero request means the build lacks EDPE_TestFgPresent
+                            # (degraded); fg_skip names a DLL problem. Both loud, never silent.
+                            fg_requested = if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent }
+                            fg_armed = $fgPresent
+                            # Names the degrade when requested-but-not-armed (export missing); empty
+                            # when armed or never requested. fg_skip alone must not read as 'no gap'.
+                            fg_skip = if ($fgSkip) { $fgSkip } elseif ($fgPresent -lt $(if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent })) { 'EDPE_TestFgPresent missing - baseline present path captured' } else { '' }
                         }
                         $statusObj | ConvertTo-Json | Set-Content (Join-Path $capDir "capture-status-r$r-j$j.json") -Encoding utf8
                         Write-Host "$($status.ToUpper()) $($c.Name) r${r} jitter ${j}: $frames frames, $([int]$elapsed)ms"

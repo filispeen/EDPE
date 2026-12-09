@@ -63,8 +63,9 @@ ctest --test-dir build-ninja -R "replay_parse|hookbench_smoke" --output-on-failu
   smoke suite (`tests/test_hookbench.py`) skips its GPU cases when no D3D11 adapter is present.
 - Tier-2 modes (`--draw-hooks`, `--fg-present`) need proxy exports (`EDPE_BeginDrawHooksForTest`,
   `EDPE_SetSceneDepthForTest`, `EDPE_TestFgPresent`) that are not on master yet; they arrive
-  with the frame-generation work. `run.ps1` probes for them and fails named — tier-2 stays
-  unusable-but-loud until the exports land.
+  with the frame-generation work. `run.ps1` probes for them per config: an export-less build
+  DEGRADES to tier-1 — renamed `-tier1(no-export)`, loud on stdout, every artifact records the
+  skip. Tier-1 numbers can never masquerade as tier-2 evidence.
 
 ## Tier 2: draw hooks
 
@@ -75,10 +76,13 @@ seen the scene passes. With `EDPE_SetSceneDepthForTest` the benchmark's depth bu
 scene depth, so each draw runs the weapon-motion capture checks that `DrawHookFastPath` skips.
 `--scene-draws F` sets the share of render-target blocks drawn against the scene depth buffer.
 
-**Export probe:** `run.ps1 -DrawHooks`/`-Tier2` probes each build's `dxgi.dll` for
-`EDPE_BeginDrawHooksForTest` before launching and fails-named on a build without it. There is no
-ini fallback: plain `DrawHook=` has no reader in any EDPE ref (binary-grep audit over the
-whole tree, 2026-12). The probe uses `-SimpleMatch` — a regex `.` would match any
+**Capability probe:** `run.ps1 -DrawHooks`/`-Tier2` probes each build's `dxgi.dll` for
+`EDPE_BeginDrawHooksForTest` before launching. On a build without it the sweep does not abort:
+that config is stripped of tier-2 flags, renamed `-tier1(no-export)`, and prints one
+`SKIP tier-2 <name>: ... lacks EDPE_BeginDrawHooksForTest - degrading to tier-1` line. The
+label is what `summarize.py` groups by, so a degraded run cannot pollute tier-2 comparisons.
+There is no ini fallback: plain `DrawHook=` has no reader in any EDPE ref (binary-grep audit
+over the whole tree, 2026-12). The probe uses `-SimpleMatch` — a regex `.` would match any
 byte and could pass a corrupted name, silently measuring unhooked.
 
 `--scene-mrt 1` (or `run.ps1 -SceneMrt`) builds a Cobra-shaped main-scene pass: 4 MRT color
@@ -225,7 +229,9 @@ present-mode regression can be caught without launching Elite. Needs a real desk
   (`--sleep-ms 4`) so it stays on screen through the whole window.
 - `-CaptureFgPresent N`: arms EDPE's real FG runtime (`EDPE_TestFgPresent`) every N frames and
   tears it down, exercising the D3D12 proxy presenter lifecycle. Needs a build whose `dxgi.dll`
-  exports `EDPE_TestFgPresent`; **preflight copies `amd_fidelityfx_framegeneration_dx12.dll`
+  exports `EDPE_TestFgPresent`; on an export-less build the FG request drops to 0 and the
+  baseline present path still captures (one loud SKIP line, `fg_requested`/`fg_armed`/`fg_skip`
+  recorded in `capture-status-*.json`). **Preflight copies `amd_fidelityfx_framegeneration_dx12.dll`
   into the config dir automatically** (without it EDPE hangs during FG init and nothing records).
 - `-SelfTest`: overrides the config list to system / current-no-FG / current-with-FG, 5s each,
   and prints PASS/FAIL per config. Run it before any real measurement to prove the capture harness

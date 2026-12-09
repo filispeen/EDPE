@@ -10,7 +10,8 @@
 # Checks (isolated cwd; run.ps1 auto-detects build dirs relative to its OWN folder, so cases
 # 1/3/5/6 exercise the unresolved state by not passing -BuildDir):
 #   1. unknown build name               -> throws naming the config and the missing dxgi.dll
-#   2. -DrawHooks on a non-export build -> throws naming the missing EDPE_BeginDrawHooksForTest
+#   2. -DrawHooks on a non-export build -> DEGRADES to tier-1: exit 0, config renamed
+#      '-tier1(no-export)', stdout names the missing export (graceful, loud)
 #   3. Elite-running guard            -> SKIP when Elite is up (a real session belongs to the user)
 #   4. -BuildDir with no dxgi.dll     -> throws naming the archive name (exe must exist)
 #   5. exe missing                    -> throws with the cmake build hint (build-state dependent)
@@ -148,16 +149,24 @@ try {
     }
 } finally { Pop-Location }
 
-# 2: -DrawHooks against a build without the export fails named. Only assertable when a real
-# build dir exists and its dxgi.dll lacks the export; otherwise SKIP (cannot force the case).
+# 2: -DrawHooks against a build without the export DEGRADES to tier-1 (graceful, loud):
+# exit 0, config renamed '-tier1(no-export)', stdout names the missing export. Only assertable
+# when a real build dir exists and its dxgi.dll lacks the export; otherwise SKIP.
 $dll = if ($BuildDir) { Join-Path $BuildDir 'dxgi.dll' } else { '' }
 if ($dll -and (Test-Path $dll) -and -not (Select-String -Path $dll -Pattern 'EDPE_BeginDrawHooksForTest' -SimpleMatch -Quiet -ErrorAction SilentlyContinue)) {
     Push-Location $isol
     try {
-        Expect-Throw 'drawhooks-no-export' @{ BuildDir = $BuildDir; Builds = 'current'; DrawHooks = $true; Rounds = 1; Frames = 10; Warmup = 1; OutDir = (Join-Path $tmp 'g2') } @('EDPE_BeginDrawHooksForTest', 'current')
+        $outd = Join-Path $tmp 'g2'
+        $r = Invoke-Run @{ BuildDir = $BuildDir; Builds = 'current'; DrawHooks = $true; Rounds = 1; Frames = 10; Warmup = 1; OutDir = $outd }
+        if ($r.exit -ne 0) { Write-Host "FAIL drawhooks-degrades: exit $($r.exit): $($r.err.Trim())"; $fail++ }
+        else {
+            $labels = @(Get-Content (Join-Path $outd 'results.jsonl') | ForEach-Object { ($_ | ConvertFrom-Json).label.Split('|')[0] } | Sort-Object -Unique)
+            if ($labels -notcontains 'current-tier1(no-export)') { Write-Host "FAIL drawhooks-degrades: no degraded label (labels: $($labels -join ','))"; $fail++ }
+            else { Write-Host 'OK   drawhooks-degrades-to-tier1' }
+        }
     } finally { Pop-Location }
 } else {
-    Write-Host 'SKIP drawhooks-no-export: no non-export build dxgi.dll available'
+    Write-Host 'SKIP drawhooks-degrades: no non-export build dxgi.dll available'
 }
 
 if ($fail -eq 0) { Write-Host 'GATE SMOKE PASS' } else { Write-Host "GATE SMOKE FAIL ($fail)" }
