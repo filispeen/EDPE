@@ -441,6 +441,33 @@ add_test(NAME proxy_smoke COMMAND proxy_smoke $<TARGET_FILE:EDPE_DXGI> $<TARGET_
 add_test(NAME proxy_shader_probe COMMAND proxy_smoke $<TARGET_FILE:EDPE_DXGI> $<TARGET_FILE_DIR:proxy_smoke>/edpe.log shader-probe)
 set_tests_properties(proxy_smoke proxy_shader_probe PROPERTIES RUN_SERIAL TRUE)
 
+# hookbench: standalone D3D11 hook CPU-cost bench (tools/hookbench/README.md). Built only with
+# -DEDPE_BUILD_PROBES=ON. The EDPE_*ForTest proxy exports it drives (--draw-hooks, --fg-present)
+# are not on master yet; they arrive with the FG-teardown work. run.ps1 probes for them and fails
+# named when absent, so tier-2 modes stay unusable-but-loud until then. The offline replay-parser
+# test runs headless; the exe smoke test needs a D3D11 adapter and is skipped without one.
+if(EDPE_BUILD_PROBES)
+    add_executable(hookbench tools/hookbench/hookbench.cpp)
+    # WIN32_LEAN_AND_MEAN is deliberately NOT defined here: hookbench.cpp calls timeBeginPeriod
+    # and relies on the full windows.h pulling in mmsystem.h (plus its winmm.lib pragma). The
+    # file also defines NOMINMAX itself, so neither macro is passed on the command line.
+    target_compile_features(hookbench PRIVATE cxx_std_20)
+    target_link_libraries(hookbench PRIVATE d3d11 dxgi user32 gdi32 dwmapi version)
+    add_executable(replay_parse_test tests/replay_parse_test.cpp)
+    target_compile_features(replay_parse_test PRIVATE cxx_std_20)
+    target_include_directories(replay_parse_test PRIVATE src tools/hookbench)
+    add_test(NAME replay_parse COMMAND replay_parse_test)
+    # Black-box exe smoke (usage/exit codes, replay accept/reject): headless except the cases
+    # that need a D3D11 adapter, which skip with a named reason.
+    find_program(EDPE_PYTHON NAMES python python3)
+    if(EDPE_PYTHON)
+        add_test(NAME hookbench_smoke COMMAND ${EDPE_PYTHON} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hookbench.py $<TARGET_FILE:hookbench>)
+    endif()
+    if(MSVC)
+        target_compile_options(replay_parse_test PRIVATE /utf-8 /W4)
+    endif()
+endif()
+
 set(EDPE_STAGE "${CMAKE_CURRENT_BINARY_DIR}/stage")
 add_custom_target(proxy_stage ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "${EDPE_STAGE}"
