@@ -182,10 +182,33 @@ inline bool isExactFunctionEntry(
     return true;
 }
 
+// Parses the 4-byte x64 PE UNWIND_INFO header (Version:3, Flags:5, SizeOfProlog:8,
+// CountOfCodes:8, FrameReg/Offset:8). When UNW_FLAG_CHAININFO (0x4) is set, returns
+// true and outputs the byte offset from UNWIND_INFO base to the chained RUNTIME_FUNCTION.
+inline bool unwindInfoChainedEntryOffset(uint32_t header, size_t* outOffset) noexcept {
+    constexpr uint8_t kUnwFlagChainInfo = 0x4u;
+    const uint8_t flags = static_cast<uint8_t>((header & 0xFFu) >> 3);
+    if ((flags & kUnwFlagChainInfo) == 0) return false;
+    const uint8_t countOfCodes = static_cast<uint8_t>((header >> 16) & 0xFFu);
+    const size_t alignedCodes = (static_cast<size_t>(countOfCodes) + 1u) & ~static_cast<size_t>(1u);
+    if (outOffset) {
+        *outOffset = 4u + alignedCodes * 2u;
+    }
+    return true;
+}
+
 // Verifies x64 prologue bytes AND camera field offset witnesses (+0x250 dirty flags
 // and at least one frustum/camera bound offset witness: +0x28C/+0x290/+0x228/+0x22C/+0x264)
 // before patching FUN_1405921f0. Prevents hooking across incompatible game binary updates.
-inline bool verifyRefreshFunctionBytes(const uint8_t* code, size_t maxBytes) noexcept {
+inline bool verifyRefreshFunctionBytes(
+    const uint8_t* code,
+    size_t maxBytes,
+    bool* outPrologueOk = nullptr,
+    bool* outFlagsOk = nullptr,
+    bool* outBoundsOk = nullptr) noexcept {
+    if (outPrologueOk) *outPrologueOk = false;
+    if (outFlagsOk) *outFlagsOk = false;
+    if (outBoundsOk) *outBoundsOk = false;
     if (!code || maxBytes < 32) return false;
     const uint8_t b0 = code[0];
     const uint8_t b1 = code[1];
@@ -193,6 +216,7 @@ inline bool verifyRefreshFunctionBytes(const uint8_t* code, size_t maxBytes) noe
         (b0 == 0x48 && (b1 == 0x89 || b1 == 0x83 || b1 == 0x8B || b1 == 0x81 || b1 == 0x85)) ||
         (b0 == 0x40 && (b1 >= 0x50 && b1 <= 0x57)) ||
         (b0 == 0x4C && (b1 == 0x8B || b1 == 0x89));
+    if (outPrologueOk) *outPrologueOk = validPrologue;
     if (!validPrologue) return false;
 
     const size_t scanLimit = (std::min)(maxBytes, static_cast<size_t>(1024));
@@ -210,9 +234,13 @@ inline bool verifyRefreshFunctionBytes(const uint8_t* code, size_t maxBytes) noe
             hasBoundsWitness = true;
         }
         if (hasFlagsWitness && hasBoundsWitness) {
+            if (outFlagsOk) *outFlagsOk = true;
+            if (outBoundsOk) *outBoundsOk = true;
             return true;
         }
     }
+    if (outFlagsOk) *outFlagsOk = hasFlagsWitness;
+    if (outBoundsOk) *outBoundsOk = hasBoundsWitness;
     return false;
 }
 
@@ -914,6 +942,69 @@ inline bool sehWriteU64(void* addr, uint64_t val) noexcept {
 #endif
 }
 
+// Checks whether a .pdata UNWIND_INFO entry (via UNW_FLAG_CHAININFO) chains back
+// to `primaryBeginRva`, proving it is a shrink-wrapped chunk of the same function.
+inline bool isChainedToFunctionEntry(
+    uintptr_t imageBase,
+    uint32_t unwindInfoRva,
+    uint32_t primaryBeginRva) noexcept {
+    uint32_t curUnwindRva = unwindInfoRva;
+    for (int depth = 0; depth < 8; ++depth) {
+        if (!curUnwindRva || (curUnwindRva & 1u) != 0) return false;
+        uint32_t header = 0;
+        if (!sehReadU32(reinterpret_cast<const void*>(imageBase + curUnwindRva), &header)) {
+            return false;
+        }
+        size_t chainedOffset = 0;
+        if (!unwindInfoChainedEntryOffset(header, &chainedOffset)) {
+            return false;
+        }
+        const uintptr_t chainedEntryAddr = imageBase + curUnwindRva + chainedOffset;
+        uint32_t parentBegin = 0;
+        uint32_t parentUnwind = 0;
+        if (!sehReadU32(reinterpret_cast<const void*>(chainedEntryAddr), &parentBegin) ||
+            !sehReadU32(reinterpret_cast<const void*>(chainedEntryAddr + 8u), &parentUnwind)) {
+            return false;
+        }
+        if (parentBegin == primaryBeginRva) {
+            return true;
+        }
+        curUnwindRva = parentUnwind;
+    }
+    return false;
+}
+
+// Extends an exact primary .pdata RUNTIME_FUNCTION span across contiguous MSVC
+// shrink-wrapped chained chunks (UNW_FLAG_CHAININFO) belonging to the same function.
+inline size_t resolveChainedFunctionSpan(
+    uintptr_t imageBase,
+    const RUNTIME_FUNCTION* primaryFn,
+    size_t maxSpanBytes = 4096) noexcept {
+    if (!imageBase || !primaryFn || primaryFn->EndAddress <= primaryFn->BeginAddress) {
+        return 0;
+    }
+    const uint32_t beginRva = primaryFn->BeginAddress;
+    uint32_t endRva = primaryFn->EndAddress;
+    for (int chunk = 0; chunk < 16; ++chunk) {
+        const size_t curSpan = static_cast<size_t>(endRva - beginRva);
+        if (curSpan >= maxSpanBytes) break;
+        DWORD64 nextBase = 0;
+        PRUNTIME_FUNCTION nextFn = RtlLookupFunctionEntry(
+            static_cast<DWORD64>(imageBase + endRva), &nextBase, nullptr);
+        if (!nextFn ||
+            static_cast<uintptr_t>(nextBase) != imageBase ||
+            nextFn->BeginAddress != endRva ||
+            nextFn->EndAddress <= endRva) {
+            break;
+        }
+        if (!isChainedToFunctionEntry(imageBase, nextFn->UnwindInfoAddress, beginRva)) {
+            break;
+        }
+        endRva = nextFn->EndAddress;
+    }
+    return static_cast<size_t>(endRva - beginRva);
+}
+
 // ============================================================================
 // Gate-First Relay & Thread-Local State (Zero I/O, Zero Allocations on Hot Path)
 // ============================================================================
@@ -1462,8 +1553,31 @@ public:
                 rtFn->BeginAddress,
                 rtFn->EndAddress,
                 &funcBytes);
+            if (exactEntry) {
+                const size_t chainedBytes = resolveChainedFunctionSpan(
+                    static_cast<uintptr_t>(pdataImageBase), rtFn);
+                if (chainedBytes > funcBytes) {
+                    funcBytes = chainedBytes;
+                }
+            }
             const size_t scanBytes = exactEntry ? (std::min)(availBytes, funcBytes) : 0;
-            if (!exactEntry || !verifyRefreshFunctionBytes(refreshTarget, scanBytes)) {
+            bool prologueOk = false;
+            bool flagsOk = false;
+            bool boundsOk = false;
+            if (!exactEntry || !verifyRefreshFunctionBytes(refreshTarget, scanBytes, &prologueOk, &flagsOk, &boundsOk)) {
+                wchar_t diagMsg[224];
+                const unsigned b0 = (availBytes >= 1) ? refreshTarget[0] : 0u;
+                const unsigned b1 = (availBytes >= 2) ? refreshTarget[1] : 0u;
+                const unsigned pdataBegin = rtFn ? rtFn->BeginAddress : 0u;
+                const unsigned pdataEnd = rtFn ? rtFn->EndAddress : 0u;
+                swprintf_s(diagMsg,
+                    L"EDPE: Cobra refresh candidate RVA 0x%llX rejected (exact=%u pdata=0x%X..0x%X scan=%zu bytes=%02X %02X pro=%u flags=%u bounds=%u)",
+                    static_cast<unsigned long long>(cand.rva),
+                    exactEntry ? 1u : 0u,
+                    pdataBegin, pdataEnd, scanBytes,
+                    b0, b1,
+                    prologueOk ? 1u : 0u, flagsOk ? 1u : 0u, boundsOk ? 1u : 0u);
+                EdpeLog(diagMsg);
                 continue;
             }
             g_gate.store(0, std::memory_order_release);

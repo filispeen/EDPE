@@ -1006,6 +1006,27 @@ int main() {
                 kFakeBase + 0x05921F0u, kFakeBase, 0x0592490u, 0x05921F0u, &funcBytes)) {
             return 156;
         }
+
+        // Chained .pdata UNWIND_INFO header parsing (MSVC shrink-wrapped functions)
+        size_t chainOff = 0;
+        // Version=1, Flags=0 (not chained), CountOfCodes=4 -> false
+        if (edpe::cobra_camera::unwindInfoChainedEntryOffset(0x00040001u, &chainOff)) {
+            return 157;
+        }
+        // Version=1, Flags=UNW_FLAG_CHAININFO (0x4 -> byte0=0x21), CountOfCodes=4 -> 4 + 4*2 = 12
+        if (!edpe::cobra_camera::unwindInfoChainedEntryOffset(0x00040021u, &chainOff) ||
+            chainOff != 12u) {
+            return 158;
+        }
+        // Odd CountOfCodes=3 pads up to 4 -> 4 + 4*2 = 12; CountOfCodes=0 -> 4
+        if (!edpe::cobra_camera::unwindInfoChainedEntryOffset(0x00030021u, &chainOff) ||
+            chainOff != 12u) {
+            return 159;
+        }
+        if (!edpe::cobra_camera::unwindInfoChainedEntryOffset(0x00000021u, &chainOff) ||
+            chainOff != 4u) {
+            return 160;
+        }
     }
 
     // -------------------------------------------------------------------------
