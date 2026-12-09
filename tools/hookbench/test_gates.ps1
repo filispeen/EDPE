@@ -43,6 +43,9 @@ if (-not $autoDetected) {
 # anywhere under -BuildDir. Drives the SKIP decisions below, and case 4 passes it to run.ps1
 # as -BinDir: the exe gate fires before the build precheck by design, so case 4 can only
 # reach the precheck when run.ps1 is pointed at a resolvable exe outside the empty -BuildDir.
+# NOTE: case 4 passing depends on run.ps1's exe search mirroring build-dir auto-detect
+# (bin\, -BuildDir, every build* dir at repo root). If that search narrows, case 4 must
+# stage the exe explicitly.
 $exeHere = Join-Path $here 'bin\hookbench.exe'
 $exeInBuild = ''
 if ($BuildDir -and (Test-Path $BuildDir)) {

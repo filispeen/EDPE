@@ -43,19 +43,30 @@ $stamp = Join-Path $build 'bisect-sha.txt'
 git -C $Worktree checkout -q --detach $sha
 if ($LASTEXITCODE -ne 0) { throw "checkout $sha failed" }
 if ((Get-Content $stamp -ErrorAction SilentlyContinue).Trim() -ne $sha) {
+    # Plain shells lack the MSVC environment (cl on PATH); wrap configure+build in vcvars when
+    # present. Developer shells already have it - the wrapper is a no-op there.
+    $vcvars = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+    $vsCommunity = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
+    if (-not (Test-Path $vcvars) -and (Test-Path $vsCommunity)) { $vcvars = $vsCommunity }
+    $inDevShell = [bool](Get-Command cl -ErrorAction SilentlyContinue)
+    function Invoke-BuildCmd([string]$cmd) {
+        if ($inDevShell) { return & cmd /c $cmd 2>&1 }
+        if (Test-Path $vcvars) { return & cmd /c "`"$vcvars`" >nul 2>&1 && $cmd" 2>&1 }
+        return & cmd /c $cmd 2>&1
+    }
     if (-not (Test-Path (Join-Path $build 'CMakeCache.txt'))) {
         if (-not $Generator) { $Generator = 'Visual Studio 17 2022' }
-        cmake -S $Worktree -B $build -G $Generator -A x64 | Out-Null
+        Invoke-BuildCmd "cmake -S `"$Worktree`" -B `"$build`" -G `"$Generator`" -A x64" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
     } elseif ($Generator) {
         # Existing cache with a different generator: re-configure would clash; honor the cache.
         Write-Host "note: honoring existing build-cache generator, ignoring -Generator $Generator"
     }
-    cmake --build $build --config Release --target EDPE_DXGI | Out-Null
+    Invoke-BuildCmd "cmake --build `"$build`" --config Release --target EDPE_DXGI" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         # Re-configure once: CMakeLists may have changed between commits.
-        cmake -S $Worktree -B $build | Out-Null
-        cmake --build $build --config Release --target EDPE_DXGI | Select-Object -Last 20
+        Invoke-BuildCmd "cmake -S `"$Worktree`" -B `"$build`"" | Out-Null
+        Invoke-BuildCmd "cmake --build `"$build`" --config Release --target EDPE_DXGI" | Select-Object -Last 20
         if ($LASTEXITCODE -ne 0) { throw "build of $sha failed" }
     }
     Set-Content -Path $stamp -Value $sha -Encoding ascii
@@ -63,7 +74,7 @@ if ((Get-Content $stamp -ErrorAction SilentlyContinue).Trim() -ne $sha) {
 
 $out = Join-Path $PSScriptRoot "out\bisect\$sha"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
-& (Join-Path $PSScriptRoot 'run.ps1') -BuildDir $build -Builds "bis-$sha" -SwitchBuilds @() -Rounds $Rounds -Frames $Frames `
+& (Join-Path $PSScriptRoot 'run.ps1') -BuildDir $build -Builds current -SwitchBuilds @() -Rounds $Rounds -Frames $Frames `
     -Warmup 40 -Jitter 0 -Phases 'mixed,map,rt' -OutDir $out | Out-Null
 $lines = Get-Content (Join-Path $out 'results.jsonl') | ForEach-Object { $_ | ConvertFrom-Json }
 function Get-Med($cfg, $phase) {
@@ -72,7 +83,7 @@ function Get-Med($cfg, $phase) {
     if ($v.Count -eq 0) { throw "Get-Med: no '$phase' records for config '$cfg' in results.jsonl - refusing to report 0" }
     return $v[[int][math]::Floor(($v.Count - 1) / 2)]
 }
-$cfg = "bis-$sha"
+$cfg = 'current'  # run.ps1 stages -BuildDir as the config named 'current'; the sha labels the row, not the config
 $mapNs = ((Get-Med $cfg 'map') - (Get-Med 'system' 'map')) * 1e6 / 1900
 $rtNs = ((Get-Med $cfg 'rt') - (Get-Med 'system' 'rt')) * 1e6 / 120
 $mixMs = (Get-Med $cfg 'mixed') - (Get-Med 'system' 'mixed')

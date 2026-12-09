@@ -195,7 +195,9 @@ python -I tests\test_hookbench.py build-ninja\hookbench.exe   # black-box; GPU t
 `isMainProjBlock`) — including the +16 payload-vs-header offset regression — with no GPU or files.
 `test_hookbench.py` is black-box over `hookbench.exe`; GPU-dependent tests skip cleanly when no
 D3D11 adapter is available. Real scene captures for the replay accept test are local only: put
-`edpe-scenecb-*.bin` under `tools\hookbench\captures\` (gitignored); without them those cases skip.
+files matching exactly `edpe-scenecb-*.bin` (the name EDPE's DEV=1 capture writes,
+`edpe-scenecb-<YYYYMMDD-HHmmss>.bin`) under `tools\hookbench\captures\` (gitignored); without
+them those cases skip.
 
 ## Present-mode capture (`-Capture`)
 

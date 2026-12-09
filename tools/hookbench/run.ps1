@@ -206,7 +206,7 @@ if ($Builds.Count -eq 0) { throw "no builds to measure: pass -Builds or -BuildDi
 # and presentmon_run.ps1 tears its own session down by name, so global PresentMon cleanup is neither needed nor
 # safe. A stray PresentMon from an interrupted run is cleared by the wrapper's --terminate_existing_session on
 # the next matching-name run, or manually via logman if it wedges.
-function Stop-HookbenchStrays { Get-Process hookbench -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+function Stop-HookbenchStrays { Get-Process hookbench -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -like "$PSScriptRoot*" } catch { $false } } | Stop-Process -Force -ErrorAction SilentlyContinue }
 if ($Capture) { Stop-HookbenchStrays }
 if (-not $OutDir) {
     $OutDir = Join-Path $PSScriptRoot ("out\" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -219,7 +219,7 @@ $work = Join-Path $PSScriptRoot 'out\runs'
 # FFX is only consumed when tier-2/FG is active (New-RunDir's copy condition and the FG
 # preflight). Discovering it on a tier-1 run would cost time and, when absent, throw before
 # any launch - a tier-1 sweep must work without FidelityFX on the machine.
-$needFfx = $Tier2 -or ($Backend -ge 0) -or $SceneMrt
+$needFfx = $Tier2 -or ($Backend -gt 0) -or $SceneMrt -or ($CaptureFgPresent -gt 0)
 # Resolve-FfxDir: find a folder with the FFX DLLs (EDPE_TEST_DIR, external\FidelityFX). The
 # upscaler DLL is required for tier-2/FG runs; the FG-FG DLL is checked at its copy site.
 function Resolve-FfxDir {
@@ -415,11 +415,14 @@ for ($r = 1; $r -le $Rounds; $r++) {
 
                 if ($Capture) {
                     # Present-mode capture: run hookbench under PresentMon and score the present path.
-                    # PresentMon runs in the background and is killed after its window (see the capture block);
-                    # hookbench is stopped in finally below so no run can orphan it. The present path only settles
-                    # when the window is composed on screen, so this needs a real desktop session, not headless.
-                    if (-not (Test-Path $PresentMon)) { Write-Warning "PresentMon not found: $PresentMon (skip capture)"; continue }
-                    if (-not (Get-Command python -ErrorAction SilentlyContinue)) { Write-Warning "python not found (skip capture)"; continue }
+                    # The present path only settles when the window is composed on screen, so this needs
+                    # a real desktop session, not headless. hookbench is stopped in the capture finally so
+                    # no run can orphan it. $skipReason consolidates every skip onto ONE exit point: a
+                    # 'continue' inside the try/finally works (PowerShell unwinds finally first) but is
+                    # fragile against future edits between Push-Location and here.
+                    $skipReason = $null
+                    if (-not (Test-Path $PresentMon)) { $skipReason = "PresentMon not found: $PresentMon" }
+                    if (-not $skipReason -and -not (Get-Command python -ErrorAction SilentlyContinue)) { $skipReason = 'python not found' }
                     # Preflight: -CaptureFgPresent (or per-config FgPresent in SelfTest) arms EDPE's real FG
                     # runtime, which loads the FidelityFX FG backend DLL on the next Present. If that DLL is missing,
                     # EDPE hangs during FG init and no frames ever present: PresentMon records nothing. Copy it here
@@ -427,23 +430,19 @@ for ($r = 1; $r -le $Rounds; $r++) {
                     # EDPE_TestFgPresent. If it cannot be copied, mark this config failed and continue: one bad
                     # config must not abort the whole sweep.
                     $fgPresent = if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent }
-                    $fgPreflightError = $null
-                    if ($fgPresent -gt 0) {
+                    if (-not $skipReason -and $fgPresent -gt 0) {
                         if (-not $FfxDir) { $FfxDir = Resolve-FfxDir }
                         $fgDll = Join-Path $c.Dir 'amd_fidelityfx_framegeneration_dx12.dll'
                         if (-not (Test-Path $fgDll)) {
                             $src = if ($FfxDir) { Join-Path $FfxDir 'amd_fidelityfx_framegeneration_dx12.dll' } else { '' }
                             if (-not $src -or -not (Test-Path $src)) {
-                                $fgPreflightError = "FG capture needs amd_fidelityfx_framegeneration_dx12.dll (no FfxDir resolved; run tools\fetch_ffx_dx11.py or pass -FfxDir)"
+                                $skipReason = "FG capture needs amd_fidelityfx_framegeneration_dx12.dll (no FfxDir resolved; run tools\fetch_ffx_dx11.py or pass -FfxDir)"
                             } else {
-                                try { Copy-Item $src $c.Dir -Force } catch { $fgPreflightError = "copy FG DLL failed: $_" }
+                                try { Copy-Item $src $c.Dir -Force } catch { $skipReason = "copy FG DLL failed: $_" }
                             }
                         }
                     }
-                    if ($fgPreflightError) {
-                        Write-Host "FAIL $($c.Name) r${r} jitter ${j}: $fgPreflightError"
-                        continue
-                    }
+                    if ($skipReason) { Write-Host "SKIP $($c.Name) r${r} jitter ${j}: $skipReason"; continue }
                     $capDir = Join-Path $c.Dir "capture-r$r-j$j"
                     New-Item -ItemType Directory -Force $capDir | Out-Null
                     $pmOut = Join-Path $capDir "presentmon-$($c.Name)-r$r-j$j.csv"
@@ -541,11 +540,21 @@ for ($r = 1; $r -le $Rounds; $r++) {
                     continue
                 }
 
-                & (Join-Path $c.Dir 'hookbench.exe') --frames $Frames --warmup $Warmup --jitter $j `
-                    --phases $Phases --label $label --out $results @extra | Out-Null
+                $runLog = Join-Path $OutDir "run-$($label -replace '[|]','-').log"
+                # hookbench prints 'feature level 0xb000' on stderr as normal startup info. Under
+                # $ErrorActionPreference='Stop' with stderr redirected, PowerShell turns the FIRST
+                # native stderr line into a NativeCommandError and aborts the sweep at the system
+                # baseline - so merge stderr into the pipeline (it lands in the log, where real
+                # launch failures are then visible) and keep EAP on this statement at Continue.
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    & (Join-Path $c.Dir 'hookbench.exe') --frames $Frames --warmup $Warmup --jitter $j `
+                        --phases $Phases --label $label --out $results @extra 2>&1 | Tee-Object -FilePath $runLog
+                } finally { $ErrorActionPreference = $prevEap }
                 if ($LASTEXITCODE -ne 0) {
                     # Loud, and recorded: a failed config must not vanish from the sweep silently.
-                    Write-Host "FAIL $label jitter ${j}: hookbench exit $LASTEXITCODE (see stderr above)"
+                    Write-Host "FAIL $label jitter ${j}: hookbench exit $LASTEXITCODE (see $runLog)"
                     Add-Content -Path (Join-Path $OutDir 'failures.txt') -Value "$label jitter $j exit $LASTEXITCODE"
                 }
             } finally { Pop-Location }
