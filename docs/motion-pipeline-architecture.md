@@ -90,7 +90,7 @@ On-foot weapons and tools render in a separate viewmodel sub-pass (`depthB = 0.0
 In Supercruise, planetary bodies move rapidly relative to the ship's floating-origin camera frame without matching standard rigid world camera translation.
 
 - **Supercruise Gate:** Polls Elite Dangerous's `Status.json` non-blockingly (throttled + file write-time check) for `Flags` bit 4 (`0x10`, `kStatusFlagSupercruise`).
-- **Body Tracking:** Tracks planetary patch draws (`kCelestialPatchVsHash = 0x72BDD292154158ADull`), computes the view-space relative transform `cur -> prev` (`R_rel = R_prev * R_cur^T`, `t_rel = t_prev - R_rel * t_cur`) plus screen AABB (with `3.0 px` slack) and depth/radial spans.
+- **Body Tracking:** Tracks planetary patch draws (`kCelestialPatchVsHash45 = 0xE409CC47AB266661ull` on Odyssey 4.5+ / build 337337; legacy `kCelestialPatchVsHash = 0x72BDD292154158ADull`), computes the view-space relative transform `cur -> prev` (`R_rel = R_prev * R_cur^T`, `t_rel = t_prev - R_rel * t_cur`) plus screen AABB (with `3.0 px` slack) and depth/radial spans.
 - **GPU Upload:** Uploads up to `kMaxCelestialBodies = 16` 96-byte `CelestialRecord` entries into a `StructuredBuffer<CelestialRecord>` (`t4` in `MotionPass`).
 
 ---
