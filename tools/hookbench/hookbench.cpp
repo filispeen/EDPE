@@ -821,7 +821,7 @@ inline void doMap(Scene& s, Cursor& c) {
             s.ctx->Unmap(rb, 0);
             return;
         }
-        std::memcpy(rm.pData, s.replayData.data() + r.offset, r.width);
+        std::memcpy(rm.pData, s.replayData.data() + r.offset + replay::kRecordHeaderSize, r.width);
         _mm_mfence();
         s.ctx->Unmap(rb, 0);
         return;
