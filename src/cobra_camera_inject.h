@@ -38,9 +38,18 @@ constexpr uint64_t kDeferredLightingVsHash = 0x7E38A6AA1269C901ull;
 constexpr uint64_t kDeferredLightingPsHash = 0x7CECABDE34FFBE9Eull;
 
 // Full-screen map / holo-canvas shader hashes (Galaxy Map, System Map, Orrery, FSS):
-constexpr uint64_t kMapCanvasVsHash = 0x12382D2EA45E9632ull;
-constexpr uint64_t kMapCanvasPsHash = 0x855C469156AB997Full;
-constexpr uint64_t kMapSpriteVsHash = 0xC31238331D8AC3D4ull;
+constexpr uint64_t kMapCanvasVsHash   = 0x12382D2EA45E9632ull; // <= 4.4 (build 334925)
+constexpr uint64_t kMapCanvasVsHash45 = 0xF576B509683F05FCull; // 4.5+ (build 337337)
+constexpr uint64_t kMapCanvasPsHash   = 0x855C469156AB997Full;
+constexpr uint64_t kMapSpriteVsHash   = 0xC31238331D8AC3D4ull; // <= 4.4 (build 334925)
+constexpr uint64_t kMapSpriteVsHash45 = 0x9B1195D037242B7Aull; // 4.5+ (build 337337)
+
+inline constexpr bool isMapCanvasVsHash(uint64_t vsHash) noexcept {
+    return vsHash == kMapCanvasVsHash45 || vsHash == kMapCanvasVsHash;
+}
+inline constexpr bool isMapSpriteVsHash(uint64_t vsHash) noexcept {
+    return vsHash == kMapSpriteVsHash45 || vsHash == kMapSpriteVsHash;
+}
 
 // ============================================================================
 // Portable State Machines (Unit-Testable on both Windows and Linux)

@@ -17,7 +17,12 @@ namespace edpe {
 
 inline constexpr uint32_t kMaxCelestialBodies = 16u;
 inline constexpr uint32_t kStatusFlagSupercruise = 0x10u; // Status.json Flags bit 4
-inline constexpr uint64_t kCelestialPatchVsHash = 0x72BDD292154158ADull;
+inline constexpr uint64_t kCelestialPatchVsHash   = 0x72BDD292154158ADull; // <= 4.4 (build 334925)
+inline constexpr uint64_t kCelestialPatchVsHash45 = 0xE409CC47AB266661ull; // 4.5+ (build 337337)
+
+inline constexpr bool isCelestialPatchVertexShader(uint64_t vsHash) noexcept {
+    return vsHash == kCelestialPatchVsHash45 || vsHash == kCelestialPatchVsHash;
+}
 inline constexpr float kCelestialSlackPx = 3.0f;
 
 // GPU StructuredBuffer<CelestialRecord> element layout (96 bytes = 6 x float4).

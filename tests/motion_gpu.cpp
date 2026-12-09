@@ -1277,8 +1277,11 @@ int main() {
     // Skinned NPC Stream-Output motion override test:
     // 1) Verify known skinned NPC VS hash classification.
     if (!edpe::isSkinnedNpcVertexShader(0xD99AFDC250D19A3Full) ||
+        !edpe::isSkinnedNpcVertexShader(0x3A1F9455F5460BC6ull) ||
         !edpe::isSkinnedNpcVertexShader(0xA6A39338C06E03A1ull) ||
+        !edpe::isSkinnedNpcVertexShader(0x2046C2F60892FFB1ull) ||
         !edpe::isSkinnedNpcVertexShader(0x33A5025C48FC8259ull) ||
+        !edpe::isSkinnedNpcVertexShader(0xDB14AF2F2F33D220ull) ||
         edpe::isSkinnedNpcVertexShader(0x123456789ABCDEF0ull)) {
         return 190;
     }

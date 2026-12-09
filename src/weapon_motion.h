@@ -33,25 +33,25 @@ inline constexpr uint32_t kWeaponSoPoolBytes = 64u * 1024u * 1024u; // 64 MiB bo
 inline constexpr uint32_t kWeaponMaxSoVerticesPerDraw = 250000u;
 inline constexpr uint32_t kSkinnedNpcMaxInstancesPerDraw = 32u;
 
-// Known skinned character/NPC vertex shader FNV-1a hashes (EdpeShaderHash).
+// Known skinned character/NPC vertex shader FNV-1a hashes (EdpeShaderHash: <=4.4 & 4.5+ build 337337).
 inline bool isSkinnedNpcVertexShader(uint64_t vsHash) noexcept {
     switch (vsHash) {
-        case 0x61AE8EB05FDC18DDull: // Skinned NPC body / gear (G-buffer)
-        case 0x7B0DC42D383F694Cull: // Skinned NPC body / suit (G-buffer)
-        case 0x114AF608F86D9ED8ull: // Skinned NPC body / suit (G-buffer)
-        case 0xD99AFDC250D19A3Full: // Skinned NPC face / body (G-buffer)
-        case 0x8B589D25B2A0ADDCull: // Skinned / rigid NPC attachments
-        case 0xA6A39338C06E03A1ull: // Skinned NPC hair (forward pass)
-        case 0x01DA82F8D0EA0C99ull: // Skinned suit / helmet / headset / collar
-        case 0x33A5025C48FC8259ull: // Skinned NPC eyes (forward pass)
-        case 0x617C6E44A034E0C2ull: // Skinned NPC face / skin subsurface
-        case 0xA8E4D93B8B294505ull: // Skinned NPC forward pass
-        case 0x6D2158CFE759A3BEull: // Skinned NPC G-buffer variant
-        case 0xA4A19FAF8D08E1D6ull: // Skinned NPC body / cloth variant
-        case 0xB43A856E285815E3ull: // Skinned NPC cloth / gear variant
-        case 0xF512712C40D93C12ull: // Skinned NPC variant
-        case 0x989E043933A369ABull: // Skinned material CB0[4..7] variant
-        case 0x174E8D76363BE337ull: // Animated character / equipment mesh
+        case 0x61AE8EB05FDC18DDull: case 0xFABC4C3582ECC7D8ull: // Skinned NPC body / gear (G-buffer)
+        case 0x7B0DC42D383F694Cull: case 0xB959D660CFF69FDFull: // Skinned NPC body / suit (G-buffer)
+        case 0x114AF608F86D9ED8ull: case 0x9431170286419DBAull: // Skinned NPC body / suit (G-buffer)
+        case 0xD99AFDC250D19A3Full: case 0x3A1F9455F5460BC6ull: // Skinned NPC face / body (G-buffer)
+        case 0x8B589D25B2A0ADDCull: case 0x67AE6A496923EFE7ull: // Skinned / rigid NPC attachments
+        case 0xA6A39338C06E03A1ull: case 0x2046C2F60892FFB1ull: // Skinned NPC hair (forward pass)
+        case 0x01DA82F8D0EA0C99ull: case 0xBE0937494FCBFB31ull: // Skinned suit / helmet / headset / collar
+        case 0x33A5025C48FC8259ull: case 0xDB14AF2F2F33D220ull: // Skinned NPC eyes (forward pass)
+        case 0x617C6E44A034E0C2ull: case 0xF5096E66B0E96BB4ull: // Skinned NPC face / skin subsurface
+        case 0xA8E4D93B8B294505ull: case 0x4F35E78BB85BEEF8ull: // Skinned NPC forward pass
+        case 0x6D2158CFE759A3BEull: case 0x6E0FF482B7C2FCE6ull: // Skinned NPC G-buffer variant
+        case 0xA4A19FAF8D08E1D6ull: case 0xF7D1124819FB0569ull: // Skinned NPC body / cloth variant
+        case 0xB43A856E285815E3ull: case 0x212A6C03B44A14F0ull: // Skinned NPC cloth / gear variant
+        case 0xF512712C40D93C12ull: case 0x546345D9FD8EFEC5ull: // Skinned NPC variant
+        case 0x989E043933A369ABull: case 0x73947D5C6720B7D4ull: // Skinned material CB0[4..7] variant
+        case 0x174E8D76363BE337ull: case 0xE4CC5ED18EE4BDCFull: // Animated character / equipment mesh
             return true;
         default:
             return false;
@@ -61,18 +61,18 @@ inline bool isSkinnedNpcVertexShader(uint64_t vsHash) noexcept {
 // Known static/rigid world & station vertex shaders that must not be auto-classified as skinned NPCs.
 inline bool isExcludedStaticWorldVertexShader(uint64_t vsHash) noexcept {
     switch (vsHash) {
-        case 0xEB5234DB6ADB491Dull:
-        case 0x5B4D8E894EEDA8B4ull:
-        case 0xBBE58E40FE88EC80ull:
-        case 0xDE545DC8EE4FBB87ull:
-        case 0x2684F02B9B0BB0DEull:
-        case 0xAACFDCF2FB9AD809ull:
-        case 0x66DE2CADB1F4AE6Bull:
-        case 0x436193B352A2897Eull:
-        case 0x889A5279E68F0672ull:
-        case 0xBFE51414CC3024B4ull:
-        case 0xF516BF0201303B87ull: // Depth-only prepass
-        case 0x318693134643131Aull: // Hair depth-only prepass
+        case 0xEB5234DB6ADB491Dull: case 0x2778CA603B194DB9ull:
+        case 0x5B4D8E894EEDA8B4ull: case 0x28D1B2FD91879AA8ull:
+        case 0xBBE58E40FE88EC80ull: case 0x4B621C3D293A069Cull:
+        case 0xDE545DC8EE4FBB87ull: case 0x01BC4D64051EFDEFull:
+        case 0x2684F02B9B0BB0DEull: case 0xA0857BBD1D4191AAull:
+        case 0xAACFDCF2FB9AD809ull: case 0xB2652AC486875E77ull:
+        case 0x66DE2CADB1F4AE6Bull: case 0xA89938EF767C26BEull:
+        case 0x436193B352A2897Eull: case 0x6879A569958A0AB7ull:
+        case 0x889A5279E68F0672ull: case 0xE2DA11C67C3A1DE1ull:
+        case 0xBFE51414CC3024B4ull: case 0x1393C4A69E90B3F7ull:
+        case 0xF516BF0201303B87ull: case 0xA084ED9D2DBAC4CEull: // Depth-only prepass
+        case 0x318693134643131Aull: case 0x432C0E037063CB72ull: // Hair depth-only prepass
             return true;
         default:
             return false;

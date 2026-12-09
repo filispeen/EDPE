@@ -878,12 +878,12 @@ bool UiLayer::shouldInterceptDraw(uint64_t vsHash, uint64_t psHash, bool isHdrTa
         return false;
     }
 
-    if (vsHash == 0x81216C77F90DEDD6ull ||
+    if (vsHash == 0x81216C77F90DEDD6ull || vsHash == 0x9A80F437CC6C9D3Cull ||
         vsHash == 0x1989E6D3B405FDE0ull ||
         vsHash == 0x925ACEDA0153AA5Bull ||
         vsHash == 0xB7790CBFC6554097ull ||
-        vsHash == 0xE508648660A352B2ull ||
-        vsHash == 0x5DA53D8B0133341Eull ||
+        vsHash == 0xE508648660A352B2ull || vsHash == 0x1A6EE8FA9FE4F7B6ull ||
+        vsHash == 0x5DA53D8B0133341Eull || vsHash == 0x78851FEC3D9213EDull ||
         vsHash == 0xDF3503CD07F9B10Cull ||
         vsHash == 0x5453D19B6D362364ull ||
         vsHash == 0x44DDCDEBAEA137D8ull ||
@@ -893,22 +893,29 @@ bool UiLayer::shouldInterceptDraw(uint64_t vsHash, uint64_t psHash, bool isHdrTa
         vsHash == 0xB932058F26B76691ull) {
         return true;
     }
-    return (vsHash == 0x2CECEC3065EF0D4Aull && psHash == 0xA4D03619D631B186ull) ||
-           (vsHash == 0x5559BD94B6852E83ull &&
-            (psHash == 0xEA02FAC2BD6C643Cull || psHash == 0xE95634B0F61D218Full)) ||
+    return ((vsHash == 0x2CECEC3065EF0D4Aull && psHash == 0xA4D03619D631B186ull) ||
+            (vsHash == 0x0465548F9DE478A3ull && psHash == 0x59A23EE4E4F29063ull)) ||
+           ((vsHash == 0x5559BD94B6852E83ull &&
+             (psHash == 0xEA02FAC2BD6C643Cull || psHash == 0xE95634B0F61D218Full)) ||
+            (vsHash == 0x8F0406C30FE7F2DCull &&
+             (psHash == 0xF98A4172A82672DDull || psHash == 0xE6E29EE4A860F7BEull))) ||
            (vsHash == 0xF8D8A92E96419901ull && psHash == 0x16196F69ADE35E77ull) ||
-           (vsHash == 0x1989B75BF034ECC3ull && psHash == 0xDB79AE788E049DFDull) ||
-           (vsHash == 0xC7FA0C0F5DD49180ull && psHash == 0x6EEF165A350DA30Full) ||
+           (vsHash == 0x1989B75BF034ECC3ull &&
+            (psHash == 0xDB79AE788E049DFDull || psHash == 0x0082491602416C98ull)) ||
+           ((vsHash == 0xC7FA0C0F5DD49180ull || vsHash == 0x922068CF3AB866A7ull) &&
+            psHash == 0x6EEF165A350DA30Full) ||
            (vsHash == 0xA47A3315FFF5E2E4ull && psHash == 0x869FFF43E875906Eull) ||
            (vsHash == 0x27CC03C6B975C020ull && psHash == 0xE477BE9350D37DBBull) ||
            (vsHash == 0x320587120A79EEC0ull && psHash == 0x5BEB7F1695E118C3ull) ||
-           (vsHash == 0x9BFC7FD232328391ull && psHash == 0xDBF1725726018F52ull) ||
+           ((vsHash == 0x9BFC7FD232328391ull || vsHash == 0x72A645B0F8726E57ull) &&
+            psHash == 0xDBF1725726018F52ull) ||
            (vsHash == 0xE904D334BC8B11EAull && psHash == 0x095030F27D2C362Aull) ||
            (vsHash == 0x1012E00B3CB44469ull && psHash == 0x666EF0C4C616F67Eull) ||
            (vsHash == 0xA3E5D3FCBC1165F8ull && psHash == 0x019E81F4EECFB371ull) ||
            (vsHash == 0x1E8D013722FE71B8ull && psHash == 0x3D62E1CE0B0ECDF6ull) ||
-           (vsHash == 0x12382D2EA45E9632ull && psHash == 0x855C469156AB997Full) ||
-           (vsHash == 0xC31238331D8AC3D4ull &&
+           ((vsHash == 0x12382D2EA45E9632ull || vsHash == 0xF576B509683F05FCull) &&
+            psHash == 0x855C469156AB997Full) ||
+           ((vsHash == 0xC31238331D8AC3D4ull || vsHash == 0x9B1195D037242B7Aull) &&
             (psHash == 0xBD0FEB3276C8B2D7ull || psHash == 0x539A4858CE3A3477ull || psHash == 0x964221955A9E77E7ull));
 }
 

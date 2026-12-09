@@ -10,12 +10,12 @@
 
 Alongside D3D11 constant-buffer jitter injection (`observedUnmap` on 5376-byte `CB0` and 192/208-byte `cb0`), EDPE supports an optional **upstream Cobra engine camera injection route** controlled by `[Jitter] Mode = auto | d3d11 | upstream`:
 
-- **Target Sites (`EliteDangerous64.exe` Odyssey 4.3.1.1):**
-  - `kViewConstRefreshEntryRva = 0x05921F0` (view-constant refresh entry)
-  - `kViewConstRefreshSiteRva = 0x0592300` (mid-function tangent / matrix finalizer site)
+- **Target Sites (`EliteDangerous64.exe`):**
+  - Odyssey 4.5.0.0 ("Law & Disorder", build 337337): `kViewConstRefreshEntryRva45 = 0x0594B10` (view-constant refresh entry, camera in `R8`)
+  - Odyssey <= 4.4 (legacy fallback): `kViewConstRefreshEntryRvaLegacy = 0x05921F0` (view-constant refresh entry, camera in `RCX`) and `kViewConstRefreshSiteRva = 0x0592300`
 - **Fail-Open Safety (`WriteFaultTracker`):** Tracks write faults across a sliding **5,000 ms** window. Reaching `kThreshold = 8` faults permanently stands down upstream injection (`g_gate = 0`) and automatically falls back to the D3D11 constant-buffer injection path.
 - **Clean Unjitter Flush (`InjectedCameraSet`):** A zero-allocation bounded set (`kCapacity = 16`) records every camera pointer that received transient upstream jitter. On the first non-injected refresh (jitter off, stand-down, or map/FSS `GuiFocus 6..9`), `consumeForFlush()` raises Cobra's dirty bits (`0x4 | 0x8` at `camera + 0x250`) once so Cobra recomputes a clean unjittered projection matrix.
-- **Shader Classification Constants:** Identifies deferred lighting (`VS 0x7E38A6AA1269C901`, `PS 0x7CECABDE34FFBE9E`) and full-screen map/holo-canvas shaders (`VS 0x12382D2EA45E9632`, `PS 0x855C469156AB997F`, `VS 0xC31238331D8AC3D4`).
+- **Shader Classification Constants:** Identifies deferred lighting (`VS 0x7E38A6AA1269C901`, `PS 0x7CECABDE34FFBE9E`) and full-screen map/holo-canvas shaders (`VS 0xF576B509683F05FC` / legacy `0x12382D2EA45E9632`, `PS 0x855C469156AB997F`, `VS 0x9B1195D037242B7A` / legacy `0xC31238331D8AC3D4`).
 
 ---
 
@@ -23,7 +23,7 @@ Alongside D3D11 constant-buffer jitter injection (`observedUnmap` on 5376-byte `
 
 Under DXVK (Wine/Proton) and certain write-combined (WC) BAR GPU drivers, `D3D11_USAGE_DYNAMIC` constant buffers reside in uncached WC memory where CPU reads are ~100× slower (`3,000–20,000+ ns/KB`) than cached RAM (`20–300 ns/KB`).
 
-- **Mechanism (`CbMapBounce`):** Maintains an **8-slot** (`kSlotCount = 8`, max `65,536 B`, 64-byte-aligned with 64-byte guard margins) cached RAM bounce pool for eligible constant buffer sizes (`192 B`, `208 B`, `272..4096 B`, `5376 B`).
+- **Mechanism (`CbMapBounce`):** Maintains an **8-slot** (`kSlotCount = 8`, max `65,536 B`, 64-byte-aligned with 64-byte guard margins) cached RAM bounce pool for eligible constant buffer sizes (`192 B`, `208 B`, `272..4096 B`, `5360 B`, `5376 B`).
 - **Operation:** When active, `observedMap(WRITE_DISCARD)` returns a cached RAM slot; `observedUnmap` reads and mutates the cached slot (camera extraction + jitter injection), then flushes once with a sequential `memcpy` to the real WC pointer right before calling the original `Unmap`.
 - **Auto-Detection (`[Pipeline] MapBounceMode = auto | on | off`):**
   - Under Wine/Proton: automatically enabled immediately.

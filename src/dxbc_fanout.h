@@ -123,11 +123,11 @@ static std::vector<BYTE> patch(const std::vector<BYTE>& in){
 }
 
 enum class HoloRemapKind : uint8_t { kHologramDepth = 0, kFrostedBase = 1 };
-struct HoloProgram { uint64_t ps; uint32_t bytes; HoloRemapKind kind; };
+struct HoloProgram { uint64_t ps; uint64_t ps45; uint32_t bytes; HoloRemapKind kind; };
 inline constexpr HoloProgram kHoloPrograms[] = {
-    {0xEA02FAC2BD6C643Cull, 7092,  HoloRemapKind::kHologramDepth},
-    {0xE95634B0F61D218Full, 11428, HoloRemapKind::kHologramDepth},
-    {0x0146ABCC53240479ull, 2292,  HoloRemapKind::kFrostedBase},
+    {0xEA02FAC2BD6C643Cull, 0xF98A4172A82672DDull, 7092,  HoloRemapKind::kHologramDepth},
+    {0xE95634B0F61D218Full, 0xE6E29EE4A860F7BEull, 11428, HoloRemapKind::kHologramDepth},
+    {0x0146ABCC53240479ull, 0x72B92CF7CB0182D0ull, 2292,  HoloRemapKind::kFrostedBase},
 };
 struct HoloRecipe {
     uint32_t target[8]; size_t targetLength;
@@ -638,7 +638,10 @@ static_assert(sizeof(HoloRemapParams) == 32, "HoloRemapParams must be two float4
 
 inline int findHoloProgramSlot(uint64_t psHash) {
     for (size_t i = 0; i < sizeof(dxbc_fanout_detail::kHoloPrograms) / sizeof(dxbc_fanout_detail::kHoloPrograms[0]); ++i) {
-        if (dxbc_fanout_detail::kHoloPrograms[i].ps == psHash) return static_cast<int>(i);
+        if (dxbc_fanout_detail::kHoloPrograms[i].ps == psHash ||
+            dxbc_fanout_detail::kHoloPrograms[i].ps45 == psHash) {
+            return static_cast<int>(i);
+        }
     }
     return -1;
 }
