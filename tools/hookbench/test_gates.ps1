@@ -49,7 +49,7 @@ if (-not $autoDetected) {
 function Find-Exe($probeRoot) {
     $c = Join-Path $probeRoot 'hookbench.exe'
     if (Test-Path $c) { return (Get-Item $c) }
-    foreach ($sub in @('Release', 'RelWithDebInfo', 'Debug')) {
+    foreach ($sub in @('Release', 'RelWithDebInfo', 'Debug', 'tools\hookbench')) {
         $c2 = Join-Path (Join-Path $probeRoot $sub) 'hookbench.exe'
         if (Test-Path $c2) { return (Get-Item $c2) }
     }

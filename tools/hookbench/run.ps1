@@ -187,7 +187,11 @@ $exeDirs = @((Join-Path $PSScriptRoot 'bin'), $BuildDir) + @(Find-BuildDllDirs)
 $exeCandidates = @()
 foreach ($d in $exeDirs) {
     if (-not $d) { continue }
-    foreach ($sub in @('', 'Release', 'RelWithDebInfo', 'Debug')) {
+    # '', config subfolders, AND tools\hookbench: Ninja places target outputs under the source
+    # dir (build-ninja\tools\hookbench\hookbench.exe) even with RUNTIME_OUTPUT_DIRECTORY set on
+    # some generator versions, while NMake puts them flat at the build root. Missing the nested
+    # path fails the exe gate on a fully built Ninja tree (caught in merge simulation).
+    foreach ($sub in @('', 'Release', 'RelWithDebInfo', 'Debug', 'tools\hookbench')) {
         $c = if ($sub) { Join-Path (Join-Path $d $sub) 'hookbench.exe' } else { Join-Path $d 'hookbench.exe' }
         if (Test-Path $c) { $exeCandidates += Get-Item $c }
     }
