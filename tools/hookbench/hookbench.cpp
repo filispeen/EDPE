@@ -271,10 +271,12 @@ std::wstring moduleNameOf(const void* address) {
 std::string narrow(const std::wstring& w) {
     std::string s;
     // JSON strings must escape backslash and double-quote. A label or path with a quote would
-    // otherwise emit invalid JSON (the truncation sanitizer below only fixes backslashes).
+    // otherwise emit invalid JSON. Backslashes become '/' directly: jsonl paths are forward-slash
+    // on all platforms, so no '\\' is ever emitted and no post-hoc byte rewrite is needed (a
+    // later '\\'->'/' pass would corrupt the '\"' escape into /").
     for (wchar_t c : w) {
         if (c == L'"') s += "\\\"";
-        else if (c == L'\\') s += "\\\\";
+        else if (c == L'\\') s += '/';
         else s.push_back(c < 128 ? static_cast<char>(c) : '?');
     }
     return s;
@@ -1393,12 +1395,9 @@ int wmain(int argc, wchar_t** argv) {
             if (out) std::fclose(out);
             return 11;
         }
-        // narrow() already escaped backslashes (\\) and quotes (\") for valid JSON. The
-        // sanitizer rewrites each backslash byte to '/' so the jsonl paths are forward-slash
-        // (valid JSON on all platforms). It runs after narrow(), so it turns each \\ into //,
-        // which is still a valid path separator in JSON. Do not collapse the doubles: that would
-        // undo narrow()'s escaping and emit a bare backslash into the JSON string.
-        for (char* q = line; *q; ++q) if (*q == '\\') *q = '/';
+        // narrow() already escaped quotes (\") and converted every backslash to '/', so the
+        // jsonl paths are forward-slash and no byte rewrite is needed here. A post-hoc
+        // '\\'->'/' pass would corrupt narrow()'s '\"' escape into /".
         std::printf("%s\n", line);
         if (out) std::fprintf(out, "%s\n", line);
     }
