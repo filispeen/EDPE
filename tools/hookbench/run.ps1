@@ -303,9 +303,6 @@ function New-RunDir([string]$name, [string]$build, [int]$draw, [int]$unmap, [str
         Copy-Item (Join-Path $src '*.dll') $dir -Force
         # --bridge: explicit edpe_debug.dll copy-if-exists (the *.dll wildcard above happens to
         # carry it on test-module builds; make the dependency explicit, loud when absent).
-        # dred_path names the DRED path machine-readably (stdout tee + meta.json): factory when
-        # agility staged, system otherwise - factory coverage is never silently lost (Q4).
-        $script:dredPath = ''
         if ($Bridge) {
             if (Test-Path (Join-Path $dir 'edpe_debug.dll')) {
                 Write-Host "bridge: edpe_debug.dll staged"
@@ -314,13 +311,12 @@ function New-RunDir([string]$name, [string]$build, [int]$draw, [int]$unmap, [str
                 # without edpe_debug.dll cannot run the DRED proof at all.
                 Write-Host "NOTE: bridge run dir has no edpe_debug.dll (build output lacks it; DRED proof cannot run without it)"
             }
-            if (Test-Path (Join-Path $dir 'D3D12\D3D12Core.dll')) {
-                $script:dredPath = 'factory'
-                Write-Host "bridge DRED path: factory (D3D12\D3D12Core.dll staged)"
-            } else {
-                $script:dredPath = 'system'
-                Write-Host "bridge DRED path: system (no agility D3D12Core.dll staged - system-runtime proof only)"
-            }
+        }
+        # Bridge-mode gate AFTER staging: name the DRED path per run dir - factory when agility
+        # staged, system otherwise. Factory coverage is never silently lost (card step 3 / Q4).
+        if ($Bridge) {
+            if (Test-Path (Join-Path $dir 'D3D12\D3D12Core.dll')) { Write-Host "bridge DRED path: factory (D3D12\D3D12Core.dll staged)" }
+            else { Write-Host "bridge DRED path: system (no agility D3D12Core.dll staged - system-runtime proof only)" }
         }
         if ($needFfx) {
             Copy-Item (Join-Path $FfxDir 'amd_fidelityfx_*.dll') $dir -Force
@@ -477,20 +473,23 @@ foreach ($c in $configs) {
 }
 
 if ($Bridge) {
-    # Loud precheck (never degrade silently): the bridge exports arrive only with the test-module
-    # stream. A build without them exits 8 at launch naming each export; probe once per build here
-    # so the sweep names it before any launch.
+    # Loud precheck (never silent): the bridge exports arrive only with the test-module stream.
+    # Probe all three per build; a miss fails SelfTest (a -Bridge self-test on a non-test-module
+    # build must not print PASS) and names every missing export. Without -SelfTest the hard gate
+    # stays hookbench's exit 8 at launch, naming each export there.
     foreach ($c in $configs) {
         if (-not $c.Build) { continue }  # system config never bridges
-        if (-not (Test-BuildExport $c.Build 'EDPE_InitBridgeForTest')) {
-            Write-Host "NOTE: bridge: build '$($c.Build)' lacks EDPE_InitBridgeForTest - --bridge exits 8 at launch (test-module build required)"
+        $miss = @('EDPE_InitBridgeForTest', 'EDPE_TeardownBridgeForTest', 'EDPE_PollDredForTest') | Where-Object { -not (Test-BuildExport $c.Build $_) }
+        if ($miss.Count -gt 0) {
+            Write-Host "NOTE: bridge: build '$($c.Build)' lacks $($miss -join ', ') - --bridge exits 8 at launch (test-module build required)"
+            if ($SelfTest) { throw "bridge self-test: build '$($c.Build)' lacks $($miss -join ', ') (test-module build required)" }
         }
     }
 }
 
 $meta = [ordered]@{
     started = (Get-Date -Format o); rounds = $Rounds; frames = $Frames; warmup = $Warmup
-    jitter = $Jitter; phases = $Phases; mix = $Mix; preset = $Preset; replay = $Replay; tier2 = [bool]$Tier2; bridge = [bool]$Bridge; dred_path = if ($Bridge) { $script:dredPath } else { '' }; configs = @($configs | ForEach-Object { $_.Name })
+    jitter = $Jitter; phases = $Phases; mix = $Mix; preset = $Preset; replay = $Replay; tier2 = [bool]$Tier2; bridge = [bool]$Bridge; dred_paths = if ($Bridge) { @($configs | ForEach-Object { if ($_.Build -and $_.Dir) { [ordered]@{ name = $_.Name; dred_path = if (Test-Path (Join-Path $_.Dir 'D3D12\D3D12Core.dll')) { 'factory' } else { 'system' } } } }) } else { @() }; configs = @($configs | ForEach-Object { $_.Name })
     cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
     gpu = (Get-CimInstance Win32_VideoController | Select-Object -First 1).Name
     driver = (Get-CimInstance Win32_VideoController | Select-Object -First 1).DriverVersion
@@ -741,6 +740,13 @@ Write-Host "results: $results"
 if ($SelfTest) {
     if (-not $stPass) { Write-Host "SELFTEST FAIL: at least one capture did not pass" -ForegroundColor Red; exit 1 }
     if (-not $stFgArmed) { Write-Host "SELFTEST: FG never armed (build lacks EDPE_TestFgPresent) - baseline present path validated only" -ForegroundColor Yellow }
+    if ($Bridge) {
+        # Bridge proof self-validation: the sweep must actually have brought the bridge up.
+        # bridgeInit=0 on every record means the export never inited - the proof did not run.
+        $bi = @(Get-Content $results -ErrorAction SilentlyContinue | ForEach-Object { try { ($_ | ConvertFrom-Json).bridgeInit } catch { $null } } | Where-Object { $_ -ne $null })
+        if ($bi.Count -eq 0) { Write-Host "SELFTEST FAIL: -Bridge but no bridgeInit in results.jsonl" -ForegroundColor Red; exit 1 }
+        if (($bi | Measure-Object -Maximum).Maximum -lt 1) { Write-Host "SELFTEST FAIL: -Bridge but bridgeInit=0 on every record (bridge never inited)" -ForegroundColor Red; exit 1 }
+    }
     Write-Host "SELFTEST PASS" -ForegroundColor Green
     exit 0
 }

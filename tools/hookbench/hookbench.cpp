@@ -1525,6 +1525,9 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("SELFTEST %s: mainFrames=%zu/%d parseFail=%zu recon=%zu logScans=2\n",
             pass ? "PASS" : "FAIL", s.mainFrames, o.frames, parseFail, recon);
         std::fflush(stdout);
+        // --bridge: teardown before the self-test exit too - a live bridge must never leak,
+        // even on the gate path (DRED unregister happens at process kill; explicit is cleaner).
+        if (bridgeOn) { s.teardownBridgeForTest(); bridgeOn = false; }
         TerminateProcess(GetCurrentProcess(), pass ? 0 : 9);
     }
     timeEndPeriod(1);
