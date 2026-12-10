@@ -53,6 +53,11 @@ param(
     # Force hookbench --draw-hooks 1 even without -Tier2 (reactive-on runs at Backend=2/3 need
     # the draw hooks so EDPE observes scene color/depth and reconstruction runs).
     [switch]$DrawHooks,
+    # --bridge 1: EDPE's DRED proof path. Writes [Test] Dred=1 to the run-dir ini and passes
+    # --bridge 1 to hookbench (needs a test-module build exporting EDPE_InitBridgeForTest;
+    # non-test-module builds exit 8 named - loud, never silent). Stages edpe_debug.dll
+    # explicitly when the build has it (copy-if-exists, not wildcard-reliant).
+    [switch]$Bridge,
     # hookbench --scene-draws F: share of render-target blocks bound with the scene depth buffer.
     # Default 1.0 in hookbench; pass <1 to exercise the non-scene-RT path.
     [double]$SceneDraws = -1,
@@ -294,6 +299,11 @@ function New-RunDir([string]$name, [string]$build, [int]$draw, [int]$unmap, [str
         $src = Resolve-BuildDll $build
         if (-not $src) { throw "build '$build': no dxgi.dll under builds\$build or -BuildDir" }
         Copy-Item (Join-Path $src '*.dll') $dir -Force
+        # --bridge: explicit edpe_debug.dll copy-if-exists (the *.dll wildcard above happens to
+        # carry it on test-module builds; make the dependency explicit, loud when absent).
+        if ($Bridge -and -not (Test-Path (Join-Path $dir 'edpe_debug.dll'))) {
+            Write-Host "NOTE: bridge run dir has no edpe_debug.dll (build output lacks it; ini path set by export, proof unaffected)"
+        }
         if ($needFfx) {
             Copy-Item (Join-Path $FfxDir 'amd_fidelityfx_*.dll') $dir -Force
             # Guard the D3D12 folder copy: FfxDir may not carry it (a tier-1-only FFX fetch), and
@@ -326,6 +336,7 @@ UnmapFastPath=$unmap
 MapBounceMode=$mb
 DepthStencilTracking=$ds
 "@
+        if ($Bridge) { $ini += "`n[Test]`nDred=1" }
         Set-Content -Path (Join-Path $dir 'edpe.ini') -Value $ini -Encoding ascii
     } else {
         Get-ChildItem $dir -Filter *.dll | Remove-Item -Force
@@ -482,6 +493,7 @@ if ($Capture) {
                     # says '-tier1(no-export)', and every record carries that name.
                     $cTier2 = ($Tier2 -or $DrawHooks) -and (-not $c.SkipReason)
                     if ($cTier2) { $extra += @('--draw-hooks', '1') }
+                    if ($Bridge -and $c.Build) { $extra += @('--bridge', '1') }
                     if ($cTier2 -and $SceneDraws -ge 0) { $extra += @('--scene-draws', "$SceneDraws") }
                     if ($cTier2 -and $SceneMrt) { $extra += @('--scene-mrt', '1') }
                     if ($Preset) { $extra += @('--preset', $Preset) }
@@ -662,6 +674,7 @@ if ($Capture) {
                     # says '-tier1(no-export)', and every record carries that name.
                     $cTier2 = ($Tier2 -or $DrawHooks) -and (-not $c.SkipReason)
                     if ($cTier2) { $extra += @('--draw-hooks', '1') }
+                    if ($Bridge -and $c.Build) { $extra += @('--bridge', '1') }
                     if ($cTier2 -and $SceneDraws -ge 0) { $extra += @('--scene-draws', "$SceneDraws") }
                     if ($cTier2 -and $SceneMrt) { $extra += @('--scene-mrt', '1') }
                     if ($Preset) { $extra += @('--preset', $Preset) }
