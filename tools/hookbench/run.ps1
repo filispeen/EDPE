@@ -518,7 +518,14 @@ if ($Capture) {
                         }
                     }
                     if ($fgSkip) { $skipReason = $fgSkip }
-                    if ($skipReason) { Write-Host "SKIP $($c.Name) r${r} jitter ${j}: $skipReason"; continue }
+                    if ($skipReason) {
+                        Write-Host "SKIP $($c.Name) r${r} jitter ${j}: $skipReason"
+                        # A1: a skipped capture never reaches the status check below, so $stPass
+                        # would stay $true and SelfTest would exit 0 without validating anything.
+                        # Mark the failure here; FG-never-armed stays a yellow warning at L690.
+                        if ($SelfTest) { $stPass = $false }
+                        continue
+                    }
                     $capDir = Join-Path $c.Dir "capture-r$r-j$j"
                     New-Item -ItemType Directory -Force $capDir | Out-Null
                     $pmOut = Join-Path $capDir "presentmon-$($c.Name)-r$r-j$j.csv"
