@@ -44,6 +44,9 @@ $OutFile = (Resolve-Path (Split-Path $OutFile -Parent) | Join-Path -ChildPath (S
 if (Test-Path $OutFile) { Remove-Item $OutFile -Force }
 
 $pm = $null
+# Script scope: Stop-PresentMon and the lingering-process backstop below both filter by this leaf
+# name. Declaring it inside the function would leave line 97's filter empty (Name='').
+$pmLeaf = Split-Path $PresentMon -Leaf
 function Test-SessionAlive([string]$name) {
     # Ground truth for "did the session leak": enumerate running ETW sessions and look for this name. This is
     # the same check test_capture.ps1 uses to prove no leak. (logman query <name> -ets is unreliable here: it
@@ -61,7 +64,7 @@ function Stop-PresentMon {
     if ($pm) { try { if (-not $pm.HasExited) { Stop-Process -Id $pm.Id -Force } } catch {} }
     # Filter by the actual binary's leaf name, not a hardcoded 'PresentMon-x64.exe': -PresentMon
     # can point at a renamed or ARM64 build, and the hardcoded name would miss those processes.
-    $pmLeaf = Split-Path $PresentMon -Leaf
+    # $pmLeaf is script scope (set next to $pm) so the backstop in the try block sees it too.
     Get-CimInstance Win32_Process -Filter "Name='$pmLeaf'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -like "*$SessionName*" } | ForEach-Object {
             try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
