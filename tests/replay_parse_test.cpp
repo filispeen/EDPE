@@ -202,6 +202,37 @@ int main() {
                "payload proj accepted (the D1 fix path)");
     }
 
+    // --- A3: width-flexible MAIN classification (5360 vs 5376) + sx relaxation ---
+    // On Elite 4.5.0.0 the scene CB is 5360 or 5376 bytes and sx varies with FOV/aspect. A
+    // 5360-byte record with the near-plane anchor (proj[14]=0.025) and a plausible sx must be
+    // classified MAIN, even with sx far from 1.052 (the old hard window rejected it). A record
+    // with a wrong near plane must still be rejected regardless of width.
+    {
+        auto b = header(1, 3);
+        auto putF = [&](std::vector<unsigned char>& pay, size_t wordIdx, float v) {
+            const unsigned char* p = reinterpret_cast<const unsigned char*>(&v);
+            for (int i = 0; i < 4; ++i) pay[wordIdx * 4 + i] = p[i];
+        };
+        auto appendSceneRecord = [&](uint32_t width, float sx, float depthB) {
+            std::vector<unsigned char> pay(width, 0);
+            putF(pay, 1080, sx); putF(pay, 1085, sx); putF(pay, 1090, sx);
+            putF(pay, 1094, depthB);
+            for (int i = 0; i < 8; ++i) b.push_back(0);
+            putU32(b, width);
+            for (int i = 0; i < 4; ++i) b.push_back(0);
+            for (size_t i = 0; i < pay.size(); ++i) b.push_back(pay[i]);
+        };
+        appendSceneRecord(5360, 1.2f, 0.025f);   // MAIN: 4.5 width, off-nominal sx
+        appendSceneRecord(5376, 1.052f, 0.025f);   // MAIN: legacy width
+        appendSceneRecord(5360, 1.2f, 0.1f);       // aux: wrong near plane
+        std::vector<replay::Record> recs;
+        const bool ok = replay::parseRecords(b.data(), b.size(), recs);
+        expect(ok && recs.size() == 3, "a3-parse", "ok=" + std::to_string(ok) + " recs=" + std::to_string(recs.size()));
+        const auto mains = replay::mainPayloadOffsets(b.data(), recs);
+        // Exactly two MAIN records: the 5360 and 5376 with near plane 0.025; the wrong-near one rejected.
+        expect(mains.size() == 2, "a3-main-count", "mains=" + std::to_string(mains.size()) + " (want 2: 5360+5376)");
+    }
+
     std::printf("\n%s\n", g_fail == 0 ? "ALL PASS" : "FAILURES");
     return g_fail == 0 ? 0 : 1;
 }

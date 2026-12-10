@@ -796,14 +796,16 @@ struct Cursor {
 inline void doMap(Scene& s, Cursor& c) {
     const int k = s.schedule[c.step];
     c.step = (c.step + 1) % s.schedule.size();
-    // Replay: every map in replay mode writes a captured record. Non-5376 records stream through
-    // in capture order into their own width-matched buffers. 5376-byte records are auxiliary camera
-    // writes (station/hud/minimap sub-views): skip them entirely. doSceneMap (runPhase)
-    // already wrote this frame's MAIN camera into the latched scene buffer inside the G-buffer
-    // pass. Re-mapping that target with an auxiliary record's bytes overwrites the staged main
-    // camera before evaluation (PARSEFAIL reason=6), and EDPE's map-target latch would move to
-    // the auxiliary buffer anyway. The game never writes aux cameras into the main cb1, so
-    // skipping them is faithful and keeps the latched camera intact.
+    // Replay: every map in replay mode writes a captured record. Records whose width matches the
+    // scene CB (kSceneCbBytes, 5376) are auxiliary camera writes (station/hud/minimap sub-views):
+    // skip them entirely. doSceneMap (runPhase) already wrote this frame's MAIN camera into the
+    // latched scene buffer inside the G-buffer pass. Re-mapping that target with an auxiliary
+    // record's bytes overwrites the staged main camera before evaluation (PARSEFAIL reason=6), and
+    // EDPE's map-target latch would move to the auxiliary buffer anyway. The game never writes aux
+    // cameras into the main cb1, so skipping them is faithful and keeps the latched camera intact.
+    // A 5360-byte scene record (Elite 4.5 layout) is NOT skipped here: it streams through into its
+    // own width-matched buffer. MAIN scene records are classified by projection, not width, so a
+    // 5360 MAIN never reaches this skip path as an aux.
     if (!s.replay.empty()) {
         const Scene::Record& r = s.replay[c.replay];
         c.replay = (c.replay + 1) % s.replay.size();
@@ -887,21 +889,31 @@ inline void doDraw(Scene& s, Cursor& c, int i) {
 }
 
 inline void doSceneMap(Scene& s) {
-    // Replay: map the next captured 5376-byte scene record, in capture order, one per frame. EDPE's
+    // Replay: map the next captured MAIN scene record, in capture order, one per frame. EDPE's
     // camera staging only accepts records that pass its main-camera filters; the capture is a game
-    // station frame, so its record latches and reconstruction runs.
+    // station frame, so its record latches and reconstruction runs. The MAIN records come from
+    // replay::mainPayloadOffsets (projection-classified, not width-fixed).
     ID3D11Buffer* buf = s.sceneCb;
     const float* src = s.sceneSource.data();
+    UINT bytes = kSceneCbBytes;
     if (!s.replayMain.empty()) {
         // Replay scene record: the game writes this buffer once per frame, with the main render
-        // camera. Step through the capture's MAIN records (sx~1.052, depthB 0.025): each frame
-        // shows a new pose so EDPE's delta filter accepts it. Auxiliary sub-view records
+        // camera. Step through the capture's MAIN records (near-plane anchor, not a fixed width):
+        // each frame shows a new pose so EDPE's delta filter accepts it. Auxiliary sub-view records
         // (station/hud/minimap projections) never enter replayMain; EDPE rejects them by aspect.
         // Alternate the two scene buffers so each frame's cb1 is a fresh resource: EDPE latches
-        // scene_map_target on the first Map and ignores later Maps of other 5376-byte buffers, so
+        // scene_map_target on the first Map and ignores later Maps of other scene-CB buffers, so
         // the buffer EDPE parses must be the one that holds this frame's main camera.
-        src = reinterpret_cast<const float*>(s.replayData.data() + s.replayMain[s.nextMain]);
+        // The record width is authoritative: on Elite 4.5.0.0 the scene CB is 5360 or 5376 bytes,
+        // so copying a fixed kSceneCbBytes would overrun a 5360-byte record's buffer.
+        size_t off = s.replayMain[s.nextMain];
         s.nextMain = (s.nextMain + 1) % s.replayMain.size();
+        src = reinterpret_cast<const float*>(s.replayData.data() + off);
+        // off points at the payload (record header start + 16). Recover the record width from its
+        // header: header is at off - kRecordHeaderSize, width u32 at header + 8.
+        uint32_t rw;
+        std::memcpy(&rw, s.replayData.data() + (off - replay::kRecordHeaderSize) + 8, sizeof rw);
+        bytes = std::min<UINT>(rw, kSceneCbBytes);
         ++s.mainFrames;  // this frame's cb1 was fed by a captured MAIN record (not synthetic)
         buf = s.cb1Flip ? s.sceneCbB : s.sceneCb;
         s.cb1Flip ^= 1u;
@@ -914,7 +926,7 @@ inline void doSceneMap(Scene& s) {
     D3D11_MAPPED_SUBRESOURCE m{};
     // Map failure: early-return, same shape as doMap.
     if (FAILED(s.ctx->Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
-    std::memcpy(m.pData, src, kSceneCbBytes);
+    std::memcpy(m.pData, src, bytes);
     _mm_mfence();
     s.ctx->Unmap(buf, 0);
     s.ctx->VSSetConstantBuffers(1, 1, &buf);

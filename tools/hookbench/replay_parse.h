@@ -57,24 +57,40 @@ inline bool parseRecords(const unsigned char* data, size_t size, std::vector<Rec
     return true;
 }
 
-// True if the 16-float projection block at `proj` is the game's MAIN render camera: projection
-// scale ~1.05 and far plane 0.025 (the game's render camera). Auxiliary sub-view records
-// (station/hud/minimap projections) have other scales and are rejected. Extracted from loadReplay
+// True if the 16-float projection block at `proj` is the game's MAIN render camera. The anchor
+// is the near-plane depthB (proj[14] = 0.025, tight tolerance): auxiliary sub-view records
+// (station/hud/minimap projections) carry a different near plane and are rejected. The projection
+// scale sx is checked only for sanity (a positive, finite, plausible camera scale): EDPE's scene-
+// CB layout fix (master f3a4fd3) makes sx vary with FOV and aspect, so the old hard window
+// (sx ~ 1.052 +/- 0.01) rejected legitimate MAIN records on Elite 4.5. Extracted from loadReplay
 // so the +16 offset bug (reading proj from the record header instead of the payload) is unit-
 // testable without a GPU or files.
 inline bool isMainProjBlock(const float* proj) {
     const float sx = std::sqrt(proj[0] * proj[0] + proj[4] * proj[4] + proj[8] * proj[8]);
-    return std::fabs(sx - 1.052f) < 0.01f && std::fabs(proj[14] - 0.025f) < 0.002f;
+    // std::isfinite via <cmath>; a NaN/Inf sx is never MAIN.
+    if (!(sx > 0.0f) || !(sx < 1000.0f)) return false;
+    return std::fabs(proj[14] - 0.025f) < 0.002f;
 }
 
 // Walks parsed records and returns the byte offsets of the MAIN-camera PAYLOAD (record header
 // start + 16). Consumers read cb1 bytes directly from these offsets. This is the classification
 // that loadReplay uses; kept here so it can be tested offline against fixtures.
+//
+// MAIN records are the scene CB, identified by the payload's projection block, NOT by a fixed
+// width. On Elite 4.5.0.0 the scene CB is 5360 or 5376 bytes depending on build/layout, so
+// width is bounded to a plausible scene-CB window (>= the proj block, <= kSceneCbMaxBytes) and
+// the projection anchor does the real work. The proj block is read with std::memcpy into a local
+// array: an earlier non-4-byte-aligned record would make a direct const float* cast unaligned
+// (UB on x86 and a fault on ARM).
+constexpr uint32_t kSceneCbMinBytes = 4336;  // proj block lives at payload word 1080 (byte 4320..4383)
+constexpr uint32_t kSceneCbMaxBytes = 5376;  // the game's largest parsed scene CB
 inline std::vector<size_t> mainPayloadOffsets(const unsigned char* data, const std::vector<Record>& recs) {
     std::vector<size_t> out;
     for (const Record& r : recs) {
-        if (r.width != 5376) continue;
-        const float* proj = reinterpret_cast<const float*>(data + r.offset + kRecordHeaderSize) + 1080;
+        if (r.width < kSceneCbMinBytes || r.width > kSceneCbMaxBytes) continue;
+        const unsigned char* payload = data + r.offset + kRecordHeaderSize;
+        float proj[16];
+        std::memcpy(proj, payload + 1080 * sizeof(float), sizeof proj);
         if (isMainProjBlock(proj)) out.push_back(r.offset + kRecordHeaderSize);
     }
     return out;
