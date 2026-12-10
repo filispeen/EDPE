@@ -27,6 +27,8 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <cwctype>
+#include <filesystem>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -1443,7 +1445,38 @@ int wmain(int argc, wchar_t** argv) {
             // true. Use the heartbeat fg= field or an in-game capture to confirm FG really ran.
             narrow(drawOwner).c_str(), narrow(mapOwner).c_str(), narrow(unmapOwner).c_str(),
             narrow(samplerOwner).c_str(), narrow(rtOwner).c_str(),
-            narrow(dxgiPath).c_str());
+            // Privacy: never emit the absolute dxgi path (it carries the user profile dir). The
+            // run-dir-relative form identifies the build: "<run-dir-name>/dxgi.dll" for staged
+            // run dirs, "system" when dxgi resolved outside --out's directory (system DLLs).
+            // Forensic full paths live in the tee'd run log, not in results.jsonl.
+            narrow([&]() -> std::wstring {
+                if (!dxgiPath[0]) return L"unresolved";
+                // Absolute on both sides: --out may be relative while GetModuleFileNameW is always
+                // absolute; comparing mixed forms never matches. canonical_file_name: case-folded,
+                // no trailing separator on directories.
+                std::error_code ec;
+                const std::wstring dxgiAbs = std::filesystem::canonical(dxgiPath, ec).wstring();
+                if (ec || !dxgiAbs.empty() && dxgiAbs[1] != L':') return L"unresolved";  // empty + drive-letter sanity: canonical never returns empty for an existing file
+                std::wstring outDirAbs;
+                if (!o.out.empty()) {
+                    std::filesystem::path od = std::filesystem::absolute(std::filesystem::path(o.out).parent_path(), ec);
+                    if (!ec) outDirAbs = od.wstring();
+                }
+                auto lower = [](std::wstring s) { std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return (wchar_t)std::towlower(c); }); return s; };
+                const std::wstring a = lower(outDirAbs), b = lower(dxgiAbs);
+                if (!a.empty() && b.size() > a.size() && b.compare(0, a.size(), a) == 0 && (b[a.size()] == '/' || b[a.size()] == '\\')) {
+                    std::wstring rel = dxgiAbs.substr(a.size() + 1);
+                    std::replace(rel.begin(), rel.end(), L'\\', L'/');
+                    return rel;
+                }
+                // Not under the run dir: name just the directory it came from - never the full path.
+                const size_t slash = dxgiAbs.find_last_of(L"\\/");
+                if (slash == std::wstring::npos || slash == 0) return L"system";
+                const std::wstring dir = dxgiAbs.substr(0, slash);
+                const size_t p2 = dir.find_last_of(L"\\/");
+                std::wstring tag = (p2 == std::wstring::npos) ? dir : dir.substr(p2 + 1);
+                return tag.empty() ? std::wstring(L"system") : (tag + L"/dxgi.dll");
+            }()).c_str());
         // Truncation would emit invalid JSON into the results file: fail loudly instead.
         if (len < 0 || static_cast<size_t>(len) >= sizeof(line)) {
             std::fwprintf(stderr, L"JSON line truncated (%d bytes needed, buffer %zu): --label/--out too long\n",
