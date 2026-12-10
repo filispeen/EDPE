@@ -964,6 +964,11 @@ void submitFrame(Scene& s, Counts n, Cursor& c, int mapsSpent) {
         doSceneMap(s);
         --n.maps;
     }
+    // Maps already issued this frame outside the timed body (runPhase's replay cb1) are
+    // consumed budget in BOTH branches. In the scene-mrt+replay mix the guard above skips
+    // doSceneMap, so subtract them before the draw loop too: accMap must spread only the
+    // remaining budget, or the frame issues mapsSpent maps over budget. Clamped at 0.
+    n.maps -= mapsSpent < 0 ? 0 : mapsSpent;
     if (n.draws == 0) {
         // The n.maps > 0 && !(sceneMrt&&replayMain) branch above already ran doSceneMap and did
         // --n.maps, so n.maps here is the remaining budget for regular doMap calls. mapsSpent
