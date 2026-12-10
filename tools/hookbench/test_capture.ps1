@@ -15,7 +15,11 @@
 param(
     # Empty = discover (PATH, AMD Adrenalin, winget/Intel candidates); explicit param overrides.
     [string]$PresentMon = '',
-    [int]$CaptureSeconds = 3
+    [int]$CaptureSeconds = 3,
+    # Scene preset passed to hookbench. Default 'day' mirrors run.ps1's -Preset default: a
+    # preset-less run reproduces the AMD driver crash noted in the README, so the capture
+    # smoke must never launch without one.
+    [string]$Preset = 'day'
 )
 $ErrorActionPreference = 'Continue'
 $here = $PSScriptRoot
@@ -78,7 +82,7 @@ $hb = $null
 try {
     $hb = Start-Process -FilePath $hookbench `
         -ArgumentList @('--frames', [int]($CaptureSeconds * 240 + 60), '--warmup', 30, '--phases', 'mixed',
-                        '--sleep-ms', 4, '--heartbeat', 120) -PassThru
+                        '--sleep-ms', 4, '--heartbeat', 120, '--preset', $Preset) -PassThru
     Start-Sleep -Seconds 2
     $csv = Join-Path $tmp "cap-smoke-$PID.csv"
     if (Test-Path $csv) { Remove-Item $csv -Force }
