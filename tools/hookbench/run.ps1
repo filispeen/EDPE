@@ -245,7 +245,9 @@ $work = Join-Path $PSScriptRoot 'out\runs'
 # FFX is only consumed when tier-2/FG is active (New-RunDir's copy condition and the FG
 # preflight). Discovering it on a tier-1 run would cost time and, when absent, throw before
 # any launch - a tier-1 sweep must work without FidelityFX on the machine.
-$needFfx = $Tier2 -or ($Backend -gt 0) -or $SceneMrt -or ($CaptureFgPresent -gt 0)
+$needFfx = $Tier2 -or ($Backend -gt 0) -or $SceneMrt -or ($CaptureFgPresent -gt 0) -or $Bridge
+# --bridge: factory-path proof REQUIRES the agility D3D12 runtime staged (principle 5/Q4);
+# -Bridge forces staging. After staging, log which DRED path the run takes - never silently lost.
 # Resolve-FfxDir: find a folder with the FFX DLLs (EDPE_TEST_DIR, external\FidelityFX). The
 # upscaler DLL is required for tier-2/FG runs; the FG-FG DLL is checked at its copy site.
 function Resolve-FfxDir {
@@ -303,6 +305,12 @@ function New-RunDir([string]$name, [string]$build, [int]$draw, [int]$unmap, [str
         # carry it on test-module builds; make the dependency explicit, loud when absent).
         if ($Bridge -and -not (Test-Path (Join-Path $dir 'edpe_debug.dll'))) {
             Write-Host "NOTE: bridge run dir has no edpe_debug.dll (build output lacks it; ini path set by export, proof unaffected)"
+        }
+        # Bridge-mode gate: name the DRED path this run takes - factory when agility staged, system
+        # otherwise. Factory coverage is never silently lost (card step 3 / principle 5 / Q4).
+        if ($Bridge) {
+            if (Test-Path (Join-Path $dir 'D3D12\D3D12Core.dll')) { Write-Host "bridge DRED path: factory (D3D12\D3D12Core.dll staged)" }
+            else { Write-Host "bridge DRED path: system (no agility D3D12Core.dll staged - system-runtime proof only)" }
         }
         if ($needFfx) {
             Copy-Item (Join-Path $FfxDir 'amd_fidelityfx_*.dll') $dir -Force
@@ -460,7 +468,7 @@ foreach ($c in $configs) {
 
 $meta = [ordered]@{
     started = (Get-Date -Format o); rounds = $Rounds; frames = $Frames; warmup = $Warmup
-    jitter = $Jitter; phases = $Phases; mix = $Mix; preset = $Preset; replay = $Replay; tier2 = [bool]$Tier2; configs = @($configs | ForEach-Object { $_.Name })
+    jitter = $Jitter; phases = $Phases; mix = $Mix; preset = $Preset; replay = $Replay; tier2 = [bool]$Tier2; bridge = [bool]$Bridge; configs = @($configs | ForEach-Object { $_.Name })
     cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
     gpu = (Get-CimInstance Win32_VideoController | Select-Object -First 1).Name
     driver = (Get-CimInstance Win32_VideoController | Select-Object -First 1).DriverVersion
@@ -626,6 +634,9 @@ if ($Capture) {
                             # Names the degrade when requested-but-not-armed (export missing); empty
                             # when armed or never requested. fg_skip alone must not read as 'no gap'.
                             fg_skip = if ($fgSkip) { $fgSkip } elseif ($fgPresent -lt $(if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent })) { 'EDPE_TestFgPresent missing - baseline present path captured' } else { '' }
+                            # --bridge under -Capture: the capture child is killed via Stop-Process, so
+                            # bridge teardown never runs - named degradation, not silent.
+                            bridge_note = if ($Bridge) { 'bridge child killed by Stop-Process - teardown export not run (present-mode proof unaffected)' } else { '' }
                         }
                         $statusObj | ConvertTo-Json | Set-Content (Join-Path $capDir "capture-status-r$r-j$j.json") -Encoding utf8
                         Write-Host "$($status.ToUpper()) $($c.Name) r${r} jitter ${j}: $frames frames, $([int]$elapsed)ms"
