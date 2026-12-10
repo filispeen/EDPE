@@ -78,12 +78,15 @@ inline bool isMainProjBlock(const float* proj) {
 //
 // MAIN records are the scene CB, identified by the payload's projection block, NOT by a fixed
 // width. On Elite 4.5.0.0 the scene CB is 5360 or 5376 bytes depending on build/layout, so
-// width is bounded to a plausible scene-CB window (>= the proj block, <= kSceneCbMaxBytes) and
-// the projection anchor does the real work. The proj block is read with std::memcpy into a local
-// array: an earlier non-4-byte-aligned record would make a direct const float* cast unaligned
-// (UB on x86 and a fault on ARM).
-constexpr uint32_t kSceneCbMinBytes = 4336;  // proj block lives at payload word 1080 (byte 4320..4383)
-constexpr uint32_t kSceneCbMaxBytes = 5376;  // the game's largest parsed scene CB
+// width is bounded to a plausible scene-CB window and the projection anchor does the real work.
+// The bounds are derived, not magic: min = the smallest CB that can hold the proj block at
+// word 1080 (byte 4320..4383, so >= 4384); max = the game's largest scene CB (kSceneCbBytes in
+// hookbench.cpp, 5376) plus one float of headroom for a future layout growth step. The proj
+// block is read with std::memcpy into a local array: an earlier non-4-byte-aligned record would
+// make a direct const float* cast unaligned (UB on x86 and a fault on ARM).
+constexpr uint32_t kProjWord = 1080;                                    // proj block starts at word 1080
+constexpr uint32_t kSceneCbMinBytes = (kProjWord + 16) * sizeof(float);  // 4384: must hold the proj block
+constexpr uint32_t kSceneCbMaxBytes = 5376u + sizeof(float);             // 5380: game max (hookbench.cpp kSceneCbBytes) + one float
 inline std::vector<size_t> mainPayloadOffsets(const unsigned char* data, const std::vector<Record>& recs) {
     std::vector<size_t> out;
     for (const Record& r : recs) {

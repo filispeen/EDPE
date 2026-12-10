@@ -88,7 +88,9 @@ def analyse(csv_path, events_path, process):
     has_qpc = t0 is not None  # keep t0 for the bounds path; don't shadow it with a boolean
     if has_qpc:
         # is not None so a legitimate 0.0 QPC anchor is kept (the old `if f(...)` dropped it).
-        ts = lambda r: ((v := f(r["CPUStartQPCTime"])) is not None and (v - t0) / 1000.0) or 0.0
+        # A malformed row (None) returns None, not 0.0: the bucket loop below skips None rows so
+        # they are not silently placed at the anchor frame. 0.0 and None stay distinguishable.
+        ts = lambda r: ((v - t0) / 1000.0 if (v := f(r["CPUStartQPCTime"])) is not None else None)
     else:
         acc = 0.0
         ts_map = {}
@@ -112,7 +114,9 @@ def analyse(csv_path, events_path, process):
     print(f"== {os.path.basename(os.path.dirname(csv_path)) if os.path.basename(csv_path)=='presentmon.csv' else os.path.basename(csv_path)}")
     buckets = [[] for _ in bounds]
     for i, r in enumerate(rows):
-        t = ts(r) if has_qpc else (ts_map[i] if not has_qpc else 0.0)
+        t = ts(r) if has_qpc else ts_map[i]
+        if t is None:  # malformed row (no QPC): skip, do not place at the anchor frame
+            continue
         bi = 0
         for k, (start, _) in enumerate(bounds):
             if t >= start:
@@ -146,6 +150,8 @@ def analyse(csv_path, events_path, process):
     for i, r in enumerate(rows):
         cls = classify(r.get("PresentMode"))
         t = ts(r) if has_qpc else ts_map[i]
+        if t is None:  # malformed row (no QPC): skip, do not print a transition at t=None
+            continue
         if prev is not None and cls != prev:
             arrow = "FLIP->COPY (judder onset)" if prev == FLIP else "COPY->FLIP (recovered)"
             print(f"    t={t:7.2f}s  {arrow}   [{r.get('PresentMode','?')}]")
