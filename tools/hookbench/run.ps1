@@ -468,7 +468,7 @@ for ($r = 1; $r -le $Rounds; $r++) {
                     # 'continue' inside the try/finally works (PowerShell unwinds finally first) but is
                     # fragile against future edits between Push-Location and here.
                     $skipReason = $null
-                    if (-not (Test-Path $PresentMon)) { $skipReason = "PresentMon not found: $PresentMon" }
+                    if (-not $PresentMon -or -not (Test-Path $PresentMon)) { $skipReason = "PresentMon not found: $PresentMon" }
                     if (-not $skipReason -and -not (Get-Command python -ErrorAction SilentlyContinue)) { $skipReason = 'python not found' }
                     # FG request (per-config FgPresent from SelfTest, or global -CaptureFgPresent) arms
                     # EDPE's real FG runtime via EDPE_TestFgPresent. Two graceful degradations, both loud
