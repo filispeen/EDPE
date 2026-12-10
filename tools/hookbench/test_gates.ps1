@@ -148,9 +148,16 @@ try {
     # default sweep is legitimate - assert it includes an EDPE config, not system-only.
     if (-not $autoDetected) {
         # Two separate assertions: exe-missing fires first (no build* dir), then no-builds.
-        # Expect-Throw checks one pattern set per call, so split them.
+        # Expect-Throw checks one pattern set per call, so split them. The no-builds case must
+        # omit Builds: any name gives $Builds.Count 1, so run.ps1 dies on the missing-dxgi.dll
+        # precheck (L397) before the no-builds throw (L221). Empty Builds with nothing
+        # auto-detected is the only shape that reaches it.
         Expect-Throw 'exe-missing-hint' @{ Rounds = 1; Frames = 10; Warmup = 1; OutDir = (Join-Path $tmp 'g7exe') } @('cmake', 'hookbench')
-        Expect-Throw 'no-builds' @{ Builds = 'no-such-build'; Rounds = 1; Frames = 10; Warmup = 1; OutDir = (Join-Path $tmp 'g7') } @('no builds to measure')
+        if (-not $haveExe) {
+            Write-Host 'SKIP no-builds: hookbench.exe not built (exe gate fires first)'
+        } else {
+            Expect-Throw 'no-builds' @{ Rounds = 1; Frames = 10; Warmup = 1; OutDir = (Join-Path $tmp 'g7') } @('no builds to measure')
+        }
     } else {
         $r = Invoke-Run @{ Rounds = 1; Frames = 10; Warmup = 1; OutDir = (Join-Path $tmp 'g7alt') }
         if ($r.exit -ne 0) { Write-Host "FAIL default-sweep: exit $($r.exit): $($r.err.Trim())"; $fail++ }
