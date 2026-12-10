@@ -102,10 +102,10 @@ struct Options {
     double sceneDraws = 1.0;  // share of render-target blocks drawn with the scene depth buffer bound
     bool sceneMrt = false;    // --scene-mrt 1: emulate Cobra's main-scene pass so EDPE observes scene
     bool requireEdpe = false; // --require-edpe 1: exit 6 when the loaded dxgi.dll is not the EDPE proxy
-    bool bridge = false;      // --bridge 1: run EDPE's DRED proof path (needs a test-module build exporting
-                              // EDPE_InitBridgeForTest/EDPE_TeardownBridgeForTest/EDPE_PollDredForTest;
-                              // exports missing -> loud exit 8). Inits EDPE's own D3D12 bridge on the bench
-                              // device, polls per measured frame, tears down at exit. Default 0: zero change.
+    bool bridge = false;      // --bridge 1: run EDPE's DRED proof against a hookbench-DRED-injected
+                              // build (tools/hookbench/apply_dred_hook.py + [Test] Dred=1 ini). The
+                              // injected dxgi.dll enables DRED at its own device creation and polls per
+                              // Present; hookbench only verifies the injection and runs. Default 0: no check.
                               // color/depth and reconstruction runs game-free (needs --draw-hooks 1):
                               // a 4-MRT bind with the Elite G-buffer formats (slot0 R10G10B10A2,
                               // slot1/2 R8G8B8A8, slot3 R11G11B10_FLOAT = motion color) over a
@@ -395,13 +395,9 @@ struct Scene {
     // EDPE_TestFgPresent(swap, enable) when the loaded dxgi.dll exports it; drives EDPE's real FG runtime
     // against this swapchain for the game-free present-mode test. Null on builds without the export.
     BOOL(WINAPI* testFgPresent)(IDXGISwapChain*, int) = nullptr;
-    // --bridge: EDPE's own D3D12 bridge driven game-free (test-module builds only). Null until the
-    // bridge export block loads them; all three resolve together or the run exits 8 (loud-missing).
-    bool bridgeOn = false;  // --bridge: EDPE_InitBridgeForTest succeeded on this device (bridge live)
-    bool pollDred = false;  // runPhase opts in: measured loop only (main run, not warmups)
-    BOOL(WINAPI* initBridgeForTest)(ID3D11Device*) = nullptr;
-    void(WINAPI* teardownBridgeForTest)() = nullptr;
-    void(WINAPI* pollDredForTest)() = nullptr;
+    // --bridge: verified in main that the loaded dxgi.dll is a hookbench-DRED-injected build
+    // (apply_dred_hook.py); it enables DRED at its own device creation and polls per Present.
+    // hookbench never calls into it - no bridge pointers here.
     ID3D11RenderTargetView* rtv = nullptr;
     ID3D11DepthStencilView* dsv = nullptr;
     ID3D11Texture2D* otherDepth = nullptr;  // a second depth buffer (stands in for shadow maps and other passes)
@@ -1179,7 +1175,6 @@ PhaseResult runPhase(Scene& s, Phase p, const Options& o, Cursor& c) {
             present.push_back((t2 - t1) * toMs);
         }
         if (o.sleepMs > 0) Sleep(o.sleepMs);
-        if (s.pollDred && s.pollDredForTest) s.pollDredForTest();  // --bridge: DRED poll, measured loop only
         if (o.heartbeatFrames > 0 && f % o.heartbeatFrames == 0) {
             const double pms = (t2 - t1) * toMs;
             const int fg = (fgAge >= 0) ? 1 : 0;
@@ -1241,7 +1236,7 @@ int wmain(int argc, wchar_t** argv) {
             L"                 [--replay edpe-scenecb-*.bin] [--draw-hooks 0|1] [--scene-draws F] [--viewmodel-draws F]\n"
             L"                 [--scene-mrt 0|1] [--require-edpe 0|1] [--bridge 0|1] [--instanced-draws F] [--preset day|night] [--fg-cycle N] [--fg-present N] [--version]\n"
             L"exit codes: 2 usage, 5 --jitter export missing, 6 --require-edpe gate, 7 --draw-hooks export missing,\n"
-            L"            8 --bridge exports missing or bridge init FALSE (NEW codes first use: 8), 9 self-test fail,\n"
+            L"            8 --bridge on a non-DRED-injected dxgi.dll (run apply_dred_hook.py first), 9 self-test fail,\n"
             L"            10 device lost, 11 JSON truncated, 12 --out unopenable. First failure wins, load-site order.\n");
         return 2;
     }
@@ -1370,28 +1365,46 @@ int wmain(int argc, wchar_t** argv) {
             return 7;
         }
     }
-    // --bridge: EDPE's DRED proof path. All three exports resolve together (test-module builds);
-    // loud-missing exits 8 (NEW code, first use). Init creates EDPE's own D3D12 bridge on the
-    // bench device (bridge logs its own failures internally); FALSE exits 8 naming --bridge.
-    bool bridgeOn = false;
+    // --bridge: verify the loaded dxgi.dll is a hookbench-DRED-injected build. The DRED code
+    // enables at the bridge's own device creation and polls per Present (injected by
+    // tools/hookbench/apply_dred_hook.py); hookbench never calls into it. Probe the binary for
+    // the DRED log marker (Latin1, byte-exact: the needle is UTF-16 re-encoded identically) -
+    // the same check edpe-test.ps1 uses post-build. A non-injected dxgi.dll exits 8 named.
+    bool dredInjected = false;
     if (proxy && o.bridge) {
-        s.initBridgeForTest = reinterpret_cast<BOOL(WINAPI*)(ID3D11Device*)>(GetProcAddress(dxgi, "EDPE_InitBridgeForTest"));
-        s.teardownBridgeForTest = reinterpret_cast<void(WINAPI*)()>(GetProcAddress(dxgi, "EDPE_TeardownBridgeForTest"));
-        s.pollDredForTest = reinterpret_cast<void(WINAPI*)()>(GetProcAddress(dxgi, "EDPE_PollDredForTest"));
-        if (!s.initBridgeForTest || !s.teardownBridgeForTest || !s.pollDredForTest) {
-            if (!s.initBridgeForTest) std::fwprintf(stderr, L"EDPE_InitBridgeForTest missing\n");
-            if (!s.teardownBridgeForTest) std::fwprintf(stderr, L"EDPE_TeardownBridgeForTest missing\n");
-            if (!s.pollDredForTest) std::fwprintf(stderr, L"EDPE_PollDredForTest missing\n");
-            std::fwprintf(stderr, L"--bridge needs a test-module build (EDPE_TEST_EXPORTS)\n");
+        wchar_t dxgiDllPath[MAX_PATH]{};
+        if (GetModuleFileNameW(dxgi, dxgiDllPath, MAX_PATH) == 0) {
+            std::fwprintf(stderr, L"--bridge: cannot resolve dxgi.dll path for the DRED probe\n");
             return 8;
         }
-        if (s.initBridgeForTest(s.device) == FALSE) {
-            std::fwprintf(stderr, L"--bridge: EDPE_InitBridgeForTest returned FALSE (device creation failed; see edpe.log)\n");
+        HANDLE hf = CreateFileW(dxgiDllPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) {
+            std::fwprintf(stderr, L"--bridge: cannot open dxgi.dll for the DRED probe (%ls)\n", dxgiDllPath);
             return 8;
         }
-        bridgeOn = true;
+        const DWORD sz = GetFileSize(hf, nullptr);
+        std::vector<char> buf((size_t)sz);
+        DWORD got = 0;
+        const BOOL ok = ReadFile(hf, buf.data(), sz, &got, nullptr);
+        CloseHandle(hf);
+        if (!ok || got != sz) {
+            std::fwprintf(stderr, L"--bridge: cannot read dxgi.dll for the DRED probe (%ls)\n", dxgiDllPath);
+            return 8;
+        }
+        // 'EDPE DRED:' appears only in the injected hook's log strings, stored as UTF-16
+        // (wchar_t literals); its absence means the tree was not run through apply_dred_hook.py
+        // (or LTCG pruned it - the apply script guards that with PUBLIC EDPE_TEST_EXPORTS).
+        // Match the UTF-16LE bytes, not narrow ASCII: a narrow needle never matches wide text.
+        static constexpr wchar_t kMarker[] = L"EDPE DRED:";
+        const char* needle = reinterpret_cast<const char*>(kMarker);
+        const size_t needleLen = (sizeof(kMarker) - sizeof(wchar_t));  // bytes, no terminator
+        dredInjected = std::string_view(buf.data(), got).find(needle, 0, needleLen) != std::string_view::npos;
+        if (!dredInjected) {
+            std::fwprintf(stderr, L"--bridge: dxgi.dll carries no DRED code - run apply_dred_hook.py on the tree first (exit 8)\n");
+            return 8;
+        }
     }
-    const bool bridgeExports = s.initBridgeForTest != nullptr;  // all three resolved together or exited 8
     // Vtable indices are the documented ID3D11DeviceContext layout (Draw=12, Map=14, Unmap=15,
     // PSSetSamplers=10, OMSetRenderTargets=33); stable across Windows versions.
     void** vt = *reinterpret_cast<void***>(s.ctx);
@@ -1411,20 +1424,19 @@ int wmain(int argc, wchar_t** argv) {
 
     const std::string hbVersion = narrow(exeVersion());  // hookbench build that produced this line
     for (Phase p : parsePhases(o.phases)) {
-        s.pollDred = bridgeOn;  // poll only in the measured loop (runPhase); warmups run with it off
         const PhaseResult r = runPhase(s, p, o, cursor);
         char line[2048];
         const int len = std::snprintf(line, sizeof(line),
             "{\"label\":\"%s\",\"hookbench_version\":\"%s\",\"preset\":\"%s\",\"mix\":\"%s\",\"replay\":%zu,\"mainFrames\":%zu,\"proxy\":%s,\"jitter\":%d,\"drawHooks\":%s,\"sceneDepth\":%s,\"sceneMrt\":%s,\"phase\":\"%s\",\"frames\":%d,"
             "\"draws\":%d,\"maps\":%d,\"samplers\":%d,\"rts\":%d,"
             "\"submit_ms\":{\"median\":%.4f,\"mean\":%.4f,\"p10\":%.4f,\"p90\":%.4f,\"min\":%.4f},"
-            "\"present_ms_median\":%.4f,\"per_call_ns\":%.2f,\"fgPresent\":%s,\"bridgeExports\":%d,\"bridgeInit\":%d,"
+            "\"present_ms_median\":%.4f,\"per_call_ns\":%.2f,\"fgPresent\":%s,\"dredInjected\":%d,"
             "\"owners\":{\"draw\":\"%s\",\"map\":\"%s\",\"unmap\":\"%s\",\"sampler\":\"%s\",\"rt\":\"%s\"},"
             "\"dxgi\":\"%s\"}",
             narrow(o.label).c_str(), hbVersion.c_str(), narrow(o.preset).c_str(), narrow(o.mix).c_str(), s.replay.size(), s.mainFrames, proxy ? "true" : "false", o.jitter ? 1 : 0, drawHooksOn ? "true" : "false", sceneDepthSet ? "true" : "false", o.sceneMrt ? "true" : "false", phaseName(p), o.frames,
             r.counts.draws, r.counts.maps, r.counts.samplers, r.counts.rts,
             r.submitMs.median, r.submitMs.mean, r.submitMs.p10, r.submitMs.p90, r.submitMs.min,
-            r.presentMs.median, perCallNs(p, r), s.testFgPresent ? "true" : "false", bridgeExports ? 1 : 0, bridgeOn ? 1 : 0,
+            r.presentMs.median, perCallNs(p, r), s.testFgPresent ? "true" : "false", dredInjected ? 1 : 0,
             // NOTE: "fgPresent" reports whether EDPE_TestFgPresent is EXPORTED by the loaded dxgi.dll
             // (s.testFgPresent != nullptr), not that FG actually armed and presented a frame. On a build
             // without the export it is false; with the export but a failed FG init it would still read
@@ -1525,13 +1537,11 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("SELFTEST %s: mainFrames=%zu/%d parseFail=%zu recon=%zu logScans=2\n",
             pass ? "PASS" : "FAIL", s.mainFrames, o.frames, parseFail, recon);
         std::fflush(stdout);
-        // --bridge: teardown before the self-test exit too - a live bridge must never leak,
-        // even on the gate path (DRED unregister happens at process kill; explicit is cleaner).
-        if (bridgeOn) { s.teardownBridgeForTest(); bridgeOn = false; }
+        // --bridge: nothing to tear down here - an injected dxgi.dll unregisters DRED in its own
+        // bridge shutdown; the self-test exit path is otherwise process-kill.
         TerminateProcess(GetCurrentProcess(), pass ? 0 : 9);
     }
     timeEndPeriod(1);
-    if (bridgeOn) { s.teardownBridgeForTest(); bridgeOn = false; }  // --bridge: poll-once + shutdown, before TerminateProcess
     // Exit without tearing down D3D: some EDPE builds do work at device release that is not part
     // of what is measured here.
     std::fflush(stdout);

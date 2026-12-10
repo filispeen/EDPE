@@ -53,10 +53,10 @@ param(
     # Force hookbench --draw-hooks 1 even without -Tier2 (reactive-on runs at Backend=2/3 need
     # the draw hooks so EDPE observes scene color/depth and reconstruction runs).
     [switch]$DrawHooks,
-    # --bridge 1: EDPE's DRED proof path. Writes [Test] Dred=1 to the run-dir ini and passes
-    # --bridge 1 to hookbench (needs a test-module build exporting EDPE_InitBridgeForTest;
-    # non-test-module builds exit 8 named - loud, never silent). Stages edpe_debug.dll
-    # explicitly when the build has it (copy-if-exists, not wildcard-reliant).
+    # --bridge 1: EDPE's DRED proof against a hookbench-DRED-injected dxgi.dll. Build the
+    # proxy first with tools\hookbench\apply_dred_hook.py <tree> (injects the DRED hook;
+    # non-injected builds exit 8 named - loud, never silent). Writes [Test] Dred=1 to the
+    # run-dir ini (the injected hook reads it; absent section = DRED off).
     [switch]$Bridge,
     # hookbench --scene-draws F: share of render-target blocks bound with the scene depth buffer.
     # Default 1.0 in hookbench; pass <1 to exercise the non-scene-RT path.
@@ -301,17 +301,6 @@ function New-RunDir([string]$name, [string]$build, [int]$draw, [int]$unmap, [str
         $src = Resolve-BuildDll $build
         if (-not $src) { throw "build '$build': no dxgi.dll under builds\$build or -BuildDir" }
         Copy-Item (Join-Path $src '*.dll') $dir -Force
-        # --bridge: explicit edpe_debug.dll copy-if-exists (the *.dll wildcard above happens to
-        # carry it on test-module builds; make the dependency explicit, loud when absent).
-        if ($Bridge) {
-            if (Test-Path (Join-Path $dir 'edpe_debug.dll')) {
-                Write-Host "bridge: edpe_debug.dll staged"
-            } else {
-                # bridgeInit=1 here means the export resolved from dxgi.dll's own imports; a build
-                # without edpe_debug.dll cannot run the DRED proof at all.
-                Write-Host "NOTE: bridge run dir has no edpe_debug.dll (build output lacks it; DRED proof cannot run without it)"
-            }
-        }
         # Bridge-mode gate AFTER staging: name the DRED path per run dir - factory when agility
         # staged, system otherwise. Factory coverage is never silently lost (card step 3 / Q4).
         if ($Bridge) {
@@ -473,16 +462,19 @@ foreach ($c in $configs) {
 }
 
 if ($Bridge) {
-    # Loud precheck (never silent): the bridge exports arrive only with the test-module stream.
-    # Probe all three per build; a miss fails SelfTest (a -Bridge self-test on a non-test-module
-    # build must not print PASS) and names every missing export. Without -SelfTest the hard gate
-    # stays hookbench's exit 8 at launch, naming each export there.
+    # Loud precheck (never silent): the DRED code must be INJECTED into each build's dxgi.dll
+    # (tools\hookbench\apply_dred_hook.py on the tree before cmake --build). String-probe the
+    # binary for the 'EDPE DRED:' log marker (UTF-16LE bytes). A miss names the build and fails
+    # SelfTest; without -SelfTest hookbench's --bridge exit 8 stays the hard gate at launch.
     foreach ($c in $configs) {
         if (-not $c.Build) { continue }  # system config never bridges
-        $miss = @('EDPE_InitBridgeForTest', 'EDPE_TeardownBridgeForTest', 'EDPE_PollDredForTest') | Where-Object { -not (Test-BuildExport $c.Build $_) }
-        if ($miss.Count -gt 0) {
-            Write-Host "NOTE: bridge: build '$($c.Build)' lacks $($miss -join ', ') - --bridge exits 8 at launch (test-module build required)"
-            if ($SelfTest) { throw "bridge self-test: build '$($c.Build)' lacks $($miss -join ', ') (test-module build required)" }
+        $dll = Join-Path (Resolve-BuildDll $c.Build) 'dxgi.dll'
+        $bytes = [IO.File]::ReadAllBytes($dll)
+        $hay = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+        $needle = [Text.Encoding]::GetEncoding(28591).GetString([Text.Encoding]::Unicode.GetBytes('EDPE DRED:'))
+        if ($hay.IndexOf($needle, [StringComparison]::Ordinal) -lt 0) {
+            Write-Host "NOTE: bridge: build '$($c.Build)' dxgi.dll carries no DRED code - run tools\hookbench\apply_dred_hook.py on its tree and rebuild (--bridge exits 8 at launch)"
+            if ($SelfTest) { throw "bridge self-test: build '$($c.Build)' dxgi.dll is not DRED-injected (apply_dred_hook.py + rebuild)" }
         }
     }
 }
@@ -656,8 +648,8 @@ if ($Capture) {
                             # when armed or never requested. fg_skip alone must not read as 'no gap'.
                             fg_skip = if ($fgSkip) { $fgSkip } elseif ($fgPresent -lt $(if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent })) { 'EDPE_TestFgPresent missing - baseline present path captured' } else { '' }
                             # --bridge under -Capture: the capture child is killed via Stop-Process, so
-                            # bridge teardown AND the final poll-once flush never run - named degradation.
-                            bridge_note = if ($Bridge) { 'bridge child killed by Stop-Process - teardown export and final poll flush not run' } else { '' }
+                            # the injected bridge's own shutdown (DRED unregister) never runs - named.
+                            bridge_note = if ($Bridge) { 'bridge child killed by Stop-Process - injected bridge shutdown/unregister not run' } else { '' }
                         }
                         $statusObj | ConvertTo-Json | Set-Content (Join-Path $capDir "capture-status-r$r-j$j.json") -Encoding utf8
                         Write-Host "$($status.ToUpper()) $($c.Name) r${r} jitter ${j}: $frames frames, $([int]$elapsed)ms"
@@ -747,11 +739,12 @@ if ($SelfTest) {
     if (-not $stPass) { Write-Host "SELFTEST FAIL: at least one capture did not pass" -ForegroundColor Red; exit 1 }
     if (-not $stFgArmed) { Write-Host "SELFTEST: FG never armed (build lacks EDPE_TestFgPresent) - baseline present path validated only" -ForegroundColor Yellow }
     if ($Bridge) {
-        # Bridge proof self-validation: the sweep must actually have brought the bridge up.
-        # bridgeInit=0 on every record means the export never inited - the proof did not run.
-        $bi = @(Get-Content $results -ErrorAction SilentlyContinue | ForEach-Object { try { ($_ | ConvertFrom-Json).bridgeInit } catch { $null } } | Where-Object { $_ -ne $null })
-        if ($bi.Count -eq 0) { Write-Host "SELFTEST FAIL: -Bridge but no bridgeInit in results.jsonl" -ForegroundColor Red; exit 1 }
-        if (($bi | Measure-Object -Maximum).Maximum -lt 1) { Write-Host "SELFTEST FAIL: -Bridge but bridgeInit=0 on every record (bridge never inited)" -ForegroundColor Red; exit 1 }
+        # Bridge proof self-validation: every record must confirm the injected DRED build ran.
+        # dredInjected=0 cannot happen at launch (exit 8), so a missing field means an old
+        # hookbench exe against new run.ps1 - name it, do not pass silently.
+        $bi = @(Get-Content $results -ErrorAction SilentlyContinue | ForEach-Object { try { ($_ | ConvertFrom-Json).dredInjected } catch { $null } } | Where-Object { $_ -ne $null })
+        if ($bi.Count -eq 0) { Write-Host "SELFTEST FAIL: -Bridge but no dredInjected in results.jsonl (old hookbench exe?)" -ForegroundColor Red; exit 1 }
+        if (($bi | Measure-Object -Minimum).Minimum -lt 1) { Write-Host "SELFTEST FAIL: -Bridge but dredInjected=0 on some record" -ForegroundColor Red; exit 1 }
     }
     Write-Host "SELFTEST PASS" -ForegroundColor Green
     exit 0
