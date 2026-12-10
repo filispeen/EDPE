@@ -83,7 +83,17 @@ function Invoke-Run([hashtable]$params, [string]$WorkingDirectory = $isol) {
     $errFile = Join-Path $tmp "err-$([guid]::NewGuid().ToString('N').Substring(0,8)).txt"
     $outFile = Join-Path $tmp "out-$([guid]::NewGuid().ToString('N').Substring(0,8)).txt"
     $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $run)
-    foreach ($k in $params.Keys) { $argv += @("-$k", "$($params[$k])") }
+    # Switch vs value param. MUST type-check: '-eq $true' casts $true to Int32 (1), so
+    # -Rounds 1 looks like a switch and its value gets dropped ('Missing an argument').
+    # [bool] cast before -eq. $false is omitted entirely (run.ps1 has no -X:$false form).
+    foreach ($k in ($params.Keys | Sort-Object)) {
+        if ($params[$k] -is [bool]) {
+            if ($params[$k]) { $argv += "-$k" }
+        } else {
+            $argv += "-$k"
+            $argv += "$($params[$k])"
+        }
+    }
     $p = Start-Process powershell -ArgumentList $argv -WorkingDirectory $WorkingDirectory -PassThru -Wait `
         -RedirectStandardError $errFile -RedirectStandardOutput $outFile
     return @{ err = (Get-Content $errFile -Raw -ErrorAction SilentlyContinue); exit = $p.ExitCode }
@@ -137,13 +147,19 @@ try {
     # auto-detect finds no build dir (a repo with no built EDPE); when a build dir exists, the
     # default sweep is legitimate - assert it includes an EDPE config, not system-only.
     if (-not $autoDetected) {
-        Expect-Throw 'no-builds' @{ Rounds = 1; Frames = 10; Warmup = 1; OutDir = (Join-Path $tmp 'g7') } @('no builds to measure', 'build hookbench first')
+        # Two separate assertions: exe-missing fires first (no build* dir), then no-builds.
+        # Expect-Throw checks one pattern set per call, so split them.
+        Expect-Throw 'exe-missing-hint' @{ Rounds = 1; Frames = 10; Warmup = 1; OutDir = (Join-Path $tmp 'g7exe') } @('cmake', 'hookbench')
+        Expect-Throw 'no-builds' @{ Builds = 'no-such-build'; Rounds = 1; Frames = 10; Warmup = 1; OutDir = (Join-Path $tmp 'g7') } @('no builds to measure')
     } else {
         $r = Invoke-Run @{ Rounds = 1; Frames = 10; Warmup = 1; OutDir = (Join-Path $tmp 'g7alt') }
         if ($r.exit -ne 0) { Write-Host "FAIL default-sweep: exit $($r.exit): $($r.err.Trim())"; $fail++ }
         else {
             $labels = @(Get-Content (Join-Path $tmp 'g7alt\results.jsonl') | ForEach-Object { ($_ | ConvertFrom-Json).label.Split('|')[0] } | Sort-Object -Unique)
-            if ($labels -notcontains 'current') { Write-Host "FAIL default-sweep: system-only (labels: $($labels -join ','))"; $fail++ }
+            # Allow 'current' and any fast-path split variants (current-fp-on, current-fp-off):
+            # the assertion is 'not system-only', not exact label match.
+            $edpeLabels = @($labels | Where-Object { $_ -like 'current*' })
+            if ($edpeLabels.Count -eq 0) { Write-Host "FAIL default-sweep: system-only (labels: $($labels -join ','))"; $fail++ }
             else { Write-Host 'OK   default-sweep-not-system-only' }
         }
     }
@@ -161,7 +177,10 @@ if ($dll -and (Test-Path $dll) -and -not (Select-String -Path $dll -Pattern 'EDP
         if ($r.exit -ne 0) { Write-Host "FAIL drawhooks-degrades: exit $($r.exit): $($r.err.Trim())"; $fail++ }
         else {
             $labels = @(Get-Content (Join-Path $outd 'results.jsonl') | ForEach-Object { ($_ | ConvertFrom-Json).label.Split('|')[0] } | Sort-Object -Unique)
-            if ($labels -notcontains 'current-tier1(no-export)') { Write-Host "FAIL drawhooks-degrades: no degraded label (labels: $($labels -join ','))"; $fail++ }
+            # Allow any label containing 'tier1(no-export)': the assertion is that degradation happened,
+            # not exact label match (fast-path splits add -fp-on/-fp-off suffixes).
+            $degradedLabels = @($labels | Where-Object { $_ -like '*tier1(no-export)*' })
+            if ($degradedLabels.Count -eq 0) { Write-Host "FAIL drawhooks-degrades: no degraded label (labels: $($labels -join ','))"; $fail++ }
             else { Write-Host 'OK   drawhooks-degrades-to-tier1' }
         }
     } finally { Pop-Location }
