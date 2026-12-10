@@ -1,16 +1,15 @@
-<#
-One bisect step: build dxgi.dll (Release) at a commit in a bisect worktree and run hookbench
-(map, rt and mixed phases, jitter off) against it. Prints the EDPE overhead per Map/Unmap pair
-and per OMSetRenderTargets against the system DLLs.
-
-In-tree CMake layout: builds happen in <repo>\build-bisect (one configure per commit, cached),
-and run.ps1 resolves the build by -BuildDir instead of a per-sha archive.
-
-usage: .\tools\hookbench\bisect-step.ps1 -Commit <sha> [-Worktree <path>] [-Rounds 2]
-
-The default worktree is .\hookbench-bisect (next to the repository, gitignored scratch), a
-detached checkout created on first use. Pass -Worktree to bisect in an existing checkout
-(your current repository works: -Commit HEAD reuses the tree you are in).
+# One bisect step: build dxgi.dll (Release) at a commit in a bisect worktree and run hookbench
+# (map, rt and mixed phases, jitter off) against it. Prints the EDPE overhead per Map/Unmap pair
+# and per OMSetRenderTargets against the system DLLs.
+#
+# In-tree CMake layout: builds happen in <repo>\build-bisect (one configure per commit, cached),
+# and run.ps1 resolves the build by -BuildDir instead of a per-sha archive.
+#
+# usage: .\tools\hookbench\bisect-step.ps1 -Commit <sha> [-Worktree <path>] [-Rounds 2]
+#
+# The default worktree is .\hookbench-bisect (next to the repository, gitignored scratch), a
+# detached checkout created on first use. Pass -Worktree to bisect in an existing checkout
+# (your current repository works: -Commit HEAD reuses the tree you are in).
 #>
 param(
     [Parameter(Mandatory)][string]$Commit,
@@ -56,7 +55,11 @@ if ((Get-Content $stamp -ErrorAction SilentlyContinue).Trim() -ne $sha) {
     }
     if (-not (Test-Path (Join-Path $build 'CMakeCache.txt'))) {
         if (-not $Generator) { $Generator = 'Visual Studio 17 2022' }
-        Invoke-BuildCmd "cmake -S `"$Worktree`" -B `"$build`" -G `"$Generator`" -A x64" | Out-Null
+        # -A x64 selects the 64-bit toolset, but only for Visual Studio generators. Ninja and
+        # NMake use the architecture already in the environment (vcvars64); passing -A to them
+        # is an unrecognized option and fails the configure.
+        $archFlag = if ($Generator -like 'Visual Studio*') { '-A x64' } else { '' }
+        Invoke-BuildCmd "cmake -S `"$Worktree`" -B `"$build`" -G `"$Generator`" $archFlag" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
     } elseif ($Generator) {
         # Existing cache with a different generator: re-configure would clash; honor the cache.
@@ -83,9 +86,19 @@ function Get-Med($cfg, $phase) {
     if ($v.Count -eq 0) { throw "Get-Med: no '$phase' records for config '$cfg' in results.jsonl - refusing to report 0" }
     return $v[[int][math]::Floor(($v.Count - 1) / 2)]
 }
+function Get-CallCount($cfg, $phase) {
+    # The call count is the record's own field for that phase (maps for map, rts for rt), read
+    # from the same results.jsonl that produced the median. Hardcoded 1900/120 were ~8% off the
+    # preset-day counts (1879 maps, 111 RTs), so rtNs/mapNs were wrong by the same factor.
+    $rec = @($lines | Where-Object { $_.label.Split('|')[0] -eq $cfg -and $_.phase -eq $phase } | Select-Object -First 1)
+    if ($rec.Count -eq 0) { throw "Get-CallCount: no '$phase' record for config '$cfg'" }
+    $n = if ($phase -eq 'map') { $rec[0].maps } elseif ($phase -eq 'rt') { $rec[0].rts } else { throw "Get-CallCount: no per-call count for phase '$phase'" }
+    if (-not $n -or $n -le 0) { throw "Get-CallCount: '$phase' count is zero for config '$cfg'" }
+    return [int]$n
+}
 $cfg = 'current'  # run.ps1 stages -BuildDir as the config named 'current'; the sha labels the row, not the config
-$mapNs = ((Get-Med $cfg 'map') - (Get-Med 'system' 'map')) * 1e6 / 1900
-$rtNs = ((Get-Med $cfg 'rt') - (Get-Med 'system' 'rt')) * 1e6 / 120
+$mapNs = ((Get-Med $cfg 'map') - (Get-Med 'system' 'map')) * 1e6 / (Get-CallCount $cfg 'map')
+$rtNs = ((Get-Med $cfg 'rt') - (Get-Med 'system' 'rt')) * 1e6 / (Get-CallCount $cfg 'rt')
 $mixMs = (Get-Med $cfg 'mixed') - (Get-Med 'system' 'mixed')
 $subject = (git -C $Worktree log -1 --format=%s $sha).Trim()
 $row = '{0}  map {1,6:N1} ns  rt {2,6:N1} ns  mixed {3,6:N3} ms  {4}' -f $sha, $mapNs, $rtNs, $mixMs, $subject

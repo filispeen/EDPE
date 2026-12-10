@@ -67,7 +67,10 @@ def main(path):
         if config == sys_cfg:
             continue
         for j in (0, 1):
-            if (config, j, "mixed") not in med and (config, j, "draw") not in med:
+            # Print the config row if ANY phase has data, not just mixed/draw. A sweep run with
+            # -Phases map or -Phases rt produces only single-phase rows; the old gate dropped
+            # them entirely, so a map-only or rt-only run printed nothing for its configs.
+            if not any((config, j, p) in med for p in PHASES):
                 continue
             cells = []
             for p in PHASES:

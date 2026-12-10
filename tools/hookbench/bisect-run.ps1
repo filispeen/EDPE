@@ -10,6 +10,10 @@ try {
     exit 125
 }
 Write-Host $row
-if ($row -notmatch "$Metric\s+([\d.,]+) ns") { exit 125 }
+# Match the metric value in its own unit: map/rt report ns, mixed reports ms. The old pattern
+# required 'ns' for every metric and missed negative overheads (faster-than-system) and the ms
+# unit for -Metric mixed. The unit is captured but not compared: the threshold is in the row's
+# own unit (ns for map/rt, ms for mixed), as documented in bisect-step.ps1's output format.
+if ($row -notmatch "$Metric\s+(-?[\d.,]+)\s*(?:ns|ms)") { exit 125 }
 $value = [double]($Matches[1] -replace ',', '')
 if ($value -gt $Threshold) { exit 1 } else { exit 0 }
