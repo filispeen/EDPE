@@ -84,10 +84,11 @@ def analyse(csv_path, events_path, process):
         return
 
     # t0 anchor: CPUStartQPCTime (presentmon) if present, else index-based seconds from FrameTime.
-    has_qpc = f(rows[0].get("CPUStartQPCTime")) is not None
+    t0 = f(rows[0].get("CPUStartQPCTime"))
+    has_qpc = t0 is not None  # keep t0 for the bounds path; don't shadow it with a boolean
     if has_qpc:
-        t0 = f(rows[0]["CPUStartQPCTime"])
-        ts = lambda r: (f(r["CPUStartQPCTime"]) - t0) / 1000.0
+        # is not None so a legitimate 0.0 QPC anchor is kept (the old `if f(...)` dropped it).
+        ts = lambda r: ((v := f(r["CPUStartQPCTime"])) is not None and (v - t0) / 1000.0) or 0.0
     else:
         acc = 0.0
         ts_map = {}
@@ -101,8 +102,10 @@ def analyse(csv_path, events_path, process):
     bounds = []  # (start_seconds, label)
     if phases:
         for qpc, label in phases:
+            if qpc is None:  # a malformed phase_start row must not poison the bounds list
+                continue
             bounds.append(((qpc - t0) / 1000.0, label))
-    else:
+    if not bounds:
         bounds = [(0.0, "whole")]
 
     # Per-phase present-mode + unshown.
@@ -125,7 +128,9 @@ def analyse(csv_path, events_path, process):
         for r in brows:
             m = r.get("PresentMode", "?") or "?"
             modes[m] = modes.get(m, 0) + 1
-        fts = sorted(f(r["FrameTime"]) for r in brows if f(r.get("FrameTime")))
+        # is not None so a legitimate 0.0 frame time is kept in the distribution (the old truthy
+        # filter dropped it and shifted every median/p99).
+        fts = sorted(v for r in brows if (v := f(r.get("FrameTime"))) is not None)
         med = fts[len(fts) // 2] if fts else 0.0
         p99 = fts[min(len(fts) - 1, int(len(fts) * 0.99))] if fts else 0.0
         top = sorted(modes.items(), key=lambda kv: -kv[1])

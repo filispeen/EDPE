@@ -26,7 +26,7 @@ $ErrorActionPreference = 'Continue'
 $here = $PSScriptRoot
 $root = (Resolve-Path (Join-Path $here '..\..')).Path
 $run = Join-Path $here 'run.ps1'
-$tmp = Join-Path $env:TEMP 'opencode\hb-gates'
+$tmp = Join-Path $env:TEMP 'edpe-hookbench\hb-gates'
 New-Item -ItemType Directory -Force $tmp | Out-Null
 
 if ($BuildDir -and -not [System.IO.Path]::IsPathRooted($BuildDir)) { $BuildDir = Join-Path $root $BuildDir }

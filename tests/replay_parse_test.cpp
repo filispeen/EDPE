@@ -1,7 +1,7 @@
 // White-box tests for replay::parseRecords (tools/hookbench/replay_parse.h). Builds fixtures in
 // memory and asserts the exact record vector and return value. No GPU, no files. Exits non-zero
-// on the first failure; prints one line per case. Built by CMake target replay_parse_test
-// (-DEDPE_BUILD_PROBES=ON).
+// on the first failure; prints one line per case. Built unconditionally by CMake target
+// replay_parse_test (no EDPE_BUILD_PROBES gate - it needs no GPU or EDPE exports).
 #include "replay_parse.h"
 
 #include <cstdio>

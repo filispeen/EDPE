@@ -296,7 +296,15 @@ function New-RunDir([string]$name, [string]$build, [int]$draw, [int]$unmap, [str
         Copy-Item (Join-Path $src '*.dll') $dir -Force
         if ($needFfx) {
             Copy-Item (Join-Path $FfxDir 'amd_fidelityfx_*.dll') $dir -Force
-            Copy-Item (Join-Path $FfxDir 'D3D12') $dir -Recurse -Force
+            # Guard the D3D12 folder copy: FfxDir may not carry it (a tier-1-only FFX fetch), and
+            # Copy-Item -Recurse nests D3D12\D3D12 on reruns when the destination already exists.
+            # Remove the destination first, then copy only when the source is present.
+            $d3d12Src = Join-Path $FfxDir 'D3D12'
+            if (Test-Path $d3d12Src) {
+                $d3d12Dst = Join-Path $dir 'D3D12'
+                if (Test-Path $d3d12Dst) { Remove-Item -Recurse -Force $d3d12Dst }
+                Copy-Item $d3d12Src $d3d12Dst -Recurse -Force
+            }
         }
         # NOTE: plain DrawHook= has no reader in any EDPE ref (audited 2026-12) and $dh was
         # never interpolated into the ini below - dead fallback, removed. Tier-2 requests on a
@@ -393,8 +401,8 @@ foreach ($c in $configs) {
 # EDPE_BeginDrawHooksForTest in the build's dxgi.dll. Master builds do not export it yet
 # (arrives with the FG-teardown work), so instead of aborting the sweep we DEGRADE each
 # export-less config to tier-1: draw hooks and scene-mrt are stripped from its launch, the
-# config is renamed '-tier1(no-export)', and every record it writes carries tier2:false +
-# skip_reason. Degrading must stay LOUD in the artifacts - a silent downgrade would compare
+# config is renamed '-tier1(no-export)', and every record it writes carries that name. Degrading
+# must stay LOUD in the artifacts - a silent downgrade would compare tier-1 numbers against tier-2
 # tier-1 numbers against tier-2 labels. The grep was cross-checked against dumpbin export
 # tables over every archived dxgi.dll: no ordinal-only misses, no false positives.
 # -SimpleMatch: a regex '.' would match any byte and could pass a corrupted name.
@@ -471,7 +479,7 @@ if ($Capture) {
                     if ($Replay) { $extra += @('--replay', $Replay) }
                     # Tier-2 flags only for configs whose build exports the test hooks; a degraded
                     # config (SkipReason set) runs tier-1 only - the flags are stripped, its name
-                    # says '-tier1(no-export)', and every record carries tier2:false + skip_reason.
+                    # says '-tier1(no-export)', and every record carries that name.
                     $cTier2 = ($Tier2 -or $DrawHooks) -and (-not $c.SkipReason)
                     if ($cTier2) { $extra += @('--draw-hooks', '1') }
                     if ($cTier2 -and $SceneDraws -ge 0) { $extra += @('--scene-draws', "$SceneDraws") }
@@ -644,7 +652,7 @@ if ($Capture) {
                     if ($Replay) { $extra += @('--replay', $Replay) }
                     # Tier-2 flags only for configs whose build exports the test hooks; a degraded
                     # config (SkipReason set) runs tier-1 only - the flags are stripped, its name
-                    # says '-tier1(no-export)', and every record carries tier2:false + skip_reason.
+                    # says '-tier1(no-export)', and every record carries that name.
                     $cTier2 = ($Tier2 -or $DrawHooks) -and (-not $c.SkipReason)
                     if ($cTier2) { $extra += @('--draw-hooks', '1') }
                     if ($cTier2 -and $SceneDraws -ge 0) { $extra += @('--scene-draws', "$SceneDraws") }

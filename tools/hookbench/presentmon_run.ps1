@@ -59,7 +59,10 @@ function Stop-PresentMon {
     # session (--stop_existing_session only applies at startup and would leak it here). Kill by OUR session name
     # on the command line, never by image name: a parallel user's capture must survive our teardown.
     if ($pm) { try { if (-not $pm.HasExited) { Stop-Process -Id $pm.Id -Force } } catch {} }
-    Get-CimInstance Win32_Process -Filter "Name='PresentMon-x64.exe'" -ErrorAction SilentlyContinue |
+    # Filter by the actual binary's leaf name, not a hardcoded 'PresentMon-x64.exe': -PresentMon
+    # can point at a renamed or ARM64 build, and the hardcoded name would miss those processes.
+    $pmLeaf = Split-Path $PresentMon -Leaf
+    Get-CimInstance Win32_Process -Filter "Name='$pmLeaf'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -like "*$SessionName*" } | ForEach-Object {
             try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
         }
@@ -91,7 +94,7 @@ try {
     $deadline = (Get-Date).AddSeconds($DurationSeconds + 5)
     while ((Get-Date) -lt $deadline -and -not $pm.HasExited) { Start-Sleep -Milliseconds 200 }
     if (-not $pm.HasExited) {
-        Get-CimInstance Win32_Process -Filter "Name='PresentMon-x64.exe'" -ErrorAction SilentlyContinue |
+        Get-CimInstance Win32_Process -Filter "Name='$pmLeaf'" -ErrorAction SilentlyContinue |
             Where-Object { $_.CommandLine -like "*$SessionName*" } | ForEach-Object {
                 try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
             }

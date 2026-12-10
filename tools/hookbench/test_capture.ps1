@@ -36,7 +36,7 @@ if (-not $hookbench) {
     $cands = @($cands | Sort-Object LastWriteTime -Descending)
     if ($cands.Count) { $hookbench = $cands[0].FullName }
 }
-$tmp = Join-Path $env:TEMP 'opencode'
+$tmp = Join-Path $env:TEMP 'edpe-hookbench'
 New-Item -ItemType Directory -Force $tmp | Out-Null
 
 function LeakedSessions { (logman query -ets 2>&1) | Select-String 'edpe-' }

@@ -7,7 +7,7 @@ in test_replay_parse.cpp; here we only assert what the process exposes.
 usage: python -I tests/test_hookbench.py [path\\to\\hookbench.exe]
 
 Runs headless except the two cases that need a D3D11 device (accept-valid, schema); those SKIP
-with a clear reason when no adapter is available. Fixtures go to %TEMP%\\opencode.
+with a clear reason when no adapter is available. Fixtures go to %TEMP%/edpe-hookbench.
 """
 import json
 import os
@@ -32,7 +32,7 @@ REQUIRED_KEYS = [
 
 
 def fixture(name, data):
-    d = Path(tempfile.gettempdir()) / "opencode"
+    d = Path(tempfile.gettempdir()) / "edpe-hookbench"
     d.mkdir(parents=True, exist_ok=True)
     p = d / name
     p.write_bytes(data)
@@ -117,7 +117,7 @@ class TestHookbench(unittest.TestCase):
         self.assertEqual(r.returncode, 6)
 
     def test_replay_missing_file_exit6(self):
-        r = run(self.exe, ["--replay", str(Path(tempfile.gettempdir()) / "opencode" / "hb_does_not_exist.bin"),
+        r = run(self.exe, ["--replay", str(Path(tempfile.gettempdir()) / "edpe-hookbench" / "hb_does_not_exist.bin"),
                            "--frames", "4", "--warmup", "1", "--phases", "map"])
         self.assertEqual(r.returncode, 6)
 

@@ -34,6 +34,7 @@
 #include <cstring>
 #include <cwchar>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "replay_parse.h"
@@ -269,7 +270,13 @@ std::wstring moduleNameOf(const void* address) {
 
 std::string narrow(const std::wstring& w) {
     std::string s;
-    for (wchar_t c : w) s.push_back(c < 128 ? static_cast<char>(c) : '?');
+    // JSON strings must escape backslash and double-quote. A label or path with a quote would
+    // otherwise emit invalid JSON (the truncation sanitizer below only fixes backslashes).
+    for (wchar_t c : w) {
+        if (c == L'"') s += "\\\"";
+        else if (c == L'\\') s += "\\\\";
+        else s.push_back(c < 128 ? static_cast<char>(c) : '?');
+    }
     return s;
 }
 
@@ -1267,8 +1274,11 @@ int wmain(int argc, wchar_t** argv) {
     // SYSTEM32 cleanly (0.86 ms native) and that number has already polluted one A/B block
     // (predictions.md discriminator 3 process notes). --require-edpe makes it fatal.
     if (o.requireEdpe && !proxy) {
-        std::fwprintf(stderr, L"EDPE not loaded: dxgi=%s (run-dir dxgi.dll missing or not the EDPE proxy)\n",
-                     dxgiPath[0] ? L"loaded from unexpected path" : L"no dxgi.dll resolved");
+        // %ls for the wide dxgiPath: %s with a wchar_t* prints the pointer as a narrow string
+        // (or aborts under some CRT configs). Print the actual path so the failure names what
+        // was loaded, not just 'unexpected'.
+        std::fwprintf(stderr, L"EDPE not loaded: dxgi=%ls (run-dir dxgi.dll missing or not the EDPE proxy)\n",
+                     dxgiPath[0] ? dxgiPath : L"no dxgi.dll resolved");
         return 6;
     }
     // Second gate condition: the loaded proxy must sit next to this exe (GetModuleFileNameW, not
@@ -1383,6 +1393,11 @@ int wmain(int argc, wchar_t** argv) {
             if (out) std::fclose(out);
             return 11;
         }
+        // narrow() already escaped backslashes (\\) and quotes (\") for valid JSON. The
+        // sanitizer rewrites each backslash byte to '/' so the jsonl paths are forward-slash
+        // (valid JSON on all platforms). It runs after narrow(), so it turns each \\ into //,
+        // which is still a valid path separator in JSON. Do not collapse the doubles: that would
+        // undo narrow()'s escaping and emit a bare backslash into the JSON string.
         for (char* q = line; *q; ++q) if (*q == '\\') *q = '/';
         std::printf("%s\n", line);
         if (out) std::fprintf(out, "%s\n", line);
@@ -1431,8 +1446,12 @@ int wmain(int argc, wchar_t** argv) {
                     if (ReadFile(hf, buf.data(), sz, &got, nullptr)) {
                         for (size_t i = 0; i + 9 <= got; ++i)
                             if (std::memcmp(buf.data() + i, "PARSEFAIL", 9) == 0) ++pf;
-                        for (size_t i = 0; i + 27 <= got; ++i)
-                            if (std::memcmp(buf.data() + i, "tryTemporalUpscale executing", 27) == 0) ++rc;
+                        // std::string_view::find: the hardcoded 27 was one past the string's
+                        // actual length ("tryTemporalUpscale executing" is 26 bytes), so the last
+                        // byte was never compared and a truncated tail could match. Let find own it.
+                        std::string_view sv(buf.data(), got);
+                        for (size_t pos = sv.find("tryTemporalUpscale executing"); pos != std::string_view::npos;
+                             pos = sv.find("tryTemporalUpscale executing", pos + 1)) ++rc;
                     }
                 }
                 CloseHandle(hf);
