@@ -68,7 +68,10 @@ def run(exe, args):
 class TestHookbench(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.exe = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_EXE
+        # __main__ sets cls.exe before unittest.main() runs. Direct `python -m unittest`
+        # without the entry point falls back to sys.argv[1] or DEFAULT_EXE.
+        if not hasattr(cls, "exe"):
+            cls.exe = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_EXE
         if not cls.exe.exists():
             raise unittest.SkipTest(f"hookbench.exe not found at {cls.exe}; run build.cmd")
         # cls.gpu is set by __main__ before unittest runs; default False so a direct
@@ -263,8 +266,10 @@ def _gpu_available(exe):
 
 
 if __name__ == "__main__":
-    # Detect GPU once before unittest consumes argv.
+    # Detect GPU once before unittest consumes argv. Set the exe on the class so
+    # setUpClass() uses it instead of reading sys.argv[1] (which we strip below).
     _exe = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_EXE
+    TestHookbench.exe = _exe
     TestHookbench.gpu = _gpu_available(_exe) if _exe.exists() else False
     # unittest should not see our exe arg.
     sys.argv = [sys.argv[0]]
