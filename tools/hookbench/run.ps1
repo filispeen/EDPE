@@ -320,8 +320,11 @@ DepthStencilTracking=$ds
     return $dir
 }
 
-# Configuration list: name, build, switches.
-if (-not $SwitchBuilds) {
+# Configuration list: name, build, switches. Auto-detect fast-path switch builds when -SwitchBuilds
+# was not passed at all (empty default). An explicit empty array (-SwitchBuilds @()) disables the
+# split: bisect-step.ps1 and test_gates.ps1 pass @() to keep labels stable ('current', not split
+# into 'current-fp-on'/'-fp-off'). $PSBoundParameters distinguishes the two cases.
+if (-not $PSBoundParameters.ContainsKey('SwitchBuilds')) {
     # Auto-detect fast-path switch builds (empty -SwitchBuilds): binary grep, same class as the
     # export probe below - a match means the ini key name exists in the build; builds without it run once.
     $SwitchBuilds = @($Builds | Where-Object {
