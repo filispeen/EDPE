@@ -521,8 +521,8 @@ bool createScene(Scene& s, HWND window, bool sceneMrt) {
     factory->Release();
     if (FAILED(hr)) return failHr(L"CreateSwapChain", hr);
     ID3D11Texture2D* back = nullptr;
-    if (FAILED(s.swap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back))))
-        return failHr(L"GetBuffer", hr);
+    const HRESULT gbHr = s.swap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back));
+    if (FAILED(gbHr)) return failHr(L"GetBuffer", gbHr);
     const HRESULT rtvHr = s.device->CreateRenderTargetView(back, nullptr, &s.rtv);
     back->Release();
     if (FAILED(rtvHr)) return failHr(L"CreateRenderTargetView(backbuffer)", rtvHr);
@@ -535,10 +535,14 @@ bool createScene(Scene& s, HWND window, bool sceneMrt) {
     dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
     dd.SampleDesc.Count = 1;
     dd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-    if (FAILED(s.device->CreateTexture2D(&dd, nullptr, &s.depth))) return failHr(L"CreateTexture2D(depth)", hr);
-    if (FAILED(s.device->CreateDepthStencilView(s.depth, nullptr, &s.dsv))) return failHr(L"CreateDSV(depth)", hr);
-    if (FAILED(s.device->CreateTexture2D(&dd, nullptr, &s.otherDepth))) return failHr(L"CreateTexture2D(otherDepth)", hr);
-    if (FAILED(s.device->CreateDepthStencilView(s.otherDepth, nullptr, &s.otherDsv))) return failHr(L"CreateDSV(otherDepth)", hr);
+    const HRESULT depthHr = s.device->CreateTexture2D(&dd, nullptr, &s.depth);
+    if (FAILED(depthHr)) return failHr(L"CreateTexture2D(depth)", depthHr);
+    const HRESULT dsvHr = s.device->CreateDepthStencilView(s.depth, nullptr, &s.dsv);
+    if (FAILED(dsvHr)) return failHr(L"CreateDSV(depth)", dsvHr);
+    const HRESULT otherDepthHr = s.device->CreateTexture2D(&dd, nullptr, &s.otherDepth);
+    if (FAILED(otherDepthHr)) return failHr(L"CreateTexture2D(otherDepth)", otherDepthHr);
+    const HRESULT otherDsvHr = s.device->CreateDepthStencilView(s.otherDepth, nullptr, &s.otherDsv);
+    if (FAILED(otherDsvHr)) return failHr(L"CreateDSV(otherDepth)", otherDsvHr);
 
     // --scene-mrt: the Cobra main-scene G-buffer. EDPE recognizes the main scene by the 4-MRT format
     // sequence (R10G10B10A2 / R8G8B8A8 / R8G8B8A8 / R11G11B10_FLOAT) over an aspect-matched
@@ -557,19 +561,23 @@ bool createScene(Scene& s, HWND window, bool sceneMrt) {
                                           DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT};
         for (int i = 0; i < 4; ++i) {
             gd.Format = gFormats[i];
-            if (FAILED(s.device->CreateTexture2D(&gd, nullptr, &s.gbuffer[i]))) return failHr(L"CreateTexture2D(gbuffer)", hr);
-            if (FAILED(s.device->CreateRenderTargetView(s.gbuffer[i], nullptr, &s.grtv[i]))) return failHr(L"CreateRTV(gbuffer)", hr);
+            const HRESULT gTexHr = s.device->CreateTexture2D(&gd, nullptr, &s.gbuffer[i]);
+            if (FAILED(gTexHr)) return failHr(L"CreateTexture2D(gbuffer)", gTexHr);
+            const HRESULT gRtvHr = s.device->CreateRenderTargetView(s.gbuffer[i], nullptr, &s.grtv[i]);
+            if (FAILED(gRtvHr)) return failHr(L"CreateRTV(gbuffer)", gRtvHr);
         }
         D3D11_TEXTURE2D_DESC sd{};
         sd.Width = 192; sd.Height = 108; sd.MipLevels = 1; sd.ArraySize = 1;
         sd.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
         sd.SampleDesc.Count = 1;
         sd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(s.device->CreateTexture2D(&sd, nullptr, &s.sceneDepth))) return failHr(L"CreateTexture2D(sceneDepth)", hr);
+        const HRESULT sceneDepthHr = s.device->CreateTexture2D(&sd, nullptr, &s.sceneDepth);
+        if (FAILED(sceneDepthHr)) return failHr(L"CreateTexture2D(sceneDepth)", sceneDepthHr);
         D3D11_DEPTH_STENCIL_VIEW_DESC sdsv{};
         sdsv.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         sdsv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
-        if (FAILED(s.device->CreateDepthStencilView(s.sceneDepth, &sdsv, &s.sceneDsv))) return failHr(L"CreateDSV(sceneDepth)", hr);
+        const HRESULT sceneDsvHr = s.device->CreateDepthStencilView(s.sceneDepth, &sdsv, &s.sceneDsv);
+        if (FAILED(sceneDsvHr)) return failHr(L"CreateDSV(sceneDepth)", sceneDsvHr);
         // sub-native LDR tonemap target (R8G8B8A8, same size as the G-buffer): EDPE's isLdrTonemapDraw
         // recognizes it as scene_ldr_source when the main scene renders sub-native (isSubNative).
         D3D11_TEXTURE2D_DESC ld{};
@@ -577,16 +585,20 @@ bool createScene(Scene& s, HWND window, bool sceneMrt) {
         ld.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         ld.SampleDesc.Count = 1;
         ld.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(s.device->CreateTexture2D(&ld, nullptr, &s.ldrTarget))) return failHr(L"CreateTexture2D(ldrTarget)", hr);
-        if (FAILED(s.device->CreateRenderTargetView(s.ldrTarget, nullptr, &s.ldrRtv))) return failHr(L"CreateRTV(ldrTarget)", hr);
-        if (FAILED(s.device->CreateShaderResourceView(s.ldrTarget, nullptr, &s.ldrSrv))) return failHr(L"CreateSRV(ldrTarget)", hr);
+        const HRESULT ldrTexHr = s.device->CreateTexture2D(&ld, nullptr, &s.ldrTarget);
+        if (FAILED(ldrTexHr)) return failHr(L"CreateTexture2D(ldrTarget)", ldrTexHr);
+        const HRESULT ldrRtvHr = s.device->CreateRenderTargetView(s.ldrTarget, nullptr, &s.ldrRtv);
+        if (FAILED(ldrRtvHr)) return failHr(L"CreateRTV(ldrTarget)", ldrRtvHr);
+        const HRESULT ldrSrvHr = s.device->CreateShaderResourceView(s.ldrTarget, nullptr, &s.ldrSrv);
+        if (FAILED(ldrSrvHr)) return failHr(L"CreateSRV(ldrTarget)", ldrSrvHr);
         // SRV over the G-buffer HDR color (slot3) so the tonemap draw can bind it at PS t1,
         // exactly like Cobra's Pass 52 Tonemapping (t0 = previous LDR, t1 = HDR scene).
         D3D11_SHADER_RESOURCE_VIEW_DESC hsdesc{};
         hsdesc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
         hsdesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         hsdesc.Texture2D.MipLevels = 1;
-        if (FAILED(s.device->CreateShaderResourceView(s.gbuffer[3], &hsdesc, &s.hdrSrv))) return failHr(L"CreateSRV(hdrColor)", hr);
+        const HRESULT hdrSrvHr = s.device->CreateShaderResourceView(s.gbuffer[3], &hsdesc, &s.hdrSrv);
+        if (FAILED(hdrSrvHr)) return failHr(L"CreateSRV(hdrColor)", hdrSrvHr);
     }
 
     // Degenerate triangles: every draw is real to the driver but rasterizes nothing. This keeps
@@ -787,7 +799,6 @@ struct Cursor {
     double sceneAcc = 0.0;
     double viewmodelAcc = 0.0;
     size_t replay = 0;
-    int mapsDone = 0;  // maps issued this frame (runPhase's replay cb1 counts toward the budget)
     size_t step = 0;
     size_t next[kKindCount]{};
     unsigned sampler = 0;
@@ -938,14 +949,20 @@ inline void doSceneMap(Scene& s) {
 // map counts against this frame's budget via mapsSpent and submitFrame does not repeat it.
 // mapsSpent: maps already issued this frame outside the timed body (runPhase's replay cb1).
 // Single owner: runPhase counts and passes it in; submitFrame never resets frame state behind
-// runPhase's back. c.mapsDone is reset by runPhase at the top of each frame.
+// runPhase's back.
 void submitFrame(Scene& s, Counts n, Cursor& c, int mapsSpent) {
     if (n.maps > 0 && !(s.sceneMrt && !s.replayMain.empty())) {
         doSceneMap(s);
         --n.maps;
     }
     if (n.draws == 0) {
-        for (int i = c.mapsDone + mapsSpent; i < n.maps; ++i) doMap(s, c);
+        // The n.maps > 0 && !(sceneMrt&&replayMain) branch above already ran doSceneMap and did
+        // --n.maps, so n.maps here is the remaining budget for regular doMap calls. mapsSpent
+        // (runPhase's replay cb1 maps) is excluded by that branch guard, so it is always 0 when
+        // this loop runs; subtracted anyway so a future edit that issues maps before this loop is
+        // accounted for instead of silently over-budgeting.
+        const int issued = mapsSpent;
+        for (int i = issued; i < n.maps; ++i) doMap(s, c);
         for (int i = 0; i < n.samplers; ++i) doSampler(s, c);
         for (int i = 0; i < n.rts; ++i) doRt(s, c);
         return;
@@ -986,18 +1003,28 @@ struct PhaseResult {
 // run a real upscaler, so it reproduces the window/DWM half of the judder but not the FG GPU work;
 // a game capture stays the definitive present-mode measurement.
 HWND fgOverlayCreate(HWND parent) {
-    static ATOM atom = 0;
-    if (!atom) {
+    // Register the class once. On ERROR_CLASS_ALREADY_EXISTS (a prior call in this process),
+    // RegisterClassExW returns 0 but the class is registered - just pass the class name string
+    // to CreateWindowExW and it resolves. Never use a fake atom: reinterpret_cast<LPCWSTR>(1)
+    // is not a valid atom (atom 0 is invalid, and a low non-zero value points at unmapped memory
+    // when the shell treats it as a string pointer).
+    static bool classRegistered = false;
+    if (!classRegistered) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.style = CS_OWNDC;
         wc.lpfnWndProc = DefWindowProcW;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.lpszClassName = L"EDPE_FgChildOverlayClass";
-        atom = RegisterClassExW(&wc);
-        // Already-registered (re-run in-process): keep a nonzero sentinel so the cast below is a
-        // valid class name pointer — CreateWindowExW accepts an ATOM reinterpreted as LPCWSTR.
-        if (!atom && GetLastError() == ERROR_CLASS_ALREADY_EXISTS) atom = 1;
+        if (RegisterClassExW(&wc)) {
+            classRegistered = true;
+        } else if (GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+            classRegistered = true;  // already registered by a prior call in this process
+        } else {
+            std::fwprintf(stderr, L"RegisterClassExW(fgOverlay) failed 0x%08lx\n",
+                         static_cast<unsigned long>(GetLastError()));
+            return nullptr;
+        }
     }
     RECT rc{};
     GetClientRect(parent, &rc);
@@ -1005,7 +1032,7 @@ HWND fgOverlayCreate(HWND parent) {
     const int h = (std::max)(1L, rc.bottom - rc.top);
     HWND child = CreateWindowExW(
         WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY | WS_EX_NOACTIVATE,
-        reinterpret_cast<LPCWSTR>(atom), L"EDPE_FgOverlay",
+        L"EDPE_FgChildOverlayClass", L"EDPE_FgOverlay",
         WS_CHILD | WS_VISIBLE | WS_DISABLED,
         0, 0, w, h, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (child) SetWindowPos(child, HWND_TOP, 0, 0, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1105,7 +1132,6 @@ PhaseResult runPhase(Scene& s, Phase p, const Options& o, Cursor& c) {
         s.ctx->ClearRenderTargetView(s.rtv, clear);
         s.ctx->ClearDepthStencilView(s.dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
         bindPipeline(s);
-        c.mapsDone = 0;  // fresh frame: map budget counted from zero inside the timed body
         const int spent = mapsSpent;  // cb1 maps already issued above, outside the timed body
         mapsSpent = 0;
         const long long t0 = qpcNow();
