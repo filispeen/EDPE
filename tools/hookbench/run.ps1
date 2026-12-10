@@ -402,8 +402,8 @@ foreach ($c in $configs) {
 # (arrives with the FG-teardown work), so instead of aborting the sweep we DEGRADE each
 # export-less config to tier-1: draw hooks and scene-mrt are stripped from its launch, the
 # config is renamed '-tier1(no-export)', and every record it writes carries that name. Degrading
-# must stay LOUD in the artifacts - a silent downgrade would compare tier-1 numbers against tier-2
-# tier-1 numbers against tier-2 labels. The grep was cross-checked against dumpbin export
+# must stay LOUD in the artifacts - a silent downgrade would compare tier-1 numbers against
+# tier-2 labels. The grep was cross-checked against dumpbin export
 # tables over every archived dxgi.dll: no ordinal-only misses, no false positives.
 # -SimpleMatch: a regex '.' would match any byte and could pass a corrupted name.
 $exportCache = @{}
