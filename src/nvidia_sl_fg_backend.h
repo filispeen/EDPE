@@ -38,7 +38,11 @@ enum class DlssgMvecScaleMode : uint32_t {
     NegatedInvSize = 1,
     Ndc2xInvSize = 2,
     Zero = 3,
-    FlipYInvSize = 4
+    FlipYInvSize = 4,
+    FlipXInvSize = 5,
+    HalfInvSize = 6,
+    NegHalfInvSize = 7,
+    RawOne = 8
 };
 
 enum class DlssgProjMatrixMode : uint32_t {
@@ -57,6 +61,8 @@ struct DlssgDiagOptions {
     bool tagDepth = true;
     bool immediateFenceWait = false;
     bool cameraMotionIncluded = true;
+    bool explicitD3D12Barriers = false;
+    bool motionVectorsJittered = false;
 
     bool operator==(const DlssgDiagOptions&) const = default;
 };
@@ -98,6 +104,10 @@ inline const char* dlssgTagLifecycleToString(DlssgTagLifecycle lifecycle) noexce
     }
 }
 
+inline bool isDlssgMvecScaleRaw(DlssgMvecScaleMode mode) noexcept {
+    return mode == DlssgMvecScaleMode::RawOne;
+}
+
 inline float resolveDlssgMvecScaleMultiplierX(DlssgMvecScaleMode mode) noexcept {
     switch (mode) {
     case DlssgMvecScaleMode::DefaultInvSize: return 1.0f;
@@ -105,6 +115,10 @@ inline float resolveDlssgMvecScaleMultiplierX(DlssgMvecScaleMode mode) noexcept 
     case DlssgMvecScaleMode::Ndc2xInvSize: return 2.0f;
     case DlssgMvecScaleMode::Zero: return 0.0f;
     case DlssgMvecScaleMode::FlipYInvSize: return 1.0f;
+    case DlssgMvecScaleMode::FlipXInvSize: return -1.0f;
+    case DlssgMvecScaleMode::HalfInvSize: return 0.5f;
+    case DlssgMvecScaleMode::NegHalfInvSize: return -0.5f;
+    case DlssgMvecScaleMode::RawOne: return 1.0f;
     default: return 1.0f;
     }
 }
@@ -116,6 +130,10 @@ inline float resolveDlssgMvecScaleMultiplierY(DlssgMvecScaleMode mode) noexcept 
     case DlssgMvecScaleMode::Ndc2xInvSize: return 2.0f;
     case DlssgMvecScaleMode::Zero: return 0.0f;
     case DlssgMvecScaleMode::FlipYInvSize: return -1.0f;
+    case DlssgMvecScaleMode::FlipXInvSize: return 1.0f;
+    case DlssgMvecScaleMode::HalfInvSize: return 0.5f;
+    case DlssgMvecScaleMode::NegHalfInvSize: return -0.5f;
+    case DlssgMvecScaleMode::RawOne: return 1.0f;
     default: return 1.0f;
     }
 }
@@ -133,6 +151,10 @@ inline const char* dlssgMvecScaleModeToString(DlssgMvecScaleMode mode) noexcept 
     case DlssgMvecScaleMode::Ndc2xInvSize: return "2/W";
     case DlssgMvecScaleMode::Zero: return "0";
     case DlssgMvecScaleMode::FlipYInvSize: return "1/W,-1/H";
+    case DlssgMvecScaleMode::FlipXInvSize: return "-1/W,1/H";
+    case DlssgMvecScaleMode::HalfInvSize: return "0.5/W";
+    case DlssgMvecScaleMode::NegHalfInvSize: return "-0.5/W";
+    case DlssgMvecScaleMode::RawOne: return "1.0";
     default: return "1/W";
     }
 }

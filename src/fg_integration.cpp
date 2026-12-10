@@ -2,6 +2,7 @@
 
 #include "amd_fsr_fg_backend.h"
 #include "amd_fsr_fg_logic.h"
+#include "capture_format.h"
 #include "context_census.h"
 #include "log.h"
 #include "motion_pass.h"
@@ -242,6 +243,10 @@ bool FgRuntime::wasDlssgCameraFarAutoReverted() const {
         return static_cast<const NvidiaStreamlineFgBackend*>(b)->wasCameraFarAutoReverted();
     }
     return false;
+}
+
+void FgRuntime::requestMvecStatsLogOnce() {
+    logMvecStatsOnce_.store(true, std::memory_order_release);
 }
 
 void FgRuntime::updateMotionNeededLocked() {
@@ -1004,6 +1009,100 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
 
     FgSceneSnapshot snap{};
     const bool hasSnap = ContextCensusGetFgSnapshot(&snap) && snap.valid;
+
+    if (hasSnap && snap.motionVectorsTex != nullptr &&
+        logMvecStatsOnce_.exchange(false, std::memory_order_acq_rel)) {
+        D3D11_TEXTURE2D_DESC mvSrcDesc{};
+        snap.motionVectorsTex->GetDesc(&mvSrcDesc);
+        if (mvSrcDesc.Format == DXGI_FORMAT_R16G16_FLOAT &&
+            mvSrcDesc.Width > 0 && mvSrcDesc.Height > 0) {
+            D3D11_TEXTURE2D_DESC stgDesc{};
+            stgDesc.Width = mvSrcDesc.Width;
+            stgDesc.Height = mvSrcDesc.Height;
+            stgDesc.MipLevels = 1;
+            stgDesc.ArraySize = 1;
+            stgDesc.Format = mvSrcDesc.Format;
+            stgDesc.SampleDesc.Count = 1;
+            stgDesc.Usage = D3D11_USAGE_STAGING;
+            stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+            if (SUCCEEDED(dev11->CreateTexture2D(&stgDesc, nullptr, &staging)) && staging) {
+                ctx11->CopyResource(staging.Get(), snap.motionVectorsTex);
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (SUCCEEDED(ctx11->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+                    const auto* base = static_cast<const uint8_t*>(mapped.pData);
+                    uint32_t samples = 0;
+                    uint32_t nonZero = 0;
+                    uint32_t nonFinite = 0;
+                    uint32_t finiteSamples = 0;
+                    float minX = 0.0f;
+                    float maxX = 0.0f;
+                    float minY = 0.0f;
+                    float maxY = 0.0f;
+                    double sumX = 0.0;
+                    double sumAbsX = 0.0;
+                    double sumY = 0.0;
+                    double sumAbsY = 0.0;
+                    for (uint32_t y = 0; y < mvSrcDesc.Height; y += 4) {
+                        const auto* row = reinterpret_cast<const uint16_t*>(
+                            base + static_cast<size_t>(y) * mapped.RowPitch);
+                        for (uint32_t x = 0; x < mvSrcDesc.Width; x += 4) {
+                            const float vx = halfToFloat(row[x * 2u]);
+                            const float vy = halfToFloat(row[x * 2u + 1u]);
+                            ++samples;
+                            if (!std::isfinite(vx) || !std::isfinite(vy)) {
+                                ++nonFinite;
+                                continue;
+                            }
+                            if (std::fabs(vx) > 1e-6f || std::fabs(vy) > 1e-6f) {
+                                ++nonZero;
+                            }
+                            if (finiteSamples == 0) {
+                                minX = maxX = vx;
+                                minY = maxY = vy;
+                            } else {
+                                if (vx < minX) minX = vx;
+                                if (vx > maxX) maxX = vx;
+                                if (vy < minY) minY = vy;
+                                if (vy > maxY) maxY = vy;
+                            }
+                            sumX += static_cast<double>(vx);
+                            sumAbsX += static_cast<double>(std::fabs(vx));
+                            sumY += static_cast<double>(vy);
+                            sumAbsY += static_cast<double>(std::fabs(vy));
+                            ++finiteSamples;
+                        }
+                    }
+                    ctx11->Unmap(staging.Get(), 0);
+                    const double nonZeroPct =
+                        (samples > 0) ? (100.0 * static_cast<double>(nonZero) / static_cast<double>(samples)) : 0.0;
+                    const double meanX =
+                        (finiteSamples > 0) ? (sumX / static_cast<double>(finiteSamples)) : 0.0;
+                    const double meanAbsX =
+                        (finiteSamples > 0) ? (sumAbsX / static_cast<double>(finiteSamples)) : 0.0;
+                    const double meanY =
+                        (finiteSamples > 0) ? (sumY / static_cast<double>(finiteSamples)) : 0.0;
+                    const double meanAbsY =
+                        (finiteSamples > 0) ? (sumAbsY / static_cast<double>(finiteSamples)) : 0.0;
+                    wchar_t mvMsg[384]{};
+                    std::swprintf(
+                        mvMsg, 384,
+                        L"EDPE FgRuntime: MVec readback %ux%u fmt=%u scale=(%.4f,%.4f) samples=%u nonZero=%.1f%% nonFinite=%u x=[%.3f..%.3f mean=%.3f abs=%.3f] y=[%.3f..%.3f mean=%.3f abs=%.3f]",
+                        mvSrcDesc.Width,
+                        mvSrcDesc.Height,
+                        static_cast<unsigned>(mvSrcDesc.Format),
+                        snap.motionScaleX,
+                        snap.motionScaleY,
+                        samples,
+                        nonZeroPct,
+                        nonFinite,
+                        minX, maxX, meanX, meanAbsX,
+                        minY, maxY, meanY, meanAbsY);
+                    EdpeLog(mvMsg);
+                }
+            }
+        }
+    }
 
     if (hasSnap && snap.renderWidth > 0 && snap.renderHeight > 0) {
         lastValidRenderW_ = snap.renderWidth;

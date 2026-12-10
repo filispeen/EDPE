@@ -3720,7 +3720,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
 
                             static const char* const kMvecScaleLabels[] = {
-                                "1/W (Default)", "-1/W (Negated)", "2/W (NDC)", "0 (Zero MVec)", "+1/W, -1/H (Flip Y)"
+                                "1/W (Default)", "-1/W (Negated)", "2/W (NDC)", "0 (Zero MVec)", "+1/W, -1/H (Flip Y)",
+                                "-1/W, +1/H (Flip X)", "0.5/W (Half)", "-0.5/W (Neg Half)", "1.0 (Raw Pixel)"
                             };
                             int mvScaleIdx = static_cast<int>(diagOpts.mvecScaleMode);
                             if (mvScaleIdx < 0 || mvScaleIdx >= IM_ARRAYSIZE(kMvecScaleLabels)) mvScaleIdx = 0;
@@ -3747,6 +3748,16 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                             if (toggleSwitch("Immediate Fence Wait (933e2dad)##dlssg_diag", &diagOpts.immediateFenceWait, mStyle.useSwitches, mStyle, uiScale)) {
                                 diagChanged = true;
+                            }
+                            if (toggleSwitch("Explicit D3D12 Barriers (Sync Copy)##dlssg_diag", &diagOpts.explicitD3D12Barriers, mStyle.useSwitches, mStyle, uiScale)) {
+                                diagChanged = true;
+                            }
+                            if (toggleSwitch("Motion Vectors Jittered##dlssg_diag", &diagOpts.motionVectorsJittered, mStyle.useSwitches, mStyle, uiScale)) {
+                                diagChanged = true;
+                            }
+
+                            if (ImGui::Button("Log MVec Stats Once##dlssg_diag")) {
+                                edpe::FgRuntime::instance().requestMvecStatsLogOnce();
                             }
 
                             if (ImGui::Button("Reset DLSS-G Diag")) {

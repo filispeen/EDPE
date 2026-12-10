@@ -595,10 +595,10 @@ struct NvidiaStreamlineFgBackend::Impl {
         lastLoggedHasFence = hasFence;
         lastLoggedStatusMask = statusMask;
 
-        wchar_t diagBuf[384]{};
+        wchar_t diagBuf[448]{};
         std::swprintf(
-            diagBuf, 384,
-            L"[EDPE][SL] DLSS-G diag: depthSep=%.4g camMat=%S proj=%S mvScale=%S camMot=%d lifecycle=%S depth=%d hudless=%d immFence=%d camNear=%.4f camFar=%.3g dilated=%d fence=%d status=%S presented=%u",
+            diagBuf, 448,
+            L"[EDPE][SL] DLSS-G diag: depthSep=%.4g camMat=%S proj=%S mvScale=%S camMot=%d lifecycle=%S depth=%d hudless=%d immFence=%d barriers=%d mvJit=%d camNear=%.4f camFar=%.3g dilated=%d fence=%d status=%S presented=%u",
             resolveDlssgDepthSeparation(diagOpts_.depthSeparationPreset),
             dlssgCameraMatrixModeToString(diagOpts_.cameraMatrixMode),
             dlssgProjMatrixModeToString(diagOpts_.projMatrixMode),
@@ -608,6 +608,8 @@ struct NvidiaStreamlineFgBackend::Impl {
             diagOpts_.tagDepth ? 1 : 0,
             diagOpts_.tagHudless ? 1 : 0,
             diagOpts_.immediateFenceWait ? 1 : 0,
+            diagOpts_.explicitD3D12Barriers ? 1 : 0,
+            diagOpts_.motionVectorsJittered ? 1 : 0,
             cameraNear,
             resolveDlssgCameraFar(diagOpts_.useInfiniteCameraFar),
             dilated ? 1 : 0,
@@ -1291,11 +1293,15 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
         consts.prevClipToClip = toSlMatrix(camMats.prevClipToClip);
     }
     consts.jitterOffset = sl::float2(inputs.jitterX, inputs.jitterY);
-    const float invW = (inputs.renderWidth > 0) ? (1.0f / static_cast<float>(inputs.renderWidth)) : 1.0f;
-    const float invH = (inputs.renderHeight > 0) ? (1.0f / static_cast<float>(inputs.renderHeight)) : 1.0f;
-    const float mvMulX = resolveDlssgMvecScaleMultiplierX(impl_->diagOpts_.mvecScaleMode);
-    const float mvMulY = resolveDlssgMvecScaleMultiplierY(impl_->diagOpts_.mvecScaleMode);
-    consts.mvecScale = sl::float2(inputs.motionScaleX * invW * mvMulX, inputs.motionScaleY * invH * mvMulY);
+    if (isDlssgMvecScaleRaw(impl_->diagOpts_.mvecScaleMode)) {
+        consts.mvecScale = sl::float2(inputs.motionScaleX, inputs.motionScaleY);
+    } else {
+        const float invW = (inputs.renderWidth > 0) ? (1.0f / static_cast<float>(inputs.renderWidth)) : 1.0f;
+        const float invH = (inputs.renderHeight > 0) ? (1.0f / static_cast<float>(inputs.renderHeight)) : 1.0f;
+        const float mvMulX = resolveDlssgMvecScaleMultiplierX(impl_->diagOpts_.mvecScaleMode);
+        const float mvMulY = resolveDlssgMvecScaleMultiplierY(impl_->diagOpts_.mvecScaleMode);
+        consts.mvecScale = sl::float2(inputs.motionScaleX * invW * mvMulX, inputs.motionScaleY * invH * mvMulY);
+    }
     consts.cameraPos = sl::float3(camMats.position.x, camMats.position.y, camMats.position.z);
     consts.cameraUp = sl::float3(camMats.up.x, camMats.up.y, camMats.up.z);
     consts.cameraRight = sl::float3(camMats.right.x, camMats.right.y, camMats.right.z);
@@ -1311,7 +1317,8 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     consts.reset = (inputs.reset || impl_->forceResetNext) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     consts.orthographicProjection = sl::Boolean::eFalse;
     consts.motionVectorsDilated = mvecDilated ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-    consts.motionVectorsJittered = sl::Boolean::eFalse;
+    consts.motionVectorsJittered =
+        impl_->diagOpts_.motionVectorsJittered ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     consts.minRelativeLinearDepthObjectSeparation =
         resolveDlssgDepthSeparation(impl_->diagOpts_.depthSeparationPreset);
     // consts.motionVectorsInvalidValue intentionally left as INVALID_FLOAT (all pixels have valid MVs).
@@ -1357,38 +1364,80 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     // Per SL DLSS-G §5.2, clear tags to null when paused/menus/disabled so stale buffers are ignored.
     const sl::Extent renderExtent{0u, 0u, inputs.renderWidth, inputs.renderHeight};
     const sl::Extent outExtent{0u, 0u, inputs.outputWidth, inputs.outputHeight};
+    const bool useExplicitBarriers =
+        impl_->diagOpts_.explicitD3D12Barriers && effectiveEnable && (cmdList != nullptr);
     const sl::ResourceLifecycle tagLife =
-        (impl_->diagOpts_.tagLifecycle == DlssgTagLifecycle::OnlyValidNow)
+        (useExplicitBarriers || impl_->diagOpts_.tagLifecycle == DlssgTagLifecycle::OnlyValidNow)
             ? sl::ResourceLifecycle::eOnlyValidNow
             : sl::ResourceLifecycle::eValidUntilPresent;
+    const uint32_t taggedResState = static_cast<uint32_t>(
+        useExplicitBarriers ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                            : D3D12_RESOURCE_STATE_COMMON);
     const bool attachDepth = shouldTagSlDepth(effectiveEnable, inputs, impl_->diagOpts_);
+    const bool attachMvec = effectiveEnable && (inputs.motionVectors != nullptr);
     const bool attachHudless = shouldTagSlHudless(effectiveEnable, inputs, impl_->diagOpts_);
+    const bool attachUi = effectiveEnable && (inputs.packedUiColorAndAlpha != nullptr);
+
+    D3D12_RESOURCE_BARRIER preBarriers[4]{};
+    D3D12_RESOURCE_BARRIER postBarriers[4]{};
+    UINT barrierCount = 0;
+    if (useExplicitBarriers) {
+        auto addBarrier = [&](ID3D12Resource* res) {
+            if (!res) return;
+            for (UINT i = 0; i < barrierCount; ++i) {
+                if (preBarriers[i].Transition.pResource == res) return;
+            }
+            D3D12_RESOURCE_BARRIER& pre = preBarriers[barrierCount];
+            pre.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            pre.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            pre.Transition.pResource = res;
+            pre.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            pre.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            pre.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+            D3D12_RESOURCE_BARRIER& post = postBarriers[barrierCount];
+            post.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            post.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            post.Transition.pResource = res;
+            post.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            post.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            post.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            ++barrierCount;
+        };
+        if (attachDepth) addBarrier(inputs.depth);
+        if (attachMvec) addBarrier(inputs.motionVectors);
+        if (attachHudless) addBarrier(inputs.hudlessColor);
+        if (attachUi) addBarrier(inputs.packedUiColorAndAlpha);
+        if (barrierCount > 0) {
+            cmdList->ResourceBarrier(barrierCount, preBarriers);
+        }
+    }
 
     sl::Resource depthRes{sl::ResourceType::eTex2d,
                           attachDepth ? inputs.depth : nullptr,
-                          D3D12_RESOURCE_STATE_COMMON};
+                          taggedResState};
     depthRes.width = inputs.renderWidth;
     depthRes.height = inputs.renderHeight;
     depthRes.nativeFormat = DXGI_FORMAT_R32_FLOAT;
 
     sl::Resource mvecRes{sl::ResourceType::eTex2d,
-                         effectiveEnable ? inputs.motionVectors : nullptr,
-                         D3D12_RESOURCE_STATE_COMMON};
+                         attachMvec ? inputs.motionVectors : nullptr,
+                         taggedResState};
     mvecRes.width = inputs.renderWidth;
     mvecRes.height = inputs.renderHeight;
     mvecRes.nativeFormat = DXGI_FORMAT_R16G16_FLOAT;
 
     sl::Resource hudlessRes{sl::ResourceType::eTex2d,
                             attachHudless ? inputs.hudlessColor : nullptr,
-                            D3D12_RESOURCE_STATE_COMMON};
+                            taggedResState};
     hudlessRes.width = inputs.outputWidth;
     hudlessRes.height = inputs.outputHeight;
     hudlessRes.nativeFormat =
         inputs.hudlessColor ? inputs.hudlessColor->GetDesc().Format : impl_->presenter->format();
 
     sl::Resource uiRes{sl::ResourceType::eTex2d,
-                       effectiveEnable ? inputs.packedUiColorAndAlpha : nullptr,
-                       D3D12_RESOURCE_STATE_COMMON};
+                       attachUi ? inputs.packedUiColorAndAlpha : nullptr,
+                       taggedResState};
     uiRes.width = inputs.outputWidth;
     uiRes.height = inputs.outputHeight;
     uiRes.nativeFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1397,18 +1446,21 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
         sl::ResourceTag{attachDepth ? &depthRes : nullptr,
                         sl::kBufferTypeDepth, tagLife,
                         attachDepth ? &renderExtent : nullptr},
-        sl::ResourceTag{(effectiveEnable && inputs.motionVectors) ? &mvecRes : nullptr,
+        sl::ResourceTag{attachMvec ? &mvecRes : nullptr,
                         sl::kBufferTypeMotionVectors, tagLife,
-                        (effectiveEnable && inputs.motionVectors) ? &renderExtent : nullptr},
+                        attachMvec ? &renderExtent : nullptr},
         sl::ResourceTag{attachHudless ? &hudlessRes : nullptr,
                         sl::kBufferTypeHUDLessColor, tagLife,
                         attachHudless ? &outExtent : nullptr},
-        sl::ResourceTag{(effectiveEnable && inputs.packedUiColorAndAlpha) ? &uiRes : nullptr,
+        sl::ResourceTag{attachUi ? &uiRes : nullptr,
                         sl::kBufferTypeUIColorAndAlpha, tagLife,
-                        (effectiveEnable && inputs.packedUiColorAndAlpha) ? &outExtent : nullptr},
+                        attachUi ? &outExtent : nullptr},
     };
     const sl::Result tagRc = impl_->sl.slSetTagForFrame(
         *token, impl_->viewport, tags, static_cast<uint32_t>(std::size(tags)), cmdList);
+    if (barrierCount > 0) {
+        cmdList->ResourceBarrier(barrierCount, postBarriers);
+    }
     if (tagRc != sl::Result::eOk) {
         ++impl_->setTagErrorCount;
         if (impl_->setTagErrorCount <= 8 || (impl_->setTagErrorCount % 120) == 0) {

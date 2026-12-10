@@ -132,6 +132,7 @@ public:
     void setDlssgDiagOptions(const DlssgDiagOptions& opts);
     DlssgDiagOptions dlssgDiagOptions() const;
     bool wasDlssgCameraFarAutoReverted() const;
+    void requestMvecStatsLogOnce();
     const wchar_t* backendUnavailableReason(FrameGenerationBackend backend) const;
 
     void setTelemetryTimingEnabled(bool enabled);
@@ -228,6 +229,7 @@ private:
     std::atomic<bool> nvidiaFgActive_{false};
     std::atomic<bool> reflexLimiterActive_{false};
     std::atomic<float> frameLimitFps_{0.0f};
+    std::atomic<bool> logMvecStatsOnce_{false};
 
     uint64_t monotonicFrameIndex_ = 0;
     uint32_t lastValidRenderW_ = 0;
