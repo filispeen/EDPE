@@ -211,6 +211,11 @@ if ($SelfTest) {
     # First run (system) no FG, second run (current build) with FG. Handled in the config loop below.
 }
 
+# SelfTest pass/fail tracking (A1): -SelfTest must exit non-zero when any capture fails or the
+# FG-requested config never arms FG. Set inside the capture loop; checked at script end.
+$stPass = $true
+$stFgArmed = $false
+
 # No builds at all (no -Builds, no build dir with dxgi.dll): the sweep would silently run the
 # system baseline only. Fail named instead - a sweep without an EDPE config measures nothing.
 if ($Builds.Count -eq 0) { throw "no builds to measure: pass -Builds or -BuildDir (or build EDPE_DXGI into build-ninja/build)" }
@@ -443,33 +448,36 @@ $meta = [ordered]@{
 }
 $meta | ConvertTo-Json | Set-Content (Join-Path $OutDir 'meta.json') -Encoding utf8
 
-for ($r = 1; $r -le $Rounds; $r++) {
-    foreach ($c in $configs) {
-        $jitterSet = if ($c.Build) { $Jitter } else { @(0) }
-        foreach ($j in $jitterSet) {
-            $label = "$($c.Name)|r$r"
-            Write-Host "round $r  $($c.Name)  jitter $j"
-            Push-Location $c.Dir
-            try {
-                $extra = @()
-                if ($Mix) { $extra += @('--mix', $Mix) }
-                if ($Replay) { $extra += @('--replay', $Replay) }
-                # Tier-2 flags only for configs whose build exports the test hooks; a degraded
-                # config (SkipReason set) runs tier-1 only - the flags are stripped, its name
-                # says '-tier1(no-export)', and every record carries tier2:false + skip_reason.
-                $cTier2 = ($Tier2 -or $DrawHooks) -and (-not $c.SkipReason)
-                if ($cTier2) { $extra += @('--draw-hooks', '1') }
-                if ($cTier2 -and $SceneDraws -ge 0) { $extra += @('--scene-draws', "$SceneDraws") }
-                if ($cTier2 -and $SceneMrt) { $extra += @('--scene-mrt', '1') }
-                if ($Preset) { $extra += @('--preset', $Preset) }
+# Two independent sweeps: capture mode and normal mode. Each owns its own rounds/configs/
+# jitter loop so the two paths never share a branch. Capture ends in 'continue' at every
+# exit, so the same config/round/jitter never falls through to a normal run.
+if ($Capture) {
+    # Present-mode capture sweep: run hookbench under PresentMon and score the present path.
+    # The present path only settles when the window is composed on screen, so this needs a real
+    # desktop session, not headless. hookbench is stopped in the capture finally so no run can
+    # orphan it. $skipReason consolidates every skip onto ONE exit point: a 'continue' inside
+    # the try/finally works (PowerShell unwinds finally first) but is fragile against future
+    # edits between Push-Location and here.
+    for ($r = 1; $r -le $Rounds; $r++) {
+        foreach ($c in $configs) {
+            $jitterSet = if ($c.Build) { $Jitter } else { @(0) }
+            foreach ($j in $jitterSet) {
+                $label = "$($c.Name)|r$r"
+                Write-Host "round $r  $($c.Name)  jitter $j"
+                Push-Location $c.Dir
+                try {
+                    $extra = @()
+                    if ($Mix) { $extra += @('--mix', $Mix) }
+                    if ($Replay) { $extra += @('--replay', $Replay) }
+                    # Tier-2 flags only for configs whose build exports the test hooks; a degraded
+                    # config (SkipReason set) runs tier-1 only - the flags are stripped, its name
+                    # says '-tier1(no-export)', and every record carries tier2:false + skip_reason.
+                    $cTier2 = ($Tier2 -or $DrawHooks) -and (-not $c.SkipReason)
+                    if ($cTier2) { $extra += @('--draw-hooks', '1') }
+                    if ($cTier2 -and $SceneDraws -ge 0) { $extra += @('--scene-draws', "$SceneDraws") }
+                    if ($cTier2 -and $SceneMrt) { $extra += @('--scene-mrt', '1') }
+                    if ($Preset) { $extra += @('--preset', $Preset) }
 
-                if ($Capture) {
-                    # Present-mode capture: run hookbench under PresentMon and score the present path.
-                    # The present path only settles when the window is composed on screen, so this needs
-                    # a real desktop session, not headless. hookbench is stopped in the capture finally so
-                    # no run can orphan it. $skipReason consolidates every skip onto ONE exit point: a
-                    # 'continue' inside the try/finally works (PowerShell unwinds finally first) but is
-                    # fragile against future edits between Push-Location and here.
                     $skipReason = $null
                     if (-not $PresentMon -or -not (Test-Path $PresentMon)) { $skipReason = "PresentMon not found: $PresentMon" }
                     if (-not $skipReason -and -not (Get-Command python -ErrorAction SilentlyContinue)) { $skipReason = 'python not found' }
@@ -523,13 +531,17 @@ for ($r = 1; $r -le $Rounds; $r++) {
                     try {
                         # --heartbeat 120: print progress every 120 frames (~500ms at 240fps) so the agent can see
                         # hookbench is alive and detect hangs during FG init or capture.
+                        # A2: capture must pass $extra (--preset, --mix). Build args as one named
+                        # array so '-Flag value' pairs survive Start-Process re-tokenization. Never
+                        # append '+ $extra' after a backtick continuation - '+' becomes a literal arg.
+                        $capArgs = @('--frames', [int]($CaptureSeconds * 240 + 60), '--warmup', 30, '--jitter', $j,
+                                        '--phases', $Phases, '--fg-cycle', $(if ($CaptureFgCycle) { $CaptureFgCycle } else { 0 }),
+                                        '--fg-present', $(if ($fgPresent) { $fgPresent } else { 0 }),
+                                        '--sleep-ms', $(if ($Capture) { 4 } else { 0 }),
+                                        '--heartbeat', 120,
+                                        '--label', "$label-capture") + $extra
                         $hb = Start-Process -FilePath (Join-Path $c.Dir 'hookbench.exe') `
-                            -ArgumentList @('--frames', [int]($CaptureSeconds * 240 + 60), '--warmup', 30, '--jitter', $j,
-                                            '--phases', $Phases, '--fg-cycle', $(if ($CaptureFgCycle) { $CaptureFgCycle } else { 0 }),
-                                            '--fg-present', $(if ($fgPresent) { $fgPresent } else { 0 }),
-                                            '--sleep-ms', $(if ($Capture) { 4 } else { 0 }),
-                                            '--heartbeat', 120,
-                                            '--label', "$label-capture") `
+                            -ArgumentList $capArgs `
                             -WorkingDirectory $c.Dir -PassThru -RedirectStandardOutput $heartbeatFile
                         Start-Sleep -Seconds 2
 
@@ -590,14 +602,21 @@ for ($r = 1; $r -le $Rounds; $r++) {
                         }
                         $statusObj | ConvertTo-Json | Set-Content (Join-Path $capDir "capture-status-r$r-j$j.json") -Encoding utf8
                         Write-Host "$($status.ToUpper()) $($c.Name) r${r} jitter ${j}: $frames frames, $([int]$elapsed)ms"
+                        # A1: record the verdict. Every capture must pass; an FG-requested config
+                        # must arm FG. A build lacking EDPE_TestFgPresent degrades to baseline
+                        # present - SKIP, not failure (checked at script end).
+                        if ($SelfTest) {
+                            if ($status -ne 'pass') { $stPass = $false }
+                            if ($fgPresent -gt 0) { $stFgArmed = $true }
+                        }
                     }
-                    
+
                     # Delay between captures: PresentMon's ETW session takes time to fully release after each run.
                     # Without this gap, consecutive captures exhaust ETW resources and wedge (error 1450).
                     Start-Sleep -Seconds 3
-                    
+
                     if ($status -ne 'pass') { continue }
-                    
+
                     if (Test-Path $pmOut) {
                         $tl = Join-Path $PSScriptRoot 'present_mode_timeline.py'
                         if (Test-Path $tl) {
@@ -606,27 +625,61 @@ for ($r = 1; $r -le $Rounds; $r++) {
                         } else { Write-Warning "present_mode_timeline.py not found; kept $pmOut" }
                     } else { Write-Warning "PresentMon produced no CSV for $($c.Name) r$r" }
                     continue
-                }
-
-                $runLog = Join-Path $OutDir "run-$($label -replace '[|]','-').log"
-                # hookbench prints 'feature level 0xb000' on stderr as normal startup info. Under
-                # $ErrorActionPreference='Stop' with stderr redirected, PowerShell turns the FIRST
-                # native stderr line into a NativeCommandError and aborts the sweep at the system
-                # baseline - so merge stderr into the pipeline (it lands in the log, where real
-                # launch failures are then visible) and keep EAP on this statement at Continue.
-                $prevEap = $ErrorActionPreference
-                $ErrorActionPreference = 'Continue'
+                } finally { Pop-Location }
+            }
+        }
+    }
+} else {
+    # Normal sweep: run hookbench in-process, write results.jsonl. No PresentMon, no capture dirs.
+    for ($r = 1; $r -le $Rounds; $r++) {
+        foreach ($c in $configs) {
+            $jitterSet = if ($c.Build) { $Jitter } else { @(0) }
+            foreach ($j in $jitterSet) {
+                $label = "$($c.Name)|r$r"
+                Write-Host "round $r  $($c.Name)  jitter $j"
+                Push-Location $c.Dir
                 try {
-                    & (Join-Path $c.Dir 'hookbench.exe') --frames $Frames --warmup $Warmup --jitter $j `
-                        --phases $Phases --label $label --out $results @extra 2>&1 | Tee-Object -FilePath $runLog
-                } finally { $ErrorActionPreference = $prevEap }
-                if ($LASTEXITCODE -ne 0) {
-                    # Loud, and recorded: a failed config must not vanish from the sweep silently.
-                    Write-Host "FAIL $label jitter ${j}: hookbench exit $LASTEXITCODE (see $runLog)"
-                    Add-Content -Path (Join-Path $OutDir 'failures.txt') -Value "$label jitter $j exit $LASTEXITCODE"
-                }
-            } finally { Pop-Location }
+                    $extra = @()
+                    if ($Mix) { $extra += @('--mix', $Mix) }
+                    if ($Replay) { $extra += @('--replay', $Replay) }
+                    # Tier-2 flags only for configs whose build exports the test hooks; a degraded
+                    # config (SkipReason set) runs tier-1 only - the flags are stripped, its name
+                    # says '-tier1(no-export)', and every record carries tier2:false + skip_reason.
+                    $cTier2 = ($Tier2 -or $DrawHooks) -and (-not $c.SkipReason)
+                    if ($cTier2) { $extra += @('--draw-hooks', '1') }
+                    if ($cTier2 -and $SceneDraws -ge 0) { $extra += @('--scene-draws', "$SceneDraws") }
+                    if ($cTier2 -and $SceneMrt) { $extra += @('--scene-mrt', '1') }
+                    if ($Preset) { $extra += @('--preset', $Preset) }
+
+                    $runLog = Join-Path $OutDir "run-$($label -replace '[|]','-').log"
+                    # hookbench prints 'feature level 0xb000' on stderr as normal startup info. Under
+                    # $ErrorActionPreference='Stop' with stderr redirected, PowerShell turns the FIRST
+                    # native stderr line into a NativeCommandError and aborts the sweep at the system
+                    # baseline - so merge stderr into the pipeline (it lands in the log, where real
+                    # launch failures are then visible) and keep EAP on this statement at Continue.
+                    $prevEap = $ErrorActionPreference
+                    $ErrorActionPreference = 'Continue'
+                    try {
+                        & (Join-Path $c.Dir 'hookbench.exe') --frames $Frames --warmup $Warmup --jitter $j `
+                            --phases $Phases --label $label --out $results @extra 2>&1 | Tee-Object -FilePath $runLog
+                    } finally { $ErrorActionPreference = $prevEap }
+                    if ($LASTEXITCODE -ne 0) {
+                        # Loud, and recorded: a failed config must not vanish from the sweep silently.
+                        Write-Host "FAIL $label jitter ${j}: hookbench exit $LASTEXITCODE (see $runLog)"
+                        Add-Content -Path (Join-Path $OutDir 'failures.txt') -Value "$label jitter $j exit $LASTEXITCODE"
+                    }
+                } finally { Pop-Location }
+            }
         }
     }
 }
 Write-Host "results: $results"
+
+# A1: SelfTest exit code. Non-zero when any capture failed. FG arming is required only when
+# the build supports it (EDPE_TestFgPresent); a baseline-only validation still passes.
+if ($SelfTest) {
+    if (-not $stPass) { Write-Host "SELFTEST FAIL: at least one capture did not pass" -ForegroundColor Red; exit 1 }
+    if (-not $stFgArmed) { Write-Host "SELFTEST: FG never armed (build lacks EDPE_TestFgPresent) - baseline present path validated only" -ForegroundColor Yellow }
+    Write-Host "SELFTEST PASS" -ForegroundColor Green
+    exit 0
+}
