@@ -18,9 +18,12 @@ param(
     [int]$CaptureSeconds = 3,
     # Scene preset passed to hookbench. Default 'day' mirrors run.ps1's -Preset default: a
     # preset-less run reproduces the AMD driver crash noted in the README, so the capture
-    # smoke must never launch without one.
+    # smoke must never launch without one. Empty is normalized to 'day': hookbench's
+    # applyPreset("") fails at startup and the child would die inside the capture window,
+    # making the smoke misreport as "no rows" instead of naming the bad parameter.
     [string]$Preset = 'day'
 )
+if (-not $Preset) { $Preset = 'day' }
 $ErrorActionPreference = 'Continue'
 $here = $PSScriptRoot
 $wrapper = Join-Path $here 'presentmon_run.ps1'
