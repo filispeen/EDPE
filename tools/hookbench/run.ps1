@@ -712,6 +712,12 @@ if ($Capture) {
                     if ($Preset) { $extra += @('--preset', $Preset) }
 
                     $runLog = Join-Path $OutDir "run-$($label -replace '[|]','-').log"
+                    # --bridge: name the DRED path per launch, machine-readable in the tee'd run log
+                    # (the New-RunDir line is stdout-only). Factory coverage never silently lost (Q4).
+                    if ($Bridge -and $c.Build) {
+                        if (Test-Path (Join-Path $c.Dir 'D3D12\D3D12Core.dll')) { Write-Host "bridge DRED path: factory (run $label)" }
+                        else { Write-Host "bridge DRED path: system (run $label - no agility D3D12Core.dll staged)" }
+                    }
                     # hookbench prints 'feature level 0xb000' on stderr as normal startup info. Under
                     # $ErrorActionPreference='Stop' with stderr redirected, PowerShell turns the FIRST
                     # native stderr line into a NativeCommandError and aborts the sweep at the system
