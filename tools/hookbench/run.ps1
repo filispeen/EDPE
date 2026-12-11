@@ -246,7 +246,8 @@ $results = Join-Path $OutDir 'results.jsonl'
 # from prior runs prop up the -SelfTest -Bridge gate when this run's captures skipped (the
 # validator cannot tell old from new) - the stale-evidence twin of B3. A caller-supplied
 # -OutDir (bisect-step.ps1, test_gates.ps1) nests its runs inside its own dir too: no
-# unbounded out\runs\<caller-leaf> accumulation. Pruned after all prechecks, below.
+# unbounded out\runs\<caller-leaf> accumulation - pass a fresh or dedicated directory,
+# staged run dirs land under <OutDir>\runs\. Pruned once, after ALL gates (below).
 $work = Join-Path $OutDir 'runs'
 # FFX is only consumed when tier-2/FG is active (New-RunDir's copy condition and the FG
 # preflight). Discovering it on a tier-1 run would cost time and, when absent, throw before
@@ -491,13 +492,16 @@ foreach ($c in $configs) {
     }
     $mb = if ($c.PSObject.Properties['Mb']) { $c.Mb } else { 'auto' }
     $ds = if ($c.PSObject.Properties['Ds']) { $c.Ds } else { 1 }
-    # Prune this run's own staged dirs NOW - after every precheck above, before the first
-    # New-RunDir. A run that dies at a gate must leave the prior same-stamp run's evidence
-    # intact (a resumed -OutDir still starts from zero captures, just never before a gate).
-    if (Test-Path $work) { Get-ChildItem $work -Directory | ForEach-Object { Remove-Item -Recurse -Force $_.FullName } }
     $c | Add-Member Dir (New-RunDir $c.Name $c.Build $c.Draw $c.Unmap $mb $ds) -Force
 }
 
+# Prune this run's own staged dirs HERE - after EVERY gate (build/exe/FFX/export and the
+# tier-2 degrade probes above, AND the bridge precheck below), before any capture runs.
+# Once, not per config: inside the loop it re-ran on every iteration and a future skip
+# path could bypass it. A run that dies at any gate - including the bridge precheck's
+# throw - leaves the prior same-stamp run's evidence intact (a resumed -OutDir starts
+# from zero captures, never before a gate). Staged dirs themselves are overwritten by
+# Copy-Item -Force in New-RunDir, so staging before the prune is safe.
 if ($Bridge) {
     # Loud precheck (never silent): the DRED code must be INJECTED into each build's dxgi.dll
     # (tools\hookbench\apply_dred_hook.py on the tree before cmake --build). String-probe the
@@ -512,6 +516,8 @@ if ($Bridge) {
         }
     }
 }
+# All gates passed - now prune. See the comment above the bridge precheck for why HERE.
+if (Test-Path $work) { Get-ChildItem $work -Directory | ForEach-Object { Remove-Item -Recurse -Force $_.FullName } }
 
 $meta = [ordered]@{
     started = (Get-Date -Format o); rounds = $Rounds; frames = $Frames; warmup = $Warmup
