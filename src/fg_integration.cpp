@@ -14,6 +14,7 @@
 #include "shader_cache.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -215,9 +216,13 @@ bool FgRuntime::fgDebugView() const {
 }
 
 void FgRuntime::updateMotionNeededLocked() {
+    const bool failed = (configuredBackend_ != FrameGenerationBackend::Off &&
+                         configuredBackend_ == failedBackend_);
+    configuredBackendAtomic_.store(configuredBackend_, std::memory_order_relaxed);
+    initFailedAtomic_.store(failed, std::memory_order_relaxed);
     const bool needed =
         configuredBackend_ != FrameGenerationBackend::Off &&
-        configuredBackend_ != failedBackend_ &&
+        !failed &&
         !D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc();
     motionNeeded_.store(needed, std::memory_order_relaxed);
 }
@@ -636,6 +641,9 @@ void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
     lastValidRenderW_ = 0;
     lastValidRenderH_ = 0;
     missedSnapLogCount_ = 0;
+    hasLoggedDlssgInputs_ = false;
+    lastLoggedDlssgDilated_ = false;
+    lastLoggedViewmodelNearScale_ = 1.0f;
 
     telemetry_.active = false;
     telemetry_.inGameVsyncActive = false;
@@ -1085,9 +1093,11 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         if (!depthCopied && extractDepthToShared(ctx11.Get(), snap.depthSrv, renderW, renderH, slot)) {
             in.depth = sharedDepth_[slot].d3d12.Get();
         }
+        DXGI_FORMAT hudlessRawFmt = DXGI_FORMAT_UNKNOWN;
         if (snap.hudlessColorTex) {
             D3D11_TEXTURE2D_DESC hlDesc{};
             snap.hudlessColorTex->GetDesc(&hlDesc);
+            hudlessRawFmt = hlDesc.Format;
             if (hlDesc.Width == bbDesc.Width && hlDesc.Height == bbDesc.Height &&
                 areCopyCompatible(hlDesc.Format, cleanFormat)) {
                 if (sameD3D12Device && snap.hudlessColorTex == upscalerOut.outputD3D11 &&
@@ -1133,8 +1143,47 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         in.motionScaleY = snap.motionScaleY;
         in.cameraNow = snap.cameraNow;
         in.cameraPrevious = snap.cameraPrevious;
+        in.motionVectorsDilated = snap.motionVectorsDilated;
         in.isPauseOrMenu = !(in.depth != nullptr && in.motionVectors != nullptr);
         evalCtx.enabled = true;
+        if (manager_.selectedBackend() == FrameGenerationBackend::NvidiaDlssG) {
+            if (!hasLoggedDlssgInputs_ ||
+                snap.motionVectorsDilated != lastLoggedDlssgDilated_ ||
+                std::fabs(snap.viewmodelNearScale - lastLoggedViewmodelNearScale_) > 1e-3f ||
+                hudlessRawFmt != lastLoggedHudlessFmt_ ||
+                bbDesc.Format != lastLoggedBbRawFmt_ ||
+                cleanFormat != lastLoggedBbCleanFmt_ ||
+                renderW != lastLoggedDlssgRenderW_ ||
+                renderH != lastLoggedDlssgRenderH_ ||
+                bbDesc.Width != lastLoggedDlssgOutW_ ||
+                bbDesc.Height != lastLoggedDlssgOutH_ ||
+                in.isHdr != lastLoggedDlssgHdr_) {
+                hasLoggedDlssgInputs_ = true;
+                lastLoggedDlssgDilated_ = snap.motionVectorsDilated;
+                lastLoggedViewmodelNearScale_ = snap.viewmodelNearScale;
+                lastLoggedHudlessFmt_ = hudlessRawFmt;
+                lastLoggedBbRawFmt_ = bbDesc.Format;
+                lastLoggedBbCleanFmt_ = cleanFormat;
+                lastLoggedDlssgRenderW_ = renderW;
+                lastLoggedDlssgRenderH_ = renderH;
+                lastLoggedDlssgOutW_ = bbDesc.Width;
+                lastLoggedDlssgOutH_ = bbDesc.Height;
+                lastLoggedDlssgHdr_ = in.isHdr;
+                wchar_t dlssgMsg[256]{};
+                std::swprintf(
+                    dlssgMsg, 256,
+                    L"EDPE FgRuntime: DLSS-G inputs dilated=%d viewmodelNearScale=%.4f hudlessFmt=%u bbRawFmt=%u bbCleanFmt=%u render=%ux%u out=%ux%u hdr=%d",
+                    snap.motionVectorsDilated ? 1 : 0,
+                    snap.viewmodelNearScale,
+                    static_cast<unsigned>(hudlessRawFmt),
+                    static_cast<unsigned>(bbDesc.Format),
+                    static_cast<unsigned>(cleanFormat),
+                    renderW, renderH,
+                    bbDesc.Width, bbDesc.Height,
+                    in.isHdr ? 1 : 0);
+                EdpeLog(dlssgMsg);
+            }
+        }
     } else {
         in.cameraNow.worldFromView[0] = 1.0f;
         in.cameraNow.worldFromView[5] = 1.0f;

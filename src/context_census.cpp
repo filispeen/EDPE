@@ -2,6 +2,7 @@
 #include "context_census.h"
 #include "crash_logger.h"
 #include "camera_delta.h"
+#include "camera_trace.h"
 #include "dxbc_fanout.h"
 #include "elite_camera.h"
 #include "cobra_camera_inject.h"
@@ -687,6 +688,74 @@ struct UnmapFrameStats {
 };
 static UnmapFrameStats s_ustat{};
 static std::atomic<uint64_t> s_valid_camera_seen_counter{0};
+std::atomic<UINT> s_observed_scene_width{0};
+std::atomic<UINT> s_observed_scene_height{0};
+std::atomic<UINT> s_swapchain_width{0};
+std::atomic<UINT> s_swapchain_height{0};
+
+struct MvReadbackSlot {
+    ID3D11Texture2D* staging = nullptr;
+    unsigned long long frame = ~0ull;
+    float predMvX = std::numeric_limits<float>::quiet_NaN();
+    float predMvY = std::numeric_limits<float>::quiet_NaN();
+    bool pending = false;
+};
+
+struct CameraTraceState {
+    static constexpr size_t kMvRingSize = 3;
+    bool armed = false;
+    bool finished = false;
+    bool flushed = false;
+    bool mvReadbackDisabled = false;
+    unsigned capturedFrames = 0;
+    unsigned framesSinceFinished = 0;
+    unsigned long long lastPredMvFrame = ~0ull;
+    unsigned long long lastEnqueuedMvFrame = ~0ull;
+    float lastPredMvX = std::numeric_limits<float>::quiet_NaN();
+    float lastPredMvY = std::numeric_limits<float>::quiet_NaN();
+    LARGE_INTEGER lastCommitQpc{};
+    LARGE_INTEGER qpcFreq{};
+    std::vector<std::wstring> lines;
+    MvReadbackSlot mvRing[kMvRingSize]{};
+    size_t mvWriteIdx = 0;
+
+    bool hasPendingMvSlots() const {
+        for (size_t i = 0; i < kMvRingSize; ++i) {
+            if (mvRing[i].pending) return true;
+        }
+        return false;
+    }
+
+    void releaseGpuResources() {
+        for (size_t i = 0; i < kMvRingSize; ++i) {
+            if (mvRing[i].staging) {
+                mvRing[i].staging->Release();
+                mvRing[i].staging = nullptr;
+            }
+            mvRing[i].frame = ~0ull;
+            mvRing[i].predMvX = std::numeric_limits<float>::quiet_NaN();
+            mvRing[i].predMvY = std::numeric_limits<float>::quiet_NaN();
+            mvRing[i].pending = false;
+        }
+        mvWriteIdx = 0;
+    }
+};
+
+static CameraTraceState s_cam_trace{};
+static edpe::FrameCameraTraceStats s_frame_cam_trace{};
+
+// Must be called exclusively under g_scene_ctx_mutex.
+static void extractCameraTraceLinesForFlush(std::vector<std::wstring>& outLines) {
+    if (!s_cam_trace.flushed && !s_cam_trace.lines.empty()) {
+        wchar_t doneMsg[128];
+        swprintf_s(doneMsg, L"EDPE CAMTRACE: capture complete frames=%u", s_cam_trace.capturedFrames);
+        s_cam_trace.lines.emplace_back(doneMsg);
+        std::swap(outLines, s_cam_trace.lines);
+        s_cam_trace.finished = true;
+        s_cam_trace.flushed = true;
+        s_cam_trace.releaseGpuResources();
+    }
+}
 
 // Frame timing for kinematic 2nd-order prediction
 static float s_last_frame_dt = 0.01667f;
@@ -979,6 +1048,7 @@ inline void commitMainCamera(unsigned long long rendered_frame, bool& out_scene_
         s_probe_fallback_frame == rendered_frame &&
         s_camera_now.scaleX > 0.0f &&
         s_consecutive_fallback_frames == 0;
+    const bool traceFallbackBranch = !(haveNormalStaged || useWorldZoomFallback || useProbeOrientationFallback);
 
     out_scene_cut = false;
     s_last_committed_origin_reanchor = false;
@@ -1229,6 +1299,92 @@ inline void commitMainCamera(unsigned long long rendered_frame, bool& out_scene_
         }
     }
     s_last_committed_scene_cut = out_scene_cut;
+
+    const auto& traceCfg = edpe::Config::instance();
+    if (traceCfg.cameraTraceEnabled && !s_cam_trace.finished) {
+        if (s_frame_cam_trace.frame != rendered_frame) {
+            s_frame_cam_trace.resetForFrame(rendered_frame);
+        }
+        if (s_cam_trace.qpcFreq.QuadPart == 0) {
+            QueryPerformanceFrequency(&s_cam_trace.qpcFreq);
+        }
+        LARGE_INTEGER nowQpc{};
+        QueryPerformanceCounter(&nowQpc);
+        float dtMs = 0.0f;
+        if (s_cam_trace.lastCommitQpc.QuadPart != 0 && s_cam_trace.qpcFreq.QuadPart > 0) {
+            dtMs = static_cast<float>(
+                static_cast<double>(nowQpc.QuadPart - s_cam_trace.lastCommitQpc.QuadPart) * 1000.0 /
+                static_cast<double>(s_cam_trace.qpcFreq.QuadPart));
+        }
+        s_cam_trace.lastCommitQpc = nowQpc;
+
+        if (s_camera_now.scaleX > 0.0f) {
+            float traceDeg = 0.0f;
+            float traceDist = 0.0f;
+            if (s_camera_previous.scaleX > 0.0f) {
+                const edpe::CameraDelta td = edpe::cameraDelta(s_camera_previous, s_camera_now);
+                traceDeg = static_cast<float>(td.rotationDeg);
+                traceDist = static_cast<float>(td.translation);
+            }
+            UINT renderW = s_observed_scene_width.load(std::memory_order_relaxed);
+            UINT renderH = s_observed_scene_height.load(std::memory_order_relaxed);
+            if (renderW == 0 || renderH == 0) {
+                renderW = s_swapchain_width.load(std::memory_order_relaxed);
+                renderH = s_swapchain_height.load(std::memory_order_relaxed);
+            }
+            const bool onFootNow = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
+            if (!s_cam_trace.armed &&
+                traceDeg >= 0.25f &&
+                !out_scene_cut &&
+                (!traceCfg.cameraTraceOnFootOnly || onFootNow)) {
+                s_cam_trace.armed = true;
+                const size_t cap = traceCfg.cameraTraceMvReadback
+                    ? (static_cast<size_t>(traceCfg.cameraTraceMaxFrames) * 2u + 4u)
+                    : (static_cast<size_t>(traceCfg.cameraTraceMaxFrames) + 4u);
+                s_cam_trace.lines.reserve(cap);
+            }
+            if (s_cam_trace.armed) {
+                const edpe::CameraAngularStep step = (s_camera_previous.scaleX > 0.0f)
+                    ? edpe::computeCameraAngularStep(s_camera_previous, s_camera_now, renderW, renderH)
+                    : edpe::CameraAngularStep{};
+                s_cam_trace.lastPredMvFrame = rendered_frame;
+                s_cam_trace.lastPredMvX = step.predMvX;
+                s_cam_trace.lastPredMvY = step.predMvY;
+                wchar_t traceMsg[512];
+                swprintf_s(traceMsg,
+                    L"EDPE CAMTRACE: frame=%llu dtMs=%.2f deg=%.2f yaw=%.2f pitch=%.2f predMvX=%.2f predMvY=%.2f dist=%.4f sx=%.4f sy=%.4f depthB=%.5f cb=0x%llX idx=%u/%u wr=%u flt=%u ovDeg=%.3f inS=%d ok=%d skipIpd=%d fb=%d cut=%d onFoot=%d",
+                    rendered_frame,
+                    dtMs,
+                    traceDeg,
+                    step.yawDeg,
+                    step.pitchDeg,
+                    step.predMvX,
+                    step.predMvY,
+                    traceDist,
+                    s_camera_now.scaleX,
+                    s_camera_now.scaleY,
+                    s_camera_now.depthB,
+                    static_cast<unsigned long long>(s_frame_cam_trace.winnerCbPtr),
+                    s_frame_cam_trace.winnerUnmapIdx,
+                    s_frame_cam_trace.candidateCount,
+                    s_frame_cam_trace.stageWrites,
+                    s_frame_cam_trace.fltHits,
+                    s_frame_cam_trace.maxOverwriteRotDeg,
+                    s_frame_cam_trace.winnerInScene ? 1 : 0,
+                    s_frame_cam_trace.winnerParseOk ? 1 : 0,
+                    s_frame_cam_trace.winnerSkipOnFootIpd ? 1 : 0,
+                    traceFallbackBranch ? 1 : 0,
+                    out_scene_cut ? 1 : 0,
+                    onFootNow ? 1 : 0);
+                s_cam_trace.lines.emplace_back(traceMsg);
+                ++s_cam_trace.capturedFrames;
+                if (s_cam_trace.capturedFrames >= traceCfg.cameraTraceMaxFrames) {
+                    s_cam_trace.finished = true;
+                }
+            }
+        }
+    }
+    s_frame_cam_trace.resetForFrame();
 }
 Microsoft::WRL::ComPtr<ID3D11Texture2D> scene_depth_source;
 Microsoft::WRL::ComPtr<ID3D11Texture2D> scene_ldr_source;
@@ -1240,11 +1396,7 @@ unsigned long long scene_hdr_color_frame = ~0ull;
 Microsoft::WRL::ComPtr<ID3D11Texture2D> s_last_full_hdr_post_source;
 unsigned long long s_last_full_hdr_post_frame = ~0ull;
 std::array<ID3D11Resource*, 4> s_gbuffer_resources{}; // Weak; compared within current frame only.
-std::atomic<UINT> s_observed_scene_width{0};
-std::atomic<UINT> s_observed_scene_height{0};
 unsigned long long s_observed_scene_frame = ~0ull;
-std::atomic<UINT> s_swapchain_width{0};
-std::atomic<UINT> s_swapchain_height{0};
 std::atomic<UINT> s_recon_output_width{0};
 std::atomic<UINT> s_recon_output_height{0};
 std::atomic<UINT> s_observed_display_dsv_width{0};
@@ -7276,6 +7428,12 @@ static std::atomic<unsigned long long> s_weapon_motion_frame_atomic{~0ull};
 static bool s_weapon_motion_on_foot = false;
 static std::atomic<bool> s_weapon_motion_on_foot_atomic{false};
 static bool s_weapon_motion_logged_active = false;
+static float              s_frame_viewmodel_depth_b = 0.0f;
+static unsigned long long s_frame_viewmodel_depth_b_frame = ~0ull;
+static bool               s_vm_jittered_cur = false;
+static unsigned long long s_vm_jittered_cur_frame = ~0ull;
+static bool               s_vm_jittered_prev = true;
+static float s_last_viewmodel_near_scale = 1.0f;
 static std::atomic<bool> s_scene_depth_bound{false};
 static std::atomic<ID3D11Texture2D*> s_scene_depth_raw{nullptr};
 static std::atomic<ID3D11DepthStencilView*> s_scene_depth_dsv_raw{nullptr};
@@ -7300,9 +7458,10 @@ static void beginWeaponMotionFrameIfNeeded(ID3D11DeviceContext* context, unsigne
             h = dd.Height;
         }
         const float nearM = (s_camera_now.depthB > 0.0f) ? s_camera_now.depthB : edpe::kDefaultWorldNearM;
+        const bool onFoot = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
         s_weapon_motion.setCurrentFrame(cur);
         s_weapon_motion.beginFrame(context, w, h, nearM, nearM);
-        s_weapon_motion_on_foot = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
+        s_weapon_motion_on_foot = onFoot;
         s_weapon_motion_on_foot_atomic.store(s_weapon_motion_on_foot, std::memory_order_release);
         s_weapon_motion_frame = cur;
         s_weapon_motion_frame_atomic.store(cur, std::memory_order_release);
@@ -9095,6 +9254,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
             if (motion_color_frame == cur_frame && s_ustat.gbufStartIdx == 0) s_ustat.gbufStartIdx = s_ustat.total;
             bool is_main_camera = false;
             bool is_subpass_camera = false;
+            bool vmSubpassCandidate = false;
             float* mutable_unmap_words = static_cast<float*>(mapped_ptr);
             // Snapshot camera & projection blocks once into cached stack memory to avoid
             // repeated uncached reads from write-combined D3D11_MAP_WRITE_DISCARD buffers.
@@ -9467,6 +9627,10 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                     const size_t curSubpassCnt = s_scene_subpasses.countForFrame(cur_frame);
                     const float curVpW = words[cbLayout.vpWidthWord];
                     const float curVpH = words[cbLayout.vpHeightWord];
+                    const bool camTraceActive = edpe::Config::instance().cameraTraceEnabled && !s_cam_trace.finished;
+                    if (camTraceActive) {
+                        s_frame_cam_trace.recordCandidate(cur_frame);
+                    }
                     const bool fltHit =
                         (parse_ok && memoSameCamProj &&
                          s_cut_rejection_streak == 0 &&
@@ -9485,6 +9649,9 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                          s_cb1_flt_is_cb1_subpass == is_cb1_subpass &&
                          s_cb1_flt_matches_world == matches_world_cb1);
                     if (fltHit) {
+                        if (camTraceActive) {
+                            s_frame_cam_trace.recordFltHit();
+                        }
                         if (s_cb1_flt_is_probe) {
                             s_probe_seen_this_frame = true;
                             ++s_ustat.probe;
@@ -9593,7 +9760,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         ((!hasStagedForFrame &&
                           isAuthoritativeMainSceneCamera(
                               words, cb_word_count, parsed_camera,
-                              outW, outH, s_camera_now, s_last_valid_velocity, dtRatio, local_proj1080, !allow_fallback_recovery, local_world140, local_skybox256)) ||
+                              outW, outH, s_camera_now, s_last_valid_velocity, dtRatio, local_proj1080, edpe::shouldCheckStereoProbeVsCommitted(allow_fallback_recovery, skipOnFootIpdProbe), local_world140, local_skybox256)) ||
                          (hasStagedForFrame &&
                           (isAuthoritativeMainSceneCamera(
                                words, cb_word_count, parsed_camera,
@@ -9601,7 +9768,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                            (promote_over_probe &&
                             isAuthoritativeMainSceneCamera(
                                 words, cb_word_count, parsed_camera,
-                                outW, outH, s_camera_now, s_last_valid_velocity, dtRatio, local_proj1080, true, local_world140, local_skybox256)) ||
+                                outW, outH, s_camera_now, s_last_valid_velocity, dtRatio, local_proj1080, edpe::shouldCheckStereoProbeVsCommitted(allow_fallback_recovery, skipOnFootIpdProbe), local_world140, local_skybox256)) ||
                            (!s_staged_from_in_scene && in_main_scene &&
                             isAuthoritativeMainSceneCamera(
                                 words, cb_word_count, parsed_camera,
@@ -9800,6 +9967,14 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                                 s_cut_rejection_streak = 0;
                             }
                             s_teleport_hold_state.onStagedWin(in_main_scene, is_teleport_hold_candidate);
+                            if (camTraceActive) {
+                                const float ovRotDeg = (s_has_staged_camera && s_staged_camera_frame == cur_frame)
+                                    ? static_cast<float>(edpe::cameraDelta(s_staged_camera, parsed_camera).rotationDeg)
+                                    : 0.0f;
+                                s_frame_cam_trace.recordStageWrite(
+                                    reinterpret_cast<uintptr_t>(resource), ovRotDeg,
+                                    in_main_scene, parse_ok, skipOnFootIpdProbe);
+                            }
                             s_staged_camera = parsed_camera;
                             s_has_staged_camera = true;
                             s_staged_camera_frame = cur_frame;
@@ -9878,6 +10053,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         if (distinctSubpassProjection) {
                             const auto* existingSubpass = s_scene_subpasses.find(
                                 cur_frame, parsed_camera.scaleX, parsed_camera.scaleY, parsed_camera.depthB);
+                            bool lockJitter = false;
                             if (existingSubpass) {
                                 // Keep the frame's locked sub-pass jitter decision across Z-prepass and G-buffer.
                                 if (existingSubpass->jittered) {
@@ -9922,12 +10098,34 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                                         EdpeLog(vmMsg);
                                     }
                                 }
-                                const bool lockJitter = s_scene_subpasses.recordOrGet(
+                                lockJitter = s_scene_subpasses.recordOrGet(
                                     cur_frame, parsed_camera.scaleX, parsed_camera.scaleY,
                                     parsed_camera.depthB, poseOk);
                                 if (lockJitter) {
                                     is_main_camera = true;
                                     is_subpass_camera = true;
+                                }
+                            }
+                            if (edpe::cobra_camera::MapFocusPoller::isOnFootActive()) {
+                                const float worldNearRef =
+                                    (nearRef != nullptr && nearRef->depthB > 1e-4f) ? nearRef->depthB :
+                                    (s_has_staged_camera && s_staged_camera_frame == cur_frame && s_staged_camera.depthB > 1e-4f) ? s_staged_camera.depthB :
+                                    (s_camera_now.scaleX > 0.0f && s_camera_now.depthB > 1e-4f) ? s_camera_now.depthB : edpe::kDefaultWorldNearM;
+                                if (parsed_camera.depthB >= 0.04f && parsed_camera.depthB <= 0.15f &&
+                                    parsed_camera.depthB > worldNearRef + 1e-3f) {
+                                    const bool subpassAccepted =
+                                        existingSubpass ? existingSubpass->jittered : lockJitter;
+                                    if (subpassAccepted) {
+                                        s_frame_viewmodel_depth_b = parsed_camera.depthB;
+                                        s_frame_viewmodel_depth_b_frame = cur_frame;
+                                        vmSubpassCandidate = true;
+                                    } else if (!existingSubpass && cb1EyeConfirmed &&
+                                               !(s_vm_jittered_cur_frame == cur_frame && s_vm_jittered_cur)) {
+                                        s_frame_viewmodel_depth_b = parsed_camera.depthB;
+                                        s_frame_viewmodel_depth_b_frame = cur_frame;
+                                        s_vm_jittered_cur = false;
+                                        s_vm_jittered_cur_frame = cur_frame;
+                                    }
                                 }
                             }
                         }
@@ -10258,6 +10456,15 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 } else {
                     jitter_rejection_count.fetch_add(1, std::memory_order_relaxed);
                 }
+                }
+            }
+            if (vmSubpassCandidate) {
+                if (jitter_applied_this_unmap) {
+                    s_vm_jittered_cur = true;
+                    s_vm_jittered_cur_frame = cur_frame;
+                } else if (!(s_vm_jittered_cur_frame == cur_frame && s_vm_jittered_cur)) {
+                    s_vm_jittered_cur = false;
+                    s_vm_jittered_cur_frame = cur_frame;
                 }
             }
             if (!jitter_applied_this_unmap) {
@@ -11709,6 +11916,8 @@ static unsigned long long s_last_fg_motion_frame = ~0ull;
 static bool s_last_fg_pause_menu = false;
 static int s_last_fg_composite_path = 0;
 static bool s_last_fg_has_hud_draws = false;
+static bool s_last_fg_motion_dilated = false;
+static std::atomic<bool> s_fg_dilate_mvec{false};
 
 static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_debounced_offscreen_color;
 static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_pending_offscreen_color;
@@ -12474,6 +12683,13 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_last_fg_hudless_texture.Reset();
         s_last_fg_motion_tex.Reset();
         s_last_fg_motion_srv.Reset();
+        s_last_fg_motion_dilated = false;
+        s_frame_viewmodel_depth_b = 0.0f;
+        s_frame_viewmodel_depth_b_frame = ~0ull;
+        s_vm_jittered_cur = false;
+        s_vm_jittered_cur_frame = ~0ull;
+        s_vm_jittered_prev = true;
+        s_last_viewmodel_near_scale = 1.0f;
         s_last_fg_depth_tex.Reset();
         s_last_fg_depth_srv.Reset();
         s_last_fg_color_srv.Reset();
@@ -12498,6 +12714,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         edpe::UiLayer::instance().shutdown();
         resetHudMaskResources(nullptr);
         s_gpu_pass_timer.reset();
+        s_cam_trace.releaseGpuResources();
         s_temporal_resources_device = device.Get();
     }
 
@@ -12822,9 +13039,23 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                              s_jitter_debug_view.load(std::memory_order_relaxed) ||
                              want_motion_class_debug ||
                              edpe::FgRuntime::instance().isMotionNeeded();
+    const auto& fgRt = edpe::FgRuntime::instance();
+    const bool wantFgDilate =
+        s_fg_dilate_mvec.load(std::memory_order_relaxed) &&
+        fgRt.isMotionNeeded() &&
+        fgRt.configuredBackend() == edpe::FrameGenerationBackend::NvidiaDlssG &&
+        !fgRt.isInitFailed() &&
+        !s_zero_motion_vectors.load(std::memory_order_relaxed);
+    ID3D11UnorderedAccessView* fgDilateOutUav = nullptr;
+    ID3D11Texture2D* fgDilateOutTex = nullptr;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> motionTexture;
     ID3D11ShaderResourceView* activeMotionSrv = nullptr;
     ID3D11ShaderResourceView* prevDepthSrv = nullptr;
+    const bool strictOnFoot = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
+    const bool curVmJit = (strictOnFoot && s_vm_jittered_cur_frame == rendered)
+        ? s_vm_jittered_cur
+        : true;
+    const bool prevVmJit = s_vm_jittered_prev;
     if (need_motion) {
         if (s_motion_depth_swapped_frame != rendered) {
             if (s_motion_prev_depth && s_motion_prev_depth_view) {
@@ -12868,6 +13099,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::MotionPass);
             if (s_zero_motion_vectors.load(std::memory_order_relaxed)) {
                 motion_pass->clear(context);
+                s_last_viewmodel_near_scale = 1.0f;
                 s_last_emissive_reactive_active.store(false, std::memory_order_relaxed);
                 s_last_celestial_count.store(0u, std::memory_order_relaxed);
             } else {
@@ -12896,6 +13128,18 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 if (eval_reset || origin_reanchor) {
                     s_weapon_motion.resetTrackedShips();
                 }
+                const float worldNearM =
+                    (std::isfinite(s_camera_now.depthB) && s_camera_now.depthB > 0.0f)
+                        ? s_camera_now.depthB
+                        : edpe::kDefaultWorldNearM;
+                float weaponNearM = worldNearM;
+                float vmNearScale = 1.0f;
+                if (strictOnFoot &&
+                    s_frame_viewmodel_depth_b_frame == rendered &&
+                    s_frame_viewmodel_depth_b > worldNearM + 1e-3f) {
+                    weaponNearM = s_frame_viewmodel_depth_b;
+                    vmNearScale = std::clamp(worldNearM / weaponNearM, 0.05f, 1.0f);
+                }
                 ID3D11ShaderResourceView* weaponMotionSrv = nullptr;
                 if (!eval_reset &&
                     s_weapon_motion.isInitialized() &&
@@ -12909,8 +13153,14 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                             g_is_evaluating_upscaler.store(prev, std::memory_order_release);
                         }
                     } wmEvalGuard;
-                    const bool vmJittered = (jx != 0.0f || jy != 0.0f || prev_jx != 0.0f || prev_jy != 0.0f);
-                    if (s_weapon_motion.resolve(context, jx, jy, prev_jx, prev_jy, vmJittered,
+                    s_weapon_motion.setNearPlanes(worldNearM, weaponNearM);
+                    const float effJx     = curVmJit  ? jx      : 0.0f;
+                    const float effJy     = curVmJit  ? jy      : 0.0f;
+                    const float effPrevJx = prevVmJit ? prev_jx : 0.0f;
+                    const float effPrevJy = prevVmJit ? prev_jy : 0.0f;
+                    const bool  applyJitter =
+                        (effJx != 0.0f || effJy != 0.0f || effPrevJx != 0.0f || effPrevJy != 0.0f);
+                    if (s_weapon_motion.resolve(context, effJx, effJy, effPrevJx, effPrevJy, applyJitter,
                                                 motion_depth_view.Get())) {
                         weaponMotionSrv = s_weapon_motion.weaponMotionSrv();
                         if (!s_weapon_motion_logged_active) {
@@ -12988,18 +13238,26 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     (activeBackend == edpe::UpscalerBackend::Taa ||
                      (activeBackend == edpe::UpscalerBackend::AmdFsr && !upscaler.isFsr4Running()) ||
                      activeBackend == edpe::UpscalerBackend::DittoSr);
+                s_last_viewmodel_near_scale = vmNearScale;
                 edpe::MotionPassExternalOutputs extMotionOut{};
                 const edpe::MotionPassExternalOutputs* extMotionPtr = nullptr;
                 {
                     Microsoft::WRL::ComPtr<ID3D11DeviceContext4> ctx4;
                     if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&ctx4))) && ctx4) {
-                        bool gotExt = upscaler.acquireSharedMotionDepthSlot(
+                        const bool extFromUpscaler = upscaler.acquireSharedMotionDepthSlot(
                             ctx4.Get(), depthDesc.Width, depthDesc.Height, &extMotionOut);
-                        if (!gotExt && edpe::FgRuntime::instance().isMotionNeeded()) {
-                            gotExt = edpe::FgRuntime::instance().acquireSharedMotionDepthSlot(
+                        const bool extFromFg =
+                            !extFromUpscaler && fgRt.isMotionNeeded() &&
+                            edpe::FgRuntime::instance().acquireSharedMotionDepthSlot(
                                 ctx4.Get(), depthDesc.Width, depthDesc.Height, &extMotionOut);
-                        }
-                        if (gotExt) {
+                        if (extFromUpscaler || extFromFg) {
+                            if (wantFgDilate && extFromFg && extMotionOut.motionUav && extMotionOut.motionTex) {
+                                fgDilateOutUav = extMotionOut.motionUav;
+                                fgDilateOutTex = extMotionOut.motionTex;
+                                extMotionOut.motionTex = nullptr;
+                                extMotionOut.motionUav = nullptr;
+                                extMotionOut.motionSrv = nullptr;
+                            }
                             if (willRunResidualFlow) {
                                 extMotionOut.motionTex = nullptr;
                                 extMotionOut.motionUav = nullptr;
@@ -13034,7 +13292,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     /*holoMask=*/holoMaskSrv,
                     /*keepPrevCanonicalDepth=*/keepPrevCanonical,
                     /*externalOutputs=*/extMotionPtr,
-                    /*conservativeReactive=*/isNvidiaBackend);
+                    /*conservativeReactive=*/isNvidiaBackend,
+                    /*viewmodelNearScale=*/s_last_viewmodel_near_scale);
                 if (s_celestial_motion.isInitialized()) {
                     s_celestial_motion.beginFrame();
                 }
@@ -13048,6 +13307,151 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             EdpeLog(L"EDPE: MotionPass first dispatch completed");
         }
         if (!motionOk || !motion_pass->output()) return;
+
+        const auto& mvTraceCfg = edpe::Config::instance();
+        if (mvTraceCfg.cameraTraceEnabled &&
+            mvTraceCfg.cameraTraceMvReadback &&
+            s_cam_trace.armed &&
+            !s_cam_trace.flushed &&
+            !s_cam_trace.mvReadbackDisabled) {
+            auto disableMvReadback = [&](HRESULT hr) {
+                s_cam_trace.mvReadbackDisabled = true;
+                s_cam_trace.releaseGpuResources();
+                wchar_t errMsg[128];
+                swprintf_s(errMsg, L"EDPE CAMTRACE MV: disabled hr=0x%08X", static_cast<unsigned>(hr));
+                s_cam_trace.lines.emplace_back(errMsg);
+            };
+
+            if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE ||
+                !motion_pass || !motion_pass->output()) {
+                disableMvReadback(E_INVALIDARG);
+            } else {
+                Microsoft::WRL::ComPtr<ID3D11Resource> motionRes;
+                motion_pass->output()->GetResource(&motionRes);
+                Microsoft::WRL::ComPtr<ID3D11Texture2D> motionTex;
+                const HRESULT qiHr = motionRes ? motionRes.As(&motionTex) : E_INVALIDARG;
+                D3D11_TEXTURE2D_DESC mdesc{};
+                if (SUCCEEDED(qiHr) && motionTex) {
+                    motionTex->GetDesc(&mdesc);
+                }
+                if (FAILED(qiHr) || !motionTex ||
+                    mdesc.Format != DXGI_FORMAT_R16G16_FLOAT ||
+                    mdesc.SampleDesc.Count != 1 ||
+                    mdesc.ArraySize != 1 ||
+                    mdesc.Width < 8 || mdesc.Height < 8) {
+                    disableMvReadback(E_INVALIDARG);
+                } else {
+                    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+                    motionTex->GetDevice(&dev);
+                    if (!dev) {
+                        disableMvReadback(E_INVALIDARG);
+                    } else {
+                        for (size_t i = 0; i < CameraTraceState::kMvRingSize; ++i) {
+                            if (s_cam_trace.mvRing[i].staging) {
+                                Microsoft::WRL::ComPtr<ID3D11Device> slotDev;
+                                s_cam_trace.mvRing[i].staging->GetDevice(&slotDev);
+                                if (slotDev.Get() != dev.Get()) {
+                                    s_cam_trace.releaseGpuResources();
+                                    break;
+                                }
+                            }
+                        }
+
+                        // Step A (Poll)
+                        for (size_t i = 0; i < CameraTraceState::kMvRingSize; ++i) {
+                            auto& slot = s_cam_trace.mvRing[i];
+                            if (!slot.pending || !slot.staging) continue;
+                            D3D11_MAPPED_SUBRESOURCE mapped{};
+                            const HRESULT mapHr = context->Map(
+                                slot.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+                            if (mapHr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                                continue;
+                            }
+                            if (FAILED(mapHr)) {
+                                slot.pending = false;
+                                if (mapHr == DXGI_ERROR_DEVICE_REMOVED || mapHr == DXGI_ERROR_DEVICE_RESET) {
+                                    disableMvReadback(mapHr);
+                                    break;
+                                }
+                                continue;
+                            }
+                            if (mapped.pData != nullptr && mapped.RowPitch >= 5u * 4u) {
+                                const auto* words16 = static_cast<const uint16_t*>(mapped.pData);
+                                float vx[5]{};
+                                float vy[5]{};
+                                for (int s = 0; s < 5; ++s) {
+                                    vx[s] = edpe::halfToFloat(words16[s * 2 + 0]);
+                                    vy[s] = edpe::halfToFloat(words16[s * 2 + 1]);
+                                }
+                                const edpe::MvSampleStats stats = edpe::computeMvSampleStats(vx, vy);
+                                context->Unmap(slot.staging, 0);
+                                slot.pending = false;
+                                wchar_t mvMsg[512];
+                                swprintf_s(mvMsg,
+                                    L"EDPE CAMTRACE MV: frame=%llu predMvX=%.2f predMvY=%.2f valid=%u medMvX=%.2f medMvY=%.2f maxAbsX=%.2f samples=[(%.1f,%.1f),(%.1f,%.1f),(%.1f,%.1f),(%.1f,%.1f),(%.1f,%.1f)]",
+                                    slot.frame,
+                                    slot.predMvX, slot.predMvY,
+                                    stats.validCount, stats.medMvX, stats.medMvY, stats.maxAbsX,
+                                    vx[0], vy[0], vx[1], vy[1], vx[2], vy[2], vx[3], vy[3], vx[4], vy[4]);
+                                s_cam_trace.lines.emplace_back(mvMsg);
+                            } else {
+                                context->Unmap(slot.staging, 0);
+                                slot.pending = false;
+                            }
+                        }
+
+                        // Step B (Enqueue)
+                        if ((!s_cam_trace.finished || rendered == s_cam_trace.lastPredMvFrame) &&
+                            rendered != s_cam_trace.lastEnqueuedMvFrame &&
+                            !s_cam_trace.mvReadbackDisabled) {
+                            auto& slot = s_cam_trace.mvRing[s_cam_trace.mvWriteIdx];
+                            if (!slot.pending) {
+                                if (!slot.staging) {
+                                    D3D11_TEXTURE2D_DESC sd{};
+                                    sd.Width = 5;
+                                    sd.Height = 1;
+                                    sd.MipLevels = 1;
+                                    sd.ArraySize = 1;
+                                    sd.Format = DXGI_FORMAT_R16G16_FLOAT;
+                                    sd.SampleDesc.Count = 1;
+                                    sd.Usage = D3D11_USAGE_STAGING;
+                                    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                                    const HRESULT createHr = dev->CreateTexture2D(&sd, nullptr, &slot.staging);
+                                    if (FAILED(createHr) || !slot.staging) {
+                                        disableMvReadback(FAILED(createHr) ? createHr : E_FAIL);
+                                    }
+                                }
+                                if (slot.staging && !s_cam_trace.mvReadbackDisabled) {
+                                    const UINT y = static_cast<UINT>(std::clamp(
+                                        static_cast<int>(0.45f * static_cast<float>(mdesc.Height)),
+                                        0, static_cast<int>(mdesc.Height) - 1));
+                                    constexpr float kXFracs[5] = {0.25f, 0.375f, 0.50f, 0.625f, 0.75f};
+                                    for (UINT s = 0; s < 5; ++s) {
+                                        const UINT x = static_cast<UINT>(std::clamp(
+                                            static_cast<int>(kXFracs[s] * static_cast<float>(mdesc.Width)),
+                                            0, static_cast<int>(mdesc.Width) - 1));
+                                        const D3D11_BOX box{x, y, 0, x + 1, y + 1, 1};
+                                        context->CopySubresourceRegion(
+                                            slot.staging, 0, s, 0, 0, motionTex.Get(), 0, &box);
+                                    }
+                                    slot.frame = rendered;
+                                    if (s_cam_trace.lastPredMvFrame == rendered) {
+                                        slot.predMvX = s_cam_trace.lastPredMvX;
+                                        slot.predMvY = s_cam_trace.lastPredMvY;
+                                    } else {
+                                        slot.predMvX = std::numeric_limits<float>::quiet_NaN();
+                                        slot.predMvY = std::numeric_limits<float>::quiet_NaN();
+                                    }
+                                    slot.pending = true;
+                                    s_cam_trace.lastEnqueuedMvFrame = rendered;
+                                    s_cam_trace.mvWriteIdx = (s_cam_trace.mvWriteIdx + 1) % CameraTraceState::kMvRingSize;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         activeMotionSrv = motion_pass->output();
         bool residualFlowRan = false;
@@ -13159,8 +13563,22 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 
     s_last_temporal_inputs = inputs;
     s_last_temporal_inputs_frame = rendered;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> fgMotionTex = motionTexture;
+    bool fgMotionDilated = false;
+    if (wantFgDilate && motion_pass && useCanonicalDepth && activeDepthSrv && activeMotionView) {
+        edpe::ScopedRenderDocEvent rdocDilate(context, L"EDPE: FgDilateMvec");
+        if (motion_pass->dilateMotionForFg(
+                activeDepthSrv.Get(), activeMotionView.Get(),
+                depthDesc.Width, depthDesc.Height,
+                fgDilateOutUav, /*preserveContextState=*/false)) {
+            fgMotionTex = fgDilateOutTex ? fgDilateOutTex : motion_pass->fgDilatedMotionTexture();
+            fgMotionDilated = (fgMotionTex != nullptr);
+        }
+    }
+
     s_last_fg_reset = eval_reset || origin_reanchor || s_last_committed_teleport_hold || s_last_committed_camera_fallback;
-    s_last_fg_motion_tex = motionTexture;
+    s_last_fg_motion_tex = fgMotionTex;
+    s_last_fg_motion_dilated = fgMotionDilated;
     s_last_fg_motion_frame = rendered;
     s_last_fg_pause_menu = isPauseOrModalMenuActive(rendered) || is_loading_hologram_frame;
     s_last_fg_composite_path = 0;
@@ -13175,6 +13593,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_camera_reset = false;
         s_prev_eval_jitter_x = jx;
         s_prev_eval_jitter_y = jy;
+        s_vm_jittered_prev = curVmJit;
     } else {
         const DXGI_FORMAT bbFormat = concreteLdrColorFormat(backbufferDesc.Format);
         auto sanitizeUpscalerOutputFormat = [](DXGI_FORMAT fmt) -> DXGI_FORMAT {
@@ -13455,6 +13874,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             s_camera_reset = false;
             s_prev_eval_jitter_x = jx;
             s_prev_eval_jitter_y = jy;
+            s_vm_jittered_prev = curVmJit;
             s_upscale_evaluated_this_frame = true;
             if (!chosenIsBackbuffer) {
                 s_last_offscreen_upscale_frame.store(rendered, std::memory_order_relaxed);
@@ -15921,6 +16341,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             cfg.frameGenDynamicMfg,
             cfg.frameGenDynamicTargetFps,
             cfg.frameGenReflexBoost);
+        s_fg_dilate_mvec.store(cfg.frameGenDilateMvec, std::memory_order_relaxed);
         edpe::FrameLimiter::instance().configure(cfg.gameFpsLimit);
         auto& dancer = edpe::LoadingMeshReplacer::instance();
         dancer.setEnabled(cfg.loadingScreenDancer);
@@ -16238,10 +16659,29 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         s_probe_seen_this_frame = false;
         s_ustat = UnmapFrameStats{};
         if (!s_upscale_evaluated_this_frame) {
+            std::lock_guard<std::recursive_mutex> sceneLock(g_scene_ctx_mutex);
             bool dummy_cut = false;
             if ((s_has_staged_camera && s_staged_camera_frame == rendered_frame) ||
                 motion_color_frame == rendered_frame) {
                 commitMainCamera(rendered_frame, dummy_cut);
+            }
+        }
+        if (edpe::Config::instance().cameraTraceEnabled) {
+            std::vector<std::wstring> toFlush;
+            {
+                std::lock_guard<std::recursive_mutex> sceneLock(g_scene_ctx_mutex);
+                if (s_cam_trace.finished && !s_cam_trace.flushed) {
+                    if (!edpe::Config::instance().cameraTraceMvReadback ||
+                        !s_cam_trace.hasPendingMvSlots() ||
+                        s_cam_trace.framesSinceFinished >= 4) {
+                        extractCameraTraceLinesForFlush(toFlush);
+                    } else {
+                        ++s_cam_trace.framesSinceFinished;
+                    }
+                }
+            }
+            for (const auto& line : toFlush) {
+                EdpeLog(line.c_str());
             }
         }
         if (edpe::Config::instance().devMode && edpe::UpscalerManager::instance().isReconstructionActive()) {
@@ -17041,11 +17481,14 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     resetSharedBackbufferBridge();
     s_last_final_output_present.Reset();
     s_last_reconstructed_output.Reset();
+    s_cam_trace.releaseGpuResources();
 }
 
 void ContextCensusOnSwapChainRelease(IUnknown* object) {
     if (object != observed_swap_chain) return;
+    std::vector<std::wstring> camTraceToFlush;
     {
+        std::lock_guard<std::recursive_mutex> sceneLock(g_scene_ctx_mutex);
         std::lock_guard lock(seen_mutex);
         snapshot_queued = -1;
         snapshot_active = -1;
@@ -17099,6 +17542,13 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_last_fg_hudless_texture.Reset();
         s_last_fg_motion_tex.Reset();
         s_last_fg_motion_srv.Reset();
+        s_last_fg_motion_dilated = false;
+        s_frame_viewmodel_depth_b = 0.0f;
+        s_frame_viewmodel_depth_b_frame = ~0ull;
+        s_vm_jittered_cur = false;
+        s_vm_jittered_cur_frame = ~0ull;
+        s_vm_jittered_prev = true;
+        s_last_viewmodel_near_scale = 1.0f;
         s_last_fg_depth_tex.Reset();
         s_last_fg_depth_srv.Reset();
         s_last_fg_color_srv.Reset();
@@ -17214,6 +17664,13 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
             if (sample.staging) sample.staging->Release();
             sample = {};
         }
+        if (s_cam_trace.armed && !s_cam_trace.flushed && !s_cam_trace.lines.empty()) {
+            extractCameraTraceLinesForFlush(camTraceToFlush);
+        }
+        s_cam_trace.releaseGpuResources();
+    }
+    for (const auto& line : camTraceToFlush) {
+        EdpeLog(line.c_str());
     }
     sequence_active.store(false, std::memory_order_release);
     sequence_requested.store(false, std::memory_order_release);
@@ -18150,6 +18607,8 @@ bool ContextCensusGetFgSnapshot(edpe::FgSceneSnapshot* outSnapshot) {
     outSnapshot->isPauseOrMenu = s_last_fg_pause_menu;
     outSnapshot->cameraNow = s_last_temporal_inputs.cameraNow;
     outSnapshot->cameraPrevious = s_last_temporal_inputs.cameraPrevious;
+    outSnapshot->motionVectorsDilated = s_last_fg_motion_dilated;
+    outSnapshot->viewmodelNearScale = s_last_viewmodel_near_scale;
     return true;
 }
 

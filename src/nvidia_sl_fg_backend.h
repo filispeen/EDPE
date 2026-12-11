@@ -4,8 +4,34 @@
 
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 
 namespace edpe {
+
+inline bool shouldMarkSlMotionVectorsDilated(const FrameGenerationInputs& inputs) noexcept {
+    return inputs.motionVectorsDilated;
+}
+
+constexpr bool shouldSetSlRenderingGameFrames(bool isPauseOrMenu) noexcept {
+    return !isPauseOrMenu;
+}
+
+template <typename ConstsT>
+constexpr bool hasSlRenderingGameFramesField() noexcept {
+    return requires(ConstsT& c) { c.renderingGameFrames; };
+}
+
+template <typename ConstsT>
+inline void assignSlRenderingGameFrames(ConstsT& c, bool renderingGameFrames) noexcept {
+    if constexpr (requires { c.renderingGameFrames; }) {
+        using BoolT = std::remove_cvref_t<decltype(c.renderingGameFrames)>;
+        if constexpr (std::is_same_v<BoolT, bool>) {
+            c.renderingGameFrames = renderingGameFrames;
+        } else {
+            c.renderingGameFrames = renderingGameFrames ? BoolT::eTrue : BoolT::eFalse;
+        }
+    }
+}
 
 // Capability & runtime diagnostics snapshot from NVIDIA Streamline (Phase 15).
 struct StreamlineStatusSnapshot {
@@ -24,6 +50,7 @@ struct StreamlineStatusSnapshot {
     int32_t lastReflexSupportCode = -1;
     int32_t lastSlResult = 0;
     uint64_t estimatedVramBytes = 0;
+    bool hasInputsCompletionFence = false;
     char slVersion[32]{};
     char dlssgVersion[32]{};
     char reflexVersion[32]{};

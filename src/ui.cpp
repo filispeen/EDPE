@@ -3601,7 +3601,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if ((isDrawer || ui.active_tab == 4)) {
                 auto& rdoc = edpe::RenderDocBridge::instance();
                 rdoc.refresh();
-                const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg");
+                const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg dlss-g diagnostics depth separation camerafar hudless lifecycle mvec scale proj fence");
                 const bool showDbgKeysCard = matchesFilter("profiler keybinds shortcuts f5 f7 f9");
                 const bool showRdocCard = (rdoc.isAvailable() || rdoc.isVulkanLayerActive() || cfg.devMode) &&
                     matchesFilter("renderdoc capture annotations vulkan replay");
