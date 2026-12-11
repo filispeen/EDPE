@@ -13,7 +13,6 @@
 #endif
 
 #include <chrono>
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <d3d11_4.h>
@@ -100,106 +99,6 @@ int runUnitChecks() {
     REQUIRE(!backend.isDebugViewEnabled());
     REQUIRE(backend.presentsRealFrame());
 
-    // Issue #51 DLSS-G diagnostic helpers and in-memory options round-trip.
-    const edpe::DlssgDiagOptions defaultDiag{};
-    REQUIRE(defaultDiag.depthSeparationPreset == edpe::DlssgDepthSepPreset::SdkDefault40);
-    REQUIRE(defaultDiag.cameraMatrixMode == edpe::DlssgCameraMatrixMode::Full);
-    REQUIRE(defaultDiag.tagLifecycle == edpe::DlssgTagLifecycle::ValidUntilPresent);
-    REQUIRE(defaultDiag.tagHudless);
-    REQUIRE(!defaultDiag.useInfiniteCameraFar);
-    REQUIRE(defaultDiag.mvecScaleMode == edpe::DlssgMvecScaleMode::DefaultInvSize);
-    REQUIRE(defaultDiag.projMatrixMode == edpe::DlssgProjMatrixMode::Normal);
-    REQUIRE(defaultDiag.tagDepth);
-    REQUIRE(!defaultDiag.immediateFenceWait);
-    REQUIRE(defaultDiag.cameraMotionIncluded);
-    REQUIRE(!defaultDiag.explicitD3D12Barriers);
-    REQUIRE(!defaultDiag.motionVectorsJittered);
-    REQUIRE(backend.diagOptions() == defaultDiag);
-    REQUIRE(!backend.wasCameraFarAutoReverted());
-
-    REQUIRE(std::fabs(edpe::resolveDlssgDepthSeparation(edpe::DlssgDepthSepPreset::SdkDefault40) - 40.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgDepthSeparation(edpe::DlssgDepthSepPreset::Sep5) - 5.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgDepthSeparation(edpe::DlssgDepthSepPreset::Sep0_5) - 0.5f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgDepthSeparation(edpe::DlssgDepthSepPreset::Sep0_05) - 0.05f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgDepthSeparation(edpe::DlssgDepthSepPreset::Sep0_005) - 0.005f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgDepthSeparation(static_cast<edpe::DlssgDepthSepPreset>(99u)) - 40.0f) < 1e-6f);
-
-    REQUIRE(std::fabs(edpe::resolveDlssgCameraFar(false) - 1.0e6f) < 1.0f);
-    REQUIRE(edpe::resolveDlssgCameraFar(true) == FLT_MAX);
-
-    REQUIRE(std::strcmp(edpe::dlssgCameraMatrixModeToString(edpe::DlssgCameraMatrixMode::Full), "Full") == 0);
-    REQUIRE(std::strcmp(edpe::dlssgCameraMatrixModeToString(edpe::DlssgCameraMatrixMode::IdentityClipToPrev), "IdentityClipToPrev") == 0);
-    REQUIRE(std::strcmp(edpe::dlssgTagLifecycleToString(edpe::DlssgTagLifecycle::ValidUntilPresent), "ValidUntilPresent") == 0);
-    REQUIRE(std::strcmp(edpe::dlssgTagLifecycleToString(edpe::DlssgTagLifecycle::OnlyValidNow), "OnlyValidNow") == 0);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::DefaultInvSize) - 1.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::DefaultInvSize) - 1.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::NegatedInvSize) + 1.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::NegatedInvSize) + 1.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::Ndc2xInvSize) - 2.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::Ndc2xInvSize) - 2.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::Zero)) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::Zero)) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::FlipYInvSize) - 1.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::FlipYInvSize) + 1.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::FlipXInvSize) + 1.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::FlipXInvSize) - 1.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::HalfInvSize) - 0.5f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::HalfInvSize) - 0.5f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::NegHalfInvSize) + 0.5f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::NegHalfInvSize) + 0.5f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierX(edpe::DlssgMvecScaleMode::RawOne) - 1.0f) < 1e-6f);
-    REQUIRE(std::fabs(edpe::resolveDlssgMvecScaleMultiplierY(edpe::DlssgMvecScaleMode::RawOne) - 1.0f) < 1e-6f);
-    REQUIRE(!edpe::isDlssgMvecScaleRaw(edpe::DlssgMvecScaleMode::DefaultInvSize));
-    REQUIRE(!edpe::isDlssgMvecScaleRaw(edpe::DlssgMvecScaleMode::FlipXInvSize));
-    REQUIRE(!edpe::isDlssgMvecScaleRaw(edpe::DlssgMvecScaleMode::HalfInvSize));
-    REQUIRE(!edpe::isDlssgMvecScaleRaw(edpe::DlssgMvecScaleMode::NegHalfInvSize));
-    REQUIRE(edpe::isDlssgMvecScaleRaw(edpe::DlssgMvecScaleMode::RawOne));
-    REQUIRE(std::strcmp(edpe::dlssgMvecScaleModeToString(edpe::DlssgMvecScaleMode::Zero), "0") == 0);
-    REQUIRE(std::strcmp(edpe::dlssgMvecScaleModeToString(edpe::DlssgMvecScaleMode::FlipYInvSize), "1/W,-1/H") == 0);
-    REQUIRE(std::strcmp(edpe::dlssgMvecScaleModeToString(edpe::DlssgMvecScaleMode::FlipXInvSize), "-1/W,1/H") == 0);
-    REQUIRE(std::strcmp(edpe::dlssgMvecScaleModeToString(edpe::DlssgMvecScaleMode::HalfInvSize), "0.5/W") == 0);
-    REQUIRE(std::strcmp(edpe::dlssgMvecScaleModeToString(edpe::DlssgMvecScaleMode::NegHalfInvSize), "-0.5/W") == 0);
-    REQUIRE(std::strcmp(edpe::dlssgMvecScaleModeToString(edpe::DlssgMvecScaleMode::RawOne), "1.0") == 0);
-    REQUIRE(std::strcmp(edpe::dlssgProjMatrixModeToString(edpe::DlssgProjMatrixMode::Transposed), "Transposed") == 0);
-
-    edpe::FrameGenerationInputs hudInputs{};
-    hudInputs.hudlessColor = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x1000));
-    edpe::DlssgDiagOptions hudOff = defaultDiag;
-    hudOff.tagHudless = false;
-    REQUIRE(edpe::shouldTagSlHudless(true, hudInputs, defaultDiag));
-    REQUIRE(!edpe::shouldTagSlHudless(false, hudInputs, defaultDiag));
-    REQUIRE(!edpe::shouldTagSlHudless(true, hudInputs, hudOff));
-    hudInputs.hudlessColor = nullptr;
-    REQUIRE(!edpe::shouldTagSlHudless(true, hudInputs, defaultDiag));
-
-    edpe::FrameGenerationInputs depthInputs{};
-    depthInputs.depth = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x2000));
-    edpe::DlssgDiagOptions depthOff = defaultDiag;
-    depthOff.tagDepth = false;
-    REQUIRE(edpe::shouldTagSlDepth(true, depthInputs, defaultDiag));
-    REQUIRE(!edpe::shouldTagSlDepth(false, depthInputs, defaultDiag));
-    REQUIRE(!edpe::shouldTagSlDepth(true, depthInputs, depthOff));
-    depthInputs.depth = nullptr;
-    REQUIRE(!edpe::shouldTagSlDepth(true, depthInputs, defaultDiag));
-
-    edpe::DlssgDiagOptions customDiag{};
-    customDiag.depthSeparationPreset = edpe::DlssgDepthSepPreset::Sep0_05;
-    customDiag.cameraMatrixMode = edpe::DlssgCameraMatrixMode::IdentityClipToPrev;
-    customDiag.tagLifecycle = edpe::DlssgTagLifecycle::OnlyValidNow;
-    customDiag.tagHudless = false;
-    customDiag.useInfiniteCameraFar = true;
-    customDiag.mvecScaleMode = edpe::DlssgMvecScaleMode::Zero;
-    customDiag.projMatrixMode = edpe::DlssgProjMatrixMode::Transposed;
-    customDiag.tagDepth = false;
-    customDiag.immediateFenceWait = true;
-    customDiag.cameraMotionIncluded = false;
-    customDiag.explicitD3D12Barriers = true;
-    customDiag.motionVectorsJittered = true;
-    backend.setDiagOptions(customDiag);
-    REQUIRE(backend.diagOptions() == customDiag);
-    backend.setDiagOptions(defaultDiag);
-    REQUIRE(backend.diagOptions() == defaultDiag);
-
     // Task 3: Streamline SDK contract helpers (renderingGameFrames + reprojection transpose).
     REQUIRE(edpe::shouldSetSlRenderingGameFrames(false));
     REQUIRE(!edpe::shouldSetSlRenderingGameFrames(true));
@@ -234,23 +133,6 @@ int runUnitChecks() {
     MockConstsNoField mcNoField{};
     edpe::assignSlRenderingGameFrames(mcNoField, true);
     REQUIRE(mcNoField.sentinel == 42);
-
-    edpe::DlssgDiagOptions reprojDiag{};
-    reprojDiag.projMatrixMode = edpe::DlssgProjMatrixMode::Normal;
-    reprojDiag.cameraMatrixMode = edpe::DlssgCameraMatrixMode::Full;
-    REQUIRE(!edpe::shouldTransposeSlReprojMatrices(reprojDiag));
-
-    reprojDiag.projMatrixMode = edpe::DlssgProjMatrixMode::Normal;
-    reprojDiag.cameraMatrixMode = edpe::DlssgCameraMatrixMode::IdentityClipToPrev;
-    REQUIRE(!edpe::shouldTransposeSlReprojMatrices(reprojDiag));
-
-    reprojDiag.projMatrixMode = edpe::DlssgProjMatrixMode::Transposed;
-    reprojDiag.cameraMatrixMode = edpe::DlssgCameraMatrixMode::Full;
-    REQUIRE(edpe::shouldTransposeSlReprojMatrices(reprojDiag));
-
-    reprojDiag.projMatrixMode = edpe::DlssgProjMatrixMode::Transposed;
-    reprojDiag.cameraMatrixMode = edpe::DlssgCameraMatrixMode::IdentityClipToPrev;
-    REQUIRE(!edpe::shouldTransposeSlReprojMatrices(reprojDiag));
 
     return 0;
 }
