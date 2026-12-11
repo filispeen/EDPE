@@ -269,6 +269,13 @@ void startCapture(int provider) {
         g_host->log(L"EDPE debug: capture not started, PresentMon failed to launch");
         g_cap.events.close();
         g_cap.summary.close();
+        // No capture is running: clear the lifecycle flags explicitly. They still hold a previous
+        // capture's values here, and leaving finishing/failed set would make tickCapture run
+        // capFinish() on a capture that never began — restoring FG/backend from saved values this
+        // run never wrote and writing capture_end into the closed stream above. The success path
+        // re-inits every one of these below.
+        g_cap.finishing = false;
+        g_cap.failed = false;
         return;
     }
     CloseHandle(pi.hThread);
