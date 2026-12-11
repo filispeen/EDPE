@@ -172,6 +172,11 @@ Direct `hookbench.exe` invocation (no ini generation):
 - `-PresentMon <exe>`: PresentMon binary. Default `''` = discovered: PATH command, AMD Adrenalin
   bundle (`C:\Program Files\AMD\CNext\CNext\PresentMon-x64.exe`), winget/Intel candidates. None
   found keeps the existing skip-with-warning behavior on `-Capture`.
+- `-Bridge`: DRED bridge proof against a hookbench-DRED-injected `dxgi.dll` (see "DRED bridge
+  proof" below). Passes `--bridge 1` to every staged-build config, writes `[Test] Dred=1` to
+  the run-dir ini, forces FidelityFX staging (the factory-path proof needs it), and names the
+  DRED path (`factory`/`system`) per launch on console and in the run log. Non-injected builds
+  exit **8** at launch; `-SelfTest -Bridge` fails named on the same.
 
 `run.ps1` never passes `--require-edpe` to hookbench — that gate is manual-invocation only. It
 also requires the loaded proxy's directory to equal the exe directory (mismatch exits 6 naming both
@@ -180,9 +185,31 @@ hand-run launches.
 
 `--out <path>` open failures are fatal: hookbench exits **12** naming the path (results would
 otherwise print to stdout only and the evidence file would silently not exist). Exit-code map:
-`0` ok, `2`–`7` setup/gate failures, `9` self-test fail, `10` device-lost, `11` jsonl truncation
+`0` ok, `2`–`7` setup/gate failures, `8` `--bridge` on a non-DRED-injected dxgi.dll,
+`9` self-test fail, `10` device-lost, `11` jsonl truncation
 guard, `12` bad `--out`. Under `bisect-run.ps1` any hookbench non-zero surfaces as git-bisect
 skip (125) — read stderr, not the exit code.
+
+### DRED bridge proof (`--bridge` / `-Bridge`)
+
+`hookbench.exe --bridge 1` verifies the loaded `dxgi.dll` is a hookbench-DRED-injected build:
+it byte-probes the binary for the UTF-16LE `EDPE DRED:` log marker and exits **8** naming the
+missing injection otherwise — never silently unmeasured. Each results.jsonl line carries
+`dredInjected: 1`. `run.ps1 -Bridge` stages the proof end to end: precheck-probes each build's
+`dxgi.dll` (throws under `-SelfTest`), writes `[Test] Dred=1` to the run-dir ini, forces
+FidelityFX staging, and names the DRED path per launch (`factory` when the agility
+`D3D12\D3D12Core.dll` is staged, `system` otherwise) on console and in the run log.
+
+The injector itself — `apply_dred_hook.py` — is a **local script, not in this repo** (kept on the
+private `local/hookbench-dred-inject` branch): it injects the DRED hook into a throwaway EDPE
+tree before `cmake --build`; only results survive, never the injected code. Error messages naming
+`tools/hookbench/apply_dred_hook.py` refer to that local copy. Under `-Capture` the capture child
+is killed via `Stop-Process`, so the injected bridge's own DRED unregister never runs — recorded
+as `bridge_note` in every `capture-status-*.json`, alongside `bridge_requested` and
+`bridge_injected` (the marker probe's verdict, done pre-launch so it survives the kill).
+`run.ps1 -SelfTest -Bridge` validates those capture artifacts: every non-system config must
+record `bridge_requested=1` and at least one must report `bridge_injected=1`; unreadable status
+json fails named.
 
 ### P0 self-test gate (`hookbench.exe --self-test`)
 
