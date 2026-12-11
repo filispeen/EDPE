@@ -241,7 +241,13 @@ New-Item -ItemType Directory -Force $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
 if ($Replay) { $Replay = (Resolve-Path $Replay).Path }
 $results = Join-Path $OutDir 'results.jsonl'
-$work = Join-Path $PSScriptRoot 'out\runs'
+# Run-scoped capture root: the $OutDir stamp leaf names the subdir, so each run owns its
+# own out\runs\<stamp> tree. A shared out\runs let stale capture-status jsons from prior
+# runs prop up the -SelfTest -Bridge gate when this run's captures skipped (the validator
+# cannot tell old from new) - the stale-evidence twin of B3. Prune this run's subdir on a
+# same-stamp rerun (-OutDir resumed) so it starts from zero captures, not mixed.
+$work = Join-Path $PSScriptRoot ("out\runs\" + (Split-Path $OutDir -Leaf))
+if (Test-Path $work) { Get-ChildItem $work -Directory | ForEach-Object { Remove-Item -Recurse -Force $_.FullName } }
 # FFX is only consumed when tier-2/FG is active (New-RunDir's copy condition and the FG
 # preflight). Discovering it on a tier-1 run would cost time and, when absent, throw before
 # any launch - a tier-1 sweep must work without FidelityFX on the machine.
@@ -319,8 +325,8 @@ function New-RunDir([string]$name, [string]$build, [int]$draw, [int]$unmap, [str
         # Factory coverage is never silently lost (card step 3 / Q4).
         if ($Bridge) {
             $dp = Get-DredPath $dir
-            # One message, two destinations (console + stdout): a drift between copies would
-            # make the operator and the artifact disagree silently.
+            # Console only at this site (staging-time fact, before any run log exists); the
+            # per-launch line in the sweep branch repeats it into $runLog, the artifact.
             $msg = if ($dp -eq 'factory') { 'bridge DRED path: factory (D3D12\D3D12Core.dll staged)' } else { 'bridge DRED path: system (no agility D3D12Core.dll staged - system-runtime proof only)' }
             Write-Host $msg
         }
@@ -741,10 +747,14 @@ if ($Capture) {
                         # Console AND run log: the operator watching stdout and the artifact reader
                         # both need the DRED path (log-only made stdout blind - pattern C's twin).
                         # One message, two destinations: drifted copies would disagree silently.
+                        # Seed UTF-8+BOM once per launch, append UTF-8 no-BOM: Add-Content writes ANSI while
+                        # Tee writes UTF-16LE, so mixing them corrupts the file. The launch Tee below MUST carry
+                        # -Append: its default mode truncates and erases the bridge line written above it.
+                        if (-not (Test-Path $runLog)) { [IO.File]::WriteAllText($runLog, '', (New-Object System.Text.UTF8Encoding $true)) }
                         $dp = Get-DredPath $c.Dir
                         $msg = if ($dp -eq 'factory') { "bridge DRED path: factory (run $label)" } else { "bridge DRED path: system (run $label - no agility D3D12Core.dll staged)" }
                         Write-Host $msg
-                        Add-Content -Path $runLog -Value $msg
+                        [IO.File]::AppendAllText($runLog, $msg + "`n", (New-Object System.Text.UTF8Encoding $false))
                     }
                     # hookbench prints 'feature level 0xb000' on stderr as normal startup info. Under
                     # $ErrorActionPreference='Stop' with stderr redirected, PowerShell turns the FIRST
@@ -755,12 +765,12 @@ if ($Capture) {
                     $ErrorActionPreference = 'Continue'
                     try {
                         & (Join-Path $c.Dir 'hookbench.exe') --frames $Frames --warmup $Warmup --jitter $j `
-                            --phases $Phases --label $label --out $results @extra 2>&1 | Tee-Object -FilePath $runLog
+                            --phases $Phases --label $label --out $results @extra 2>&1 | Tee-Object -FilePath $runLog -Append
                     } finally { $ErrorActionPreference = $prevEap }
                     if ($LASTEXITCODE -ne 0) {
                         # Loud, and recorded: a failed config must not vanish from the sweep silently.
                         Write-Host "FAIL $label jitter ${j}: hookbench exit $LASTEXITCODE (see $runLog)"
-                        Add-Content -Path (Join-Path $OutDir 'failures.txt') -Value "$label jitter $j exit $LASTEXITCODE"
+                        [IO.File]::AppendAllText((Join-Path $OutDir 'failures.txt'), "$label jitter $j exit $LASTEXITCODE`n", (New-Object System.Text.UTF8Encoding $false))
                     }
                 } finally { Pop-Location }
             }
