@@ -7,7 +7,7 @@ Full workflow documentation: [docs/developer-test-harness.md](../../docs/develop
 | Path | What |
 |---|---|
 | `edpe-test.ps1` | Driver: `Status`, `Build`, `Deploy`, `Collect`, `Restore`. `Get-Help .\tools\test_module\edpe-test.ps1 -Full` lists the parameters. Refs with this folder build tracked (`-DEDPE_BUILD_TEST_MODULE=ON`); older refs fall back to the worktree + `apply_hook.py` injection |
-| `edpe_debug_api.h` | Versioned plain-C ABI between the host hook and the module (v2: packed major/minor, byte-size handshake, dynamic provider list `providerCount`/`providerInfo`, DRED toggle), plus `EdpeDebugParseReport` for offline report parsing |
+| `edpe_debug_api.h` | Versioned plain-C ABI between the host hook and the module (v2.1: packed major/minor, byte-size handshake, dynamic provider list `providerCount`/`providerInfo`, DRED toggle + live armed state `dredArmed`/`dredTrackedCount`), plus `EdpeDebugParseReport` for offline report parsing |
 | `debug_hook.{cpp,h}` | Host side: loads `edpe_debug.dll` when dev mode is on (`[Overlay] DEV` first, `[General] DEV` fallback per config.h), exposes the host table, logs timeline markers. `EdpeDebugTick(devMode, menuVisible)` is called once per Present from the UI frame, before its early-return |
 | `debug_dred.{cpp,h}` | DRED for the bridge's D3D12 devices; inline no-ops when `debug_dred.cpp` is not linked. Gated by `[Test] Dred` in `edpe.ini` (default 0): zero DRED calls when off |
 | `test_module.cpp` | The module (`edpe_debug.dll`): self-test, switch stress, scripted FG capture, report writer, "EDPE Developer Tests" menu tab |
@@ -41,4 +41,8 @@ Full workflow documentation: [docs/developer-test-harness.md](../../docs/develop
 `[Test] Dred` in `edpe.ini` (default `0`). The host hook reads it once per process (std::call_once, first tick or first DRED-enabled call); the developer
 test window's checkbox writes the same key. When off, no DRED API is touched at all (no
 FORCED_ON, no `GetDeviceRemovedReason`). When on, devices created after the switch carry DRED
-— it must be armed before device creation, so a bridge restart re-arms existing devices.
+— it must be armed before device creation, so a bridge restart re-arms existing devices. The
+developer window shows live arming state (via `dredArmed`/`dredTrackedCount`): green "armed:
+N device(s) tracked" once FORCED_ON has run, orange "not armed yet" until then. DRED covers
+the bridge's D3D12 devices; a pure-D3D11 session (native AA, FSR 3.1.2 without the bridge)
+has nothing to arm and shows orange — that is correct, not a gap.

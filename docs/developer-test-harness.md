@@ -105,7 +105,7 @@ Output files, beside `dxgi.dll`: `edpe-selftest-<date>-<time>-mode<N>.txt` and `
 
 ## Scripted frame generation capture
 
-The module runs a whole FG experiment and records it with PresentMon, so no timing is done by hand. Start it from the F5 menu: "EDPE Developer Tests", then "Capture: FSR 4.1.2" or "Capture: FSR 3.1.2". The menu can be closed afterwards. A beep marks each phase.
+The module runs a whole FG experiment and records it with PresentMon, so no timing is done by hand. Start it from the F5 menu: "EDPE Developer Tests", then "Capture: FSR 4.1.2" or "Capture: FSR 3.1.2". The menu can be closed afterwards. A big banner at the top of the screen marks each phase and holds the FINISHED/FAILED verdict for 5 s (no audio: system sounds can be off or swallowed by exclusive fullscreen).
 
 Or deploy with `-Capture` (and optionally `-CaptureProvider FSR31`, `-CaptureSequence`, `-PresentMonPath`): the module then starts one capture by itself after `-StartDelay` upscaler frames (`AutoCapture=1`). `-Capture` and `-AutoRun` cannot be combined. Run a capture in a fresh game session, before any self-test, so the first phase shows the session's own frame pacing.
 

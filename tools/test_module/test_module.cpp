@@ -804,7 +804,7 @@ void drawMenu() {
     if (ImGui::Button("Capture: FSR 3.1.2")) startCapture(EDPE_DEBUG_PROVIDER_FSR31);
     if (!fsr31Avail) ImGui::EndDisabled();
     if (capBusy) ImGui::EndDisabled();
-    ImGui::TextDisabled("%s", g_cap.statusText.empty() ? "Schedule: CaptureSequence in edpe_debug.ini. The menu can be closed during a capture; a beep marks each phase." : g_cap.statusText.c_str());
+    ImGui::TextDisabled("%s", g_cap.statusText.empty() ? "Schedule: CaptureSequence in edpe_debug.ini. The menu can be closed during a capture; a banner marks each phase." : g_cap.statusText.c_str());
     ImGui::Separator();
     // Estimated length from the host's dynamic provider list: steady options are the available
     // entries (FSR backend counts as two providers, 3.1.2 + 4.1.2), minus IncludeTaa=0.
