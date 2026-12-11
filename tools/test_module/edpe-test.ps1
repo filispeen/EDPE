@@ -544,6 +544,20 @@ function Invoke-Restore([string]$game) {
     $backup = Join-Path $backupRoot ((Get-Content $marker -Raw).Trim())
     if (-not (Test-Path $backup)) { throw "Backup folder missing: $backup. Not removing anything." }
 
+    # Capture folders (edpe-capture-* beside dxgi.dll, written by the module's scripted capture)
+    # are evidence, not managed files: Restore must never delete an uncollected one. Move them to
+    # <WorkDir>\uncollected\ and report, so a Restore before Collect loses nothing.
+    $uncollected = Join-Path $work 'uncollected'
+    $moved = @()
+    foreach ($cap in @(Get-ChildItem $game -Directory -Filter 'edpe-capture-*')) {
+        if (-not (Test-Path $uncollected)) { New-Item -ItemType Directory -Force $uncollected | Out-Null }
+        $target = Join-Path $uncollected $cap.Name
+        if (Test-Path $target) { throw "Capture folder already staged in $uncollected`: $($cap.Name). Move or Collect it by hand first." }
+        Move-Item $cap.FullName $uncollected
+        $moved += $cap.Name
+    }
+    if ($moved.Count) { "Moved uncollected capture folders to $uncollected`: $($moved -join ', ')" }
+
     foreach ($f in $managedFiles) { $p = Join-Path $game $f; if (Test-Path $p) { Remove-Item $p -Force } }
     $d3d12 = Join-Path $game 'D3D12'
     if (Test-Path (Join-Path $d3d12 'D3D12Core.dll')) { Remove-Item (Join-Path $d3d12 'D3D12Core.dll') -Force }
