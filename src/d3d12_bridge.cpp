@@ -4,6 +4,10 @@
 #include "renderdoc_support.h"
 #include "system_dll.h"
 
+#ifdef EDPE_TEST_EXPORTS
+#include "debug_dred.h"  // DRED enable/register/unregister wrappers (no-ops when [Test] Dred=0)
+#endif
+
 #include <cstdio>
 
 namespace edpe {
@@ -95,7 +99,10 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device) {
         shutdown();
         return false;
     }
-
+#ifdef EDPE_TEST_EXPORTS
+    // DRED must be configured before the device is created (FORCED_ON works without app opt-in).
+    EdpeDredEnableForSystem(d3d12Module_);
+#endif
     auto createDevice = reinterpret_cast<PFN_D3D12CreateDevice>(
         GetProcAddress(d3d12Module_, "D3D12CreateDevice"));
     if (!createDevice) {
@@ -110,6 +117,11 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device) {
         shutdown();
         return false;
     }
+#ifdef EDPE_TEST_EXPORTS
+    // DRED enable happens above (before device creation); this tracks the live device so a
+    // removal is reported with breadcrumbs. Both are no-ops when [Test] Dred is off.
+    EdpeDredRegister(device12_.Get(), d3d11Device);
+#endif
 
     D3D12_COMMAND_QUEUE_DESC qDesc{};
     qDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -196,6 +208,11 @@ void D3D11D3D12Bridge::shutdown() {
     if (initialized_) {
         waitGpuIdle();
     }
+#ifdef EDPE_TEST_EXPORTS
+    // Unconditional: must run even when [Test] Dred is now off, or the raw device pointer stays
+    // in the tracked list and a later re-enable polls it after free.
+    EdpeDredUnregister(device12_.Get());
+#endif
     initialized_ = false;
     if (fenceEvent_) {
         CloseHandle(fenceEvent_);

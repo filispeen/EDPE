@@ -1,4 +1,7 @@
 #include "ui.h"
+#ifdef EDPE_TEST_EXPORTS
+#include "debug_hook.h"  // developer test module host hook (EDPE_BUILD_TEST_MODULE=ON)
+#endif
 #include "log.h"
 #include "context_census.h"
 #include "ui_layer.h"
@@ -1698,6 +1701,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool overlay_capture_pending = !ui.overlay_items.empty();
     const bool show_perf = cfg.showPerfOverlay || overlay_capture_pending;
     const bool show_debug_view = false;
+
+#ifdef EDPE_TEST_EXPORTS
+    EdpeDebugTick(cfg.devMode, show_menu);
+#endif
 
     if (!show_menu && !show_perf && !show_debug_view) {
         std::lock_guard lock(input_mutex);
@@ -3805,6 +3812,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             ImGui::End();
         }
     } // if (draw_menu)
+
+#ifdef EDPE_TEST_EXPORTS
+    EdpeDebugFrame(cfg.devMode, draw_menu);
+#endif
 
 
     ImGui::Render();
