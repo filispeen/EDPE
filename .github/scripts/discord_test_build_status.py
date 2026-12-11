@@ -161,7 +161,7 @@ def build_progress_payload(phase: str, env: dict[str, str]) -> dict[str, Any]:
     return {
         "embeds": [
             {
-                "title": f"EDPE {edpe_version} — Building...",
+                "title": f"EDPE {edpe_version}: Building...",
                 "url": run_url,
                 "description": "\n".join(lines),
                 "color": COLOR_IN_PROGRESS,
