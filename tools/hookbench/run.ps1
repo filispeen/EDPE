@@ -2,8 +2,8 @@
 Runs hookbench against the system DLLs and a set of EDPE builds, in interleaved order (every
 configuration once per round), and writes one JSON line per phase to results.jsonl.
 
-Each EDPE configuration gets its own folder under out\runs with hookbench.exe, the build's
-dxgi.dll, and an edpe.ini that sets: no upscaler, no frame generation, DEV=0,
+Each EDPE configuration gets its own folder under the run's out\<stamp>\runs with hookbench.exe,
+the build's dxgi.dll, and an edpe.ini that sets: no upscaler, no frame generation, DEV=0,
 AutoSyncEliteConfig=0 (so Elite's own files are never touched), and the fast-path switches.
 
 Standalone layout: everything lives in this repository. -BuildDir holds build folders (default:
@@ -863,8 +863,9 @@ if ($SelfTest) {
     if (-not $stPass) { Write-Host "SELFTEST FAIL: at least one capture did not pass" -ForegroundColor Red; exit 1 }
     if (-not $stFgArmed) { Write-Host "SELFTEST: FG never armed (build lacks EDPE_TestFgPresent) - baseline present path validated only" -ForegroundColor Yellow }
     if ($Bridge) {
-        # Bridge proof self-validation under -Capture (-SelfTest forces capture mode, so no
-        # results.jsonl exists here): validate the capture artifacts instead. Parse every
+        # Bridge proof self-validation under -Capture (-SelfTest forces capture mode at the
+        # param block, so this branch is always taken and no results.jsonl exists here):
+        # validate the capture artifacts instead. Parse every
         # status json ONCE - a parse error fails named (never swallowed: a gate that ignores
         # unreadable artifacts can pass on zero evidence). The writer names files
         # capture-status-r<r>-j<j>.json (no config token), so the system baseline is excluded
@@ -894,10 +895,6 @@ if ($SelfTest) {
             if (-not ($parsed | Where-Object { $_.cfg -ne 'system' -and $_.inj })) {
                 Write-Host "SELFTEST FAIL: -Bridge but no non-system capture reports bridge_injected=1 (dxgi.dll not injected?)" -ForegroundColor Red; exit 1
             }
-        } else {
-            $bi = @(Get-Content $results -ErrorAction SilentlyContinue | ForEach-Object { try { ($_ | ConvertFrom-Json).dredInjected } catch { $null } } | Where-Object { $_ -ne $null })
-            if ($bi.Count -eq 0) { Write-Host "SELFTEST FAIL: -Bridge but no dredInjected in results.jsonl (old hookbench exe?)" -ForegroundColor Red; exit 1 }
-            if (($bi | Measure-Object -Minimum).Minimum -lt 1) { Write-Host "SELFTEST FAIL: -Bridge but dredInjected=0 on some record" -ForegroundColor Red; exit 1 }
         }
     }
     Write-Host "SELFTEST PASS" -ForegroundColor Green

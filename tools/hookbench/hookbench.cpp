@@ -1385,6 +1385,14 @@ int wmain(int argc, wchar_t** argv) {
             return 8;
         }
         const DWORD sz = GetFileSize(hf, nullptr);
+        // INVALID_FILE_SIZE (0xFFFFFFFF) is also a legitimate size: check GetLastError, same as
+        // the GetModuleFileNameW failure above. Unchecked, it sizes a 4 GB vector before ReadFile
+        // names the real error.
+        if (sz == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) {
+            std::fwprintf(stderr, L"--bridge: cannot size dxgi.dll for the DRED probe (%ls)\n", dxgiDllPath);
+            CloseHandle(hf);
+            return 8;
+        }
         std::vector<char> buf((size_t)sz);
         DWORD got = 0;
         const BOOL ok = ReadFile(hf, buf.data(), sz, &got, nullptr);
