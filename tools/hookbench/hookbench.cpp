@@ -978,15 +978,13 @@ void submitFrame(Scene& s, Counts n, Cursor& c, int mapsSpent) {
     // consumed budget in BOTH branches. In the scene-mrt+replay mix the guard above skips
     // doSceneMap, so subtract them before the draw loop too: accMap must spread only the
     // remaining budget, or the frame issues mapsSpent maps over budget. Clamped at 0.
-    n.maps -= mapsSpent < 0 ? 0 : mapsSpent;
+    n.maps = (std::max)(0, n.maps - (std::max)(0, mapsSpent));
     if (n.draws == 0) {
         // The n.maps > 0 && !(sceneMrt&&replayMain) branch above already ran doSceneMap and did
-        // --n.maps, so n.maps here is the remaining budget for regular doMap calls. mapsSpent
-        // (runPhase's replay cb1 maps) is excluded by that branch guard, so it is always 0 when
-        // this loop runs; subtracted anyway so a future edit that issues maps before this loop is
-        // accounted for instead of silently over-budgeting.
-        const int issued = mapsSpent;
-        for (int i = issued; i < n.maps; ++i) doMap(s, c);
+        // --n.maps, and mapsSpent was subtracted from n.maps before this loop, so n.maps here is
+        // the remaining budget for regular doMap calls. The loop starts at 0: subtracting mapsSpent
+        // again (issued = mapsSpent) would skip mapsSpent maps of the remaining budget.
+        for (int i = 0; i < n.maps; ++i) doMap(s, c);
         for (int i = 0; i < n.samplers; ++i) doSampler(s, c);
         for (int i = 0; i < n.rts; ++i) doRt(s, c);
         return;
@@ -1238,7 +1236,7 @@ int wmain(int argc, wchar_t** argv) {
             L"                 [--replay edpe-scenecb-*.bin] [--draw-hooks 0|1] [--scene-draws F] [--viewmodel-draws F]\n"
             L"                 [--scene-mrt 0|1] [--require-edpe 0|1] [--bridge 0|1] [--instanced-draws F] [--preset day|night] [--fg-cycle N] [--fg-present N] [--version]\n"
             L"exit codes: 2 usage, 5 --jitter export missing, 6 --require-edpe gate, 7 --draw-hooks export missing,\n"
-            L"            8 --bridge on a non-DRED-injected dxgi.dll (run apply_dred_hook.py first), 9 self-test fail,\n"
+            L"            8 --bridge on a non-DRED-injected dxgi.dll (run the local apply_dred_hook.py first), 9 self-test fail,\n"
             L"            10 device lost, 11 JSON truncated, 12 --out unopenable. First failure wins, load-site order.\n");
         return 2;
     }
@@ -1369,7 +1367,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     // --bridge: verify the loaded dxgi.dll is a hookbench-DRED-injected build. The DRED code
     // enables at the bridge's own device creation and polls per Present (injected by
-    // tools/hookbench/apply_dred_hook.py); hookbench never calls into it. Probe the binary for
+    // tools/hookbench/apply_dred_hook.py - a local script on the hookbench-dred-inject branch,
+    // not in this repo); hookbench never calls into it. Probe the binary for
     // the DRED log marker (Latin1, byte-exact: the needle is UTF-16 re-encoded identically) -
     // the same check edpe-test.ps1 uses post-build. A non-injected dxgi.dll exits 8 named.
     bool dredInjected = false;
@@ -1403,7 +1402,7 @@ int wmain(int argc, wchar_t** argv) {
         const size_t needleLen = (sizeof(kMarker) - sizeof(wchar_t));  // bytes, no terminator
         dredInjected = std::string_view(buf.data(), got).find(needle, 0, needleLen) != std::string_view::npos;
         if (!dredInjected) {
-            std::fwprintf(stderr, L"--bridge: dxgi.dll carries no DRED code - run apply_dred_hook.py on the tree first (exit 8)\n");
+            std::fwprintf(stderr, L"--bridge: dxgi.dll carries no DRED code - run the local apply_dred_hook.py (tools/hookbench, hookbench-dred-inject branch) on the tree first (exit 8)\n");
             return 8;
         }
     }
@@ -1456,7 +1455,7 @@ int wmain(int argc, wchar_t** argv) {
                 // no trailing separator on directories.
                 std::error_code ec;
                 const std::wstring dxgiAbs = std::filesystem::canonical(dxgiPath, ec).wstring();
-                if (ec || !dxgiAbs.empty() && dxgiAbs[1] != L':') return L"unresolved";  // empty + drive-letter sanity: canonical never returns empty for an existing file
+                if (ec || dxgiAbs.size() < 2 || dxgiAbs[1] != L':') return L"unresolved";  // empty + drive-letter sanity: canonical never returns empty for an existing file
                 std::wstring outDirAbs;
                 if (!o.out.empty()) {
                     std::filesystem::path od = std::filesystem::absolute(std::filesystem::path(o.out).parent_path(), ec);
