@@ -293,7 +293,7 @@ void startCapture(int provider) {
     // Visual phase signal: the overlay hides during on+nomenu/off+nomenu phases, so a big always-on-
     // top banner is the only thing the player sees while walking the sequence. No audio: system sounds
     // can be off or swallowed by exclusive fullscreen (owner decision 2026-12-11: drop sounds).
-    g_cap.banner = "CAPTURE 1/7: off, menu OPEN";
+    // capApplyPhase() sets the banner for phase 0 below; no placeholder text here.
 
     g_host->selectProvider(provider);
     if (g_host->setFrameGenBackend(0) != 1) {  // Fix C: log only; a capture that never started cannot fault
@@ -301,8 +301,9 @@ void startCapture(int provider) {
         g_cap.summary << "warning: setFrameGenBackend(0) refused at capture start (FG-on phases still gated)\n";
     }
 
-    // Fix P-A/Q3: record the configured multiplier in the summary (diagnostic); live thresholds are fixed
-    // 1.4x on / 1.2x off ratios, which hold for any multiplier >= 2.
+    // Fix P-A/Q3: record the configured multiplier in the summary (diagnostic); the off-confirm
+    // threshold is a fixed 1.2x ratio, which holds for any multiplier >= 2. The on-gate uses host
+    // state (isFrameGenActive + configured/active/paused), not a ratio (d3b9519).
     g_cap.fgMultiplier = std::max(2, static_cast<int>(GetPrivateProfileIntW(L"FrameGeneration", L"Multiplier", 2, (moduleDir() + L"edpe.ini").c_str())));
     g_cap.summary << "fg multiplier=" << g_cap.fgMultiplier << "\n";
 
@@ -346,6 +347,7 @@ void startCapture(int provider) {
     g_cap.failReason = nullptr;
     g_cap.pendingSinceMs = 0;
     g_cap.pausedLogged = false;
+    g_cap.bannerUntilMs = 0;  // a new capture inside the previous verdict's 5 s window must not show the stale FINISHED/FAILED banner
     g_cap.current = 0;
     g_cap.frames = 0;
     g_cap.lastTickMs = 0;
