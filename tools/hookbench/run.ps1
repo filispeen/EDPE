@@ -477,6 +477,35 @@ if ($DrawHooks -or $Tier2) {
     foreach ($c in $configs) { $c | Add-Member Tier2Ok $false -Force }
 }
 
+# Bridge precheck BEFORE any staging: it probes the SOURCE build dlls via Resolve-BuildDll,
+# so it needs no staged dirs - and staging must not run before a gate that can throw under
+# -SelfTest (T4 caught staging-then-prune wiping $work; the mirror defect is gating after
+# side effects). Loud precheck (never silent): the DRED code must be INJECTED into each
+# build's dxgi.dll (tools\hookbench\apply_dred_hook.py on the tree before cmake --build).
+# String-probe the binary for the 'EDPE DRED:' log marker (UTF-16LE bytes). A miss names
+# the build and fails SelfTest; without -SelfTest hookbench's --bridge exit 8 stays the
+# hard gate at launch.
+if ($Bridge) {
+    foreach ($c in $configs) {
+        if (-not $c.Build) { continue }  # system config never bridges
+        $dll = Join-Path (Resolve-BuildDll $c.Build) 'dxgi.dll'
+        if (-not (Test-DredInjected $dll)) {
+            Write-Host "NOTE: bridge: build '$($c.Build)' dxgi.dll carries no DRED code - run tools\hookbench\apply_dred_hook.py on its tree and rebuild (--bridge exits 8 at launch)"
+            if ($SelfTest) { throw "bridge self-test: build '$($c.Build)' dxgi.dll is not DRED-injected (apply_dred_hook.py + rebuild)" }
+        }
+    }
+}
+
+# Prune this run's own staged dirs HERE - after EVERY throwing gate (build/exe/FFX/export
+# probes, the bridge precheck above), before any New-RunDir stages into $work. Once, not
+# per config: inside the loop it re-ran on every iteration and a future skip path could
+# bypass it. A run that dies at any gate leaves the prior same-stamp run's evidence intact
+# (a resumed -OutDir starts from zero captures, never before a gate). Keep new throwing
+# gates ABOVE this line: pruning after staging was the T4 defect - the run wiped its own
+# staged dirs and died at Push-Location. The tier-2 degrade below only renames configs
+# (no throw, no $work write), so it is safe under the prune.
+if (Test-Path $work) { Get-ChildItem $work -Directory | ForEach-Object { Remove-Item -Recurse -Force $_.FullName } }
+
 foreach ($c in $configs) {
     if (($DrawHooks -or $Tier2) -and $c.Build -and $c.PSObject.Properties['Tier2Ok'] -and -not $c.Tier2Ok) {
         # Degrade: strip tier-2 requests from this config and mark the name. The label is what
@@ -494,30 +523,6 @@ foreach ($c in $configs) {
     $ds = if ($c.PSObject.Properties['Ds']) { $c.Ds } else { 1 }
     $c | Add-Member Dir (New-RunDir $c.Name $c.Build $c.Draw $c.Unmap $mb $ds) -Force
 }
-
-# Prune this run's own staged dirs HERE - after EVERY gate (build/exe/FFX/export and the
-# tier-2 degrade probes above, AND the bridge precheck below), before any capture runs.
-# Once, not per config: inside the loop it re-ran on every iteration and a future skip
-# path could bypass it. A run that dies at any gate - including the bridge precheck's
-# throw - leaves the prior same-stamp run's evidence intact (a resumed -OutDir starts
-# from zero captures, never before a gate). Staged dirs themselves are overwritten by
-# Copy-Item -Force in New-RunDir, so staging before the prune is safe.
-if ($Bridge) {
-    # Loud precheck (never silent): the DRED code must be INJECTED into each build's dxgi.dll
-    # (tools\hookbench\apply_dred_hook.py on the tree before cmake --build). String-probe the
-    # binary for the 'EDPE DRED:' log marker (UTF-16LE bytes). A miss names the build and fails
-    # SelfTest; without -SelfTest hookbench's --bridge exit 8 stays the hard gate at launch.
-    foreach ($c in $configs) {
-        if (-not $c.Build) { continue }  # system config never bridges
-        $dll = Join-Path (Resolve-BuildDll $c.Build) 'dxgi.dll'
-        if (-not (Test-DredInjected $dll)) {
-            Write-Host "NOTE: bridge: build '$($c.Build)' dxgi.dll carries no DRED code - run tools\hookbench\apply_dred_hook.py on its tree and rebuild (--bridge exits 8 at launch)"
-            if ($SelfTest) { throw "bridge self-test: build '$($c.Build)' dxgi.dll is not DRED-injected (apply_dred_hook.py + rebuild)" }
-        }
-    }
-}
-# All gates passed - now prune. See the comment above the bridge precheck for why HERE.
-if (Test-Path $work) { Get-ChildItem $work -Directory | ForEach-Object { Remove-Item -Recurse -Force $_.FullName } }
 
 $meta = [ordered]@{
     started = (Get-Date -Format o); rounds = $Rounds; frames = $Frames; warmup = $Warmup
