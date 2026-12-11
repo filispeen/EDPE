@@ -318,7 +318,8 @@ function New-RunDir([string]$name, [string]$build, [int]$draw, [int]$unmap, [str
         # staged. Name the DRED path per run dir - factory when agility staged, system otherwise.
         # Factory coverage is never silently lost (card step 3 / Q4).
         if ($Bridge) {
-            if (Test-Path (Join-Path $dir 'D3D12\D3D12Core.dll')) { Write-Host "bridge DRED path: factory (D3D12\D3D12Core.dll staged)" }
+            $dp = Get-DredPath $dir
+            if ($dp -eq 'factory') { Write-Host "bridge DRED path: factory (D3D12\D3D12Core.dll staged)" }
             else { Write-Host "bridge DRED path: system (no agility D3D12Core.dll staged - system-runtime proof only)" }
         }
         # NOTE: plain DrawHook= has no reader in any EDPE ref (audited 2026-12) and $dh was
@@ -432,6 +433,26 @@ function Test-BuildExport([string]$build, [string]$name) {
     $exportCache[$key] = $has
     return $has
 }
+# Bridge marker probe (UTF-16LE byte-exact, one owner). 'EDPE DRED:' lives only in the
+# injected hook's wchar_t literals, stored as UTF-16LE; a narrow Select-String pattern never
+# matches wide bytes (hookbench.cpp's own probe comment says so). Re-encode both sides to
+# Latin1 (byte-preserving) and compare ordinally - the idiom this file used inline before it
+# was factored here. Precheck and capture-status truth both call this: two encodings for one
+# fact is how a diagnostic starts lying.
+function Test-DredInjected([string]$path) {
+    try {
+        $bytes = [IO.File]::ReadAllBytes($path)
+        $hay = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+        $needle = [Text.Encoding]::GetEncoding(28591).GetString([Text.Encoding]::Unicode.GetBytes('EDPE DRED:'))
+        return $hay.IndexOf($needle, [StringComparison]::Ordinal) -ge 0
+    } catch { return $false }
+}
+# Factory-vs-system DRED path (one owner): factory when the agility runtime is staged in the
+# run dir, system otherwise. Three sites used to copy this test; a rename of the agility
+# layout broke two silently.
+function Get-DredPath([string]$dir) {
+    if (Test-Path (Join-Path $dir 'D3D12\D3D12Core.dll')) { 'factory' } else { 'system' }
+}
 if ($DrawHooks -or $Tier2) {
     foreach ($c in $configs) {
         if (-not $c.Build) { continue }  # system config never runs tier-2
@@ -471,10 +492,7 @@ if ($Bridge) {
     foreach ($c in $configs) {
         if (-not $c.Build) { continue }  # system config never bridges
         $dll = Join-Path (Resolve-BuildDll $c.Build) 'dxgi.dll'
-        $bytes = [IO.File]::ReadAllBytes($dll)
-        $hay = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
-        $needle = [Text.Encoding]::GetEncoding(28591).GetString([Text.Encoding]::Unicode.GetBytes('EDPE DRED:'))
-        if ($hay.IndexOf($needle, [StringComparison]::Ordinal) -lt 0) {
+        if (-not (Test-DredInjected $dll)) {
             Write-Host "NOTE: bridge: build '$($c.Build)' dxgi.dll carries no DRED code - run tools\hookbench\apply_dred_hook.py on its tree and rebuild (--bridge exits 8 at launch)"
             if ($SelfTest) { throw "bridge self-test: build '$($c.Build)' dxgi.dll is not DRED-injected (apply_dred_hook.py + rebuild)" }
         }
@@ -483,7 +501,7 @@ if ($Bridge) {
 
 $meta = [ordered]@{
     started = (Get-Date -Format o); rounds = $Rounds; frames = $Frames; warmup = $Warmup
-    jitter = $Jitter; phases = $Phases; mix = $Mix; preset = $Preset; replay = $Replay; tier2 = [bool]$Tier2; bridge = [bool]$Bridge; dred_paths = if ($Bridge) { @($configs | ForEach-Object { if ($_.Build -and $_.Dir) { [ordered]@{ name = $_.Name; dred_path = if (Test-Path (Join-Path $_.Dir 'D3D12\D3D12Core.dll')) { 'factory' } else { 'system' } } } }) } else { @() }; configs = @($configs | ForEach-Object { $_.Name })
+    jitter = $Jitter; phases = $Phases; mix = $Mix; preset = $Preset; replay = $Replay; tier2 = [bool]$Tier2; bridge = [bool]$Bridge; dred_paths = if ($Bridge) { @($configs | ForEach-Object { if ($_.Build -and $_.Dir) { [ordered]@{ name = $_.Name; dred_path = Get-DredPath $_.Dir } } }) } else { @() }; configs = @($configs | ForEach-Object { $_.Name })
     cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
     gpu = (Get-CimInstance Win32_VideoController | Select-Object -First 1).Name
     driver = (Get-CimInstance Win32_VideoController | Select-Object -First 1).DriverVersion
@@ -646,7 +664,7 @@ if ($Capture) {
                             # probe's verdict on the staged dxgi.dll, done before launch so it
                             # survives Stop-Process killing the child. Both loud, never silent.
                             bridge_requested = if ($Bridge -and $c.Build) { 1 } else { 0 }
-                            bridge_injected = if ($Bridge -and $c.Build) { if (Select-String -Path (Join-Path $c.Dir 'dxgi.dll') -Pattern 'EDPE DRED' -Quiet -ErrorAction SilentlyContinue) { 1 } else { 0 } } else { 0 }
+                            bridge_injected = if ($Bridge -and $c.Build) { if (Test-DredInjected (Join-Path $c.Dir 'dxgi.dll')) { 1 } else { 0 } } else { 0 }
                             # FG truth for this capture: what was requested vs armed, and why any gap.
                             # fgPresent=0 with a nonzero request means the build lacks EDPE_TestFgPresent
                             # (degraded); fg_skip names a DLL problem. Both loud, never silent.
@@ -716,8 +734,11 @@ if ($Capture) {
                     # --bridge: name the DRED path per launch, machine-readable in the tee'd run log
                     # (the New-RunDir line is stdout-only). Factory coverage never silently lost (Q4).
                     if ($Bridge -and $c.Build) {
-                        if (Test-Path (Join-Path $c.Dir 'D3D12\D3D12Core.dll')) { Add-Content -Path $runLog -Value "bridge DRED path: factory (run $label)" }
-                        else { Add-Content -Path $runLog -Value "bridge DRED path: system (run $label - no agility D3D12Core.dll staged)" }
+                        # Console AND run log: the operator watching stdout and the artifact reader
+                        # both need the DRED path (log-only made stdout blind - pattern C's twin).
+                        $dp = Get-DredPath $c.Dir
+                        if ($dp -eq 'factory') { Write-Host "bridge DRED path: factory (run $label)"; Add-Content -Path $runLog -Value "bridge DRED path: factory (run $label)" }
+                        else { Write-Host "bridge DRED path: system (run $label - no agility D3D12Core.dll staged)"; Add-Content -Path $runLog -Value "bridge DRED path: system (run $label - no agility D3D12Core.dll staged)" }
                     }
                     # hookbench prints 'feature level 0xb000' on stderr as normal startup info. Under
                     # $ErrorActionPreference='Stop' with stderr redirected, PowerShell turns the FIRST
@@ -749,28 +770,30 @@ if ($SelfTest) {
     if (-not $stFgArmed) { Write-Host "SELFTEST: FG never armed (build lacks EDPE_TestFgPresent) - baseline present path validated only" -ForegroundColor Yellow }
     if ($Bridge) {
         # Bridge proof self-validation under -Capture (-SelfTest forces capture mode, so no
-        # results.jsonl exists here): validate the capture artifacts instead. Two checks:
-        # (1) every non-system config's status json must record bridge_requested=1 - run.ps1
-        # passes --bridge 1 only to configs with a staged build, so the system baseline is
-        # excluded; (2) at least one capture must report bridge_injected=1, the marker probe's
-        # verdict on the loaded dxgi.dll. dredInjected=0 cannot happen at launch (exit 8), so
-        # a sweep-mode record is checked against results.jsonl the same way.
+        # results.jsonl exists here): validate the capture artifacts instead. Parse every
+        # status json ONCE - a parse error fails named (never swallowed: a gate that ignores
+        # unreadable artifacts can pass on zero evidence). The writer names files
+        # capture-status-r<r>-j<j>.json (no config token), so the system baseline is excluded
+        # by its json's 'config' field, not by filename. Checks: (1) every non-system config
+        # records bridge_requested=1 - run.ps1 passes --bridge 1 only to configs with a staged
+        # build; (2) at least one non-system capture reports bridge_injected=1, the marker
+        # probe's verdict. dredInjected=0 cannot happen at launch (exit 8), so a sweep-mode
+        # record is checked against results.jsonl the same way.
         if ($Capture) {
             $stStatus = @(Get-ChildItem -Path $OutDir -Recurse -Filter 'capture-status-*.json' -ErrorAction SilentlyContinue)
             if ($stStatus.Count -eq 0) { Write-Host "SELFTEST FAIL: -Bridge but no capture-status json under $OutDir" -ForegroundColor Red; exit 1 }
-            # Every non-system config (a staged build) must have been bridge-requested; the
-            # system baseline never gets --bridge 1, so its status json is excluded by name.
+            $parsed = @()
             foreach ($sf in $stStatus) {
-                if ($sf.Name -like 'capture-status-system-*') { continue }
                 $sj = $null
                 try { $sj = Get-Content $sf.FullName -Raw | ConvertFrom-Json } catch { Write-Host "SELFTEST FAIL: cannot parse $($sf.Name): $_" -ForegroundColor Red; exit 1 }
-                if (-not $sj.bridge_requested) { Write-Host "SELFTEST FAIL: -Bridge but $($sf.Name) has bridge_requested=0" -ForegroundColor Red; exit 1 }
+                $parsed += [pscustomobject]@{ file = $sf.Name; cfg = [string]$sj.config; req = $sj.bridge_requested; inj = $sj.bridge_injected }
             }
-            $anyInjected = $false
-            foreach ($sf in $stStatus) {
-                try { if ((Get-Content $sf.FullName -Raw | ConvertFrom-Json).bridge_injected) { $anyInjected = $true } } catch {}
+            foreach ($p in ($parsed | Where-Object { $_.cfg -ne 'system' })) {
+                if (-not $p.req) { Write-Host "SELFTEST FAIL: -Bridge but $($p.file) (config '$($p.cfg)') has bridge_requested=0" -ForegroundColor Red; exit 1 }
             }
-            if (-not $anyInjected) { Write-Host "SELFTEST FAIL: -Bridge but no capture reports bridge_injected=1 (dxgi.dll not injected?)" -ForegroundColor Red; exit 1 }
+            if (-not ($parsed | Where-Object { $_.cfg -ne 'system' -and $_.inj })) {
+                Write-Host "SELFTEST FAIL: -Bridge but no non-system capture reports bridge_injected=1 (dxgi.dll not injected?)" -ForegroundColor Red; exit 1
+            }
         } else {
             $bi = @(Get-Content $results -ErrorAction SilentlyContinue | ForEach-Object { try { ($_ | ConvertFrom-Json).dredInjected } catch { $null } } | Where-Object { $_ -ne $null })
             if ($bi.Count -eq 0) { Write-Host "SELFTEST FAIL: -Bridge but no dredInjected in results.jsonl (old hookbench exe?)" -ForegroundColor Red; exit 1 }
