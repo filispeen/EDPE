@@ -63,7 +63,8 @@ param(
     [double]$SceneDraws = -1,
     # hookbench --scene-mrt 1: emulate Cobra's main-scene pass (4-MRT G-buffer + R32G8X24_TYPELESS
     # depth, then backbuffer RTV0 with no DSV) so EDPE observes scene color/depth and reconstruction
-    # runs game-free. Needs -DrawHooks (EDPE_BeginDrawHooksForTest) and a reactive-on -Backend (2/3).
+    # runs game-free. Meaningful only with -DrawHooks (EDPE_BeginDrawHooksForTest) and a
+    # reactive-on -Backend (2/3); without them the flag is forwarded but nothing observes it.
     [switch]$SceneMrt,
     [string]$FfxDir = '',
     # [Pipeline] MapBounceMode values to compare (auto, on, off). Each EDPE configuration runs once per value.
@@ -600,13 +601,13 @@ if ($Capture) {
                         Write-Host "SKIP $($c.Name) r${r} jitter ${j}: $skipReason"
                         # A1: a skipped capture never reaches the status check below, so $stPass
                         # would stay $true and SelfTest would exit 0 without validating anything.
-                        # Mark the failure here; FG-never-armed stays a yellow warning at L690.
+                        # Mark the failure here; FG-never-armed stays a yellow warning in the
+                        # SelfTest exit block at the bottom of the file.
                         # Skip is recorded in the ledger too: a skipped config must appear in
                         # captures.jsonl, not only on console - the ledger is complete or it lies.
-                        # Uniform shape with the pass/fail line: same keys, same order, ts first
-                        # (the sort key). Unmeasured fields carry honest empties - and
-                        # bridge_injected is the real probe, never a hardcoded 0: a skipped
-                        # capture of an injected build must not report a number it never probed.
+                        # Uniform shape with the pass/fail line below: same 17 keys, same order,
+                        # ts first (the sort key). Unmeasured fields carry honest empties;
+                        # bridge_injected is the real pre-launch probe, never a hardcoded 0.
                         $skipObj = [ordered]@{
                             ts = (Get-Date -Format o)
                             config = $c.Name
@@ -729,23 +730,20 @@ if ($Capture) {
                             csv = if (Test-Path $pmOut) { Split-Path $pmOut -Leaf } else { $null }
                             ms_elapsed = [int]$elapsed
                             heartbeat_last = $lastHeartbeat
-                            # --bridge truth for this capture: requested means run.ps1 passed
-                            # --bridge 1 (config has a staged build); injected is the marker
-                            # probe's verdict on the staged dxgi.dll, done before launch so it
-                            # survives Stop-Process killing the child. Both loud, never silent.
+                            # Truth fields, all probed pre-launch so they survive the Stop-Process
+                            # kill: bridge_requested (run.ps1 passed --bridge 1 - config has a staged
+                            # build) / bridge_injected (marker probe verdict on the staged dxgi.dll);
+                            # fg_requested vs fg_armed with fg_skip naming any gap (export missing ->
+                            # degraded to baseline; a DLL problem names itself). bridge_note: under
+                            # -Capture the child is killed, so the injected bridge's own DRED
+                            # unregister never runs - named, never silent.
                             bridge_requested = if ($Bridge -and $c.Build) { 1 } else { 0 }
                             bridge_injected = if ($Bridge -and $c.Build) { if (Test-DredInjected (Join-Path $c.Dir 'dxgi.dll')) { 1 } else { 0 } } else { 0 }
-                            # FG truth for this capture: what was requested vs armed, and why any gap.
-                            # fgPresent=0 with a nonzero request means the build lacks EDPE_TestFgPresent
-                            # (degraded); fg_skip names a DLL problem. Both loud, never silent.
                             fg_requested = if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent }
                             fg_armed = $fgPresent
-                            # Names the degrade when requested-but-not-armed (export missing); empty
-                            # when armed or never requested. fg_skip alone must not read as 'no gap'.
+                            # fg_skip alone must not read as 'no gap': the degrade names itself
+                            # when requested-but-not-armed, empty only when armed or never asked.
                             fg_skip = if ($fgSkip) { $fgSkip } elseif ($fgPresent -lt $(if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent })) { 'EDPE_TestFgPresent missing - baseline present path captured' } else { '' }
-                            # --bridge under -Capture: the capture child is killed via Stop-Process, so
-                            # the injected bridge's own shutdown (DRED unregister) never runs - named.
-                            # The marker probe above ran pre-launch, so injection truth survives the kill.
                             bridge_note = if ($Bridge) { 'bridge child killed by Stop-Process - injected bridge shutdown/unregister not run' } else { '' }
                         }
                         $statusObj | ConvertTo-Json | Set-Content (Join-Path $capDir "capture-status-r$r-j$j.json") -Encoding utf8
@@ -753,9 +751,10 @@ if ($Capture) {
                         # Verdict line into the capture log: one scannable record per launch.
                         [IO.File]::AppendAllText($capLog, "$($status.ToUpper()) $($c.Name) r${r} jitter ${j}: $frames frames, $([int]$elapsed)ms`n", [Text.Encoding]::Unicode)
                         # Merged machine-readable ledger in $OutDir: every capture appends one
-                        # line (timestamp first - sortable across runs). The per-capture json is
-                        # the raw copy; this is the one place a scanner reads. Same fields, so
-                        # they cannot disagree - and results.jsonl now exists in every mode.
+                        # line, ts first - sortable across runs. The per-capture json is the raw
+                        # copy; this is the one place a scanner reads. Same fields, so they cannot
+                        # disagree. Capture mode's ledger is captures.jsonl; sweep mode writes
+                        # results.jsonl - the final print names whichever this mode produced.
                         [IO.File]::AppendAllText((Join-Path $OutDir 'captures.jsonl'), (($statusObj | ConvertTo-Json -Compress) + "`n"), (New-Object System.Text.UTF8Encoding $false))
                         # A1: record the verdict. Every capture must pass; an FG-requested config
                         # must arm FG. A build lacking EDPE_TestFgPresent degrades to baseline
@@ -807,8 +806,9 @@ if ($Capture) {
                     if ($Preset) { $extra += @('--preset', $Preset) }
 
                     $runLog = Join-Path $OutDir "run-$($label -replace '[|]','-').log"
-                    # --bridge: name the DRED path per launch, machine-readable in the tee'd run log
-                    # (the New-RunDir line is stdout-only). Factory coverage never silently lost (Q4).
+                    # --bridge: name the DRED path per launch, machine-readable in the tee'd run log.
+                    # Factory coverage never silently lost (Q4). Capture mode logs the same fact into
+                    # its own run-<label>-j<j>-capture.log; the New-RunDir line is console-only.
                     if ($Bridge -and $c.Build) {
                         # Console AND run log: the operator watching stdout and the artifact reader
                         # both need the DRED path (log-only made stdout blind - pattern C's twin).
