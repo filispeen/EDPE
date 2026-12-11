@@ -284,7 +284,8 @@ def build_success_payload(env: dict[str, str]) -> dict[str, Any]:
         ]
     )
 
-    payload: dict[str, Any] = {
+    return {
+        "content": "",
         "embeds": [
             {
                 "title": f"EDPE {edpe_version} (Test Build)",
@@ -294,18 +295,27 @@ def build_success_payload(env: dict[str, str]) -> dict[str, Any]:
                 "fields": fields,
                 "footer": {"text": "EDPE Isolated Test Build"},
             }
-        ]
+        ],
     }
 
-    role_id = env.get("NOTIFY_ROLE_ID", "").strip()
-    if role_id:
-        clean_role_id = re.sub(r"[^\d]", "", role_id)
-        if clean_role_id:
-            payload["content"] = f"<@&{clean_role_id}>"
-            payload["allowed_mentions"] = {"roles": [clean_role_id]}
-        else:
-            payload["content"] = role_id
 
+def build_role_ping_payload(env: dict[str, str], reply_to_message_id: str = "") -> dict[str, Any] | None:
+    role_id = env.get("NOTIFY_ROLE_ID", "").strip()
+    if not role_id:
+        return None
+    clean_role_id = re.sub(r"[^\d]", "", role_id)
+    if clean_role_id:
+        payload: dict[str, Any] = {
+            "content": f"<@&{clean_role_id}>",
+            "allowed_mentions": {"roles": [clean_role_id]},
+        }
+    else:
+        payload = {"content": role_id}
+    if reply_to_message_id:
+        payload["message_reference"] = {
+            "message_id": reply_to_message_id,
+            "fail_if_not_exists": False,
+        }
     return payload
 
 
@@ -420,7 +430,21 @@ def main() -> int:
                 )
                 status_text = "success" if all_ok else ("cancelled" if any_cancelled else "failure")
                 print(f"Replaced Discord embed with final {status_text} state (message {message_id}).")
+                if all_ok:
+                    ping_payload = build_role_ping_payload(env, reply_to_message_id=message_id)
+                    if ping_payload:
+                        discord_request(
+                            f"{DISCORD_API_BASE}/channels/{channel_id}/messages",
+                            token,
+                            "POST",
+                            ping_payload,
+                        )
+                        print(f"Sent separate role ping reply for message {message_id}.")
             else:
+                if all_ok:
+                    ping_payload = build_role_ping_payload(env)
+                    if ping_payload:
+                        payload.update(ping_payload)
                 discord_request(
                     f"{DISCORD_API_BASE}/channels/{channel_id}/messages",
                     token,
