@@ -234,7 +234,8 @@ void capApplyPhase() {
     char d[96];
     std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f", g_cap.current, p.name.c_str(), p.seconds);
     capEvent("phase_start", d);
-    MessageBeep(MB_OK);
+    // No beep: system sounds can be off or swallowed by exclusive fullscreen; the banner is the
+    // phase signal (owner decision 2026-12-11: drop sounds).
 }
 
 void capWriteSummaryLine(const CapPhase& p) {
@@ -290,8 +291,8 @@ void startCapture(int provider) {
                   << (provider == EDPE_DEBUG_PROVIDER_FSR4 ? "FSR 4.1.2" : "FSR 3.1.2") << "\n";
 
     // Visual phase signal: the overlay hides during on+nomenu/off+nomenu phases, so a big always-on-
-    // top banner is the only thing the player sees while walking the sequence. The beeps stay as an
-    // optional extra (system sounds may be off; visuals are the primary signal, owner note 2026-12-11).
+    // top banner is the only thing the player sees while walking the sequence. No audio: system sounds
+    // can be off or swallowed by exclusive fullscreen (owner decision 2026-12-11: drop sounds).
     g_cap.banner = "CAPTURE 1/7: off, menu OPEN";
 
     g_host->selectProvider(provider);
@@ -417,7 +418,7 @@ void tickCapture() {
             // while banner is non-empty).
             g_cap.banner = g_cap.failed ? "CAPTURE FAILED - see edpe.log" : "CAPTURE FINISHED";
             g_cap.bannerUntilMs = nowMs() + 5000.0;
-            MessageBeep(g_cap.failed ? MB_ICONHAND : MB_OK);  // distinct completion signal
+            // No completion beep: the banner verdict + reopened menu are the signal (owner decision 2026-12-11).
             g_host->log(g_cap.failed ? L"EDPE debug: capture FAILED (menu reopened, reason in edpe.log and summary.txt)"
                                       : L"EDPE debug: capture finished (events.csv, summary.txt and presentmon.csv in edpe-capture-<stamp>)");
         }
@@ -451,7 +452,6 @@ void tickCapture() {
             std::snprintf(d, sizeof(d), "phase=%zu confirm_ms=%.0f pfps=%.1f rfps=%.1f", g_cap.current,
                           nowMs() - g_cap.pendingSinceMs, pfps, rfps);
             capEvent("phase_start", d);
-            MessageBeep(MB_OK);
         } else if (now - g_cap.pendingSinceMs >= kFgConfirmTimeoutMs) {
             // Fix A step 4 / Fix B: FG never engaged (or FSR 4 dropped) within the timeout; fault and tear down.
             g_host->log(L"EDPE debug: capture fault, frame generation not confirmed within timeout");
@@ -472,7 +472,6 @@ void tickCapture() {
                           g_cap.current, g_cap.phases[g_cap.current].name.c_str(), g_cap.phases[g_cap.current].seconds,
                           nowMs() - g_cap.pendingSinceMs, pfps, rfps);
             capEvent("phase_start", d);  // off-confirm also emits phase_start so analyze_capture sees the window (R1)
-            MessageBeep(MB_OK);
         } else if (now - g_cap.pendingSinceMs >= kFgConfirmTimeoutMs) {
             // Fix P-B: FG kept presenting after the off-switch — the presenter-latch failure mode.
             g_host->log(L"EDPE debug: capture fault, FG still presenting after off-switch");
