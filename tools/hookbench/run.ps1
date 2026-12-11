@@ -747,9 +747,10 @@ if ($Capture) {
                         # Console AND run log: the operator watching stdout and the artifact reader
                         # both need the DRED path (log-only made stdout blind - pattern C's twin).
                         # One message, two destinations: drifted copies would disagree silently.
-                        # Seed UTF-8+BOM once per launch, append UTF-8 no-BOM: Add-Content writes ANSI while
-                        # Tee writes UTF-16LE, so mixing them corrupts the file. The launch Tee below MUST carry
-                        # -Append: its default mode truncates and erases the bridge line written above it.
+                        # Encoding: seed UTF-8+BOM once per launch, append UTF-8 no-BOM. Add-Content
+                        # writes ANSI while Tee writes UTF-16LE - mixing them corrupts the file. The
+                        # launch Tee below MUST carry -Append: its default mode truncates and erases
+                        # this line (round-4's fix, defeated by Tee until named here).
                         if (-not (Test-Path $runLog)) { [IO.File]::WriteAllText($runLog, '', (New-Object System.Text.UTF8Encoding $true)) }
                         $dp = Get-DredPath $c.Dir
                         $msg = if ($dp -eq 'factory') { "bridge DRED path: factory (run $label)" } else { "bridge DRED path: system (run $label - no agility D3D12Core.dll staged)" }
