@@ -305,6 +305,11 @@ void tryLoad() {
     host.providerInfo = hostProviderInfo;
     host.dredEnabled = hostDredEnabled;
     host.setDredEnabled = hostSetDredEnabled;
+    // ABI v2.1 members: live arming state from debug_dred.cpp. The host and module are built
+    // from this tree together (EDPE_BUILD_TEST_MODULE), so the host always provides them;
+    // MODULE_TABLE_SIZE_MIN below grew with the struct, an older module is refused by size.
+    host.dredArmed = []() -> int { return EdpeDredArmed() ? 1 : 0; };
+    host.dredTrackedCount = []() -> int { return static_cast<int>(EdpeDredTrackedCount()); };
 
     g.module.size = sizeof(g.module);
 

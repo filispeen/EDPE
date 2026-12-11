@@ -21,6 +21,11 @@ struct Tracked {
 std::mutex g_mutex;
 std::vector<Tracked> g_tracked;
 
+// Arming provenance: set once when applySettings succeeds on the system runtime or a device
+// factory (DRED settings apply to devices created after this point). Read by the developer
+// window so the DRED row can show live state instead of a static restart hint.
+bool g_armed = false;
+
 void logf(const wchar_t* fmt, ...) {
     wchar_t buf[512]{};
     va_list args;
@@ -37,6 +42,8 @@ void applySettings(ID3D12DeviceRemovedExtendedDataSettings1* settings, const wch
     settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
     settings->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
     logf(L"EDPE DRED: auto breadcrumbs, page fault and breadcrumb context forced on (%ls)", path);
+    std::lock_guard lock(g_mutex);
+    g_armed = true;  // settings apply to devices created from here on
 }
 
 void enableFactory(ID3D12DeviceFactory* factory) {
@@ -183,4 +190,14 @@ void EdpeDredPoll() {
         const HRESULT r11 = t.device11 ? t.device11->GetDeviceRemovedReason() : S_OK;
         if (FAILED(r12) || FAILED(r11)) report(t, r12, r11);
     }
+}
+
+bool EdpeDredArmed() {
+    std::lock_guard lock(g_mutex);
+    return g_armed;
+}
+
+size_t EdpeDredTrackedCount() {
+    std::lock_guard lock(g_mutex);
+    return g_tracked.size();
 }

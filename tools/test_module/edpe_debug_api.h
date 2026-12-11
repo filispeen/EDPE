@@ -18,7 +18,7 @@
 // Packed ABI version: (major << 16) | minor. The v1 constant EDPE_DEBUG_API_VERSION is
 // removed, not kept as an alias: both sides must agree on the pair.
 #define EDPE_DEBUG_API_MAJOR 2u
-#define EDPE_DEBUG_API_MINOR 0u
+#define EDPE_DEBUG_API_MINOR 1u
 #define EDPE_DEBUG_API_VERSION ((EDPE_DEBUG_API_MAJOR << 16) | EDPE_DEBUG_API_MINOR)
 
 #ifdef __cplusplus
@@ -109,8 +109,16 @@ struct EdpeDebugHost {
 
     // DRED toggle ([Test] Dred in edpe.ini, default 0). The host owns edpe.ini (it lives
     // beside dxgi.dll), so the module's checkbox goes through these instead of writing files.
-    int (*dredEnabled)(void);                        // current state, 0/1 (re-read per call)
+    int (*dredEnabled)(void);                        // current state, 0/1 (cached flag, read once per process)
     void (*setDredEnabled)(int enabled);            // writes [Test] Dred=0/1 to edpe.ini
+
+    // ABI v2.1 (appended at the end: every existing member keeps its offset; minor bump,
+    // major handshake unchanged). Live DRED arming state so the developer window can show
+    // "armed (N devices tracked)" instead of a static restart hint that stays on screen
+    // after arming already happened. Optional: an older host leaves them NULL, the module
+    // then falls back to dredEnabled() only.
+    int (*dredArmed)(void);                         // 1 once DRED settings were forced on this session
+    int (*dredTrackedCount)(void);                  // bridge devices currently tracked for removal reporting
 };
 
 struct EdpeDebugModule {

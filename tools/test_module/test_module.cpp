@@ -745,13 +745,28 @@ void drawMenu() {
     if (!fsr31Avail) ImGui::TextDisabled("    %s", amdReason.c_str());
     ImGui::Text("FSR 4.1.2 available: %s", fsr4Avail ? "yes" : "no");
     if (!fsr4Avail) ImGui::TextDisabled("    %s", fsr4Reason.c_str());
-    // DRED toggle: writes [Test] Dred in edpe.ini through the host (it owns the file). The
-    // host re-reads it every frame, so enabling takes effect immediately; devices created after
-    // the switch carry DRED, existing ones do not (DRED must be set before device creation).
+    // DRED toggle: writes [Test] Dred in edpe.ini through the host (it owns the file). The flag
+    // is read once per process and cached; the checkbox write refreshes the cache, so the switch
+    // applies immediately. DRED settings apply to devices created after arming, and the bridge
+    // device usually already exists at this point - so the state line below says whether arming
+    // has actually happened and how many devices are tracked (live, via dredArmed/dredTrackedCount).
     if (g_host->dredEnabled && g_host->setDredEnabled) {
         bool dred = g_host->dredEnabled() != 0;
-        if (ImGui::Checkbox("DRED (device removal breadcrumbs; needs a bridge restart to arm new devices)", &dred)) {
+        if (ImGui::Checkbox("DRED (device removal breadcrumbs)", &dred)) {
             g_host->setDredEnabled(dred ? 1 : 0);
+        }
+        if (dred) {
+            const int armed = g_host->dredArmed ? g_host->dredArmed() : -1;
+            const int tracked = g_host->dredTrackedCount ? g_host->dredTrackedCount() : -1;
+            if (armed == 1 && tracked > 0) {
+                ImGui::TextColored(ImVec4(0.3f, 0.9f, 0.3f, 1.0f), "    armed: %d device(s) tracked", tracked);
+            } else if (armed == 1) {
+                ImGui::TextColored(ImVec4(0.3f, 0.9f, 0.3f, 1.0f), "    armed: settings on, no device yet (arms at bridge start)");
+            } else if (armed == 0) {
+                ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "    not armed yet: arms when the D3D12 bridge (re)starts");
+            } else {
+                ImGui::TextDisabled("    state unknown (older host)");
+            }
         }
     }
     ImGui::Separator();

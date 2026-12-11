@@ -54,3 +54,10 @@ inline void EdpeDredUnregister(ID3D12Device* device12) {
 // Once per presented frame (from EdpeDebugTick): logs the removal reason, the DRED breadcrumbs
 // and the page-fault allocation the first time a registered device reports it was removed.
 void EdpeDredPoll();
+
+// Live arming state for the developer test window: true once DRED settings were forced on
+// (system runtime or a device factory), and how many bridge devices are tracked right now.
+// Lets the UI show "armed" instead of a static "needs a bridge restart" hint that stays on
+// screen after arming already happened.
+bool EdpeDredArmed();
+size_t EdpeDredTrackedCount();
