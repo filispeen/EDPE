@@ -16405,11 +16405,12 @@ extern "C" int WINAPI EdpeSceneDepthCandidate() {
 // otherwise installs once it has recognised Elite's scene passes, so out-of-game benchmarks can
 // measure the per-draw path. The hooks stay while reconstruction is active (ContextCensusOnPresent
 // removes them when it is not). Returns TRUE when the hooks are installed.
-// Consumers resolve these by name at run time (hookbench's --require-edpe gate, edpe_debug tools);
-// they are deliberately NOT in dxgi_proxy.def: __declspec(dllexport) emits them into the export
-// table directly, so `dumpbin /exports` shows them while a default build (no EDPE_TEST_EXPORTS)
-// contains neither the functions nor the names.
-extern "C" BOOL WINAPI EdpeBeginDrawHooksForTest() {
+// Consumers resolve these by name at run time (hookbench's --require-edpe gate, edpe_debug tools).
+// Deliberately NOT in dxgi_proxy.def: a .def entry lives outside the #ifdef and would put these
+// names into every release build. Instead __declspec(dllexport) on the definitions emits them into
+// the export table directly, so `dumpbin /exports` shows them in a test build (EDPE_TEST_EXPORTS)
+// while a default build contains neither the functions nor the names.
+extern "C" __declspec(dllexport) BOOL WINAPI EdpeBeginDrawHooksForTest() {
     std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
     beginHudDrawProbe();
     hud_draw_probe_active.store(true, std::memory_order_relaxed);
@@ -16418,8 +16419,9 @@ extern "C" BOOL WINAPI EdpeBeginDrawHooksForTest() {
 
 // Developer test module / hookbench only (EDPE_TEST_EXPORTS): sets the texture EDPE treats as the
 // scene depth buffer (normally found by recognising Elite's depth pass), so out-of-game benchmarks
-// reach the weapon-motion capture checks on each draw.
-extern "C" void WINAPI EdpeSetSceneDepthForTest(ID3D11Texture2D* depth) {
+// reach the weapon-motion capture checks on each draw. Exported the same way as the hook installer
+// above: __declspec(dllexport), never in dxgi_proxy.def.
+extern "C" __declspec(dllexport) void WINAPI EdpeSetSceneDepthForTest(ID3D11Texture2D* depth) {
     std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
     scene_depth_source = depth;
 }
