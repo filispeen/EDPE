@@ -733,16 +733,19 @@ if ($Capture) {
                             # Truth fields, all probed pre-launch so they survive the Stop-Process
                             # kill: bridge_requested (run.ps1 passed --bridge 1 - config has a staged
                             # build) / bridge_injected (marker probe verdict on the staged dxgi.dll);
-                            # fg_requested vs fg_armed with fg_skip naming any gap (export missing ->
-                            # degraded to baseline; a DLL problem names itself). bridge_note: under
-                            # -Capture the child is killed, so the injected bridge's own DRED
-                            # unregister never runs - named, never silent.
+                            # fg_requested/fg_armed are frame strides (--fg-present N; every Nth
+                            # frame), armed < requested = degraded to baseline, fg_skip names the
+                            # gap. bridge_note: under -Capture the child is killed, so the injected
+                            # bridge's own DRED unregister never runs - named, never silent.
                             bridge_requested = if ($Bridge -and $c.Build) { 1 } else { 0 }
                             bridge_injected = if ($Bridge -and $c.Build) { if (Test-DredInjected (Join-Path $c.Dir 'dxgi.dll')) { 1 } else { 0 } } else { 0 }
                             fg_requested = if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent }
                             fg_armed = $fgPresent
                             # fg_skip alone must not read as 'no gap': the degrade names itself
                             # when requested-but-not-armed, empty only when armed or never asked.
+                            # Fallback assumes export-missing: the sole armed-lowering path today
+                            # (the Test-BuildExport probe above is the only place $fgPresent drops;
+                            # any new degrade cause must set $fgSkip or widen this string's branch).
                             fg_skip = if ($fgSkip) { $fgSkip } elseif ($fgPresent -lt $(if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent })) { 'EDPE_TestFgPresent missing - baseline present path captured' } else { '' }
                             bridge_note = if ($Bridge) { 'bridge child killed by Stop-Process - injected bridge shutdown/unregister not run' } else { '' }
                         }
@@ -808,7 +811,7 @@ if ($Capture) {
                     $runLog = Join-Path $OutDir "run-$($label -replace '[|]','-').log"
                     # --bridge: name the DRED path per launch, machine-readable in the tee'd run log.
                     # Factory coverage never silently lost (Q4). Capture mode logs the same fact into
-                    # its own run-<label>-j<j>-capture.log; the New-RunDir line is console-only.
+                    # its own run-<label>-j<j>-capture.log; New-RunDir stages and prints to console.
                     if ($Bridge -and $c.Build) {
                         # Console AND run log: the operator watching stdout and the artifact reader
                         # both need the DRED path (log-only made stdout blind - pattern C's twin).
