@@ -301,12 +301,6 @@ function New-RunDir([string]$name, [string]$build, [int]$draw, [int]$unmap, [str
         $src = Resolve-BuildDll $build
         if (-not $src) { throw "build '$build': no dxgi.dll under builds\$build or -BuildDir" }
         Copy-Item (Join-Path $src '*.dll') $dir -Force
-        # Bridge-mode gate AFTER staging: name the DRED path per run dir - factory when agility
-        # staged, system otherwise. Factory coverage is never silently lost (card step 3 / Q4).
-        if ($Bridge) {
-            if (Test-Path (Join-Path $dir 'D3D12\D3D12Core.dll')) { Write-Host "bridge DRED path: factory (D3D12\D3D12Core.dll staged)" }
-            else { Write-Host "bridge DRED path: system (no agility D3D12Core.dll staged - system-runtime proof only)" }
-        }
         if ($needFfx) {
             Copy-Item (Join-Path $FfxDir 'amd_fidelityfx_*.dll') $dir -Force
             # Guard the D3D12 folder copy: FfxDir may not carry it (a tier-1-only FFX fetch), and
@@ -318,6 +312,14 @@ function New-RunDir([string]$name, [string]$build, [int]$draw, [int]$unmap, [str
                 if (Test-Path $d3d12Dst) { Remove-Item -Recurse -Force $d3d12Dst }
                 Copy-Item $d3d12Src $d3d12Dst -Recurse -Force
             }
+        }
+        # Bridge-mode gate AFTER all staging (including the $needFfx D3D12 copy above): on a fresh
+        # run dir the check ran before the copy and always printed 'system' even with agility
+        # staged. Name the DRED path per run dir - factory when agility staged, system otherwise.
+        # Factory coverage is never silently lost (card step 3 / Q4).
+        if ($Bridge) {
+            if (Test-Path (Join-Path $dir 'D3D12\D3D12Core.dll')) { Write-Host "bridge DRED path: factory (D3D12\D3D12Core.dll staged)" }
+            else { Write-Host "bridge DRED path: system (no agility D3D12Core.dll staged - system-runtime proof only)" }
         }
         # NOTE: plain DrawHook= has no reader in any EDPE ref (audited 2026-12) and $dh was
         # never interpolated into the ini below - dead fallback, removed. Tier-2 requests on a
@@ -639,6 +641,12 @@ if ($Capture) {
                             csv = if (Test-Path $pmOut) { Split-Path $pmOut -Leaf } else { $null }
                             ms_elapsed = [int]$elapsed
                             heartbeat_last = $lastHeartbeat
+                            # --bridge truth for this capture: requested means run.ps1 passed
+                            # --bridge 1 (config has a staged build); injected is the marker
+                            # probe's verdict on the staged dxgi.dll, done before launch so it
+                            # survives Stop-Process killing the child. Both loud, never silent.
+                            bridge_requested = if ($Bridge -and $c.Build) { 1 } else { 0 }
+                            bridge_injected = if ($Bridge -and $c.Build) { if (Select-String -Path (Join-Path $c.Dir 'dxgi.dll') -Pattern 'EDPE DRED' -Quiet -ErrorAction SilentlyContinue) { 1 } else { 0 } } else { 0 }
                             # FG truth for this capture: what was requested vs armed, and why any gap.
                             # fgPresent=0 with a nonzero request means the build lacks EDPE_TestFgPresent
                             # (degraded); fg_skip names a DLL problem. Both loud, never silent.
@@ -649,6 +657,7 @@ if ($Capture) {
                             fg_skip = if ($fgSkip) { $fgSkip } elseif ($fgPresent -lt $(if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent })) { 'EDPE_TestFgPresent missing - baseline present path captured' } else { '' }
                             # --bridge under -Capture: the capture child is killed via Stop-Process, so
                             # the injected bridge's own shutdown (DRED unregister) never runs - named.
+                            # The marker probe above ran pre-launch, so injection truth survives the kill.
                             bridge_note = if ($Bridge) { 'bridge child killed by Stop-Process - injected bridge shutdown/unregister not run' } else { '' }
                         }
                         $statusObj | ConvertTo-Json | Set-Content (Join-Path $capDir "capture-status-r$r-j$j.json") -Encoding utf8
@@ -707,8 +716,8 @@ if ($Capture) {
                     # --bridge: name the DRED path per launch, machine-readable in the tee'd run log
                     # (the New-RunDir line is stdout-only). Factory coverage never silently lost (Q4).
                     if ($Bridge -and $c.Build) {
-                        if (Test-Path (Join-Path $c.Dir 'D3D12\D3D12Core.dll')) { Write-Host "bridge DRED path: factory (run $label)" }
-                        else { Write-Host "bridge DRED path: system (run $label - no agility D3D12Core.dll staged)" }
+                        if (Test-Path (Join-Path $c.Dir 'D3D12\D3D12Core.dll')) { Add-Content -Path $runLog -Value "bridge DRED path: factory (run $label)" }
+                        else { Add-Content -Path $runLog -Value "bridge DRED path: system (run $label - no agility D3D12Core.dll staged)" }
                     }
                     # hookbench prints 'feature level 0xb000' on stderr as normal startup info. Under
                     # $ErrorActionPreference='Stop' with stderr redirected, PowerShell turns the FIRST
@@ -739,12 +748,34 @@ if ($SelfTest) {
     if (-not $stPass) { Write-Host "SELFTEST FAIL: at least one capture did not pass" -ForegroundColor Red; exit 1 }
     if (-not $stFgArmed) { Write-Host "SELFTEST: FG never armed (build lacks EDPE_TestFgPresent) - baseline present path validated only" -ForegroundColor Yellow }
     if ($Bridge) {
-        # Bridge proof self-validation: every record must confirm the injected DRED build ran.
-        # dredInjected=0 cannot happen at launch (exit 8), so a missing field means an old
-        # hookbench exe against new run.ps1 - name it, do not pass silently.
-        $bi = @(Get-Content $results -ErrorAction SilentlyContinue | ForEach-Object { try { ($_ | ConvertFrom-Json).dredInjected } catch { $null } } | Where-Object { $_ -ne $null })
-        if ($bi.Count -eq 0) { Write-Host "SELFTEST FAIL: -Bridge but no dredInjected in results.jsonl (old hookbench exe?)" -ForegroundColor Red; exit 1 }
-        if (($bi | Measure-Object -Minimum).Minimum -lt 1) { Write-Host "SELFTEST FAIL: -Bridge but dredInjected=0 on some record" -ForegroundColor Red; exit 1 }
+        # Bridge proof self-validation under -Capture (-SelfTest forces capture mode, so no
+        # results.jsonl exists here): validate the capture artifacts instead. Two checks:
+        # (1) every non-system config's status json must record bridge_requested=1 - run.ps1
+        # passes --bridge 1 only to configs with a staged build, so the system baseline is
+        # excluded; (2) at least one capture must report bridge_injected=1, the marker probe's
+        # verdict on the loaded dxgi.dll. dredInjected=0 cannot happen at launch (exit 8), so
+        # a sweep-mode record is checked against results.jsonl the same way.
+        if ($Capture) {
+            $stStatus = @(Get-ChildItem -Path $OutDir -Recurse -Filter 'capture-status-*.json' -ErrorAction SilentlyContinue)
+            if ($stStatus.Count -eq 0) { Write-Host "SELFTEST FAIL: -Bridge but no capture-status json under $OutDir" -ForegroundColor Red; exit 1 }
+            # Every non-system config (a staged build) must have been bridge-requested; the
+            # system baseline never gets --bridge 1, so its status json is excluded by name.
+            foreach ($sf in $stStatus) {
+                if ($sf.Name -like 'capture-status-system-*') { continue }
+                $sj = $null
+                try { $sj = Get-Content $sf.FullName -Raw | ConvertFrom-Json } catch { Write-Host "SELFTEST FAIL: cannot parse $($sf.Name): $_" -ForegroundColor Red; exit 1 }
+                if (-not $sj.bridge_requested) { Write-Host "SELFTEST FAIL: -Bridge but $($sf.Name) has bridge_requested=0" -ForegroundColor Red; exit 1 }
+            }
+            $anyInjected = $false
+            foreach ($sf in $stStatus) {
+                try { if ((Get-Content $sf.FullName -Raw | ConvertFrom-Json).bridge_injected) { $anyInjected = $true } } catch {}
+            }
+            if (-not $anyInjected) { Write-Host "SELFTEST FAIL: -Bridge but no capture reports bridge_injected=1 (dxgi.dll not injected?)" -ForegroundColor Red; exit 1 }
+        } else {
+            $bi = @(Get-Content $results -ErrorAction SilentlyContinue | ForEach-Object { try { ($_ | ConvertFrom-Json).dredInjected } catch { $null } } | Where-Object { $_ -ne $null })
+            if ($bi.Count -eq 0) { Write-Host "SELFTEST FAIL: -Bridge but no dredInjected in results.jsonl (old hookbench exe?)" -ForegroundColor Red; exit 1 }
+            if (($bi | Measure-Object -Minimum).Minimum -lt 1) { Write-Host "SELFTEST FAIL: -Bridge but dredInjected=0 on some record" -ForegroundColor Red; exit 1 }
+        }
     }
     Write-Host "SELFTEST PASS" -ForegroundColor Green
     exit 0
