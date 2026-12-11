@@ -601,12 +601,21 @@ if ($Capture) {
                         # A1: a skipped capture never reaches the status check below, so $stPass
                         # would stay $true and SelfTest would exit 0 without validating anything.
                         # Mark the failure here; FG-never-armed stays a yellow warning at L690.
+                        # Skip is recorded in the ledger too: a skipped config must appear in
+                        # captures.jsonl, not only on console - the ledger is complete or it lies.
+                        $skipObj = [ordered]@{ ts = (Get-Date -Format o); config = $c.Name; round = $r; jitter = $j; status = 'skip'; reason = $skipReason; bridge_requested = if ($Bridge -and $c.Build) { 1 } else { 0 }; bridge_injected = 0 }
+                        [IO.File]::AppendAllText((Join-Path $OutDir 'captures.jsonl'), (($skipObj | ConvertTo-Json -Compress) + "`n"), (New-Object System.Text.UTF8Encoding $false))
                         if ($SelfTest) { $stPass = $false }
                         continue
                     }
                     $capDir = Join-Path $c.Dir "capture-r$r-j$j"
                     New-Item -ItemType Directory -Force $capDir | Out-Null
                     $pmOut = Join-Path $capDir "presentmon-$($c.Name)-r$r-j$j.csv"
+                    # One log per capture launch in $OutDir (same convention as the normal sweep's
+                    # run-<label>.log): console AND artifact, tee'd with -Append after the bridge
+                    # line. Raw CSVs and heartbeats stay in the per-config capture dirs (they are
+                    # inputs to present_mode_timeline.py); the log is the human/scanner record.
+                    $capLog = Join-Path $OutDir "run-$($label -replace '[|]','-')-j$j-capture.log"
                     # presentmon_run.ps1 is the one robust PresentMon path: unique session name, --timed +
                     # --terminate_after_timed so it records the window and flushes, and always tears the ETW session
                     # down on exit (the accumulation-wedge defense). It runs in-process via &; the child hookbench is
@@ -642,9 +651,21 @@ if ($Capture) {
                         # security model, concurrent sessions must use distinct case-insensitive names or they
                         # collide on the same trace session; a deterministic name would clash with a parallel or
                         # leftover run. The wrapper also stops this session by name on exit, so it must be unique.
+                        # --bridge: name the DRED path per launch, console AND capture log (same
+                        # UTF-16LE rule as the sweep: Tee writes UTF-16LE, PS 5.1 has no
+                        # -Encoding). Factory coverage never silently lost (Q4).
+                        if ($Bridge -and $c.Build) {
+                            $dp = Get-DredPath $c.Dir
+                            $msg = if ($dp -eq 'factory') { "bridge DRED path: factory (capture $label jitter $j)" } else { "bridge DRED path: system (capture $label jitter $j - no agility D3D12Core.dll staged)" }
+                            Write-Host $msg
+                            [IO.File]::AppendAllText($capLog, $msg + "`n", [Text.Encoding]::Unicode)
+                        }
+                        # Wrapper stdout must land in the log too: a failed capture is debuggable
+                        # from the artifact, not only from console scrollback. Tee -Append keeps
+                        # the bridge line above it (default Tee truncates).
                         & (Join-Path $PSScriptRoot 'presentmon_run.ps1') -OutFile $pmOut `
                             -SessionName "edpe-hb-$($c.Name)-r$r-j$j-$PID" -DurationSeconds $CaptureSeconds `
-                            -PresentMon $PresentMon
+                            -PresentMon $PresentMon 2>&1 | Tee-Object -FilePath $capLog -Append
                         # The wrapper's exit code is the primary verdict: 0 = CSV has frames, 2 = none.
                         $pmExit = $LASTEXITCODE
 
@@ -705,6 +726,13 @@ if ($Capture) {
                         }
                         $statusObj | ConvertTo-Json | Set-Content (Join-Path $capDir "capture-status-r$r-j$j.json") -Encoding utf8
                         Write-Host "$($status.ToUpper()) $($c.Name) r${r} jitter ${j}: $frames frames, $([int]$elapsed)ms"
+                        # Verdict line into the capture log: one scannable record per launch.
+                        [IO.File]::AppendAllText($capLog, "$($status.ToUpper()) $($c.Name) r${r} jitter ${j}: $frames frames, $([int]$elapsed)ms`n", [Text.Encoding]::Unicode)
+                        # Merged machine-readable ledger in $OutDir: every capture appends one
+                        # line (timestamp first - sortable across runs). The per-capture json is
+                        # the raw copy; this is the one place a scanner reads. Same fields, so
+                        # they cannot disagree - and results.jsonl now exists in every mode.
+                        [IO.File]::AppendAllText((Join-Path $OutDir 'captures.jsonl'), (($statusObj | ConvertTo-Json -Compress) + "`n"), (New-Object System.Text.UTF8Encoding $false))
                         # A1: record the verdict. Every capture must pass; an FG-requested config
                         # must arm FG. A build lacking EDPE_TestFgPresent degrades to baseline
                         # present - SKIP, not failure (checked at script end).
@@ -724,10 +752,9 @@ if ($Capture) {
                         $tl = Join-Path $PSScriptRoot 'present_mode_timeline.py'
                         if (Test-Path $tl) {
                             Write-Host "present-mode capture: $($c.Name) r$r jitter $j"
-                            & python -I $tl $capDir --process hookbench.exe 2>&1 | Write-Host
+                            & python -I $tl $capDir --process hookbench.exe 2>&1 | Tee-Object -FilePath $capLog -Append | Write-Host
                         } else { Write-Warning "present_mode_timeline.py not found; kept $pmOut" }
                     } else { Write-Warning "PresentMon produced no CSV for $($c.Name) r$r" }
-                    continue
                 } finally { Pop-Location }
             }
         }
