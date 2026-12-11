@@ -75,7 +75,7 @@ void loadSettings() {
     g_cfg.autoRun = num(L"AutoRun", 0) != 0;
     g_cfg.autoExit = num(L"AutoExit", 0) != 0;
     g_cfg.autoCapture = num(L"AutoCapture", 0) != 0;
-    g_cfg.captureProvider = num(L"CaptureProvider", 4) == 31 ? EDPE_DEBUG_PROVIDER_FSR31 : EDPE_DEBUG_PROVIDER_FSR4;
+    g_cfg.captureProvider = num(L"CaptureProvider", EDPE_DEBUG_PROVIDER_FSR4) == EDPE_DEBUG_PROVIDER_FSR31 ? EDPE_DEBUG_PROVIDER_FSR31 : EDPE_DEBUG_PROVIDER_FSR4;
     g_cfg.includeTaa = num(L"IncludeTaa", 1) != 0;
     g_cfg.runStress = num(L"RunStress", 0) != 0;
     g_cfg.startDelay = std::max(0, num(L"StartDelay", 300));

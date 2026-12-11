@@ -313,30 +313,25 @@ function Invoke-Build([string]$repo, [string]$sha) {
     if ($Forensics) { $hookArgs += '--forensics' }
     Invoke-Native python $hookArgs
 
-    # 4. Proxy and module (legacy injection path: pre-test-module refs only). The standalone
-    # module build keeps its own CMakeLists here so old branches stay buildable without the
-    # tracked tools/test_module layout.
+    # 4. Proxy (legacy injection path: pre-test-module refs only). The standalone module build
+    # (module_standalone\CMakeLists.txt) was removed from this branch: the tracked build
+    # (EDPE_BUILD_TEST_MODULE=ON, taken by every ref that carries tools/test_module/debug_hook.cpp)
+    # builds edpe_debug.dll as a root-CMake target. A ref that reaches this line has no
+    # debug_hook.cpp, so there is no module to build here: the proxy alone. Legacy refs that
+    # still need edpe_debug.dll must build it from a pre-removal ref of this script.
     Invoke-Native cmake @('-S', $wt, '-B', (Join-Path $wt 'build'), '-A', 'x64')
     Invoke-Native cmake @('--build', (Join-Path $wt 'build'), '--config', 'Release', '--target', 'EDPE_DXGI', '--parallel')
-    # A module cache made from another copy of this script (for example after the script folder moved) makes CMake
-    # refuse to configure. Drop it so the module is configured from this copy.
-    $moduleSrc = Join-Path $PSScriptRoot 'module_standalone'
-    $moduleCache = Join-Path $wt 'build-debug\CMakeCache.txt'
-    if (Test-Path $moduleCache) {
-        $cacheSrc = (Select-String -Path $moduleCache -Pattern '^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$' | Select-Object -First 1)
-        if ($cacheSrc -and ([IO.Path]::GetFullPath($cacheSrc.Matches[0].Groups[1].Value) -ne [IO.Path]::GetFullPath($moduleSrc))) {
-            "Module build cache came from $($cacheSrc.Matches[0].Groups[1].Value); reconfiguring from $moduleSrc"
-            Remove-Item (Join-Path $wt 'build-debug') -Recurse -Force
-        }
-    }
-    Invoke-Native cmake @('-S', $moduleSrc, '-B', (Join-Path $wt 'build-debug'), '-A', 'x64', "-DEDPE_TREE=$wt")
-    Invoke-Native cmake @('--build', (Join-Path $wt 'build-debug'), '--config', 'Release', '--parallel')
 
     # 5. Archive what Deploy needs, so a build can be redeployed without rebuilding.
     New-Item -ItemType Directory -Force $archive | Out-Null
     $out = Join-Path $wt 'build\Release'
     Copy-Item (Join-Path $out 'dxgi.dll') $archive -Force
-    Copy-Item (Join-Path $wt 'build-debug\Release\edpe_debug.dll') $archive -Force
+    # The module archive entry is optional on this path: edpe_debug.dll builds only from the
+    # tracked root-CMake target (module_standalone was removed with this script's tracked build).
+    # Deploy treats a missing edpe_debug.dll as "no module" (Test-Path per file).
+    if (Test-Path (Join-Path $wt 'build-debug\Release\edpe_debug.dll')) {
+        Copy-Item (Join-Path $wt 'build-debug\Release\edpe_debug.dll') $archive -Force
+    }
     foreach ($f in 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_upscaler_dx12.dll', 'amd_fidelityfx_framegeneration_dx12.dll', 'nvngx_dlss.dll') {
         if (Test-Path (Join-Path $out $f)) { Copy-Item (Join-Path $out $f) $archive -Force }
     }

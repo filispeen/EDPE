@@ -119,7 +119,7 @@ Keys in `edpe_debug.ini`, section `[Debug]`, set with `-DebugKey 'Key=Value'`:
 | Key | Meaning |
 |---|---|
 | `AutoCapture` | `1` = start one capture after `StartDelay` frames (written by `-Capture`); ignored when `AutoRun=1` |
-| `CaptureProvider` | `4` = AMD FSR 4.1.2, `31` = AMD FSR 3.1.2. Used by `AutoCapture` |
+| `CaptureProvider` | `0x101` = AMD FSR 4.1.2 (default), `0x100` = AMD FSR 3.1.2 (`EDPE_DEBUG_PROVIDER_FSR4`/`FSR31`; any other value falls back to FSR 4.1.2). Used by `AutoCapture` |
 | `CaptureSequence` | Phases as `state:seconds[:menu]`, for example `off:15:m1,on:15:m0`. `m1` opens the F5 menu for the phase and `m0` closes it. Without a suffix the menu is left alone. Default: `off:15:m1,off:20:m0,off:20:m1,on:15:m0,off:20:m0,off:20:m1` |
 | `CaptureSettle` | Seconds with FG off before the schedule. Default 3 |
 | `PresentMonPath` | Default `C:\Program Files\AMD\CNext\CNext\PresentMon-x64.exe` |

@@ -16405,6 +16405,10 @@ extern "C" int WINAPI EdpeSceneDepthCandidate() {
 // otherwise installs once it has recognised Elite's scene passes, so out-of-game benchmarks can
 // measure the per-draw path. The hooks stay while reconstruction is active (ContextCensusOnPresent
 // removes them when it is not). Returns TRUE when the hooks are installed.
+// Consumers resolve these by name at run time (hookbench's --require-edpe gate, edpe_debug tools);
+// they are deliberately NOT in dxgi_proxy.def: __declspec(dllexport) emits them into the export
+// table directly, so `dumpbin /exports` shows them while a default build (no EDPE_TEST_EXPORTS)
+// contains neither the functions nor the names.
 extern "C" BOOL WINAPI EdpeBeginDrawHooksForTest() {
     std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
     beginHudDrawProbe();
