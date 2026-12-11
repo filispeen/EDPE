@@ -881,6 +881,7 @@ void frame(int menuVisible) {
     if (!live) return;
     ImGui::SetCurrentContext(static_cast<ImGuiContext*>(live));
     drawStatusOverlay();
+    if (g_cap.active || !g_cap.banner.empty()) capDrawBanner();  // capture progress banner, visible without the menu
     if (menuVisible) drawMenu();
 }
 

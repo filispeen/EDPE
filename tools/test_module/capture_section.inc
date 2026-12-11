@@ -45,7 +45,44 @@ struct Capture {
     unsigned long long frames = 0;
     int savedBackend = 0, savedMode = 0, savedFsr4 = 0, savedFg = 0;
     std::string statusText;
+    std::string banner;       // big always-visible capture overlay line: phase, menu state, countdown, verdict
+    double bannerUntilMs = 0; // the FINISHED/FAILED verdict holds on screen until this time, then clears
 } g_cap;
+
+// Draws the capture banner top-center. Runs from frame() every menu/overlay frame while a capture is
+// active or its verdict is still on screen. NoInputs: it must never steal game input (owner rule).
+void capDrawBanner() {
+    if (!g_cap.banner.empty() && !g_cap.active && nowMs() > g_cap.bannerUntilMs) {
+        g_cap.banner.clear();  // verdict shown long enough
+        return;
+    }
+    if (g_cap.banner.empty()) return;
+    // Top-center of the viewport. SetNextWindowPos takes pixels (the game's backbuffer size), not
+    // fractions, so centering needs the text width. This tree's ImGui is 1.92-style: CalcTextSize has
+    // no font-size argument and ImFont::FontSize is private, so measure with the scaled font pushed.
+    // PushStyleVar only takes a float here, so no window-padding override; the auto-sized window hugs
+    // its text and the x offset centers it.
+    const ImVec2 io_size = ImGui::GetIO().DisplaySize;
+    ImFont* font = ImGui::GetFont();
+    const float scale = 2.0f;
+    ImGui::PushFont(font, scale);
+    const ImVec2 sz = ImGui::CalcTextSize(g_cap.banner.c_str());
+    ImGui::PopFont();
+    const float x = std::max(0.0f, (io_size.x - sz.x) * 0.5f);
+    ImGui::SetNextWindowPos(ImVec2{x, 8.0f}, ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.02f, 0.02f, 0.05f, 0.85f));
+    if (ImGui::Begin("EDPE Capture##banner", nullptr,
+                    ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBringToFrontOnFocus |
+                    ImGuiWindowFlags_NoInputs)) {
+        ImGui::PushFont(font, scale);
+        const bool bad = g_cap.banner.rfind("FAILED", 0) == 0 || g_cap.banner.find(" FAILED") != std::string::npos;
+        ImGui::TextColored(bad ? ImVec4(1.0f, 0.35f, 0.3f, 1.0f) : ImVec4(0.3f, 1.0f, 0.4f, 1.0f), "%s", g_cap.banner.c_str());
+        ImGui::PopFont();
+    }
+    ImGui::End();
+    ImGui::PopStyleColor();
+}
 
 std::string capLocalTime() {
     SYSTEMTIME st;
@@ -147,6 +184,13 @@ constexpr double kFgConfirmTimeoutMs = 2000.0;
 
 void capApplyPhase() {
     const CapPhase& p = g_cap.phases[g_cap.current];
+    // Banner text for this phase: number, FG state, menu state. Countdown is refreshed per frame in
+    // tickCapture; this sets the static part. menu=-1 (leave) is shown as-is from the current state.
+    char b[128];
+    const int menuState = p.menu >= 0 ? p.menu : (g_host->menuVisible() ? 1 : 0);
+    std::snprintf(b, sizeof(b), "CAPTURE %zu/%zu: FG %s, menu %s", g_cap.current + 1,
+                  g_cap.phases.size(), p.fg ? "ON" : "off", menuState ? "OPEN" : "closed");
+    g_cap.banner = b;
     if (p.fg) {
         // Fix C: a refused enable faults now; tickCapture's failed-check runs the teardown.
         if (g_host->setFrameGenBackend(1) != 1) {
@@ -244,6 +288,11 @@ void startCapture(int provider) {
     g_cap.summary.open(g_cap.dir + L"summary.txt");
     g_cap.summary << "EDPE capture " << timestamp() << "  build " << g_cfg.build << "  provider "
                   << (provider == EDPE_DEBUG_PROVIDER_FSR4 ? "FSR 4.1.2" : "FSR 3.1.2") << "\n";
+
+    // Visual phase signal: the overlay hides during on+nomenu/off+nomenu phases, so a big always-on-
+    // top banner is the only thing the player sees while walking the sequence. The beeps stay as an
+    // optional extra (system sounds may be off; visuals are the primary signal, owner note 2026-12-11).
+    g_cap.banner = "CAPTURE 1/7: off, menu OPEN";
 
     g_host->selectProvider(provider);
     if (g_host->setFrameGenBackend(0) != 1) {  // Fix C: log only; a capture that never started cannot fault
@@ -363,6 +412,11 @@ void tickCapture() {
             g_cap.statusText = g_cap.failed
                 ? "capture FAILED: " + std::string(g_cap.failReason ? g_cap.failReason : "see edpe.log")
                 : "capture finished";
+            // Verdict on the banner, held for a few seconds (tickCapture stops running when the
+            // capture is inactive, so it clears on the next capture start; frame() keeps drawing
+            // while banner is non-empty).
+            g_cap.banner = g_cap.failed ? "CAPTURE FAILED - see edpe.log" : "CAPTURE FINISHED";
+            g_cap.bannerUntilMs = nowMs() + 5000.0;
             MessageBeep(g_cap.failed ? MB_ICONHAND : MB_OK);  // distinct completion signal
             g_host->log(g_cap.failed ? L"EDPE debug: capture FAILED (menu reopened, reason in edpe.log and summary.txt)"
                                       : L"EDPE debug: capture finished (events.csv, summary.txt and presentmon.csv in edpe-capture-<stamp>)");
@@ -456,13 +510,20 @@ void tickCapture() {
     if (g_cap.pendingConfirm) {
         // Fix A step 5: phaseStartMs is unset while pending; never print a bogus "s left".
         std::snprintf(st, sizeof(st), "capture: confirming FG... (phase %zu/%zu)", g_cap.current + 1, g_cap.phases.size());
+        g_cap.banner = st;
     } else if (g_cap.pendingOff) {
         std::snprintf(st, sizeof(st), "capture: FG off confirming... (phase %zu/%zu)", g_cap.current + 1, g_cap.phases.size());
+        g_cap.banner = st;
     } else {
         std::snprintf(st, sizeof(st), "capture: phase %zu/%zu fg=%s (%.0f s left)", g_cap.current + 1, g_cap.phases.size(),
                       cur.name.c_str(), std::max(0.0, cur.seconds - (now - g_cap.phaseStartMs) / 1000.0));
+        g_cap.statusText = st;
+        // Banner: same info, player-facing wording with the menu state of this phase.
+        std::snprintf(st, sizeof(st), "CAPTURE %zu/%zu: FG %s, menu %s, %.0f s", g_cap.current + 1, g_cap.phases.size(),
+                      cur.fg ? "ON" : "off", (cur.menu >= 0 ? cur.menu : (g_host->menuVisible() ? 1 : 0)) ? "OPEN" : "closed",
+                      std::max(0.0, cur.seconds - (now - g_cap.phaseStartMs) / 1000.0));
+        g_cap.banner = st;
     }
-    g_cap.statusText = st;
 
     // Fix A step 1 / fault teardown: an un-confirmed phase never rolls over on time alone; a fault ends the capture.
     if (g_cap.failed) {
