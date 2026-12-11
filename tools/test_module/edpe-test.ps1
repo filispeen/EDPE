@@ -43,7 +43,10 @@ Where Collect writes results. Default: .\edpe-test-results
 The external\ folder (SDKs, imgui) shared with the worktree through a junction. Default: <RepoDir>\external, or the main checkout's external\ when RepoDir is a linked worktree.
 
 .PARAMETER Backend
-Upscaler selected at game start: Bypass, DLSS, FSR3, TAA or FSR4. Default FSR4. Maps to edpe.ini [Upscaler] Backend ids (EDPE UpscalerBackend): Bypass=0 DLSS=1 FSR3=2 TAA(ModdedTAA)=3; FSR4 = Backend=2 plus edpe_debug.ini CaptureProvider=0x101 (FSR 4.1.2 = AMD FSR backend + FSR 4 provider).
+Upscaler selected at game start: Bypass, DLSS, FSR3 or TAA. Default FSR3. Maps to edpe.ini
+[Upscaler] Backend id 0..3 (UpscalerBackend, src/temporal_inputs.h). There is no Backend=5:
+FSR 4.1.2 is the AMD provider's runtime choice, selected via CaptureProvider in edpe_debug.ini
+(-CaptureProvider), never through the ini backend id.
 
 .PARAMETER StartDelay
 Upscaler frames to wait before an AutoRun self-test starts. Default 3600 (about 20 to 30 seconds of rendering). The count starts when the upscaler first runs, so a short delay can start the test while the scene is still settling after a load.
@@ -109,7 +112,7 @@ param(
     [string]$OutDir,
     [string]$ExternalDir,
     [ValidateSet('NativeAA', 'Quality', 'Performance')][string]$Mode = 'Performance',
-    [ValidateSet('Bypass', 'DLSS', 'FSR3', 'TAA', 'FSR4')][string]$Backend = 'FSR4',
+    [ValidateSet('Bypass', 'DLSS', 'FSR3', 'TAA')][string]$Backend = 'FSR3',
     [ValidateRange(0.0, 1.0)][double]$Sharpness = 0.0,
     [switch]$EdpeProfiler,
     [switch]$AutoRun,
@@ -137,7 +140,7 @@ $inv = [System.Globalization.CultureInfo]::InvariantCulture
 # Files this script may replace in the game folder. Everything else is left alone.
 $managedFiles = @('dxgi.dll', 'edpe.ini', 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_upscaler_dx12.dll',
     'amd_fidelityfx_framegeneration_dx12.dll', 'nvngx_dlss.dll', 'edpe_debug.dll', 'edpe_debug.ini')
-$backendIds = @{ Bypass = 0; DLSS = 1; FSR3 = 2; TAA = 3; FSR4 = 5 }
+$backendIds = @{ Bypass = 0; DLSS = 1; FSR3 = 2; TAA = 3 }  # UpscalerBackend (src/temporal_inputs.h): 0..4. FSR4 is not an ini backend id - it is selected by the AMD provider at runtime (EDPE_DEBUG_PROVIDER_FSR4 in edpe_debug.ini), never as Backend=5.
 $modeIds = @{ NativeAA = 1; Quality = 2; Performance = 4 }
 
 # ---------------------------------------------------------------- helpers
@@ -244,12 +247,30 @@ function Invoke-Build([string]$repo, [string]$sha) {
     # Detection = debug_hook.cpp: the tracked build is defined by compiling it into the proxy.
     # There is no tools/test_module/CMakeLists.txt: edpe_debug is a root-CMake target, so that
     # path never exists and the probe would silently fall every tracked ref into injection.
-    $tracked = ($sha -match '^[0-9a-f]{7,40}$') -and ((& git -C $repo cat-file -e "${sha}:tools/test_module/debug_hook.cpp" 2>$null) -eq $0)
+    & git -C $repo cat-file -e "${sha}:tools/test_module/debug_hook.cpp" 2>$null
+    $tracked = ($sha -match '^[0-9a-f]{7,40}$') -and ($LASTEXITCODE -eq 0)
     if ($tracked -and -not $Forensics) {
         # Build root in the harness WorkDir, not in the checkout: one place for build caches,
         # and a stale cache can never disagree with the legacy path's worktree build.
         $build = Join-Path $work 'build-test'
-        Invoke-Native cmake @('-S', $repo, '-B', $build, '-A', 'x64', '-DEDPE_BUILD_TEST_MODULE=ON')
+        # -Ref must reach the compiler: if HEAD differs from $sha, export that commit to a clean
+        # directory (git archive = tracked files only) and build from it. Building the checkout at
+        # HEAD would archive different sources under builds\$sha - a mislabeled binary.
+        $src = $repo
+        # rev-parse accepts tags and branch names; compare full shas or every named -Ref would
+        # take the archive path and fail on a nonexistent src-<tag> directory.
+        $headSha = ((& git -C $repo rev-parse HEAD 2>$null) -join '').Trim()
+        $shaFull = ((& git -C $repo rev-parse "$sha^{commit}" 2>$null) -join '').Trim()
+        if ($LASTEXITCODE -ne 0) { throw "cannot resolve $sha to a commit in $repo" }
+        if ($headSha -ne $shaFull) {
+            $src = Join-Path $work "src-$sha"
+            if (Test-Path $src) { Remove-Item $src -Recurse -Force }
+            New-Item -ItemType Directory -Force $src | Out-Null
+            & git -C $repo archive --format=zip $sha | Expand-Archive -DestinationPath $src -Force
+            if ($LASTEXITCODE -ne 0) { throw "git archive $sha failed with exit code $LASTEXITCODE" }
+            if (-not (Test-Path (Join-Path $src 'CMakeLists.txt'))) { throw "git archive of $sha produced no CMakeLists.txt in $src" }
+        }
+        Invoke-Native cmake @('-S', $src, '-B', $build, '-A', 'x64', '-DEDPE_BUILD_TEST_MODULE=ON')
         Invoke-Native cmake @('--build', $build, '--config', 'Release', '--target', 'EDPE_DXGI', 'edpe_debug', 'test_module_report_test', '--parallel')
         New-Item -ItemType Directory -Force $archive | Out-Null
         $out = Join-Path $build 'Release'
@@ -395,6 +416,9 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
     $ini = Join-Path $game 'edpe.ini'
     if (-not (Test-Path $ini) -and (Test-Path (Join-Path $archive 'edpe.ini.default'))) { Copy-Item (Join-Path $archive 'edpe.ini.default') $ini }
     if (-not $ModuleOnly) {
+        # The ini backend is always a valid UpscalerBackend id from $backendIds (0..3): the
+        # harness never writes Backend=5. FSR 4.1.2 vs 3.1.2 is the AMD provider's runtime
+        # choice, selected through CaptureProvider in edpe_debug.ini (below), never Backend=5.
         Set-IniValue $ini 'Upscaler' 'Backend' $backendIds[$Backend]
         Set-IniValue $ini 'Upscaler' 'Mode' $modeIds[$Mode]
         Set-IniValue $ini 'Upscaler' 'Sharpness' $Sharpness.ToString('0.00', $inv)

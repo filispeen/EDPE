@@ -233,6 +233,7 @@ endif()
 add_custom_target(edpe_runtime_dlls ${_edpe_runtime_dll_cmds})
 
 add_library(EDPE_DXGI SHARED
+    src/dxgi_proxy.def
     src/dllmain.cpp
     src/d3d11_proxy.cpp
     src/dxgi_proxy.cpp
@@ -253,10 +254,6 @@ add_library(EDPE_DXGI SHARED
     src/motion_class_debug_pass.cpp
     src/jitter_view_recorder.cpp
 )
-# Export lists must not be compiled as sources (CMP0156): CMake strips them from non-linking
-# targets and would drop the proxy export list from EDPE_DXGI’s link line. Link it explicitly.
-set_source_files_properties(src/dxgi_proxy.def PROPERTIES HEADER_FILE_ONLY TRUE)
-target_link_options(EDPE_DXGI PRIVATE "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/src/dxgi_proxy.def")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/loading_dancer.bin")
     target_sources(EDPE_DXGI PRIVATE src/loading_mesh.rc)
     set_source_files_properties(src/loading_mesh.rc PROPERTIES

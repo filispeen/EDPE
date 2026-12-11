@@ -16,6 +16,7 @@
 #include <windows.h>
 
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <cwchar>
 
@@ -138,9 +139,9 @@ void hostLog(const wchar_t* message) { EdpeLog(message); }
 void hostFlushLog() { EdpeLogFlush(); }
 
 // ABI v2 dynamic provider list (edpe_debug_api.h). Index 0 is bypass — always selectable, so
-// always "available" — then every EDPE upscaler backend in UpscalerBackend enum order. A
-// backend added to the enum (e.g. XeSS, owner decision 2026-12-09) appears here automatically:
-// the list is derived from the enum, never hardcoded. reason carries getBackendUnavailableReason
+// always "available" — then every EDPE upscaler backend exposed by this tree, in
+// UpscalerBackend enum order (kHostProviders below). A backend added to the enum must be
+// added here and handled in hostProviderInfo; reason carries getBackendUnavailableReason
 // so the module can report XeSS-unavailable-with-reason on Intel hosts without new code.
 struct ProviderEntry {
     int id;
@@ -149,10 +150,12 @@ struct ProviderEntry {
 // Backend enum values only; the AMD FSR split (FSR 3.1/4) is selected through selectProvider
 // with the disjoint 0x100-range ids, never as a backend enum value here.
 const ProviderEntry kHostProviders[] = {
-    { 1, L"NVIDIA DLSS" },   // UpscalerBackend::NvidiaDlss
-    { 2, L"AMD FSR" },       // UpscalerBackend::AmdFsr (FSR 3.1/4 split is the AMD provider's own choice)
-    { 3, L"TAA" },           // UpscalerBackend::Taa (EDPE TAAv2)
-    { 4, L"Basic TAA" },     // UpscalerBackend::BasicTaa
+    // The list mirrors UpscalerBackend enum order (temporal_inputs.h); a backend added to the
+    // enum must be added here with its enum value and handled in hostProviderInfo below.
+    { static_cast<int>(edpe::UpscalerBackend::NvidiaDlss), L"NVIDIA DLSS" },
+    { static_cast<int>(edpe::UpscalerBackend::AmdFsr), L"AMD FSR" },  // FSR 3.1/4 split is the AMD provider's own choice
+    { static_cast<int>(edpe::UpscalerBackend::Taa), L"TAA" },         // EDPE TAAv2
+    { static_cast<int>(edpe::UpscalerBackend::BasicTaa), L"Basic TAA" },
 };
 
 int hostProviderCount() { return 1 + static_cast<int>(std::size(kHostProviders)); }
@@ -211,17 +214,30 @@ std::filesystem::path hostDirectory() {
 
 std::filesystem::path g_edpeIniPath;  // edpe.ini beside dxgi.dll (the game folder)
 
-// [Test] Dred in edpe.ini (default 0). Read once at the first tick - ordinary code on the
-// render thread, never inside DllMain (loader lock) - and cached in g_edpeDredEnabled for the
-// DRED wrappers, so no call site touches the ini every frame. hostSetDredEnabled (the developer
-// window's checkbox) writes the key and refreshes the cache, so the toggle applies immediately.
+// [Test] Dred in edpe.ini (default 0). Read exactly once at the first tick via
+// refreshDredFlagOnce/std::call_once - ordinary code on the render thread, never inside DllMain
+// (loader lock) - and cached in g_edpeDredEnabled for the DRED wrappers, so no call site touches
+// the ini every frame. hostSetDredEnabled (the developer window's checkbox) writes the key and
+// refreshes the cache, so the toggle applies immediately.
 void refreshDredFlag() {
     if (g_edpeIniPath.empty()) g_edpeIniPath = hostDirectory() / L"edpe.ini";
     const bool on = GetPrivateProfileIntW(L"Test", L"Dred", 0, g_edpeIniPath.c_str()) != 0;
     g_edpeDredEnabled.store(on, std::memory_order_relaxed);
 }
 
-int hostDredEnabled() { return EdpeDebugDredEnabled() ? 1 : 0; }
+void hostGetRenderSize(int* rw, int* rh, int* ow, int* oh);  // defined below; refreshDredFlag's first-call log uses it
+
+// [Test] Dred, read exactly once (std::call_once): ordinary code on the render thread, never
+// inside DllMain (loader lock). EdpeDebugTick calls it before tryLoad, and the bridge's DRED
+// wrappers call it on first device creation, so a bridge initialized before any tick still sees
+// the ini value. hostSetDredEnabled (the developer window's checkbox) writes the key and updates
+// the cache directly, so the toggle applies immediately without re-reading.
+void refreshDredFlagOnce() {
+    static std::once_flag s_once;
+    std::call_once(s_once, [] { refreshDredFlag(); });
+}
+
+int hostDredEnabled() { refreshDredFlagOnce(); return EdpeDebugDredEnabled() ? 1 : 0; }
 
 void hostSetDredEnabled(int enabled) {
     if (g_edpeIniPath.empty()) g_edpeIniPath = hostDirectory() / L"edpe.ini";
@@ -399,7 +415,7 @@ void logTimeline(bool menuVisible) {
 
 void EdpeDebugTick(bool devMode, bool menuVisible) {
     if (!devMode) return;
-    refreshDredFlag();  // once-per-frame atomic refresh; the ini read is one GetPrivateProfileIntW
+    refreshDredFlagOnce();  // exactly one GetPrivateProfileIntW per process, on the first tick
     if (!g.tried) tryLoad();
     logTimeline(menuVisible);
     EdpeDredPoll();

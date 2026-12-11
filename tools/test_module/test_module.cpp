@@ -325,7 +325,7 @@ void startRun(bool autoRun) {
         int id = 0, avail = 0;
         char name[64]{}, reason[192]{};
         if (!g_host->providerInfo(i, &id, name, sizeof(name), &avail, reason, sizeof(reason))) continue;
-        if (id == 2) {  // AMD FSR backend: one option per selectable provider version
+        if (id == 2) {  // AMD FSR backend (UpscalerBackend::AmdFsr, expectedBackend): one option per selectable provider version
             Option a;
             a.id = EDPE_DEBUG_PROVIDER_FSR31;
             a.available = avail != 0;
@@ -542,10 +542,14 @@ void writeReport() {
         }
         t << "\nBlocks\n";
         for (const auto& p : g_run.phases) {
-            char line[256];
-            std::snprintf(line, sizeof(line), "%-5s %-38s frames=%d median=%.2f ms p99=%.2f ms max=%.2f ms gpu=%.2f ms switches=%d",
-                          outcomeName(p.outcome), p.name.c_str(), p.samples, p.medianMs, p.p99Ms, p.maxMs, p.gpuMedianMs,
-                          p.switches);
+            // std::string tail, not a fixed char[256]: a long option label must never truncate
+            // the key=value fields (the harness parses frames=/median= after " frames=").
+            char head[96];
+            std::snprintf(head, sizeof(head), "%-5s frames=%d median=%.2f ms p99=%.2f ms max=%.2f ms gpu=%.2f ms switches=%d",
+                          outcomeName(p.outcome), p.samples, p.medianMs, p.p99Ms, p.maxMs, p.gpuMedianMs, p.switches);
+            std::string line(head);
+            line += " ";
+            line += p.name;  // full label, never truncated by a fixed buffer
             t << line << "\n";
             if (!p.detail.empty()) t << "      " << p.detail << "\n";
         }
@@ -670,13 +674,13 @@ void tickRun() {
     const int hold = p.kind == Kind::Stress ? g_cfg.stressFrames : g_cfg.holdFrames;
 
     if (!g_run.measuring) {
-        // Backstop for the beginPhase refusal check: a refused option never becomes active
-        // (the host's setBackend/setMode failed synchronously and the readback keeps showing
-        // the old backend). If one reaches warm-up anyway, fail it now — before any frame is
-        // measured under its name — and let beginPhase handle the next phase (owner decision
-        // 2026-12-10: refused features are skipped and hidden, never measured).
+        // Backstop for the beginPhase refusal check. Same contract as beginPhase: a host-refused
+        // option is recorded in g_run.refused, reported SKIP (never FAIL) and hidden from the
+        // menu — if one reaches warm-up anyway, refuse it here so later rounds skip it too
+        // (owner decision 2026-12-10: refused features are skipped and hidden, never measured).
         if (!optionRefused(p.id) && optionUnavailable(p.id)) {
-            p.outcome = Outcome::Fail;
+            g_run.refused.push_back(p.id);
+            p.outcome = Outcome::Skip;
             p.detail = "host refused the switch: backend or mode unsupported";
             ++g_run.current;
             beginPhase();
@@ -779,11 +783,11 @@ void drawMenu() {
     // SDK on pre-FSR4 trees) — a capture that cannot select its provider must not be offered.
     if (!fsr4Avail) ImGui::BeginDisabled();
     if (ImGui::Button("Capture: FSR 4.1.2")) startCapture(EDPE_DEBUG_PROVIDER_FSR4);
+    ImGui::EndDisabled();  // closes the fsr4 gate before SameLine: it must not cover the next button
     ImGui::SameLine();
     if (!fsr31Avail) ImGui::BeginDisabled();
     if (ImGui::Button("Capture: FSR 3.1.2")) startCapture(EDPE_DEBUG_PROVIDER_FSR31);
     if (!fsr31Avail) ImGui::EndDisabled();
-    if (!fsr4Avail) ImGui::EndDisabled();
     if (capBusy) ImGui::EndDisabled();
     ImGui::TextDisabled("%s", g_cap.statusText.empty() ? "Schedule: CaptureSequence in edpe_debug.ini. The menu can be closed during a capture; a beep marks each phase." : g_cap.statusText.c_str());
     ImGui::Separator();
@@ -931,8 +935,8 @@ extern "C" __declspec(dllexport) int EdpeDebugParseReport(const char* reportText
         // The block name column is padded ("R1 AMD FSR 4.1.2<spaces>frames=..."), so the label
         // contains spaces and sscanf cannot stop before "frames=". Capture the whole line, then
         // cut at " frames=" and require the key=value tail after it.
-        char label[256]{};
-        if (sscanf_s(p, "%255[^\n]", label) < 1) continue;
+        char label[512]{};
+        if (sscanf_s(p, "%511[^\n]", label, static_cast<unsigned>(sizeof(label))) < 1) continue;
         char* fe = strstr(label, " frames=");
         if (!fe) continue;
         *fe = '\0';
@@ -947,11 +951,11 @@ extern "C" __declspec(dllexport) int EdpeDebugParseReport(const char* reportText
         } else {
             continue;
         }
-        char name[64]{};
+        char name[128]{};
         strncpy_s(name, label + 4, _TRUNCATE);  // strip the "PASS"/"FAIL"/"SKIP" prefix
         while (name[0] == ' ') { memmove(name, name + 1, strlen(name)); }  // left-align ("switch stress ...")
-        if (count >= outCapacity) break;  // outCapacity 0 = count only, never fill
-        if (out && count < outCapacity) {  // out == nullptr or capacity reached: count only
+        if (out && count >= outCapacity) break;  // fill path only: capacity reached
+        if (out) {  // out == nullptr: count only, never fill (contract in edpe_debug_api.h)
             EdpeDebugBlockStat& b = out[count];
             b.status = status;
             b.frames = frames;

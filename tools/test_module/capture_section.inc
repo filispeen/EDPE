@@ -267,6 +267,12 @@ void startCapture(int provider) {
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         g_host->log(L"EDPE debug: capture not started, PresentMon failed to launch");
+        // Restore what the start attempt already changed: provider/FSR4 selection and FG backend
+        // were switched above, before the launch. capFinish() never runs for a capture that
+        // never began, so restore here (same calls, same saved values), then close the streams.
+        if (g_host->setFrameGenBackend(g_cap.savedFg) != 1)
+            g_host->log(L"EDPE debug: setFrameGenBackend restore refused after failed launch");
+        g_host->setState(g_cap.savedBackend, g_cap.savedMode, g_cap.savedFsr4);
         g_cap.events.close();
         g_cap.summary.close();
         // No capture is running: clear the lifecycle flags explicitly. They still hold a previous
@@ -276,6 +282,7 @@ void startCapture(int provider) {
         // re-inits every one of these below.
         g_cap.finishing = false;
         g_cap.failed = false;
+        g_cap.statusText = "PresentMon failed to launch";  // visible in the menu, not just edpe.log
         return;
     }
     CloseHandle(pi.hThread);
