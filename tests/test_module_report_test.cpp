@@ -67,7 +67,15 @@ int run(HMODULE dll) {
     check(parse("not a report", blocks, 8) == -1, "non-report text returns -1");
     check(parse(nullptr, blocks, 8) == -1, "null text returns -1");
     check(parse(kReport, nullptr, 8) == 4, "null output counts instead of filling");
+    // Canary: blocks[2..7] must stay untouched when capacity is 2. Proves the parser stops
+    // filling at outCapacity, not just that it reports the limited count.
+    for (int i = 2; i < 8; ++i) blocks[i].status = 7;
     check(parse(kReport, blocks, 2) == 2, "capacity limits the count");
+    {
+        bool untouched = true;
+        for (int i = 2; i < 8; ++i) if (blocks[i].status != 7) untouched = false;
+        check(untouched, "capacity: no write at or past the limit");
+    }
 
     return g_fail == 0 ? 0 : 1;
 }
