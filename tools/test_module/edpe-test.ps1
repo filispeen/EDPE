@@ -581,6 +581,29 @@ function Show-Status([string]$repo, [string]$game) {
         $b = ''
         if ($deployed -and (Test-Path (Join-Path $game 'edpe_debug.ini'))) { $m = Select-String -Path (Join-Path $game 'edpe_debug.ini') -Pattern '^Build=(.+)$' | Select-Object -First 1; if ($m) { $b = " ($($m.Matches[0].Groups[1].Value.Trim()))" } }
         "Deployed: $(if ($deployed) { "test build$b" } else { 'no' })"
+        # Module presence and liveness (owner decision 2026-12-11): hashes of the
+        # deployed binaries, and the newest self-test report as the handshake proof -
+        # a report only exists if the module loaded and talked to the host. A live
+        # game session with an old report means the module never initialized.
+        foreach ($f in 'dxgi.dll', 'edpe_debug.dll') {
+            $p = Join-Path $game $f
+            if (Test-Path $p) {
+                $h = (Get-FileHash -Algorithm MD5 $p).Hash.ToLower()
+                "$($f.PadRight(16)): $h ($([int]((Get-Item $p).Length / 1kb)) KB)"
+            } else {
+                "$($f.PadRight(16)): not deployed"
+            }
+        }
+        $report = @(Get-ChildItem $game -Filter 'edpe-selftest-*.json' -File -EA SilentlyContinue) + @(Get-ChildItem $game -Filter 'edpe-capture-*' -Directory -EA SilentlyContinue) | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $running = Get-Process EliteDangerous64 -ErrorAction SilentlyContinue
+        if ($report) {
+            $ageMin = [math]::Round(((Get-Date) - $report.LastWriteTime).TotalMinutes, 1)
+            "Last report : $($report.Name) ($ageMin min ago)"
+            if ($running -and $ageMin -gt 10) { 'Handshake   : STALE - game running but no report this session; module not initialized (check edpe.log for "debug: host table registered")' }
+            elseif ($running) { 'Handshake   : live (module reported this session)' }
+        } else {
+            "Last report : none$(if ($running) { ' - game running with no report; module not initialized (check edpe.log)' })"
+        }
     }
     $builds = Join-Path $work 'builds'
     if (Test-Path $builds) { "Builds  : $((Get-ChildItem $builds -Directory | ForEach-Object { $_.Name }) -join ', ')" } else { 'Builds  : none' }
