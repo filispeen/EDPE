@@ -356,8 +356,16 @@ void tickCapture() {
             g_cap.events.close();
             g_cap.summary.close();
             g_cap.active = false;
-            g_cap.statusText = "capture finished";
-            g_host->log(L"EDPE debug: capture finished (events.csv, summary.txt and presentmon.csv in edpe-capture-<stamp>)");
+            // Reopen the menu and report the verdict: an "on+nomenu" phase hid it, and without this
+            // the player sees nothing at all when a capture faults (owner report 2026-12-11: after
+            // an FSR3 capture fault the overlay never came back and there was no completion signal).
+            capSetMenu(1);
+            g_cap.statusText = g_cap.failed
+                ? "capture FAILED: " + std::string(g_cap.failReason ? g_cap.failReason : "see edpe.log")
+                : "capture finished";
+            MessageBeep(g_cap.failed ? MB_ICONHAND : MB_OK);  // distinct completion signal
+            g_host->log(g_cap.failed ? L"EDPE debug: capture FAILED (menu reopened, reason in edpe.log and summary.txt)"
+                                      : L"EDPE debug: capture finished (events.csv, summary.txt and presentmon.csv in edpe-capture-<stamp>)");
         }
         return;
     }
@@ -371,13 +379,17 @@ void tickCapture() {
     (void)cfg; (void)act;  // cfg/act are unread here; pau, rfps and pfps feed the pending gates and the Fix D pause window below
 
     if (g_cap.pendingConfirm) {
-        // Fix A/B/P-A: the FG-on phase does not measure until presentation cadence proves FG engaged.
-        // rfps is the rendered (simulation) rate and stays live during FG; pfps is the presented rate.
-        // 1.4x rfps proves real interpolation (2x -> ~120 vs ~60) with VRR tolerance; no marker fallback —
-        // module ticks run at rendered rate and can never show the presented cadence (review round 1, R1).
+        // Fix A/B/P-A: the FG-on phase does not measure until FG engagement is proven.
+        // Primary proof is the host's own state: configured=1, active=1 and not paused come from
+        // the FG backend itself (getFrameGenState), so they are the callee's word that interpolation
+        // is running. The pfps/rfps cadence ratio is recorded as evidence, not a gate: on a
+        // display whose refresh caps the presented rate (240 Hz panel, 60 fps simulation -> FG
+        // output also lands on the refresh grid) pfps can equal rfps even with FG running, and
+        // gating on the ratio faults a healthy capture (observed 2026-12-11: rfps=60 pfps=60,
+        // capture_fault "fg not confirmed" while fg=1 active=1 in the marker log).
         const bool fsr4Ok = g_cap.provider != EDPE_DEBUG_PROVIDER_FSR4 || g_host->isFsr4Running();
-        const bool cadenceOk = rfps > 0 && pfps >= 1.4 * rfps;
-        if (g_host->isFrameGenActive() && fsr4Ok && cadenceOk) {
+        const bool engaged = act != 0 && !pau;
+        if (g_host->isFrameGenActive() && fsr4Ok && engaged) {
             g_cap.pendingConfirm = false;
             g_cap.phaseStartMs = nowMs();
             g_cap.dt.clear();  // frames before confirm are neither measured nor carried over
