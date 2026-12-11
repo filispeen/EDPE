@@ -741,11 +741,11 @@ if ($Capture) {
                             bridge_injected = if ($Bridge -and $c.Build) { if (Test-DredInjected (Join-Path $c.Dir 'dxgi.dll')) { 1 } else { 0 } } else { 0 }
                             fg_requested = if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent }
                             fg_armed = $fgPresent
-                            # fg_skip alone must not read as 'no gap': the degrade names itself
-                            # when requested-but-not-armed, empty only when armed or never asked.
-                            # Fallback assumes export-missing: the sole armed-lowering path today
-                            # (the Test-BuildExport probe above is the only place $fgPresent drops;
-                            # any new degrade cause must set $fgSkip or widen this string's branch).
+                            # fg_skip alone must not read as 'no gap': it names itself when
+                            # requested-but-not-armed, empty only when armed or never asked. Its
+                            # fallback names export-missing because the Test-BuildExport probe is
+                            # today's only path that lowers fgPresent; a new cause must set
+                            # $fgSkip or widen this branch.
                             fg_skip = if ($fgSkip) { $fgSkip } elseif ($fgPresent -lt $(if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent })) { 'EDPE_TestFgPresent missing - baseline present path captured' } else { '' }
                             bridge_note = if ($Bridge) { 'bridge child killed by Stop-Process - injected bridge shutdown/unregister not run' } else { '' }
                         }
@@ -811,7 +811,7 @@ if ($Capture) {
                     $runLog = Join-Path $OutDir "run-$($label -replace '[|]','-').log"
                     # --bridge: name the DRED path per launch, machine-readable in the tee'd run log.
                     # Factory coverage never silently lost (Q4). Capture mode logs the same fact into
-                    # its own run-<label>-j<j>-capture.log; New-RunDir stages and prints to console.
+                    # its own run-<label>-j<j>-capture.log; New-RunDir stages dlls and logs to console.
                     if ($Bridge -and $c.Build) {
                         # Console AND run log: the operator watching stdout and the artifact reader
                         # both need the DRED path (log-only made stdout blind - pattern C's twin).
