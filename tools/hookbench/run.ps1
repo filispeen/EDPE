@@ -820,7 +820,10 @@ if ($Capture) {
         }
     }
 }
-Write-Host "results: $results"
+# Name the artifact the mode actually produced: capture mode writes captures.jsonl
+# (per-launch logs alongside), normal sweep writes results.jsonl. A print naming a
+# file its mode never wrote sends people hunting for missing evidence (pattern D).
+if ($Capture) { Write-Host "results: $(Join-Path $OutDir 'captures.jsonl')" } else { Write-Host "results: $results" }
 
 # A1: SelfTest exit code. Non-zero when any capture failed. FG arming is required only when
 # the build supports it (EDPE_TestFgPresent); a baseline-only validation still passes.
