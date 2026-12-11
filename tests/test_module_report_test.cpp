@@ -65,8 +65,8 @@ int run(HMODULE dll) {
     }
 
     check(parse("not a report", blocks, 8) == -1, "non-report text returns -1");
-    check(parse(kReport, nullptr, 8) == -1, "null output returns -1");
-    check(parse(kReport, blocks, 0) == -1, "zero capacity returns -1");
+    check(parse(nullptr, blocks, 8) == -1, "null text returns -1");
+    check(parse(kReport, nullptr, 8) == 4, "null output counts instead of filling");
     check(parse(kReport, blocks, 2) == 2, "capacity limits the count");
 
     return g_fail == 0 ? 0 : 1;

@@ -599,6 +599,7 @@ void finishRun() {
     writeReport();
     if (g_run.autoRunRun && g_cfg.autoExit) {
         g_host->log(L"EDPE debug: AutoExit=1, closing the game");
+        if (g_host->flushLog) g_host->flushLog();  // TerminateProcess skips DllMain detach: flush first
         TerminateProcess(GetCurrentProcess(), 0);
     }
 }
@@ -794,13 +795,17 @@ extern "C" __declspec(dllexport) int EdpeDebugInit(const EdpeDebugHost* host, Ed
     // 1, so a refused init must leave the function pointers NULL (debug_hook.cpp re-checks
     // them after init and refuses a half-filled table).
     out->version = EDPE_DEBUG_API_VERSION;
-    // Size before version: an undersized host table makes the version read unsafe. Major must
-    // match exactly; a newer minor is accepted (appended members only — the module reads what
-    // its size threshold covers). v1 hosts (version < 2.0 packed) are refused, not adapted.
-    if (host->size < offsetof(EdpeDebugHost, imguiContext)) return 0;
+    // Size before version: an undersized host table makes the version read unsafe. The threshold
+    // is the full struct: every member this module calls must be covered, not just the first
+    // few. Major must match exactly; a newer minor is accepted (appended members only — the
+    // module reads what its size threshold covers). v1 hosts (version < 2.0 packed) are
+    // refused, not adapted.
+    if (host->size < sizeof(EdpeDebugHost)) return 0;
     if ((host->version >> 16) != EDPE_DEBUG_API_MAJOR) return 0;
-    // The host table lives on the host's stack during init: keep a copy.
-    g_hostCopy = *host;
+    // The host table lives on the host's stack during init: keep a copy, byte count clamped to
+    // what the host declared (a newer host may append members; uncovered pointers stay NULL and
+    // every call site guards on them).
+    memcpy(&g_hostCopy, host, (std::min)(host->size, static_cast<uint32_t>(sizeof(EdpeDebugHost))));
     g_host = &g_hostCopy;
     ImGui::SetAllocatorFunctions(host->imguiAlloc, host->imguiFree, host->imguiAllocUser);
     loadSettings();
@@ -816,7 +821,8 @@ extern "C" __declspec(dllexport) int EdpeDebugInit(const EdpeDebugHost* host, Ed
 // re-implementing the format. Parses the block lines written by writeReport above, so the
 // parser and the writer stay in one file and cannot drift apart.
 extern "C" __declspec(dllexport) int EdpeDebugParseReport(const char* reportText, EdpeDebugBlockStat* out, int outCapacity) {
-    if (!reportText || !out || outCapacity <= 0) return -1;
+    if (!reportText) return -1;
+    if (outCapacity < 0) return -1;            // out == nullptr counts instead of filling
     if (!strstr(reportText, "EDPE self-test")) return -1;  // not one of our reports
     int count = 0;
     const char* p = reportText;
@@ -852,21 +858,24 @@ extern "C" __declspec(dllexport) int EdpeDebugParseReport(const char* reportText
         char name[64]{};
         strncpy_s(name, label + 4, _TRUNCATE);  // strip the "PASS"/"FAIL"/"SKIP" prefix
         while (name[0] == ' ') { memmove(name, name + 1, strlen(name)); }  // left-align ("switch stress ...")
-        EdpeDebugBlockStat& b = out[count];
-        b.status = status;
-        b.frames = frames;
-        b.medianMs = median;
-        b.p99Ms = p99;
-        b.maxMs = maxv;
-        b.gpuMs = gpuMs;
-        b.switches = switches;
-        // Trim the column padding from both ends of the label.
-        char* ne = name + strlen(name);
-        while (ne > name && ne[-1] == ' ') *--ne = '\0';
-        char* ns = name;
-        while (*ns == ' ') ++ns;
-        strncpy_s(b.name, ns, _TRUNCATE);
-        if (++count >= outCapacity) break;
+        if (count >= outCapacity) break;  // outCapacity 0 = count only, never fill
+        if (out && count < outCapacity) {  // out == nullptr or capacity reached: count only
+            EdpeDebugBlockStat& b = out[count];
+            b.status = status;
+            b.frames = frames;
+            b.medianMs = median;
+            b.p99Ms = p99;
+            b.maxMs = maxv;
+            b.gpuMs = gpuMs;
+            b.switches = switches;
+            // Trim the column padding from both ends of the label.
+            char* ne = name + strlen(name);
+            while (ne > name && ne[-1] == ' ') *--ne = '\0';
+            char* ns = name;
+            while (*ns == ' ') ++ns;
+            strncpy_s(b.name, ns, _TRUNCATE);
+        }
+        ++count;
     }
     return count;
 }

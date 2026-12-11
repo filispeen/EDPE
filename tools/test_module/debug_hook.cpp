@@ -135,6 +135,7 @@ const wchar_t* hostFsr4UnavailableReason() { return L"FSR4 not built into this E
 #endif
 float hostGpuTimeMs() { return mgr().getBackendGpuTimeMs(mgr().getBackend()); }
 void hostLog(const wchar_t* message) { EdpeLog(message); }
+void hostFlushLog() { EdpeLogFlush(); }
 
 // ABI v2 dynamic provider list (edpe_debug_api.h). Index 0 is bypass — always selectable, so
 // always "available" — then every EDPE upscaler backend in UpscalerBackend enum order. A
@@ -208,14 +209,24 @@ std::filesystem::path hostDirectory() {
     return std::filesystem::path(path).parent_path();
 }
 
-std::filesystem::path g_edpeIniPath;  // edpe.ini beside dxgi.dll; the DRED wrappers read [Test] Dred from it
+std::filesystem::path g_edpeIniPath;  // edpe.ini beside dxgi.dll (the game folder)
+
+// [Test] Dred in edpe.ini (default 0). Read once at the first tick - ordinary code on the
+// render thread, never inside DllMain (loader lock) - and cached in g_edpeDredEnabled for the
+// DRED wrappers, so no call site touches the ini every frame. hostSetDredEnabled (the developer
+// window's checkbox) writes the key and refreshes the cache, so the toggle applies immediately.
+void refreshDredFlag() {
+    if (g_edpeIniPath.empty()) g_edpeIniPath = hostDirectory() / L"edpe.ini";
+    const bool on = GetPrivateProfileIntW(L"Test", L"Dred", 0, g_edpeIniPath.c_str()) != 0;
+    g_edpeDredEnabled.store(on, std::memory_order_relaxed);
+}
 
 int hostDredEnabled() { return EdpeDebugDredEnabled() ? 1 : 0; }
 
 void hostSetDredEnabled(int enabled) {
-    if (!g_edpeIniPath.empty()) {
-        WritePrivateProfileStringW(L"Test", L"Dred", enabled ? L"1" : L"0", g_edpeIniPath.c_str());
-    }
+    if (g_edpeIniPath.empty()) g_edpeIniPath = hostDirectory() / L"edpe.ini";
+    WritePrivateProfileStringW(L"Test", L"Dred", enabled ? L"1" : L"0", g_edpeIniPath.c_str());
+    g_edpeDredEnabled.store(enabled != 0, std::memory_order_relaxed);
 }
 
 void tryLoad() {
@@ -223,12 +234,6 @@ void tryLoad() {
     const auto file = hostDirectory() / L"edpe_debug.dll";
     std::error_code ec;
     if (!std::filesystem::exists(file, ec)) return;
-
-    // [Test] Dred in edpe.ini (default 0): publish the ini path so the DRED wrappers in
-    // debug_dred.h can read it every frame; the developer test window's checkbox writes the
-    // same key, so the toggle applies without a restart.
-    g_edpeIniPath = hostDirectory() / L"edpe.ini";
-    g_edpeDredIniPath = g_edpeIniPath.c_str();
 
     // LOAD_WITH_ALTERED_SEARCH_PATH: edpe_debug.dll sits beside dxgi.dll (the game folder), not
     // on the default search path for a DLL loaded by full path. The flag makes Windows resolve its
@@ -242,6 +247,8 @@ void tryLoad() {
     auto init = reinterpret_cast<EdpeDebugInitFn>(GetProcAddress(g.dll, EDPE_DEBUG_INIT_NAME));
     if (!init) {
         EdpeLog(L"EDPE debug: edpe_debug.dll has no EdpeDebugInit export");
+        FreeLibrary(g.dll);
+        g.dll = nullptr;
         return;
     }
 
@@ -277,6 +284,7 @@ void tryLoad() {
     host.fsr4UnavailableReason = hostFsr4UnavailableReason;
     host.gpuTimeMs = hostGpuTimeMs;
     host.log = hostLog;
+    host.flushLog = hostFlushLog;
     host.providerCount = hostProviderCount;
     host.providerInfo = hostProviderInfo;
     host.dredEnabled = hostDredEnabled;
@@ -295,10 +303,14 @@ void tryLoad() {
     // Size before version: an undersized table makes the version read itself unsafe. The host
     // fully allocates g.module before init(), so .size is always readable; later members are
     // not. Two separate refusals so the log names the exact failure.
+    // Every refusal below unloads the module: a refused handshake must not leave the DLL mapped
+    // with its static state (threads, ImGui context) living on for the whole game session.
     if (g.module.size < MODULE_SIZE_MIN_VERSION) {
         wchar_t msg[128];
         swprintf_s(msg, L"EDPE debug: module table undersized (size %u) — refusing", g.module.size);
         EdpeLog(msg);
+        FreeLibrary(g.dll);
+        g.dll = nullptr;
         return;
     }
     if ((g.module.version >> 16) != EDPE_DEBUG_API_MAJOR) {
@@ -306,16 +318,22 @@ void tryLoad() {
         swprintf_s(msg, L"EDPE debug: ABI major mismatch (host %u, module %u) — refusing",
                    EDPE_DEBUG_API_MAJOR, g.module.version >> 16);
         EdpeLog(msg);
+        FreeLibrary(g.dll);
+        g.dll = nullptr;
         return;
     }
     if (g.module.size < MODULE_TABLE_SIZE_MIN) {
         wchar_t msg[160];
         swprintf_s(msg, L"EDPE debug: module table undersized for ABI v2 (size %u) — refusing", g.module.size);
         EdpeLog(msg);
+        FreeLibrary(g.dll);
+        g.dll = nullptr;
         return;
     }
     if (!initOk) {
         EdpeLog(L"EDPE debug: module refused to initialize");
+        FreeLibrary(g.dll);
+        g.dll = nullptr;
         return;
     }
     // Re-check the returned table after init: a module that shrinks its own size or drops an
@@ -325,6 +343,8 @@ void tryLoad() {
         swprintf_s(msg, L"EDPE debug: module table invalid after init (size %u frame=%p tick=%p)",
                    g.module.size, (void*)g.module.frame, (void*)g.module.tick);
         EdpeLog(msg);
+        FreeLibrary(g.dll);
+        g.dll = nullptr;
         return;
     }
     g.ok = true;
@@ -379,6 +399,7 @@ void logTimeline(bool menuVisible) {
 
 void EdpeDebugTick(bool devMode, bool menuVisible) {
     if (!devMode) return;
+    refreshDredFlag();  // once-per-frame atomic refresh; the ini read is one GetPrivateProfileIntW
     if (!g.tried) tryLoad();
     logTimeline(menuVisible);
     EdpeDredPoll();

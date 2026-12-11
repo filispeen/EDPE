@@ -92,6 +92,7 @@ struct EdpeDebugHost {
     float (*gpuTimeMs)(void);                        // GPU time of the active backend, last measured
 
     void (*log)(const wchar_t* message);             // writes to edpe.log
+    void (*flushLog)(void);                          // flushes edpe.log to disk (before TerminateProcess)
 
     // ABI v2 (appended at the end: every v1 member keeps its offset). Dynamic provider list —
     // the module must not hardcode which upscalers exist. Indices are stable within a session:
@@ -129,8 +130,9 @@ typedef int (*EdpeDebugInitFn)(const struct EdpeDebugHost* host, struct EdpeDebu
 // Exported by edpe_debug.dll: parses the text body of a self-test report (the
 // edpe-selftest-<stamp>-mode<N>.txt the module writes) into block stats. Offline — no host,
 // no GPU, no game session — so CI and scripts can consume reports without re-implementing the
-// format. outCapacity 0 counts instead of filling. Returns the number of blocks parsed, or -1
-// when the text is not a self-test report.
+// format. out == nullptr counts instead of filling (outCapacity is then ignored). Returns the
+// number of blocks parsed, or -1 for null text, a negative capacity, or text that is not a
+// self-test report.
 typedef int (*EdpeDebugParseReportFn)(const char* reportText, struct EdpeDebugBlockStat* out, int outCapacity);
 #define EDPE_DEBUG_PARSE_REPORT_NAME "EdpeDebugParseReport"
 

@@ -3,10 +3,12 @@
 // inline helpers below and they do nothing when the translation unit is absent, so test targets
 // that compile d3d12_bridge.cpp without this file still link.
 //
-// Gated at runtime by [Test] Dred in edpe.ini (default 0 = off). The hook reads the key once at
-// init and only calls the enable/register/unregister/poll helpers when it is on, so an off run
-// makes no DRED calls at all. The checkbox in the developer test window toggles the same key
-// live: EdpeDebugDredEnabled() re-reads it every frame, so the toggle takes effect immediately.
+// Gated at runtime by [Test] Dred in edpe.ini (default 0 = off). The flag lives in
+// g_edpeDredEnabled (atomic): the host hook reads the ini once at its first call - outside any
+// loader lock, from ordinary code on the render thread - and refreshes it when the developer
+// test window's checkbox writes the key (hostSetDredEnabled). Nothing here touches the ini
+// every frame, and nothing resolves paths inside DllMain (loader lock: GetModuleFileNameW can
+// load and initialize further loader-lock-sensitive DLLs).
 //
 // See tools/test_module/README.md.
 #pragma once
@@ -14,11 +16,14 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d12.h>
-#include <filesystem>
 
-// True when [Test] Dred is on. Re-reads the ini every frame (the checkbox writes it), so a
-// change applies without a restart. The file read is cheap: one small ini, once per frame.
-bool EdpeDebugDredEnabled();
+#include <atomic>
+
+// [Test] Dred, cached. Written by the host hook (debug_hook.cpp) at its first call and on every
+// checkbox toggle; read by the wrappers below. Default 0: an off run makes no DRED calls at all.
+inline std::atomic<bool> g_edpeDredEnabled{false};
+
+// True when [Test] Dred is on. No file access: one relaxed atomic load per call.
 
 struct EdpeDredFns {
     void (*enableFactory)(ID3D12DeviceFactory*) = nullptr;
@@ -28,29 +33,7 @@ struct EdpeDredFns {
 };
 inline EdpeDredFns g_edpeDredFns;
 
-// The ini lives beside dxgi.dll (the game folder), read by the hook in debug_hook.cpp.
-inline const wchar_t* g_edpeDredIniPath = nullptr;
-
-// Publish the ini path at DLL load (called from dllmain). The D3D12 bridge creates its factory
-// and device during game startup, long before the first Present runs EdpeDebugTick -> tryLoad:
-// if the path only appears at first tick, EdpeDebugDredEnabled() is false at device creation and
-// the enable/register wrappers silently no-op forever (proven: 'forced on'/'tracking' strings
-// pruned by LTCG as unreachable, zero EDPE DRED lines with [Test] Dred=1). Resolving the path
-// here — GetModuleFileNameW(NULL) is valid at attach, the same source the main config loader
-// uses for [Overlay] DEV — makes the toggle visible to the bridge at creation time.
-inline void EdpeDredInitPathAtLoad() {
-    wchar_t path[32768]{};
-    const DWORD n = GetModuleFileNameW(nullptr, path, 32768);
-    if (n == 0 || n >= 32768) return;
-    std::filesystem::path exe(path);
-    static std::wstring iniPath = (exe.parent_path() / L"edpe.ini").wstring();
-    g_edpeDredIniPath = iniPath.c_str();
-}
-
-inline bool EdpeDebugDredEnabled() {
-    if (!g_edpeDredIniPath) return false;
-    return GetPrivateProfileIntW(L"Test", L"Dred", 0, g_edpeDredIniPath) != 0;
-}
+inline bool EdpeDebugDredEnabled() { return g_edpeDredEnabled.load(std::memory_order_relaxed); }
 
 inline void EdpeDredEnableForFactory(ID3D12DeviceFactory* factory) {
     if (EdpeDebugDredEnabled() && g_edpeDredFns.enableFactory) g_edpeDredFns.enableFactory(factory);
@@ -61,8 +44,11 @@ inline void EdpeDredEnableForSystem(HMODULE d3d12) {
 inline void EdpeDredRegister(ID3D12Device* device12, ID3D11Device* device11) {
     if (EdpeDebugDredEnabled() && g_edpeDredFns.registerDevice) g_edpeDredFns.registerDevice(device12, device11);
 }
+// NOT gated by the flag: removal must be tracked whenever a device might have been registered.
+// If it were gated and the ini key was turned off between register and shutdown, the raw device
+// pointer would stay in the tracked list and a later re-enable would poll it after free.
 inline void EdpeDredUnregister(ID3D12Device* device12) {
-    if (EdpeDebugDredEnabled() && g_edpeDredFns.unregisterDevice) g_edpeDredFns.unregisterDevice(device12);
+    if (g_edpeDredFns.unregisterDevice) g_edpeDredFns.unregisterDevice(device12);
 }
 
 // Once per presented frame (from EdpeDebugTick): logs the removal reason, the DRED breadcrumbs
