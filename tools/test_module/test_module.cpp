@@ -723,7 +723,18 @@ void drawMenu() {
     if (!ImGui::Begin("EDPE Developer Tests")) { ImGui::End(); return; }
 
     ImGui::Text("Provider: %s", providerLabel().c_str());
-    ImGui::Text("FSR 4 available: %s", g_host->isFsr4Available() ? "yes" : "no");
+    // FSR availability, dynamically (owner decision 2026-12-10): the AMD backend initializes
+    // lazily at the first evaluate, so before the first FSR frame "available" is false —
+    // grey the buttons with the host's reason instead of offering a switch that cannot happen.
+    const int amdAvail = g_host->isBackendAvailable(2);
+    const std::string amdReason = amdAvail ? std::string() : narrow(g_host->backendUnavailableReason(2));
+    const bool fsr31Avail = amdAvail != 0;
+    const bool fsr4Avail = amdAvail != 0 && g_host->isFsr4Available() != 0;
+    const std::string fsr4Reason = fsr31Avail ? narrow(g_host->fsr4UnavailableReason()) : amdReason;
+    ImGui::Text("FSR 3.1.2 available: %s", fsr31Avail ? "yes" : "no");
+    if (!fsr31Avail) ImGui::TextDisabled("    %s", amdReason.c_str());
+    ImGui::Text("FSR 4.1.2 available: %s", fsr4Avail ? "yes" : "no");
+    if (!fsr4Avail) ImGui::TextDisabled("    %s", fsr4Reason.c_str());
     // DRED toggle: writes [Test] Dred in edpe.ini through the host (it owns the file). The
     // host re-reads it every frame, so enabling takes effect immediately; devices created after
     // the switch carry DRED, existing ones do not (DRED must be set before device creation).
@@ -758,9 +769,15 @@ void drawMenu() {
     ImGui::TextUnformatted("Frame generation cycle capture (scripted, recorded by PresentMon)");
     const bool capBusy = running || g_cap.active;
     if (capBusy) ImGui::BeginDisabled();
+    // Grey the capture buttons when their provider is unavailable (lazy backend init, missing
+    // SDK on pre-FSR4 trees) — a capture that cannot select its provider must not be offered.
+    if (!fsr4Avail) ImGui::BeginDisabled();
     if (ImGui::Button("Capture: FSR 4.1.2")) startCapture(EDPE_DEBUG_PROVIDER_FSR4);
     ImGui::SameLine();
+    if (!fsr31Avail) ImGui::BeginDisabled();
     if (ImGui::Button("Capture: FSR 3.1.2")) startCapture(EDPE_DEBUG_PROVIDER_FSR31);
+    if (!fsr31Avail) ImGui::EndDisabled();
+    if (!fsr4Avail) ImGui::EndDisabled();
     if (capBusy) ImGui::EndDisabled();
     ImGui::TextDisabled("%s", g_cap.statusText.empty() ? "Schedule: CaptureSequence in edpe_debug.ini. The menu can be closed during a capture; a beep marks each phase." : g_cap.statusText.c_str());
     ImGui::Separator();
