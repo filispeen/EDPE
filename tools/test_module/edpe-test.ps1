@@ -43,7 +43,7 @@ Where Collect writes results. Default: .\edpe-test-results
 The external\ folder (SDKs, imgui) shared with the worktree through a junction. Default: <RepoDir>\external, or the main checkout's external\ when RepoDir is a linked worktree.
 
 .PARAMETER Backend
-Upscaler selected at game start: Bypass, DLSS, FSR3, TAA or FSR4. Default FSR4. Maps to edpe.ini ids: Bypass=0 DLSS=1 FSR3=2 TAA=4 ModdedTAA=3 FSR4=5 (FSR 4.1.2 = AMD FSR backend + FSR 4 provider; id 4 is plain TAA, never FSR4).
+Upscaler selected at game start: Bypass, DLSS, FSR3, TAA or FSR4. Default FSR4. Maps to edpe.ini [Upscaler] Backend ids (EDPE UpscalerBackend): Bypass=0 DLSS=1 FSR3=2 TAA(ModdedTAA)=3; FSR4 = Backend=2 plus edpe_debug.ini CaptureProvider=0x101 (FSR 4.1.2 = AMD FSR backend + FSR 4 provider).
 
 .PARAMETER StartDelay
 Upscaler frames to wait before an AutoRun self-test starts. Default 3600 (about 20 to 30 seconds of rendering). The count starts when the upscaler first runs, so a short delay can start the test while the scene is still settling after a load.
@@ -268,7 +268,7 @@ function Invoke-Build([string]$repo, [string]$sha) {
         # Offline only: the GPU tests (fg/presenter/fsr_fg, upscaler_dejitter) can reset the
         # adapter mid-suite; this harness must not be a way to hang a box. test_module_report is
         # the only test that needs no GPU and no desktop session.
-        ctest --test-dir $build -C Release -R 'test_module_report' --output-on-failure
+        Invoke-Native ctest @('--test-dir', $build, '-C', 'Release', '-R', 'test_module_report', '--output-on-failure')
         "Built $sha with the tracked test module (EDPE_BUILD_TEST_MODULE=ON): $archive"
         return
     }
@@ -418,6 +418,9 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
             $debugIni += "AutoCapture=1"
             $debugIni += "CaptureProvider=$(if ($CaptureProvider -eq 'FSR31') { 256 } else { 257 })"  # EDPE_DEBUG_PROVIDER_FSR31=0x100 FSR4=0x101
         }
+        # [Test] Dred lives in edpe.ini (read by the host hook); capture runs force it on so a
+        # device removal during an FG capture leaves breadcrumbs in edpe.log.
+        if ($Capture) { Set-IniValue $ini 'Test' 'Dred' 1 } else { Set-IniValue $ini 'Test' 'Dred' 0 }
         if ($CaptureSequence) { $debugIni += "CaptureSequence=$CaptureSequence" }
         if ($PresentMonPath) { $debugIni += "PresentMonPath=$PresentMonPath" }
         $debugIni += $DebugKey
