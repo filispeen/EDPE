@@ -603,7 +603,29 @@ if ($Capture) {
                         # Mark the failure here; FG-never-armed stays a yellow warning at L690.
                         # Skip is recorded in the ledger too: a skipped config must appear in
                         # captures.jsonl, not only on console - the ledger is complete or it lies.
-                        $skipObj = [ordered]@{ ts = (Get-Date -Format o); config = $c.Name; round = $r; jitter = $j; status = 'skip'; reason = $skipReason; bridge_requested = if ($Bridge -and $c.Build) { 1 } else { 0 }; bridge_injected = 0 }
+                        # Uniform shape with the pass/fail line: same keys, same order, ts first
+                        # (the sort key). Unmeasured fields carry honest empties - and
+                        # bridge_injected is the real probe, never a hardcoded 0: a skipped
+                        # capture of an injected build must not report a number it never probed.
+                        $skipObj = [ordered]@{
+                            ts = (Get-Date -Format o)
+                            config = $c.Name
+                            round = $r
+                            jitter = $j
+                            status = 'skip'
+                            reason = $skipReason
+                            frames = 0
+                            presentmon_exit = -1
+                            csv = $null
+                            ms_elapsed = 0
+                            heartbeat_last = $null
+                            bridge_requested = if ($Bridge -and $c.Build) { 1 } else { 0 }
+                            bridge_injected = if ($Bridge -and $c.Build) { if (Test-DredInjected (Join-Path $c.Dir 'dxgi.dll')) { 1 } else { 0 } } else { 0 }
+                            fg_requested = if ($c.PSObject.Properties['FgPresent']) { $c.FgPresent } else { $CaptureFgPresent }
+                            fg_armed = 0
+                            fg_skip = ''
+                            bridge_note = if ($Bridge) { 'capture skipped - bridge never launched' } else { '' }
+                        }
                         [IO.File]::AppendAllText((Join-Path $OutDir 'captures.jsonl'), (($skipObj | ConvertTo-Json -Compress) + "`n"), (New-Object System.Text.UTF8Encoding $false))
                         if ($SelfTest) { $stPass = $false }
                         continue
@@ -696,10 +718,12 @@ if ($Capture) {
                         $frames = 0
                         if (Test-Path $pmOut) { try { $frames = @(Get-Content $pmOut -ErrorAction Stop | Select-Object -Skip 1).Count } catch {} }
                         $statusObj = [ordered]@{
+                            ts = (Get-Date -Format o)   # sort key; same first field as the skip line
                             config = $c.Name
                             round = $r
                             jitter = $j
                             status = $status
+                            reason = ''                  # skip-only field; empty here, uniform keys
                             frames = $frames
                             presentmon_exit = $pmExit
                             csv = if (Test-Path $pmOut) { Split-Path $pmOut -Leaf } else { $null }
@@ -823,7 +847,12 @@ if ($Capture) {
 # Name the artifact the mode actually produced: capture mode writes captures.jsonl
 # (per-launch logs alongside), normal sweep writes results.jsonl. A print naming a
 # file its mode never wrote sends people hunting for missing evidence (pattern D).
-if ($Capture) { Write-Host "results: $(Join-Path $OutDir 'captures.jsonl')" } else { Write-Host "results: $results" }
+# Capture mode always writes the ledger (every launch appends, pass or fail), so its
+# branch is unconditional; sweep mode can skip every config before any launch, leaving
+# results.jsonl absent - name 'none' then, not a phantom path.
+if ($Capture) { Write-Host "results: $(Join-Path $OutDir 'captures.jsonl')" }
+elseif (Test-Path $results) { Write-Host "results: $results" }
+else { Write-Host 'results: none (every config skipped)' }
 
 # A1: SelfTest exit code. Non-zero when any capture failed. FG arming is required only when
 # the build supports it (EDPE_TestFgPresent); a baseline-only validation still passes.
