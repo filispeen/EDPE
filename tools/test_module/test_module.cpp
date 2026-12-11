@@ -253,7 +253,31 @@ struct Run {
     int modeUsed = 4;
     double sharpness = 0;
     bool stress = false;
+    std::vector<int> refused;  // option ids the host refused at beginPhase (backend/mode unchanged): hidden in the menu, reported SKIP
 } g_run;
+
+// True when the host refused a switch: recorded in g_run.refused. The refusal is decided once,
+// at beginPhase, from the host's synchronous readback (optionUnavailable); it never flips back
+// within a run, so later rounds skip the option without re-selecting it.
+bool optionRefused(int id) {
+    return std::find(g_run.refused.begin(), g_run.refused.end(), id) != g_run.refused.end();
+}
+
+// Live readback of a switch: backend unchanged after selectOption, or the run's mode not
+// supported by the now active backend. The manager refuses setBackend/setMode synchronously
+// (upscaler_backend.cpp: BasicTaaUpscalerBackend::isModeSupported accepts Native/NativeAA only,
+// and logs "mode ... not supported by backend ..."), so a mismatch here never resolves. Call
+// only from beginPhase, once per phase switch — not on the measure path.
+bool optionUnavailable(int id) {
+    int backend = 0, mode = 0, fsr4 = 0;
+    g_host->getState(&backend, &mode, &fsr4);
+    if (backend != expectedBackend(id)) return true;
+    // Mode support is a property of the backend (upscaler_backend.h): BasicTaa (4) runs at
+    // native resolution only, so a reduced-scale run cannot measure it. AMD/NVIDIA accept all
+    // modes; the AMD split (backend 2) is decided by the provider version, not the mode.
+    if (backend == 4 && g_run.modeUsed != 0 && g_run.modeUsed != 1) return true;
+    return false;
+}
 
 #include "capture_section.inc"
 
@@ -338,12 +362,12 @@ void startRun(bool autoRun) {
     // native TAA option honors IncludeTaa=0 (edpe_debug.ini): it is dropped, not skipped.
     std::vector<int> available;
     auto consider = [&](int id, bool isAvailable, const std::string& reason, const std::string& label) {
-        if (isAvailable) { available.push_back(id); return; }
+        if (isAvailable && !optionRefused(id)) { available.push_back(id); return; }
         Phase p;
         p.name = label;
         p.id = id;
         p.outcome = Outcome::Skip;
-        p.detail = "unavailable: " + reason;
+        p.detail = "unavailable: " + (optionRefused(id) ? "host refused the switch: backend or mode unsupported" : reason);
         g_run.phases.push_back(p);
     };
     for (const auto& o : options) {
@@ -356,6 +380,7 @@ void startRun(bool autoRun) {
         for (const auto& o : options) {
             if (o.id == EDPE_DEBUG_PROVIDER_TAA && !g_cfg.includeTaa) continue;
             if (!o.available) continue;
+            if (optionRefused(o.id)) continue;  // refused earlier this session: no phase, hidden below
             order.push_back(&o);
         }
         if (r % 2 == 1) std::reverse(order.begin(), order.end());
@@ -410,7 +435,29 @@ void beginPhase() {
     g_run.measuring = false;
     g_run.dt.clear();
     g_run.gpu.clear();
-    selectOption(p.kind == Kind::Stress ? EDPE_DEBUG_PROVIDER_FSR31 : p.id);
+    const int selectId = p.kind == Kind::Stress ? EDPE_DEBUG_PROVIDER_FSR31 : p.id;
+    selectOption(selectId);
+    // The host refuses an option its backend cannot run: Basic TAA is native-resolution only,
+    // so a Performance-scale run cannot switch to it (the manager logs "mode ... not supported
+    // by backend ..." and the synchronous readback keeps showing the old backend). A refused
+    // option is recorded once, SKIPs now and in every later round, and is hidden from the menu
+    // — never measured under its own name, never failed. (Owner decision 2026-12-10: hide
+    // refused features dynamically, per the test's own logic.)
+    if (optionRefused(selectId)) {
+        p.outcome = Outcome::Skip;
+        p.detail = "host refused the switch: backend or mode unsupported";
+        ++g_run.current;
+        beginPhase();
+        return;
+    }
+    if (optionUnavailable(selectId)) {
+        g_run.refused.push_back(selectId);
+        g_host->log(L"EDPE debug: self-test option refused by host (backend/mode unsupported), skipping");
+        p.outcome = Outcome::Skip;
+        p.detail = "host refused the switch: backend or mode unsupported";
+        ++g_run.current;
+        beginPhase();
+    }
 }
 
 // ---- report ------------------------------------------------------------------------------------------------------
@@ -617,6 +664,18 @@ void tickRun() {
     const int hold = p.kind == Kind::Stress ? g_cfg.stressFrames : g_cfg.holdFrames;
 
     if (!g_run.measuring) {
+        // Backstop for the beginPhase refusal check: a refused option never becomes active
+        // (the host's setBackend/setMode failed synchronously and the readback keeps showing
+        // the old backend). If one reaches warm-up anyway, fail it now — before any frame is
+        // measured under its name — and let beginPhase handle the next phase (owner decision
+        // 2026-12-10: refused features are skipped and hidden, never measured).
+        if (!optionRefused(p.id) && optionUnavailable(p.id)) {
+            p.outcome = Outcome::Fail;
+            p.detail = "host refused the switch: backend or mode unsupported";
+            ++g_run.current;
+            beginPhase();
+            return;
+        }
         if (g_run.counter >= g_cfg.warmFrames) {
             g_run.measuring = true;
             g_run.counter = 0;
@@ -721,10 +780,20 @@ void drawMenu() {
 
     if (!g_run.phases.empty()) {
         ImGui::Separator();
+        // Refused options are hidden entirely (owner decision 2026-12-10): the host's refusal
+        // (mode unsupported by backend, e.g. Basic TAA at a reduced render scale) is shown once
+        // as a line instead of a per-option FAIL row that makes the run look broken.
+        const bool anyRefused = !g_run.refused.empty();
         for (const auto& p : g_run.phases) {
+            if (optionRefused(p.id)) continue;
             ImGui::Text("%-7s %-36s median %.2f  p99 %.2f  max %.2f  gpu %.2f ms", outcomeName(p.outcome), p.name.c_str(),
                         p.medianMs, p.p99Ms, p.maxMs, p.gpuMedianMs);
             if (!p.detail.empty()) ImGui::TextDisabled("    %s", p.detail.c_str());
+        }
+        if (anyRefused) {
+            std::string names;
+            for (int id : g_run.refused) { if (!names.empty()) names += ", "; names += optionName(id); }
+            ImGui::TextDisabled("Hidden: unsupported by the active backend at this render scale (%s).", names.c_str());
         }
         if (g_run.state == RunState::Done) ImGui::TextDisabled("Report: edpe-selftest-<stamp>-mode<N>.txt / .json beside this DLL");
     }
