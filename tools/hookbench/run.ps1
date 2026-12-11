@@ -319,8 +319,10 @@ function New-RunDir([string]$name, [string]$build, [int]$draw, [int]$unmap, [str
         # Factory coverage is never silently lost (card step 3 / Q4).
         if ($Bridge) {
             $dp = Get-DredPath $dir
-            if ($dp -eq 'factory') { Write-Host "bridge DRED path: factory (D3D12\D3D12Core.dll staged)" }
-            else { Write-Host "bridge DRED path: system (no agility D3D12Core.dll staged - system-runtime proof only)" }
+            # One message, two destinations (console + stdout): a drift between copies would
+            # make the operator and the artifact disagree silently.
+            $msg = if ($dp -eq 'factory') { 'bridge DRED path: factory (D3D12\D3D12Core.dll staged)' } else { 'bridge DRED path: system (no agility D3D12Core.dll staged - system-runtime proof only)' }
+            Write-Host $msg
         }
         # NOTE: plain DrawHook= has no reader in any EDPE ref (audited 2026-12) and $dh was
         # never interpolated into the ini below - dead fallback, removed. Tier-2 requests on a
@@ -440,6 +442,8 @@ function Test-BuildExport([string]$build, [string]$name) {
 # was factored here. Precheck and capture-status truth both call this: two encodings for one
 # fact is how a diagnostic starts lying.
 function Test-DredInjected([string]$path) {
+    # Reads the full file into memory: call only on dxgi.dll-sized binaries (~13 MB), not on
+    # arbitrary large files. The two callers (precheck, capture-status) both pass dxgi.dll.
     try {
         $bytes = [IO.File]::ReadAllBytes($path)
         $hay = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
@@ -736,9 +740,11 @@ if ($Capture) {
                     if ($Bridge -and $c.Build) {
                         # Console AND run log: the operator watching stdout and the artifact reader
                         # both need the DRED path (log-only made stdout blind - pattern C's twin).
+                        # One message, two destinations: drifted copies would disagree silently.
                         $dp = Get-DredPath $c.Dir
-                        if ($dp -eq 'factory') { Write-Host "bridge DRED path: factory (run $label)"; Add-Content -Path $runLog -Value "bridge DRED path: factory (run $label)" }
-                        else { Write-Host "bridge DRED path: system (run $label - no agility D3D12Core.dll staged)"; Add-Content -Path $runLog -Value "bridge DRED path: system (run $label - no agility D3D12Core.dll staged)" }
+                        $msg = if ($dp -eq 'factory') { "bridge DRED path: factory (run $label)" } else { "bridge DRED path: system (run $label - no agility D3D12Core.dll staged)" }
+                        Write-Host $msg
+                        Add-Content -Path $runLog -Value $msg
                     }
                     # hookbench prints 'feature level 0xb000' on stderr as normal startup info. Under
                     # $ErrorActionPreference='Stop' with stderr redirected, PowerShell turns the FIRST
@@ -780,13 +786,19 @@ if ($SelfTest) {
         # probe's verdict. dredInjected=0 cannot happen at launch (exit 8), so a sweep-mode
         # record is checked against results.jsonl the same way.
         if ($Capture) {
-            $stStatus = @(Get-ChildItem -Path $OutDir -Recurse -Filter 'capture-status-*.json' -ErrorAction SilentlyContinue)
-            if ($stStatus.Count -eq 0) { Write-Host "SELFTEST FAIL: -Bridge but no capture-status json under $OutDir" -ForegroundColor Red; exit 1 }
+            # Capture artifacts live under $work (out\runs\<config>\capture-r<r>-j<j>\), NOT
+            # under $OutDir (out\<stamp>\): searching the stamp dir finds nothing and the
+            # Count -eq 0 gate fails every run. Search the real capture root.
+            $stStatus = @(Get-ChildItem -Path $work -Recurse -Filter 'capture-status-*.json' -ErrorAction SilentlyContinue)
+            if ($stStatus.Count -eq 0) { Write-Host "SELFTEST FAIL: -Bridge but no capture-status json under $work" -ForegroundColor Red; exit 1 }
             $parsed = @()
             foreach ($sf in $stStatus) {
                 $sj = $null
                 try { $sj = Get-Content $sf.FullName -Raw | ConvertFrom-Json } catch { Write-Host "SELFTEST FAIL: cannot parse $($sf.Name): $_" -ForegroundColor Red; exit 1 }
-                $parsed += [pscustomobject]@{ file = $sf.Name; cfg = [string]$sj.config; req = $sj.bridge_requested; inj = $sj.bridge_injected }
+                # [bool] casts: an absent field is $null, and -not $null is $true - a stale
+                # pre-bridge-schema json would pass bridge_requested vacuously. Cast makes
+                # absent read as 0, matching the writer's own 0/1.
+                $parsed += [pscustomobject]@{ file = $sf.Name; cfg = [string]$sj.config; req = [bool]$sj.bridge_requested; inj = [bool]$sj.bridge_injected }
             }
             foreach ($p in ($parsed | Where-Object { $_.cfg -ne 'system' })) {
                 if (-not $p.req) { Write-Host "SELFTEST FAIL: -Bridge but $($p.file) (config '$($p.cfg)') has bridge_requested=0" -ForegroundColor Red; exit 1 }
