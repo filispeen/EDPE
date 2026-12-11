@@ -177,6 +177,10 @@ Direct `hookbench.exe` invocation (no ini generation):
   the run-dir ini, forces FidelityFX staging (the factory-path proof needs it), and names the
   DRED path (`factory`/`system`) per launch on console and in the run log. Non-injected builds
   exit **8** at launch; `-SelfTest -Bridge` fails named on the same.
+- `-OutDir <dir>`: results directory (`results.jsonl`, `meta.json`, `run-*.log`,
+  `failures.txt`). Default `''` = `out\<timestamp>`. run.ps1 also stages per-config run
+  dirs (hookbench.exe + build DLLs + edpe.ini) under `<OutDir>\runs\`, so pass a fresh
+  or dedicated directory — never a folder holding other artifacts.
 
 `run.ps1` never passes `--require-edpe` to hookbench — that gate is manual-invocation only. It
 also requires the loaded proxy's directory to equal the exe directory (mismatch exits 6 naming both
