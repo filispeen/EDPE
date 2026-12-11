@@ -729,9 +729,9 @@ void drawMenu() {
     if (!ImGui::Begin("EDPE Developer Tests")) { ImGui::End(); return; }
 
     ImGui::Text("Provider: %s", providerLabel().c_str());
-    // FSR availability, dynamically (owner decision 2026-12-10): the AMD backend initializes
-    // lazily at the first evaluate, so before the first FSR frame "available" is false —
-    // grey the buttons with the host's reason instead of offering a switch that cannot happen.
+    // FSR availability, dynamically (owner decision 2026-12-10): read live every frame, so the
+    // moment the host initializes the AMD backend (first evaluate) the rows and buttons flip to
+    // available. Greyed only while the host really reports the backend unavailable, with its reason.
     const int amdAvail = g_host->isBackendAvailable(2);
     const std::string amdReason = amdAvail ? std::string() : narrow(g_host->backendUnavailableReason(2));
     const bool fsr31Avail = amdAvail != 0;
