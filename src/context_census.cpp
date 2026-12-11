@@ -16400,6 +16400,27 @@ extern "C" int WINAPI EdpeSceneDepthCandidate() {
     return ContextCensusSceneDepthCandidate();
 }
 
+#ifdef EDPE_TEST_EXPORTS
+// Developer test module / hookbench only (EDPE_TEST_EXPORTS): installs the draw hooks that EDPE
+// otherwise installs once it has recognised Elite's scene passes, so out-of-game benchmarks can
+// measure the per-draw path. The hooks stay while reconstruction is active (ContextCensusOnPresent
+// removes them when it is not). Returns TRUE when the hooks are installed.
+extern "C" BOOL WINAPI EdpeBeginDrawHooksForTest() {
+    std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
+    beginHudDrawProbe();
+    hud_draw_probe_active.store(true, std::memory_order_relaxed);
+    return hud_draw_hook_mask != 0 ? TRUE : FALSE;
+}
+
+// Developer test module / hookbench only (EDPE_TEST_EXPORTS): sets the texture EDPE treats as the
+// scene depth buffer (normally found by recognising Elite's depth pass), so out-of-game benchmarks
+// reach the weapon-motion capture checks on each draw.
+extern "C" void WINAPI EdpeSetSceneDepthForTest(ID3D11Texture2D* depth) {
+    std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
+    scene_depth_source = depth;
+}
+#endif // EDPE_TEST_EXPORTS
+
 extern "C" BOOL WINAPI EdpeRequestBindSequence() {
     return ContextCensusRequestBindSequence();
 }
@@ -17173,6 +17194,22 @@ unsigned ContextCensusGetHudDrawsReplayed() {
     return subs > 0 ? subs : s_hud_mask_latest_draws.load(std::memory_order_relaxed);
 }
 
+
+
+// Bounce-state summary for the developer test module timeline marker (tools/test_module): the
+// census owns the process-wide bounce object, so this is the only honest source for those
+// counters. Reads s_cb_map_bounce without touching it; mode/autoState/lastTripReason reflect
+// what configure() and any trip set. EDPE_TEST_EXPORTS only (declared in context_census.h).
+#ifdef EDPE_TEST_EXPORTS
+void EdpeDebugBounceSummary(wchar_t* out, size_t count) {
+    if (!out || count == 0) return;
+    swprintf_s(out, count, L"bounce(mode=%d auto=%d tripped=%d reason=%d bounced=%llu flushed=%llu open=%zu)",
+               static_cast<int>(s_cb_map_bounce.mode()), static_cast<int>(s_cb_map_bounce.autoState()),
+               s_cb_map_bounce.isTripped() ? 1 : 0, static_cast<int>(s_cb_map_bounce.lastTripReason()),
+               static_cast<unsigned long long>(s_cb_map_bounce.bouncedMapCount()),
+               static_cast<unsigned long long>(s_cb_map_bounce.flushedUnmapCount()), s_cb_map_bounce.openSlotCount());
+}
+#endif
 
 
 void ContextCensusMarkSmoothMotionDevice(ID3D11Device* device, ID3D11DeviceContext* immContext) {

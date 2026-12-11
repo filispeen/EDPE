@@ -50,6 +50,7 @@ if(EDPE_ENABLE_ASAN AND MSVC)
 endif()
 
 option(EDPE_BUILD_PROBES "Build standalone NGX probe executables by default" OFF)
+option(EDPE_BUILD_TEST_MODULE "Build the developer test module (tools/test_module) by default" OFF)
 
 set(NGX_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/DLSS")
 if(EXISTS "${NGX_SDK_DIR}/include/nvsdk_ngx.h")
@@ -121,6 +122,7 @@ endif()
 
 # Shared core modules compiled once and linked by EDPE_DXGI and unit/integration tests.
 add_library(EDPE_CORE STATIC
+    src/amd_fsr4_engine.cpp
     src/amd_fsr_fg_backend.cpp
     src/crash_logger.cpp
     src/d3d12_bridge.cpp
@@ -251,8 +253,11 @@ add_library(EDPE_DXGI SHARED
     src/jitter_debug_pass.cpp
     src/motion_class_debug_pass.cpp
     src/jitter_view_recorder.cpp
-    src/dxgi_proxy.def
 )
+# Export lists must not be compiled as sources (CMP0156): CMake strips them from non-linking
+# targets and would drop the proxy export list from EDPE_DXGI’s link line. Link it explicitly.
+set_source_files_properties(src/dxgi_proxy.def PROPERTIES HEADER_FILE_ONLY TRUE)
+target_link_options(EDPE_DXGI PRIVATE "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/src/dxgi_proxy.def")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/loading_dancer.bin")
     target_sources(EDPE_DXGI PRIVATE src/loading_mesh.rc)
     set_source_files_properties(src/loading_mesh.rc PROPERTIES
@@ -487,6 +492,52 @@ endif()
 add_test(NAME proxy_alias_smoke COMMAND "${EDPE_STAGE}/proxy_smoke.exe"
     "${EDPE_STAGE}/dxgi.dll" "${EDPE_STAGE}/edpe.log")
 set_tests_properties(proxy_alias_smoke PROPERTIES RUN_SERIAL TRUE)
+
+# === Developer test module (tools/test_module) =====================================
+# In-game self-test + scripted capture: edpe_debug.dll (standalone, talks to the proxy through
+# the C ABI in tools/test_module/edpe_debug_api.h) plus a host hook compiled into EDPE_DXGI that
+# loads it when [Overlay] DEV=1. Built only with -DEDPE_BUILD_TEST_MODULE=ON — its own option,
+# separate from EDPE_BUILD_PROBES (which gates the standalone ngx_probe executables only):
+# release and CI default builds contain none of it: no sources, no gated exports, no module.
+# The hook uses only public EDPE headers and is FSR4-agnostic (EDPE_DEBUG_HAS_FSR4 probed from
+# the tree), so it compiles unchanged on FSR4 and pre-FSR4 trees. See tools/test_module/README.md.
+if(EDPE_BUILD_TEST_MODULE)
+    target_compile_definitions(EDPE_DXGI PRIVATE EDPE_TEST_EXPORTS=1)
+    # EDPE_CORE too: the DRED enable/register call sites live in src/d3d12_bridge.cpp, which this
+    # tree compiles into EDPE_CORE (not EDPE_DXGI). Without the define there the wrappers compile
+    # out, no call site reaches debug_dred.cpp's enableFactory/applySettings/registerDevice, LTCG
+    # prunes them (proven: 'forced on'/'tracking D3D12 device' strings absent from the linked
+    # dxgi.dll, zero EDPE DRED lines with [Test] Dred=1), and the toggle never arms.
+    target_compile_definitions(EDPE_CORE PRIVATE EDPE_TEST_EXPORTS=1)
+    target_include_directories(EDPE_CORE PRIVATE tools/test_module)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/amd_fsr4_engine.h")
+        target_compile_definitions(EDPE_DXGI PRIVATE EDPE_DEBUG_HAS_FSR4=1)
+    endif()
+    target_sources(EDPE_DXGI PRIVATE
+        tools/test_module/debug_hook.cpp
+        tools/test_module/debug_dred.cpp)
+    target_include_directories(EDPE_DXGI PRIVATE tools/test_module)
+
+    add_library(edpe_debug SHARED
+        tools/test_module/test_module.cpp
+        tools/test_module/capture_section.inc)
+    target_compile_features(edpe_debug PRIVATE cxx_std_20)
+    target_compile_definitions(edpe_debug PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_include_directories(edpe_debug PRIVATE tools/test_module external/imgui)
+    target_link_libraries(edpe_debug PRIVATE EDPE_IMGUI dwmapi)
+    # Offline self-test report parser test: loads the built edpe_debug.dll and parses a fixture
+    # report through its exported EdpeDebugParseReport. No GPU, no game session; the whole test
+    # exists only under EDPE_BUILD_TEST_MODULE, so CI (which leaves the option OFF) never runs it.
+    add_executable(test_module_report_test tests/test_module_report_test.cpp)
+    if(MSVC)
+        # wmain: tell the linker this is a console app (the default /SUBSYSTEM depends on entry point).
+        set_target_properties(test_module_report_test PROPERTIES LINK_FLAGS "/SUBSYSTEM:CONSOLE")
+    endif()
+    target_compile_features(test_module_report_test PRIVATE cxx_std_20)
+    target_include_directories(test_module_report_test PRIVATE tools/test_module)
+    add_dependencies(test_module_report_test edpe_debug)
+    add_test(NAME test_module_report COMMAND test_module_report_test $<TARGET_FILE:edpe_debug>)
+endif()
 
 # Limit concurrent multi-threaded WARP GPU tests to prevent CPU oversubscription
 # and schedule the longest tests first under `ctest --parallel`.
