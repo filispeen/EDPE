@@ -415,8 +415,12 @@ void logTimeline(bool menuVisible) {
 
 void EdpeDebugTick(bool devMode, bool menuVisible) {
     if (!devMode) return;
-    refreshDredFlagOnce();  // exactly one GetPrivateProfileIntW per process, on the first tick
     if (!g.tried) tryLoad();
+    // No per-frame work while the module is not loaded: no consumer, so don't even pay the
+    // call_once latch. If the dll was present, tryLoad() already ran refreshDredFlagOnce()
+    // while building the host table (hostDredEnabled), so the flag is read either way.
+    if (!g.ok) return;
+    refreshDredFlagOnce();  // exactly one GetPrivateProfileIntW per process, on the first tick
     logTimeline(menuVisible);
     EdpeDredPoll();
     if (g.ok && g.module.tick) g.module.tick();
@@ -425,5 +429,6 @@ void EdpeDebugTick(bool devMode, bool menuVisible) {
 void EdpeDebugFrame(bool devMode, bool menuVisible) {
     if (!devMode) return;
     if (!g.tried) tryLoad();
-    if (g.ok) g.module.frame(menuVisible ? 1 : 0);
+    if (!g.ok) return;  // unloaded module: no per-frame work at all (see EdpeDebugTick)
+    g.module.frame(menuVisible ? 1 : 0);
 }
