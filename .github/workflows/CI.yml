@@ -48,8 +48,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          submodules: recursive
+          submodules: false
           fetch-depth: 0
+
+      - name: Checkout submodules (shallow)
+        shell: pwsh
+        run: git submodule update --init --depth 1
 
       - name: Compute Version and Metadata
         id: meta
@@ -96,6 +100,7 @@ jobs:
           edpe-version: ${{ steps.meta.outputs.edpe_version }}
           run-tests: 'true'
           debug-build: ${{ ((github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || inputs.publish_test_build == true) && 'true' || 'false' }}
+          enable-ltcg: ${{ ((github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || inputs.publish_test_build == true) && 'true' || 'false' }}
 
       - name: Run CI Script & Linux Shader Compat Tests
         shell: pwsh

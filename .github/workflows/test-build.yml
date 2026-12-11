@@ -55,8 +55,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          submodules: ${{ inputs.has-artifact && 'false' || 'recursive' }}
+          submodules: false
           fetch-depth: 0
+
+      - name: Checkout submodules (shallow)
+        if: ${{ !inputs.has-artifact }}
+        shell: pwsh
+        run: git submodule update --init --depth 1
 
       - name: Find Linked Issue
         id: linked_issue
