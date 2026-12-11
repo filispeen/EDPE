@@ -336,6 +336,32 @@ public:
         if (!std::isfinite(loadingScreenDancerSpeed) || loadingScreenDancerSpeed < 0.1f || loadingScreenDancerSpeed > 5.0f) {
             loadingScreenDancerSpeed = 1.0f;
         }
+
+        iniCameraTraceEnabled = GetPrivateProfileIntW(L"Diagnostics", L"CameraTrace", 0, path.c_str()) != 0;
+        const int traceMaxFramesVal = static_cast<int>(
+            GetPrivateProfileIntW(L"Diagnostics", L"CameraTraceMaxFrames", 300, path.c_str()));
+        iniCameraTraceMaxFrames = static_cast<unsigned>(std::clamp(traceMaxFramesVal, 10, 1000));
+        iniCameraTraceMvReadback = GetPrivateProfileIntW(L"Diagnostics", L"CameraTraceMvReadback", 0, path.c_str()) != 0;
+        iniCameraTraceOnFootOnly = GetPrivateProfileIntW(L"Diagnostics", L"CameraTraceOnFootOnly", 1, path.c_str()) != 0;
+
+        cameraTraceEnabled = iniCameraTraceEnabled;
+        cameraTraceMaxFrames = iniCameraTraceMaxFrames;
+        cameraTraceMvReadback = iniCameraTraceMvReadback;
+        cameraTraceOnFootOnly = iniCameraTraceOnFootOnly;
+
+        auto applyBoolEnvOverride = [](const wchar_t* name, bool& target) {
+            wchar_t envBuf[16]{};
+            const DWORD envLen = GetEnvironmentVariableW(
+                name, envBuf, static_cast<DWORD>(sizeof(envBuf) / sizeof(envBuf[0])));
+            if (envLen == 1 && envBuf[0] == L'1') {
+                target = true;
+            } else if (envLen == 1 && envBuf[0] == L'0') {
+                target = false;
+            }
+        };
+        applyBoolEnvOverride(L"EDPE_CAMERA_TRACE", cameraTraceEnabled);
+        applyBoolEnvOverride(L"EDPE_CAMERA_TRACE_MV", cameraTraceMvReadback);
+        applyBoolEnvOverride(L"EDPE_CAMERA_TRACE_ON_FOOT_ONLY", cameraTraceOnFootOnly);
     }
 
     void save() {
@@ -535,6 +561,17 @@ public:
         appendBool("DancerSpin", loadingScreenDancerSpin);
         appendBool("DancerAllHolograms", loadingScreenDancerAllHolograms);
         appendFloat("DancerSpeed", "%.2f", loadingScreenDancerSpeed);
+
+        if (iniCameraTraceEnabled != false ||
+            iniCameraTraceMaxFrames != 300u ||
+            iniCameraTraceMvReadback != false ||
+            iniCameraTraceOnFootOnly != true) {
+            appendSection("Diagnostics");
+            appendBool("CameraTrace", iniCameraTraceEnabled);
+            appendUInt("CameraTraceMaxFrames", iniCameraTraceMaxFrames);
+            appendBool("CameraTraceMvReadback", iniCameraTraceMvReadback);
+            appendBool("CameraTraceOnFootOnly", iniCameraTraceOnFootOnly);
+        }
 
         return out;
     }
@@ -1140,6 +1177,16 @@ public:
     bool loadingScreenDancerSpin = true;
     bool loadingScreenDancerAllHolograms = false;
     float loadingScreenDancerSpeed = 1.0f;
+
+    bool cameraTraceEnabled = false;
+    unsigned cameraTraceMaxFrames = 300;
+    bool cameraTraceMvReadback = false;
+    bool cameraTraceOnFootOnly = true;
+
+    bool iniCameraTraceEnabled = false;
+    unsigned iniCameraTraceMaxFrames = 300;
+    bool iniCameraTraceMvReadback = false;
+    bool iniCameraTraceOnFootOnly = true;
 };
 
 } // namespace edpe
