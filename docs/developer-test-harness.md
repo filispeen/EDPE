@@ -62,7 +62,7 @@ cd <your EDPE checkout>            # on the tools/edpe-debug branch, or any chec
 | `Build` | Builds `-Ref` (default: the commit checked out in `-RepoDir`) with the hook and module into `<WorkDir>\builds\<commit>`. |
 | `Deploy` | Builds if no archive exists (unless `-NoBuild`), backs up the files it manages, copies the build, patches `edpe.ini` and writes `edpe_debug.ini`. The game must be closed. |
 | `Collect` | Copies self-test reports, capture folders, `edpe.log`, `edpe.ini` and `edpe_debug.ini` that were not collected before into `<OutDir>\<stamp>-<build>\`, and writes `summary.csv` and `environment.txt` (see below). The folder is named after the build in `edpe_debug.ini` at collect time; each report names its own build. |
-| `Restore` | Removes the files `Deploy` put in the game folder and puts the backed-up originals back. |
+| `Restore` | Removes the files `Deploy` put in the game folder and puts the backed-up originals back. Uncollected capture folders (`edpe-capture-*`) are never deleted: they move to `<WorkDir>\uncollected\` and are listed. |
 
 ### Where things go
 
