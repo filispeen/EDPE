@@ -148,6 +148,7 @@ jobs:
           fi
 
           COMMIT_MESSAGE=$(git log -1 --pretty=%B)
+          COMMIT_SUBJECT=$(git log -1 --pretty=%s)
           COMMIT_AUTHOR=$(git log -1 --pretty=%an)
           COMMIT_AUTHOR_USERNAME="${AUTHOR_USERNAME:-$(git log -1 --pretty=%ae | cut -d'@' -f1)}"
           COMMIT_SHORT_SHA=$(git log -1 --pretty=%h)
@@ -155,9 +156,23 @@ jobs:
           AUTHOR_URL="${SERVER_URL}/${COMMIT_AUTHOR_USERNAME}"
           BRANCH_URL="${SERVER_URL}/${REPO}/tree/${REF_NAME}"
 
+          read -r -a PARENT_SHAS <<< "$(git rev-list --parents -n 1 "$CURRENT_SHA")"
+          IS_MERGE=0
+          FIRST_PARENT=""
+          SECOND_PARENT=""
+          if [ "${#PARENT_SHAS[@]}" -ge 3 ]; then
+            IS_MERGE=1
+            FIRST_PARENT="${PARENT_SHAS[1]}"
+            SECOND_PARENT="${PARENT_SHAS[2]}"
+          fi
+
           DIFF_BASE="$BEFORE_SHA"
           if [ -z "$DIFF_BASE" ] || [ "$DIFF_BASE" = "0000000000000000000000000000000000000000" ]; then
-            DIFF_BASE=$(git rev-parse "${CURRENT_SHA}^" 2>/dev/null || echo "$CURRENT_SHA")
+            if [ -n "$FIRST_PARENT" ]; then
+              DIFF_BASE="$FIRST_PARENT"
+            else
+              DIFF_BASE=$(git rev-parse "${CURRENT_SHA}^" 2>/dev/null || echo "$CURRENT_SHA")
+            fi
           fi
 
           LINES_ADDED=$(git diff --numstat "$DIFF_BASE" "$CURRENT_SHA" | awk '{added+=$1} END {print added+0}')
@@ -185,6 +200,95 @@ jobs:
 
           if [ ${#COMMIT_MESSAGE} -gt 500 ]; then
             COMMIT_MESSAGE="${COMMIT_MESSAGE:0:497}..."
+          fi
+
+          if [ "$IS_MERGE" -eq 1 ]; then
+            git fetch --no-tags --prune origin "+refs/heads/*:refs/remotes/origin/*" >/dev/null 2>&1 || true
+
+            SOURCE_BRANCH=""
+            if [[ "$COMMIT_SUBJECT" =~ ^Merge[[:space:]]+(remote-tracking[[:space:]]+)?branch[[:space:]]+\x27([^\x27]+)\x27 ]]; then
+              SOURCE_BRANCH="${BASH_REMATCH[2]}"
+              SOURCE_BRANCH="${SOURCE_BRANCH#origin/}"
+            elif [[ "$COMMIT_SUBJECT" =~ ^Merge[[:space:]]+pull[[:space:]]+request[[:space:]]+#[0-9]+[[:space:]]+from[[:space:]]+[^/]+/(.+)$ ]]; then
+              SOURCE_BRANCH="${BASH_REMATCH[1]}"
+            elif [[ "$COMMIT_SUBJECT" =~ ^Merge[[:space:]]+tag[[:space:]]+\x27([^\x27]+)\x27 ]]; then
+              SOURCE_BRANCH="${BASH_REMATCH[1]}"
+            fi
+
+            if [ -z "$SOURCE_BRANCH" ]; then
+              while IFS= read -r remote_ref; do
+                candidate="${remote_ref#refs/remotes/origin/}"
+                if [ "$candidate" = "HEAD" ] || [ "$candidate" = "$REF_NAME" ]; then
+                  continue
+                fi
+                SOURCE_BRANCH="$candidate"
+                break
+              done < <(git for-each-ref --points-at "$SECOND_PARENT" --format='%(refname)' refs/remotes/origin/)
+            fi
+
+            SECOND_SHORT_SHA=$(git rev-parse --short "$SECOND_PARENT")
+            SECOND_COMMIT_URL="${SERVER_URL}/${REPO}/commit/${SECOND_PARENT}"
+            if [ -n "$SOURCE_BRANCH" ]; then
+              if git rev-parse --verify "refs/remotes/origin/${SOURCE_BRANCH}" >/dev/null 2>&1; then
+                SOURCE_BRANCH_URL="${SERVER_URL}/${REPO}/tree/${SOURCE_BRANCH}"
+                SOURCE_VALUE="[${SOURCE_BRANCH}](${SOURCE_BRANCH_URL}) ([\`${SECOND_SHORT_SHA}\`](${SECOND_COMMIT_URL}))"
+              else
+                SOURCE_VALUE="\`${SOURCE_BRANCH}\` ([\`${SECOND_SHORT_SHA}\`](${SECOND_COMMIT_URL}))"
+              fi
+            else
+              SOURCE_VALUE="[\`${SECOND_SHORT_SHA}\`](${SECOND_COMMIT_URL})"
+            fi
+
+            COMMITS_MERGED=$(git rev-list --count "${FIRST_PARENT}..${SECOND_PARENT}" 2>/dev/null || echo "1")
+            TARGET_VALUE="[${REF_NAME}](${BRANCH_URL}) ([\`${COMMIT_SHORT_SHA}\`](${COMMIT_URL}))"
+
+            PAYLOAD=$(jq -n \
+              --arg repo "$REPO" \
+              --arg url "$COMMIT_URL" \
+              --arg message "$COMMIT_MESSAGE" \
+              --arg author "$COMMIT_AUTHOR" \
+              --arg author_url "$AUTHOR_URL" \
+              --arg source "$SOURCE_VALUE" \
+              --arg target "$TARGET_VALUE" \
+              --arg commits_merged "$COMMITS_MERGED" \
+              --arg files "$FILES_CHANGED" \
+              --arg added "$LINES_ADDED" \
+              --arg removed "$LINES_REMOVED" \
+              --arg file_list "$FILE_LIST" \
+              --argjson color 10181046 \
+              --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
+              '{
+                embeds: [{
+                  title: ("Branch merged in " + $repo),
+                  url: $url,
+                  description: $message,
+                  color: $color,
+                  fields: [
+                    { name: "Author", value: ("[" + $author + "](" + $author_url + ")"), inline: true },
+                    { name: "Source", value: $source, inline: true },
+                    { name: "Target", value: $target, inline: true },
+                    { name: "Commits Merged", value: ($commits_merged + " commit(s)"), inline: true },
+                    { name: "Files Changed", value: ($files + " file(s)"), inline: true },
+                    { name: "Lines Added", value: ("```diff\n+" + $added + "\n```"), inline: true },
+                    { name: "Lines Removed", value: ("```diff\n-" + $removed + "\n```"), inline: true },
+                    { name: "Changed Files", value: (if ($file_list | length) > 1024 then ($file_list[0:1000] + "\n... (truncated)") else $file_list end), inline: false }
+                  ],
+                  timestamp: $timestamp,
+                  footer: {
+                    text: "GitHub Actions",
+                    icon_url: "https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png"
+                  }
+                }]
+              }')
+
+            curl -sS -X POST \
+              -H "Authorization: Bot ${DISCORD_BOT_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -H "User-Agent: EDPE-Repo-Activity/1.0" \
+              -d "$PAYLOAD" \
+              "https://discord.com/api/v10/channels/${DISCORD_CHANNEL_ID}/messages" \
+              --fail-with-body > /dev/null || echo "Warning: Failed to send Discord merge notification"
+            exit 0
           fi
 
           PAYLOAD=$(jq -n \
