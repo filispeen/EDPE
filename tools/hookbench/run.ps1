@@ -241,13 +241,13 @@ New-Item -ItemType Directory -Force $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
 if ($Replay) { $Replay = (Resolve-Path $Replay).Path }
 $results = Join-Path $OutDir 'results.jsonl'
-# Run-scoped capture root: the $OutDir stamp leaf names the subdir, so each run owns its
-# own out\runs\<stamp> tree. A shared out\runs let stale capture-status jsons from prior
-# runs prop up the -SelfTest -Bridge gate when this run's captures skipped (the validator
-# cannot tell old from new) - the stale-evidence twin of B3. Prune this run's subdir on a
-# same-stamp rerun (-OutDir resumed) so it starts from zero captures, not mixed.
-$work = Join-Path $PSScriptRoot ("out\runs\" + (Split-Path $OutDir -Leaf))
-if (Test-Path $work) { Get-ChildItem $work -Directory | ForEach-Object { Remove-Item -Recurse -Force $_.FullName } }
+# Run-scoped capture root: staged dirs live under $OutDir (out\<stamp>\runs\), so each run
+# owns one tree, prunable with its OutDir. A shared out\runs let stale capture-status jsons
+# from prior runs prop up the -SelfTest -Bridge gate when this run's captures skipped (the
+# validator cannot tell old from new) - the stale-evidence twin of B3. A caller-supplied
+# -OutDir (bisect-step.ps1, test_gates.ps1) nests its runs inside its own dir too: no
+# unbounded out\runs\<caller-leaf> accumulation. Pruned after all prechecks, below.
+$work = Join-Path $OutDir 'runs'
 # FFX is only consumed when tier-2/FG is active (New-RunDir's copy condition and the FG
 # preflight). Discovering it on a tier-1 run would cost time and, when absent, throw before
 # any launch - a tier-1 sweep must work without FidelityFX on the machine.
@@ -491,6 +491,10 @@ foreach ($c in $configs) {
     }
     $mb = if ($c.PSObject.Properties['Mb']) { $c.Mb } else { 'auto' }
     $ds = if ($c.PSObject.Properties['Ds']) { $c.Ds } else { 1 }
+    # Prune this run's own staged dirs NOW - after every precheck above, before the first
+    # New-RunDir. A run that dies at a gate must leave the prior same-stamp run's evidence
+    # intact (a resumed -OutDir still starts from zero captures, just never before a gate).
+    if (Test-Path $work) { Get-ChildItem $work -Directory | ForEach-Object { Remove-Item -Recurse -Force $_.FullName } }
     $c | Add-Member Dir (New-RunDir $c.Name $c.Build $c.Draw $c.Unmap $mb $ds) -Force
 }
 
@@ -747,15 +751,15 @@ if ($Capture) {
                         # Console AND run log: the operator watching stdout and the artifact reader
                         # both need the DRED path (log-only made stdout blind - pattern C's twin).
                         # One message, two destinations: drifted copies would disagree silently.
-                        # Encoding: seed UTF-8+BOM once per launch, append UTF-8 no-BOM. Add-Content
-                        # writes ANSI while Tee writes UTF-16LE - mixing them corrupts the file. The
-                        # launch Tee below MUST carry -Append: its default mode truncates and erases
-                        # this line (round-4's fix, defeated by Tee until named here).
-                        if (-not (Test-Path $runLog)) { [IO.File]::WriteAllText($runLog, '', (New-Object System.Text.UTF8Encoding $true)) }
+                        # Encoding: Tee writes UTF-16LE and PS 5.1 Tee-Object has no -Encoding, so
+                        # the bridge line appends as UTF-16LE too - one encoding for the whole log
+                        # (Add-Content's ANSI next to Tee's UTF-16LE was the mixed-encoding garbage).
+                        # Tee's own BOM lands when it creates the file. The launch Tee below MUST
+                        # carry -Append: its default mode truncates and erases this line.
                         $dp = Get-DredPath $c.Dir
                         $msg = if ($dp -eq 'factory') { "bridge DRED path: factory (run $label)" } else { "bridge DRED path: system (run $label - no agility D3D12Core.dll staged)" }
                         Write-Host $msg
-                        [IO.File]::AppendAllText($runLog, $msg + "`n", (New-Object System.Text.UTF8Encoding $false))
+                        [IO.File]::AppendAllText($runLog, $msg + "`n", [Text.Encoding]::Unicode)
                     }
                     # hookbench prints 'feature level 0xb000' on stderr as normal startup info. Under
                     # $ErrorActionPreference='Stop' with stderr redirected, PowerShell turns the FIRST
@@ -797,9 +801,9 @@ if ($SelfTest) {
         # probe's verdict. dredInjected=0 cannot happen at launch (exit 8), so a sweep-mode
         # record is checked against results.jsonl the same way.
         if ($Capture) {
-            # Capture artifacts live under $work (out\runs\<config>\capture-r<r>-j<j>\), NOT
-            # under $OutDir (out\<stamp>\): searching the stamp dir finds nothing and the
-            # Count -eq 0 gate fails every run. Search the real capture root.
+            # Capture artifacts live under $work ($OutDir\runs\<config>\capture-r<r>-j<j>\), NOT
+            # at the top level of $OutDir: searching only the stamp dir's top level finds
+            # nothing and the Count -eq 0 gate fails every run. $work is the capture root.
             $stStatus = @(Get-ChildItem -Path $work -Recurse -Filter 'capture-status-*.json' -ErrorAction SilentlyContinue)
             if ($stStatus.Count -eq 0) { Write-Host "SELFTEST FAIL: -Bridge but no capture-status json under $work" -ForegroundColor Red; exit 1 }
             $parsed = @()
