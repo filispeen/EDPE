@@ -416,7 +416,7 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
         if ($Rounds -gt 0) { $debugIni += "Rounds=$Rounds" }
         if ($Capture) {
             $debugIni += "AutoCapture=1"
-            $debugIni += "CaptureProvider=$(if ($CaptureProvider -eq 'FSR31') { 31 } else { 4 })"
+            $debugIni += "CaptureProvider=$(if ($CaptureProvider -eq 'FSR31') { 256 } else { 257 })"  # EDPE_DEBUG_PROVIDER_FSR31=0x100 FSR4=0x101
         }
         if ($CaptureSequence) { $debugIni += "CaptureSequence=$CaptureSequence" }
         if ($PresentMonPath) { $debugIni += "PresentMonPath=$PresentMonPath" }

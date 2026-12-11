@@ -145,6 +145,8 @@ struct ProviderEntry {
     int id;
     const wchar_t* label;
 };
+// Backend enum values only; the AMD FSR split (FSR 3.1/4) is selected through selectProvider
+// with the disjoint 0x100-range ids, never as a backend enum value here.
 const ProviderEntry kHostProviders[] = {
     { 1, L"NVIDIA DLSS" },   // UpscalerBackend::NvidiaDlss
     { 2, L"AMD FSR" },       // UpscalerBackend::AmdFsr (FSR 3.1/4 split is the AMD provider's own choice)

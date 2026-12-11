@@ -25,13 +25,17 @@
 extern "C" {
 #endif
 
-// Option ids. FSR31 and FSR4 go through selectProvider; the others through selectBackend (their value is the EDPE
-// UpscalerBackend enum: 0 None/bypass, 1 NVIDIA DLSS, 3 Taa; the AMD FSR backend is 2).
+// Option ids. Backends use their EDPE UpscalerBackend enum value (0 None/bypass, 1 NVIDIA
+// DLSS, 2 AMD FSR, 3 Taa, 4 BasicTaa) and go through selectBackend. The AMD FSR split
+// (FSR 3.1.2 / FSR 4.1.2) goes through selectProvider with ids in a disjoint high range
+// (>= 0x100) so they can never collide with a backend enum value, present or future.
 #define EDPE_DEBUG_PROVIDER_BYPASS 0
 #define EDPE_DEBUG_PROVIDER_DLSS 1
+#define EDPE_DEBUG_PROVIDER_FSRCORE 2
 #define EDPE_DEBUG_PROVIDER_TAA 3
-#define EDPE_DEBUG_PROVIDER_FSR31 31
-#define EDPE_DEBUG_PROVIDER_FSR4 4
+#define EDPE_DEBUG_PROVIDER_BASICTAA 4
+#define EDPE_DEBUG_PROVIDER_FSR31 0x100
+#define EDPE_DEBUG_PROVIDER_FSR4 0x101
 
 // EDPE self-test report block label width: the writer pads the label column to 38 chars
 // (test_module.cpp, "%-38s"), plus up to 5 for the "R1 "/"R2 " round prefixes. name holds a
@@ -66,7 +70,7 @@ struct EdpeDebugHost {
     void* (*currentImguiContext)(void);
 
     // Provider control. All run on the present thread, inside the host's frame hook.
-    int (*selectProvider)(int provider);  // EDPE_DEBUG_PROVIDER_*; selects the AMD FSR backend. 1 = applied.
+    int (*selectProvider)(int provider);  // EDPE_DEBUG_PROVIDER_FSR31/FSR4 only (0x100 range); selects the AMD FSR backend. 1 = applied.
     int (*selectBackend)(int backend);    // 0 bypass, 1 DLSS, 2 AMD FSR (keeps its provider), 3 TAA. 1 = applied.
     int (*selectMode)(int mode);          // 1 Native AA ... 5 Ultra Performance. The scene resolution is fixed at game start.
     void (*getState)(int* backend, int* mode, int* fsr4Wanted);

@@ -6,7 +6,7 @@
 // Note: self-test measures upscalers only; frame generation is measured by this capture section (Fix F).
 //
 // edpe_debug.ini keys ([Debug]):
-//   CaptureProvider=4           4 = AMD FSR 4.1.2, 31 = AMD FSR 3.1.2
+//   CaptureProvider=0x101     0x101 = AMD FSR 4.1.2, 0x100 = AMD FSR 3.1.2
 //   CaptureSequence=off:15:m1,off:20:m0,off:20:m1,on:15:m0,off:20:m0,off:20:m1
 //                               phases as state:seconds[:menu]; m1 = F5 menu open, m0 = closed (the module posts F5 to the
 //                               game window to change it), no suffix = leave the menu alone
@@ -35,7 +35,7 @@ struct Capture {
     double phaseStartMs = 0;
     double markerMs = 0;
     double finishDeadlineMs = 0;
-    int provider = EDPE_DEBUG_PROVIDER_FSR4;
+    int provider = EDPE_DEBUG_PROVIDER_FSR4;  // or EDPE_DEBUG_PROVIDER_FSR31
     std::wstring dir;
     std::ofstream events;
     std::ofstream summary;

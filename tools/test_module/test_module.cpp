@@ -168,26 +168,32 @@ const char* modeName(int mode) {
     }
 }
 
-// Test ids: EDPE_DEBUG_PROVIDER_* (0 bypass, 1 DLSS, 3 TAA, 31 FSR 3.1.2, 4 FSR 4.1.2).
+// Test ids: EDPE_DEBUG_PROVIDER_* (0 bypass, 1 DLSS, 3 TAA, 4 Basic TAA; the AMD FSR split
+// uses the disjoint high-range ids 0x100 FSR 3.1.2 / 0x101 FSR 4.1.2). Every phase carries its
+// own label from providerInfo(); these helpers only route selection and the expected backend.
 const char* optionName(int id) {
     switch (id) {
     case EDPE_DEBUG_PROVIDER_BYPASS: return "Bypass (no reconstruction)";
     case EDPE_DEBUG_PROVIDER_DLSS: return "NVIDIA DLSS";
     case EDPE_DEBUG_PROVIDER_TAA: return "Native TAA";
+    case EDPE_DEBUG_PROVIDER_BASICTAA: return "Basic TAA";
     case EDPE_DEBUG_PROVIDER_FSR31: return "AMD FSR 3.1.2";
     case EDPE_DEBUG_PROVIDER_FSR4: return "AMD FSR 4.1.2";
     default: return "?";
     }
 }
 
-// Backend enum value (EDPE UpscalerBackend) the option should leave active.
+// Backend enum value (EDPE UpscalerBackend) the option should leave active. Ids below 0x100 ARE
+// backend enum values; the AMD split (FSR31/FSR4) runs under the AMD FSR backend (2).
 int expectedBackend(int id) {
     switch (id) {
+    case EDPE_DEBUG_PROVIDER_BYPASS: return 0;
     case EDPE_DEBUG_PROVIDER_DLSS: return 1;
     case EDPE_DEBUG_PROVIDER_TAA: return 3;
+    case EDPE_DEBUG_PROVIDER_BASICTAA: return 4;
     case EDPE_DEBUG_PROVIDER_FSR31:
     case EDPE_DEBUG_PROVIDER_FSR4: return 2;
-    default: return 0;
+    default: return id < 0x100 ? id : 0;  // a backend added upstream: its id is the enum value
     }
 }
 
@@ -285,7 +291,7 @@ void startRun(bool autoRun) {
     // (FSR 3.1.2 / FSR 4.1.2 via selectProvider); every other backend selects by id.
     struct Option {
         int id;            // EDPE_DEBUG_PROVIDER_* used by selectOption/expectedBackend
-        std::string name;  // report label
+        std::string name;  // display label from providerInfo() (or the FSR split label)
         bool available = false;
         std::string reason;  // why unavailable (empty when available)
     };
@@ -346,14 +352,19 @@ void startRun(bool autoRun) {
     }
 
     for (int r = 0; r < g_cfg.rounds; ++r) {
-        std::vector<int> order = available;
+        std::vector<const Option*> order;
+        for (const auto& o : options) {
+            if (o.id == EDPE_DEBUG_PROVIDER_TAA && !g_cfg.includeTaa) continue;
+            if (!o.available) continue;
+            order.push_back(&o);
+        }
         if (r % 2 == 1) std::reverse(order.begin(), order.end());
-        for (int id : order) {
+        for (const Option* o : order) {
             Phase p;
             char n[96];
-            std::snprintf(n, sizeof(n), "R%d %s", r + 1, optionName(id));
+            std::snprintf(n, sizeof(n), "R%d %s", r + 1, o->name.c_str());
             p.name = n;
-            p.id = id;
+            p.id = o->id;
             p.round = r;
             g_run.phases.push_back(p);
         }
@@ -406,6 +417,7 @@ void beginPhase() {
 
 struct Summary {
     int id = 0;
+    std::string label;  // phase display label (from providerInfo), for report rows
     int blocks = 0;
     double meanMedian = 0, minMedian = 0, maxMedian = 0, meanGpu = 0, meanP99 = 0;
 };
@@ -418,6 +430,15 @@ std::vector<Summary> summarize() {
         if (it == out.end()) {
             Summary s;
             s.id = p.id;
+            // strip the "R<n> " round prefix: 4 chars ("R1 ") or 5 ("R10 "+); only 'R' + digits + ' '
+            const std::string& nm = p.name;
+            size_t k = 0;
+            if (!nm.empty() && (nm[0] == 'R')) {
+                size_t j = 1;
+                while (j < nm.size() && nm[j] >= '0' && nm[j] <= '9') ++j;
+                if (j > 1 && j < nm.size() && nm[j] == ' ') k = j + 1;
+            }
+            s.label = nm.substr(k);
             s.minMedian = p.medianMs;
             s.maxMedian = p.medianMs;
             out.push_back(s);
@@ -469,7 +490,7 @@ void writeReport() {
         for (const auto& s : summary) {
             char line[200];
             std::snprintf(line, sizeof(line), "  %-28s mean %.2f ms  spread %.2f ms  p99 %.2f ms  gpu %.2f ms  (%d blocks)",
-                          optionName(s.id), s.meanMedian, s.maxMedian - s.minMedian, s.meanP99, s.meanGpu, s.blocks);
+                          s.label.c_str(), s.meanMedian, s.maxMedian - s.minMedian, s.meanP99, s.meanGpu, s.blocks);
             t << line << "\n";
         }
         t << "\nBlocks\n";
@@ -504,7 +525,7 @@ void writeReport() {
             std::snprintf(b, sizeof(b),
                           "    {\"option\": \"%s\", \"blocks\": %d, \"meanMedianMs\": %.3f, \"minMedianMs\": %.3f, "
                           "\"maxMedianMs\": %.3f, \"meanP99Ms\": %.3f, \"meanGpuMs\": %.3f}%s\n",
-                          jsonEscape(optionName(s.id)).c_str(), s.blocks, s.meanMedian, s.minMedian, s.maxMedian, s.meanP99, s.meanGpu,
+                          jsonEscape(s.label).c_str(), s.blocks, s.meanMedian, s.minMedian, s.maxMedian, s.meanP99, s.meanGpu,
                           i + 1 < summary.size() ? "," : "");
             j << b;
         }
@@ -547,6 +568,9 @@ void finishSteady(Phase& p) {
         if (p.gpuMedianMs <= 0.0f) fails += "no GPU time reported; ";
     } else if (p.id == EDPE_DEBUG_PROVIDER_FSR31) {
         if (g_host->isFsr4Running() || label.rfind("FSR 3.1", 0) != 0) fails += "FSR 3.1.2 not active at end of block (" + label + "); ";
+    } else if (!g_run.stress && p.kind == Kind::Steady) {
+        // Non-FSR backend: the host's provider label describes the AMD backend only, so for
+        // every other option the pass detail names the option label from providerInfo().
     }
     const double stallLimit = std::max(100.0, 8.0 * p.medianMs);
     if (p.maxMs > stallLimit) {
@@ -555,7 +579,9 @@ void finishSteady(Phase& p) {
         fails += b;
     }
     p.outcome = fails.empty() ? Outcome::Pass : Outcome::Fail;
-    p.detail = fails.empty() ? "active: " + (p.id == EDPE_DEBUG_PROVIDER_FSR31 || p.id == EDPE_DEBUG_PROVIDER_FSR4 ? label : std::string(optionName(p.id))) : fails;
+    // Pass detail: the host's live provider label for the AMD split (it names the running
+    // version); every other option reports its own label from providerInfo(), never a lookup.
+    p.detail = fails.empty() ? "active: " + (p.id == EDPE_DEBUG_PROVIDER_FSR31 || p.id == EDPE_DEBUG_PROVIDER_FSR4 ? label : p.name) : fails;
 }
 
 void finishStress(Phase& p) {
