@@ -137,7 +137,7 @@ The table lists, per phase: FG state, present modes, fps, frame time p99 and max
 
 ## DRED
 
-The module forces D3D12 Device Removed Extended Data on for the devices EDPE creates for the bridge and frame generation, and polls them once per frame. After a device removal, the breadcrumbs and page fault data are written to `edpe.log` lines that start with `EDPE DRED`.
+EDPE turns D3D12 Device Removed Extended Data on for the devices it creates for the bridge and frame generation when `[Test] Dred=1` in `edpe.ini` (default `0`; the flag is read once per process, see the DRED toggle in `tools/test_module/README.md`). When off, no DRED API is touched. After a device removal, the breadcrumbs and page fault data are written to `edpe.log` lines that start with `EDPE DRED`.
 
 ## Developer builds only: safety rules
 
