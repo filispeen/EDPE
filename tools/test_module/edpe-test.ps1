@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 Build, deploy and collect results for the EDPE in-game developer test module.
 Refs that carry tools/test_module/ build tracked: one cmake -DEDPE_BUILD_TEST_MODULE=ON, no injection.
@@ -623,7 +623,7 @@ function Show-Status([string]$repo, [string]$game) {
         if ($report) {
             $ageMin = [math]::Round(((Get-Date) - $report.LastWriteTime).TotalMinutes, 1)
             "Last report : $($report.Name) ($ageMin min ago)"
-            if ($running -and $ageMin -gt 10) { 'Handshake   : STALE - game running but no report this session; module not initialized (check edpe.log for "debug: host table registered")' }
+            if ($running -and $ageMin -gt 10) { 'Handshake   : STALE - game running but no report this session; module not initialized (check edpe.log for "EDPE debug: edpe_debug.dll loaded (developer test build)")' }
             elseif ($running) { 'Handshake   : live (module reported this session)' }
         } else {
             "Last report : none$(if ($running) { ' - game running with no report; module not initialized (check edpe.log)' })"
