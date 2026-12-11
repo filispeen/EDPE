@@ -614,7 +614,13 @@ void finishSteady(Phase& p) {
         if (!g_host->isFsr4Running() || label.rfind("FSR 4", 0) != 0) fails += "FSR 4 not active at end of block (" + label + "); ";
         if (p.gpuMedianMs <= 0.0f) fails += "no GPU time reported; ";
     } else if (p.id == EDPE_DEBUG_PROVIDER_FSR31) {
-        if (g_host->isFsr4Running() || label.rfind("FSR 3.1", 0) != 0) fails += "FSR 3.1.2 not active at end of block (" + label + "); ";
+        // FSR 4 must not be running. The label check is for FSR4 trees only: a pre-FSR4 host
+        // answers describeProvider() with the constant "FSR3.1.2" (debug_hook.cpp hostDescribeProvider
+        // #else branch) and reports the fixed reason "FSR4 not built into this EDPE", so there the
+        // backend readback above is the whole proof and the label never matches "FSR 3.1".
+        const wchar_t* why = g_host->fsr4UnavailableReason ? g_host->fsr4UnavailableReason() : L"";
+        const bool preFsr4Host = !g_host->isFsr4Available() && wcscmp(why, L"FSR4 not built into this EDPE") == 0;
+        if (g_host->isFsr4Running() || (!preFsr4Host && label.rfind("FSR 3.1", 0) != 0)) fails += "FSR 3.1.2 not active at end of block (" + label + "); ";
     } else if (!g_run.stress && p.kind == Kind::Steady) {
         // Non-FSR backend: the host's provider label describes the AMD backend only, so for
         // every other option the pass detail names the option label from providerInfo().
