@@ -546,6 +546,15 @@ function Invoke-Collect([string]$game) {
         foreach ($cap in Get-ChildItem $dest -Filter 'edpe-capture-*' -Directory) {
             "--- present-mode timeline: $($cap.Name)"
             $tl = & python -I $timeline $cap.FullName 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                # A failed timeline must not masquerade as a table: record the failure, keep the
+                # output for debugging, but label it so environment.txt is honest about its source.
+                "timeline failed (exit $LASTEXITCODE): $($cap.Name)" | Write-Host
+                Add-Content $envFile ''
+                Add-Content $envFile "present-mode timeline: $($cap.Name) FAILED (exit $LASTEXITCODE)"
+                $tl | ForEach-Object { Add-Content $envFile "  $_" }
+                continue
+            }
             $tl | Write-Host
             $envFile = Join-Path $dest 'environment.txt'
             Add-Content $envFile ''
