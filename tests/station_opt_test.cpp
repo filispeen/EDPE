@@ -925,9 +925,11 @@ void testD3D11WriteMaskAndSunShadowWarp() {
         if (activeDs) {
             D3D11_DEPTH_STENCIL_DESC d{};
             activeDs->GetDesc(&d);
+            // D3D11 canonicalizes DepthWriteMask/StencilWriteMask to defaults when
+            // DepthEnable/StencilEnable are FALSE; both flags FALSE guarantees zero writes.
+            CHECK(activeDs.Get() != customDs.Get());
             CHECK(d.DepthEnable == FALSE);
-            CHECK(d.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO);
-            CHECK(d.StencilWriteMask == 0);
+            CHECK(d.StencilEnable == FALSE);
         }
     }
 
