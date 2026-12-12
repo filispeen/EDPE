@@ -68,7 +68,7 @@ void syncConfigOnce() {
         LoadSystemDll(L"d3d11.dll");
         if (edpe::isRunningInEliteProcess()) {
             edpe::installInputHooks();
-            edpe::station_opt::initialize(true, true);
+            edpe::station_opt::initialize(cfg.optimizedStationsEnabled, cfg.optimizedStationSunShadowsEnabled);
         }
         edpe::installD3D11Hooks();
         if (cfg.syncEliteGraphicsConfig()) {

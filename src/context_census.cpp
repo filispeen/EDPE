@@ -16592,6 +16592,8 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         dancer.setUseGameSpin(cfg.loadingScreenDancerSpin);
         dancer.setReplaceAllHolograms(cfg.loadingScreenDancerAllHolograms);
         dancer.setAnimSpeed(cfg.loadingScreenDancerSpeed);
+        edpe::station_opt::setEnabled(cfg.optimizedStationsEnabled);
+        edpe::station_opt::setSunShadowsEnabled(cfg.optimizedStationSunShadowsEnabled);
     }
     s_inside_main_scene.store(false, std::memory_order_release);
     if (!(flags & DXGI_PRESENT_TEST)) {

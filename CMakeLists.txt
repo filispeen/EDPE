@@ -201,6 +201,8 @@ add_library(EDPE_CORE STATIC
     src/sampler_bias_manager.cpp
     src/shader_cache.cpp
     src/sharpen_pass.cpp
+    src/station_opt.cpp
+    src/station_opt_hooks.cpp
     src/system_info.cpp
     src/taa_pass.cpp
     src/ui_composite_pass.cpp
@@ -457,6 +459,9 @@ target_compile_features(station_motion_test PRIVATE cxx_std_20)
 target_compile_definitions(station_motion_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(station_motion_test PRIVATE src)
 add_test(NAME station_motion COMMAND station_motion_test)
+add_executable(station_opt_test tests/station_opt_test.cpp)
+target_link_libraries(station_opt_test PRIVATE EDPE_CORE d3d11)
+add_test(NAME station_opt COMMAND station_opt_test)
 add_executable(capture_format_test tests/capture_format.cpp)
 target_compile_features(capture_format_test PRIVATE cxx_std_20)
 target_include_directories(capture_format_test PRIVATE src)

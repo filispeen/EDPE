@@ -1,6 +1,8 @@
 #include "station_opt.h"
 #ifdef _WIN32
+#include "config.h"
 #include "station_opt_draw_mask.h"
+#include <filesystem>
 #endif
 #include "station_opt_core.h"
 #include "station_opt_gather.h"
@@ -996,6 +998,42 @@ void testD3D11WriteMaskAndSunShadowWarp() {
     ctx->ClearDepthStencilView(shadowDsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, 0);
     CHECK(!tracker.shouldSkipShadowDraw(ctx.Get(), false));
     CHECK(readTexel0() == 0u);
+
+    // 3. Config serialization / deserialization round-trip for [Optimizations]
+    {
+        namespace fs = std::filesystem;
+        const fs::path tmpIni = fs::temp_directory_path() / L"edpe_station_opt_cfg_test.ini";
+        std::error_code ec;
+        fs::remove(tmpIni, ec);
+
+        // Defaults on missing file
+        edpe::Config cfgDef{};
+        cfgDef.loadFrom(tmpIni.wstring());
+        CHECK(cfgDef.optimizedStationsEnabled == true);
+        CHECK(cfgDef.optimizedStationSunShadowsEnabled == true);
+
+        // Save explicit 0 / 0 and reload
+        cfgDef.optimizedStationsEnabled = false;
+        cfgDef.optimizedStationSunShadowsEnabled = false;
+        CHECK(cfgDef.saveTo(tmpIni.wstring()));
+
+        edpe::Config cfgReload{};
+        cfgReload.loadFrom(tmpIni.wstring());
+        CHECK(cfgReload.optimizedStationsEnabled == false);
+        CHECK(cfgReload.optimizedStationSunShadowsEnabled == false);
+
+        // Save 1 / 0 and reload
+        cfgReload.optimizedStationsEnabled = true;
+        cfgReload.optimizedStationSunShadowsEnabled = false;
+        CHECK(cfgReload.saveTo(tmpIni.wstring()));
+
+        edpe::Config cfgReload2{};
+        cfgReload2.loadFrom(tmpIni.wstring());
+        CHECK(cfgReload2.optimizedStationsEnabled == true);
+        CHECK(cfgReload2.optimizedStationSunShadowsEnabled == false);
+
+        fs::remove(tmpIni, ec);
+    }
 }
 #endif
 
