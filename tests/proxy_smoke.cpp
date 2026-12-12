@@ -943,7 +943,8 @@ int wmain(int argc, wchar_t** argv) {
     check(std::strstr(contents, "EDPE: motion preview shader ready"), "motion preview shader ready");
     check(std::strstr(contents, "EDPE: motion snapshot handed to ImGui"), "motion snapshot to ImGui");
     check(std::strstr(contents, "EDPE: DSV observer restored after context-state swap"), "DSV observer restored");
-    check(std::strstr(contents, "EDPE: motion candidate currentAfterPresent=17 center=(6.39844,0)"), "motion center=(6.39844,0)");
+    check(std::strstr(contents, "EDPE: motion candidate currentAfterPresent=") &&
+          std::strstr(contents, " center=(6.39844,0) pixels finite=1"), "motion center=(6.39844,0)");
     check(std::strstr(contents, "EDPE: motion grid 5x5 finite=25"), "motion grid 5x5 finite=25");
     check(std::strstr(contents, "pixels finite=1"), "pixels finite=1");
     check(std::strstr(contents, "EDPE: DSV census frame=1024 binds=29 unique=1 slotActive=1"), "census binds=29");

@@ -263,8 +263,8 @@ inline bool isSubpixelNdcOffset(const NdcOffset& offset,
     const float ax = std::fabs(offset.x);
     const float ay = std::fabs(offset.y);
     if (ax <= 1e-6f && ay <= 1e-6f) return false;
-    const unsigned effW = (renderW >= 320u) ? renderW : 320u;
-    const unsigned effH = (renderH >= 200u) ? renderH : 200u;
+    const unsigned effW = (renderW > 0u) ? renderW : 320u;
+    const unsigned effH = (renderH > 0u) ? renderH : 200u;
     const float maxNdcX = 1.5f / static_cast<float>(effW);
     const float maxNdcY = 1.5f / static_cast<float>(effH);
     return ax <= maxNdcX && ay <= maxNdcY;

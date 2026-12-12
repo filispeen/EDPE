@@ -1273,9 +1273,14 @@ int main() {
         if (edpe::isSubpixelNdcOffset({0.0f, 0.0f}, 2560u, 1080u)) return 198;
         if (edpe::isSubpixelNdcOffset({std::numeric_limits<float>::quiet_NaN(), 0.0f}, 2560u, 1080u)) return 199;
         if (edpe::isSubpixelNdcOffset({0.0f, std::numeric_limits<float>::infinity()}, 2560u, 1080u)) return 200;
+        // Small 64x64 render target (e.g. proxy_smoke) must still recognize its own Halton jitter.
+        for (std::uint64_t f = 0; f < 32; ++f) {
+            const auto j64 = edpe::projectionJitter(f, 64u, 64u, 32u);
+            if (!edpe::isSubpixelNdcOffset({j64.ndcX, j64.ndcY}, 64u, 64u)) return 201;
+        }
         // Fallback when render dims are not yet observed (0x0) still rejects ~24 px shifts.
-        if (edpe::isSubpixelNdcOffset({0.01875f, 0.0f}, 0u, 0u)) return 201;
-        if (!edpe::isSubpixelNdcOffset({0.0003f, -0.0005f}, 0u, 0u)) return 202;
+        if (edpe::isSubpixelNdcOffset({0.01875f, 0.0f}, 0u, 0u)) return 202;
+        if (!edpe::isSubpixelNdcOffset({0.0003f, -0.0005f}, 0u, 0u)) return 203;
     }
 
     return 0; // All temporal math tests passed
