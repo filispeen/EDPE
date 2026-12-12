@@ -13,6 +13,8 @@
 #include "context_state_shadow.h"
 #include "celestial_motion.h"
 #include "station_motion.h"
+#include "station_opt.h"
+#include "station_opt_draw_mask.h"
 #include "shader_probe.h"
 #include "temporal_math.h"
 #include "upscaler_backend.h"
@@ -73,6 +75,7 @@ constexpr size_t kOMSetRenderTargets = 33;
 constexpr size_t kOMSetRenderTargetsAndUnorderedAccessViews = 34;
 constexpr size_t kOMSetDepthStencilState = 36;
 constexpr size_t kUpdateSubresource = 48;
+constexpr size_t kClearDepthStencilView = 53;
 constexpr size_t kExecuteCommandList = 58;
 constexpr size_t kClearState = 110;
 constexpr size_t kFinishCommandList = 114;
@@ -97,6 +100,8 @@ using VSSetShaderFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Verte
     ID3D11ClassInstance* const*, UINT);
 using OMSetDepthStencilStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,
     ID3D11DepthStencilState*, UINT);
+using ClearDepthStencilViewFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,
+    ID3D11DepthStencilView*, UINT, FLOAT, UINT8);
 using ClearStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*);
 using SwapDeviceContextStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*,
     ID3DDeviceContextState*, ID3DDeviceContextState**);
@@ -124,6 +129,8 @@ void STDMETHODCALLTYPE observedVSSetShader(
     ID3D11ClassInstance* const* ppClassInstances, UINT NumClassInstances);
 void STDMETHODCALLTYPE observedOMSetDepthStencilState(
     ID3D11DeviceContext* context, ID3D11DepthStencilState* pDepthStencilState, UINT StencilRef);
+void STDMETHODCALLTYPE observedClearDepthStencilView(ID3D11DeviceContext* context,
+    ID3D11DepthStencilView* pDepthStencilView, UINT ClearFlags, FLOAT Depth, UINT8 Stencil);
 void STDMETHODCALLTYPE observedClearState(ID3D11DeviceContext* context);
 void STDMETHODCALLTYPE observedSwapDeviceContextState(
     ID3D11DeviceContext1* context, ID3DDeviceContextState* pState, ID3DDeviceContextState** ppPreviousState);
@@ -152,8 +159,12 @@ std::atomic<VSSetShaderFn> original_vs_set_shader{nullptr};
 std::atomic<VSSetShaderFn> s_primary_orig_vs_shader{nullptr};
 std::atomic<OMSetDepthStencilStateFn> original_om_set_ds{nullptr};
 std::atomic<OMSetDepthStencilStateFn> s_primary_orig_om_ds{nullptr};
+std::atomic<ClearDepthStencilViewFn> original_clear_dsv{nullptr};
+std::atomic<ClearDepthStencilViewFn> s_primary_orig_clear_dsv{nullptr};
 std::atomic<ClearStateFn> original_clear_state{nullptr};
 std::atomic<ClearStateFn> s_primary_orig_clear_state{nullptr};
+static edpe::station_opt::DrawWriteMaskCache s_station_opt_write_mask;
+static edpe::station_opt::SunShadowCascadeTracker s_station_opt_shadow_tracker;
 std::atomic<SwapDeviceContextStateFn> original_swap_ctx_state{nullptr};
 std::atomic<SwapDeviceContextStateFn> s_primary_orig_swap_ctx_state{nullptr};
 std::atomic<ExecuteCommandListFn> original_execute_command_list{nullptr};
@@ -223,6 +234,7 @@ struct HookedTableEntry {
     PSSetSamplersFn orig_ps_samplers = nullptr;
     VSSetShaderFn orig_vs_set_shader = nullptr;
     OMSetDepthStencilStateFn orig_om_set_ds = nullptr;
+    ClearDepthStencilViewFn orig_clear_dsv = nullptr;
     ClearStateFn orig_clear_state = nullptr;
     SwapDeviceContextStateFn orig_swap_ctx_state = nullptr;
     MapFn orig_map = nullptr;
@@ -7403,6 +7415,44 @@ static inline void observeLoadingHologramDraw(ID3D11DeviceContext* context,
     }
 }
 
+enum class StationOptDrawAction : uint8_t {
+    Pass = 0,
+    Skip = 1,
+    WriteMask = 2,
+};
+
+static inline StationOptDrawAction evaluateStationOptDrawGate(
+    ID3D11DeviceContext* context,
+    bool immediate,
+    bool captureScheduled,
+    std::uint64_t knownVsHash = 0,
+    std::uint64_t knownPsHash = 0) {
+    if (!immediate || !context) return StationOptDrawAction::Pass;
+    const bool skipShadow = edpe::station_opt::shouldSkipSunShadowCascade();
+    const bool skipSun = edpe::station_opt::shouldSkipSunDraw();
+    if (!skipShadow && !skipSun) return StationOptDrawAction::Pass;
+
+    if (skipShadow && s_station_opt_shadow_tracker.shouldSkipShadowDraw(context, true)) {
+        edpe::station_opt::noteSunShadowDrawSkipped();
+        return StationOptDrawAction::Skip;
+    }
+    if (skipSun) {
+        const std::uint64_t vsHash = knownVsHash ? knownVsHash : getFastBoundVsHash(context);
+        if (vsHash == edpe::station_opt::kSunLightVsHash) {
+            const std::uint64_t psHash = knownPsHash ? knownPsHash : getFastBoundPsHash(context);
+            if (psHash == edpe::station_opt::kSunLightPsHash) {
+                if (captureScheduled) {
+                    edpe::station_opt::noteSunDrawSkipped(true);
+                    return StationOptDrawAction::WriteMask;
+                }
+                edpe::station_opt::noteSunDrawSkipped(false);
+                return StationOptDrawAction::Skip;
+            }
+        }
+    }
+    return StationOptDrawAction::Pass;
+}
+
 void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT count,
     UINT start, INT base) {
     const auto forward = resolveOriginalDrawIndexed(context);
@@ -7415,15 +7465,25 @@ void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT co
     }
     if (!immediate || !isHudDrawInterceptWindowActive()) {
         if (forward) {
-            DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
-            forward(context, count, start, base);
+            const auto stAct = evaluateStationOptDrawGate(context, immediate, false);
+            if (stAct != StationOptDrawAction::Skip) {
+                edpe::station_opt::DrawWriteMaskGuard stMask(
+                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+                DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
+                forward(context, count, start, base);
+            }
         }
         return;
     }
     if (!shouldInspectHudOrTonemapDraw(count, 1)) {
         if (forward) {
-            DeferredCb0ViewportJitterScope cb0VpScope(context);
-            forward(context, count, start, base);
+            const auto stAct = evaluateStationOptDrawGate(context, immediate, false);
+            if (stAct != StationOptDrawAction::Skip) {
+                edpe::station_opt::DrawWriteMaskGuard stMask(
+                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+                DeferredCb0ViewportJitterScope cb0VpScope(context);
+                forward(context, count, start, base);
+            }
         }
         abandonAmortizedAndRearmHudProbe(context);
         return;
@@ -7453,8 +7513,16 @@ void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT co
             s_visor_hdr_dirtied_after_draw = true;
         }
         if (forward) {
-            DeferredCb0ViewportJitterScope cb0VpScope(context);
-            forward(context, count, start, base);
+            const bool stCapture = draw_probe_active.load(std::memory_order_relaxed) ||
+                (motion_color_bound && s_visor_diverted_frame == motion_color_frame) ||
+                (hudResult == HudDrawResult::HoloMotionMask);
+            const auto stAct = evaluateStationOptDrawGate(context, immediate, stCapture);
+            if (stAct != StationOptDrawAction::Skip) {
+                edpe::station_opt::DrawWriteMaskGuard stMask(
+                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+                DeferredCb0ViewportJitterScope cb0VpScope(context);
+                forward(context, count, start, base);
+            }
         }
         if (hudResult == HudDrawResult::HoloMotionMask) {
             recordHoloMotionMaskDraw(context, 'I', count, 1, start, base, 0);
@@ -7468,15 +7536,25 @@ void STDMETHODCALLTYPE observedDraw(ID3D11DeviceContext* context, UINT count, UI
     const bool immediate = isObservedImmediateContext(context);
     if (!immediate || !isHudDrawInterceptWindowActive()) {
         if (forward) {
-            DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
-            forward(context, count, start);
+            const auto stAct = evaluateStationOptDrawGate(context, immediate, false);
+            if (stAct != StationOptDrawAction::Skip) {
+                edpe::station_opt::DrawWriteMaskGuard stMask(
+                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+                DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
+                forward(context, count, start);
+            }
         }
         return;
     }
     if (!shouldInspectHudOrTonemapDraw(count, 1)) {
         if (forward) {
-            DeferredCb0ViewportJitterScope cb0VpScope(context);
-            forward(context, count, start);
+            const auto stAct = evaluateStationOptDrawGate(context, immediate, false);
+            if (stAct != StationOptDrawAction::Skip) {
+                edpe::station_opt::DrawWriteMaskGuard stMask(
+                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+                DeferredCb0ViewportJitterScope cb0VpScope(context);
+                forward(context, count, start);
+            }
         }
         abandonAmortizedAndRearmHudProbe(context);
         return;
@@ -7506,8 +7584,16 @@ void STDMETHODCALLTYPE observedDraw(ID3D11DeviceContext* context, UINT count, UI
             s_visor_hdr_dirtied_after_draw = true;
         }
         if (forward) {
-            DeferredCb0ViewportJitterScope cb0VpScope(context);
-            forward(context, count, start);
+            const bool stCapture = draw_probe_active.load(std::memory_order_relaxed) ||
+                (motion_color_bound && s_visor_diverted_frame == motion_color_frame) ||
+                (hudResult == HudDrawResult::HoloMotionMask);
+            const auto stAct = evaluateStationOptDrawGate(context, immediate, stCapture);
+            if (stAct != StationOptDrawAction::Skip) {
+                edpe::station_opt::DrawWriteMaskGuard stMask(
+                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+                DeferredCb0ViewportJitterScope cb0VpScope(context);
+                forward(context, count, start);
+            }
         }
         if (hudResult == HudDrawResult::HoloMotionMask) {
             recordHoloMotionMaskDraw(context, 'D', count, 1, start, 0, 0);
@@ -7640,15 +7726,25 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
     }
     if (!immediate || !isHudDrawInterceptWindowActive()) {
         if (forward) {
-            DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
-            forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
+            const auto stAct = evaluateStationOptDrawGate(context, immediate, false);
+            if (stAct != StationOptDrawAction::Skip) {
+                edpe::station_opt::DrawWriteMaskGuard stMask(
+                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+                DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
+                forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
+            }
         }
         return;
     }
     if (!shouldInspectHudOrTonemapDraw(index_count, instance_count)) {
         if (forward) {
-            DeferredCb0ViewportJitterScope cb0VpScope(context);
-            forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
+            const auto stAct = evaluateStationOptDrawGate(context, immediate, false);
+            if (stAct != StationOptDrawAction::Skip) {
+                edpe::station_opt::DrawWriteMaskGuard stMask(
+                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+                DeferredCb0ViewportJitterScope cb0VpScope(context);
+                forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
+            }
         }
         abandonAmortizedAndRearmHudProbe(context);
         return;
@@ -7680,8 +7776,16 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
             s_visor_hdr_dirtied_after_draw = true;
         }
         if (forward) {
-            DeferredCb0ViewportJitterScope cb0VpScope(context);
-            forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
+            const bool stCapture = draw_probe_active.load(std::memory_order_relaxed) ||
+                (motion_color_bound && s_visor_diverted_frame == motion_color_frame) ||
+                (hudResult == HudDrawResult::HoloMotionMask);
+            const auto stAct = evaluateStationOptDrawGate(context, immediate, stCapture);
+            if (stAct != StationOptDrawAction::Skip) {
+                edpe::station_opt::DrawWriteMaskGuard stMask(
+                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+                DeferredCb0ViewportJitterScope cb0VpScope(context);
+                forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
+            }
         }
         if (hudResult == HudDrawResult::HoloMotionMask) {
             recordHoloMotionMaskDraw(context, 'X', index_count, instance_count, start_index, base_vertex, start_instance);
@@ -7808,15 +7912,25 @@ void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
     }
     if (!immediate || !isHudDrawInterceptWindowActive()) {
         if (forward) {
-            DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
-            forward(context, vertex_count, instance_count, start_vertex, start_instance);
+            const auto stAct = evaluateStationOptDrawGate(context, immediate, false);
+            if (stAct != StationOptDrawAction::Skip) {
+                edpe::station_opt::DrawWriteMaskGuard stMask(
+                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+                DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
+                forward(context, vertex_count, instance_count, start_vertex, start_instance);
+            }
         }
         return;
     }
     if (!shouldInspectHudOrTonemapDraw(vertex_count, instance_count)) {
         if (forward) {
-            DeferredCb0ViewportJitterScope cb0VpScope(context);
-            forward(context, vertex_count, instance_count, start_vertex, start_instance);
+            const auto stAct = evaluateStationOptDrawGate(context, immediate, false);
+            if (stAct != StationOptDrawAction::Skip) {
+                edpe::station_opt::DrawWriteMaskGuard stMask(
+                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+                DeferredCb0ViewportJitterScope cb0VpScope(context);
+                forward(context, vertex_count, instance_count, start_vertex, start_instance);
+            }
         }
         abandonAmortizedAndRearmHudProbe(context);
         return;
@@ -7970,8 +8084,17 @@ void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
         }
         if (!flareColorHandled) {
             if (forward) {
-                DeferredCb0ViewportJitterScope cb0VpScope(context, flareUnjittered);
-                forward(context, vertex_count, instance_count, start_vertex, start_instance);
+                const bool stCapture = draw_probe_active.load(std::memory_order_relaxed) ||
+                    (motion_color_bound && s_visor_diverted_frame == motion_color_frame) ||
+                    (hudResult == HudDrawResult::HoloMotionMask);
+                const auto stAct = evaluateStationOptDrawGate(
+                    context, immediate, stCapture, drawVsHash, drawPsHash);
+                if (stAct != StationOptDrawAction::Skip) {
+                    edpe::station_opt::DrawWriteMaskGuard stMask(
+                        context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+                    DeferredCb0ViewportJitterScope cb0VpScope(context, flareUnjittered);
+                    forward(context, vertex_count, instance_count, start_vertex, start_instance);
+                }
             }
             if (hudResult == HudDrawResult::HoloMotionMask) {
                 recordHoloMotionMaskDraw(context, 'N', vertex_count, instance_count, start_vertex, 0, start_instance);
@@ -8129,6 +8252,10 @@ static inline bool areDrawAndOmHooksIntact(void** tbl, bool checkVsCb) {
          tbl[kClearState] != reinterpret_cast<void*>(&observedClearState))) {
         return false;
     }
+    if (s_primary_orig_clear_dsv.load(std::memory_order_relaxed) &&
+        tbl[kClearDepthStencilView] != reinterpret_cast<void*>(&observedClearDepthStencilView)) {
+        return false;
+    }
     if (s_primary_orig_swap_ctx_state.load(std::memory_order_relaxed) &&
         tbl[kSwapDeviceContextState] != reinterpret_cast<void*>(&observedSwapDeviceContextState)) {
         return false;
@@ -8137,7 +8264,9 @@ static inline bool areDrawAndOmHooksIntact(void** tbl, bool checkVsCb) {
         tbl[kDrawIndexedInstanced] != reinterpret_cast<void*>(&observedDrawIndexedInstanced)) {
         return false;
     }
-    if (s_cb0_deferred_vp_jitter_active.load(std::memory_order_acquire)) {
+    if (s_cb0_deferred_vp_jitter_active.load(std::memory_order_acquire) ||
+        edpe::station_opt::shouldSkipSunDraw() ||
+        edpe::station_opt::shouldSkipSunShadowCascade()) {
         if (tbl[kDrawIndexed] != reinterpret_cast<void*>(&observedDrawIndexed) ||
             tbl[kDraw] != reinterpret_cast<void*>(&observedDraw) ||
             tbl[kDrawIndexedInstanced] != reinterpret_cast<void*>(&observedDrawIndexedInstanced) ||
@@ -8212,7 +8341,10 @@ void rearmHudDrawProbe(ID3D11DeviceContext* activeCtx) {
     };
 
     const bool hudProbeActive = hud_draw_probe_active.load(std::memory_order_acquire);
-    const bool deferredVpActive = s_cb0_deferred_vp_jitter_active.load(std::memory_order_acquire);
+    const bool stationOptDrawsActive = edpe::station_opt::shouldSkipSunDraw() ||
+        edpe::station_opt::shouldSkipSunShadowCascade();
+    const bool deferredVpActive = s_cb0_deferred_vp_jitter_active.load(std::memory_order_acquire) ||
+        stationOptDrawsActive;
     const bool needDraws = (hudProbeActive && isHudDrawInterceptWindowActive()) || deferredVpActive;
 
     for (size_t i = 0; i < tblCount; ++i) {
@@ -8242,6 +8374,10 @@ void rearmHudDrawProbe(ID3D11DeviceContext* activeCtx) {
         if (s_hooked_tables[i].orig_om_set_ds) {
             checkShadowRepatch(kOMSetDepthStencilState, reinterpret_cast<void*>(&observedOMSetDepthStencilState));
             rearmSlotOnEntry(i, kOMSetDepthStencilState, reinterpret_cast<void*>(&observedOMSetDepthStencilState), 0);
+        }
+        if (s_hooked_tables[i].orig_clear_dsv) {
+            rearmSlotOnEntry(i, kClearDepthStencilView,
+                reinterpret_cast<void*>(&observedClearDepthStencilView), 0);
         }
         if (s_hooked_tables[i].orig_clear_state) {
             checkShadowRepatch(kClearState, reinterpret_cast<void*>(&observedClearState));
@@ -15933,6 +16069,17 @@ static OMSetDepthStencilStateFn resolveOriginalOMSetDepthStencilState(ID3D11Devi
         reinterpret_cast<void*>(&observedOMSetDepthStencilState), original_om_set_ds);
 }
 
+static ClearDepthStencilViewFn resolveOriginalClearDepthStencilView(ID3D11DeviceContext* context) {
+    if (!context) return original_clear_dsv.load(std::memory_order_acquire);
+    if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        if (const auto fast = s_primary_orig_clear_dsv.load(std::memory_order_acquire)) {
+            return fast;
+        }
+    }
+    return resolveContextOriginalSlot(context, kClearDepthStencilView,
+        reinterpret_cast<void*>(&observedClearDepthStencilView), original_clear_dsv);
+}
+
 static ClearStateFn resolveOriginalClearState(ID3D11DeviceContext* context) {
     if (!context) return original_clear_state.load(std::memory_order_acquire);
     if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
@@ -15989,6 +16136,27 @@ void STDMETHODCALLTYPE observedOMSetDepthStencilState(
         } else {
             s_primary_shadow_state.onOMSetDepthStencilState(pDepthStencilState, StencilRef);
         }
+    }
+}
+
+void STDMETHODCALLTYPE observedClearDepthStencilView(
+    ID3D11DeviceContext* context,
+    ID3D11DepthStencilView* pDepthStencilView,
+    UINT ClearFlags,
+    FLOAT Depth,
+    UINT8 Stencil) {
+    const ClearDepthStencilViewFn forward = resolveOriginalClearDepthStencilView(context);
+    if (pDepthStencilView && isObservedImmediateContext(context)) {
+        const auto ov = s_station_opt_shadow_tracker.onClearDepthStencilView(
+            pDepthStencilView, ClearFlags, Depth,
+            edpe::station_opt::shouldSkipSunShadowCascade());
+        if (ov.overrideDepth) {
+            edpe::station_opt::noteSunShadowClearOverride(Depth, ov.occludedDepth);
+            Depth = ov.occludedDepth;
+        }
+    }
+    if (forward) {
+        forward(context, pDepthStencilView, ClearFlags, Depth, Stencil);
     }
 }
 
@@ -16235,6 +16403,11 @@ void rearmContextHooks() {
                 reinterpret_cast<void*>(&observedOMSetDepthStencilState));
             shadowRepatched = true;
         }
+        if (entry.orig_clear_dsv &&
+            entry.table[kClearDepthStencilView] != reinterpret_cast<void*>(&observedClearDepthStencilView)) {
+            patchSlot(entry.table, kClearDepthStencilView, entry.table[kClearDepthStencilView],
+                reinterpret_cast<void*>(&observedClearDepthStencilView));
+        }
         if (entry.orig_clear_state &&
             entry.table[kClearState] != reinterpret_cast<void*>(&observedClearState)) {
             patchSlot(entry.table, kClearState, entry.table[kClearState],
@@ -16424,6 +16597,12 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
     if (!(flags & DXGI_PRESENT_TEST)) {
         s_cb_map_bounce.onPresent(frame);
         logCbMapBounceEvents();
+        s_station_opt_shadow_tracker.onPresentBoundary();
+        edpe::station_opt::onPresentBoundary();
+        if (edpe::station_opt::shouldSkipSunDraw() ||
+            edpe::station_opt::shouldSkipSunShadowCascade()) {
+            rearmHudDrawProbeFast(activeSceneContext());
+        }
     }
     struct PresentScopeGuard {
         PresentScopeGuard() { s_in_edpe_present.store(true, std::memory_order_release); }
@@ -17796,6 +17975,11 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
                     reinterpret_cast<void*>(&observedOMSetDepthStencilState),
                     reinterpret_cast<void*>(entry.orig_om_set_ds));
             }
+            if (entry.orig_clear_dsv) {
+                patchSlot(entry.table, kClearDepthStencilView,
+                    reinterpret_cast<void*>(&observedClearDepthStencilView),
+                    reinterpret_cast<void*>(entry.orig_clear_dsv));
+            }
             if (entry.orig_clear_state) {
                 patchSlot(entry.table, kClearState,
                     reinterpret_cast<void*>(&observedClearState),
@@ -17859,11 +18043,15 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     s_primary_orig_om_uav.store(nullptr, std::memory_order_release);
     s_primary_orig_vs_shader.store(nullptr, std::memory_order_release);
     s_primary_orig_om_ds.store(nullptr, std::memory_order_release);
+    s_primary_orig_clear_dsv.store(nullptr, std::memory_order_release);
     s_primary_orig_clear_state.store(nullptr, std::memory_order_release);
     s_primary_orig_swap_ctx_state.store(nullptr, std::memory_order_release);
     original_vs_set_shader.store(nullptr, std::memory_order_release);
     original_om_set_ds.store(nullptr, std::memory_order_release);
+    original_clear_dsv.store(nullptr, std::memory_order_release);
     original_clear_state.store(nullptr, std::memory_order_release);
+    s_station_opt_write_mask.reset();
+    s_station_opt_shadow_tracker.reset();
     original_swap_ctx_state.store(nullptr, std::memory_order_release);
     s_primary_shadow_state.invalidate();
     s_primary_ctx_data.store(nullptr, std::memory_order_release);
@@ -18459,6 +18647,14 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
                 original_om_set_ds.store(entry.orig_om_set_ds, std::memory_order_release);
             }
         }
+        void* fwdClearDsv = nullptr;
+        if (vtHook->hook(context, kClearDepthStencilView,
+                reinterpret_cast<void*>(&observedClearDepthStencilView), &fwdClearDsv, mode)) {
+            entry.orig_clear_dsv = reinterpret_cast<ClearDepthStencilViewFn>(fwdClearDsv);
+            if (!original_clear_dsv.load(std::memory_order_relaxed)) {
+                original_clear_dsv.store(entry.orig_clear_dsv, std::memory_order_release);
+            }
+        }
         void* fwdClearState = nullptr;
         if (vtHook->hook(context, kClearState,
                 reinterpret_cast<void*>(&observedClearState), &fwdClearState, mode)) {
@@ -18558,6 +18754,7 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
         s_primary_orig_om_uav.store(entry.orig_om_uav, std::memory_order_release);
         s_primary_orig_vs_shader.store(entry.orig_vs_set_shader, std::memory_order_release);
         s_primary_orig_om_ds.store(entry.orig_om_set_ds, std::memory_order_release);
+        s_primary_orig_clear_dsv.store(entry.orig_clear_dsv, std::memory_order_release);
         s_primary_orig_clear_state.store(entry.orig_clear_state, std::memory_order_release);
         s_primary_orig_swap_ctx_state.store(entry.orig_swap_ctx_state, std::memory_order_release);
         s_primary_shadow_state.invalidate();
@@ -18676,6 +18873,7 @@ void ContextCensusOnResourceCreated(ID3D11Resource* resource) {
     scene_map_target.compare_exchange_strong(expectedTarget, nullptr, std::memory_order_acq_rel);
     invalidateCachedResource(resource);
     s_weapon_motion.invalidateObservedVb0(resource);
+    s_station_opt_shadow_tracker.onResourceCreated(resource);
 }
 
 void ContextCensusSetResourceCreateHooksActive(bool active) {

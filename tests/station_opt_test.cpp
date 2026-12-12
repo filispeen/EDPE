@@ -1,4 +1,7 @@
 #include "station_opt.h"
+#ifdef _WIN32
+#include "station_opt_draw_mask.h"
+#endif
 #include "station_opt_core.h"
 #include "station_opt_gather.h"
 #include "station_opt_lockfree.h"
@@ -852,6 +855,150 @@ void testCoordinatorFullLifecycle() {
     CHECK(!coord.shouldSkipSunShadowCascade());
 }
 
+
+#ifdef _WIN32
+void testD3D11WriteMaskAndSunShadowWarp() {
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    const HRESULT hr = D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+        &fl, 1, D3D11_SDK_VERSION,
+        dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
+    if (FAILED(hr) || !dev || !ctx) {
+        return; // Skip only if WARP is unavailable in environment
+    }
+
+    // 1. DrawWriteMaskGuard: zero-write OM state inside scope + exact 1:1 restore on exit
+    D3D11_BLEND_DESC customBlendDesc{};
+    customBlendDesc.RenderTarget[0].BlendEnable = TRUE;
+    customBlendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    customBlendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    customBlendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    customBlendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    customBlendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+    customBlendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    customBlendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> customBlend;
+    CHECK(SUCCEEDED(dev->CreateBlendState(&customBlendDesc, customBlend.GetAddressOf())));
+
+    D3D11_DEPTH_STENCIL_DESC customDsDesc{};
+    customDsDesc.DepthEnable = TRUE;
+    customDsDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    customDsDesc.DepthFunc = D3D11_COMPARISON_GREATER_EQUAL;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> customDs;
+    CHECK(SUCCEEDED(dev->CreateDepthStencilState(&customDsDesc, customDs.GetAddressOf())));
+
+    const FLOAT factor[4]{0.25f, 0.5f, 0.75f, 1.0f};
+    const UINT sampleMask = 0x55AA55AAu;
+    const UINT stencilRef = 7u;
+    ctx->OMSetBlendState(customBlend.Get(), factor, sampleMask);
+    ctx->OMSetDepthStencilState(customDs.Get(), stencilRef);
+
+    DrawWriteMaskCache maskCache;
+    {
+        DrawWriteMaskGuard guard(ctx.Get(), maskCache, true);
+        CHECK(guard.isActive());
+
+        Microsoft::WRL::ComPtr<ID3D11BlendState> activeBlend;
+        FLOAT activeFactor[4]{};
+        UINT activeSampleMask = 0;
+        ctx->OMGetBlendState(activeBlend.GetAddressOf(), activeFactor, &activeSampleMask);
+        CHECK(activeBlend != nullptr);
+        if (activeBlend) {
+            D3D11_BLEND_DESC d{};
+            activeBlend->GetDesc(&d);
+            for (UINT i = 0; i < 8; ++i) {
+                CHECK(d.RenderTarget[i].RenderTargetWriteMask == 0);
+            }
+        }
+
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilState> activeDs;
+        UINT activeStencil = 0;
+        ctx->OMGetDepthStencilState(activeDs.GetAddressOf(), &activeStencil);
+        CHECK(activeDs != nullptr);
+        if (activeDs) {
+            D3D11_DEPTH_STENCIL_DESC d{};
+            activeDs->GetDesc(&d);
+            CHECK(d.DepthEnable == FALSE);
+            CHECK(d.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO);
+            CHECK(d.StencilWriteMask == 0);
+        }
+    }
+
+    // Verify exact 1:1 restoration
+    Microsoft::WRL::ComPtr<ID3D11BlendState> restoredBlend;
+    FLOAT restoredFactor[4]{};
+    UINT restoredSampleMask = 0;
+    ctx->OMGetBlendState(restoredBlend.GetAddressOf(), restoredFactor, &restoredSampleMask);
+    CHECK(restoredBlend.Get() == customBlend.Get());
+    CHECK(restoredSampleMask == sampleMask);
+    CHECK(std::fabs(restoredFactor[0] - 0.25f) < 1e-5f);
+    CHECK(std::fabs(restoredFactor[2] - 0.75f) < 1e-5f);
+
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> restoredDs;
+    UINT restoredStencil = 0;
+    ctx->OMGetDepthStencilState(restoredDs.GetAddressOf(), &restoredStencil);
+    CHECK(restoredDs.Get() == customDs.Get());
+    CHECK(restoredStencil == stencilRef);
+    maskCache.reset();
+
+    // 2. SunShadowCascadeTracker: 2048x1024 R16_TYPELESS / D16_UNORM clear override & readback
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = 2048;
+    texDesc.Height = 1024;
+    texDesc.MipLevels = 1;
+    texDesc.ArraySize = 1;
+    texDesc.Format = DXGI_FORMAT_R16_TYPELESS;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.Usage = D3D11_USAGE_DEFAULT;
+    texDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> shadowTex;
+    CHECK(SUCCEEDED(dev->CreateTexture2D(&texDesc, nullptr, shadowTex.GetAddressOf())));
+
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+    dsvDesc.Format = DXGI_FORMAT_D16_UNORM;
+    dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> shadowDsv;
+    CHECK(SUCCEEDED(dev->CreateDepthStencilView(shadowTex.Get(), &dsvDesc, shadowDsv.GetAddressOf())));
+
+    D3D11_TEXTURE2D_DESC stgDesc = texDesc;
+    stgDesc.Usage = D3D11_USAGE_STAGING;
+    stgDesc.BindFlags = 0;
+    stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    CHECK(SUCCEEDED(dev->CreateTexture2D(&stgDesc, nullptr, staging.GetAddressOf())));
+
+    auto readTexel0 = [&]() -> uint16_t {
+        ctx->CopyResource(staging.Get(), shadowTex.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 0xBEEFu;
+        const uint16_t v = *reinterpret_cast<const uint16_t*>(mapped.pData);
+        ctx->Unmap(staging.Get(), 0);
+        return v;
+    };
+
+    SunShadowCascadeTracker tracker;
+    ctx->OMSetRenderTargets(0, nullptr, shadowDsv.Get());
+
+    // Sealed + sunSkipped: reverse-Z clear 0.0f -> overridden to 1.0f (65535)
+    const auto ov1 = tracker.onClearDepthStencilView(shadowDsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, true);
+    CHECK(ov1.overrideDepth);
+    CHECK(std::fabs(ov1.occludedDepth - 1.0f) < 1e-5f);
+    ctx->ClearDepthStencilView(shadowDsv.Get(), D3D11_CLEAR_DEPTH, ov1.occludedDepth, 0);
+    CHECK(tracker.shouldSkipShadowDraw(ctx.Get(), true));
+    CHECK(readTexel0() == 65535u);
+
+    // Next frame disabled: passthrough 0.0f (0)
+    tracker.onPresentBoundary();
+    const auto ov2 = tracker.onClearDepthStencilView(shadowDsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, false);
+    CHECK(!ov2.overrideDepth);
+    ctx->ClearDepthStencilView(shadowDsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, 0);
+    CHECK(!tracker.shouldSkipShadowDraw(ctx.Get(), false));
+    CHECK(readTexel0() == 0u);
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -866,6 +1013,9 @@ int main() {
     testPassGateSeenWindowCamHold();
     testStatusJsonParserAndInstallGates();
     testCoordinatorFullLifecycle();
+#ifdef _WIN32
+    testD3D11WriteMaskAndSunShadowWarp();
+#endif
 
     std::printf("station_opt_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
