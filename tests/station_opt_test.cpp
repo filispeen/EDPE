@@ -1042,6 +1042,106 @@ void testD3D11WriteMaskAndSunShadowWarp() {
 }
 #endif
 
+
+void testHookGatePolicyAndSehFaultGuard() {
+    // 1. Canonical user-mode address guard
+    CHECK(!isValidUserPtr(0u));
+    CHECK(!isValidUserPtr(0xFFFFu));
+    CHECK(isValidUserPtr(0x10000u));
+    CHECK(isValidUserPtr(0x0000000140000000ull));
+    CHECK(isValidUserPtr(0x00007FFFFFFFFFFFull));
+    CHECK(!isValidUserPtr(0x0000800000000000ull));
+    CHECK(!isValidUserPtr(0x3F8000003F800000ull)); // packed floats must be rejected before SEH
+    CHECK(!isValidUserPtr(0xFFFFFFFFFFFFFFFFull));
+
+    // 2. Hook gate policy: zero per-record overhead in space, on planets, menus, or on foot
+    {
+        const auto off = computeHookGatePlan(false, true, true, true, true, false);
+        CHECK(!off.storeGate && !off.rigVetoGate && !off.producerBGate && !off.padGate);
+
+        const auto spaceOrPlanet = computeHookGatePlan(true, true, false, true, false, false);
+        CHECK(!spaceOrPlanet.storeGate && !spaceOrPlanet.rigVetoGate &&
+              !spaceOrPlanet.producerBGate && !spaceOrPlanet.padGate);
+
+        const auto onFoot = computeHookGatePlan(true, true, true, false, false, false);
+        CHECK(!onFoot.storeGate && !onFoot.rigVetoGate && !onFoot.producerBGate && onFoot.padGate);
+
+        const auto dockedUnsealed = computeHookGatePlan(true, true, true, true, false, false);
+        CHECK(dockedUnsealed.storeGate && !dockedUnsealed.rigVetoGate &&
+              !dockedUnsealed.producerBGate && dockedUnsealed.padGate);
+
+        const auto dockedSealed = computeHookGatePlan(true, true, true, true, true, false);
+        CHECK(dockedSealed.storeGate && dockedSealed.rigVetoGate &&
+              dockedSealed.producerBGate && dockedSealed.padGate);
+
+        const auto faultStandDown = computeHookGatePlan(true, true, true, true, true, true);
+        CHECK(!faultStandDown.storeGate && !faultStandDown.rigVetoGate &&
+              !faultStandDown.producerBGate && faultStandDown.padGate);
+    }
+
+    // 3. SehFaultGuard unit & Coordinator stand-down integration
+    {
+        SehFaultGuard g{};
+        CHECK(!g.update(0u, 1000u));
+        CHECK(!g.update(10u, 1100u));
+        CHECK(!g.tripped);
+        // Single-step spike >= 128 trips immediately
+        CHECK(g.update(150u, 1116u));
+        CHECK(g.tripped);
+        CHECK(g.trippedThisStep);
+        CHECK(g.update(150u, 1132u));
+        CHECK(!g.trippedThisStep);
+
+        // Windowed accumulation >= 256 within 1000ms trips
+        g.reset();
+        CHECK(!g.update(0u, 2000u));
+        CHECK(!g.update(100u, 2200u));
+        CHECK(!g.update(200u, 2400u));
+        CHECK(g.update(260u, 2600u));
+        CHECK(g.tripped && g.trippedThisStep);
+    }
+
+    {
+        auto coord = std::make_unique<Coordinator>();
+        static std::vector<std::string> logs;
+        logs.clear();
+        coord->setLogSink([](const char* line) {
+            if (line) logs.emplace_back(line);
+        });
+        coord->setEnabled(true);
+
+        SyntheticFrameInput in{};
+        in.statusKnown = true;
+        in.docked = true;
+        in.aboard = true;
+        in.nowMs = 1000u;
+        in.sehFaultsTotal = 0u;
+        coord->stepFrame(in);
+        CHECK(!coord->isFaultTripped());
+
+        in.nowMs = 1016u;
+        in.sehFaultsTotal = 500u; // fault storm
+        coord->stepFrame(in);
+        CHECK(coord->isFaultTripped());
+        bool sawStandDown = false;
+        for (const auto& l : logs) {
+            if (l.find("stand-down (SEH fault storm") != std::string::npos) {
+                sawStandDown = true;
+            }
+        }
+        CHECK(sawStandDown);
+
+        // Re-enabling after toggle off resets fault guard
+        coord->setEnabled(false);
+        in.nowMs = 1032u;
+        coord->stepFrame(in);
+        coord->setEnabled(true);
+        in.nowMs = 1048u;
+        coord->stepFrame(in);
+        CHECK(!coord->isFaultTripped());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1056,6 +1156,7 @@ int main() {
     testPassGateSeenWindowCamHold();
     testStatusJsonParserAndInstallGates();
     testCoordinatorFullLifecycle();
+    testHookGatePolicyAndSehFaultGuard();
 #ifdef _WIN32
     testD3D11WriteMaskAndSunShadowWarp();
 #endif

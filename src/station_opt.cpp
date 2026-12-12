@@ -64,11 +64,11 @@ bool readNodeCached(
     if (nodeAddr == 0) return false;
     uintptr_t textPtr = 0;
     // Cobra node name pointer at node+0x10 (defensively SEH-read)
-    if (!sehReadPtr(nodeAddr + 0x10u, textPtr) || textPtr == 0) {
+    if (!sehReadPtr(nodeAddr + 0x10u, textPtr, SehFaultSite::kNodeTextPtr) || !isValidUserPtr(textPtr)) {
         return false;
     }
     uint64_t head[2]{0u, 0u};
-    if (!sehReadBytes(textPtr, head, sizeof(head))) {
+    if (!sehReadBytes(textPtr, head, sizeof(head), SehFaultSite::kNodeTextHead)) {
         return false;
     }
     if (cache.lookup(nodeAddr, textPtr, head[0], head[1], outEntry)) {
@@ -76,7 +76,7 @@ bool readNodeCached(
     }
 
     char nameBuf[64]{};
-    if (!sehReadCString(textPtr, nameBuf, sizeof(nameBuf))) {
+    if (!sehReadCString(textPtr, nameBuf, sizeof(nameBuf), SehFaultSite::kNodeTextStr)) {
         return false;
     }
     outEntry = {};
@@ -100,7 +100,7 @@ bool readNodeCached(
 bool readRecordSphereSeh(uintptr_t recordAddr, WorldSphere& outSphere) noexcept {
     // Cobra record bounding sphere (xyz + radius) at record+0x30
     float raw[4]{};
-    if (!sehReadBytes(recordAddr + 0x30u, raw, sizeof(raw))) {
+    if (!sehReadBytes(recordAddr + 0x30u, raw, sizeof(raw), SehFaultSite::kRecordSphere)) {
         return false;
     }
     outSphere.center = {raw[0], raw[1], raw[2]};
@@ -261,7 +261,7 @@ bool cbProducerBVeto(uintptr_t record, uintptr_t /*owner*/) {
         return false;
     }
     uintptr_t node = 0;
-    if (!sehReadPtr(record + kRecordNodeOffset, node) || node == 0) {
+    if (!sehReadPtr(record + kRecordNodeOffset, node, SehFaultSite::kStoreNode) || !isValidUserPtr(node)) {
         return false; // Fail-open
     }
     NodeCacheEntry nce{};
@@ -321,6 +321,7 @@ void Coordinator::reset() noexcept {
     m_mechLatch.reset();
     m_shipWatch.reset();
     m_rateGuard.reset();
+    m_faultGuard.reset();
     m_seal = {};
     m_sun = {};
     m_camHold.reset();
@@ -429,8 +430,40 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
 
     if (settingOn != m_prevSettingOn) {
         m_rateGuard.reset();
+        if (settingOn) {
+            m_faultGuard.reset();
+        }
         m_prevSettingOn = settingOn;
     }
+
+    const bool faultTripped = m_faultGuard.update(in.sehFaultsTotal, in.nowMs);
+    if (m_faultGuard.trippedThisStep) {
+        const auto probe = getStoreProbeSample();
+        char buf[384]{};
+        std::snprintf(
+            buf, sizeof(buf),
+            "EDPE [StationOpt]: stand-down (SEH fault storm: delta=%llu total=%llu "
+            "sites[storeNode=%llu textPtr=%llu textHead=%llu textStr=%llu sphere=%llu padOwner=%llu cam=%llu] "
+            "probe[v=%d a1=0x%llX a2=0x%llX a3=0x%llX a4=0x%llX a5=0x%llX node=0x%llX])",
+            static_cast<unsigned long long>(m_faultGuard.lastDelta),
+            static_cast<unsigned long long>(in.sehFaultsTotal),
+            static_cast<unsigned long long>(getSehFaultSiteCount(SehFaultSite::kStoreNode)),
+            static_cast<unsigned long long>(getSehFaultSiteCount(SehFaultSite::kNodeTextPtr)),
+            static_cast<unsigned long long>(getSehFaultSiteCount(SehFaultSite::kNodeTextHead)),
+            static_cast<unsigned long long>(getSehFaultSiteCount(SehFaultSite::kNodeTextStr)),
+            static_cast<unsigned long long>(getSehFaultSiteCount(SehFaultSite::kRecordSphere)),
+            static_cast<unsigned long long>(getSehFaultSiteCount(SehFaultSite::kPadOwner)),
+            static_cast<unsigned long long>(getSehFaultSiteCount(SehFaultSite::kRenderCtxCam)),
+            probe.valid ? 1 : 0,
+            static_cast<unsigned long long>(probe.a1),
+            static_cast<unsigned long long>(probe.a2),
+            static_cast<unsigned long long>(probe.a3),
+            static_cast<unsigned long long>(probe.a4),
+            static_cast<unsigned long long>(probe.a5),
+            static_cast<unsigned long long>(probe.node));
+        logLine(buf);
+    }
+    const bool sealSettingOn = settingOn && !faultTripped;
 
     m_camHold.update(in.hasCamera, in.cameraPos);
 
@@ -544,7 +577,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
 
     // 7. Seal state machine step
     SealInput sIn{};
-    sIn.settingOn = settingOn;
+    sIn.settingOn = sealSettingOn;
     sIn.docked = docked;
     sIn.aboard = aboard;
     sIn.padInHangar = padQ.padInHangar;
@@ -562,7 +595,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     sIn.nowMs = in.nowMs;
 
     const bool wasSealed = m_seal.sealed;
-    if (!wasSealed && settingOn && docked && aboard && padQ.padInHangar && m_worldCell.valid &&
+    if (!wasSealed && sealSettingOn && docked && aboard && padQ.padInHangar && m_worldCell.valid &&
         cameraInBay && m_seal.camInStreak + 1u == SealState::kCamEnterFrames &&
         !m_seal.shiftHold && !m_seal.waitingMechReturn && !m_rateGuard.blocked) {
         if (!m_rateGuard.recordAttempt(in.nowMs)) {
@@ -599,11 +632,30 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
         std::snprintf(buf, sizeof(buf), "EDPE [StationOpt]: released (%s)",
                       releaseReasonName(m_seal.lastReleaseReason));
         logLine(buf);
-    } else if (!m_seal.sealed && docked && settingOn) {
+    } else if (!m_seal.sealed && docked && sealSettingOn) {
         ++m_waitingStableTicks;
         if (m_waitingStableTicks == 8u && !m_loggedWaiting) {
             m_loggedWaiting = true;
-            logLine("EDPE [StationOpt]: waiting");
+            const auto probe = getStoreProbeSample();
+            char wbuf[384]{};
+            std::snprintf(
+                wbuf, sizeof(wbuf),
+                "EDPE [StationOpt]: waiting (pads=%zu shells=%zu cam=%d r1=%d fresh=%d recs=%u "
+                "probe[v=%d a1=0x%llX a2=0x%llX a3=0x%llX a4=0x%llX a5=0x%llX node=0x%llX])",
+                mergedPadCount,
+                mergedShellCount,
+                m_camHold.valid ? 1 : 0,
+                padQ.r1,
+                padQ.r1Fresh ? 1 : 0,
+                static_cast<unsigned>(in.totalRecords),
+                probe.valid ? 1 : 0,
+                static_cast<unsigned long long>(probe.a1),
+                static_cast<unsigned long long>(probe.a2),
+                static_cast<unsigned long long>(probe.a3),
+                static_cast<unsigned long long>(probe.a4),
+                static_cast<unsigned long long>(probe.a5),
+                static_cast<unsigned long long>(probe.node));
+            logLine(wbuf);
         }
     } else {
         m_waitingStableTicks = 0;
@@ -624,7 +676,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     republishRigs(m_worldCell, m_seal.sealed);
 
     const uint64_t nextStamp = advanceStamp();
-    const bool pendingEngage = !m_seal.sealed && settingOn && docked && aboard && padQ.padInHangar;
+    const bool pendingEngage = !m_seal.sealed && sealSettingOn && docked && aboard && padQ.padInHangar;
     RuntimeSnapshot nextSnap{};
     nextSnap.stamp = nextStamp;
     nextSnap.rigEpoch = m_rigTable.currentEpoch();
@@ -734,8 +786,11 @@ void initialize(bool enabled, bool sunShadowsEnabled) noexcept {
     cb.producerBVeto = &cbProducerBVeto;
     cb.padReader = &cbPadReader;
     if (installHooks(cb)) {
-        setPadGate(true);
-        setStoreGate(enabled);
+        // Keep store/rig/producer gates closed at startup until Status.json confirms docked & aboard.
+        setPadGate(enabled);
+        setStoreGate(false);
+        setRigVetoGate(false);
+        setProducerBGate(false);
     }
 }
 
@@ -751,12 +806,11 @@ void shutdown() noexcept {
 
 void setEnabled(bool enabled) noexcept {
     globalCoordinator().setEnabled(enabled);
-    if (areHooksInstalled()) {
-        setStoreGate(enabled);
-        if (!enabled) {
-            setRigVetoGate(false);
-            setProducerBGate(false);
-        }
+    if (areHooksInstalled() && !enabled) {
+        setStoreGate(false);
+        setRigVetoGate(false);
+        setProducerBGate(false);
+        setPadGate(false);
     }
 }
 
@@ -780,6 +834,7 @@ void onPresentBoundary() noexcept {
 
     SyntheticFrameInput in{};
     in.nowMs = steadyNowMs();
+    in.sehFaultsTotal = getSehFaultCount();
 #ifdef _WIN32
     const auto status = edpe::cobra_camera::getStationStatusSnapshot();
     in.docked = status.docked;
@@ -882,7 +937,7 @@ void onPresentBoundary() noexcept {
     // SEH-read camera view-0 origin from most active renderCtx (ctx + 0x40 + 0x540)
     if (bestRenderCtx != 0) {
         Vec3 camOrigin{};
-        if (sehReadVec3(bestRenderCtx + kRenderCtxView0Origin, camOrigin)) {
+        if (sehReadVec3(bestRenderCtx + kRenderCtxView0Origin, camOrigin, SehFaultSite::kRenderCtxCam)) {
             in.hasCamera = true;
             in.cameraPos = camOrigin;
             if (coord.camHold().valid && length(camOrigin - coord.camHold().pos) > 20.0f) {
@@ -915,14 +970,19 @@ void onPresentBoundary() noexcept {
     // Open next pass slot for incoming worker threads
     coord.passGather().openPass(coord.currentStamp());
 
-    // Synchronize hot-path hook gates with sealed state
+    // Synchronize hot-path hook gates with docked/aboard/sealed/fault state
     if (areHooksInstalled()) {
-        const bool active = coord.isEnabled();
-        const bool sealed = coord.sealState().sealed;
-        setStoreGate(active);
-        setRigVetoGate(active && sealed);
-        setProducerBGate(active && sealed);
-        setPadGate(active);
+        const auto plan = computeHookGatePlan(
+            coord.isEnabled(),
+            in.statusKnown,
+            in.docked,
+            in.aboard,
+            coord.sealState().sealed,
+            coord.isFaultTripped());
+        setStoreGate(plan.storeGate);
+        setRigVetoGate(plan.rigVetoGate);
+        setProducerBGate(plan.producerBGate);
+        setPadGate(plan.padGate);
     }
 }
 

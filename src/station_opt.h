@@ -56,6 +56,7 @@ struct SyntheticFrameInput {
     const char* dominantShipPrefix = nullptr;
     uint32_t dominantShipCount = 0;
     uint32_t totalRecords = 100;
+    uint64_t sehFaultsTotal = 0;
 };
 
 // Pure coordinator core usable both by the live Windows runtime and synthetic CTest runs.
@@ -88,6 +89,8 @@ public:
     const HangarWatch& hangarWatch() const noexcept { return m_hangarWatch; }
     const SealRateGuard& rateGuard() const noexcept { return m_rateGuard; }
     const CamHold& camHold() const noexcept { return m_camHold; }
+    const SehFaultGuard& faultGuard() const noexcept { return m_faultGuard; }
+    bool isFaultTripped() const noexcept { return m_faultGuard.tripped; }
 
     PadTable<>& padTable() noexcept { return m_padTable; }
     SnapshotRing<RuntimeSnapshot, 40, 32>& snapshotRing() noexcept { return m_snapshots; }
@@ -156,6 +159,7 @@ private:
     MechanismLatch m_mechLatch{};
     ShipWatch m_shipWatch{};
     SealRateGuard m_rateGuard{};
+    SehFaultGuard m_faultGuard{};
     SealState m_seal{};
     SunState m_sun{};
     CamHold m_camHold{};

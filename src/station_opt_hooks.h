@@ -158,15 +158,77 @@ void setRigVetoGate(bool open) noexcept;
 void setProducerBGate(bool open) noexcept;
 void setPadGate(bool open) noexcept;
 
+// Canonical Windows x64 user-mode address range guard (blocks float/hash non-pointers before SEH).
+inline constexpr uintptr_t kMinUserPtr = 0x10000ull;
+inline constexpr uintptr_t kMaxUserPtr = 0x00007FFFFFFFFFFFull;
+
+inline constexpr bool isValidUserPtr(uintptr_t addr) noexcept {
+    return addr >= kMinUserPtr && addr <= kMaxUserPtr;
+}
+
+// Per-site SEH fault attribution for fast diagnosis of Cobra struct/offset drift.
+enum class SehFaultSite : uint8_t {
+    kOther = 0,
+    kStoreNode = 1,
+    kNodeTextPtr = 2,
+    kNodeTextHead = 3,
+    kNodeTextStr = 4,
+    kRecordSphere = 5,
+    kPadOwner = 6,
+    kRenderCtxCam = 7,
+    kCullWrite = 8,
+    kRigOffscreen = 9,
+    kCount = 10,
+};
+
+struct StoreProbeSample {
+    bool valid = false;
+    uintptr_t a1 = 0;
+    uintptr_t a2 = 0;
+    uintptr_t a3 = 0;
+    uintptr_t a4 = 0;
+    uintptr_t a5 = 0;
+    uintptr_t node = 0;
+};
+
+// Pure hook gate policy: guarantees zero per-record overhead in space, on planets, menus, or on foot.
+struct HookGatePlan {
+    bool storeGate = false;
+    bool rigVetoGate = false;
+    bool producerBGate = false;
+    bool padGate = false;
+};
+
+inline constexpr HookGatePlan computeHookGatePlan(
+    bool enabled,
+    bool statusKnown,
+    bool docked,
+    bool aboard,
+    bool sealed,
+    bool faultTripped) noexcept {
+    HookGatePlan p{};
+    if (!enabled) return p;
+    p.padGate = (!statusKnown || docked);
+    if (faultTripped) {
+        return p;
+    }
+    p.storeGate = statusKnown && docked && aboard;
+    p.rigVetoGate = p.storeGate && sealed;
+    p.producerBGate = p.storeGate && sealed;
+    return p;
+}
+
 uintptr_t currentThreadRig() noexcept;
 uint64_t getSehFaultCount() noexcept;
+uint64_t getSehFaultSiteCount(SehFaultSite site) noexcept;
+StoreProbeSample getStoreProbeSample() noexcept;
 
 // Isolated SEH memory read helpers (no C++ destructors in __try frames).
-bool sehReadBytes(uintptr_t addr, void* outBuf, size_t len) noexcept;
-bool sehReadPtr(uintptr_t addr, uintptr_t& outPtr) noexcept;
-bool sehReadU32(uintptr_t addr, uint32_t& outVal) noexcept;
-bool sehReadVec3(uintptr_t addr, Vec3& outVec) noexcept;
-bool sehReadCString(uintptr_t addr, char* outBuf, size_t maxLen) noexcept;
+bool sehReadBytes(uintptr_t addr, void* outBuf, size_t len, SehFaultSite site = SehFaultSite::kOther) noexcept;
+bool sehReadPtr(uintptr_t addr, uintptr_t& outPtr, SehFaultSite site = SehFaultSite::kOther) noexcept;
+bool sehReadU32(uintptr_t addr, uint32_t& outVal, SehFaultSite site = SehFaultSite::kOther) noexcept;
+bool sehReadVec3(uintptr_t addr, Vec3& outVec, SehFaultSite site = SehFaultSite::kOther) noexcept;
+bool sehReadCString(uintptr_t addr, char* outBuf, size_t maxLen, SehFaultSite site = SehFaultSite::kOther) noexcept;
 bool sehCullRecord(uintptr_t recordAddr) noexcept;
 
 } // namespace edpe::station_opt

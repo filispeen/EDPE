@@ -1137,4 +1137,62 @@ struct ShipWatch {
     }
 };
 
+
+// ============================================================================
+// SEH Fault-Rate Circuit Breaker (prevents SIGSEGV/SEH storms on layout drift)
+// ============================================================================
+
+struct SehFaultGuard {
+    static constexpr uint64_t kWindowMs = 1000u;
+    static constexpr uint64_t kMaxFaultsPerWindow = 256u;
+    static constexpr uint64_t kMaxFaultsSingleStep = 128u;
+
+    uint64_t windowStartMs = 0;
+    uint64_t windowStartFaults = 0;
+    uint64_t lastTotalFaults = 0;
+    uint64_t lastDelta = 0;
+    bool tripped = false;
+    bool trippedThisStep = false;
+
+    void reset() noexcept { *this = {}; }
+
+    bool update(uint64_t totalFaults, uint64_t nowMs) noexcept {
+        trippedThisStep = false;
+        if (tripped) {
+            lastDelta = (totalFaults >= lastTotalFaults) ? (totalFaults - lastTotalFaults) : 0u;
+            lastTotalFaults = totalFaults;
+            return true;
+        }
+        if (windowStartMs == 0u) {
+            windowStartMs = nowMs;
+            windowStartFaults = totalFaults;
+            lastTotalFaults = totalFaults;
+            lastDelta = 0u;
+            return false;
+        }
+        const uint64_t stepDelta =
+            (totalFaults >= lastTotalFaults) ? (totalFaults - lastTotalFaults) : 0u;
+        lastDelta = stepDelta;
+        lastTotalFaults = totalFaults;
+
+        if (stepDelta >= kMaxFaultsSingleStep) {
+            tripped = true;
+            trippedThisStep = true;
+            return true;
+        }
+        const uint64_t winDelta =
+            (totalFaults >= windowStartFaults) ? (totalFaults - windowStartFaults) : 0u;
+        if (winDelta >= kMaxFaultsPerWindow) {
+            tripped = true;
+            trippedThisStep = true;
+            return true;
+        }
+        if (nowMs >= windowStartMs && (nowMs - windowStartMs) >= kWindowMs) {
+            windowStartMs = nowMs;
+            windowStartFaults = totalFaults;
+        }
+        return false;
+    }
+};
+
 } // namespace edpe::station_opt

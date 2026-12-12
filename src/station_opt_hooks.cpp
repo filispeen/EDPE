@@ -22,59 +22,76 @@ namespace {
 // ============================================================================
 
 std::atomic<uint64_t> g_sehFaults{0u};
+std::atomic<uint64_t> g_sehSiteFaults[static_cast<size_t>(SehFaultSite::kCount)]{};
 
-bool sehCopyRaw(uintptr_t src, void* dst, size_t len) noexcept {
-    if (src < 0x10000ull || !dst || len == 0) return false;
+std::atomic<bool> g_storeProbeCaptured{false};
+std::atomic<uintptr_t> g_probeA1{0u};
+std::atomic<uintptr_t> g_probeA2{0u};
+std::atomic<uintptr_t> g_probeA3{0u};
+std::atomic<uintptr_t> g_probeA4{0u};
+std::atomic<uintptr_t> g_probeA5{0u};
+std::atomic<uintptr_t> g_probeNode{0u};
+
+inline void noteSehFault(SehFaultSite site) noexcept {
+    g_sehFaults.fetch_add(1u, std::memory_order_relaxed);
+    const size_t idx = static_cast<size_t>(site);
+    if (idx < static_cast<size_t>(SehFaultSite::kCount)) {
+        g_sehSiteFaults[idx].fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+bool sehCopyRaw(uintptr_t src, void* dst, size_t len, SehFaultSite site) noexcept {
+    if (!isValidUserPtr(src) || !dst || len == 0 || src > (kMaxUserPtr - len)) return false;
     __try {
         std::memcpy(dst, reinterpret_cast<const void*>(src), len);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_sehFaults.fetch_add(1u, std::memory_order_relaxed);
+        noteSehFault(site);
         return false;
     }
 }
 
-bool sehWriteU8(uintptr_t dst, uint8_t val) noexcept {
-    if (dst < 0x10000ull) return false;
+bool sehWriteU8(uintptr_t dst, uint8_t val, SehFaultSite site) noexcept {
+    if (!isValidUserPtr(dst)) return false;
     __try {
         *reinterpret_cast<volatile uint8_t*>(dst) = val;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_sehFaults.fetch_add(1u, std::memory_order_relaxed);
+        noteSehFault(site);
         return false;
     }
 }
 
-bool sehWriteU32(uintptr_t dst, uint32_t val) noexcept {
-    if (dst < 0x10000ull) return false;
+bool sehWriteU32(uintptr_t dst, uint32_t val, SehFaultSite site) noexcept {
+    if (!isValidUserPtr(dst)) return false;
     __try {
         *reinterpret_cast<volatile uint32_t*>(dst) = val;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_sehFaults.fetch_add(1u, std::memory_order_relaxed);
+        noteSehFault(site);
         return false;
     }
 }
 
 bool sehEmulateRigOffscreen(uintptr_t rig) noexcept {
-    if (rig < 0x10000ull) return false;
+    if (!isValidUserPtr(rig)) return false;
     __try {
         // Mirror Cobra's off-screen branch: clear active-visibility flag at rig+0x3A8.
         auto* statePtr = reinterpret_cast<volatile uint32_t*>(rig + kRigOffscreenStateOff);
         *statePtr = 0u;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_sehFaults.fetch_add(1u, std::memory_order_relaxed);
+        noteSehFault(SehFaultSite::kRigOffscreen);
         return false;
     }
 }
 
 bool sehReadPadOwnerFields(uintptr_t padObj, PadOwnerFields* out) noexcept {
-    if (padObj < 0x10000ull || !out) return false;
+    if (!isValidUserPtr(padObj) || !out) return false;
     __try {
         out->state3C8 = *reinterpret_cast<const uint32_t*>(padObj + 0x3C8u);
         const uintptr_t owner = *reinterpret_cast<const uintptr_t*>(padObj - 8u);
-        if (owner >= 0x10000ull) {
+        if (isValidUserPtr(owner)) {
             out->owner10 = *reinterpret_cast<const uint32_t*>(owner + 0x10u);
             out->owner2C = *reinterpret_cast<const uint32_t*>(owner + 0x2Cu);
             out->owner2F = *reinterpret_cast<const uint8_t*>(owner + 0x2Fu);
@@ -84,7 +101,7 @@ bool sehReadPadOwnerFields(uintptr_t padObj, PadOwnerFields* out) noexcept {
         }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_sehFaults.fetch_add(1u, std::memory_order_relaxed);
+        noteSehFault(SehFaultSite::kPadOwner);
         return false;
     }
 }
@@ -183,7 +200,18 @@ uint64_t __fastcall detourAdmissionStore(
     const uint64_t ret = g_origStore ? g_origStore(renderCtx, record, a3, a4, a5) : 0u;
     if (g_storeGate.load(std::memory_order_acquire) != 0u && g_cb.afterStore) {
         uintptr_t node = 0u;
-        if (sehReadPtr(record + kRecordNodeOffset, node)) {
+        const bool gotNode = sehReadPtr(record + kRecordNodeOffset, node, SehFaultSite::kStoreNode);
+        if (!g_storeProbeCaptured.load(std::memory_order_relaxed)) {
+            if (!g_storeProbeCaptured.exchange(true, std::memory_order_acq_rel)) {
+                g_probeA1.store(renderCtx, std::memory_order_relaxed);
+                g_probeA2.store(record, std::memory_order_relaxed);
+                g_probeA3.store(a3, std::memory_order_relaxed);
+                g_probeA4.store(a4, std::memory_order_relaxed);
+                g_probeA5.store(a5, std::memory_order_relaxed);
+                g_probeNode.store(gotNode ? node : 0u, std::memory_order_relaxed);
+            }
+        }
+        if (gotNode && isValidUserPtr(node)) {
             if (g_cb.afterStore(renderCtx, record, node, t_currentRig)) {
                 sehCullRecord(record);
             }
@@ -265,31 +293,31 @@ bool installOneWithRelay(
 // Public SEH Helpers
 // ============================================================================
 
-bool sehReadBytes(uintptr_t addr, void* outBuf, size_t len) noexcept {
-    return sehCopyRaw(addr, outBuf, len);
+bool sehReadBytes(uintptr_t addr, void* outBuf, size_t len, SehFaultSite site) noexcept {
+    return sehCopyRaw(addr, outBuf, len, site);
 }
 
-bool sehReadPtr(uintptr_t addr, uintptr_t& outPtr) noexcept {
-    return sehCopyRaw(addr, &outPtr, sizeof(outPtr));
+bool sehReadPtr(uintptr_t addr, uintptr_t& outPtr, SehFaultSite site) noexcept {
+    return sehCopyRaw(addr, &outPtr, sizeof(outPtr), site);
 }
 
-bool sehReadU32(uintptr_t addr, uint32_t& outVal) noexcept {
-    return sehCopyRaw(addr, &outVal, sizeof(outVal));
+bool sehReadU32(uintptr_t addr, uint32_t& outVal, SehFaultSite site) noexcept {
+    return sehCopyRaw(addr, &outVal, sizeof(outVal), site);
 }
 
-bool sehReadVec3(uintptr_t addr, Vec3& outVec) noexcept {
+bool sehReadVec3(uintptr_t addr, Vec3& outVec, SehFaultSite site) noexcept {
     float raw[3]{};
-    if (!sehCopyRaw(addr, raw, sizeof(raw))) return false;
+    if (!sehCopyRaw(addr, raw, sizeof(raw), site)) return false;
     Vec3 v{raw[0], raw[1], raw[2]};
     if (!isFinite(v)) return false;
     outVec = v;
     return true;
 }
 
-bool sehReadCString(uintptr_t addr, char* outBuf, size_t maxLen) noexcept {
+bool sehReadCString(uintptr_t addr, char* outBuf, size_t maxLen, SehFaultSite site) noexcept {
     if (!outBuf || maxLen == 0) return false;
     outBuf[0] = '\0';
-    if (addr < 0x10000ull) return false;
+    if (!isValidUserPtr(addr)) return false;
     __try {
         const auto* src = reinterpret_cast<const char*>(addr);
         size_t i = 0;
@@ -301,16 +329,16 @@ bool sehReadCString(uintptr_t addr, char* outBuf, size_t maxLen) noexcept {
         outBuf[maxLen - 1] = '\0';
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_sehFaults.fetch_add(1u, std::memory_order_relaxed);
+        noteSehFault(site);
         outBuf[0] = '\0';
         return false;
     }
 }
 
 bool sehCullRecord(uintptr_t recordAddr) noexcept {
-    if (recordAddr < 0x10000ull) return false;
-    const bool okAdmitted = sehWriteU8(recordAddr + kRecordAdmittedOffset, 0u);
-    const bool okMask = sehWriteU32(recordAddr + kRecordViewMaskOffset, 0u);
+    if (!isValidUserPtr(recordAddr)) return false;
+    const bool okAdmitted = sehWriteU8(recordAddr + kRecordAdmittedOffset, 0u, SehFaultSite::kCullWrite);
+    const bool okMask = sehWriteU32(recordAddr + kRecordViewMaskOffset, 0u, SehFaultSite::kCullWrite);
     return okAdmitted && okMask;
 }
 
@@ -479,6 +507,25 @@ uint64_t getSehFaultCount() noexcept {
     return g_sehFaults.load(std::memory_order_relaxed);
 }
 
+uint64_t getSehFaultSiteCount(SehFaultSite site) noexcept {
+    const size_t idx = static_cast<size_t>(site);
+    if (idx >= static_cast<size_t>(SehFaultSite::kCount)) return 0u;
+    return g_sehSiteFaults[idx].load(std::memory_order_relaxed);
+}
+
+StoreProbeSample getStoreProbeSample() noexcept {
+    StoreProbeSample out{};
+    if (!g_storeProbeCaptured.load(std::memory_order_acquire)) return out;
+    out.valid = true;
+    out.a1 = g_probeA1.load(std::memory_order_relaxed);
+    out.a2 = g_probeA2.load(std::memory_order_relaxed);
+    out.a3 = g_probeA3.load(std::memory_order_relaxed);
+    out.a4 = g_probeA4.load(std::memory_order_relaxed);
+    out.a5 = g_probeA5.load(std::memory_order_relaxed);
+    out.node = g_probeNode.load(std::memory_order_relaxed);
+    return out;
+}
+
 } // namespace edpe::station_opt
 
 #else // !_WIN32 stub for pure-logic Linux tests
@@ -494,11 +541,13 @@ void setProducerBGate(bool) noexcept {}
 void setPadGate(bool) noexcept {}
 uintptr_t currentThreadRig() noexcept { return 0u; }
 uint64_t getSehFaultCount() noexcept { return 0u; }
-bool sehReadBytes(uintptr_t, void*, size_t) noexcept { return false; }
-bool sehReadPtr(uintptr_t, uintptr_t&) noexcept { return false; }
-bool sehReadU32(uintptr_t, uint32_t&) noexcept { return false; }
-bool sehReadVec3(uintptr_t, Vec3&) noexcept { return false; }
-bool sehReadCString(uintptr_t, char*, size_t) noexcept { return false; }
+uint64_t getSehFaultSiteCount(SehFaultSite) noexcept { return 0u; }
+StoreProbeSample getStoreProbeSample() noexcept { return {}; }
+bool sehReadBytes(uintptr_t, void*, size_t, SehFaultSite) noexcept { return false; }
+bool sehReadPtr(uintptr_t, uintptr_t&, SehFaultSite) noexcept { return false; }
+bool sehReadU32(uintptr_t, uint32_t&, SehFaultSite) noexcept { return false; }
+bool sehReadVec3(uintptr_t, Vec3&, SehFaultSite) noexcept { return false; }
+bool sehReadCString(uintptr_t, char*, size_t, SehFaultSite) noexcept { return false; }
 bool sehCullRecord(uintptr_t) noexcept { return false; }
 
 } // namespace edpe::station_opt
