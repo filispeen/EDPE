@@ -2,6 +2,9 @@
 #include "elite_camera.h"
 #include <cstring>
 #include "motion_shader.h"
+#if defined(EDPE_HAS_PRECOMPILED_MOTION_SHADERS) && EDPE_HAS_PRECOMPILED_MOTION_SHADERS
+#include "motion_shaders_dxbc.h"
+#endif
 #include "renderdoc_support.h"
 #include "log.h"
 
@@ -49,6 +52,25 @@ bool isMotionDiagEnabled() {
     return s_diag;
 }
 
+#if defined(EDPE_HAS_PRECOMPILED_MOTION_SHADERS) && EDPE_HAS_PRECOMPILED_MOTION_SHADERS
+bool forceRuntimeMotionCompile() {
+    static const bool s_force = []() {
+        wchar_t buf[16]{};
+        const DWORD len = GetEnvironmentVariableW(L"EDPE_MOTION_FORCE_RUNTIME_COMPILE", buf, 16);
+        return len == 1 && buf[0] == L'1';
+    }();
+    return s_force;
+}
+#endif
+
+bool usePrecompiledMotionShaders() {
+#if defined(EDPE_HAS_PRECOMPILED_MOTION_SHADERS) && EDPE_HAS_PRECOMPILED_MOTION_SHADERS
+    return !forceRuntimeMotionCompile();
+#else
+    return false;
+#endif
+}
+
 bool compileMotionComputeShader(ID3D11Device* device,
                                 const D3D_SHADER_MACRO* macros,
                                 const char* entryPoint,
@@ -91,6 +113,47 @@ bool compileMotionComputeShader(ID3D11Device* device,
 
 } // namespace
 
+bool createMotionComputeShaderFromDxbc(ID3D11Device* device,
+                                       const void* bytecode,
+                                       std::size_t bytecodeSize,
+                                       const wchar_t* tag,
+                                       Microsoft::WRL::ComPtr<ID3D11ComputeShader>& outShader) {
+    if (!device || !bytecode || bytecodeSize < 32u || (bytecodeSize % 4u) != 0u) {
+        wchar_t msg[256]{};
+        swprintf_s(msg, L"EDPE: MotionPass precompiled DXBC(%ls) invalid header/size (ptr=%p size=%zu)",
+            tag ? tag : L"cs", bytecode, bytecodeSize);
+        EdpeLog(msg);
+        return false;
+    }
+    const auto* bytes = static_cast<const unsigned char*>(bytecode);
+    if (bytes[0] != 0x44u || bytes[1] != 0x58u || bytes[2] != 0x42u || bytes[3] != 0x43u) {
+        wchar_t msg[256]{};
+        swprintf_s(msg, L"EDPE: MotionPass precompiled DXBC(%ls) bad magic (0x%02X%02X%02X%02X)",
+            tag ? tag : L"cs",
+            static_cast<unsigned>(bytes[0]), static_cast<unsigned>(bytes[1]),
+            static_cast<unsigned>(bytes[2]), static_cast<unsigned>(bytes[3]));
+        EdpeLog(msg);
+        return false;
+    }
+    const HRESULT hr = device->CreateComputeShader(bytecode, bytecodeSize, nullptr, &outShader);
+    if (FAILED(hr) || !outShader) {
+        wchar_t msg[256]{};
+        swprintf_s(msg, L"EDPE: MotionPass CreateComputeShader(%ls, precompiled %zuB) failed hr=0x%08X",
+            tag ? tag : L"cs", bytecodeSize, static_cast<unsigned>(hr));
+        EdpeLog(msg);
+        return false;
+    }
+    return true;
+}
+
+bool MotionPass::hasPrecompiledShaders() {
+#if defined(EDPE_HAS_PRECOMPILED_MOTION_SHADERS) && EDPE_HAS_PRECOMPILED_MOTION_SHADERS
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool MotionPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
     if (!device || !context || device_ ||
         device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0 ||
@@ -113,16 +176,31 @@ bool MotionPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) 
         FAILED(device->CheckFormatSupport(DXGI_FORMAT_R32_FLOAT, &depth_support)) ||
         !(depth_support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) return false;
 
-    D3D_SHADER_MACRO macrosBase[5]{};
-    int baseMacroCount = 0;
-    macrosBase[baseMacroCount++] = {"EDPE_MOTION_HAS_WEAPON", "0"};
-    macrosBase[baseMacroCount++] = {"EDPE_MOTION_HAS_CELESTIAL", "0"};
-    macrosBase[baseMacroCount++] = {"EDPE_MOTION_GPU_CAMERAS", "0"};
-    if (isWineRuntime()) {
-        macrosBase[baseMacroCount++] = {"EDPE_NO_GATHER", "1"};
+    const bool usePrecompiled = usePrecompiledMotionShaders();
+    bool baseShaderOk = false;
+#if defined(EDPE_HAS_PRECOMPILED_MOTION_SHADERS) && EDPE_HAS_PRECOMPILED_MOTION_SHADERS
+    if (usePrecompiled) {
+        baseShaderOk = createMotionComputeShaderFromDxbc(
+            device,
+            edpe::precompiled::kMotionCsBaseDxbc,
+            edpe::precompiled::kMotionCsBaseDxbcSize,
+            L"cs_base",
+            compute_);
     }
-    macrosBase[baseMacroCount] = {nullptr, nullptr};
-    if (!compileMotionComputeShader(device, macrosBase, "cs", L"cs_base", compute_)) {
+#endif
+    if (!usePrecompiled) {
+        D3D_SHADER_MACRO macrosBase[5]{};
+        int baseMacroCount = 0;
+        macrosBase[baseMacroCount++] = {"EDPE_MOTION_HAS_WEAPON", "0"};
+        macrosBase[baseMacroCount++] = {"EDPE_MOTION_HAS_CELESTIAL", "0"};
+        macrosBase[baseMacroCount++] = {"EDPE_MOTION_GPU_CAMERAS", "0"};
+        if (isWineRuntime()) {
+            macrosBase[baseMacroCount++] = {"EDPE_NO_GATHER", "1"};
+        }
+        macrosBase[baseMacroCount] = {nullptr, nullptr};
+        baseShaderOk = compileMotionComputeShader(device, macrosBase, "cs", L"cs_base", compute_);
+    }
+    if (!baseShaderOk) {
         return false;
     }
 
@@ -143,9 +221,10 @@ bool MotionPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) 
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(device->CreateBuffer(&desc, nullptr, &constants_))) return false;
     device_ = device;
-    wchar_t initMsg[160]{};
-    swprintf_s(initMsg, L"EDPE: MotionPass initialized (wine=%d flags=0x%X ctxState=%d)",
-        isWineRuntime() ? 1 : 0, motionCompileFlags(), state_ ? 1 : 0);
+    using_precompiled_shaders_ = usePrecompiled;
+    wchar_t initMsg[192]{};
+    swprintf_s(initMsg, L"EDPE: MotionPass initialized (wine=%d precompiled=%d flags=0x%X ctxState=%d)",
+        isWineRuntime() ? 1 : 0, using_precompiled_shaders_ ? 1 : 0, motionCompileFlags(), state_ ? 1 : 0);
     EdpeLog(initMsg);
     return true;
 }
@@ -154,6 +233,16 @@ bool MotionPass::ensureFullComputeShader() {
     if (compute_full_) return true;
     if (compute_full_attempted_ || !device_) return false;
     compute_full_attempted_ = true;
+#if defined(EDPE_HAS_PRECOMPILED_MOTION_SHADERS) && EDPE_HAS_PRECOMPILED_MOTION_SHADERS
+    if (using_precompiled_shaders_) {
+        return createMotionComputeShaderFromDxbc(
+            device_.Get(),
+            edpe::precompiled::kMotionCsFullDxbc,
+            edpe::precompiled::kMotionCsFullDxbcSize,
+            L"cs_full",
+            compute_full_);
+    }
+#endif
     D3D_SHADER_MACRO macrosFull[5]{};
     int fullMacroCount = 0;
     macrosFull[fullMacroCount++] = {"EDPE_MOTION_HAS_WEAPON", "1"};
@@ -170,6 +259,16 @@ bool MotionPass::ensureGpuComputeShader() {
     if (compute_gpu_) return true;
     if (compute_gpu_attempted_ || !device_) return false;
     compute_gpu_attempted_ = true;
+#if defined(EDPE_HAS_PRECOMPILED_MOTION_SHADERS) && EDPE_HAS_PRECOMPILED_MOTION_SHADERS
+    if (using_precompiled_shaders_) {
+        return createMotionComputeShaderFromDxbc(
+            device_.Get(),
+            edpe::precompiled::kMotionCsGpuDxbc,
+            edpe::precompiled::kMotionCsGpuDxbcSize,
+            L"cs_gpu",
+            compute_gpu_);
+    }
+#endif
     D3D_SHADER_MACRO macrosGpu[5]{};
     int gpuMacroCount = 0;
     macrosGpu[gpuMacroCount++] = {"EDPE_MOTION_HAS_WEAPON", "0"};
@@ -186,6 +285,16 @@ bool MotionPass::ensureCockpitTileShader() {
     if (cockpit_tile_cs_) return true;
     if (cockpit_tile_attempted_ || !device_) return false;
     cockpit_tile_attempted_ = true;
+#if defined(EDPE_HAS_PRECOMPILED_MOTION_SHADERS) && EDPE_HAS_PRECOMPILED_MOTION_SHADERS
+    if (using_precompiled_shaders_) {
+        return createMotionComputeShaderFromDxbc(
+            device_.Get(),
+            edpe::precompiled::kMotionCsCockpitTilesDxbc,
+            edpe::precompiled::kMotionCsCockpitTilesDxbcSize,
+            L"cs_cockpit_tiles",
+            cockpit_tile_cs_);
+    }
+#endif
     D3D_SHADER_MACRO macrosTile[3]{};
     int macroCount = 0;
     macrosTile[macroCount++] = {"EDPE_COCKPIT_TILE_PASS", "1"};
@@ -200,6 +309,16 @@ bool MotionPass::ensureFgDilateShader() {
     if (fg_dilate_cs_) return true;
     if (fg_dilate_attempted_ || !device_) return false;
     fg_dilate_attempted_ = true;
+#if defined(EDPE_HAS_PRECOMPILED_MOTION_SHADERS) && EDPE_HAS_PRECOMPILED_MOTION_SHADERS
+    if (using_precompiled_shaders_) {
+        return createMotionComputeShaderFromDxbc(
+            device_.Get(),
+            edpe::precompiled::kMotionCsFgDilateDxbc,
+            edpe::precompiled::kMotionCsFgDilateDxbcSize,
+            L"cs_fg_dilate_mvec",
+            fg_dilate_cs_);
+    }
+#endif
     const D3D_SHADER_MACRO macrosDilate[] = {
         {"EDPE_FG_DILATE_PASS", "1"},
         {nullptr, nullptr},
@@ -213,11 +332,25 @@ bool MotionPass::ensureDiagResources() {
     if (diag_attempted_ || !device_) return false;
     diag_attempted_ = true;
 
-    const D3D_SHADER_MACRO macrosDiag[] = {
-        {"EDPE_MOTION_DIAG_PASS", "1"},
-        {nullptr, nullptr},
-    };
-    if (!compileMotionComputeShader(device_.Get(), macrosDiag, "cs_diag", L"cs_diag", diag_cs_)) {
+    bool diagShaderOk = false;
+#if defined(EDPE_HAS_PRECOMPILED_MOTION_SHADERS) && EDPE_HAS_PRECOMPILED_MOTION_SHADERS
+    if (using_precompiled_shaders_) {
+        diagShaderOk = createMotionComputeShaderFromDxbc(
+            device_.Get(),
+            edpe::precompiled::kMotionCsDiagDxbc,
+            edpe::precompiled::kMotionCsDiagDxbcSize,
+            L"cs_diag",
+            diag_cs_);
+    }
+#endif
+    if (!using_precompiled_shaders_) {
+        const D3D_SHADER_MACRO macrosDiag[] = {
+            {"EDPE_MOTION_DIAG_PASS", "1"},
+            {nullptr, nullptr},
+        };
+        diagShaderOk = compileMotionComputeShader(device_.Get(), macrosDiag, "cs_diag", L"cs_diag", diag_cs_);
+    }
+    if (!diagShaderOk) {
         diag_cs_.Reset();
         diag_disabled_ = true;
         EdpeLog(L"EDPE: MotionPass Gate A0 diag shader init failed; disabling diagnostics");
@@ -1226,6 +1359,55 @@ void MotionPass::clear(ID3D11DeviceContext* context) {
     if (reactive_output_uav_) {
         context->ClearUnorderedAccessViewFloat(reactive_output_uav_.Get(), zero);
     }
+}
+
+bool MotionPass::runDiagSmokeTest(ID3D11ShaderResourceView* depth,
+                                  ID3D11ShaderResourceView* prevDepth,
+                                  float outDiag[16]) {
+    if (!device_ || !context_ || !depth || !outDiag ||
+        !active_output_srv_ || !class_output_srv_ || !ensureDiagResources()) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<ID3DDeviceContextState> prior;
+    const bool swappedState = (state_ != nullptr);
+    if (swappedState) {
+        context_->SwapDeviceContextState(state_.Get(), &prior);
+    }
+
+    ID3D11Buffer* diagCb = constants_.Get();
+    ID3D11ShaderResourceView* diagSrvs[4] = {
+        depth,
+        prevDepth,
+        active_output_srv_,
+        class_output_srv_.Get()
+    };
+    ID3D11UnorderedAccessView* diagUav = diag_uav_.Get();
+    context_->CSSetShader(diag_cs_.Get(), nullptr, 0);
+    context_->CSSetConstantBuffers(0, 1, &diagCb);
+    context_->CSSetShaderResources(0, 4, diagSrvs);
+    context_->CSSetUnorderedAccessViews(0, 1, &diagUav, nullptr);
+    context_->Dispatch(1u, 1u, 1u);
+
+    ID3D11UnorderedAccessView* nullUav = nullptr;
+    ID3D11ShaderResourceView* nullSrvs[4] = {nullptr, nullptr, nullptr, nullptr};
+    ID3D11Buffer* nullCb = nullptr;
+    context_->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    context_->CSSetShaderResources(0, 4, nullSrvs);
+    context_->CSSetConstantBuffers(0, 1, &nullCb);
+    context_->CSSetShader(nullptr, nullptr, 0);
+
+    context_->CopyResource(diag_staging_.Get(), diag_buf_.Get());
+    D3D11_MAPPED_SUBRESOURCE diagMapped{};
+    bool ok = false;
+    if (SUCCEEDED(context_->Map(diag_staging_.Get(), 0, D3D11_MAP_READ, 0, &diagMapped)) && diagMapped.pData) {
+        std::memcpy(outDiag, diagMapped.pData, 16u * sizeof(float));
+        context_->Unmap(diag_staging_.Get(), 0);
+        ok = true;
+    }
+    if (swappedState) {
+        context_->SwapDeviceContextState(prior.Get(), nullptr);
+    }
+    return ok;
 }
 
 } // namespace edpe

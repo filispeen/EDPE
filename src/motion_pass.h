@@ -2,6 +2,7 @@
 
 #include "temporal_math.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <d3d11_1.h>
 #include <wrl/client.h>
@@ -95,6 +96,11 @@ public:
     ID3D11Texture2D* fgDilatedMotionTexture() const { return fg_dilated_tex_.Get(); }
     ID3D11ShaderResourceView* fgDilatedMotion() const { return fg_dilated_srv_.Get(); }
     void clear(ID3D11DeviceContext* context);
+    static bool hasPrecompiledShaders();
+    bool isUsingPrecompiledShaders() const { return using_precompiled_shaders_; }
+    bool runDiagSmokeTest(ID3D11ShaderResourceView* depth,
+                          ID3D11ShaderResourceView* prevDepth,
+                          float outDiag[16]);
 
 private:
     bool ensureFullComputeShader();
@@ -138,6 +144,7 @@ private:
     bool cockpit_tile_attempted_ = false;
     bool fg_dilate_attempted_ = false;
     bool diag_attempted_ = false;
+    bool using_precompiled_shaders_ = false;
     bool diag_disabled_ = false;
     bool diag_skip_logged_ = false;
     uint64_t diag_frame_counter_ = 0;
@@ -191,5 +198,11 @@ private:
     UINT width_ = 0;
     UINT height_ = 0;
 };
+
+bool createMotionComputeShaderFromDxbc(ID3D11Device* device,
+                                       const void* bytecode,
+                                       std::size_t bytecodeSize,
+                                       const wchar_t* tag,
+                                       Microsoft::WRL::ComPtr<ID3D11ComputeShader>& outShader);
 
 } // namespace edpe

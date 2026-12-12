@@ -107,6 +107,7 @@ jobs:
         run: |
           python .github/scripts/test_experimental_issue_status.py
           python .github/scripts/test_parse_issue_logs.py
+          python tests/test_compile_motion_shaders.py
           python tests/check_linux_shaders.py
 
       - name: Upload Staged Binaries

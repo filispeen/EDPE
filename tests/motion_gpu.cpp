@@ -2059,6 +2059,94 @@ int testPureZTranslationCenterAndQuarter(ID3D11Device* device, ID3D11DeviceConte
     return 0;
 }
 
+int testPrecompiledDxbcValidationAndDiag(ID3D11Device* device, ID3D11DeviceContext* context, edpe::MotionPass& pass) {
+    // 1. Verify precompiled mode matches build configuration + EDPE_MOTION_FORCE_RUNTIME_COMPILE escape hatch.
+    wchar_t forceBuf[16]{};
+    const DWORD forceLen = GetEnvironmentVariableW(L"EDPE_MOTION_FORCE_RUNTIME_COMPILE", forceBuf, 16);
+    const bool forceRuntime = (forceLen == 1 && forceBuf[0] == L'1');
+    const bool expectPrecompiled = edpe::MotionPass::hasPrecompiledShaders() && !forceRuntime;
+    if (pass.isUsingPrecompiledShaders() != expectPrecompiled) {
+        return 510;
+    }
+
+    // 2. Negative DXBC validation tests on production loader helper (must return false cleanly without crashing).
+    ComPtr<ID3D11ComputeShader> badCs;
+    if (edpe::createMotionComputeShaderFromDxbc(device, nullptr, 64u, L"null", badCs) || badCs) {
+        return 511;
+    }
+    const std::array<unsigned char, 16> truncatedDxbc = {
+        0x44, 0x58, 0x42, 0x43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    if (edpe::createMotionComputeShaderFromDxbc(device, truncatedDxbc.data(), truncatedDxbc.size(), L"trunc", badCs) || badCs) {
+        return 512;
+    }
+    std::array<unsigned char, 33> unalignedDxbc{};
+    unalignedDxbc[0] = 0x44; unalignedDxbc[1] = 0x58; unalignedDxbc[2] = 0x42; unalignedDxbc[3] = 0x43;
+    if (edpe::createMotionComputeShaderFromDxbc(device, unalignedDxbc.data(), unalignedDxbc.size(), L"unaligned", badCs) || badCs) {
+        return 513;
+    }
+    std::array<unsigned char, 32> badMagicDxbc{};
+    badMagicDxbc[0] = 'N'; badMagicDxbc[1] = 'O'; badMagicDxbc[2] = 'P'; badMagicDxbc[3] = 'E';
+    if (edpe::createMotionComputeShaderFromDxbc(device, badMagicDxbc.data(), badMagicDxbc.size(), L"badmagic", badCs) || badCs) {
+        return 514;
+    }
+    std::array<unsigned char, 32> corruptPayloadDxbc{};
+    corruptPayloadDxbc[0] = 0x44; corruptPayloadDxbc[1] = 0x58; corruptPayloadDxbc[2] = 0x42; corruptPayloadDxbc[3] = 0x43;
+    if (edpe::createMotionComputeShaderFromDxbc(device, corruptPayloadDxbc.data(), corruptPayloadDxbc.size(), L"corrupt", badCs) || badCs) {
+        return 515;
+    }
+
+    // 3. Verify cs_diag (6th MotionPass shader variant) initializes and executes cleanly on WARP.
+    constexpr UINT W = 16;
+    constexpr UINT H = 16;
+    constexpr float kDepthVal = 0.01f;
+    D3D11_TEXTURE2D_DESC dDesc{};
+    dDesc.Width = W;
+    dDesc.Height = H;
+    dDesc.MipLevels = dDesc.ArraySize = 1;
+    dDesc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+    dDesc.SampleDesc.Count = 1;
+    dDesc.Usage = D3D11_USAGE_DEFAULT;
+    dDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MipLevels = 1;
+    const std::uint64_t packed =
+        static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(kDepthVal)) |
+        (static_cast<std::uint64_t>(0x04u) << 32);
+    std::vector<std::uint64_t> depthBuf(W * H, packed);
+    D3D11_SUBRESOURCE_DATA initData{depthBuf.data(), W * sizeof(std::uint64_t), 0};
+    ComPtr<ID3D11Texture2D> dTex;
+    ComPtr<ID3D11ShaderResourceView> dSrv;
+    if (FAILED(device->CreateTexture2D(&dDesc, &initData, &dTex)) ||
+        FAILED(device->CreateShaderResourceView(dTex.Get(), &srvDesc, &dSrv))) {
+        return 516;
+    }
+    (void)context;
+    const edpe::CameraProjection cam{{1,0,0,0, 0,1,0,0, 0,0,1,0}, 1.0f, 1.0f, 0.025f};
+    if (!pass.render(dSrv.Get(), cam, cam, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, dSrv.Get(),
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true)) {
+        return 517;
+    }
+    float diagOut[16]{};
+    if (!pass.runDiagSmokeTest(dSrv.Get(), dSrv.Get(), diagOut)) {
+        return 518;
+    }
+    // diagOut[0]=sd_c, [1]=pd_c, [2]=mv_c.x, [3]=mv_c.y, [4]=cl_c
+    if (!(std::fabs(diagOut[0] - kDepthVal) < 1e-5f) ||
+        !(std::fabs(diagOut[1] - kDepthVal) < 1e-5f) ||
+        !(std::fabs(diagOut[2]) < 0.05f) ||
+        !(std::fabs(diagOut[3]) < 0.05f) ||
+        !(std::fabs(diagOut[4] - static_cast<float>(edpe::MotionPixelClass::World)) < 0.01f)) {
+        return 519;
+    }
+
+    return 0;
+}
+
 int testFgDilateMvec(ID3D11Device* device, ID3D11DeviceContext* context) {
     constexpr UINT W = 8, H = 8;
     auto half = [](float v) -> std::uint16_t {
@@ -3653,6 +3741,9 @@ int main() {
         return rc;
     }
     if (const int rc = testPureZTranslationCenterAndQuarter(device.Get(), context.Get(), pass); rc != 0) {
+        return rc;
+    }
+    if (const int rc = testPrecompiledDxbcValidationAndDiag(device.Get(), context.Get(), pass); rc != 0) {
         return rc;
     }
 
