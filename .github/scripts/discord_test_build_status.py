@@ -51,14 +51,16 @@ def discord_request(
     url: str,
     token: str,
     method: str,
-    payload: dict[str, Any],
+    payload: dict[str, Any] | None = None,
 ) -> tuple[int, Any]:
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {
         "Authorization": f"Bot {token}",
         "User-Agent": USER_AGENT,
-        "Content-Type": "application/json; charset=utf-8",
     }
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
@@ -413,31 +415,22 @@ def main() -> int:
 
         if phase == "finish":
             all_ok, any_cancelled = is_build_successful(env)
-            payload = build_success_payload(env) if all_ok else build_failure_payload(env, any_cancelled)
-            if message_id:
-                discord_request(
-                    f"{DISCORD_API_BASE}/channels/{channel_id}/messages/{message_id}",
-                    token,
-                    "PATCH",
-                    payload,
-                )
-                status_text = "success" if all_ok else ("cancelled" if any_cancelled else "failure")
-                print(f"Replaced Discord embed with final {status_text} state (message {message_id}).")
-                if all_ok:
-                    ping_payload = build_role_ping_payload(env)
-                    if ping_payload:
+            if all_ok:
+                if message_id:
+                    try:
                         discord_request(
-                            f"{DISCORD_API_BASE}/channels/{channel_id}/messages",
+                            f"{DISCORD_API_BASE}/channels/{channel_id}/messages/{message_id}",
                             token,
-                            "POST",
-                            ping_payload,
+                            "DELETE",
                         )
-                        print("Sent separate role ping.")
-            else:
-                if all_ok:
-                    ping_payload = build_role_ping_payload(env)
-                    if ping_payload:
-                        payload.update(ping_payload)
+                        print(f"Deleted Discord progress embed (message {message_id}).")
+                    except Exception as del_exc:
+                        print(f"::warning::Failed to delete progress message {message_id}: {del_exc}")
+
+                payload = build_success_payload(env)
+                ping_payload = build_role_ping_payload(env)
+                if ping_payload:
+                    payload.update(ping_payload)
                 discord_request(
                     f"{DISCORD_API_BASE}/channels/{channel_id}/messages",
                     token,
@@ -445,6 +438,26 @@ def main() -> int:
                     payload,
                 )
                 print(f"Posted final Discord test build announcement to channel {channel_id}.")
+                return 0
+
+            payload = build_failure_payload(env, any_cancelled)
+            if message_id:
+                discord_request(
+                    f"{DISCORD_API_BASE}/channels/{channel_id}/messages/{message_id}",
+                    token,
+                    "PATCH",
+                    payload,
+                )
+                status_text = "cancelled" if any_cancelled else "failure"
+                print(f"Replaced Discord embed with final {status_text} state (message {message_id}).")
+            else:
+                discord_request(
+                    f"{DISCORD_API_BASE}/channels/{channel_id}/messages",
+                    token,
+                    "POST",
+                    payload,
+                )
+                print(f"Posted final Discord test build failure notice to channel {channel_id}.")
             return 0
 
         print(f"Unknown PHASE '{phase}'; skipping.", file=sys.stderr)
