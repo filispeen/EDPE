@@ -2199,6 +2199,19 @@ static std::atomic<unsigned> s_scene_writes_since_eval{0};
 static std::atomic<unsigned> s_cb1_writes_since_eval{0};
 static edpe::ProjectionJitter s_fast_active_jitter{};
 
+static void currentJitterRenderDims(UINT& outW, UINT& outH) noexcept {
+    const UINT scW = s_swapchain_width.load(std::memory_order_relaxed);
+    const UINT scH = s_swapchain_height.load(std::memory_order_relaxed);
+    const UINT reconW = s_recon_output_width.load(std::memory_order_relaxed);
+    const UINT reconH = s_recon_output_height.load(std::memory_order_relaxed);
+    const UINT effOutW = reconW ? reconW : scW;
+    const UINT effOutH = reconH ? reconH : scH;
+    const UINT sceneW = s_observed_scene_width.load(std::memory_order_relaxed);
+    const UINT sceneH = s_observed_scene_height.load(std::memory_order_relaxed);
+    outW = (sceneW > 0 && (!effOutW || sceneW <= effOutW)) ? sceneW : effOutW;
+    outH = (sceneH > 0 && (!effOutH || sceneH <= effOutH)) ? sceneH : effOutH;
+}
+
 edpe::ProjectionJitter getOrUpdateSceneProjectionJitter() {
     if (!s_scene_jitter_consumed.load(std::memory_order_acquire)) {
         return s_fast_active_jitter;
@@ -9199,12 +9212,12 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                     if (s_dot208_matched) {
                         bool dot_modified = false;
                         bool dot_already_upstream = false;
+                        UINT jitRenderW = 0, jitRenderH = 0;
+                        currentJitterRenderDims(jitRenderW, jitRenderH);
                         edpe::NdcOffset existing_ndc_offset{};
                         const bool has_existing_dot_ndc =
                             edpe::estimateEliteTransposeBlockNdcOffset(local_dot16, &existing_ndc_offset) &&
-                            std::isfinite(existing_ndc_offset.x) && std::isfinite(existing_ndc_offset.y) &&
-                            (std::fabs(existing_ndc_offset.x) > 1e-6f || std::fabs(existing_ndc_offset.y) > 1e-6f) &&
-                            std::fabs(existing_ndc_offset.x) <= 0.05f && std::fabs(existing_ndc_offset.y) <= 0.05f;
+                            edpe::isSubpixelNdcOffset(existing_ndc_offset, jitRenderW, jitRenderH);
                         const bool deferVpForLargeTranslation =
                             winJitActive && edpe::hasLargeEliteTransposeTranslation(local_dot16);
                         if (deferVpForLargeTranslation) {
@@ -9356,12 +9369,12 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 !edpe::cobra_camera::frameWindow().mapModeActive.load(std::memory_order_relaxed);
             bool upstream_cb1_had_jitter = false;
             alignas(16) float local_upstream_jittered_proj1080[16]{};
+            UINT cb1JitRenderW = 0, cb1JitRenderH = 0;
+            currentJitterRenderDims(cb1JitRenderW, cb1JitRenderH);
             edpe::NdcOffset existing_ndc_offset{};
             if (!memoSameProj &&
                 edpe::estimateEliteBlockNdcOffset(local_proj1080, &existing_ndc_offset) &&
-                std::isfinite(existing_ndc_offset.x) && std::isfinite(existing_ndc_offset.y) &&
-                (std::fabs(existing_ndc_offset.x) > 1e-6f || std::fabs(existing_ndc_offset.y) > 1e-6f) &&
-                std::fabs(existing_ndc_offset.x) <= 0.05f && std::fabs(existing_ndc_offset.y) <= 0.05f) {
+                edpe::isSubpixelNdcOffset(existing_ndc_offset, cb1JitRenderW, cb1JitRenderH)) {
                 float unjittered_block[16]{};
                 const edpe::ProjectionJitter unjitter{0.0f, 0.0f, -existing_ndc_offset.x, -existing_ndc_offset.y};
                 if (edpe::jitterEliteProjectionBlock(local_proj1080, unjittered_block, unjitter)) {

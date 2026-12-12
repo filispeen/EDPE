@@ -1252,5 +1252,31 @@ int main() {
         if (cameraOriginNearZero) return 191;
     }
 
+    // Issue #30: isSubpixelNdcOffset accepts genuine Halton subpixel jitter (<= 0.75 px)
+    // and rejects legitimate multi-pixel oblique/off-center projection offsets (e.g. ~24 px
+    // sky/atmosphere CB0 offsets at 2560x1080 that were previously stripped by the 0.05 NDC cap).
+    {
+        // All 32 Halton (2, 3) jitter phases at 2560x1080 and 1280x720 must be recognized as subpixel.
+        for (std::uint64_t f = 0; f < 32; ++f) {
+            const auto j2560 = edpe::projectionJitter(f, 2560u, 1080u, 32u);
+            if (!edpe::isSubpixelNdcOffset({j2560.ndcX, j2560.ndcY}, 2560u, 1080u)) return 192;
+            const auto j720 = edpe::projectionJitter(f, 1280u, 720u, 32u);
+            if (!edpe::isSubpixelNdcOffset({j720.ndcX, j720.ndcY}, 1280u, 720u)) return 193;
+        }
+        // ~24 px horizontal / vertical off-center shift at 2560x1080 (~0.01875 / ~0.04444 NDC) must NOT be stripped.
+        if (edpe::isSubpixelNdcOffset({2.0f * 24.0f / 2560.0f, 0.0f}, 2560u, 1080u)) return 194;
+        if (edpe::isSubpixelNdcOffset({0.0f, 2.0f * 24.0f / 1080.0f}, 2560u, 1080u)) return 195;
+        // Even a 2 px shift at 2560x1080 is non-subpixel and must be rejected.
+        if (edpe::isSubpixelNdcOffset({2.0f * 2.0f / 2560.0f, 0.0f}, 2560u, 1080u)) return 196;
+        if (edpe::isSubpixelNdcOffset({0.0f, 2.0f * 2.0f / 1080.0f}, 2560u, 1080u)) return 197;
+        // Zero and non-finite offsets must be rejected.
+        if (edpe::isSubpixelNdcOffset({0.0f, 0.0f}, 2560u, 1080u)) return 198;
+        if (edpe::isSubpixelNdcOffset({std::numeric_limits<float>::quiet_NaN(), 0.0f}, 2560u, 1080u)) return 199;
+        if (edpe::isSubpixelNdcOffset({0.0f, std::numeric_limits<float>::infinity()}, 2560u, 1080u)) return 200;
+        // Fallback when render dims are not yet observed (0x0) still rejects ~24 px shifts.
+        if (edpe::isSubpixelNdcOffset({0.01875f, 0.0f}, 0u, 0u)) return 201;
+        if (!edpe::isSubpixelNdcOffset({0.0003f, -0.0005f}, 0u, 0u)) return 202;
+    }
+
     return 0; // All temporal math tests passed
 }

@@ -250,6 +250,26 @@ struct NdcOffset {
     float x, y;
 };
 
+// True when an estimated projection-block NDC offset is a non-zero subpixel jitter offset
+// (at most 0.75 px = 1.5 / renderDim in NDC) rather than a legitimate multi-pixel oblique or
+// off-center projection shift (such as Cobra's planet atmosphere / sky 192/208-byte CB0
+// passes whose off-center NDC offset can be ~0.015..0.045, i.e. ~20-32 px at 2560x1080).
+// Halton (2, 3) subpixel jitter is bounded by [-0.5, +0.5] px => |ndc| <= 1.0 / renderDim;
+// using 1.5 / renderDim (0.75 px) leaves ample float headroom while rejecting multi-pixel shifts.
+inline bool isSubpixelNdcOffset(const NdcOffset& offset,
+                                unsigned renderW,
+                                unsigned renderH) noexcept {
+    if (!std::isfinite(offset.x) || !std::isfinite(offset.y)) return false;
+    const float ax = std::fabs(offset.x);
+    const float ay = std::fabs(offset.y);
+    if (ax <= 1e-6f && ay <= 1e-6f) return false;
+    const unsigned effW = (renderW >= 320u) ? renderW : 320u;
+    const unsigned effH = (renderH >= 200u) ? renderH : 200u;
+    const float maxNdcX = 1.5f / static_cast<float>(effW);
+    const float maxNdcY = 1.5f / static_cast<float>(effH);
+    return ax <= maxNdcX && ay <= maxNdcY;
+}
+
 // Observation only: inverse of jitterEliteProjectionBlock. Rows 0..2 of the
 // 4x4 block are view-space inputs, columns are clip X, Y, Z, W; column W is
 // the view Z axis. For a rigid camera columns X and Y are orthogonal to column

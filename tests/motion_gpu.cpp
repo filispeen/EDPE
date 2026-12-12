@@ -3975,5 +3975,80 @@ int main() {
         return rc;
     }
 
+    // Issue #30: Ultrawide 2560x120 (same 2560 width and H % 16 == 8 dispatch remainder as 2560x1080)
+    // stationary sky (depth = 0) under nonzero Halton jitter must produce exact (0,0) MVs across
+    // the right (~24 px) and bottom (~24 px) edge bands with zero reactive spikes.
+    {
+        constexpr UINT kUwW = 2560, kUwH = 120;
+        std::vector<float> skyDepth(static_cast<size_t>(kUwW) * kUwH, 0.0f);
+        D3D11_TEXTURE2D_DESC skyDesc{};
+        skyDesc.Width = kUwW;
+        skyDesc.Height = kUwH;
+        skyDesc.MipLevels = 1;
+        skyDesc.ArraySize = 1;
+        skyDesc.Format = DXGI_FORMAT_R32_FLOAT;
+        skyDesc.SampleDesc.Count = 1;
+        skyDesc.Usage = D3D11_USAGE_IMMUTABLE;
+        skyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA skyInit{skyDepth.data(), kUwW * sizeof(float), 0};
+        ComPtr<ID3D11Texture2D> skyTex;
+        ComPtr<ID3D11ShaderResourceView> skySrv;
+        if (FAILED(device->CreateTexture2D(&skyDesc, &skyInit, &skyTex)) ||
+            FAILED(device->CreateShaderResourceView(skyTex.Get(), nullptr, &skySrv))) {
+            return 418;
+        }
+        edpe::CameraProjection skyCam{{1,0,0,0, 0,1,0,0, 0,0,1,0}, 0.725f, 0.725f * (2560.0f / 1080.0f), 0.025f};
+        const auto jitCur = edpe::projectionJitter(5u, kUwW, 1080u, 32u);
+        const auto jitPrev = edpe::projectionJitter(4u, kUwW, 1080u, 32u);
+        if (!pass.render(skySrv.Get(), skyCam, skyCam, kUwW, kUwH,
+                jitCur.pixelX, jitCur.pixelY, jitPrev.pixelX, jitPrev.pixelY,
+                /*reset=*/false, skySrv.Get(), /*preserveContextState=*/true,
+                /*zeroTranslation=*/false, /*enableClassOutput=*/false,
+                nullptr, nullptr, nullptr, 0u, /*clampCockpit=*/false,
+                /*enableReactiveOutput=*/true)) {
+            return 419;
+        }
+        D3D11_TEXTURE2D_DESC mvRbDesc{kUwW, kUwH, 1, 1, DXGI_FORMAT_R16G16_FLOAT, {1, 0},
+            D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+        D3D11_TEXTURE2D_DESC reactRbDesc{kUwW, kUwH, 1, 1, DXGI_FORMAT_R8_UNORM, {1, 0},
+            D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+        ComPtr<ID3D11Texture2D> mvRb, reactRb;
+        if (FAILED(device->CreateTexture2D(&mvRbDesc, nullptr, &mvRb)) ||
+            FAILED(device->CreateTexture2D(&reactRbDesc, nullptr, &reactRb))) {
+            return 420;
+        }
+        context->CopyResource(mvRb.Get(), pass.outputTexture());
+        context->CopyResource(reactRb.Get(), pass.reactiveTexture());
+        D3D11_MAPPED_SUBRESOURCE mvMap{}, reactMap{};
+        if (FAILED(context->Map(mvRb.Get(), 0, D3D11_MAP_READ, 0, &mvMap))) return 421;
+        for (UINT y = 0; y < kUwH; ++y) {
+            const auto* row = reinterpret_cast<const std::uint16_t*>(
+                static_cast<const std::uint8_t*>(mvMap.pData) + y * mvMap.RowPitch);
+            const UINT xStart = (y >= kUwH - 24u) ? 0u : (kUwW - 24u);
+            for (UINT x = xStart; x < kUwW; ++x) {
+                const float mx = DirectX::PackedVector::XMConvertHalfToFloat(row[x * 2 + 0]);
+                const float my = DirectX::PackedVector::XMConvertHalfToFloat(row[x * 2 + 1]);
+                if (!std::isfinite(mx) || !std::isfinite(my) ||
+                    std::fabs(mx) > 1e-3f || std::fabs(my) > 1e-3f) {
+                    context->Unmap(mvRb.Get(), 0);
+                    return 422;
+                }
+            }
+        }
+        context->Unmap(mvRb.Get(), 0);
+        if (FAILED(context->Map(reactRb.Get(), 0, D3D11_MAP_READ, 0, &reactMap))) return 423;
+        for (UINT y = 0; y < kUwH; ++y) {
+            const auto* row = static_cast<const std::uint8_t*>(reactMap.pData) + y * reactMap.RowPitch;
+            const UINT xStart = (y >= kUwH - 24u) ? 0u : (kUwW - 24u);
+            for (UINT x = xStart; x < kUwW; ++x) {
+                if (row[x] != 0u) {
+                    context->Unmap(reactRb.Get(), 0);
+                    return 424;
+                }
+            }
+        }
+        context->Unmap(reactRb.Get(), 0);
+    }
+
     return 0;
 }
