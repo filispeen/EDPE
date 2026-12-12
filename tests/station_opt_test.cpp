@@ -1,0 +1,614 @@
+#include "station_opt_core.h"
+#include "station_opt_gather.h"
+#include "station_opt_lockfree.h"
+#include "station_opt_pad_core.h"
+#include "station_opt_pass.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <thread>
+#include <vector>
+
+using namespace edpe::station_opt;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        ++g_checks;                                                              \
+        if (!(cond)) {                                                           \
+            ++g_failures;                                                        \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                                        \
+    } while (0)
+
+SealInput makeReadyInput(uint64_t nowMs) {
+    SealInput in{};
+    in.settingOn = true;
+    in.docked = true;
+    in.aboard = true;
+    in.padInHangar = true;
+    in.padR1 = 1;
+    in.cameraInBay = true;
+    in.cameraOutsideDist = 0.0f;
+    in.validCell = true;
+    in.nowMs = nowMs;
+    return in;
+}
+
+void engageSeal(SealState& st, uint64_t& nowMs) {
+    for (uint32_t i = 0; i < SealState::kCamEnterFrames; ++i) {
+        nowMs += 16;
+        sealStep(st, makeReadyInput(nowMs));
+    }
+}
+
+void testSealStateMachineAndPriority() {
+    SealState st{};
+    uint64_t now = 1000;
+    for (uint32_t i = 0; i < SealState::kCamEnterFrames - 1; ++i) {
+        now += 16;
+        sealStep(st, makeReadyInput(now));
+        CHECK(!st.sealed);
+    }
+    now += 16;
+    sealStep(st, makeReadyInput(now));
+    CHECK(st.sealed);
+    CHECK(st.enteredSealThisStep);
+    CHECK(st.shouldBumpRigEpoch);
+
+    // Priority check: all release conditions simultaneously -> kSettingOff wins
+    {
+        SealState p = st;
+        SealInput in = makeReadyInput(now + 16);
+        in.settingOn = false;
+        in.docked = false;
+        in.aboard = false;
+        in.originShifted = true;
+        in.padInHangar = false;
+        in.hangarChanged = true;
+        in.padMissingStreak = 5;
+        in.mechanismMoved = true;
+        in.padMoved = true;
+        sealStep(p, in);
+        CHECK(!p.sealed);
+        CHECK(p.lastReleaseReason == ReleaseReason::kSettingOff);
+    }
+
+    // kUndocked > kOnFoot
+    {
+        SealState p = st;
+        SealInput in = makeReadyInput(now + 16);
+        in.docked = false;
+        in.aboard = false;
+        in.originShifted = true;
+        sealStep(p, in);
+        CHECK(!p.sealed);
+        CHECK(p.lastReleaseReason == ReleaseReason::kUndocked);
+    }
+
+    // kOnFoot > kOriginShift, and prevents re-seal in lift/concourse
+    {
+        SealState p = st;
+        SealInput in = makeReadyInput(now + 16);
+        in.aboard = false;
+        in.originShifted = true;
+        sealStep(p, in);
+        CHECK(!p.sealed);
+        CHECK(p.lastReleaseReason == ReleaseReason::kOnFoot);
+
+        for (int i = 0; i < 20; ++i) {
+            in = makeReadyInput(now + 100 + static_cast<uint64_t>(i) * 16);
+            in.aboard = false;
+            sealStep(p, in);
+            CHECK(!p.sealed);
+        }
+    }
+
+    // kOriginShift > kPadLeftHangar, sets 2500 ms shiftHold, NOT bypassed by r1 edge!
+    {
+        SealState p = st;
+        uint64_t t = now + 100;
+        SealInput in = makeReadyInput(t);
+        in.originShifted = true;
+        in.padInHangar = false;
+        sealStep(p, in);
+        CHECK(!p.sealed);
+        CHECK(p.lastReleaseReason == ReleaseReason::kOriginShift);
+        CHECK(p.shiftHold);
+        CHECK(p.shouldBumpRigEpoch);
+
+        // Toggle r1: 1 -> 0 -> 1 inside 2500 ms window -> MUST NOT bypass shiftHold
+        t += 100;
+        in = makeReadyInput(t);
+        in.padInHangar = false;
+        in.padR1 = 0;
+        sealStep(p, in);
+        for (int i = 0; i < 20; ++i) {
+            t += 50; // total elapsed < 2500 ms
+            sealStep(p, makeReadyInput(t));
+            CHECK(!p.sealed);
+        }
+        // After 2500 ms expires, 10 frames re-seal cleanly
+        t = now + 100 + SealState::kOriginShiftHoldMs + 16;
+        engageSeal(p, t);
+        CHECK(p.sealed);
+    }
+
+    // kPadMissing after 3 consecutive informative passes
+    {
+        SealState p = st;
+        SealInput in = makeReadyInput(now + 16);
+        in.padMissingStreak = 2;
+        sealStep(p, in);
+        CHECK(p.sealed);
+        in.padMissingStreak = 3;
+        in.nowMs += 16;
+        sealStep(p, in);
+        CHECK(!p.sealed);
+        CHECK(p.lastReleaseReason == ReleaseReason::kPadMissing);
+    }
+
+    // kMechanismMoved: re-seal allowed either by 30-frame return OR by r1: 1->0->1 edge
+    {
+        SealState p = st;
+        uint64_t t = now + 100;
+        SealInput in = makeReadyInput(t);
+        in.mechanismMoved = true;
+        sealStep(p, in);
+        CHECK(!p.sealed);
+        CHECK(p.lastReleaseReason == ReleaseReason::kMechanismMoved);
+        CHECK(p.waitingMechReturn);
+
+        // Path A: r1 edge 1 -> 0 -> 1 clears waitingMechReturn
+        t += 16;
+        in = makeReadyInput(t);
+        in.padInHangar = false;
+        in.padR1 = 0;
+        sealStep(p, in);
+        engageSeal(p, t);
+        CHECK(p.sealed);
+
+        // Path B: 30 frames of mechanismsReturned at r1 == 1
+        t += 16;
+        in = makeReadyInput(t);
+        in.mechanismMoved = true;
+        sealStep(p, in);
+        CHECK(!p.sealed);
+        for (uint32_t i = 0; i < SealState::kMechReturnFrames; ++i) {
+            t += 16;
+            in = makeReadyInput(t);
+            in.mechanismsReturned = true;
+            sealStep(p, in);
+        }
+        CHECK(!p.waitingMechReturn);
+        engageSeal(p, t);
+        CHECK(p.sealed);
+    }
+
+    // kCameraLeft: >2 m outside for 10 consecutive frames
+    {
+        SealState p = st;
+        uint64_t t = now + 100;
+        for (uint32_t i = 0; i < SealState::kCamLeaveFrames - 1; ++i) {
+            t += 16;
+            SealInput in = makeReadyInput(t);
+            in.cameraInBay = false;
+            in.cameraOutsideDist = 2.5f;
+            sealStep(p, in);
+            CHECK(p.sealed);
+        }
+        t += 16;
+        SealInput in = makeReadyInput(t);
+        in.cameraInBay = false;
+        in.cameraOutsideDist = 2.5f;
+        sealStep(p, in);
+        CHECK(!p.sealed);
+        CHECK(p.lastReleaseReason == ReleaseReason::kCameraLeft);
+    }
+}
+
+void testSealRateGuardAndHangarWatch() {
+    SealRateGuard guard{};
+    for (int i = 0; i < 6; ++i) {
+        CHECK(guard.recordAttempt(10000 + static_cast<uint64_t>(i) * 5000));
+    }
+    CHECK(!guard.recordAttempt(45000));
+    CHECK(guard.blocked);
+    // Stays blocked until reset (hangar change / undock / setting toggle)
+    CHECK(!guard.recordAttempt(200000));
+    guard.reset();
+    CHECK(!guard.blocked);
+    CHECK(guard.recordAttempt(200000));
+
+    HangarWatch hw{};
+    // Time out after 300 frames with r1 == 0 (on surface / arrival)
+    for (uint32_t i = 0; i < HangarWatch::kTimeoutFrames; ++i) {
+        hw.step(true, 0, true, 0);
+    }
+    CHECK(hw.state == HangarWatchState::kTimedOut);
+    // r1 transitions 0 -> 1: MUST rearm!
+    hw.step(true, 1, true, 0);
+    CHECK(hw.rearmedThisStep);
+    CHECK(hw.state == HangarWatchState::kSearching);
+    // Matching shell locks
+    hw.step(true, 1, true, 0xABCD0000u);
+    CHECK(hw.state == HangarWatchState::kLocked);
+    CHECK(hw.lockedShellAddr == 0xABCD0000u);
+}
+
+void testSunAndSunShadowDecisions() {
+    SunState sun{};
+    // Outpost surface r0 == 0 does NOT disable sun
+    sunStep(sun, true, true, 0, true);
+    CHECK(!sun.sunSkipped);
+    // Inside hangar r0 == 1 or r0 == 3 disables sun
+    sunStep(sun, true, true, 1, true);
+    CHECK(sun.sunSkipped);
+    CHECK(sun.changedThisStep);
+    sunStep(sun, true, true, 3, true);
+    CHECK(sun.sunSkipped);
+    CHECK(!sun.changedThisStep);
+    // Stale reader restores sun
+    sunStep(sun, true, true, 1, false);
+    CHECK(!sun.sunSkipped);
+    // Setting off restores sun
+    sunStep(sun, false, true, 1, true);
+    CHECK(!sun.sunSkipped);
+
+    // sunShadowClearDecision: fail-closed inversion
+    auto d0 = sunShadowClearDecision(true, true, true, true, 0.0f);
+    CHECK(d0.shouldSkip && std::fabs(d0.occludedDepth - 1.0f) < 1e-6f);
+
+    auto d1 = sunShadowClearDecision(true, true, true, true, 1.0f);
+    CHECK(d1.shouldSkip && std::fabs(d1.occludedDepth - 0.0f) < 1e-6f);
+
+    auto dMid = sunShadowClearDecision(true, true, true, true, 0.5f);
+    CHECK(!dMid.shouldSkip);
+
+    auto dNan = sunShadowClearDecision(true, true, true, true, std::numeric_limits<float>::quiet_NaN());
+    CHECK(!dNan.shouldSkip);
+
+    auto dNoClear = sunShadowClearDecision(true, true, true, false, 0.0f);
+    CHECK(!dNoClear.shouldSkip);
+
+    auto dUnsealed = sunShadowClearDecision(false, true, true, true, 0.0f);
+    CHECK(!dUnsealed.shouldSkip);
+
+    auto dSunOn = sunShadowClearDecision(true, false, true, true, 0.0f);
+    CHECK(!dSunOn.shouldSkip);
+
+    auto dOptOff = sunShadowClearDecision(true, true, false, true, 0.0f);
+    CHECK(!dOptOff.shouldSkip);
+}
+
+void testGeometryAndMechanismLatch() {
+    // pickOwnPadSticky: tie-break A vs B within 60 m, 29 vs 30 absent frames
+    PadCandidate cands[2]{};
+    cands[0] = {0x2000, {10.0f, 0.0f, 0.0f}, PadSize::kLarge, 'B', true};
+    cands[1] = {0x3000, {11.0f, 0.0f, 0.0f}, PadSize::kLarge, 'A', true};
+    // Within 5 m distance, lateral dist diff is 1.0 m -> test exact lateral tie with A vs B
+    cands[0].pos = {0.0f, 10.0f, 0.0f};
+    cands[1].pos = {0.0f, 12.0f, 0.0f};
+    StickyPadState sticky{};
+    int idx = pickOwnPadSticky(sticky, cands, 2, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+    CHECK(idx == 1); // 'A' beats 'B' within 60 m on lateral tie
+    CHECK(sticky.stickyAddr == 0x3000);
+
+    // Absent for 29 frames -> does not replace
+    PadCandidate onlyB[1] = {cands[0]};
+    for (int i = 0; i < 29; ++i) {
+        idx = pickOwnPadSticky(sticky, onlyB, 1, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+        CHECK(idx == -1);
+        CHECK(sticky.stickyAddr == 0x3000);
+    }
+    // 30th absent frame -> replaces with B
+    idx = pickOwnPadSticky(sticky, onlyB, 1, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+    CHECK(idx == 0);
+    CHECK(sticky.stickyAddr == 0x2000);
+
+    // pickShell excludes Gate/Ramp/Skirt
+    CHECK(isShellName("HangerLarge_01"));
+    CHECK(!isShellName("HangerLarge_Gate"));
+    CHECK(!isShellName("HangerLarge_Ramp"));
+    CHECK(!isShellName("HangerLarge_Skirt"));
+    CHECK(!isMechanismName("TurboLift_01"));
+    CHECK(isMechanismName("HangarLift_Main"));
+
+    // keepNamedCell: kReach for Fleet Carrier DoorA0..DoorA3 whose center is outside
+    // box, even when camera is inside its bounding sphere
+    WorldTransform shellXf{};
+    shellXf.pos = {0.0f, 0.0f, 0.0f};
+    shellXf.basis = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    shellXf.valid = true;
+    LocalBox local = localizeCell(shellXf, {0.0f, 0.0f, 0.0f}, {20.0f, 15.0f, 20.0f}, PadSize::kSmall);
+    CHECK(local.valid);
+    // Small floor is 85 m -> half 42.5 + 10 m margin = 52.5 m
+    CHECK(std::fabs(local.halfExtents.x - 52.5f) < 1e-3f);
+    WorldBox wbox = worldizeCell(shellXf, local);
+    CHECK(wbox.valid);
+
+    WorldSphere doorSphere{{60.0f, 0.0f, 0.0f}, 12.0f}; // center outside 52.5, sphere reaches 48.0
+    CHECK(keepNamedCell(wbox, doorSphere, NodeClass::kOther, false) == KeepWhy::kReach);
+
+    WorldSphere farSphere{{200.0f, 0.0f, 0.0f}, 10.0f};
+    CHECK(keepNamedCell(wbox, farSphere, NodeClass::kOther, false) == KeepWhy::kCull);
+    CHECK(keepNamedCell(wbox, farSphere, NodeClass::kOther, true) == KeepWhy::kOwnShip);
+    CHECK(keepNamedCell(wbox, farSphere, NodeClass::kHangarDetail, false) == KeepWhy::kHangarDetail);
+
+    // MechanismLatch: 60-pass arming, 50.85 m commonFrameShift rebase does NOT release,
+    // real 3 m Lift move or 89 deg ramp rotation DOES release.
+    MechanismLatch latch{};
+    MechanismSample mechs[2]{};
+    mechs[0] = {0x101, {0.0f, -5.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, true};
+    mechs[1] = {0x102, {10.0f, 0.0f, 5.0f}, {0.0f, 0.0f, 1.0f}, true};
+    latch.latchAtSeal(shellXf, mechs, 2);
+
+    // During first 59 passes, even a move shouldn't trigger release (unarmed)
+    for (int i = 0; i < 59; ++i) {
+        auto ev = latch.evaluate(shellXf, mechs, 2);
+        CHECK(!ev.moved);
+        CHECK(!latch.armed);
+    }
+    auto armEv = latch.evaluate(shellXf, mechs, 2);
+    CHECK(armEv.justArmed);
+    CHECK(latch.armed);
+
+    // 50.85 m floating-origin rebase of shell + both mechanisms -> NO release
+    WorldTransform rebasedShell = shellXf;
+    const Vec3 rebaseDelta{50.85f, 0.0f, 0.0f};
+    rebasedShell.pos = shellXf.pos + rebaseDelta;
+    MechanismSample rebasedMechs[2] = {mechs[0], mechs[1]};
+    rebasedMechs[0].worldPos = mechs[0].worldPos + rebaseDelta;
+    rebasedMechs[1].worldPos = mechs[1].worldPos + rebaseDelta;
+    auto rebaseEv = latch.evaluate(rebasedShell, rebasedMechs, 2);
+    CHECK(rebaseEv.rebaseDetected);
+    CHECK(!rebaseEv.moved);
+
+    // Real 3 m Lift movement -> triggers release!
+    MechanismSample movedLift[2] = {rebasedMechs[0], rebasedMechs[1]};
+    movedLift[0].worldPos.y += 3.0f;
+    auto liftEv = latch.evaluate(rebasedShell, movedLift, 2);
+    CHECK(liftEv.moved);
+
+    // Real 89 deg ramp rotation -> triggers release!
+    MechanismSample rotatedRamp[2] = {rebasedMechs[0], rebasedMechs[1]};
+    const float rad89 = 89.0f * 3.14159265f / 180.0f;
+    rotatedRamp[1].worldFwd = {std::sin(rad89), 0.0f, std::cos(rad89)};
+    auto rotEv = latch.evaluate(rebasedShell, rotatedRamp, 2);
+    CHECK(rotEv.moved);
+}
+
+void testRigPubTableAndReassociate() {
+    RigCoordinatorEntry entry{};
+    entry.rigAddr = 0x5000;
+    entry.collectionId = 0xAAA;
+    entry.verdict = RigVerdict::kOutside;
+    entry.hasBounds = true;
+    std::strcpy(entry.savedName, "StationExterior_Tower");
+
+    rigReassociate(entry, 0xBBB);
+    CHECK(entry.collectionId == 0xBBB);
+    CHECK(entry.verdict == RigVerdict::kUnknown);
+    CHECK(!entry.hasBounds);
+    CHECK(entry.savedName[0] == '\0');
+
+    RigPubTable<256, 32> tbl{};
+    const uint32_t ep = tbl.currentEpoch();
+    RigPubTable<256, 32>::PubRecord rec{0x7000, RigVerdict::kOutside, ep};
+    tbl.publish(&rec, 1);
+
+    // 15 vetoes before republish
+    for (int i = 0; i < 15; ++i) {
+        CHECK(tbl.queryAndStep(0x7000) == decltype(tbl)::LookupResult::kVeto);
+    }
+    // Republish with same epoch -> vetoStreak must carry over!
+    tbl.publish(&rec, 1);
+    for (int i = 15; i < 30; ++i) {
+        CHECK(tbl.queryAndStep(0x7000) == decltype(tbl)::LookupResult::kVeto);
+    }
+    // 31st call -> kRefreshPass!
+    CHECK(tbl.queryAndStep(0x7000) == decltype(tbl)::LookupResult::kRefreshPass);
+    // Next call resumes veto
+    CHECK(tbl.queryAndStep(0x7000) == decltype(tbl)::LookupResult::kVeto);
+
+    // Bump epoch -> stale
+    tbl.bumpRigEpoch();
+    CHECK(tbl.queryAndStep(0x7000) == decltype(tbl)::LookupResult::kStaleEpoch);
+}
+
+void testPadTableAndGameTrack() {
+    PadTable<64, 16> pt{};
+    PadOwnerFields f{0x11, 0x22, 0x33, 0x44, true};
+    CHECK(pt.recordReader(0x9000, 0, 1, 5000, f));
+    CHECK(pt.recordReader(0x9000, 1, 1, 5100, f));
+
+    GameTrack gt{};
+    auto q = gt.update(pt, true, 5500);
+    CHECK(q.hasOwnPad);
+    CHECK(q.padObj == 0x9000);
+    CHECK(q.r0 == 1 && q.r0Fresh);
+    CHECK(q.r1 == 1 && q.r1Fresh && q.padInHangar);
+
+    // Stale after >1000 ms
+    auto stale = gt.update(pt, true, 7000);
+    CHECK(stale.hasOwnPad);
+    CHECK(!stale.r0Fresh);
+    CHECK(!stale.r1Fresh);
+    CHECK(!stale.padInHangar);
+}
+
+void testNodeCacheSeqlockStress() {
+    NodeCache<256, 32> cache{};
+    const uintptr_t node = 0xDEADBEEF0000ull;
+    const uintptr_t tPtr = 0x12345678ull;
+
+    const char* nameA = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // 63 chars
+    const char* nameB = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"; // 63 chars
+    uint64_t headA0 = 0, headA1 = 0, headB0 = 0, headB1 = 0;
+    std::memcpy(&headA0, nameA, 8);
+    std::memcpy(&headA1, nameA + 8, 8);
+    std::memcpy(&headB0, nameB, 8);
+    std::memcpy(&headB1, nameB + 8, 8);
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> tornReads{0};
+    std::atomic<uint64_t> validReads{0};
+
+    auto writerFn = [&](bool isA) {
+        NodeCacheEntry e{};
+        std::strcpy(e.name, isA ? nameA : nameB);
+        e.nodeClass = isA ? NodeClass::kPad : NodeClass::kShell;
+        e.textPtr = tPtr;
+        e.textHead0 = isA ? headA0 : headB0;
+        e.textHead1 = isA ? headA1 : headB1;
+        for (int i = 0; i < 8000; ++i) {
+            cache.upsert(node, e);
+        }
+    };
+
+    std::thread w1(writerFn, true);
+    std::thread w2(writerFn, false);
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 4; ++r) {
+        readers.emplace_back([&]() {
+            NodeCacheEntry out{};
+            while (!stop.load(std::memory_order_acquire)) {
+                if (cache.lookup(node, tPtr, headA0, headA1, out)) {
+                    if (std::strcmp(out.name, nameA) != 0 || out.nodeClass != NodeClass::kPad) {
+                        tornReads.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        validReads.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                if (cache.lookup(node, tPtr, headB0, headB1, out)) {
+                    if (std::strcmp(out.name, nameB) != 0 || out.nodeClass != NodeClass::kShell) {
+                        tornReads.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        validReads.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+
+    w1.join();
+    w2.join();
+    stop.store(true, std::memory_order_release);
+    for (auto& t : readers) t.join();
+
+    CHECK(tornReads.load() == 0);
+    CHECK(validReads.load() > 0);
+}
+
+void testSnapshotRingAndPassGatherStress() {
+    struct Snap {
+        uint64_t seq = 0;
+        uint64_t checksum = 0;
+    };
+    SnapshotRing<Snap, 40, 32> ring{};
+    ring.publish({1, 0x10001});
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> badSnaps{0};
+
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 6; ++i) {
+        readers.emplace_back([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                auto pin = ring.pinThread();
+                if (!pin || pin->checksum != (pin->seq ^ 0x10000ull)) {
+                    badSnaps.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+
+    for (uint64_t s = 2; s <= 5000; ++s) {
+        ring.publish({s, s ^ 0x10000ull});
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto& t : readers) t.join();
+    CHECK(badSnaps.load() == 0);
+
+    // PassGather concurrent writers + clean closeAndConsume
+    PassGather<3, 512> gather{};
+    CHECK(gather.openPass(1));
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 4; ++t) {
+        writers.emplace_back([&, t]() {
+            for (int k = 0; k < 50; ++k) {
+                auto ws = gather.beginWrite(1);
+                if (ws) {
+                    ws.noteRecord();
+                    GatherEvent ev{};
+                    ev.kind = GatherEventKind::kPad;
+                    ev.addr = static_cast<uintptr_t>(t * 1000 + k + 1);
+                    ws.push(ev);
+                }
+            }
+        });
+    }
+    for (auto& w : writers) w.join();
+    auto consumed = gather.closeAndConsume(1);
+    CHECK(consumed.ready);
+    CHECK(!consumed.overflowed);
+    CHECK(consumed.eventCount == 200);
+    CHECK(consumed.totalRecords == 200);
+}
+
+void testPassGateSeenWindowCamHold() {
+    CHECK(PassGate::shouldRunFullPass(4, true, false));
+    CHECK(!PassGate::shouldRunFullPass(5, true, false));
+    CHECK(PassGate::shouldRunFullPass(8, false, false));
+    CHECK(!PassGate::shouldRunFullPass(4, false, false));
+    CHECK(PassGate::shouldRunFullPass(5, false, true));
+
+    SeenWindow<PadCandidate, 8> sw{};
+    sw.beginInformativePass();
+    sw.record(0x1, {0x1, {1, 2, 3}, PadSize::kLarge, 'A', true});
+    sw.expireOld();
+    CHECK(sw.size() == 1);
+    // Still held on 2nd informative pass without being re-seen
+    sw.beginInformativePass();
+    sw.expireOld();
+    CHECK(sw.size() == 1);
+    // Expired on 3rd informative pass
+    sw.beginInformativePass();
+    sw.expireOld();
+    CHECK(sw.size() == 0);
+
+    CamHold ch{};
+    ch.update(true, {1.0f, 2.0f, 3.0f});
+    CHECK(ch.valid);
+    for (uint32_t i = 0; i < CamHold::kMaxHoldPasses; ++i) {
+        ch.update(false, {});
+        CHECK(ch.valid);
+    }
+    ch.update(false, {});
+    CHECK(!ch.valid);
+}
+
+} // namespace
+
+int main() {
+    testSealStateMachineAndPriority();
+    testSealRateGuardAndHangarWatch();
+    testSunAndSunShadowDecisions();
+    testGeometryAndMechanismLatch();
+    testRigPubTableAndReassociate();
+    testPadTableAndGameTrack();
+    testNodeCacheSeqlockStress();
+    testSnapshotRingAndPassGatherStress();
+    testPassGateSeenWindowCamHold();
+
+    std::printf("station_opt_test: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
