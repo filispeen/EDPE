@@ -147,11 +147,11 @@ PSOut ps_main(VSOut pin) {
         float sceneD = sceneDepth.Load(int3(int2(pin.pos.xy), 0));
         float depthErr = abs(rawDepth - sceneD);
         float depthBase = max(rawDepth, sceneD);
-        float depthTol = max(1e-5, min(max(0.01 * depthBase, dGrad * 2.0), 0.05 * depthBase));
+        float depthTol = max(1e-7, min(max(0.01 * depthBase, dGrad * 2.0), 0.05 * depthBase));
         if (!(sceneD > 0.0) || !isfinite(sceneD) || depthErr > depthTol) {
             discard;
         }
-        relErr = saturate(depthErr / max(depthTol, 1e-6));
+        relErr = saturate(depthErr / max(depthTol, 1e-7));
     }
     float2 mv = prevPx - curPx;
     if (jitterDelta.z > 0.5) {

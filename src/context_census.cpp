@@ -1877,6 +1877,7 @@ struct HudPairFrameStat {
     unsigned candidates = 0;
     unsigned replayed = 0;
     unsigned stencil_only = 0;
+    unsigned passthrough = 0;
     unsigned cb1_substituted = 0;
     unsigned declined = 0;
 };
@@ -1894,7 +1895,7 @@ static HudPairFrameStat* findOrAddHudPairStat(std::uint64_t vs, std::uint64_t ps
     }
     if (s_hud_pair_stats_cur_count < kMaxHudPairStats) {
         auto& item = s_hud_pair_stats_cur[s_hud_pair_stats_cur_count++];
-        item = {vs, ps, 0, 0, 0, 0, 0};
+        item = {vs, ps, 0, 0, 0, 0, 0, 0};
         return &item;
     }
     return nullptr;
@@ -4092,6 +4093,10 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
         }
         restoreSubstitutedBindings();
         orig_rtv0->Release();
+        if (auto* stat = findOrAddHudPairStat(s_current_hud_vs_hash, s_current_hud_ps_hash)) {
+            ++stat->passthrough;
+            if (cb1_substituted) ++stat->cb1_substituted;
+        }
         abandonAmortizedAndRearmHudProbe(context);
         return HudReplayResult::ScenePassThrough;
     }
@@ -16765,7 +16770,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             bool pair_anomaly = false;
             for (size_t j = 0; j < s_hud_pair_stats_cur_count; ++j) {
                 const auto& cur = s_hud_pair_stats_cur[j];
-                if (cur.declined > 0 || (cur.replayed + cur.stencil_only) != cur.candidates) {
+                if (cur.declined > 0 || (cur.replayed + cur.stencil_only + cur.passthrough) != cur.candidates) {
                     pair_anomaly = true;
                     break;
                 }

@@ -712,26 +712,51 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
     }
 
 #if EDPE_MOTION_HAS_WEAPON
-    // Per-vertex skinned NPC motion override (coverageTag == 2.0 from Stream-Output capture):
+    // Per-vertex skinned NPC / tracked ship motion override (coverageTag == 2.0 from Stream-Output capture):
     // Depth-verified against sceneDepth in WeaponMotionTracker::resolve; object-space residual
-    // is sanity-checked against worldMv (<= max(32, 0.033*H) px/f) to stay immune to culled-instance swaps.
+    // is sanity-checked against worldMv (<= max(32, 0.033*H) px/f) and, when static world
+    // reprojection already matches prevSceneDepth, verified against prevSceneDepth so swapped/stale
+    // draws on static parked ships fall through cleanly to worldMv instead of painting false motion
+    // or forced disocclusion (red triangles).
     if (hasWeapon) {
         float4 npcWm = weaponMotion.Load(int3(pixCoord, 0));
         if (npcWm.w > 1.5 && all(isfinite(npcWm.xy))) {
             float2 relObjMv = npcWm.xy - worldMv;
             float maxNpcRelPx = max(32.0, 0.033 * info.z);
-            if (dot(relObjMv, relObjMv) <= maxNpcRelPx * maxNpcRelPx) {
-                res.mv = npcWm.xy;
-                res.canonicalDepth = depth;
-                res.pixelClass = isReset ? kClassReset : kClassWeapon;
-                res.reactive = 0.0;
-                return res;
+            float relObjSq = dot(relObjMv, relObjMv);
+            if (relObjSq <= maxNpcRelPx * maxNpcRelPx) {
+                bool npcAccept = true;
+                if (hasPrevDepth && !priorOffscreen && relObjSq > 1.0) {
+                    bool npcWorldMatches = worldMatches;
+                    float npcWorldErr = worldErr;
+                    if (!needWorldMatch) {
+                        float tmpMaxPrevD = 0.0;
+                        npcWorldMatches = prevDepthMatchesEx(priorPixel + jitterInfo.zw, expectedPriorDepth, maxCoord, npcWorldErr, tmpMaxPrevD);
+                    }
+                    if (npcWorldMatches) {
+                        float2 npcPrevPx = rawPixel + npcWm.xy + jitterInfo.zw;
+                        if (npcPrevPx.x < 0.0 || npcPrevPx.x >= info.y ||
+                            npcPrevPx.y < 0.0 || npcPrevPx.y >= info.z) {
+                            npcAccept = false;
+                        } else {
+                            float npcErr = 1e30;
+                            float npcMaxPrevD = 0.0;
+                            bool npcMatches = prevDepthMatchesEx(npcPrevPx, expectedPriorDepth, maxCoord, npcErr, npcMaxPrevD);
+                            float errSlack = max(1e-7, expectedPriorDepth * 0.005);
+                            if (!npcMatches || npcErr > npcWorldErr * 2.0 + errSlack) {
+                                npcAccept = false;
+                            }
+                        }
+                    }
+                }
+                if (npcAccept) {
+                    res.mv = npcWm.xy;
+                    res.canonicalDepth = depth;
+                    res.pixelClass = isReset ? kClassReset : kClassWeapon;
+                    res.reactive = 0.0;
+                    return res;
+                }
             }
-            res.mv = worldMv;
-            res.canonicalDepth = depth;
-            res.pixelClass = isReset ? kClassReset : kClassDisoccluded;
-            res.reactive = 1.0;
-            return res;
         }
     }
 #endif
