@@ -1200,7 +1200,8 @@ bool WeaponMotionTracker::resolve(ID3D11DeviceContext* context,
                                   float jitterNowX, float jitterNowY,
                                   float jitterPrevX, float jitterPrevY,
                                   bool viewmodelJittered,
-                                  ID3D11ShaderResourceView* sceneDepthSrv) {
+                                  ID3D11ShaderResourceView* sceneDepthSrv,
+                                  const WeaponResolveJitter* npcJitterOverride) {
     hasResolvedMotion_ = false;
     matchedDraws_ = 0;
     matchedNpcDraws_ = 0;
@@ -1261,16 +1262,20 @@ bool WeaponMotionTracker::resolve(ID3D11DeviceContext* context,
     context->PSSetConstantBuffers(0, 1, &cbPtr);
     context->PSSetShaderResources(2, 1, &sceneDepthSrv);
 
+    const WeaponResolveJitter vmJit{jitterNowX, jitterNowY, jitterPrevX, jitterPrevY, viewmodelJittered};
+    const WeaponResolveJitter npcJit = npcJitterOverride ? *npcJitterOverride : vmJit;
+
     auto uploadResolveCb = [&](float nearDenom, float coverageTag,
-                               uint32_t curBaseVert, uint32_t prevBaseVert) {
+                               uint32_t curBaseVert, uint32_t prevBaseVert,
+                               const WeaponResolveJitter& jit) {
         WeaponMotionConstantsData cb{};
         cb.viewport[0] = static_cast<float>(width_);
         cb.viewport[1] = static_cast<float>(height_);
         cb.viewport[2] = worldNear_;
         cb.viewport[3] = nearDenom;
-        cb.jitterDelta[0] = jitterNowX - jitterPrevX;
-        cb.jitterDelta[1] = jitterNowY - jitterPrevY;
-        cb.jitterDelta[2] = viewmodelJittered ? 1.0f : 0.0f;
+        cb.jitterDelta[0] = jit.nowX - jit.prevX;
+        cb.jitterDelta[1] = jit.nowY - jit.prevY;
+        cb.jitterDelta[2] = jit.apply ? 1.0f : 0.0f;
         cb.jitterDelta[3] = (sceneDepthSrv != nullptr) ? 1.0f : 0.0f;
         cb.modeParams[0] = coverageTag;
         cb.modeParams[1] = 0.0f;
@@ -1290,14 +1295,14 @@ bool WeaponMotionTracker::resolve(ID3D11DeviceContext* context,
     for (const auto& mp : weaponPairs) {
         const uint32_t drawVerts = (mp.vertexCount / 3u) * 3u;
         if (drawVerts < 3u) continue;
-        uploadResolveCb(weaponNear_, 1.0f, mp.curOffset / 16u, mp.prevOffset / 16u);
+        uploadResolveCb(weaponNear_, 1.0f, mp.curOffset / 16u, mp.prevOffset / 16u, vmJit);
         context->Draw(drawVerts, 0);
         ++matchedDraws_;
     }
     for (const auto& mp : npcPairs) {
         const uint32_t drawVerts = (mp.vertexCount / 3u) * 3u;
         if (drawVerts < 3u) continue;
-        uploadResolveCb(worldNear_, 2.0f, mp.curOffset / 16u, mp.prevOffset / 16u);
+        uploadResolveCb(worldNear_, 2.0f, mp.curOffset / 16u, mp.prevOffset / 16u, npcJit);
         context->Draw(drawVerts, 0);
         ++matchedDraws_;
         ++matchedNpcDraws_;

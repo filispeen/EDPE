@@ -1139,7 +1139,9 @@ int testViewmodelNearScaleAndNeighborFill(ID3D11Device* device, ID3D11DeviceCont
     auto runCase = [&](const std::array<std::uint64_t, W * H>& dsArr,
                        const std::array<std::uint16_t, W * H * 4>& wmArr,
                        float& outMx, float& outMy, float& outD22, float& outD26,
-                       bool clampCockpit = false) -> bool {
+                       bool clampCockpit = false,
+                       float vmScaleOverride = -1.0f) -> bool {
+        const float activeVmScale = (vmScaleOverride > 0.0f) ? vmScaleOverride : vmScale;
         D3D11_SUBRESOURCE_DATA dsInit{dsArr.data(), W * sizeof(std::uint64_t), 0};
         D3D11_SUBRESOURCE_DATA wmInit{wmArr.data(), W * 4 * sizeof(std::uint16_t), 0};
         ComPtr<ID3D11Texture2D> dsTex, wmTex;
@@ -1156,7 +1158,7 @@ int testViewmodelNearScaleAndNeighborFill(ID3D11Device* device, ID3D11DeviceCont
                 /*enableClassOutput=*/true, wmSrv.Get(), nullptr, nullptr, 0u,
                 clampCockpit, /*enableReactiveOutput=*/false, /*inSrv=*/false,
                 nullptr, 0.85f, nullptr, /*keepPrevCanonicalDepth=*/false, nullptr,
-                /*conservativeReactive=*/false, vmScale)) {
+                /*conservativeReactive=*/false, activeVmScale)) {
             return false;
         }
         context->CopyResource(mvRb.Get(), pass.outputTexture());
@@ -1411,6 +1413,36 @@ int testViewmodelNearScaleAndNeighborFill(ID3D11Device* device, ID3D11DeviceCont
 
         if (!runHeal(0.01f, mx, my)) return 410; // zView = 2.5 >= 0.60 -> ignored, stays (40, 40)
         if (std::fabs(mx - 40.0f) > 0.05f || std::fabs(my - 40.0f) > 0.05f) return 411;
+    }
+
+    // Case 10 (Issue #30): ADS on-foot weapon reach scales with extraParams.x (vmScale = 1.0 when
+    // weaponNear == worldNear == 0.025 m). An ADS rifle barrel/scope pixel at zView = 0.90 m
+    // (0.60 <= zView < 1.62 m) must be accepted by tryWeaponOverride when vmScale = 1.0,
+    // while hip-fire (vmScale = 0.025/0.0675 -> maxZ = 0.60 m) rejects zView = 0.90 m,
+    // and far world pixels (zView = 2.5 m >= 1.62 m) remain rejected even in ADS.
+    {
+        const float adsDepth090 = 0.025f / 0.90f;
+        auto dsAds = dsData;
+        dsAds[2 * W + 2] = packDs(adsDepth090, 0x10u);
+        std::array<std::uint16_t, W * H * 4> wmAds{};
+        wmAds[(2 * W + 2) * 4 + 0] = half(2.5f);
+        wmAds[(2 * W + 2) * 4 + 1] = half(-1.5f);
+        wmAds[(2 * W + 2) * 4 + 2] = half(adsDepth090);
+        wmAds[(2 * W + 2) * 4 + 3] = half(1.0f);
+
+        // ADS (vmScale = 1.0): accepted by tryWeaponOverride -> MV=(2.5, -1.5).
+        if (!runCase(dsAds, wmAds, mx, my, d22, d26, false, 1.0f)) return 412;
+        if (std::fabs(mx - 2.5f) > 0.05f || std::fabs(my - (-1.5f)) > 0.05f) return 413;
+
+        // Hip-fire (vmScale = 0.025/0.0675): zView = 0.90 >= 0.60 -> rejected, falls back to static world MV=(0,0).
+        if (!runCase(dsAds, wmAds, mx, my, d22, d26, false, vmScale)) return 414;
+        if (std::fabs(mx) > 0.05f || std::fabs(my) > 0.05f) return 415;
+
+        // ADS far world pixel (zView = 2.5 m >= 1.62 m): still rejected -> MV=(0,0).
+        auto dsAdsFar = dsAds;
+        dsAdsFar[2 * W + 2] = packDs(0.01f, 0x10u);
+        if (!runCase(dsAdsFar, wmAds, mx, my, d22, d26, false, 1.0f)) return 416;
+        if (std::fabs(mx) > 0.05f || std::fabs(my) > 0.05f) return 417;
     }
 
     return 0;

@@ -1,4 +1,5 @@
 #include "camera_delta.h"
+#include "weapon_motion.h"
 
 #include <cmath>
 
@@ -699,6 +700,46 @@ int main() {
         if (hold.rejectionStreak != 0) return 143;
         hold.onCommit(false);
         if (hold.consecutiveHoldFrames != 0) return 144;
+    }
+
+    // 39. Issue #30: isOnFootViewmodelSubpass recognizes both hip-fire (depthB=0.0675 > 0.025)
+    // and ADS zoomed-FOV cb1 sub-passes (depthB=0.025 == worldNear, scaleX=3.19 vs 1.26), while
+    // rejecting world-FOV passes and non-cb1 same-depthB passes.
+    {
+        if (!edpe::isOnFootViewmodelSubpass(0.0675f, 1.2935f, 0.025f, 1.0525f, true)) return 145;
+        if (!edpe::isOnFootViewmodelSubpass(0.0675f, 1.2935f, 0.025f, 1.0525f, false)) return 146;
+        // ADS viewmodel sub-pass: depthB == worldNearRef (0.025), zoomed scaleX (3.1901 vs 1.2634).
+        if (!edpe::isOnFootViewmodelSubpass(0.025f, 3.1901f, 0.025f, 1.2634f, true)) return 147;
+        // Without cb1 sub-pass confirmation, same-depthB zoomed probe is rejected.
+        if (edpe::isOnFootViewmodelSubpass(0.025f, 3.1901f, 0.025f, 1.2634f, false)) return 148;
+        // Same depthB and same FOV (within 2%) is the world pass, not a viewmodel sub-pass.
+        if (edpe::isOnFootViewmodelSubpass(0.025f, 1.27f, 0.025f, 1.2634f, true)) return 149;
+        // Invalid / out-of-range near planes are rejected.
+        if (edpe::isOnFootViewmodelSubpass(0.25f, 3.1901f, 0.025f, 1.2634f, true)) return 150;
+        if (edpe::isOnFootViewmodelSubpass(0.005f, 3.1901f, 0.025f, 1.2634f, true)) return 151;
+    }
+
+    // 40. Issue #30: makeWeaponResolveJitter keeps unjittered ADS viewmodel MVs at (0,0)
+    // while world NPC pairs strip world jitter independently.
+    {
+        const auto vmUnjit = edpe::makeWeaponResolveJitter(0.25f, -0.33f, -0.25f, 0.16f, false, false);
+        if (vmUnjit.apply || vmUnjit.nowX != 0.0f || vmUnjit.prevX != 0.0f) return 152;
+        float mvX = 0.0f, mvY = 0.0f;
+        edpe::unjitterWeaponMotion(mvX, mvY, vmUnjit.nowX, vmUnjit.nowY, vmUnjit.prevX, vmUnjit.prevY, vmUnjit.apply);
+        if (std::fabs(mvX) > 1e-6f || std::fabs(mvY) > 1e-6f) return 153;
+
+        const auto worldJit = edpe::makeWeaponResolveJitter(0.25f, -0.33f, -0.25f, 0.16f, true, true);
+        if (!worldJit.apply || std::fabs(worldJit.nowX - 0.25f) > 1e-6f || std::fabs(worldJit.prevY - 0.16f) > 1e-6f) return 154;
+        // Stationary jittered draw has raw clip-space delta -(jitterNow - jitterPrev);
+        // unjitterWeaponMotion adds +(jitterNow - jitterPrev) to cancel it back to (0,0).
+        float wMvX = -(0.25f - (-0.25f));
+        float wMvY = -(-0.33f - 0.16f);
+        edpe::unjitterWeaponMotion(wMvX, wMvY, worldJit.nowX, worldJit.nowY, worldJit.prevX, worldJit.prevY, worldJit.apply);
+        if (std::fabs(wMvX) > 1e-6f || std::fabs(wMvY) > 1e-6f) return 155;
+
+        // Transition frame (prev unjittered -> cur jittered) strips only current jitter.
+        const auto transJit = edpe::makeWeaponResolveJitter(0.25f, -0.33f, -0.25f, 0.16f, true, false);
+        if (!transJit.apply || std::fabs(transJit.nowX - 0.25f) > 1e-6f || transJit.prevX != 0.0f) return 156;
     }
 
     return 0;

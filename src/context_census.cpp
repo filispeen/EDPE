@@ -10180,15 +10180,20 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                                     (nearRef != nullptr && nearRef->depthB > 1e-4f) ? nearRef->depthB :
                                     (s_has_staged_camera && s_staged_camera_frame == cur_frame && s_staged_camera.depthB > 1e-4f) ? s_staged_camera.depthB :
                                     (s_camera_now.scaleX > 0.0f && s_camera_now.depthB > 1e-4f) ? s_camera_now.depthB : edpe::kDefaultWorldNearM;
-                                if (parsed_camera.depthB >= 0.04f && parsed_camera.depthB <= 0.15f &&
-                                    parsed_camera.depthB > worldNearRef + 1e-3f) {
+                                const float worldScaleXRef =
+                                    (nearRef != nullptr && nearRef->scaleX > 1e-4f) ? nearRef->scaleX :
+                                    (s_has_staged_camera && s_staged_camera_frame == cur_frame && s_staged_camera.scaleX > 1e-4f) ? s_staged_camera.scaleX :
+                                    (s_camera_now.scaleX > 1e-4f) ? s_camera_now.scaleX : 0.0f;
+                                if (edpe::isOnFootViewmodelSubpass(
+                                        parsed_camera.depthB, parsed_camera.scaleX,
+                                        worldNearRef, worldScaleXRef, is_cb1_subpass)) {
                                     const bool subpassAccepted =
                                         existingSubpass ? existingSubpass->jittered : lockJitter;
                                     if (subpassAccepted) {
                                         s_frame_viewmodel_depth_b = parsed_camera.depthB;
                                         s_frame_viewmodel_depth_b_frame = cur_frame;
                                         vmSubpassCandidate = true;
-                                    } else if (!existingSubpass && cb1EyeConfirmed &&
+                                    } else if ((cb1EyeConfirmed || existingSubpass != nullptr) &&
                                                !(s_vm_jittered_cur_frame == cur_frame && s_vm_jittered_cur)) {
                                         s_frame_viewmodel_depth_b = parsed_camera.depthB;
                                         s_frame_viewmodel_depth_b_frame = cur_frame;
@@ -13223,14 +13228,12 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         }
                     } wmEvalGuard;
                     s_weapon_motion.setNearPlanes(worldNearM, weaponNearM);
-                    const float effJx     = curVmJit  ? jx      : 0.0f;
-                    const float effJy     = curVmJit  ? jy      : 0.0f;
-                    const float effPrevJx = prevVmJit ? prev_jx : 0.0f;
-                    const float effPrevJy = prevVmJit ? prev_jy : 0.0f;
-                    const bool  applyJitter =
-                        (effJx != 0.0f || effJy != 0.0f || effPrevJx != 0.0f || effPrevJy != 0.0f);
-                    if (s_weapon_motion.resolve(context, effJx, effJy, effPrevJx, effPrevJy, applyJitter,
-                                                motion_depth_view.Get())) {
+                    const edpe::WeaponResolveJitter vmJit = edpe::makeWeaponResolveJitter(
+                        jx, jy, prev_jx, prev_jy, curVmJit, prevVmJit);
+                    const edpe::WeaponResolveJitter worldNpcJit = edpe::makeWeaponResolveJitter(
+                        jx, jy, prev_jx, prev_jy, true, true);
+                    if (s_weapon_motion.resolve(context, vmJit.nowX, vmJit.nowY, vmJit.prevX, vmJit.prevY,
+                                                vmJit.apply, motion_depth_view.Get(), &worldNpcJit)) {
                         weaponMotionSrv = s_weapon_motion.weaponMotionSrv();
                         if (!s_weapon_motion_logged_active) {
                             s_weapon_motion_logged_active = true;
