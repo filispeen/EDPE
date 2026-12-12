@@ -1346,6 +1346,14 @@ inline bool buildRefreshStubs(
 // ============================================================================
 // Status.json GuiFocus 6..9 Map Mode Detector (Galaxy Map, System Map, Orrery, FSS)
 // ============================================================================
+struct StationStatusSnapshot {
+    uint32_t flags = 0u;
+    uint32_t flags2 = 0u;
+    bool docked = false;
+    bool aboard = false;
+    bool known = false;
+};
+
 class MapFocusPoller {
 public:
     static bool isMapGuiFocusActive() {
@@ -1376,6 +1384,19 @@ public:
         return (snapshotBits() & kBitValid) != 0u;
     }
 
+    static StationStatusSnapshot getStationStatusSnapshot() {
+        auto& poller = instance();
+        poller.ensureStarted();
+        const uint32_t bits = poller.m_flagsBits.load(std::memory_order_acquire);
+        StationStatusSnapshot snap{};
+        snap.flags  = poller.m_rawFlags.load(std::memory_order_relaxed);
+        snap.flags2 = poller.m_rawFlags2.load(std::memory_order_relaxed);
+        snap.docked = (bits & kBitDocked) != 0u;
+        snap.aboard = (bits & kBitAboard) != 0u;
+        snap.known  = (bits & kBitKnown) != 0u;
+        return snap;
+    }
+
     static void shutdown(bool waitForThread) noexcept {
         if (!s_initialized.load(std::memory_order_acquire)) return;
         auto& poller = instance();
@@ -1404,6 +1425,8 @@ private:
     static constexpr uint32_t kBitInMainShip  = 1u << 6;
     static constexpr uint32_t kBitInFighter   = 1u << 7;
     static constexpr uint32_t kBitValid       = 1u << 8;
+    static constexpr uint32_t kBitAboard      = 1u << 9;
+    static constexpr uint32_t kBitKnown       = 1u << 10;
 
     static inline std::atomic<bool> s_initialized{false};
 
@@ -1447,51 +1470,83 @@ private:
         return 0;
     }
 
+    void markReadFailure() {
+        ++m_consecReadFailures;
+        if (m_consecReadFailures >= 3u) {
+            m_rawFlags.store(0u, std::memory_order_relaxed);
+            m_rawFlags2.store(0u, std::memory_order_relaxed);
+            m_flagsBits.fetch_and(~(kBitKnown | kBitAboard), std::memory_order_release);
+        }
+    }
+
     void pollOnce() {
-        if (!m_statusPath[0]) return;
+        if (!m_statusPath[0]) {
+            markReadFailure();
+            return;
+        }
         WIN32_FILE_ATTRIBUTE_DATA attr{};
         if (!GetFileAttributesExW(m_statusPath, GetFileExInfoStandard, &attr)) {
+            markReadFailure();
             return;
         }
         if (attr.ftLastWriteTime.dwLowDateTime == m_lastWriteTime.dwLowDateTime &&
             attr.ftLastWriteTime.dwHighDateTime == m_lastWriteTime.dwHighDateTime) {
             return;
         }
-        m_lastWriteTime = attr.ftLastWriteTime;
 
         HANDLE h = CreateFileW(m_statusPath, GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return;
+        if (h == INVALID_HANDLE_VALUE) {
+            markReadFailure();
+            return;
+        }
 
         char buf[1024]{};
         DWORD bytesRead = 0;
-        if (ReadFile(h, buf, sizeof(buf) - 1, &bytesRead, nullptr) && bytesRead > 0) {
-            buf[bytesRead] = '\0';
-            const edpe::EliteStatusFlags parsed = edpe::parseEliteStatusJsonFlags(buf);
-            uint32_t bits = 0u;
-            if (parsed.mapGuiFocus) bits |= kBitMapOpen;
-            if (parsed.onFoot)      bits |= kBitOnFoot;
-            if (parsed.inSrv)       bits |= kBitInSrv;
-            if (parsed.docked)      bits |= kBitDocked;
-            if (parsed.landed)      bits |= kBitLanded;
-            if (parsed.supercruise) bits |= kBitSupercruise;
-            if (parsed.inMainShip)  bits |= kBitInMainShip;
-            if (parsed.inFighter)   bits |= kBitInFighter;
-            if (parsed.valid)       bits |= kBitValid;
-            m_flagsBits.store(bits, std::memory_order_release);
-        }
+        const bool ok = ReadFile(h, buf, sizeof(buf) - 1, &bytesRead, nullptr) && bytesRead > 0;
         CloseHandle(h);
+        if (!ok) {
+            markReadFailure();
+            return;
+        }
+
+        m_lastWriteTime = attr.ftLastWriteTime;
+        m_consecReadFailures = 0u;
+        buf[bytesRead] = '\0';
+        const edpe::EliteStatusFlags parsed = edpe::parseEliteStatusJsonFlags(buf);
+        uint32_t bits = 0u;
+        if (parsed.mapGuiFocus) bits |= kBitMapOpen;
+        if (parsed.onFoot)      bits |= kBitOnFoot;
+        if (parsed.inSrv)       bits |= kBitInSrv;
+        if (parsed.docked)      bits |= kBitDocked;
+        if (parsed.landed)      bits |= kBitLanded;
+        if (parsed.supercruise) bits |= kBitSupercruise;
+        if (parsed.inMainShip)  bits |= kBitInMainShip;
+        if (parsed.inFighter)   bits |= kBitInFighter;
+        if (parsed.valid)       bits |= kBitValid;
+        if (parsed.aboard)      bits |= kBitAboard;
+        if (parsed.known)       bits |= kBitKnown;
+        m_rawFlags.store(parsed.flags, std::memory_order_relaxed);
+        m_rawFlags2.store(parsed.flags2, std::memory_order_relaxed);
+        m_flagsBits.store(bits, std::memory_order_release);
     }
 
     wchar_t m_statusPath[MAX_PATH]{};
     FILETIME m_lastWriteTime{};
+    uint32_t m_consecReadFailures = 0u;
+    std::atomic<uint32_t> m_rawFlags{0u};
+    std::atomic<uint32_t> m_rawFlags2{0u};
     std::atomic<uint32_t> m_flagsBits{0u};
     std::atomic<bool> m_started{false};
     std::atomic<bool> m_stopping{false};
     HANDLE m_stopEvent = nullptr;
     HANDLE m_workerThread = nullptr;
 };
+
+inline StationStatusSnapshot getStationStatusSnapshot() {
+    return MapFocusPoller::getStationStatusSnapshot();
+}
 
 // ============================================================================
 // Engine Hook Manager (Race-Free Gate-First Installation + Hold-Open Lifetime)

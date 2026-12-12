@@ -2,7 +2,9 @@
 #include "station_opt_gather.h"
 #include "station_opt_lockfree.h"
 #include "station_opt_pad_core.h"
+#include "station_opt_hooks.h"
 #include "station_opt_pass.h"
+#include "temporal_math.h"
 
 #include <atomic>
 #include <cmath>
@@ -596,6 +598,117 @@ void testPassGateSeenWindowCamHold() {
     CHECK(!ch.valid);
 }
 
+
+void testStatusJsonParserAndInstallGates() {
+    // 1. Docked + InMainShip (Flags = 1 | (1<<24) = 16777217)
+    {
+        const auto f = edpe::parseEliteStatusJsonFlags(
+            R"({"Flags":16777217,"Flags2":0,"GuiFocus":0})");
+        CHECK(f.valid);
+        CHECK(f.known);
+        CHECK(f.docked);
+        CHECK(f.aboard);
+        CHECK(!f.onFoot);
+        CHECK(f.flags == 16777217u);
+    }
+    // 2. On foot in hangar (Flags = 1, Flags2 = 0x0009)
+    {
+        const auto f = edpe::parseEliteStatusJsonFlags(
+            R"({"Flags":1,"Flags2":9,"GuiFocus":0})");
+        CHECK(f.valid);
+        CHECK(f.known);
+        CHECK(f.docked);
+        CHECK(!f.aboard);
+        CHECK(f.onFoot);
+    }
+    // 3. Concourse / Social space (Flags = 1, Flags2 = 0x0011)
+    {
+        const auto f = edpe::parseEliteStatusJsonFlags(
+            R"({"Flags":1,"Flags2":17})");
+        CHECK(f.known);
+        CHECK(!f.aboard);
+        CHECK(f.onFoot);
+    }
+    // 4. Multicrew (Flags = 1, Flags2 = 4) and Taxi (Flags = 1, Flags2 = 2)
+    {
+        const auto mc = edpe::parseEliteStatusJsonFlags(R"({"Flags":1,"Flags2":4})");
+        CHECK(mc.known && mc.aboard && !mc.onFoot);
+        const auto tx = edpe::parseEliteStatusJsonFlags(R"({"Flags":1,"Flags2":2})");
+        CHECK(tx.known && tx.aboard && !tx.onFoot);
+    }
+    // 5. Main menu (Flags = 0) -> valid=true, known=false, aboard=false
+    {
+        const auto menu = edpe::parseEliteStatusJsonFlags(R"({"Flags":0,"Flags2":0})");
+        CHECK(menu.valid);
+        CHECK(!menu.known);
+        CHECK(!menu.aboard);
+    }
+    // 6. Malformed / broken JSON
+    {
+        const auto bad = edpe::parseEliteStatusJsonFlags("{broken_json");
+        CHECK(!bad.valid);
+        CHECK(!bad.known);
+        CHECK(!bad.aboard);
+    }
+
+    // 7. StoreInstall verification gate
+    std::vector<uint8_t> fnBuf(kStoreMinVerifySpan + 16, 0x90u);
+    std::memcpy(fnBuf.data(), kStoreProloguePin.data(), kStoreProloguePin.size());
+    // Witness 0 (+0x29): mov r10, [rsp+0x48]
+    fnBuf[kStoreWitnessArg5Off + 0] = 0x4Cu;
+    fnBuf[kStoreWitnessArg5Off + 1] = 0x8Bu;
+    // Witness 1 (+0x5D): mov rax, [rcx+0x18]
+    fnBuf[kStoreWitnessNode18Off + 0] = 0x48u;
+    fnBuf[kStoreWitnessNode18Off + 1] = 0x8Bu;
+    fnBuf[kStoreWitnessNode18Off + 2] = 0x41u;
+    fnBuf[kStoreWitnessNode18Off + 3] = 0x18u;
+    // Witness 2 (+0x5C7): mov byte ptr [rbx+0x234], 1
+    fnBuf[kStoreWitnessAdmitted234Off + 2] = 0x34u;
+    fnBuf[kStoreWitnessAdmitted234Off + 3] = 0x02u;
+    fnBuf[kStoreWitnessAdmitted234Off + 4] = 0x00u;
+    fnBuf[kStoreWitnessAdmitted234Off + 5] = 0x00u;
+    // Witness 3 (+0x5DD): mov dword ptr [rbx+0x208], eax
+    fnBuf[kStoreWitnessViewMask208Off + 2] = 0x08u;
+    fnBuf[kStoreWitnessViewMask208Off + 3] = 0x02u;
+    fnBuf[kStoreWitnessViewMask208Off + 4] = 0x00u;
+    fnBuf[kStoreWitnessViewMask208Off + 5] = 0x00u;
+
+    auto okRes = verifyStoreInstall(fnBuf.data(), fnBuf.size());
+    CHECK(okRes.verdict == HookInstallVerdict::kOk);
+    CHECK(okRes.failedWitnessMask == 0u);
+
+    // Unreadable / truncated
+    CHECK(verifyStoreInstall(nullptr, 1000).verdict == HookInstallVerdict::kUnreadable);
+    CHECK(verifyStoreInstall(fnBuf.data(), 64).verdict == HookInstallVerdict::kUnreadable);
+
+    // Prologue mismatch
+    auto badPro = fnBuf;
+    badPro[0] = 0xCCu;
+    CHECK(verifyStoreInstall(badPro.data(), badPro.size()).verdict == HookInstallVerdict::kPrologueMismatch);
+
+    // Missing witness 2 (admitted +0x234)
+    auto badW2 = fnBuf;
+    badW2[kStoreWitnessAdmitted234Off + 2] = 0x99u;
+    auto w2Res = verifyStoreInstall(badW2.data(), badW2.size());
+    CHECK(w2Res.verdict == HookInstallVerdict::kWitnessMismatch);
+    CHECK((w2Res.failedWitnessMask & (1u << 2)) != 0u);
+
+    // Missing witness 3 (viewMask +0x208)
+    auto badW3 = fnBuf;
+    badW3[kStoreWitnessViewMask208Off + 2] = 0x99u;
+    auto w3Res = verifyStoreInstall(badW3.data(), badW3.size());
+    CHECK(w3Res.verdict == HookInstallVerdict::kWitnessMismatch);
+    CHECK((w3Res.failedWitnessMask & (1u << 3)) != 0u);
+
+    // 8. PadInstall verification gate
+    CHECK(verifyPadInstall(kPadProloguePin.data(), kPadProloguePin.size()) == HookInstallVerdict::kOk);
+    CHECK(verifyPadInstall(nullptr, 6) == HookInstallVerdict::kUnreadable);
+    CHECK(verifyPadInstall(kPadProloguePin.data(), 4) == HookInstallVerdict::kUnreadable);
+    auto badPad = kPadProloguePin;
+    badPad[5] = 0x28u;
+    CHECK(verifyPadInstall(badPad.data(), badPad.size()) == HookInstallVerdict::kPrologueMismatch);
+}
+
 } // namespace
 
 int main() {
@@ -608,6 +721,7 @@ int main() {
     testNodeCacheSeqlockStress();
     testSnapshotRingAndPassGatherStress();
     testPassGateSeenWindowCamHold();
+    testStatusJsonParserAndInstallGates();
 
     std::printf("station_opt_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
