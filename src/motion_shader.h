@@ -42,7 +42,7 @@ struct CelestialRecord {
     float4 relRow2; // view-space [R_rel_2 | t_rel_z]
     float4 box;     // screen AABB [minX, minY, maxX, maxY] (render px)
     float4 span;    // x=depthMin, y=depthMax, z=rMinPx, w=rMaxPx
-    float4 center;  // xy=screen center (px), z=valid (>0.5), w=0
+    float4 center;  // xy=screen center (px), z=valid (>0.5), w=isStation (>0.5 for StationMotion, 0 for Supercruise)
 };
 #endif
 
@@ -588,12 +588,14 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
 #endif
 
 #if EDPE_MOTION_HAS_CELESTIAL
-bool tryCelestialOverride(float2 rawPixel, float depth, float3 view,
-    float4 prevProjHalf, uint celestialCount, bool isReset, out MotionResult outRes) {
+bool tryCelestialOverride(int2 pixCoord, float2 rawPixel, float depth, float3 view,
+    float4 rel0, float4 rel1, float4 rel2, float4 prevProjHalf, float prevDepthB,
+    uint celestialCount, bool hasPrevDepth, bool hasWeapon, bool isReset, out MotionResult outRes) {
     outRes.mv = float2(0.0, 0.0);
     outRes.canonicalDepth = depth;
     outRes.pixelClass = kClassCelestial;
     outRes.reactive = 0.0;
+    int2 maxCoord = int2(info.y - 1.0, info.z - 1.0);
     uint count = min(celestialCount, 16u);
     [loop]
     for (uint i = 0u; i < count; ++i) {
@@ -610,6 +612,57 @@ bool tryCelestialOverride(float2 rawPixel, float depth, float3 view,
                               dot(rec.relRow2.xyz, view) + rec.relRow2.w);
         if (prior.z <= 0.0) continue;
         float2 priorPixel = prior.xy * rcp(prior.z) * prevProjHalf.xy + prevProjHalf.zw;
+
+        // StationMotion records (rec.center.w > 0.5) validate against prevSceneDepth and
+        // yield to per-vertex NPC/ship motion or tighter camera world reprojection.
+        // Supercruise CelestialRecords (rec.center.w <= 0.5) keep exact legacy behavior.
+        if (rec.center.w > 0.5) {
+#if EDPE_MOTION_HAS_WEAPON
+            if (hasWeapon) {
+                float4 npcWm = weaponMotion.Load(int3(pixCoord, 0));
+                if (npcWm.w > 1.5 && all(isfinite(npcWm.xy))) {
+                    continue;
+                }
+            }
+#endif
+            if (hasPrevDepth) {
+                bool stationOffscreen = (priorPixel.x < 0.0 || priorPixel.x >= info.y ||
+                                         priorPixel.y < 0.0 || priorPixel.y >= info.z);
+                float stationErr = 1e30;
+                float stationMaxPrevD = 0.0;
+                bool stationMatches = false;
+                if (!stationOffscreen) {
+                    float stationExpectedPriorDepth = prevDepthB / prior.z;
+                    stationMatches = prevDepthMatchesEx(
+                        priorPixel + jitterInfo.zw, stationExpectedPriorDepth, maxCoord,
+                        stationErr, stationMaxPrevD);
+                }
+
+                float3 worldPrior = float3(dot(rel0.xyz, view) + rel0.w,
+                                           dot(rel1.xyz, view) + rel1.w,
+                                           dot(rel2.xyz, view) + rel2.w);
+                bool worldMatches = false;
+                float worldErr = 1e30;
+                if (worldPrior.z > 0.0) {
+                    float2 worldPriorPixel = worldPrior.xy * rcp(worldPrior.z) * prevProjHalf.xy + prevProjHalf.zw;
+                    bool worldOffscreen = (worldPriorPixel.x < 0.0 || worldPriorPixel.x >= info.y ||
+                                           worldPriorPixel.y < 0.0 || worldPriorPixel.y >= info.z);
+                    if (!worldOffscreen) {
+                        float worldExpectedPriorDepth = prevDepthB / worldPrior.z;
+                        float worldMaxPrevD = 0.0;
+                        worldMatches = prevDepthMatchesEx(
+                            worldPriorPixel + jitterInfo.zw, worldExpectedPriorDepth, maxCoord,
+                            worldErr, worldMaxPrevD);
+                    }
+                }
+
+                if ((!stationMatches && worldMatches) ||
+                    (worldMatches && stationMatches && worldErr < stationErr * 0.5)) {
+                    continue;
+                }
+            }
+        }
+
         outRes.mv = priorPixel - rawPixel;
         outRes.canonicalDepth = depth;
         outRes.pixelClass = isReset ? kClassReset : kClassCelestial;
@@ -1122,12 +1175,15 @@ MotionResult reprojectRel(int2 pixCoord,
 
     float z = depthB / depth;
     float3 view = float3(ndc * invProj.zw * z, z);
+    float prevDepthB = (extraParams.y > 0.0) ? extraParams.y : depthB;
 
 #if EDPE_MOTION_HAS_CELESTIAL
-    // 2. Supercruise planetary body motion override (CelestialRecords):
+    // 2. Supercruise planetary body & rotating station motion override (CelestialRecords):
     if (hasCelestial && celestialCount > 0u) {
         MotionResult celRes;
-        if (tryCelestialOverride(rawPixel, depth, view, prevProjHalf, celestialCount, isReset, celRes)) {
+        if (tryCelestialOverride(pixCoord, rawPixel, depth, view,
+                rel0, rel1, rel2, prevProjHalf, prevDepthB,
+                celestialCount, hasPrevDepth, hasWeapon, isReset, celRes)) {
             return celRes;
         }
     }
@@ -1149,7 +1205,6 @@ MotionResult reprojectRel(int2 pixCoord,
         return res;
     }
     float2 priorPixel = prior.xy * rcp(prior.z) * prevProjHalf.xy + prevProjHalf.zw;
-    float prevDepthB = (extraParams.y > 0.0) ? extraParams.y : depthB;
     float expectedPriorDepth = prevDepthB / prior.z;
     return classifyAndFinishWorld(pixCoord, pixelCenter, rawPixel, priorPixel,
         depth, expectedPriorDepth, z, hasPrevDepth, isReset, clampCockpit, hasWeapon, inSrv);

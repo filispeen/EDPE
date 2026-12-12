@@ -2147,6 +2147,199 @@ int testPrecompiledDxbcValidationAndDiag(ID3D11Device* device, ID3D11DeviceConte
     return 0;
 }
 
+int testStationMotionDepthValidation(ID3D11Device* device, ID3D11DeviceContext* context, edpe::MotionPass& pass) {
+    constexpr UINT W = 16;
+    constexpr UINT H = 16;
+    constexpr float kDepthFar = 0.0025f;  // z = 10.0m at depthB = 0.025
+    constexpr float kDepthNear = 0.0050f; // z = 5.0m (2x depth step)
+
+    D3D11_TEXTURE2D_DESC dDesc{};
+    dDesc.Width = W;
+    dDesc.Height = H;
+    dDesc.MipLevels = dDesc.ArraySize = 1;
+    dDesc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+    dDesc.SampleDesc.Count = 1;
+    dDesc.Usage = D3D11_USAGE_DEFAULT;
+    dDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC dSrvDesc{};
+    dSrvDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    dSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    dSrvDesc.Texture2D.MipLevels = 1;
+
+    const auto packD = [](float d) {
+        return static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(d)) |
+               (static_cast<std::uint64_t>(0x05u) << 32);
+    };
+
+    // Depth step at x == 9: left [0..8] is kDepthFar (z=10m), right [9..15] is kDepthNear (z=5m).
+    // Pixel (7, 8) sits at kDepthFar; a +3 px X shift lands at (10, 8) inside kDepthNear.
+    std::array<std::uint64_t, W * H> curStep{};
+    std::array<std::uint64_t, W * H> prevInvertedStep{};
+    for (UINT y = 0; y < H; ++y) {
+        for (UINT x = 0; x < W; ++x) {
+            curStep[y * W + x] = packD(x < 9u ? kDepthFar : kDepthNear);
+            prevInvertedStep[y * W + x] = packD(x >= 9u ? kDepthFar : kDepthNear);
+        }
+    }
+
+    D3D11_SUBRESOURCE_DATA curInit{curStep.data(), W * sizeof(std::uint64_t), 0};
+    D3D11_SUBRESOURCE_DATA prevInvInit{prevInvertedStep.data(), W * sizeof(std::uint64_t), 0};
+    ComPtr<ID3D11Texture2D> curTex, prevStationaryTex, prevRotatedTex;
+    ComPtr<ID3D11ShaderResourceView> curSrv, prevStationarySrv, prevRotatedSrv;
+    if (FAILED(device->CreateTexture2D(&dDesc, &curInit, &curTex)) ||
+        FAILED(device->CreateTexture2D(&dDesc, &curInit, &prevStationaryTex)) ||
+        FAILED(device->CreateTexture2D(&dDesc, &prevInvInit, &prevRotatedTex)) ||
+        FAILED(device->CreateShaderResourceView(curTex.Get(), &dSrvDesc, &curSrv)) ||
+        FAILED(device->CreateShaderResourceView(prevStationaryTex.Get(), &dSrvDesc, &prevStationarySrv)) ||
+        FAILED(device->CreateShaderResourceView(prevRotatedTex.Get(), &dSrvDesc, &prevRotatedSrv))) {
+        return 520;
+    }
+
+    D3D11_TEXTURE2D_DESC mvRbDesc{};
+    mvRbDesc.Width = W;
+    mvRbDesc.Height = H;
+    mvRbDesc.MipLevels = mvRbDesc.ArraySize = 1;
+    mvRbDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
+    mvRbDesc.SampleDesc.Count = 1;
+    mvRbDesc.Usage = D3D11_USAGE_STAGING;
+    mvRbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    D3D11_TEXTURE2D_DESC clsRbDesc = mvRbDesc;
+    clsRbDesc.Format = DXGI_FORMAT_R8_UINT;
+
+    ComPtr<ID3D11Texture2D> mvRb, clsRb;
+    if (FAILED(device->CreateTexture2D(&mvRbDesc, nullptr, &mvRb)) ||
+        FAILED(device->CreateTexture2D(&clsRbDesc, nullptr, &clsRb))) {
+        return 521;
+    }
+
+    auto makeRecordSrv = [&](float isStationTag, ComPtr<ID3D11Buffer>& outBuf,
+                             ComPtr<ID3D11ShaderResourceView>& outSrv) -> bool {
+        // View-space +3.75m X shift at z=10m on 16x16 (scaleX=1.0) => +3.0 px MV.
+        edpe::CelestialRecord rec{};
+        rec.relRow0[3] = 3.75f;
+        rec.box[0] = 0.0f;
+        rec.box[1] = 0.0f;
+        rec.box[2] = static_cast<float>(W);
+        rec.box[3] = static_cast<float>(H);
+        rec.span[0] = 0.0001f;
+        rec.span[1] = 0.1f;
+        rec.span[2] = 0.0f;
+        rec.span[3] = 100.0f;
+        rec.center[0] = 0.5f * static_cast<float>(W);
+        rec.center[1] = 0.5f * static_cast<float>(H);
+        rec.center[2] = 1.0f;
+        rec.center[3] = isStationTag;
+
+        D3D11_BUFFER_DESC bDesc{};
+        bDesc.ByteWidth = sizeof(edpe::CelestialRecord);
+        bDesc.Usage = D3D11_USAGE_DEFAULT;
+        bDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        bDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        bDesc.StructureByteStride = sizeof(edpe::CelestialRecord);
+        D3D11_SUBRESOURCE_DATA bInit{&rec, 0, 0};
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC sDesc{};
+        sDesc.Format = DXGI_FORMAT_UNKNOWN;
+        sDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        sDesc.Buffer.FirstElement = 0;
+        sDesc.Buffer.NumElements = 1;
+
+        return SUCCEEDED(device->CreateBuffer(&bDesc, &bInit, &outBuf)) &&
+               SUCCEEDED(device->CreateShaderResourceView(outBuf.Get(), &sDesc, &outSrv));
+    };
+
+    ComPtr<ID3D11Buffer> stationBuf, planetBuf;
+    ComPtr<ID3D11ShaderResourceView> stationSrv, planetSrv;
+    if (!makeRecordSrv(1.0f, stationBuf, stationSrv) ||
+        !makeRecordSrv(0.0f, planetBuf, planetSrv)) {
+        return 522;
+    }
+
+    auto readPixel = [&](UINT px, UINT py, float& outMvX, float& outMvY, std::uint8_t& outCls) -> bool {
+        context->CopyResource(mvRb.Get(), pass.outputTexture());
+        context->CopyResource(clsRb.Get(), pass.pixelClassTexture());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(mvRb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+        const auto* mvRow = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(mapped.pData) + py * mapped.RowPitch);
+        outMvX = DirectX::PackedVector::XMConvertHalfToFloat(mvRow[px * 2 + 0]);
+        outMvY = DirectX::PackedVector::XMConvertHalfToFloat(mvRow[px * 2 + 1]);
+        context->Unmap(mvRb.Get(), 0);
+
+        if (FAILED(context->Map(clsRb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+        outCls = (static_cast<const std::uint8_t*>(mapped.pData) + py * mapped.RowPitch)[px];
+        context->Unmap(clsRb.Get(), 0);
+        return true;
+    };
+
+    const edpe::CameraProjection cam{{1,0,0,0, 0,1,0,0, 0,0,1,0}, 1.0f, 1.0f, 0.025f};
+    float mvX = 0.0f, mvY = 0.0f;
+    std::uint8_t cls = 0u;
+
+    // Case A: Stationary deck + bogus +3 px StationMotion (center.w == 1.0) -> rejected by
+    // prevSceneDepth validation; falls back to worldMv == (0, 0) and kClassWorld.
+    if (!pass.render(curSrv.Get(), cam, cam, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, prevStationarySrv.Get(),
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true, nullptr, nullptr, stationSrv.Get(), 1u,
+            /*clampCockpit=*/false, /*enableReactiveOutput=*/false) ||
+        !pass.outputTexture() || !pass.pixelClassTexture()) {
+        return 523;
+    }
+    if (!readPixel(7u, 8u, mvX, mvY, cls)) return 524;
+    if (std::fabs(mvX) > 0.05f || std::fabs(mvY) > 0.05f ||
+        cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) {
+        return 525;
+    }
+
+    // Case B: Real rotating station (prevSceneDepth matches StationMotion +3 px shift,
+    // while worldMv mismatches) -> accepted as kClassCelestial with mv == (+3, 0).
+    if (!pass.render(curSrv.Get(), cam, cam, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, prevRotatedSrv.Get(),
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true, nullptr, nullptr, stationSrv.Get(), 1u,
+            /*clampCockpit=*/false, /*enableReactiveOutput=*/false)) {
+        return 526;
+    }
+    if (!readPixel(7u, 8u, mvX, mvY, cls)) return 527;
+    if (std::fabs(mvX - 3.0f) > 0.05f || std::fabs(mvY) > 0.05f ||
+        cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Celestial)) {
+        return 528;
+    }
+
+    // Case C: Supercruise planet (center.w == 0.0) bypasses StationMotion depth gate unchanged.
+    if (!pass.render(curSrv.Get(), cam, cam, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, prevStationarySrv.Get(),
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true, nullptr, nullptr, planetSrv.Get(), 1u,
+            /*clampCockpit=*/false, /*enableReactiveOutput=*/false)) {
+        return 529;
+    }
+    if (!readPixel(7u, 8u, mvX, mvY, cls)) return 530;
+    if (std::fabs(mvX - 3.0f) > 0.05f || std::fabs(mvY) > 0.05f ||
+        cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Celestial)) {
+        return 531;
+    }
+
+    // Case D: prevDepth == nullptr (hasPrevDepth == false) must not reject valid StationMotion.
+    if (!pass.render(curSrv.Get(), cam, cam, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, nullptr,
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true, nullptr, nullptr, stationSrv.Get(), 1u,
+            /*clampCockpit=*/false, /*enableReactiveOutput=*/false)) {
+        return 532;
+    }
+    if (!readPixel(7u, 8u, mvX, mvY, cls)) return 533;
+    if (std::fabs(mvX - 3.0f) > 0.05f || std::fabs(mvY) > 0.05f ||
+        cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Celestial)) {
+        return 534;
+    }
+
+    return 0;
+}
+
 int testFgDilateMvec(ID3D11Device* device, ID3D11DeviceContext* context) {
     constexpr UINT W = 8, H = 8;
     auto half = [](float v) -> std::uint16_t {
@@ -3744,6 +3937,9 @@ int main() {
         return rc;
     }
     if (const int rc = testPrecompiledDxbcValidationAndDiag(device.Get(), context.Get(), pass); rc != 0) {
+        return rc;
+    }
+    if (const int rc = testStationMotionDepthValidation(device.Get(), context.Get(), pass); rc != 0) {
         return rc;
     }
 
