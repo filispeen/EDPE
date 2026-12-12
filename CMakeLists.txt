@@ -226,6 +226,57 @@ set_source_files_properties(src/version.cpp PROPERTIES
     COMPILE_DEFINITIONS "${_edpe_version_defs}")
 target_link_libraries(EDPE_CORE PUBLIC d3dcompiler dbghelp)
 
+option(EDPE_PRECOMPILE_MOTION_SHADERS "Precompile MotionPass HLSL shaders with fxc.exe at build time" ON)
+if(EDPE_PRECOMPILE_MOTION_SHADERS)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(_edpe_fxc_hints "")
+    if(DEFINED ENV{WindowsSdkDir} AND DEFINED ENV{WindowsSDKVersion})
+        string(REGEX REPLACE "[/\\\\]+$" "" _edpe_sdk_dir "$ENV{WindowsSdkDir}")
+        string(REGEX REPLACE "[/\\\\]+$" "" _edpe_sdk_ver "$ENV{WindowsSDKVersion}")
+        list(APPEND _edpe_fxc_hints "${_edpe_sdk_dir}/bin/${_edpe_sdk_ver}/x64")
+    endif()
+    file(GLOB _edpe_winkits_x64 LIST_DIRECTORIES true
+        "$ENV{ProgramFiles(x86)}/Windows Kits/10/bin/*/x64"
+        "$ENV{ProgramFiles}/Windows Kits/10/bin/*/x64"
+        "C:/Program Files (x86)/Windows Kits/10/bin/*/x64")
+    if(_edpe_winkits_x64)
+        list(SORT _edpe_winkits_x64 COMPARE NATURAL ORDER DESCENDING)
+        list(APPEND _edpe_fxc_hints ${_edpe_winkits_x64})
+    endif()
+    find_program(EDPE_FXC_EXECUTABLE
+        NAMES fxc fxc.exe
+        HINTS ${_edpe_fxc_hints})
+    if(NOT EDPE_FXC_EXECUTABLE)
+        message(FATAL_ERROR
+            "EDPE_PRECOMPILE_MOTION_SHADERS is ON, but fxc.exe was not found in PATH or Windows Kits/10/bin/*/x64. "
+            "Install the Windows 10/11 SDK or configure with -DEDPE_PRECOMPILE_MOTION_SHADERS=OFF for local non-FXC builds.")
+    endif()
+    message(STATUS "MotionPass FXC precompilation: enabled (${EDPE_FXC_EXECUTABLE})")
+
+    set(EDPE_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    set(EDPE_MOTION_SHADERS_DXBC_HEADER "${EDPE_GENERATED_DIR}/motion_shaders_dxbc.h")
+    add_custom_command(
+        OUTPUT "${EDPE_MOTION_SHADERS_DXBC_HEADER}"
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_motion_shaders.py"
+            --input "${CMAKE_CURRENT_SOURCE_DIR}/src/motion_shader.h"
+            --output "${EDPE_MOTION_SHADERS_DXBC_HEADER}"
+            --fxc "${EDPE_FXC_EXECUTABLE}"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/motion_shader.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_motion_shaders.py"
+        COMMENT "Precompiling MotionPass HLSL shaders with fxc.exe"
+        VERBATIM
+    )
+    add_custom_target(edpe_motion_shaders_dxbc DEPENDS "${EDPE_MOTION_SHADERS_DXBC_HEADER}")
+    add_dependencies(EDPE_CORE edpe_motion_shaders_dxbc)
+    target_include_directories(EDPE_CORE PRIVATE "${EDPE_GENERATED_DIR}")
+    target_compile_definitions(EDPE_CORE PRIVATE EDPE_HAS_PRECOMPILED_MOTION_SHADERS=1)
+else()
+    message(STATUS "MotionPass FXC precompilation: disabled (using runtime D3DCompile)")
+    target_compile_definitions(EDPE_CORE PRIVATE EDPE_HAS_PRECOMPILED_MOTION_SHADERS=0)
+endif()
+
 if(EDPE_HAVE_NGX)
     target_include_directories(EDPE_CORE PUBLIC "${NGX_SDK_DIR}/include")
     target_compile_definitions(EDPE_CORE PUBLIC EDPE_ENABLE_NGX=1)
