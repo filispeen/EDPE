@@ -13,6 +13,7 @@
 #include "temporal_math.h"
 
 #include <atomic>
+#include <memory>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -551,7 +552,8 @@ void testSnapshotRingAndPassGatherStress() {
     CHECK(badSnaps.load() == 0);
 
     // PassGather concurrent writers + clean closeAndConsume
-    PassGather<3, 512> gather{};
+    auto gatherOwner = std::make_unique<PassGather<3, 512>>();
+    auto& gather = *gatherOwner;
     CHECK(gather.openPass(1));
     std::vector<std::thread> writers;
     for (int t = 0; t < 4; ++t) {
@@ -721,7 +723,8 @@ void testStatusJsonParserAndInstallGates() {
 
 
 void testCoordinatorFullLifecycle() {
-    Coordinator coord;
+    auto coordOwner = std::make_unique<Coordinator>();
+    Coordinator& coord = *coordOwner;
     coord.setEnabled(true);
     coord.setSunShadowsEnabled(true);
 
