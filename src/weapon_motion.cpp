@@ -15,6 +15,14 @@ namespace {
 
 constexpr uint32_t kWeaponZeroChunkBytes = 1024u * 1024u;
 
+struct WeaponMotionConstantsData {
+    float viewport[4];
+    float jitterDelta[4];
+    float modeParams[4];
+    uint32_t drawOffsets[4];
+};
+static_assert(sizeof(WeaponMotionConstantsData) == 64u, "WeaponMotionConstantsData must be 64 bytes");
+
 void zeroClearSoRange(ID3D11DeviceContext* ctx,
                       ID3D11Buffer* zeroChunk,
                       ID3D11Buffer* dst,
@@ -38,9 +46,15 @@ bool WeaponMotionTracker::initialize(ID3D11Device* device) {
     D3D11_BUFFER_DESC soDesc{};
     soDesc.ByteWidth = kWeaponSoPoolBytes;
     soDesc.Usage = D3D11_USAGE_DEFAULT;
-    soDesc.BindFlags = D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_VERTEX_BUFFER;
+    soDesc.BindFlags = D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SHADER_RESOURCE_VIEW_DESC soSrvDesc{};
+    soSrvDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    soSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    soSrvDesc.Buffer.FirstElement = 0u;
+    soSrvDesc.Buffer.NumElements = kWeaponSoPoolBytes / 16u;
     for (int i = 0; i < 2; ++i) {
-        if (FAILED(device->CreateBuffer(&soDesc, nullptr, &soBuffers_[i]))) {
+        if (FAILED(device->CreateBuffer(&soDesc, nullptr, &soBuffers_[i])) ||
+            FAILED(device->CreateShaderResourceView(soBuffers_[i].Get(), &soSrvDesc, &soSrvs_[i]))) {
             shutdown();
             return false;
         }
@@ -74,18 +88,8 @@ bool WeaponMotionTracker::initialize(ID3D11Device* device) {
         return false;
     }
 
-    const D3D11_INPUT_ELEMENT_DESC layout[] = {
-        {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"POSITION", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-    };
-    if (FAILED(device->CreateInputLayout(layout, 2, vsBlob->GetBufferPointer(),
-            vsBlob->GetBufferSize(), &inputLayout_))) {
-        shutdown();
-        return false;
-    }
-
     D3D11_BUFFER_DESC cbDesc{};
-    cbDesc.ByteWidth = 12 * sizeof(float);
+    cbDesc.ByteWidth = sizeof(WeaponMotionConstantsData);
     cbDesc.Usage = D3D11_USAGE_DYNAMIC;
     cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -125,12 +129,13 @@ bool WeaponMotionTracker::initialize(ID3D11Device* device) {
 }
 
 void WeaponMotionTracker::shutdown() {
+    soSrvs_[0].Reset();
+    soSrvs_[1].Reset();
     soBuffers_[0].Reset();
     soBuffers_[1].Reset();
     zeroSoChunk_.Reset();
     rasterVs_.Reset();
     rasterPs_.Reset();
-    inputLayout_.Reset();
     constants_.Reset();
     depthStencilState_.Reset();
     rasterizerState_.Reset();
@@ -807,6 +812,11 @@ bool WeaponMotionTracker::isTrackedShipAttachmentDraw(ID3D11DeviceContext* conte
     return true;
 }
 
+uint32_t WeaponMotionTracker::computeObjectKey(uint32_t startInstance, uint32_t instanceCount) const noexcept {
+    std::lock_guard<std::mutex> lock(shipPoolMutex_);
+    return computeWeaponObjectKey(vb0T33Indices_.data(), vb0T33Indices_.size(), startInstance, instanceCount);
+}
+
 VsMotionClass WeaponMotionTracker::classifyVsCached(ID3D11VertexShader* vs, uint64_t vsHash) {
     if (isSkinnedNpcVertexShader(vsHash)) return VsMotionClass::SkinnedNpc;
     auto it = vsClassCache_.find(vsHash);
@@ -974,6 +984,7 @@ static bool captureDrawCommon(
     bool (*isShipAttach)(void*, ID3D11DeviceContext*, uint32_t, uint32_t),
     void (*recShipInst)(void*, uint32_t),
     void (*observeShipSeed)(void*, ID3D11DeviceContext*, uint32_t, uint32_t),
+    uint32_t (*computeObjKey)(void*, uint32_t, uint32_t),
     ID3D11GeometryShader* (*getSoGs)(void*, ID3D11VertexShader*, uint64_t),
     bool (*recordDraw)(void*, const WeaponDrawIdentity&, uint32_t, uint32_t*, bool),
     void* tracker,
@@ -1054,12 +1065,14 @@ static bool captureDrawCommon(
     id.signature = hashBufferIdentity(
         context, vsHash, isSkinnedNpc || (vsClass == VsMotionClass::SkinnedNpc), instanceCount,
         startIndex, baseVertex);
+    id.objectKey = isSkinnedNpc ? computeObjKey(tracker, startInstance, instanceCount) : 0u;
     uint32_t ordinal = 1u;
     for (const auto& prevCap : curDraws) {
         if (prevCap.isSkinnedNpc == isSkinnedNpc &&
             prevCap.identity.boneBase == id.boneBase &&
             prevCap.identity.signature == id.signature &&
-            prevCap.identity.indexCount == id.indexCount) {
+            prevCap.identity.indexCount == id.indexCount &&
+            prevCap.identity.objectKey == id.objectKey) {
             ++ordinal;
         }
     }
@@ -1125,6 +1138,9 @@ bool WeaponMotionTracker::captureDrawIndexedInstanced(
         [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
             static_cast<WeaponMotionTracker*>(t)->observeShipSeedBuffers(ctx, sInst, iCnt);
         },
+        [](void* t, uint32_t sInst, uint32_t iCnt) {
+            return static_cast<const WeaponMotionTracker*>(t)->computeObjectKey(sInst, iCnt);
+        },
         [](void* t, ID3D11VertexShader* vs, uint64_t h) {
             return static_cast<WeaponMotionTracker*>(t)->getOrCreateStreamOutGs(vs, h);
         },
@@ -1166,6 +1182,9 @@ bool WeaponMotionTracker::captureDrawIndexed(
         },
         [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
             static_cast<WeaponMotionTracker*>(t)->observeShipSeedBuffers(ctx, sInst, iCnt);
+        },
+        [](void* t, uint32_t sInst, uint32_t iCnt) {
+            return static_cast<const WeaponMotionTracker*>(t)->computeObjectKey(sInst, iCnt);
         },
         [](void* t, ID3D11VertexShader* vs, uint64_t h) {
             return static_cast<WeaponMotionTracker*>(t)->getOrCreateStreamOutGs(vs, h);
@@ -1232,63 +1251,65 @@ bool WeaponMotionTracker::resolve(ID3D11DeviceContext* context,
     context->OMSetBlendState(blendState_.Get(), blendFactor, 0xFFFFFFFFu);
     context->RSSetState(rasterizerState_.Get());
     context->RSSetViewports(1, &vp);
-    context->IASetInputLayout(inputLayout_.Get());
+    context->IASetInputLayout(nullptr);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11ShaderResourceView* vsSrvs[2] = {soSrvs_[curSlot_].Get(), soSrvs_[curSlot_ ^ 1u].Get()};
     context->VSSetShader(rasterVs_.Get(), nullptr, 0);
+    context->VSSetShaderResources(0, 2, vsSrvs);
+    context->VSSetConstantBuffers(0, 1, &cbPtr);
     context->PSSetShader(rasterPs_.Get(), nullptr, 0);
     context->PSSetConstantBuffers(0, 1, &cbPtr);
-    context->PSSetShaderResources(0, 1, &sceneDepthSrv);
+    context->PSSetShaderResources(2, 1, &sceneDepthSrv);
 
-    ID3D11Buffer* vbs[2] = {soBuffers_[curSlot_].Get(), soBuffers_[curSlot_ ^ 1u].Get()};
-    const UINT strides[2] = {16u, 16u};
-
-    auto uploadResolveCb = [&](float nearDenom, float coverageTag) {
-        const float cb[12] = {
-            static_cast<float>(width_),
-            static_cast<float>(height_),
-            worldNear_,
-            nearDenom,
-            jitterNowX - jitterPrevX,
-            jitterNowY - jitterPrevY,
-            viewmodelJittered ? 1.0f : 0.0f,
-            (sceneDepthSrv != nullptr) ? 1.0f : 0.0f,
-            coverageTag,
-            0.0f,
-            0.0f,
-            0.0f
-        };
+    auto uploadResolveCb = [&](float nearDenom, float coverageTag,
+                               uint32_t curBaseVert, uint32_t prevBaseVert) {
+        WeaponMotionConstantsData cb{};
+        cb.viewport[0] = static_cast<float>(width_);
+        cb.viewport[1] = static_cast<float>(height_);
+        cb.viewport[2] = worldNear_;
+        cb.viewport[3] = nearDenom;
+        cb.jitterDelta[0] = jitterNowX - jitterPrevX;
+        cb.jitterDelta[1] = jitterNowY - jitterPrevY;
+        cb.jitterDelta[2] = viewmodelJittered ? 1.0f : 0.0f;
+        cb.jitterDelta[3] = (sceneDepthSrv != nullptr) ? 1.0f : 0.0f;
+        cb.modeParams[0] = coverageTag;
+        cb.modeParams[1] = 0.0f;
+        cb.modeParams[2] = 0.0f;
+        cb.modeParams[3] = 0.0f;
+        cb.drawOffsets[0] = curBaseVert;
+        cb.drawOffsets[1] = prevBaseVert;
+        cb.drawOffsets[2] = 0u;
+        cb.drawOffsets[3] = 0u;
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(context->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
-            std::memcpy(mapped.pData, cb, sizeof(cb));
+            std::memcpy(mapped.pData, &cb, sizeof(cb));
             context->Unmap(constants_.Get(), 0);
         }
     };
 
-    if (!weaponPairs.empty()) {
-        uploadResolveCb(weaponNear_, 1.0f);
-        for (const auto& mp : weaponPairs) {
-            const UINT offsets[2] = {mp.curOffset, mp.prevOffset};
-            context->IASetVertexBuffers(0, 2, vbs, strides, offsets);
-            context->Draw(mp.vertexCount, 0);
-            ++matchedDraws_;
-        }
+    for (const auto& mp : weaponPairs) {
+        const uint32_t drawVerts = (mp.vertexCount / 3u) * 3u;
+        if (drawVerts < 3u) continue;
+        uploadResolveCb(weaponNear_, 1.0f, mp.curOffset / 16u, mp.prevOffset / 16u);
+        context->Draw(drawVerts, 0);
+        ++matchedDraws_;
     }
-    if (!npcPairs.empty()) {
-        uploadResolveCb(worldNear_, 2.0f);
-        for (const auto& mp : npcPairs) {
-            const UINT offsets[2] = {mp.curOffset, mp.prevOffset};
-            context->IASetVertexBuffers(0, 2, vbs, strides, offsets);
-            context->Draw(mp.vertexCount, 0);
-            ++matchedDraws_;
-            ++matchedNpcDraws_;
-        }
+    for (const auto& mp : npcPairs) {
+        const uint32_t drawVerts = (mp.vertexCount / 3u) * 3u;
+        if (drawVerts < 3u) continue;
+        uploadResolveCb(worldNear_, 2.0f, mp.curOffset / 16u, mp.prevOffset / 16u);
+        context->Draw(drawVerts, 0);
+        ++matchedDraws_;
+        ++matchedNpcDraws_;
     }
 
+    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
     ID3D11ShaderResourceView* nullSrv = nullptr;
-    context->PSSetShaderResources(0, 1, &nullSrv);
-    ID3D11Buffer* nullVbs[2] = {nullptr, nullptr};
-    const UINT zeroArr[2] = {0u, 0u};
-    context->IASetVertexBuffers(0, 2, nullVbs, zeroArr, zeroArr);
+    ID3D11Buffer* nullCb = nullptr;
+    context->VSSetShaderResources(0, 2, nullSrvs);
+    context->VSSetConstantBuffers(0, 1, &nullCb);
+    context->PSSetShaderResources(2, 1, &nullSrv);
+    context->PSSetConstantBuffers(0, 1, &nullCb);
     context->VSSetShader(nullptr, nullptr, 0);
     context->PSSetShader(nullptr, nullptr, 0);
     context->OMSetDepthStencilState(nullptr, 0);

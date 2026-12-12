@@ -2,9 +2,11 @@
 #include "celestial_motion.h"
 
 #include <cmath>
+#include <cstdint>
 
 int main() {
     // 1. WeaponDrawIdentity matching ignores volatile pool-slot byte (0x00FF0000).
+    // Existing 4-argument aggregate initializers remain valid with objectKey defaulted to 0.
     edpe::WeaponDrawIdentity wA{128u, 0x12345678u, 1500u, 1u};
     edpe::WeaponDrawIdentity wB{128u, 0x12AB5678u, 1500u, 1u};
     edpe::WeaponDrawIdentity wDiffBone{132u, 0x12345678u, 1500u, 1u};
@@ -12,6 +14,33 @@ int main() {
     if (!edpe::sameWeaponIdentity(wA, wB)) return 1;
     if (edpe::sameWeaponIdentity(wA, wDiffBone)) return 2;
     if (edpe::sameWeaponIdentity(wA, wDiffSig)) return 3;
+    if (wA.objectKey != 0u || wB.objectKey != 0u) return 27;
+
+    // 1b. objectKey from vb0T33Indices_ distinguishes objects and handles edge cases.
+    {
+        const uint32_t vb0SingleZero[2] = {0u, UINT32_MAX};
+        const uint32_t keyZero = edpe::computeWeaponObjectKey(vb0SingleZero, 2u, 0u, 1u);
+        const uint32_t keySentinel = edpe::computeWeaponObjectKey(vb0SingleZero, 2u, 1u, 1u);
+        if (keyZero != 1u) return 28;
+        if (keySentinel != 0u) return 29;
+
+        edpe::WeaponDrawIdentity wObjZero{128u, 0x12345678u, 1500u, 1u, keyZero};
+        edpe::WeaponDrawIdentity wObjNone{128u, 0x12345678u, 1500u, 1u, keySentinel};
+        if (edpe::sameWeaponIdentity(wObjZero, wObjNone)) return 30;
+        if (!edpe::sameWeaponIdentity(wObjZero, edpe::WeaponDrawIdentity{128u, 0x12FF5678u, 1500u, 1u, 1u})) return 31;
+
+        // Multi-instance composition change [10, 11] -> [10, 12] produces different non-zero objectKeys.
+        const uint32_t vb0MultiA[2] = {10u, 11u};
+        const uint32_t vb0MultiB[2] = {10u, 12u};
+        const uint32_t keyMultiA = edpe::computeWeaponObjectKey(vb0MultiA, 2u, 0u, 2u);
+        const uint32_t keyMultiB = edpe::computeWeaponObjectKey(vb0MultiB, 2u, 0u, 2u);
+        if (keyMultiA == 0u || keyMultiB == 0u || keyMultiA == keyMultiB) return 32;
+
+        // Out-of-bounds and uint32_t wraparound safety.
+        if (edpe::computeWeaponObjectKey(vb0MultiA, 2u, UINT32_MAX, 2u) != 0u) return 33;
+        if (edpe::computeWeaponObjectKey(vb0MultiA, 2u, 1u, 2u) != 0u) return 34;
+        if (edpe::computeWeaponObjectKey(nullptr, 0u, 0u, 1u) != 0u) return 35;
+    }
 
     // 2. Canonical weapon depth rescaling: 0.0675m -> 0.025m.
     const float rawWeaponDepth = 0.27f; // z = 0.0675 / 0.27 = 0.25m

@@ -40,6 +40,10 @@ constexpr GUID kEdpeLoadingHoloVsGuid =
 constexpr GUID kEdpeLoadingHoloPsGuid =
     {0xe8c1f504, 0x2d6e, 0x471b, {0x88, 0x42, 0x19, 0xbc, 0x7d, 0x45, 0x9a, 0x03}};
 
+// Cached 16-byte DXBC header digest (bytes 4..19) attached at shader creation.
+constexpr GUID kEdpeDxbcDigestGuid =
+    {0xf3b2a7d1, 0x5c89, 0x4e62, {0xa7, 0x1d, 0x3e, 0x94, 0xc2, 0x58, 0x1b, 0x4f}};
+
 inline std::uint32_t EdpeByteSwap32(std::uint32_t v) {
     return ((v & 0x000000FFu) << 24) |
            ((v & 0x0000FF00u) << 8) |

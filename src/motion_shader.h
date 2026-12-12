@@ -52,7 +52,7 @@ cbuffer Camera : register(b0) {
     float4 scales;      // current X/Y, previous X/Y
     float4 info;        // depthB, width, height, flags (bit0=hasPrevDepth, bit2=writeClass, bit3=reset, bit4=hasWeapon, bit5=hasCelestial, bit6=clampCockpit, bit8=hasCockpitTiles, bit9=writeReactive, bit10=inSrv, bit11=hasEmissive, bit12=hasHoloMask, bit13=conservativeReactive)
     float4 jitterInfo;  // jitterX, jitterY, prevJitterX, prevJitterY (render pixels)
-    float4 extraParams; // x = viewmodelNearScale (default 1.0), yzw = 0
+    float4 extraParams; // x = viewmodelNearScale (default 1.0), y = prevDepthB (<= 0 falls back to info.x), zw = 0
 };
 #ifdef EDPE_FG_DILATE_PASS
 Texture2D<float> fgDilateDepth : register(t0);
@@ -82,6 +82,36 @@ void cs_fg_dilate_mvec(uint3 tid : SV_DispatchThreadID) {
     float2 mv = fgDilateMotion.Load(int3(bestCoord, 0));
     mv = all(isfinite(mv)) ? clamp(mv, -kFp16Max, kFp16Max) : float2(0.0, 0.0);
     OutFgMotion[pixCoord] = mv;
+}
+#elif defined(EDPE_MOTION_DIAG_PASS)
+Texture2D<float> diagSceneDepth : register(t0);
+Texture2D<float> diagPrevDepth : register(t1);
+Texture2D<float2> diagMotion : register(t2);
+Texture2D<uint> diagClass : register(t3);
+RWStructuredBuffer<float4> OutDiag : register(u0);
+
+[numthreads(1, 1, 1)]
+void cs_diag(uint3 tid : SV_DispatchThreadID) {
+    int W = int(info.y);
+    int H = int(info.z);
+    int2 maxCoord = int2(max(W - 1, 0), max(H - 1, 0));
+    int2 c = clamp(int2(W / 2, H / 2), int2(0, 0), maxCoord);
+    int2 q = clamp(int2(W / 4, H / 4), int2(0, 0), maxCoord);
+
+    float sd_c = diagSceneDepth.Load(int3(c, 0));
+    float pd_c = diagPrevDepth.Load(int3(c, 0));
+    float2 mv_c = diagMotion.Load(int3(c, 0));
+    uint cl_c = diagClass.Load(int3(c, 0));
+
+    float sd_q = diagSceneDepth.Load(int3(q, 0));
+    float pd_q = diagPrevDepth.Load(int3(q, 0));
+    float2 mv_q = diagMotion.Load(int3(q, 0));
+    uint cl_q = diagClass.Load(int3(q, 0));
+
+    OutDiag[0] = float4(sd_c, pd_c, mv_c.x, mv_c.y);
+    OutDiag[1] = float4(float(cl_c), 0.0, 0.0, 0.0);
+    OutDiag[2] = float4(sd_q, pd_q, mv_q.x, mv_q.y);
+    OutDiag[3] = float4(float(cl_q), 0.0, 0.0, 0.0);
 }
 #else
 Texture2D<float> sceneDepth : register(t0);
@@ -622,12 +652,13 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
 #if EDPE_MOTION_HAS_WEAPON
     // Per-vertex skinned NPC motion override (coverageTag == 2.0 from Stream-Output capture):
     // Depth-verified against sceneDepth in WeaponMotionTracker::resolve; object-space residual
-    // is sanity-checked against worldMv (<= 96 px/f) to stay immune to culled-instance swaps.
+    // is sanity-checked against worldMv (<= max(32, 0.033*H) px/f) to stay immune to culled-instance swaps.
     if (hasWeapon) {
         float4 npcWm = weaponMotion.Load(int3(pixCoord, 0));
         if (npcWm.w > 1.5 && all(isfinite(npcWm.xy))) {
             float2 relObjMv = npcWm.xy - worldMv;
-            if (dot(relObjMv, relObjMv) <= 9216.0) {
+            float maxNpcRelPx = max(32.0, 0.033 * info.z);
+            if (dot(relObjMv, relObjMv) <= maxNpcRelPx * maxNpcRelPx) {
                 res.mv = npcWm.xy;
                 res.canonicalDepth = depth;
                 res.pixelClass = isReset ? kClassReset : kClassWeapon;
@@ -1117,7 +1148,8 @@ MotionResult reprojectRel(float2 pixelCenter, int2 pixCoord,
         return res;
     }
     float2 priorPixel = prior.xy * rcp(prior.z) * prevProjHalf.xy + prevProjHalf.zw;
-    float expectedPriorDepth = depthB / prior.z;
+    float prevDepthB = (extraParams.y > 0.0) ? extraParams.y : depthB;
+    float expectedPriorDepth = prevDepthB / prior.z;
     return classifyAndFinishWorld(pixCoord, pixelCenter, rawPixel, priorPixel,
         depth, expectedPriorDepth, z, hasPrevDepth, isReset, clampCockpit, hasWeapon, inSrv);
 }

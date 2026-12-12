@@ -884,6 +884,213 @@ int testWeaponRotationInvariantJacobian(ID3D11Device* device, ID3D11DeviceContex
     return 0;
 }
 
+int testWeaponVsBufferTriangleFilterAndFallback(ID3D11Device* device, ID3D11DeviceContext* context) {
+    constexpr UINT W = 8;
+    constexpr UINT H = 8;
+
+    edpe::WeaponMotionTracker tracker;
+    if (!tracker.initialize(device)) return 460;
+
+    // 8x8 scene depth at d = 0.25
+    std::array<std::uint64_t, W * H> depthData{};
+    const std::uint64_t d25 = static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(0.25f)) |
+                              (static_cast<std::uint64_t>(0x10u) << 32);
+    depthData.fill(d25);
+    D3D11_TEXTURE2D_DESC dsDesc{};
+    dsDesc.Width = W;
+    dsDesc.Height = H;
+    dsDesc.MipLevels = dsDesc.ArraySize = 1;
+    dsDesc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+    dsDesc.SampleDesc.Count = 1;
+    dsDesc.Usage = D3D11_USAGE_DEFAULT;
+    dsDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA dsInit{depthData.data(), W * sizeof(std::uint64_t), 0};
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11Texture2D> dsTex;
+    ComPtr<ID3D11ShaderResourceView> dsSrv;
+    if (FAILED(device->CreateTexture2D(&dsDesc, &dsInit, &dsTex)) ||
+        FAILED(device->CreateShaderResourceView(dsTex.Get(), &srvDesc, &dsSrv))) {
+        return 461;
+    }
+
+    D3D11_TEXTURE2D_DESC rbDesc{};
+    rbDesc.Width = W;
+    rbDesc.Height = H;
+    rbDesc.MipLevels = rbDesc.ArraySize = 1;
+    rbDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    rbDesc.SampleDesc.Count = 1;
+    rbDesc.Usage = D3D11_USAGE_STAGING;
+    rbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> rbTex;
+    if (FAILED(device->CreateTexture2D(&rbDesc, nullptr, &rbTex))) return 462;
+
+    auto readCenter = [&](float& outMvx, float& outMvy, float& outZ, float& outW) -> bool {
+        context->CopyResource(rbTex.Get(), tracker.weaponMotionTexture());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(rbTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+        const auto* row = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(mapped.pData) + 4 * mapped.RowPitch);
+        outMvx = DirectX::PackedVector::XMConvertHalfToFloat(row[4 * 4 + 0]);
+        outMvy = DirectX::PackedVector::XMConvertHalfToFloat(row[4 * 4 + 1]);
+        outZ = DirectX::PackedVector::XMConvertHalfToFloat(row[4 * 4 + 2]);
+        outW = DirectX::PackedVector::XMConvertHalfToFloat(row[4 * 4 + 3]);
+        context->Unmap(rbTex.Get(), 0);
+        return true;
+    };
+
+    const edpe::WeaponDrawIdentity idValid{11u, 0x33440055u, 3u, 1u};
+    const D3D11_BOX triBox{0u, 0u, 0u, 12u * sizeof(float), 1u, 1u};
+
+    // Case 1: Valid triangle shifted +1.0 px in X (NDC +0.25 on 8x8) -> MV = (-1.0, 0.0), w = 1.0.
+    {
+        const std::array<float, 12> prevTri = {
+            -1.0f,  1.0f, 0.25f, 1.0f,
+             3.0f,  1.0f, 0.25f, 1.0f,
+            -1.0f, -3.0f, 0.25f, 1.0f,
+        };
+        const std::array<float, 12> curTri = {
+            -0.75f,  1.0f, 0.25f, 1.0f,
+             3.25f,  1.0f, 0.25f, 1.0f,
+            -0.75f, -3.0f, 0.25f, 1.0f,
+        };
+        std::uint32_t off = 0;
+        tracker.beginFrame(context, W, H, 0.025f, 0.0675f);
+        if (!tracker.recordCapturedDraw(idValid, 3u, &off, false)) return 463;
+        context->UpdateSubresource(tracker.currentSoBuffer(), 0, &triBox, prevTri.data(), 0, 0);
+
+        tracker.beginFrame(context, W, H, 0.025f, 0.0675f);
+        if (!tracker.recordCapturedDraw(idValid, 3u, &off, false)) return 464;
+        context->UpdateSubresource(tracker.currentSoBuffer(), 0, &triBox, curTri.data(), 0, 0);
+
+        if (!tracker.resolve(context, 0.0f, 0.0f, 0.0f, 0.0f, false, dsSrv.Get()) ||
+            !tracker.weaponMotionTexture()) {
+            return 465;
+        }
+        float mvx = 0, mvy = 0, z = 0, w = 0;
+        if (!readCenter(mvx, mvy, z, w)) return 466;
+        if (std::fabs(w - 1.0f) > 0.05f || std::fabs(mvx - (-1.0f)) > 0.05f || std::fabs(mvy) > 0.05f) {
+            return 467;
+        }
+    }
+
+    // Case 2: Stretched triangle (prev 2x scaled -> |prevE - curE| = 16 px > 0.20 * 8 = 1.6 px,
+    // while PS Jacobian det=4, len=2 would pass) must be culled in VS (w == 0).
+    {
+        const std::array<float, 12> curTri = {
+            -1.0f,  1.0f, 0.25f, 1.0f,
+             3.0f,  1.0f, 0.25f, 1.0f,
+            -1.0f, -3.0f, 0.25f, 1.0f,
+        };
+        const std::array<float, 12> stretchedPrevTri = {
+            -2.0f,  2.0f, 0.25f, 1.0f,
+             6.0f,  2.0f, 0.25f, 1.0f,
+            -2.0f, -6.0f, 0.25f, 1.0f,
+        };
+        std::uint32_t off = 0;
+        tracker.beginFrame(context, W, H, 0.025f, 0.0675f);
+        if (!tracker.recordCapturedDraw(idValid, 3u, &off, false)) return 468;
+        context->UpdateSubresource(tracker.currentSoBuffer(), 0, &triBox, stretchedPrevTri.data(), 0, 0);
+
+        tracker.beginFrame(context, W, H, 0.025f, 0.0675f);
+        if (!tracker.recordCapturedDraw(idValid, 3u, &off, false)) return 469;
+        context->UpdateSubresource(tracker.currentSoBuffer(), 0, &triBox, curTri.data(), 0, 0);
+
+        if (!tracker.resolve(context, 0.0f, 0.0f, 0.0f, 0.0f, false, dsSrv.Get())) return 470;
+        float mvx = 0, mvy = 0, z = 0, w = 0;
+        if (!readCenter(mvx, mvy, z, w)) return 471;
+        if (w > 0.05f) return 472;
+    }
+
+    // Case 3: Near-plane z > w bypass: same 2x-stretched triangle, but v0 has z = 1.25 > w = 1.0.
+    // VS must bypass screen-space edge rejection so the visible (z <= w) fragment at (4,4) rasterizes (w == 1.0).
+    {
+        const std::array<float, 12> nearCurTri = {
+            -1.0f,  1.0f, 1.25f, 1.0f,
+             3.0f,  1.0f, 0.05f, 1.0f,
+            -1.0f, -3.0f, 0.05f, 1.0f,
+        };
+        const std::array<float, 12> nearPrevTri = {
+            -2.0f,  2.0f, 1.25f, 1.0f,
+             6.0f,  2.0f, 0.05f, 1.0f,
+            -2.0f, -6.0f, 0.05f, 1.0f,
+        };
+        std::uint32_t off = 0;
+        tracker.beginFrame(context, W, H, 0.025f, 0.0675f);
+        if (!tracker.recordCapturedDraw(idValid, 3u, &off, false)) return 473;
+        context->UpdateSubresource(tracker.currentSoBuffer(), 0, &triBox, nearPrevTri.data(), 0, 0);
+
+        tracker.beginFrame(context, W, H, 0.025f, 0.0675f);
+        if (!tracker.recordCapturedDraw(idValid, 3u, &off, false)) return 474;
+        context->UpdateSubresource(tracker.currentSoBuffer(), 0, &triBox, nearCurTri.data(), 0, 0);
+
+        if (!tracker.resolve(context, 0.0f, 0.0f, 0.0f, 0.0f, false, nullptr)) return 475;
+        float mvx = 0, mvy = 0, z = 0, w = 0;
+        if (!readCenter(mvx, mvy, z, w)) return 476;
+        if (std::fabs(w - 1.0f) > 0.05f) return 477;
+    }
+
+    // Case 4: sceneDepthSrv == nullptr fallback writes o.depth = rawDepth (reversed-Z GREATER test).
+    // Draw closer triangle (z=0.60, mvx=+1.0) first and farther triangle (z=0.20, mvx=-1.0) second;
+    // closer triangle must win depth test.
+    {
+        const edpe::WeaponDrawIdentity idNear{12u, 0x33440066u, 3u, 1u};
+        const edpe::WeaponDrawIdentity idFar{13u, 0x33440077u, 3u, 1u};
+        const std::array<float, 12> nearPrev = {
+            -0.75f,  1.0f, 0.60f, 1.0f,
+             3.25f,  1.0f, 0.60f, 1.0f,
+            -0.75f, -3.0f, 0.60f, 1.0f,
+        };
+        const std::array<float, 12> nearCur = {
+            -1.0f,  1.0f, 0.60f, 1.0f,
+             3.0f,  1.0f, 0.60f, 1.0f,
+            -1.0f, -3.0f, 0.60f, 1.0f,
+        };
+        const std::array<float, 12> farPrev = {
+            -1.0f,  1.0f, 0.20f, 1.0f,
+             3.0f,  1.0f, 0.20f, 1.0f,
+            -1.0f, -3.0f, 0.20f, 1.0f,
+        };
+        const std::array<float, 12> farCur = {
+            -0.75f,  1.0f, 0.20f, 1.0f,
+             3.25f,  1.0f, 0.20f, 1.0f,
+            -0.75f, -3.0f, 0.20f, 1.0f,
+        };
+        auto uploadAt = [&](std::uint32_t byteOff, const std::array<float, 12>& data) {
+            const D3D11_BOX b{byteOff, 0u, 0u, byteOff + static_cast<UINT>(sizeof(data)), 1u, 1u};
+            context->UpdateSubresource(tracker.currentSoBuffer(), 0, &b, data.data(), 0, 0);
+        };
+        std::uint32_t offNear = 0, offFar = 0;
+        tracker.beginFrame(context, W, H, 0.025f, 0.0675f);
+        if (!tracker.recordCapturedDraw(idNear, 3u, &offNear, false) ||
+            !tracker.recordCapturedDraw(idFar, 3u, &offFar, false)) {
+            return 478;
+        }
+        uploadAt(offNear, nearPrev);
+        uploadAt(offFar, farPrev);
+
+        tracker.beginFrame(context, W, H, 0.025f, 0.0675f);
+        if (!tracker.recordCapturedDraw(idNear, 3u, &offNear, false) ||
+            !tracker.recordCapturedDraw(idFar, 3u, &offFar, false)) {
+            return 479;
+        }
+        uploadAt(offNear, nearCur);
+        uploadAt(offFar, farCur);
+
+        if (!tracker.resolve(context, 0.0f, 0.0f, 0.0f, 0.0f, false, nullptr)) return 480;
+        float mvx = 0, mvy = 0, z = 0, w = 0;
+        if (!readCenter(mvx, mvy, z, w)) return 481;
+        if (std::fabs(w - 1.0f) > 0.05f || std::fabs(mvx - 1.0f) > 0.05f || std::fabs(mvy) > 0.05f) {
+            return 482;
+        }
+    }
+
+    return 0;
+}
+
+
 int testViewmodelNearScaleAndNeighborFill(ID3D11Device* device, ID3D11DeviceContext* context, edpe::MotionPass& pass) {
     constexpr UINT W = 8, H = 8;
     auto packDs = [](float d, std::uint32_t st) -> std::uint64_t {
@@ -1556,6 +1763,134 @@ int testCockpitTilesTwoPass(ID3D11Device* device, ID3D11DeviceContext* context, 
     const float fillY = DirectX::PackedVector::XMConvertHalfToFloat(row15[15 * 2 + 1]);
     context->Unmap(mvRb.Get(), 0);
     if (std::fabs(fillX - 4.0f) > 0.1f || std::fabs(fillY - 2.0f) > 0.1f) return 354;
+
+    return 0;
+}
+
+
+int testPrevDepthBReprojection(ID3D11Device* device, ID3D11DeviceContext* context, edpe::MotionPass& pass) {
+    constexpr UINT W = 8;
+    constexpr UINT H = 8;
+
+    D3D11_TEXTURE2D_DESC dDesc{};
+    dDesc.Width = W;
+    dDesc.Height = H;
+    dDesc.MipLevels = dDesc.ArraySize = 1;
+    dDesc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+    dDesc.SampleDesc.Count = 1;
+    dDesc.Usage = D3D11_USAGE_DEFAULT;
+    dDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MipLevels = 1;
+
+    const auto packD = [](float d) {
+        return static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(d)) |
+               (static_cast<std::uint64_t>(0x04u) << 32);
+    };
+
+    // Stationary world surface at z = 10.0 m with different near planes:
+    //   now.depthB      = 0.025 -> curDepth  = 0.0025
+    //   previous.depthB = 0.050 -> prevDepth = 0.0050
+    std::array<std::uint64_t, W * H> curDepth{};
+    std::array<std::uint64_t, W * H> prevDepthMatchingPrevB{};
+    std::array<std::uint64_t, W * H> prevDepthMatchingNowB{};
+    curDepth.fill(packD(0.0025f));
+    prevDepthMatchingPrevB.fill(packD(0.0050f));
+    prevDepthMatchingNowB.fill(packD(0.0025f));
+
+    D3D11_SUBRESOURCE_DATA curInit{curDepth.data(), W * sizeof(std::uint64_t), 0};
+    D3D11_SUBRESOURCE_DATA prevBInit{prevDepthMatchingPrevB.data(), W * sizeof(std::uint64_t), 0};
+    D3D11_SUBRESOURCE_DATA nowBInit{prevDepthMatchingNowB.data(), W * sizeof(std::uint64_t), 0};
+    ComPtr<ID3D11Texture2D> curTex, prevBTex, nowBTex;
+    ComPtr<ID3D11ShaderResourceView> curSrv, prevBSrv, nowBSrv;
+    if (FAILED(device->CreateTexture2D(&dDesc, &curInit, &curTex)) ||
+        FAILED(device->CreateTexture2D(&dDesc, &prevBInit, &prevBTex)) ||
+        FAILED(device->CreateTexture2D(&dDesc, &nowBInit, &nowBTex)) ||
+        FAILED(device->CreateShaderResourceView(curTex.Get(), &srvDesc, &curSrv)) ||
+        FAILED(device->CreateShaderResourceView(prevBTex.Get(), &srvDesc, &prevBSrv)) ||
+        FAILED(device->CreateShaderResourceView(nowBTex.Get(), &srvDesc, &nowBSrv))) {
+        return 430;
+    }
+
+    D3D11_TEXTURE2D_DESC clsRbDesc{};
+    clsRbDesc.Width = W;
+    clsRbDesc.Height = H;
+    clsRbDesc.MipLevels = clsRbDesc.ArraySize = 1;
+    clsRbDesc.Format = DXGI_FORMAT_R8_UINT;
+    clsRbDesc.SampleDesc.Count = 1;
+    clsRbDesc.Usage = D3D11_USAGE_STAGING;
+    clsRbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> clsRb;
+    if (FAILED(device->CreateTexture2D(&clsRbDesc, nullptr, &clsRb))) return 431;
+
+    D3D11_TEXTURE2D_DESC reactRbDesc = clsRbDesc;
+    reactRbDesc.Format = DXGI_FORMAT_R8_UNORM;
+    ComPtr<ID3D11Texture2D> reactRb;
+    if (FAILED(device->CreateTexture2D(&reactRbDesc, nullptr, &reactRb))) return 432;
+
+    const edpe::CameraProjection camNow{{1,0,0,0, 0,1,0,0, 0,0,1,0}, 1.0f, 1.0f, 0.025f};
+    const edpe::CameraProjection camPrevDiffB{{1,0,0,0, 0,1,0,0, 0,0,1,0}, 1.0f, 1.0f, 0.050f};
+
+    // Case 1: previous.depthB (0.050) != now.depthB (0.025), prevDepth holds previous.depthB / z (0.0050).
+    // expectedPriorDepth must use previous.depthB -> World class and reactive == 0.
+    if (!pass.render(curSrv.Get(), camNow, camPrevDiffB, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, prevBSrv.Get(),
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true, nullptr, nullptr, nullptr, 0u,
+            /*clampCockpit=*/false, /*enableReactiveOutput=*/true) ||
+        !pass.pixelClassTexture() || !pass.reactiveMaskTexture()) {
+        return 433;
+    }
+    context->CopyResource(clsRb.Get(), pass.pixelClassTexture());
+    context->CopyResource(reactRb.Get(), pass.reactiveMaskTexture());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(clsRb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 434;
+    const std::uint8_t clsMatch = (static_cast<const std::uint8_t*>(mapped.pData) + 4 * mapped.RowPitch)[4];
+    context->Unmap(clsRb.Get(), 0);
+    if (FAILED(context->Map(reactRb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 435;
+    const float reactMatch = static_cast<float>(
+        (static_cast<const std::uint8_t*>(mapped.pData) + 4 * mapped.RowPitch)[4]) / 255.0f;
+    context->Unmap(reactRb.Get(), 0);
+    if (clsMatch != static_cast<std::uint8_t>(edpe::MotionPixelClass::World) || reactMatch > 0.01f) {
+        return 436;
+    }
+
+    // Case 2: previous.depthB (0.050) != now.depthB (0.025), but prevDepth holds now.depthB / z (0.0025).
+    // Because expectedPriorDepth uses previous.depthB (0.0050 != 0.0025), pixel must be Disoccluded.
+    if (!pass.render(curSrv.Get(), camNow, camPrevDiffB, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, nowBSrv.Get(),
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true, nullptr, nullptr, nullptr, 0u,
+            /*clampCockpit=*/false, /*enableReactiveOutput=*/true)) {
+        return 437;
+    }
+    context->CopyResource(clsRb.Get(), pass.pixelClassTexture());
+    if (FAILED(context->Map(clsRb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 438;
+    const std::uint8_t clsMismatch = (static_cast<const std::uint8_t*>(mapped.pData) + 4 * mapped.RowPitch)[4];
+    context->Unmap(clsRb.Get(), 0);
+    if (clsMismatch != static_cast<std::uint8_t>(edpe::MotionPixelClass::Disoccluded)) {
+        return 439;
+    }
+
+    // Case 3: previous.depthB <= 0.0 falls back to now.depthB -> prevDepth (0.0025) matches as World.
+    const edpe::CameraProjection camPrevZeroB{{1,0,0,0, 0,1,0,0, 0,0,1,0}, 1.0f, 1.0f, 0.0f};
+    if (!pass.render(curSrv.Get(), camNow, camPrevZeroB, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, nowBSrv.Get(),
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true, nullptr, nullptr, nullptr, 0u,
+            /*clampCockpit=*/false, /*enableReactiveOutput=*/true)) {
+        return 440;
+    }
+    context->CopyResource(clsRb.Get(), pass.pixelClassTexture());
+    if (FAILED(context->Map(clsRb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 441;
+    const std::uint8_t clsFallback = (static_cast<const std::uint8_t*>(mapped.pData) + 4 * mapped.RowPitch)[4];
+    context->Unmap(clsRb.Get(), 0);
+    if (clsFallback != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) {
+        return 442;
+    }
 
     return 0;
 }
@@ -3132,6 +3467,9 @@ int main() {
     if (const int rc = testWeaponRotationInvariantJacobian(device.Get(), context.Get()); rc != 0) {
         return rc;
     }
+    if (const int rc = testWeaponVsBufferTriangleFilterAndFallback(device.Get(), context.Get()); rc != 0) {
+        return rc;
+    }
     if (const int rc = testWeaponMotionSetNearPlanes(); rc != 0) {
         return rc;
     }
@@ -3145,6 +3483,9 @@ int main() {
         return rc;
     }
     if (const int rc = testFgDilateMvec(device.Get(), context.Get()); rc != 0) {
+        return rc;
+    }
+    if (const int rc = testPrevDepthBReprojection(device.Get(), context.Get(), pass); rc != 0) {
         return rc;
     }
 

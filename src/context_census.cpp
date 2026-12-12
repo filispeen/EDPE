@@ -52,6 +52,7 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include <wrl/client.h>
 #include <windows.h>
@@ -7310,10 +7311,105 @@ static inline bool shouldInspectHudOrTonemapDraw(UINT count, UINT instances) {
 static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     UINT index_count, UINT start_index, INT base_vertex, DrawIndexedFn forward);
 
+static std::atomic<unsigned long long> s_loading_hologram_frame{~0ull};
+static std::atomic<bool> s_camera_origin_near_zero{true};
+
+static inline bool hasShaderPrivateTag(ID3D11DeviceChild* shader, const GUID& guid) {
+    if (!shader) return false;
+    uint8_t tag = 0;
+    UINT sz = sizeof(tag);
+    return SUCCEEDED(shader->GetPrivateData(guid, &sz, &tag)) && sz == sizeof(tag) && tag != 0;
+}
+
+static inline void observeLoadingHologramDraw(ID3D11DeviceContext* context,
+    UINT index_count, UINT instance_count) {
+    if (!context || instance_count != 1u || index_count < 1000u) return;
+    const auto cur = last_present_frame.load(std::memory_order_relaxed);
+    if (s_loading_hologram_frame.load(std::memory_order_relaxed) == cur) return;
+    const bool camOriginNearZero = s_camera_origin_near_zero.load(std::memory_order_relaxed);
+    if (index_count != edpe::kLoadingScreenHoloIndexCount && !camOriginNearZero) {
+        return;
+    }
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
+    context->VSGetShader(vs.GetAddressOf(), nullptr, nullptr);
+    const bool vsHolo = hasShaderPrivateTag(vs.Get(), kEdpeLoadingHoloVsGuid);
+    if (vsHolo) {
+        context->PSGetShader(ps.GetAddressOf(), nullptr, nullptr);
+        if (hasShaderPrivateTag(ps.Get(), kEdpeLoadingHoloPsGuid)) {
+            s_loading_hologram_frame.store(cur, std::memory_order_release);
+            return;
+        }
+    }
+
+    static const bool s_motion_diag = []() {
+        wchar_t env[16]{};
+        const DWORD len = GetEnvironmentVariableW(L"EDPE_MOTION_DIAG", env, 16);
+        return len > 0 && env[0] == L'1' && env[1] == L'\0';
+    }();
+    if (!s_motion_diag || !camOriginNearZero) return;
+
+    if (!ps) {
+        context->PSGetShader(ps.GetAddressOf(), nullptr, nullptr);
+    }
+    if (!vs && !ps) return;
+
+    uint64_t vsHash = 0;
+    uint64_t psHash = 0;
+    uint32_t vsDigest[4]{};
+    uint32_t psDigest[4]{};
+    if (vs) {
+        UINT sz = sizeof(vsHash);
+        if (FAILED(vs->GetPrivateData(kEdpeShaderHashGuid, &sz, &vsHash)) || sz != sizeof(vsHash)) {
+            vsHash = 0;
+        }
+        sz = sizeof(vsDigest);
+        if (FAILED(vs->GetPrivateData(kEdpeDxbcDigestGuid, &sz, vsDigest)) || sz != sizeof(vsDigest)) {
+            std::memset(vsDigest, 0, sizeof(vsDigest));
+        }
+    }
+    if (ps) {
+        UINT sz = sizeof(psHash);
+        if (FAILED(ps->GetPrivateData(kEdpeShaderHashGuid, &sz, &psHash)) || sz != sizeof(psHash)) {
+            psHash = 0;
+        }
+        sz = sizeof(psDigest);
+        if (FAILED(ps->GetPrivateData(kEdpeDxbcDigestGuid, &sz, psDigest)) || sz != sizeof(psDigest)) {
+            std::memset(psDigest, 0, sizeof(psDigest));
+        }
+    }
+
+    const uint64_t pairKey = vsHash ^ (psHash * 0x9e3779b97f4a7c15ULL);
+    static std::mutex s_diag_mutex;
+    static std::unordered_set<uint64_t> s_diag_seen;
+    bool shouldLog = false;
+    {
+        std::lock_guard<std::mutex> lock(s_diag_mutex);
+        if (s_diag_seen.size() < 64u && s_diag_seen.insert(pairKey).second) {
+            shouldLog = true;
+        }
+    }
+    if (shouldLog) {
+        wchar_t msg[320];
+        swprintf_s(msg,
+            L"EDPE: LoadingHoloDiag indexCount=%u vsHash=0x%016llX psHash=0x%016llX "
+            L"vsDxbc={0x%08X, 0x%08X, 0x%08X, 0x%08X} psDxbc={0x%08X, 0x%08X, 0x%08X, 0x%08X}",
+            index_count,
+            static_cast<unsigned long long>(vsHash),
+            static_cast<unsigned long long>(psHash),
+            vsDigest[0], vsDigest[1], vsDigest[2], vsDigest[3],
+            psDigest[0], psDigest[1], psDigest[2], psDigest[3]);
+        EdpeLog(msg);
+    }
+}
+
 void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT count,
     UINT start, INT base) {
     const auto forward = resolveOriginalDrawIndexed(context);
     const bool immediate = isObservedImmediateContext(context);
+    if (immediate) {
+        observeLoadingHologramDraw(context, count, 1u);
+    }
     if (immediate && forward) {
         tryCaptureDynamicViewmodelDrawIndexed(context, count, start, base, forward);
     }
@@ -7520,33 +7616,6 @@ static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     }
 }
 
-static std::atomic<unsigned long long> s_loading_hologram_frame{~0ull};
-static std::atomic<bool> s_camera_origin_near_zero{true};
-
-static inline bool hasShaderPrivateTag(ID3D11DeviceChild* shader, const GUID& guid) {
-    if (!shader) return false;
-    uint8_t tag = 0;
-    UINT sz = sizeof(tag);
-    return SUCCEEDED(shader->GetPrivateData(guid, &sz, &tag)) && sz == sizeof(tag) && tag != 0;
-}
-
-static inline void observeLoadingHologramDraw(ID3D11DeviceContext* context,
-    UINT index_count, UINT instance_count) {
-    if (!context || instance_count != 1u || index_count < 1000u) return;
-    const auto cur = last_present_frame.load(std::memory_order_relaxed);
-    if (s_loading_hologram_frame.load(std::memory_order_relaxed) == cur) return;
-    if (index_count != edpe::kLoadingScreenHoloIndexCount &&
-        !s_camera_origin_near_zero.load(std::memory_order_relaxed)) {
-        return;
-    }
-    Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
-    context->VSGetShader(vs.GetAddressOf(), nullptr, nullptr);
-    if (!hasShaderPrivateTag(vs.Get(), kEdpeLoadingHoloVsGuid)) return;
-    context->PSGetShader(ps.GetAddressOf(), nullptr, nullptr);
-    if (!hasShaderPrivateTag(ps.Get(), kEdpeLoadingHoloPsGuid)) return;
-    s_loading_hologram_frame.store(cur, std::memory_order_release);
-}
 
 void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context,
     UINT index_count, UINT instance_count, UINT start_index, INT base_vertex,
@@ -12727,6 +12796,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     if (srcColorDesc.Width != depthDesc.Width || srcColorDesc.Height != depthDesc.Height) {
         return;
     }
+    const bool camOriginZero = edpe::isCameraOriginNearZero(s_camera_now);
+    s_camera_origin_near_zero.store(camOriginZero, std::memory_order_relaxed);
     const bool is_loading_hologram_frame =
         (s_loading_hologram_frame.load(std::memory_order_acquire) == rendered);
     if (is_loading_hologram_frame && depthDesc.Width == outW && depthDesc.Height == outH) {
@@ -13014,8 +13085,6 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 
     const float* c = s_camera_now.worldFromView;
     const float* p = s_camera_previous.worldFromView;
-    const bool camOriginZero = (std::fabs(c[3]) < 1e-3f && std::fabs(c[7]) < 1e-3f && std::fabs(c[11]) < 1e-3f);
-    s_camera_origin_near_zero.store(camOriginZero, std::memory_order_relaxed);
     const float dx = c[3] - p[3];
     const float dy = c[7] - p[7];
     const float dz = c[11] - p[11];

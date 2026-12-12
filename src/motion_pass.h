@@ -101,6 +101,7 @@ private:
     bool ensureGpuComputeShader();
     bool ensureCockpitTileShader();
     bool ensureFgDilateShader();
+    bool ensureDiagResources();
     bool ensureOutputs(UINT width, UINT height, bool needClassOutput, bool needReactiveOutput,
         bool needPrevCanonicalDepth = false);
     bool ensureCockpitTileTexture(UINT width, UINT height);
@@ -116,7 +117,9 @@ private:
         ID3D11Buffer* now, ID3D11Buffer* previous, UINT width, UINT height,
         bool preserveContextState, bool enableClassOutput, bool enableReactiveOutput,
         bool keepPrevCanonicalDepth = false,
-        const MotionPassExternalOutputs* externalOutputs = nullptr);
+        const MotionPassExternalOutputs* externalOutputs = nullptr,
+        const CameraProjection* cpuNow = nullptr,
+        const CameraProjection* cpuPrev = nullptr);
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context_;
@@ -126,10 +129,18 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> compute_gpu_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cockpit_tile_cs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> fg_dilate_cs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> diag_cs_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> diag_buf_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> diag_uav_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> diag_staging_;
     bool compute_full_attempted_ = false;
     bool compute_gpu_attempted_ = false;
     bool cockpit_tile_attempted_ = false;
     bool fg_dilate_attempted_ = false;
+    bool diag_attempted_ = false;
+    bool diag_disabled_ = false;
+    bool diag_skip_logged_ = false;
+    uint64_t diag_frame_counter_ = 0;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> point_sampler_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
 

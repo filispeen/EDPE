@@ -55,6 +55,14 @@ inline void cameraSetPosition(CameraProjection& c, const Vec3& p) {
     c.worldFromView[11] = p.z;
 }
 
+inline bool isCameraOriginNearZero(const CameraProjection& cam) {
+    if (!(cam.scaleX > 0.0f)) return false;
+    const float* m = cam.worldFromView;
+    return std::fabs(m[3]) < 1e-3f &&
+           std::fabs(m[7]) < 1e-3f &&
+           std::fabs(m[11]) < 1e-3f;
+}
+
 // Current-to-previous motion in render-resolution pixels, with +Y downward.
 // Pixel coordinates name pixel centres by integer index; jitter is excluded.
 inline bool cameraDepthMotion(const CameraProjection& now, const CameraProjection& previous,

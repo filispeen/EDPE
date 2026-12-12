@@ -25,6 +25,7 @@ struct WeaponDrawIdentity {
     uint32_t signature = 0;
     uint32_t indexCount = 0;
     uint32_t instanceCount = 1;
+    uint32_t objectKey = 0;
 };
 
 inline constexpr uint32_t kWeaponSignatureMask = 0xFF00FFFFu;
@@ -130,7 +131,34 @@ inline bool sameWeaponIdentity(const WeaponDrawIdentity& a, const WeaponDrawIden
     return a.boneBase == b.boneBase &&
            (a.signature & kWeaponSignatureMask) == (b.signature & kWeaponSignatureMask) &&
            a.indexCount == b.indexCount &&
-           a.instanceCount == b.instanceCount;
+           a.instanceCount == b.instanceCount &&
+           a.objectKey == b.objectKey;
+}
+
+// Computes a stable per-draw objectKey from the bounced vb0 -> t33 instance index table.
+// Returns 0 when vb0T33Indices is unavailable, out of bounds, or maps a single instance to UINT32_MAX.
+inline uint32_t computeWeaponObjectKey(const uint32_t* vb0T33Indices,
+                                       size_t vb0T33Count,
+                                       uint32_t startInstance,
+                                       uint32_t instanceCount) noexcept {
+    if (!vb0T33Indices || instanceCount == 0u) return 0u;
+    const size_t start = static_cast<size_t>(startInstance);
+    const size_t count = static_cast<size_t>(instanceCount);
+    if (start > vb0T33Count || count > vb0T33Count - start) {
+        return 0u;
+    }
+    if (instanceCount == 1u) {
+        const uint32_t t33Idx = vb0T33Indices[start];
+        return (t33Idx != UINT32_MAX) ? (t33Idx + 1u) : 0u;
+    }
+    uint32_t h = 2166136261u;
+    for (uint32_t k = 0u; k < instanceCount; ++k) {
+        const uint32_t v = vb0T33Indices[start + static_cast<size_t>(k)];
+        h ^= v;
+        h *= 16777619u;
+        h ^= (h >> 16);
+    }
+    return h ? h : 1u;
 }
 
 // Rescales reversed-Z weapon depth from weaponNear (0.0675 m) into worldNear (0.025 m) scale.
@@ -321,10 +349,10 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> soBuffers_[2];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> soSrvs_[2];
     Microsoft::WRL::ComPtr<ID3D11Buffer> zeroSoChunk_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> rasterVs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> rasterPs_;
-    Microsoft::WRL::ComPtr<ID3D11InputLayout> inputLayout_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depthStencilState_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizerState_;
@@ -379,6 +407,7 @@ private:
     void recordTrackedShipSphereLocked(const float pos[3], float radius) noexcept;
     bool isTrackedShipAttachmentDraw(ID3D11DeviceContext* context,
                                      uint32_t startInstance, uint32_t instanceCount) const;
+    uint32_t computeObjectKey(uint32_t startInstance, uint32_t instanceCount) const noexcept;
     uint32_t vsFrameCacheLastEpoch_{0u};
     ID3D11GeometryShader* getOrCreateStreamOutGs(ID3D11VertexShader* vs, uint64_t vsHash);
     VsFrameCacheEntry vsFrameCache_[kVsFrameCacheSize]{};

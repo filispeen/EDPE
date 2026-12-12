@@ -77,6 +77,10 @@ HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
     const HRESULT result = original_create_vertex_shader.load(std::memory_order_acquire)(
         device, bytecode, size, linkage, shader);
     if (SUCCEEDED(result) && shader && *shader && bytecode && size) {
+        if (size >= 20 && std::memcmp(bytecode, "DXBC", 4) == 0) {
+            (*shader)->SetPrivateData(
+                kEdpeDxbcDigestGuid, 16u, static_cast<const uint8_t*>(bytecode) + 4);
+        }
         if (EdpeMatchesDxbcHash(bytecode, size, 0x85c510eeu, 0xeee8af00u, 0x72ea964bu, 0x915a7889u)) {
             const uint8_t tag = 1u;
             (*shader)->SetPrivateData(kEdpeLoadingHoloVsGuid, sizeof(tag), &tag);
@@ -101,6 +105,10 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
     const HRESULT result = original_create_pixel_shader.load(std::memory_order_acquire)(
         device, bytecode, size, linkage, shader);
     if (SUCCEEDED(result) && shader && *shader && bytecode && size) {
+        if (size >= 20 && std::memcmp(bytecode, "DXBC", 4) == 0) {
+            (*shader)->SetPrivateData(
+                kEdpeDxbcDigestGuid, 16u, static_cast<const uint8_t*>(bytecode) + 4);
+        }
         if (EdpeMatchesDxbcHash(bytecode, size, 0xcdb8de4cu, 0x3ba248aau, 0xbf32bb26u, 0x864a5b22u)) {
             const uint8_t tag = 1u;
             (*shader)->SetPrivateData(kEdpeLoadingHoloPsGuid, sizeof(tag), &tag);

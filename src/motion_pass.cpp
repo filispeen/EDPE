@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cwchar>
 
 namespace edpe {
 
@@ -26,7 +27,26 @@ bool isWineRuntime() {
 UINT motionCompileFlags() {
     // Wine's builtin d3dcompiler_47 (vkd3d-shader) can stall or fail under -O3 on
     // large compute shaders; DXVK + RADV/ACO still optimize the resulting DXBC.
-    return isWineRuntime() ? D3DCOMPILE_OPTIMIZATION_LEVEL1 : D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    static const bool s_optO0 = []() {
+        wchar_t buf[16]{};
+        const DWORD len = GetEnvironmentVariableW(L"EDPE_MOTION_OPT_O0", buf, 16);
+        return len == 1 && buf[0] == L'1';
+    }();
+    if (isWineRuntime()) {
+        return s_optO0
+            ? (D3DCOMPILE_SKIP_OPTIMIZATION | D3DCOMPILE_OPTIMIZATION_LEVEL0)
+            : D3DCOMPILE_OPTIMIZATION_LEVEL1;
+    }
+    return D3DCOMPILE_OPTIMIZATION_LEVEL3;
+}
+
+bool isMotionDiagEnabled() {
+    static const bool s_diag = []() {
+        wchar_t buf[16]{};
+        const DWORD len = GetEnvironmentVariableW(L"EDPE_MOTION_DIAG", buf, 16);
+        return len == 1 && buf[0] == L'1';
+    }();
+    return s_diag;
 }
 
 bool compileMotionComputeShader(ID3D11Device* device,
@@ -185,6 +205,72 @@ bool MotionPass::ensureFgDilateShader() {
         {nullptr, nullptr},
     };
     return compileMotionComputeShader(device_.Get(), macrosDilate, "cs_fg_dilate_mvec", L"cs_fg_dilate_mvec", fg_dilate_cs_);
+}
+
+bool MotionPass::ensureDiagResources() {
+    if (diag_disabled_) return false;
+    if (diag_cs_ && diag_buf_ && diag_uav_ && diag_staging_) return true;
+    if (diag_attempted_ || !device_) return false;
+    diag_attempted_ = true;
+
+    const D3D_SHADER_MACRO macrosDiag[] = {
+        {"EDPE_MOTION_DIAG_PASS", "1"},
+        {nullptr, nullptr},
+    };
+    if (!compileMotionComputeShader(device_.Get(), macrosDiag, "cs_diag", L"cs_diag", diag_cs_)) {
+        diag_cs_.Reset();
+        diag_disabled_ = true;
+        EdpeLog(L"EDPE: MotionPass Gate A0 diag shader init failed; disabling diagnostics");
+        return false;
+    }
+
+    D3D11_BUFFER_DESC bufDesc{};
+    bufDesc.ByteWidth = 64u;
+    bufDesc.Usage = D3D11_USAGE_DEFAULT;
+    bufDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    bufDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    bufDesc.StructureByteStride = 16u;
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+    uavDesc.Format = DXGI_FORMAT_UNKNOWN;
+    uavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    uavDesc.Buffer.FirstElement = 0u;
+    uavDesc.Buffer.NumElements = 4u;
+    uavDesc.Buffer.Flags = 0u;
+
+    D3D11_BUFFER_DESC stgDesc{};
+    stgDesc.ByteWidth = 64u;
+    stgDesc.Usage = D3D11_USAGE_STAGING;
+    stgDesc.BindFlags = 0u;
+    stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    stgDesc.MiscFlags = 0u;
+    stgDesc.StructureByteStride = 0u;
+
+    const HRESULT hrBuf = device_->CreateBuffer(&bufDesc, nullptr, &diag_buf_);
+    const HRESULT hrUav = SUCCEEDED(hrBuf)
+        ? device_->CreateUnorderedAccessView(diag_buf_.Get(), &uavDesc, &diag_uav_)
+        : hrBuf;
+    const HRESULT hrStg = SUCCEEDED(hrUav)
+        ? device_->CreateBuffer(&stgDesc, nullptr, &diag_staging_)
+        : hrUav;
+    if (FAILED(hrBuf) || FAILED(hrUav) || FAILED(hrStg) ||
+        !diag_buf_ || !diag_uav_ || !diag_staging_) {
+        diag_cs_.Reset();
+        diag_buf_.Reset();
+        diag_uav_.Reset();
+        diag_staging_.Reset();
+        diag_disabled_ = true;
+        wchar_t msg[256]{};
+        std::swprintf(msg, 256,
+            L"EDPE: MotionPass Gate A0 diag buffer init failed (buf=0x%08X uav=0x%08X stg=0x%08X); disabling diagnostics",
+            static_cast<unsigned>(hrBuf), static_cast<unsigned>(hrUav), static_cast<unsigned>(hrStg));
+        EdpeLog(msg);
+        return false;
+    }
+
+    SetD3D11DebugName(diag_buf_.Get(), "EDPE_MotionDiagBuf");
+    SetD3D11DebugName(diag_staging_.Get(), "EDPE_MotionDiagStaging");
+    return true;
 }
 
 bool MotionPass::ensureCockpitTileTexture(UINT width, UINT height) {
@@ -527,7 +613,7 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
     values[34] = prevJitterX;
     values[35] = prevJitterY;
     values[36] = std::isfinite(viewmodelNearScale) ? std::clamp(viewmodelNearScale, 0.05f, 1.0f) : 1.0f;
-    values[37] = 0.0f;
+    values[37] = (std::isfinite(previous.depthB) && previous.depthB > 0.0f) ? previous.depthB : now.depthB;
     values[38] = 0.0f;
     values[39] = 0.0f;
     return renderInternal(depth,
@@ -538,7 +624,7 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
         useEmissive ? emissiveColor : nullptr,
         holoMask,
         values, nullptr, nullptr, width, height, preserveContextState, enableClassOutput, enableReactiveOutput,
-        keepPrevCanonicalDepth, externalOutputs);
+        keepPrevCanonicalDepth, externalOutputs, &now, &previous);
 }
 
 bool MotionPass::renderGpuCameras(ID3D11ShaderResourceView* depth,
@@ -591,7 +677,9 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     const float (&values)[40], ID3D11Buffer* now, ID3D11Buffer* previous,
     UINT width, UINT height, bool preserveContextState, bool enableClassOutput, bool enableReactiveOutput,
     bool keepPrevCanonicalDepth,
-    const MotionPassExternalOutputs* externalOutputs) {
+    const MotionPassExternalOutputs* externalOutputs,
+    const CameraProjection* cpuNow,
+    const CameraProjection* cpuPrev) {
     active_output_tex_ = nullptr;
     active_output_srv_ = nullptr;
     active_depth_tex_ = nullptr;
@@ -630,6 +718,11 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
         ID3D11DepthStencilView* bound_dsv = nullptr;
         context_->OMGetRenderTargets(0, nullptr, &bound_dsv);
         if (bound_dsv) { bound_dsv->Release(); return false; }
+    }
+
+    const bool diagEnabled = isMotionDiagEnabled();
+    if (diagEnabled) {
+        enableClassOutput = true;
     }
 
     if (!ensureOutputs(width, height, enableClassOutput, enableReactiveOutput, keepPrevCanonicalDepth)) return false;
@@ -674,7 +767,8 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
         }
     }
 
-    if (enableClassOutput && !class_output_uav_) flags &= ~4;
+    if (enableClassOutput && class_output_uav_) flags |= 4;
+    else flags &= ~4;
     if (enableReactiveOutput && !reactive_output_uav_) flags &= ~(512 | 8192);
     if (!enableReactiveOutput) flags &= ~(512 | 8192);
     if (!emissiveColor || !enableReactiveOutput || !reactive_output_uav_) flags &= ~2048;
@@ -799,6 +893,183 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     context_->CSSetShaderResources(0, 8, empty_srvs);
     context_->CSSetSamplers(0, 1, &null_smp);
     context_->CSSetShader(nullptr, nullptr, 0);
+
+    if (diagEnabled && !diag_disabled_) {
+        const uint64_t frameIdx = diag_frame_counter_++;
+        if ((frameIdx % 60u) == 0u) {
+            if (active_output_srv_ == nullptr || class_output_srv_ == nullptr) {
+                if (!diag_skip_logged_) {
+                    diag_skip_logged_ = true;
+                    wchar_t skipMsg[256]{};
+                    std::swprintf(skipMsg, 256,
+                        L"EDPE: MotionPass Gate A0 diag skipped (active_output_srv=%p class_output_srv=%p)",
+                        static_cast<const void*>(active_output_srv_),
+                        static_cast<const void*>(class_output_srv_.Get()));
+                    EdpeLog(skipMsg);
+                }
+            } else if (ensureDiagResources()) {
+                ID3D11Buffer* diagCb = constants_.Get();
+                ID3D11ShaderResourceView* diagSrvs[4] = {
+                    depth,
+                    prevDepth,
+                    active_output_srv_,
+                    class_output_srv_.Get()
+                };
+                ID3D11UnorderedAccessView* diagUav = diag_uav_.Get();
+                context_->CSSetShader(diag_cs_.Get(), nullptr, 0);
+                context_->CSSetConstantBuffers(0, 1, &diagCb);
+                context_->CSSetShaderResources(0, 4, diagSrvs);
+                context_->CSSetUnorderedAccessViews(0, 1, &diagUav, nullptr);
+                context_->Dispatch(1u, 1u, 1u);
+
+                ID3D11UnorderedAccessView* nullUav = nullptr;
+                ID3D11ShaderResourceView* nullSrvs[4] = {nullptr, nullptr, nullptr, nullptr};
+                ID3D11Buffer* nullCb = nullptr;
+                context_->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+                context_->CSSetShaderResources(0, 4, nullSrvs);
+                context_->CSSetConstantBuffers(0, 1, &nullCb);
+                context_->CSSetShader(nullptr, nullptr, 0);
+
+                context_->CopyResource(diag_staging_.Get(), diag_buf_.Get());
+                D3D11_MAPPED_SUBRESOURCE diagMapped{};
+                const HRESULT hrMap = context_->Map(diag_staging_.Get(), 0, D3D11_MAP_READ, 0, &diagMapped);
+                if (SUCCEEDED(hrMap) && diagMapped.pData) {
+                    float diagData[16]{};
+                    std::memcpy(diagData, diagMapped.pData, sizeof(diagData));
+                    context_->Unmap(diag_staging_.Get(), 0);
+
+                    const int wi = static_cast<int>(width);
+                    const int hi = static_cast<int>(height);
+                    const int maxX = (wi > 0) ? (wi - 1) : 0;
+                    const int maxY = (hi > 0) ? (hi - 1) : 0;
+                    const int cx = std::clamp(wi / 2, 0, maxX);
+                    const int cy = std::clamp(hi / 2, 0, maxY);
+                    const int qx = std::clamp(wi / 4, 0, maxX);
+                    const int qy = std::clamp(hi / 4, 0, maxY);
+                    const wchar_t* activeCsName = now ? L"gpu" : (hasFullShader ? L"full" : L"base");
+                    const float nowDepthB = cpuNow ? cpuNow->depthB : patched[28];
+                    const float prevDepthB = cpuPrev ? cpuPrev->depthB : patched[37];
+
+                    auto formatCpuControl = [&](int px, int py, float sd, wchar_t* outBuf, size_t outCap) {
+                        if (!(sd > 0.0f && std::isfinite(sd))) {
+                            std::swprintf(outBuf, outCap, L"sky/invalid");
+                            return;
+                        }
+                        if (now != nullptr) {
+                            std::swprintf(outBuf, outCap, L"gpu-cam");
+                            return;
+                        }
+                        const double rawPx = (static_cast<double>(px) + 0.5) - static_cast<double>(patched[32]);
+                        const double rawPy = (static_cast<double>(py) + 0.5) - static_cast<double>(patched[33]);
+                        const double ndcX = rawPx * static_cast<double>(patched[16]) - 1.0;
+                        const double ndcY = rawPy * static_cast<double>(patched[17]) + 1.0;
+                        const double z = static_cast<double>(patched[28]) / static_cast<double>(sd);
+                        const double vx = ndcX * static_cast<double>(patched[18]) * z;
+                        const double vy = ndcY * static_cast<double>(patched[19]) * z;
+                        const double vz = z;
+                        const double priorX = static_cast<double>(patched[0]) * vx +
+                                              static_cast<double>(patched[1]) * vy +
+                                              static_cast<double>(patched[2]) * vz +
+                                              static_cast<double>(patched[3]);
+                        const double priorY = static_cast<double>(patched[4]) * vx +
+                                              static_cast<double>(patched[5]) * vy +
+                                              static_cast<double>(patched[6]) * vz +
+                                              static_cast<double>(patched[7]);
+                        const double priorZ = static_cast<double>(patched[8]) * vx +
+                                              static_cast<double>(patched[9]) * vy +
+                                              static_cast<double>(patched[10]) * vz +
+                                              static_cast<double>(patched[11]);
+                        if (!(priorZ > 0.0) || !std::isfinite(priorZ)) {
+                            std::swprintf(outBuf, outCap, L"priorZ<=0");
+                            return;
+                        }
+                        const double priorPxX = (priorX / priorZ) * static_cast<double>(patched[20]) + static_cast<double>(patched[22]);
+                        const double priorPxY = (priorY / priorZ) * static_cast<double>(patched[21]) + static_cast<double>(patched[23]);
+                        const double effPrevDepthB = (patched[37] > 0.0f && std::isfinite(patched[37]))
+                            ? static_cast<double>(patched[37]) : static_cast<double>(patched[28]);
+                        const double expPriorD = effPrevDepthB / priorZ;
+                        const double cpuMvX = priorPxX - rawPx;
+                        const double cpuMvY = priorPxY - rawPy;
+                        std::swprintf(outBuf, outCap,
+                            L"priorPx=(%.4f,%.4f) expPrevD=%.7g mv=(%.4f,%.4f)",
+                            priorPxX, priorPxY, expPriorD, cpuMvX, cpuMvY);
+                    };
+
+                    wchar_t line[512]{};
+                    std::swprintf(line, 512,
+                        L"EDPE: MotionDiag[f=%llu] %ux%u activeCs=%ls flags=0x%X depth=%p prevDepth=%p nowDepthB=%.6g prevDepthB=%.6g scales=(%.6g,%.6g,%.6g,%.6g) jitter=(%.4f,%.4f,%.4f,%.4f)",
+                        static_cast<unsigned long long>(frameIdx), width, height, activeCsName,
+                        static_cast<unsigned>(flags),
+                        static_cast<const void*>(depth), static_cast<const void*>(prevDepth),
+                        static_cast<double>(nowDepthB), static_cast<double>(prevDepthB),
+                        static_cast<double>(patched[24]), static_cast<double>(patched[25]),
+                        static_cast<double>(patched[26]), static_cast<double>(patched[27]),
+                        static_cast<double>(patched[32]), static_cast<double>(patched[33]),
+                        static_cast<double>(patched[34]), static_cast<double>(patched[35]));
+                    EdpeLog(line);
+
+                    std::swprintf(line, 512,
+                        L"EDPE: MotionDiag[f=%llu] rel0=(%.6g,%.6g,%.6g,%.6g) rel1=(%.6g,%.6g,%.6g,%.6g) rel2=(%.6g,%.6g,%.6g,%.6g)",
+                        static_cast<unsigned long long>(frameIdx),
+                        static_cast<double>(patched[0]), static_cast<double>(patched[1]),
+                        static_cast<double>(patched[2]), static_cast<double>(patched[3]),
+                        static_cast<double>(patched[4]), static_cast<double>(patched[5]),
+                        static_cast<double>(patched[6]), static_cast<double>(patched[7]),
+                        static_cast<double>(patched[8]), static_cast<double>(patched[9]),
+                        static_cast<double>(patched[10]), static_cast<double>(patched[11]));
+                    EdpeLog(line);
+
+                    if (cpuNow) {
+                        const float* m = cpuNow->worldFromView;
+                        std::swprintf(line, 512,
+                            L"EDPE: MotionDiag[f=%llu] nowWfv=[%.6g,%.6g,%.6g,%.6g; %.6g,%.6g,%.6g,%.6g; %.6g,%.6g,%.6g,%.6g]",
+                            static_cast<unsigned long long>(frameIdx),
+                            static_cast<double>(m[0]), static_cast<double>(m[1]), static_cast<double>(m[2]), static_cast<double>(m[3]),
+                            static_cast<double>(m[4]), static_cast<double>(m[5]), static_cast<double>(m[6]), static_cast<double>(m[7]),
+                            static_cast<double>(m[8]), static_cast<double>(m[9]), static_cast<double>(m[10]), static_cast<double>(m[11]));
+                        EdpeLog(line);
+                    }
+                    if (cpuPrev) {
+                        const float* m = cpuPrev->worldFromView;
+                        std::swprintf(line, 512,
+                            L"EDPE: MotionDiag[f=%llu] prevWfv=[%.6g,%.6g,%.6g,%.6g; %.6g,%.6g,%.6g,%.6g; %.6g,%.6g,%.6g,%.6g]",
+                            static_cast<unsigned long long>(frameIdx),
+                            static_cast<double>(m[0]), static_cast<double>(m[1]), static_cast<double>(m[2]), static_cast<double>(m[3]),
+                            static_cast<double>(m[4]), static_cast<double>(m[5]), static_cast<double>(m[6]), static_cast<double>(m[7]),
+                            static_cast<double>(m[8]), static_cast<double>(m[9]), static_cast<double>(m[10]), static_cast<double>(m[11]));
+                        EdpeLog(line);
+                    }
+
+                    wchar_t cpuC[160]{};
+                    wchar_t cpuQ[160]{};
+                    formatCpuControl(cx, cy, diagData[0], cpuC, 160);
+                    formatCpuControl(qx, qy, diagData[8], cpuQ, 160);
+
+                    std::swprintf(line, 512,
+                        L"EDPE: MotionDiag[f=%llu] c=(%d,%d) gpu(sd=%.7g pd=%.7g mv=(%.4f,%.4f) cls=%u) cpu(%ls)",
+                        static_cast<unsigned long long>(frameIdx), cx, cy,
+                        static_cast<double>(diagData[0]), static_cast<double>(diagData[1]),
+                        static_cast<double>(diagData[2]), static_cast<double>(diagData[3]),
+                        static_cast<unsigned>(diagData[4] + 0.5f), cpuC);
+                    EdpeLog(line);
+
+                    std::swprintf(line, 512,
+                        L"EDPE: MotionDiag[f=%llu] q=(%d,%d) gpu(sd=%.7g pd=%.7g mv=(%.4f,%.4f) cls=%u) cpu(%ls)",
+                        static_cast<unsigned long long>(frameIdx), qx, qy,
+                        static_cast<double>(diagData[8]), static_cast<double>(diagData[9]),
+                        static_cast<double>(diagData[10]), static_cast<double>(diagData[11]),
+                        static_cast<unsigned>(diagData[12] + 0.5f), cpuQ);
+                    EdpeLog(line);
+                } else {
+                    wchar_t mapMsg[160]{};
+                    std::swprintf(mapMsg, 160,
+                        L"EDPE: MotionPass Gate A0 diag Map(READ) failed hr=0x%08X",
+                        static_cast<unsigned>(hrMap));
+                    EdpeLog(mapMsg);
+                }
+            }
+        }
+    }
 
     if (swappedState) {
         context_->SwapDeviceContextState(prior.Get(), nullptr);

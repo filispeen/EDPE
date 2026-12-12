@@ -1203,5 +1203,54 @@ int main() {
     if (edpe::shouldApplyDeferredViewportJitter(2560.0f, 1080.0f, 0u, 1080u)) return 179;
     if (edpe::shouldApplyDeferredViewportJitter(std::numeric_limits<float>::quiet_NaN(), 1080.0f, 2560u, 1080u)) return 180;
 
+    // Loading-screen camera-origin check (s_camera_origin_near_zero reset contract).
+    {
+        edpe::CameraProjection uninitCam{};
+        if (edpe::isCameraOriginNearZero(uninitCam)) return 181;
+
+        edpe::CameraProjection negScaleCam{};
+        negScaleCam.scaleX = -1.0f;
+        if (edpe::isCameraOriginNearZero(negScaleCam)) return 182;
+
+        edpe::CameraProjection nanScaleCam{};
+        nanScaleCam.scaleX = std::numeric_limits<float>::quiet_NaN();
+        if (edpe::isCameraOriginNearZero(nanScaleCam)) return 183;
+
+        // Simulate s_camera_origin_near_zero lifecycle: starts true, remains true on loading screen
+        // (valid scaleX and origin near zero), then resets to false upon entering live world camera.
+        bool cameraOriginNearZero = true;
+        edpe::CameraProjection loadingCam{};
+        loadingCam.scaleX = 1.263396f;
+        edpe::cameraSetPosition(loadingCam, {0.0f, 0.0f, 0.0f});
+        cameraOriginNearZero = edpe::isCameraOriginNearZero(loadingCam);
+        if (!cameraOriginNearZero) return 184;
+
+        edpe::cameraSetPosition(loadingCam, {5e-4f, -5e-4f, 9e-4f});
+        cameraOriginNearZero = edpe::isCameraOriginNearZero(loadingCam);
+        if (!cameraOriginNearZero) return 185;
+
+        // Boundary: |pos| >= 1e-3f on any axis must clear the flag.
+        edpe::cameraSetPosition(loadingCam, {1e-3f, 0.0f, 0.0f});
+        if (edpe::isCameraOriginNearZero(loadingCam)) return 186;
+        edpe::cameraSetPosition(loadingCam, {0.0f, -1e-3f, 0.0f});
+        if (edpe::isCameraOriginNearZero(loadingCam)) return 187;
+        edpe::cameraSetPosition(loadingCam, {0.0f, 0.0f, 1e-3f});
+        if (edpe::isCameraOriginNearZero(loadingCam)) return 188;
+        edpe::cameraSetPosition(loadingCam, {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f});
+        if (edpe::isCameraOriginNearZero(loadingCam)) return 189;
+
+        // Exiting loading screen into live world camera must reset cameraOriginNearZero to false.
+        edpe::CameraProjection liveWorldCam{};
+        liveWorldCam.scaleX = 1.263396f;
+        edpe::cameraSetPosition(liveWorldCam, {-168.080521f, 357.418030f, 333.031158f});
+        cameraOriginNearZero = edpe::isCameraOriginNearZero(liveWorldCam);
+        if (cameraOriginNearZero) return 190;
+
+        // Invalidated/reset camera (scaleX <= 0) must also reset the flag to false.
+        cameraOriginNearZero = true;
+        cameraOriginNearZero = edpe::isCameraOriginNearZero(uninitCam);
+        if (cameraOriginNearZero) return 191;
+    }
+
     return 0; // All temporal math tests passed
 }
