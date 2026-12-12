@@ -13298,8 +13298,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         : nullptr;
                 s_last_emissive_reactive_active.store(emissiveSrv != nullptr, std::memory_order_relaxed);
                 s_last_celestial_count.store(celestialCount, std::memory_order_relaxed);
-                ID3D11ShaderResourceView* motionPrevDepthSrv =
-                    (wantMotionClass || wantReactiveMask || clampCockpit) ? prevDepthSrv : nullptr;
+                // Always pass the already-copied prevDepthSrv (nullptr on eval_reset / first frame)
+                // so on-foot MotionPass, StationMotion/Celestial validation, and MotionDiag stay
+                // identical regardless of whether Motion Class debug view is enabled.
+                ID3D11ShaderResourceView* motionPrevDepthSrv = prevDepthSrv;
                 const bool keepPrevCanonical = (activeBackend == edpe::UpscalerBackend::Taa);
                 const bool willRunResidualFlow =
                     !s_zero_motion_vectors.load(std::memory_order_relaxed) &&
@@ -16760,29 +16762,16 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             static unsigned s_diag_prev_replayed = 0;
             static int s_diag_prev_eval_stage = 0;
             static unsigned s_diag_anomaly_budget = 500;
-            bool pair_changed = false;
-            if (s_hud_pair_stats_prev_count > 0) {
-                for (size_t i = 0; i < s_hud_pair_stats_prev_count; ++i) {
-                    const auto& prev = s_hud_pair_stats_prev[i];
-                    unsigned cur_rep = 0;
-                    for (size_t j = 0; j < s_hud_pair_stats_cur_count; ++j) {
-                        if (s_hud_pair_stats_cur[j].vs == prev.vs && s_hud_pair_stats_cur[j].ps == prev.ps) {
-                            cur_rep = s_hud_pair_stats_cur[j].replayed;
-                            break;
-                        }
-                    }
-                    if (cur_rep != prev.replayed) {
-                        pair_changed = true;
-                        break;
-                    }
-                }
-                if (!pair_changed && s_hud_pair_stats_cur_count != s_hud_pair_stats_prev_count) {
-                    pair_changed = true;
+            bool pair_anomaly = false;
+            for (size_t j = 0; j < s_hud_pair_stats_cur_count; ++j) {
+                const auto& cur = s_hud_pair_stats_cur[j];
+                if (cur.declined > 0 || (cur.replayed + cur.stencil_only) != cur.candidates) {
+                    pair_anomaly = true;
+                    break;
                 }
             }
-            const bool count_changed = (s_diag_prev_replayed > 0 && s_diag_hud_replayed != s_diag_prev_replayed);
             const bool stage_changed = (s_diag_prev_eval_stage != 0 && s_diag_eval_stage != s_diag_prev_eval_stage);
-            const bool anomaly = (count_changed || pair_changed || s_diag_hud_declined_draws > 0 || stage_changed) &&
+            const bool anomaly = (pair_anomaly || s_diag_hud_declined_draws > 0 || stage_changed) &&
                                  s_diag_anomaly_budget > 0;
             if (rendered_frame % 60 == 0 || anomaly) {
                 if (anomaly) --s_diag_anomaly_budget;
