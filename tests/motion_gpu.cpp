@@ -3980,21 +3980,25 @@ int main() {
     // the right (~24 px) and bottom (~24 px) edge bands with zero reactive spikes.
     {
         constexpr UINT kUwW = 2560, kUwH = 120;
-        std::vector<float> skyDepth(static_cast<size_t>(kUwW) * kUwH, 0.0f);
+        std::vector<std::uint64_t> skyDepth(static_cast<size_t>(kUwW) * kUwH, 0ull);
         D3D11_TEXTURE2D_DESC skyDesc{};
         skyDesc.Width = kUwW;
         skyDesc.Height = kUwH;
         skyDesc.MipLevels = 1;
         skyDesc.ArraySize = 1;
-        skyDesc.Format = DXGI_FORMAT_R32_FLOAT;
+        skyDesc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
         skyDesc.SampleDesc.Count = 1;
         skyDesc.Usage = D3D11_USAGE_IMMUTABLE;
         skyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA skyInit{skyDepth.data(), kUwW * sizeof(float), 0};
+        D3D11_SHADER_RESOURCE_VIEW_DESC skySrvDesc{};
+        skySrvDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        skySrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        skySrvDesc.Texture2D.MipLevels = 1;
+        D3D11_SUBRESOURCE_DATA skyInit{skyDepth.data(), kUwW * sizeof(std::uint64_t), 0};
         ComPtr<ID3D11Texture2D> skyTex;
         ComPtr<ID3D11ShaderResourceView> skySrv;
         if (FAILED(device->CreateTexture2D(&skyDesc, &skyInit, &skyTex)) ||
-            FAILED(device->CreateShaderResourceView(skyTex.Get(), nullptr, &skySrv))) {
+            FAILED(device->CreateShaderResourceView(skyTex.Get(), &skySrvDesc, &skySrv))) {
             return 418;
         }
         edpe::CameraProjection skyCam{{1,0,0,0, 0,1,0,0, 0,0,1,0}, 0.725f, 0.725f * (2560.0f / 1080.0f), 0.025f};
@@ -4018,7 +4022,7 @@ int main() {
             return 420;
         }
         context->CopyResource(mvRb.Get(), pass.outputTexture());
-        context->CopyResource(reactRb.Get(), pass.reactiveTexture());
+        context->CopyResource(reactRb.Get(), pass.reactiveMaskTexture());
         D3D11_MAPPED_SUBRESOURCE mvMap{}, reactMap{};
         if (FAILED(context->Map(mvRb.Get(), 0, D3D11_MAP_READ, 0, &mvMap))) return 421;
         for (UINT y = 0; y < kUwH; ++y) {
