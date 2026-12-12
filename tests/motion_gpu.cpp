@@ -4018,7 +4018,7 @@ int main() {
             return 420;
         }
         context->CopyResource(mvRb.Get(), pass.outputTexture());
-        context->CopyResource(reactRb.Get(), pass.reactiveTexture());
+        context->CopyResource(reactRb.Get(), pass.reactiveMaskTexture());
         D3D11_MAPPED_SUBRESOURCE mvMap{}, reactMap{};
         if (FAILED(context->Map(mvRb.Get(), 0, D3D11_MAP_READ, 0, &mvMap))) return 421;
         for (UINT y = 0; y < kUwH; ++y) {
