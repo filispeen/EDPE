@@ -1,0 +1,157 @@
+name: Cleanup Stale Test Builds
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      max_age_days:
+        description: 'Delete test-builds release assets older than this many days'
+        type: string
+        required: false
+        default: '7'
+      dry_run:
+        description: 'List expired assets without deleting them'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cleanup-stale-test-builds
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Prune Expired Test Builds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete expired assets from test-builds release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG_NAME: test-builds
+          MAX_AGE_DAYS: ${{ inputs.max_age_days || '7' }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          python3 - <<'PY'
+          from datetime import datetime, timedelta, timezone
+          import json
+          import os
+          import subprocess
+          import sys
+
+
+          def gh_api(endpoint: str, *, method: str = "GET", paginate: bool = False) -> subprocess.CompletedProcess[str]:
+              cmd = ["gh", "api"]
+              if method != "GET":
+                  cmd.extend(["-X", method])
+              if paginate:
+                  cmd.extend(["--paginate", "--slurp"])
+              cmd.append(endpoint)
+              return subprocess.run(cmd, capture_output=True, text=True)
+
+
+          def parse_timestamp(raw: str) -> datetime:
+              return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+          def main() -> int:
+              repo = os.environ["REPO"]
+              tag = os.environ.get("TAG_NAME", "test-builds")
+              dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+
+              try:
+                  max_age_days = float(os.environ.get("MAX_AGE_DAYS", "7"))
+              except ValueError:
+                  print(f"::error::Invalid max_age_days: {os.environ.get('MAX_AGE_DAYS')!r}", file=sys.stderr)
+                  return 1
+              if max_age_days <= 0:
+                  print(f"::error::max_age_days must be positive, got {max_age_days}", file=sys.stderr)
+                  return 1
+
+              rel_proc = gh_api(f"repos/{repo}/releases/tags/{tag}")
+              if rel_proc.returncode != 0:
+                  err = f"{rel_proc.stderr}\n{rel_proc.stdout}"
+                  if "404" in err or "Not Found" in err:
+                      print(f"Release '{tag}' does not exist in {repo}; nothing to clean up.")
+                      return 0
+                  print(f"::error::Failed to fetch release '{tag}': {err.strip()}", file=sys.stderr)
+                  return 1
+
+              release = json.loads(rel_proc.stdout)
+              release_id = release["id"]
+
+              assets_proc = gh_api(f"repos/{repo}/releases/{release_id}/assets?per_page=100", paginate=True)
+              if assets_proc.returncode != 0:
+                  print(f"::error::Failed to list assets for '{tag}': {assets_proc.stderr.strip()}", file=sys.stderr)
+                  return 1
+
+              pages = json.loads(assets_proc.stdout) if assets_proc.stdout.strip() else []
+              assets = [item for page in pages for item in page]
+
+              now = datetime.now(timezone.utc)
+              cutoff = now - timedelta(days=max_age_days)
+              print(f"Checking {len(assets)} asset(s) in '{tag}' (cutoff: {cutoff.isoformat()}, dry_run={dry_run})")
+
+              deleted: list[str] = []
+              kept: list[str] = []
+              failed: list[str] = []
+
+              for asset in assets:
+                  asset_id = asset["id"]
+                  name = asset["name"]
+                  ts_raw = asset.get("updated_at") or asset.get("created_at")
+                  if not ts_raw:
+                      print(f"Skipping {name}: missing timestamp")
+                      kept.append(name)
+                      continue
+
+                  asset_time = parse_timestamp(ts_raw)
+                  age_days = (now - asset_time).total_seconds() / 86400.0
+
+                  if asset_time < cutoff:
+                      if dry_run:
+                          print(f"[DRY RUN] Would delete {name} (age: {age_days:.1f}d, updated: {ts_raw})")
+                          deleted.append(f"{name} ({age_days:.1f}d)")
+                      else:
+                          print(f"Deleting expired test asset: {name} (age: {age_days:.1f}d, updated: {ts_raw})")
+                          del_proc = gh_api(f"repos/{repo}/releases/assets/{asset_id}", method="DELETE")
+                          if del_proc.returncode == 0:
+                              deleted.append(f"{name} ({age_days:.1f}d)")
+                          else:
+                              print(
+                                  f"::error::Failed to delete {name} (id={asset_id}): {del_proc.stderr.strip()}",
+                                  file=sys.stderr,
+                              )
+                              failed.append(name)
+                  else:
+                      print(f"Keeping {name} (age: {age_days:.1f}d, updated: {ts_raw})")
+                      kept.append(name)
+
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  action_label = "Would delete (dry run)" if dry_run else "Deleted"
+                  lines = [
+                      f"### Cleanup Stale Test Builds (`{tag}`)",
+                      f"- **Max age:** {max_age_days:g} days (cutoff `{cutoff.strftime('%Y-%m-%d %H:%M UTC')}`)",
+                      f"- **Checked:** {len(assets)} | **{action_label}:** {len(deleted)} | **Kept:** {len(kept)} | **Failed:** {len(failed)}",
+                  ]
+                  if deleted:
+                      lines.append("")
+                      lines.append(f"**{action_label} assets:**")
+                      lines.extend(f"- `{item}`" for item in deleted)
+                  if failed:
+                      lines.append("")
+                      lines.append("**Failed deletions:**")
+                      lines.extend(f"- `{item}`" for item in failed)
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write("\n".join(lines) + "\n")
+
+              return 1 if failed else 0
+
+
+          sys.exit(main())
+          PY
