@@ -3,12 +3,14 @@
 #ifdef _WIN32
 
 #include "code_hook.h"
+#include "config.h"
 #include "crash_logger.h"
 #include "log.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <windows.h>
 
 namespace edpe::station_opt {
