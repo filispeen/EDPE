@@ -341,6 +341,283 @@ int main() {
         }
     }
 
+
+    // 7. Coherent unorm16 quaternion quantization jump on a stationary Fleet Carrier (100 instances,
+    //    50..1500m) must NOT trigger StationMotion once Kabsch refines rotation from float32 positions.
+    {
+        constexpr uint32_t kW = 1920, kH = 1080;
+        const Quat4 baseQ = axisAngleQuat(0.2, 0.8, -0.5, 25.0);
+        // Inject a coherent ~0.022 deg quaternion jump (just above kMinStationRotDegPerFrame)
+        // while keeping all float32 3D positions completely stationary.
+        const Quat4 noisyQ = canonicalizeQuat(quatMul(axisAngleQuat(0.0, 1.0, 0.0, 0.022), baseQ));
+        uint32_t loP = 0, hiP = 0, loC = 0, hiC = 0;
+        packQuat(baseQ, loP, hiP);
+        packQuat(noisyQ, loC, hiC);
+        const Quat4 unpackedPrev = unpackInstanceQuat(loP, hiP);
+        const Quat4 unpackedCur = unpackInstanceQuat(loC, hiC);
+
+        std::vector<InstancePose> prevPoses, curPoses;
+        for (uint32_t i = 0; i < 100u; ++i) {
+            InstancePose pPrev{};
+            pPrev.slot = 500u + i;
+            pPrev.signature = 0x700000ull + i;
+            pPrev.scale = 1.0f;
+            pPrev.pos[0] = -120.0f + static_cast<float>(i % 10u) * 26.0f;
+            pPrev.pos[1] = -30.0f + static_cast<float>((i / 10u) % 2u) * 60.0f;
+            pPrev.pos[2] = 50.0f + static_cast<float>(i) * 14.5f; // 50m..1485.5m
+            pPrev.q = unpackedPrev;
+
+            InstancePose pCur = pPrev;
+            pCur.q = unpackedCur;
+
+            prevPoses.push_back(pPrev);
+            curPoses.push_back(pCur);
+        }
+
+        const CameraProjection cam = makeIdentityCamera(0.0, 0.0, 0.0);
+        const StationMotionSolution sol = solveRotatingStation(prevPoses, curPoses, cam, cam, kW, kH);
+        if (sol.valid) {
+            std::printf("FAIL: stationary FC with coherent unorm16 jump triggered StationMotion (rotDeg=%.5f)\n",
+                sol.rotationDeg);
+            return 12;
+        }
+    }
+
+    // 8. Real rotating station (100 instances, 1000m lever arm, 0.06 deg/frame) with coherent
+    //    ~0.005 deg unorm16 quaternion quantization bias: Kabsch refinement recovers < 0.05 px MV
+    //    on the deck at 50m from the camera (whereas raw qMean would err by > 1 px), and tags center[3]==1.
+    {
+        constexpr uint32_t kW = 1920, kH = 1080;
+        const double pivot[3] = {0.0, 0.0, 1050.0};
+        const Quat4 qTruePrevToCur = axisAngleQuat(0.0, 0.0, 1.0, 0.06);
+        double rTruePrevToCur[9]{};
+        quatToMat3(qTruePrevToCur, rTruePrevToCur);
+
+        // Deliberate coherent +0.006 deg quantization bias shared across all 100 instances.
+        const Quat4 qBiasedPrevToCur = axisAngleQuat(0.0, 0.0, 1.0, 0.066);
+        const Quat4 baseQ = axisAngleQuat(0.4, -0.3, 0.85, 42.0);
+        const Quat4 curBiasedQ = canonicalizeQuat(quatMul(qBiasedPrevToCur, baseQ));
+        uint32_t loP = 0, hiP = 0, loC = 0, hiC = 0;
+        packQuat(baseQ, loP, hiP);
+        packQuat(curBiasedQ, loC, hiC);
+        const Quat4 unpackedPrev = unpackInstanceQuat(loP, hiP);
+        const Quat4 unpackedCur = unpackInstanceQuat(loC, hiC);
+
+        std::vector<InstancePose> prevPoses, curPoses;
+        for (uint32_t i = 0; i < 100u; ++i) {
+            const double ang = static_cast<double>(i) * (6.28318530718 / 100.0);
+            const double radius = 200.0 + static_cast<double>(i % 5u) * 200.0; // up to 1000m
+            const double localP[3] = {
+                radius * std::cos(ang),
+                radius * std::sin(ang),
+                -400.0 + static_cast<double>(i % 9u) * 100.0
+            };
+            double rotLocal[3]{};
+            rotateVec(rTruePrevToCur, localP, rotLocal);
+
+            InstancePose pPrev{};
+            pPrev.slot = 800u + i;
+            pPrev.signature = 0x800000ull + i;
+            pPrev.scale = 1.0f;
+            pPrev.pos[0] = static_cast<float>(pivot[0] + localP[0]);
+            pPrev.pos[1] = static_cast<float>(pivot[1] + localP[1]);
+            pPrev.pos[2] = static_cast<float>(pivot[2] + localP[2]);
+            pPrev.q = unpackedPrev;
+
+            InstancePose pCur = pPrev;
+            pCur.pos[0] = static_cast<float>(pivot[0] + rotLocal[0]);
+            pCur.pos[1] = static_cast<float>(pivot[1] + rotLocal[1]);
+            pCur.pos[2] = static_cast<float>(pivot[2] + rotLocal[2]);
+            pCur.q = unpackedCur;
+
+            prevPoses.push_back(pPrev);
+            curPoses.push_back(pCur);
+        }
+
+        // Camera positioned near deck rim (50m from a deck point at y=1000m from pivot).
+        const CameraProjection cam = makeIdentityCamera(0.0, 1000.0, 1000.0);
+        const StationMotionSolution sol = solveRotatingStation(prevPoses, curPoses, cam, cam, kW, kH);
+        if (!sol.valid || !sol.usedKabsch || sol.inlierCount != 100u) {
+            std::printf("FAIL: Kabsch rotating station failed (valid=%d kabsch=%d inliers=%u)\n",
+                sol.valid ? 1 : 0, sol.usedKabsch ? 1 : 0, sol.inlierCount);
+            return 13;
+        }
+        if (std::fabs(sol.record.center[3] - 1.0f) > 1e-5f) {
+            std::printf("FAIL: StationMotion record center[3]=%.3f expected 1.0\n", sol.record.center[3]);
+            return 14;
+        }
+        const double detR =
+            sol.deltaR[0] * (sol.deltaR[4] * sol.deltaR[8] - sol.deltaR[5] * sol.deltaR[7]) -
+            sol.deltaR[1] * (sol.deltaR[3] * sol.deltaR[8] - sol.deltaR[5] * sol.deltaR[6]) +
+            sol.deltaR[2] * (sol.deltaR[3] * sol.deltaR[7] - sol.deltaR[4] * sol.deltaR[6]);
+        if (std::fabs(detR - 1.0) > 1e-6) {
+            std::printf("FAIL: Kabsch det(R)=%.9f expected +1\n", detR);
+            return 15;
+        }
+
+        // Deck point at 1000m lever arm from pivot, 50m in front of camera.
+        const double deckLocal[3] = {0.0, 1000.0, 0.0};
+        double deckCurLocal[3]{};
+        rotateVec(rTruePrevToCur, deckLocal, deckCurLocal);
+        const double viewNow[3] = {
+            pivot[0] + deckCurLocal[0] - cam.worldFromView[3],
+            pivot[1] + deckCurLocal[1] - cam.worldFromView[7],
+            pivot[2] + deckCurLocal[2] - cam.worldFromView[11]
+        };
+        const double viewPrevGT[3] = {
+            pivot[0] + deckLocal[0] - cam.worldFromView[3],
+            pivot[1] + deckLocal[1] - cam.worldFromView[7],
+            pivot[2] + deckLocal[2] - cam.worldFromView[11]
+        };
+        double gtCurPx = 0.0, gtCurPy = 0.0, gtPrevPx = 0.0, gtPrevPy = 0.0;
+        projectViewPoint(cam, kW, kH, viewNow, gtCurPx, gtCurPy);
+        projectViewPoint(cam, kW, kH, viewPrevGT, gtPrevPx, gtPrevPy);
+        const double gtMvX = gtPrevPx - gtCurPx;
+        const double gtMvY = gtPrevPy - gtCurPy;
+
+        double predMvX = 0.0, predMvY = 0.0;
+        if (!applyRecordMotion(sol.record, cam, cam, kW, kH, viewNow, predMvX, predMvY)) {
+            std::printf("FAIL: Kabsch deck point rejected by record bounds\n");
+            return 16;
+        }
+        const double mvErr = std::hypot(predMvX - gtMvX, predMvY - gtMvY);
+        if (mvErr > 0.05) {
+            std::printf("FAIL: Kabsch deck MV err=%.4f px (pred=(%.3f,%.3f) gt=(%.3f,%.3f))\n",
+                mvErr, predMvX, predMvY, gtMvX, gtMvY);
+            return 17;
+        }
+    }
+
+    // 9. Degenerate collinear cluster: all instances lie on a single line -> clean fallback
+    //    to qMean (usedKabsch == false), no NaN/Inf, proper rotation det(R) == +1.
+    {
+        constexpr uint32_t kW = 1920, kH = 1080;
+        const double pivot[3] = {0.0, 0.0, 600.0};
+        const Quat4 qPrevToCur = axisAngleQuat(0.0, 0.0, 1.0, 0.12);
+        double rPrevToCur[9]{};
+        quatToMat3(qPrevToCur, rPrevToCur);
+
+        std::vector<InstancePose> prevPoses, curPoses;
+        for (uint32_t i = 0; i < 24u; ++i) {
+            // Strictly collinear along X axis (span = 23 * 15 = 345m >= 180m).
+            const double localP[3] = {-172.5 + static_cast<double>(i) * 15.0, 0.0, 0.0};
+            double rotLocal[3]{};
+            rotateVec(rPrevToCur, localP, rotLocal);
+
+            const Quat4 baseQ = axisAngleQuat(0.0, 1.0, 0.0, static_cast<double>(i) * 5.0);
+            const Quat4 curQ = canonicalizeQuat(quatMul(qPrevToCur, baseQ));
+            uint32_t loP = 0, hiP = 0, loC = 0, hiC = 0;
+            packQuat(baseQ, loP, hiP);
+            packQuat(curQ, loC, hiC);
+
+            InstancePose pPrev{};
+            pPrev.slot = 1200u + i;
+            pPrev.signature = 0x900000ull + i;
+            pPrev.scale = 1.0f;
+            pPrev.pos[0] = static_cast<float>(pivot[0] + localP[0]);
+            pPrev.pos[1] = static_cast<float>(pivot[1] + localP[1]);
+            pPrev.pos[2] = static_cast<float>(pivot[2] + localP[2]);
+            pPrev.q = unpackInstanceQuat(loP, hiP);
+
+            InstancePose pCur = pPrev;
+            pCur.pos[0] = static_cast<float>(pivot[0] + rotLocal[0]);
+            pCur.pos[1] = static_cast<float>(pivot[1] + rotLocal[1]);
+            pCur.pos[2] = static_cast<float>(pivot[2] + rotLocal[2]);
+            pCur.q = unpackInstanceQuat(loC, hiC);
+
+            prevPoses.push_back(pPrev);
+            curPoses.push_back(pCur);
+        }
+
+        const CameraProjection cam = makeIdentityCamera(0.0, 0.0, 0.0);
+        const StationMotionSolution sol = solveRotatingStation(prevPoses, curPoses, cam, cam, kW, kH);
+        if (!sol.valid || sol.usedKabsch) {
+            std::printf("FAIL: collinear fallback failed (valid=%d usedKabsch=%d)\n",
+                sol.valid ? 1 : 0, sol.usedKabsch ? 1 : 0);
+            return 18;
+        }
+        for (int i = 0; i < 9; ++i) {
+            if (!std::isfinite(sol.deltaR[i])) {
+                std::printf("FAIL: collinear fallback produced non-finite deltaR[%d]\n", i);
+                return 19;
+            }
+        }
+        const double detR =
+            sol.deltaR[0] * (sol.deltaR[4] * sol.deltaR[8] - sol.deltaR[5] * sol.deltaR[7]) -
+            sol.deltaR[1] * (sol.deltaR[3] * sol.deltaR[8] - sol.deltaR[5] * sol.deltaR[6]) +
+            sol.deltaR[2] * (sol.deltaR[3] * sol.deltaR[7] - sol.deltaR[4] * sol.deltaR[6]);
+        if (std::fabs(detR - 1.0) > 1e-6) {
+            std::printf("FAIL: collinear fallback det(R)=%.9f\n", detR);
+            return 20;
+        }
+    }
+
+    // 10. Co-moving Fleet Carrier at maxDist ~ 1800m: camera rotates synchronously with a
+    //     slowly drifting cluster (M_view == I, subpixel screen delta vs worldMv < 0.15 px) -> valid == false.
+    {
+        constexpr uint32_t kW = 1920, kH = 1080;
+        const double pivot[3] = {0.0, 0.0, 1600.0};
+        const Quat4 qDrift = axisAngleQuat(0.0, 0.0, 1.0, 0.016);
+        double rDrift[9]{};
+        quatToMat3(qDrift, rDrift);
+
+        CameraProjection camPrev = makeIdentityCamera(0.0, 0.0, 0.0);
+        CameraProjection camNow = camPrev;
+        for (unsigned r = 0; r < 3; ++r) {
+            for (unsigned c = 0; c < 3; ++c) {
+                camNow.worldFromView[r * 4 + c] = static_cast<float>(rDrift[r * 3 + c]);
+            }
+        }
+        const double camOffPrev[3] = {0.0, 0.0, -1600.0};
+        double camOffCur[3]{};
+        rotateVec(rDrift, camOffPrev, camOffCur);
+        camNow.worldFromView[3] = static_cast<float>(pivot[0] + camOffCur[0]);
+        camNow.worldFromView[7] = static_cast<float>(pivot[1] + camOffCur[1]);
+        camNow.worldFromView[11] = static_cast<float>(pivot[2] + camOffCur[2]);
+
+        std::vector<InstancePose> prevPoses, curPoses;
+        for (uint32_t i = 0; i < 40u; ++i) {
+            const double localP[3] = {
+                -120.0 + static_cast<double>(i % 5u) * 60.0,
+                -60.0 + static_cast<double>((i / 5u) % 2u) * 120.0,
+                -200.0 + static_cast<double>(i / 10u) * 133.3333
+            };
+            double rotLocal[3]{};
+            rotateVec(rDrift, localP, rotLocal);
+
+            const Quat4 baseQ = axisAngleQuat(1.0, 0.0, 0.0, static_cast<double>(i) * 9.0);
+            const Quat4 curQ = canonicalizeQuat(quatMul(qDrift, baseQ));
+            uint32_t loP = 0, hiP = 0, loC = 0, hiC = 0;
+            packQuat(baseQ, loP, hiP);
+            packQuat(curQ, loC, hiC);
+
+            InstancePose pPrev{};
+            pPrev.slot = 1500u + i;
+            pPrev.signature = 0xA00000ull + i;
+            pPrev.scale = 1.0f;
+            pPrev.pos[0] = static_cast<float>(pivot[0] + localP[0]);
+            pPrev.pos[1] = static_cast<float>(pivot[1] + localP[1]);
+            pPrev.pos[2] = static_cast<float>(pivot[2] + localP[2]);
+            pPrev.q = unpackInstanceQuat(loP, hiP);
+
+            InstancePose pCur = pPrev;
+            pCur.pos[0] = static_cast<float>(pivot[0] + rotLocal[0]);
+            pCur.pos[1] = static_cast<float>(pivot[1] + rotLocal[1]);
+            pCur.pos[2] = static_cast<float>(pivot[2] + rotLocal[2]);
+            pCur.q = unpackInstanceQuat(loC, hiC);
+
+            prevPoses.push_back(pPrev);
+            curPoses.push_back(pCur);
+        }
+
+        const StationMotionSolution fcSol = solveRotatingStation(prevPoses, curPoses, camNow, camPrev, kW, kH);
+        if (fcSol.valid) {
+            std::printf("FAIL: co-moving Fleet Carrier at 1800m triggered StationMotion (maxPxDelta=%.4f)\n",
+                fcSol.maxPxDelta);
+            return 21;
+        }
+    }
+
     std::printf("PASS: station_motion_test\n");
     return 0;
 }

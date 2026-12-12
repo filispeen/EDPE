@@ -47,9 +47,11 @@ struct InstancePose {
 
 struct StationMotionSolution {
     bool valid = false;
+    bool usedKabsch = false;
     uint32_t inlierCount = 0;
     double rotationDeg = 0.0;
     double rmsErrorM = 0.0;
+    double maxPxDelta = 0.0;
     double deltaR[9]{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}; // X_prev = deltaR * X_cur + deltaT
     double deltaT[3]{0.0, 0.0, 0.0};
     float bboxMin[3]{0.0f, 0.0f, 0.0f};
@@ -309,7 +311,7 @@ inline bool buildStationMotionRecord(
     rec.center[0] = 0.5f * (rec.box[0] + rec.box[2]);
     rec.center[1] = 0.5f * (rec.box[1] + rec.box[3]);
     rec.center[2] = 1.0f;
-    rec.center[3] = 0.0f;
+    rec.center[3] = 1.0f; // 1.0 tags StationMotion (Supercruise CelestialRecord uses 0.0).
 
     *outRecord = rec;
     return true;
@@ -349,6 +351,284 @@ struct StationMotionScratch {
         }
     }
 };
+
+// Refines rigid rotation R (X_prev - prevMean ≈ R * (X_cur - curMean)) from float32 inlier
+// positions via 3x3 Kabsch/SVD (symmetric Jacobi eigendecomposition of H^T * H).
+// Guarantees proper rotation det(R) == +1 and ||R^T R - I||_inf < 1e-5; returns false on
+// collinear/degenerate clusters so caller can safely fall back to qMean.
+inline bool refineRigidRotationKabsch(
+    const std::vector<InstancePose>& prevPoses,
+    const std::vector<InstancePose>& curPoses,
+    const std::vector<StationMotionScratch::MatchedPair>& pairs,
+    const std::vector<size_t>& inliers,
+    const double (&curMean)[3],
+    const double (&prevMean)[3],
+    double (&outR)[9])
+{
+    double H[3][3]{};
+    for (size_t idx : inliers) {
+        const auto& mp = pairs[idx];
+        const InstancePose& cur = curPoses[mp.curIdx];
+        const InstancePose& prev = prevPoses[mp.prevIdx];
+        const double px = static_cast<double>(cur.pos[0]) - curMean[0];
+        const double py = static_cast<double>(cur.pos[1]) - curMean[1];
+        const double pz = static_cast<double>(cur.pos[2]) - curMean[2];
+        const double qx = static_cast<double>(prev.pos[0]) - prevMean[0];
+        const double qy = static_cast<double>(prev.pos[1]) - prevMean[1];
+        const double qz = static_cast<double>(prev.pos[2]) - prevMean[2];
+        H[0][0] += qx * px; H[0][1] += qx * py; H[0][2] += qx * pz;
+        H[1][0] += qy * px; H[1][1] += qy * py; H[1][2] += qy * pz;
+        H[2][0] += qz * px; H[2][1] += qz * py; H[2][2] += qz * pz;
+    }
+
+    double maxAbsH = 0.0;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            if (!std::isfinite(H[r][c])) return false;
+            maxAbsH = (std::max)(maxAbsH, std::fabs(H[r][c]));
+        }
+    }
+    if (!(maxAbsH > 1e-6)) return false;
+
+    const double invScale = 1.0 / maxAbsH;
+    double Hs[3][3]{};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            Hs[r][c] = H[r][c] * invScale;
+        }
+    }
+
+    // S = Hs^T * Hs (symmetric positive semi-definite 3x3).
+    double S[3][3]{};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = r; c < 3; ++c) {
+            const double val = Hs[0][r] * Hs[0][c] + Hs[1][r] * Hs[1][c] + Hs[2][r] * Hs[2][c];
+            S[r][c] = val;
+            S[c][r] = val;
+        }
+    }
+
+    double V[3][3] = {
+        {1.0, 0.0, 0.0},
+        {0.0, 1.0, 0.0},
+        {0.0, 0.0, 1.0}
+    };
+    for (int sweep = 0; sweep < 50; ++sweep) {
+        int p = 0, q = 1;
+        double maxOff = std::fabs(S[0][1]);
+        if (std::fabs(S[0][2]) > maxOff) { maxOff = std::fabs(S[0][2]); p = 0; q = 2; }
+        if (std::fabs(S[1][2]) > maxOff) { maxOff = std::fabs(S[1][2]); p = 1; q = 2; }
+        if (maxOff <= 1e-15) break;
+
+        const double app = S[p][p];
+        const double aqq = S[q][q];
+        const double apq = S[p][q];
+        const double tau = (aqq - app) / (2.0 * apq);
+        const double t = (tau >= 0.0)
+            ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+            : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+        const double c = 1.0 / std::sqrt(1.0 + t * t);
+        const double s = t * c;
+
+        const int r = 3 - p - q;
+        const double arp = S[r][p];
+        const double arq = S[r][q];
+        S[p][p] = app - t * apq;
+        S[q][q] = aqq + t * apq;
+        S[p][q] = 0.0;
+        S[q][p] = 0.0;
+        S[r][p] = c * arp - s * arq;
+        S[p][r] = S[r][p];
+        S[r][q] = s * arp + c * arq;
+        S[q][r] = S[r][q];
+
+        for (int i = 0; i < 3; ++i) {
+            const double vip = V[i][p];
+            const double viq = V[i][q];
+            V[i][p] = c * vip - s * viq;
+            V[i][q] = s * vip + c * viq;
+        }
+    }
+
+    // Sort eigenpairs descending: eval[order[0]] >= eval[order[1]] >= eval[order[2]].
+    int order[3] = {0, 1, 2};
+    const double evals[3] = {S[0][0], S[1][1], S[2][2]};
+    if (evals[order[0]] < evals[order[1]]) std::swap(order[0], order[1]);
+    if (evals[order[1]] < evals[order[2]]) std::swap(order[1], order[2]);
+    if (evals[order[0]] < evals[order[1]]) std::swap(order[0], order[1]);
+
+    double Vs[3][3]{};
+    for (int col = 0; col < 3; ++col) {
+        for (int row = 0; row < 3; ++row) {
+            Vs[row][col] = V[row][order[col]];
+        }
+    }
+    const double detV =
+        Vs[0][0] * (Vs[1][1] * Vs[2][2] - Vs[1][2] * Vs[2][1]) -
+        Vs[0][1] * (Vs[1][0] * Vs[2][2] - Vs[1][2] * Vs[2][0]) +
+        Vs[0][2] * (Vs[1][0] * Vs[2][1] - Vs[1][1] * Vs[2][0]);
+    if (!std::isfinite(detV) || std::fabs(detV) < 0.5) return false;
+    if (detV < 0.0) {
+        Vs[0][2] = -Vs[0][2];
+        Vs[1][2] = -Vs[1][2];
+        Vs[2][2] = -Vs[2][2];
+    }
+
+    // Conditioning check: need at least two well-conditioned singular values
+    // (coplanar decks are valid because the 3rd axis is uniquely fixed by right-hand rule;
+    // collinear clusters have sigma1 ~ 0 and must fall back to qMean).
+    const double ev0 = evals[order[0]];
+    const double ev1 = evals[order[1]];
+    if (!std::isfinite(ev0) || !std::isfinite(ev1) || ev0 <= 0.0 || ev1 <= 0.0) return false;
+    const double sigma0 = maxAbsH * std::sqrt(ev0);
+    const double sigma1 = maxAbsH * std::sqrt(ev1);
+    if (!(sigma0 > 1e-6) || !(sigma1 > 1.0) || !(sigma1 / sigma0 > 1e-5)) {
+        return false;
+    }
+
+    // Compute U[:,0] and U[:,1] from Hs * Vs, then U[:,2] = U[:,0] x U[:,1] so det(U) == +1.
+    // With det(Vs) == +1 and sorted singular values, R = [u0, u1, u0 x u1] * Vs^T is always
+    // the optimal proper SO(3) Kabsch rotation (automatically flipping the smallest singular value
+    // if det(U_raw * Vs^T) == -1).
+    double u0[3]{
+        Hs[0][0] * Vs[0][0] + Hs[0][1] * Vs[1][0] + Hs[0][2] * Vs[2][0],
+        Hs[1][0] * Vs[0][0] + Hs[1][1] * Vs[1][0] + Hs[1][2] * Vs[2][0],
+        Hs[2][0] * Vs[0][0] + Hs[2][1] * Vs[1][0] + Hs[2][2] * Vs[2][0]
+    };
+    const double n0 = std::sqrt(u0[0] * u0[0] + u0[1] * u0[1] + u0[2] * u0[2]);
+    if (!(n0 > 1e-9) || !std::isfinite(n0)) return false;
+    u0[0] /= n0; u0[1] /= n0; u0[2] /= n0;
+
+    double u1[3]{
+        Hs[0][0] * Vs[0][1] + Hs[0][1] * Vs[1][1] + Hs[0][2] * Vs[2][1],
+        Hs[1][0] * Vs[0][1] + Hs[1][1] * Vs[1][1] + Hs[1][2] * Vs[2][1],
+        Hs[2][0] * Vs[0][1] + Hs[2][1] * Vs[1][1] + Hs[2][2] * Vs[2][1]
+    };
+    const double dot01 = u0[0] * u1[0] + u0[1] * u1[1] + u0[2] * u1[2];
+    u1[0] -= dot01 * u0[0];
+    u1[1] -= dot01 * u0[1];
+    u1[2] -= dot01 * u0[2];
+    const double n1 = std::sqrt(u1[0] * u1[0] + u1[1] * u1[1] + u1[2] * u1[2]);
+    if (!(n1 > 1e-9) || !std::isfinite(n1)) return false;
+    u1[0] /= n1; u1[1] /= n1; u1[2] /= n1;
+
+    const double u2[3]{
+        u0[1] * u1[2] - u0[2] * u1[1],
+        u0[2] * u1[0] - u0[0] * u1[2],
+        u0[0] * u1[1] - u0[1] * u1[0]
+    };
+
+    double R[9]{};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            const double val = u0[r] * Vs[c][0] + u1[r] * Vs[c][1] + u2[r] * Vs[c][2];
+            if (!std::isfinite(val)) return false;
+            R[r * 3 + c] = val;
+        }
+    }
+
+    const double detR =
+        R[0] * (R[4] * R[8] - R[5] * R[7]) -
+        R[1] * (R[3] * R[8] - R[5] * R[6]) +
+        R[2] * (R[3] * R[7] - R[4] * R[6]);
+    if (!std::isfinite(detR) || std::fabs(detR - 1.0) >= 1e-6) return false;
+
+    double maxOrthoErr = 0.0;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            const double dot = R[0 * 3 + r] * R[0 * 3 + c] +
+                               R[1 * 3 + r] * R[1 * 3 + c] +
+                               R[2 * 3 + r] * R[2 * 3 + c];
+            const double target = (r == c) ? 1.0 : 0.0;
+            maxOrthoErr = (std::max)(maxOrthoErr, std::fabs(dot - target));
+        }
+    }
+    if (!std::isfinite(maxOrthoErr) || maxOrthoErr >= 1e-5) return false;
+
+    for (int i = 0; i < 9; ++i) outR[i] = R[i];
+    return true;
+}
+
+// Computes the maximum screen-space pixel difference between StationMotion reprojection
+// (`record`) and static-world camera reprojection (`worldMv`) across the AABB corners and
+// cluster centroid (for sample points with viewZ > 1.0 m).
+inline double computeMaxStationWorldPxDelta(
+    const CelestialRecord& record,
+    const float (&bMin)[3],
+    const float (&bMax)[3],
+    const double (&curMean)[3],
+    const CameraProjection& camNow,
+    const CameraProjection& camPrev,
+    uint32_t width,
+    uint32_t height,
+    uint32_t* outSampledCount = nullptr)
+{
+    const float* n = camNow.worldFromView;
+    const float* p = camPrev.worldFromView;
+    const double cn[3] = {n[3], n[7], n[11]};
+    const double cp[3] = {p[3], p[7], p[11]};
+
+    // Camera-only view-space relative transform: V_prev * V_now^-1.
+    double camRelR[9]{};
+    double camRelT[3]{};
+    const double dC[3] = {cn[0] - cp[0], cn[1] - cp[1], cn[2] - cp[2]};
+    for (unsigned r = 0; r < 3; ++r) {
+        const double p0 = static_cast<double>(p[0 * 4 + r]);
+        const double p1 = static_cast<double>(p[1 * 4 + r]);
+        const double p2 = static_cast<double>(p[2 * 4 + r]);
+        for (unsigned c = 0; c < 3; ++c) {
+            camRelR[r * 3 + c] = p0 * static_cast<double>(n[0 * 4 + c]) +
+                                 p1 * static_cast<double>(n[1 * 4 + c]) +
+                                 p2 * static_cast<double>(n[2 * 4 + c]);
+        }
+        camRelT[r] = p0 * dC[0] + p1 * dC[1] + p2 * dC[2];
+    }
+
+    const double wf = static_cast<double>(width);
+    const double hf = static_cast<double>(height);
+    double maxPxDelta = 0.0;
+    uint32_t sampled = 0u;
+
+    auto evalWorldPoint = [&](double wx, double wy, double wz) {
+        const double dx = wx - cn[0];
+        const double dy = wy - cn[1];
+        const double dz = wz - cn[2];
+        const double vx = n[0] * dx + n[4] * dy + n[8] * dz;
+        const double vy = n[1] * dx + n[5] * dy + n[9] * dz;
+        const double vz = n[2] * dx + n[6] * dy + n[10] * dz;
+        if (!(vz > 1.0)) return;
+
+        const double stX = record.relRow0[0] * vx + record.relRow0[1] * vy + record.relRow0[2] * vz + record.relRow0[3];
+        const double stY = record.relRow1[0] * vx + record.relRow1[1] * vy + record.relRow1[2] * vz + record.relRow1[3];
+        const double stZ = record.relRow2[0] * vx + record.relRow2[1] * vy + record.relRow2[2] * vz + record.relRow2[3];
+
+        const double wX = camRelR[0] * vx + camRelR[1] * vy + camRelR[2] * vz + camRelT[0];
+        const double wY = camRelR[3] * vx + camRelR[4] * vy + camRelR[5] * vz + camRelT[1];
+        const double wZ = camRelR[6] * vx + camRelR[7] * vy + camRelR[8] * vz + camRelT[2];
+        if (!(stZ > 0.5) || !(wZ > 0.5)) return;
+
+        const double stPx = (static_cast<double>(camPrev.scaleX) * (stX / stZ) + 1.0) * 0.5 * wf;
+        const double stPy = (1.0 - static_cast<double>(camPrev.scaleY) * (stY / stZ)) * 0.5 * hf;
+        const double wPx  = (static_cast<double>(camPrev.scaleX) * (wX / wZ) + 1.0) * 0.5 * wf;
+        const double wPy  = (1.0 - static_cast<double>(camPrev.scaleY) * (wY / wZ)) * 0.5 * hf;
+        const double delta = std::hypot(stPx - wPx, stPy - wPy);
+        if (std::isfinite(delta)) {
+            maxPxDelta = (std::max)(maxPxDelta, delta);
+            ++sampled;
+        }
+    };
+
+    for (unsigned ci = 0; ci < 8u; ++ci) {
+        evalWorldPoint(
+            (ci & 1u) ? static_cast<double>(bMax[0]) : static_cast<double>(bMin[0]),
+            (ci & 2u) ? static_cast<double>(bMax[1]) : static_cast<double>(bMin[1]),
+            (ci & 4u) ? static_cast<double>(bMax[2]) : static_cast<double>(bMin[2]));
+    }
+    evalWorldPoint(curMean[0], curMean[1], curMean[2]);
+
+    if (outSampledCount) *outSampledCount = sampled;
+    return maxPxDelta;
+}
 
 // Detects the dominant rigid rotating body (station) between prevPoses and curPoses
 // via flat direct-indexed slot lookup + sorted signature matching and consensus clustering.
@@ -581,33 +861,73 @@ inline StationMotionSolution solveRotatingStation(
     const Quat4 qMean = canonicalizeQuat(qSum);
     double refR[9]{};
     quatToMat3(qMean, refR);
-    double refT[3]{
-        prevMean[0] - (refR[0] * curMean[0] + refR[1] * curMean[1] + refR[2] * curMean[2]),
-        prevMean[1] - (refR[3] * curMean[0] + refR[4] * curMean[1] + refR[5] * curMean[2]),
-        prevMean[2] - (refR[6] * curMean[0] + refR[7] * curMean[1] + refR[8] * curMean[2])
+    auto computeTrans = [&](const double (&R)[9], double (&T)[3]) {
+        T[0] = prevMean[0] - (R[0] * curMean[0] + R[1] * curMean[1] + R[2] * curMean[2]);
+        T[1] = prevMean[1] - (R[3] * curMean[0] + R[4] * curMean[1] + R[5] * curMean[2]);
+        T[2] = prevMean[2] - (R[6] * curMean[0] + R[7] * curMean[1] + R[8] * curMean[2]);
+    };
+    double refT[3]{};
+    computeTrans(refR, refT);
+
+    auto computeRmsAndDist = [&](const double (&R)[9], const double (&T)[3],
+                                 double& outMeanDist, double& outMaxDist) -> double {
+        double sumErrSq = 0.0;
+        double mDist = 0.0;
+        double xDist = 0.0;
+        for (size_t idx : inliers) {
+            const MatchedPair& mp = pairs[idx];
+            const InstancePose& cur = curPoses[mp.curIdx];
+            const InstancePose& prev = prevPoses[mp.prevIdx];
+            const double px = R[0] * cur.pos[0] + R[1] * cur.pos[1] + R[2] * cur.pos[2] + T[0];
+            const double py = R[3] * cur.pos[0] + R[4] * cur.pos[1] + R[5] * cur.pos[2] + T[1];
+            const double pz = R[6] * cur.pos[0] + R[7] * cur.pos[1] + R[8] * cur.pos[2] + T[2];
+            const double ex = px - prev.pos[0];
+            const double ey = py - prev.pos[1];
+            const double ez = pz - prev.pos[2];
+            sumErrSq += ex * ex + ey * ey + ez * ez;
+            mDist += mp.distToCam;
+            if (mp.distToCam > xDist) xDist = mp.distToCam;
+        }
+        outMeanDist = mDist * invN;
+        outMaxDist = xDist;
+        return std::sqrt(sumErrSq * invN);
     };
 
-    // Verify refined RMS residual across all inliers.
-    double sumErrSq = 0.0;
     double meanDist = 0.0;
     double maxDist = 0.0;
-    for (size_t idx : inliers) {
-        const MatchedPair& mp = pairs[idx];
-        const InstancePose& cur = curPoses[mp.curIdx];
-        const InstancePose& prev = prevPoses[mp.prevIdx];
-        const double px = refR[0] * cur.pos[0] + refR[1] * cur.pos[1] + refR[2] * cur.pos[2] + refT[0];
-        const double py = refR[3] * cur.pos[0] + refR[4] * cur.pos[1] + refR[5] * cur.pos[2] + refT[1];
-        const double pz = refR[6] * cur.pos[0] + refR[7] * cur.pos[1] + refR[8] * cur.pos[2] + refT[2];
-        const double ex = px - prev.pos[0];
-        const double ey = py - prev.pos[1];
-        const double ez = pz - prev.pos[2];
-        sumErrSq += ex * ex + ey * ey + ez * ez;
-        meanDist += mp.distToCam;
-        if (mp.distToCam > maxDist) maxDist = mp.distToCam;
+    double rmsErr = computeRmsAndDist(refR, refT, meanDist, maxDist);
+
+    // Refine rotation from float32 3D inlier positions (eliminates coherent unorm16
+    // quaternion quantization steps on large structures like Fleet Carriers).
+    bool usedKabsch = false;
+    double kabschR[9]{};
+    if (refineRigidRotationKabsch(prevPoses, curPoses, pairs, inliers, curMean, prevMean, kabschR)) {
+        double kabschT[3]{};
+        computeTrans(kabschR, kabschT);
+        double kMeanDist = 0.0;
+        double kMaxDist = 0.0;
+        const double kabschRms = computeRmsAndDist(kabschR, kabschT, kMeanDist, kMaxDist);
+        if (std::isfinite(kabschRms) && kabschRms <= rmsErr + 1e-6) {
+            for (int i = 0; i < 9; ++i) refR[i] = kabschR[i];
+            for (int i = 0; i < 3; ++i) refT[i] = kabschT[i];
+            rmsErr = kabschRms;
+            usedKabsch = true;
+        }
     }
-    const double rmsErr = std::sqrt(sumErrSq * invN);
-    meanDist *= invN;
+
     if (rmsErr > (std::max)(0.35, 0.003 * meanDist)) {
+        return sol;
+    }
+
+    // Recompute rotation angle from the refined refR and re-verify thresholds.
+    // This rejects false triggers where only quantized unorm16 quaternions crossed the
+    // threshold while float32 positions remained stationary.
+    const double traceRef = refR[0] + refR[4] + refR[8];
+    const double refinedRotDeg =
+        std::acos(std::clamp((traceRef - 1.0) * 0.5, -1.0, 1.0)) * 57.29577951308232;
+    if (!std::isfinite(refinedRotDeg) ||
+        refinedRotDeg < kMinStationRotDegPerFrame ||
+        refinedRotDeg > kMaxStationRotDegPerFrame) {
         return sol;
     }
 
@@ -616,26 +936,39 @@ inline StationMotionSolution solveRotatingStation(
         return sol;
     }
 
+    const double viewTrace = static_cast<double>(record.relRow0[0]) +
+                             static_cast<double>(record.relRow1[1]) +
+                             static_cast<double>(record.relRow2[2]);
+    const double viewRotDeg = std::acos(std::clamp((viewTrace - 1.0) * 0.5, -1.0, 1.0)) * 57.29577951308232;
+    const double viewTransM = std::sqrt(
+        static_cast<double>(record.relRow0[3]) * record.relRow0[3] +
+        static_cast<double>(record.relRow1[3]) * record.relRow1[3] +
+        static_cast<double>(record.relRow2[3]) * record.relRow2[3]);
+
     // Reject near-camera rigid clusters that co-rotate with the player's own camera
     // (e.g. exterior hull/attachments on a large player ship during pitch/roll/yaw).
-    if (maxDist < 220.0) {
-        const double viewTrace = static_cast<double>(record.relRow0[0]) +
-                                 static_cast<double>(record.relRow1[1]) +
-                                 static_cast<double>(record.relRow2[2]);
-        const double viewRotDeg = std::acos(std::clamp((viewTrace - 1.0) * 0.5, -1.0, 1.0)) * 57.29577951308232;
-        const double viewTransM = std::sqrt(
-            static_cast<double>(record.relRow0[3]) * record.relRow0[3] +
-            static_cast<double>(record.relRow1[3]) * record.relRow1[3] +
-            static_cast<double>(record.relRow2[3]) * record.relRow2[3]);
-        if (viewRotDeg < 0.02 && viewTransM < 0.25) {
-            return sol;
-        }
+    if (maxDist < 220.0 && viewRotDeg < 0.02 && viewTransM < 0.25) {
+        return sol;
+    }
+
+    // Suppress subpixel/no-op overrides regardless of cluster distance: if StationMotion
+    // differs from static-world camera reprojection by < 0.15 px across the AABB, keep worldMv.
+    uint32_t sampledCount = 0u;
+    const double maxPxDelta = computeMaxStationWorldPxDelta(
+        record, bMin, bMax, curMean, camNow, camPrev, width, height, &sampledCount);
+    if (sampledCount > 0u && maxPxDelta < 0.15) {
+        return sol;
+    }
+    if (viewRotDeg < 0.01 && viewTransM < 0.05 && maxPxDelta < 0.15) {
+        return sol;
     }
 
     sol.valid = true;
+    sol.usedKabsch = usedKabsch;
     sol.inlierCount = static_cast<uint32_t>(inliers.size());
-    sol.rotationDeg = quatAngleDeg(qMean);
+    sol.rotationDeg = refinedRotDeg;
     sol.rmsErrorM = rmsErr;
+    sol.maxPxDelta = maxPxDelta;
     for (int i = 0; i < 9; ++i) sol.deltaR[i] = refR[i];
     for (int i = 0; i < 3; ++i) {
         sol.deltaT[i] = refT[i];
@@ -712,7 +1045,8 @@ private:
     std::array<BounceLease, kMaxLeases> leases_{};
     uint64_t nextToken_ = 1;
 
-    ID3D11Resource* activePoolRes_ = nullptr;
+    ID3D11Resource* prevPoolRes_ = nullptr;
+    ID3D11Resource* curPoolRes_ = nullptr;
     uint64_t curSnapshotFrame_ = ~0ull;
     std::vector<InstancePose> curPoses_;
     std::vector<InstancePose> prevPoses_;
@@ -727,6 +1061,7 @@ private:
     uint32_t consecutiveValidFrames_ = 0;
     uint32_t lastInlierCount_ = 0;
     double lastRotationDeg_ = 0.0;
+    uint64_t diagFrameCounter_ = 0;
 };
 #endif
 
