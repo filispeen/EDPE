@@ -12322,16 +12322,24 @@ void finalizeHudMaskForFrame(ID3D11DeviceContext* context, unsigned long long cu
     if (!context || !s_hud_mask_rtv || s_hud_mask_finalized_frame == cur_rendered) return;
     s_hud_mask_finalized_frame = cur_rendered;
 
-    if (!s_hud_mask_cleared_for_frame || s_hud_draws_replayed_frame == 0) {
+    const auto actions = edpe::decideHudFinalizeActions(
+        s_hud_mask_cleared_for_frame,
+        s_hud_draws_replayed_frame,
+        s_camera_frame == cur_rendered);
+
+    if (actions.clearHudState) {
         if (s_hud_mask_active_pass) {
             edpe::UiLayer::instance().beginFrame(context);
         }
         s_hud_draws_replayed_frame = 0;
         hud_first_match_seen = false;
         s_clean_camera_substitutions.store(0, std::memory_order_relaxed);
+    }
+    if (actions.clearJitterTracking) {
         s_jittered_cb1_buffer.store(nullptr, std::memory_order_relaxed);
         resetAllCb0JitterState();
-    } else {
+    }
+    if (actions.recordValidHudMask) {
         if (s_hud_debug_view.load(std::memory_order_relaxed) &&
             s_hud_mask_prev_texture && s_hud_mask_texture) {
             context->CopyResource(s_hud_mask_prev_texture.Get(), s_hud_mask_texture.Get());

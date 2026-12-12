@@ -701,5 +701,35 @@ int main() {
         if (hold.consecutiveHoldFrames != 0) return 144;
     }
 
+    // 39. decideHudFinalizeActions (Issue #59): decouple HUD-mask cleanup from
+    // CB0/CB1 jitter-state reset so 0-draw frames before main camera commit keep
+    // CB0 jitter tracking intact while never recording a 0-draw HUD mask as valid.
+    {
+        // Case 1: HUD mask not cleared -> clear both HUD state and jitter tracking; never record valid.
+        const auto a1 = edpe::decideHudFinalizeActions(false, 0, false);
+        if (!a1.clearHudState || !a1.clearJitterTracking || a1.recordValidHudMask) return 145;
+        const auto a1b = edpe::decideHudFinalizeActions(false, 5, false);
+        if (!a1b.clearHudState || !a1b.clearJitterTracking || a1b.recordValidHudMask) return 146;
+        const auto a1c = edpe::decideHudFinalizeActions(false, 0, true);
+        if (!a1c.clearHudState || !a1c.clearJitterTracking || a1c.recordValidHudMask) return 151;
+        const auto a1d = edpe::decideHudFinalizeActions(false, 5, true);
+        if (!a1d.clearHudState || !a1d.clearJitterTracking || a1d.recordValidHudMask) return 152;
+
+        // Case 2: Key Issue #59 case — HUD mask cleared, 0 draws, main camera not committed this frame.
+        // Must clear HUD state, MUST NOT clear CB0/CB1 jitter tracking, MUST NOT record valid HUD mask.
+        const auto a2 = edpe::decideHudFinalizeActions(true, 0, false);
+        if (!a2.clearHudState || a2.clearJitterTracking || a2.recordValidHudMask) return 147;
+
+        // Case 3: HUD mask cleared, 0 draws, main camera committed this frame -> clear both, never record valid.
+        const auto a3 = edpe::decideHudFinalizeActions(true, 0, true);
+        if (!a3.clearHudState || !a3.clearJitterTracking || a3.recordValidHudMask) return 148;
+
+        // Case 4: HUD mask cleared, draws > 0 -> record valid HUD mask regardless of mainCameraCommitted.
+        const auto a4a = edpe::decideHudFinalizeActions(true, 12, false);
+        if (a4a.clearHudState || a4a.clearJitterTracking || !a4a.recordValidHudMask) return 149;
+        const auto a4b = edpe::decideHudFinalizeActions(true, 12, true);
+        if (a4b.clearHudState || a4b.clearJitterTracking || !a4b.recordValidHudMask) return 150;
+    }
+
     return 0;
 }

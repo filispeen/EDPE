@@ -688,4 +688,27 @@ inline bool isSmoothWorldFovTransitionCandidate(
     return std::min(rawDist, predDist) <= maxPosDist;
 }
 
+// Decides independent HUD-mask and CB0/CB1 jitter-tracking actions for
+// finalizeHudMaskForFrame(). Separating these prevents premature CB0/CB1
+// jitter-state resets when no HUD draws were replayed before the main camera
+// has been committed for the frame (Issue #59), while never marking a 0-draw
+// frame as a valid HUD mask.
+struct HudFinalizeActions {
+    bool clearHudState = false;
+    bool clearJitterTracking = false;
+    bool recordValidHudMask = false;
+};
+
+inline constexpr HudFinalizeActions decideHudFinalizeActions(
+    bool hudMaskCleared,
+    unsigned hudDrawsReplayed,
+    bool mainCameraCommittedThisFrame) noexcept
+{
+    if (!hudMaskCleared || hudDrawsReplayed == 0) {
+        const bool clearJitter = !hudMaskCleared || mainCameraCommittedThisFrame;
+        return {true, clearJitter, false};
+    }
+    return {false, false, true};
+}
+
 } // namespace edpe
