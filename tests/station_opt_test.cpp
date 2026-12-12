@@ -1,3 +1,4 @@
+#include "station_opt.h"
 #include "station_opt_core.h"
 #include "station_opt_gather.h"
 #include "station_opt_lockfree.h"
@@ -460,27 +461,14 @@ void testNodeCacheSeqlockStress() {
     std::memcpy(&headB1, nameB + 8, 8);
 
     std::atomic<bool> stop{false};
+    std::atomic<int> readyReaders{0};
     std::atomic<int> tornReads{0};
     std::atomic<uint64_t> validReads{0};
-
-    auto writerFn = [&](bool isA) {
-        NodeCacheEntry e{};
-        std::strcpy(e.name, isA ? nameA : nameB);
-        e.nodeClass = isA ? NodeClass::kPad : NodeClass::kShell;
-        e.textPtr = tPtr;
-        e.textHead0 = isA ? headA0 : headB0;
-        e.textHead1 = isA ? headA1 : headB1;
-        for (int i = 0; i < 8000; ++i) {
-            cache.upsert(node, e);
-        }
-    };
-
-    std::thread w1(writerFn, true);
-    std::thread w2(writerFn, false);
 
     std::vector<std::thread> readers;
     for (int r = 0; r < 4; ++r) {
         readers.emplace_back([&]() {
+            readyReaders.fetch_add(1, std::memory_order_release);
             NodeCacheEntry out{};
             while (!stop.load(std::memory_order_acquire)) {
                 if (cache.lookup(node, tPtr, headA0, headA1, out)) {
@@ -500,6 +488,23 @@ void testNodeCacheSeqlockStress() {
             }
         });
     }
+
+    while (readyReaders.load(std::memory_order_acquire) < 4) {
+        std::this_thread::yield();
+    }
+    auto writerFn = [&](bool isA) {
+        NodeCacheEntry e{};
+        std::strcpy(e.name, isA ? nameA : nameB);
+        e.nodeClass = isA ? NodeClass::kPad : NodeClass::kShell;
+        e.textPtr = tPtr;
+        e.textHead0 = isA ? headA0 : headB0;
+        e.textHead1 = isA ? headA1 : headB1;
+        for (int i = 0; i < 8000; ++i) {
+            cache.upsert(node, e);
+        }
+    };
+    std::thread w1(writerFn, true);
+    std::thread w2(writerFn, false);
 
     w1.join();
     w2.join();
@@ -709,6 +714,144 @@ void testStatusJsonParserAndInstallGates() {
     CHECK(verifyPadInstall(badPad.data(), badPad.size()) == HookInstallVerdict::kPrologueMismatch);
 }
 
+
+void testCoordinatorFullLifecycle() {
+    Coordinator coord;
+    coord.setEnabled(true);
+    coord.setSunShadowsEnabled(true);
+
+    const uintptr_t kPadObj = 0x10001000ull;
+    const uintptr_t kPadNode = 0x20001000ull;
+    const uintptr_t kShellNode = 0x20002000ull;
+    const uintptr_t kLiftNode = 0x20003000ull;
+    const uintptr_t kFarRig = 0x30001000ull;
+
+    PadCandidate pad{kPadNode, {0.0f, 0.0f, 0.0f}, PadSize::kLarge, 'A', true};
+    ShellCandidate shell{};
+    shell.addr = kShellNode;
+    shell.xform = {{0.0f, 0.0f, 0.0f}, {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, true};
+    shell.rawHalfExtents = {40.0f, 25.0f, 60.0f};
+    shell.size = PadSize::kLarge;
+    shell.valid = true;
+
+    MechanismSample lift{kLiftNode, {0.0f, -2.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, true};
+
+    uint64_t t = 10000;
+    auto pushPadReaders = [&](int r0, int r1) {
+        PadOwnerFields f{};
+        coord.padTable().recordReader(kPadObj, 0, r0, t, f);
+        coord.padTable().recordReader(kPadObj, 1, r1, t, f);
+    };
+
+    auto makeFrame = [&](bool docked, bool aboard, bool originShift, const MechanismSample& m) {
+        SyntheticFrameInput in{};
+        in.nowMs = t;
+        in.docked = docked;
+        in.aboard = aboard;
+        in.statusKnown = true;
+        in.hasCamera = true;
+        in.cameraPos = {0.0f, 2.0f, 0.0f};
+        in.originShifted = originShift;
+        in.pads = &pad;
+        in.padCount = 1;
+        in.shells = &shell;
+        in.shellCount = 1;
+        in.mechanisms = &m;
+        in.mechanismCount = 1;
+        in.totalRecords = 150;
+        return in;
+    };
+
+    // 1. Dock on surface (r0=0, r1=0): not sealed, sun stays ON
+    for (int i = 0; i < 5; ++i) {
+        t += 16;
+        pushPadReaders(0, 0);
+        coord.stepFrame(makeFrame(true, true, false, lift));
+    }
+    CHECK(!coord.sealState().sealed);
+    CHECK(!coord.shouldSkipSunDraw());
+    CHECK(!coord.shouldSkipSunShadowCascade());
+
+    // Register a far exterior rig
+    coord.recordRigObservation(kFarRig, 0x999, {{500.0f, 0.0f, 0.0f}, 10.0f}, "ExteriorTower");
+
+    // 2. Descent into hangar (r0=1, r1=1): sun turns OFF, 10 frames engage seal
+    const uint32_t epochBeforeSeal = coord.rigTable().currentEpoch();
+    for (uint32_t i = 0; i < SealState::kCamEnterFrames; ++i) {
+        t += 16;
+        pushPadReaders(1, 1);
+        coord.stepFrame(makeFrame(true, true, false, lift));
+    }
+    CHECK(coord.sealState().sealed);
+    CHECK(coord.shouldSkipSunDraw());
+    CHECK(coord.shouldSkipSunShadowCascade());
+    CHECK(coord.rigTable().currentEpoch() > epochBeforeSeal);
+    using RigRes = RigPubTable<4096, 32>::LookupResult;
+    CHECK(coord.rigTable().queryAndStep(kFarRig) == RigRes::kVeto);
+
+    // 3. 60 stationary passes arm mechanism release
+    for (uint32_t i = 0; i < MechanismLatch::kArmAfterStationaryPasses; ++i) {
+        t += 16;
+        pushPadReaders(1, 1);
+        coord.stepFrame(makeFrame(true, true, false, lift));
+    }
+    CHECK(coord.mechanismLatch().armed);
+    CHECK(coord.sealState().sealed);
+
+    // 4. Disembark: origin shift + on-foot -> immediate release + shiftHold + epoch bump
+    const uint32_t epochBeforeShift = coord.rigTable().currentEpoch();
+    t += 16;
+    pushPadReaders(1, 1);
+    coord.stepFrame(makeFrame(true, true, true, lift)); // origin shift fires first while aboard
+    CHECK(!coord.sealState().sealed);
+    CHECK(coord.sealState().lastReleaseReason == ReleaseReason::kOriginShift);
+    CHECK(coord.sealState().shiftHold);
+    CHECK(coord.rigTable().currentEpoch() > epochBeforeShift);
+    CHECK(!coord.shouldSkipSunShadowCascade());
+
+    // On-foot while in concourse/hangar
+    for (int i = 0; i < 15; ++i) {
+        t += 100;
+        pushPadReaders(1, 1);
+        coord.stepFrame(makeFrame(true, false, false, lift));
+        CHECK(!coord.sealState().sealed);
+    }
+
+    // 5. Boarding back into ship: shiftHold still active until 2500 ms elapsed, then re-seals
+    t += 2000;
+    const uint32_t epochBeforeReseal = coord.rigTable().currentEpoch();
+    for (uint32_t i = 0; i < SealState::kCamEnterFrames; ++i) {
+        t += 16;
+        pushPadReaders(1, 1);
+        coord.stepFrame(makeFrame(true, true, false, lift));
+    }
+    CHECK(coord.sealState().sealed);
+    CHECK(coord.rigTable().currentEpoch() > epochBeforeReseal);
+
+    // 6. Arm mechanism release again, then launch (Lift moves +3 m -> kMechanismMoved)
+    for (uint32_t i = 0; i < MechanismLatch::kArmAfterStationaryPasses; ++i) {
+        t += 16;
+        pushPadReaders(1, 1);
+        coord.stepFrame(makeFrame(true, true, false, lift));
+    }
+    CHECK(coord.mechanismLatch().armed);
+
+    MechanismSample movedLift = lift;
+    movedLift.worldPos.y += 3.0f;
+    t += 16;
+    pushPadReaders(1, 1);
+    coord.stepFrame(makeFrame(true, true, false, movedLift));
+    CHECK(!coord.sealState().sealed);
+    CHECK(coord.sealState().lastReleaseReason == ReleaseReason::kMechanismMoved);
+
+    // 7. Undock -> sun returns ON, state resets cleanly
+    t += 16;
+    coord.stepFrame(makeFrame(false, true, false, movedLift));
+    CHECK(!coord.sealState().sealed);
+    CHECK(!coord.shouldSkipSunDraw());
+    CHECK(!coord.shouldSkipSunShadowCascade());
+}
+
 } // namespace
 
 int main() {
@@ -722,6 +865,7 @@ int main() {
     testSnapshotRingAndPassGatherStress();
     testPassGateSeenWindowCamHold();
     testStatusJsonParserAndInstallGates();
+    testCoordinatorFullLifecycle();
 
     std::printf("station_opt_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
