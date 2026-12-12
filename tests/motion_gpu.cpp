@@ -1895,6 +1895,170 @@ int testPrevDepthBReprojection(ID3D11Device* device, ID3D11DeviceContext* contex
     return 0;
 }
 
+int testPureZTranslationCenterAndQuarter(ID3D11Device* device, ID3D11DeviceContext* context, edpe::MotionPass& pass) {
+    constexpr UINT W = 64;
+    constexpr UINT H = 32;
+    constexpr float kDepthB = 0.025f;
+    constexpr float kWorldZ = 4.5f;
+    constexpr float kCurDepth = kDepthB / kWorldZ;
+
+    D3D11_TEXTURE2D_DESC dDesc{};
+    dDesc.Width = W;
+    dDesc.Height = H;
+    dDesc.MipLevels = dDesc.ArraySize = 1;
+    dDesc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+    dDesc.SampleDesc.Count = 1;
+    dDesc.Usage = D3D11_USAGE_DEFAULT;
+    dDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MipLevels = 1;
+
+    const auto packD = [](float d) {
+        return static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(d)) |
+               (static_cast<std::uint64_t>(0x04u) << 32);
+    };
+
+    std::vector<std::uint64_t> curDepth(W * H, packD(kCurDepth));
+    D3D11_SUBRESOURCE_DATA curInit{curDepth.data(), W * sizeof(std::uint64_t), 0};
+    ComPtr<ID3D11Texture2D> curTex;
+    ComPtr<ID3D11ShaderResourceView> curSrv;
+    if (FAILED(device->CreateTexture2D(&dDesc, &curInit, &curTex)) ||
+        FAILED(device->CreateShaderResourceView(curTex.Get(), &srvDesc, &curSrv))) {
+        return 490;
+    }
+
+    // Dummy all-zero WeaponMotion texture so MotionPass routes through cs_full
+    // (EDPE_MOTION_HAS_WEAPON=1, EDPE_MOTION_HAS_CELESTIAL=1).
+    D3D11_TEXTURE2D_DESC wmDesc{};
+    wmDesc.Width = W;
+    wmDesc.Height = H;
+    wmDesc.MipLevels = wmDesc.ArraySize = 1;
+    wmDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    wmDesc.SampleDesc.Count = 1;
+    wmDesc.Usage = D3D11_USAGE_DEFAULT;
+    wmDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::vector<std::uint16_t> wmZeros(W * H * 4u, 0u);
+    D3D11_SUBRESOURCE_DATA wmInit{wmZeros.data(), W * 4u * sizeof(std::uint16_t), 0};
+    ComPtr<ID3D11Texture2D> wmTex;
+    ComPtr<ID3D11ShaderResourceView> wmSrv;
+    if (FAILED(device->CreateTexture2D(&wmDesc, &wmInit, &wmTex)) ||
+        FAILED(device->CreateShaderResourceView(wmTex.Get(), nullptr, &wmSrv))) {
+        return 491;
+    }
+
+    D3D11_TEXTURE2D_DESC mvRbDesc{};
+    mvRbDesc.Width = W;
+    mvRbDesc.Height = H;
+    mvRbDesc.MipLevels = mvRbDesc.ArraySize = 1;
+    mvRbDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
+    mvRbDesc.SampleDesc.Count = 1;
+    mvRbDesc.Usage = D3D11_USAGE_STAGING;
+    mvRbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> mvRb;
+    if (FAILED(device->CreateTexture2D(&mvRbDesc, nullptr, &mvRb))) return 492;
+
+    D3D11_TEXTURE2D_DESC clsRbDesc = mvRbDesc;
+    clsRbDesc.Format = DXGI_FORMAT_R8_UINT;
+    ComPtr<ID3D11Texture2D> clsRb;
+    if (FAILED(device->CreateTexture2D(&clsRbDesc, nullptr, &clsRb))) return 493;
+
+    D3D11_TEXTURE2D_DESC reactRbDesc = mvRbDesc;
+    reactRbDesc.Format = DXGI_FORMAT_R8_UNORM;
+    ComPtr<ID3D11Texture2D> reactRb;
+    if (FAILED(device->CreateTexture2D(&reactRbDesc, nullptr, &reactRb))) return 494;
+
+    const float relZSteps[2] = {-0.03f, +0.05f};
+    const UINT cx = W / 2u;
+    const UINT cy = H / 2u;
+    const UINT qx = W / 4u;
+    const UINT qy = H / 4u;
+
+    for (int stepIdx = 0; stepIdx < 2; ++stepIdx) {
+        const float relDz = relZSteps[stepIdx];
+        const float priorZ = kWorldZ + relDz;
+        const float prevDepthVal = kDepthB / priorZ;
+        std::vector<std::uint64_t> prevDepth(W * H, packD(prevDepthVal));
+        D3D11_SUBRESOURCE_DATA prevInit{prevDepth.data(), W * sizeof(std::uint64_t), 0};
+        ComPtr<ID3D11Texture2D> prevTex;
+        ComPtr<ID3D11ShaderResourceView> prevSrv;
+        if (FAILED(device->CreateTexture2D(&dDesc, &prevInit, &prevTex)) ||
+            FAILED(device->CreateShaderResourceView(prevTex.Get(), &srvDesc, &prevSrv))) {
+            return 495 + stepIdx * 8;
+        }
+
+        const edpe::CameraProjection camPrev{{1,0,0,0, 0,1,0,0, 0,0,1,0}, 1.0f, 1.0f, kDepthB};
+        edpe::CameraProjection camNow = camPrev;
+        camNow.worldFromView[11] = relDz; // rel2.w = now.t_z - prev.t_z
+
+        if (!pass.render(curSrv.Get(), camNow, camPrev, W, H,
+                0.0f, 0.0f, 0.0f, 0.0f, false, prevSrv.Get(),
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, wmSrv.Get(), nullptr, nullptr, 0u,
+                /*clampCockpit=*/true, /*enableReactiveOutput=*/true) ||
+            !pass.outputTexture() || !pass.pixelClassTexture() || !pass.reactiveMaskTexture()) {
+            return 496 + stepIdx * 8;
+        }
+
+        context->CopyResource(mvRb.Get(), pass.outputTexture());
+        context->CopyResource(clsRb.Get(), pass.pixelClassTexture());
+        context->CopyResource(reactRb.Get(), pass.reactiveMaskTexture());
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(mvRb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 497 + stepIdx * 8;
+        struct MvSample { float x; float y; };
+        auto sampleMv = [&](UINT x, UINT y) -> MvSample {
+            const auto* row = reinterpret_cast<const std::uint16_t*>(
+                static_cast<const std::uint8_t*>(mapped.pData) + y * mapped.RowPitch);
+            return {
+                DirectX::PackedVector::XMConvertHalfToFloat(row[x * 2u + 0u]),
+                DirectX::PackedVector::XMConvertHalfToFloat(row[x * 2u + 1u])
+            };
+        };
+        const MvSample mvC = sampleMv(cx, cy);
+        const MvSample mvQ = sampleMv(qx, qy);
+        context->Unmap(mvRb.Get(), 0);
+
+        if (FAILED(context->Map(clsRb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 498 + stepIdx * 8;
+        const std::uint8_t clsC = (static_cast<const std::uint8_t*>(mapped.pData) + cy * mapped.RowPitch)[cx];
+        const std::uint8_t clsQ = (static_cast<const std::uint8_t*>(mapped.pData) + qy * mapped.RowPitch)[qx];
+        context->Unmap(clsRb.Get(), 0);
+
+        if (FAILED(context->Map(reactRb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 499 + stepIdx * 8;
+        const float reactC = static_cast<float>(
+            (static_cast<const std::uint8_t*>(mapped.pData) + cy * mapped.RowPitch)[cx]) / 255.0f;
+        const float reactQ = static_cast<float>(
+            (static_cast<const std::uint8_t*>(mapped.pData) + qy * mapped.RowPitch)[qx]) / 255.0f;
+        context->Unmap(reactRb.Get(), 0);
+
+        // Center pixel c=(W/2, H/2): pure Z translation must produce near-zero MV (catches rawPixel==(0,0) clobber).
+        if (!(std::fabs(mvC.x) < 0.05f) || !(std::fabs(mvC.y) < 0.05f) ||
+            clsC != static_cast<std::uint8_t>(edpe::MotionPixelClass::World) ||
+            !(reactC < 0.01f)) {
+            return 500 + stepIdx * 8;
+        }
+
+        // Quarter-screen pixel q=(W/4, H/4): must match analytical priorPixel - rawPixel (catches 2x MV bug).
+        const double rawQx = static_cast<double>(qx) + 0.5;
+        const double rawQy = static_cast<double>(qy) + 0.5;
+        const double ndcQx = 2.0 * rawQx / static_cast<double>(W) - 1.0;
+        const double ndcQy = 1.0 - 2.0 * rawQy / static_cast<double>(H);
+        const double priorQx = (ndcQx * static_cast<double>(kWorldZ) / static_cast<double>(priorZ) + 1.0) * (0.5 * static_cast<double>(W));
+        const double priorQy = (1.0 - ndcQy * static_cast<double>(kWorldZ) / static_cast<double>(priorZ)) * (0.5 * static_cast<double>(H));
+        const float expQx = static_cast<float>(priorQx - rawQx);
+        const float expQy = static_cast<float>(priorQy - rawQy);
+        if (!(std::fabs(mvQ.x - expQx) < 0.05f) || !(std::fabs(mvQ.y - expQy) < 0.05f) ||
+            clsQ != static_cast<std::uint8_t>(edpe::MotionPixelClass::World) ||
+            !(reactQ < 0.01f)) {
+            return 501 + stepIdx * 8;
+        }
+    }
+
+    return 0;
+}
+
 int testFgDilateMvec(ID3D11Device* device, ID3D11DeviceContext* context) {
     constexpr UINT W = 8, H = 8;
     auto half = [](float v) -> std::uint16_t {
@@ -3486,6 +3650,9 @@ int main() {
         return rc;
     }
     if (const int rc = testPrevDepthBReprojection(device.Get(), context.Get(), pass); rc != 0) {
+        return rc;
+    }
+    if (const int rc = testPureZTranslationCenterAndQuarter(device.Get(), context.Get(), pass); rc != 0) {
         return rc;
     }
 

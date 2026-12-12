@@ -957,7 +957,7 @@ MotionResult reproject(float2 pixelCenter, int2 pixCoord,
 #endif
 
 )" R"(
-MotionResult reprojectRel(float2 pixelCenter, int2 pixCoord,
+MotionResult reprojectRel(int2 pixCoord,
     float4 rel0, float4 rel1, float4 rel2,
     float celestialDepthThresh, uint celestialCount,
     float4 invProj, float4 prevProjHalf, float depthB, bool clampCockpit) {
@@ -1073,6 +1073,7 @@ MotionResult reprojectRel(float2 pixelCenter, int2 pixCoord,
         }
     }
 
+    float2 pixelCenter = float2(pixCoord) + 0.5;
     float2 rawPixel = pixelCenter - jitterInfo.xy;
     float2 ndc = rawPixel * invProj.xy + float2(-1.0, 1.0);
 
@@ -1181,10 +1182,9 @@ void writeOutputs(int2 pixCoord, MotionResult res) {
 void cs(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= uint(info.y) || tid.y >= uint(info.z)) return;
     int2 pixCoord = int2(tid.xy);
-    float2 pixelCenter = float2(tid.xy) + 0.5;
     uint celestialCount = uint(prev0.z + 0.1);
     bool clampCockpit = (int(info.w + 0.1) & 64) != 0;
-    MotionResult res = reprojectRel(pixelCenter, pixCoord,
+    MotionResult res = reprojectRel(pixCoord,
         now0, now1, now2, prev0.y, celestialCount, prev1, prev2, info.x, clampCockpit);
     writeOutputs(pixCoord, res);
 }
