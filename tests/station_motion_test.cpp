@@ -618,6 +618,242 @@ int main() {
         }
     }
 
+    // 11. Near-plane / far off-screen AABB corner must NOT trigger projective singularity
+    //     in computeMaxStationWorldPxDelta: a rotating deck with a corner near vz ~ 1.2m
+    //     off-screen must yield a bounded visible maxPxDelta (< 5 px, never > 1000 px),
+    //     and a subpixel co-moving deck with an off-screen near corner stays rejected.
+    {
+        constexpr uint32_t kW = 3440, kH = 1440;
+        const double pivot[3] = {0.0, 0.0, 400.0};
+        const Quat4 qDrift = axisAngleQuat(0.0, 0.0, 1.0, 0.025);
+        double rDrift[9]{};
+        quatToMat3(qDrift, rDrift);
+
+        CameraProjection camPrev = makeIdentityCamera(0.0, 0.0, 0.0);
+        CameraProjection camNow = camPrev;
+        for (unsigned r = 0; r < 3; ++r) {
+            for (unsigned c = 0; c < 3; ++c) {
+                camNow.worldFromView[r * 4 + c] = static_cast<float>(rDrift[r * 3 + c]);
+            }
+        }
+        const double camOffPrev[3] = {0.0, 0.0, -400.0};
+        double camOffCur[3]{};
+        rotateVec(rDrift, camOffPrev, camOffCur);
+        camNow.worldFromView[3] = static_cast<float>(pivot[0] + camOffCur[0]);
+        camNow.worldFromView[7] = static_cast<float>(pivot[1] + camOffCur[1]);
+        camNow.worldFromView[11] = static_cast<float>(pivot[2] + camOffCur[2]);
+
+        std::vector<InstancePose> prevPoses, curPoses;
+        for (uint32_t i = 0; i < 32u; ++i) {
+            // Span X in [-500, +500], Z in [1.2, 600] so an AABB corner sits off-screen at vz=1.2m.
+            const double x = -500.0 + static_cast<double>(i % 8u) * (1000.0 / 7.0);
+            const double y = -40.0 + static_cast<double>((i / 8u) % 2u) * 80.0;
+            const double z = (i == 0u) ? 1.2 : (60.0 + static_cast<double>(i / 16u) * 540.0);
+            const double localP[3] = {x - pivot[0], y - pivot[1], z - pivot[2]};
+            double rotLocal[3]{};
+            rotateVec(rDrift, localP, rotLocal);
+
+            const Quat4 baseQ = axisAngleQuat(1.0, 0.0, 0.0, static_cast<double>(i) * 7.0);
+            const Quat4 curQ = canonicalizeQuat(quatMul(qDrift, baseQ));
+            uint32_t loP = 0, hiP = 0, loC = 0, hiC = 0;
+            packQuat(baseQ, loP, hiP);
+            packQuat(curQ, loC, hiC);
+
+            InstancePose pPrev{};
+            pPrev.slot = 2000u + i;
+            pPrev.signature = 0xB00000ull + i;
+            pPrev.scale = 1.0f;
+            pPrev.pos[0] = static_cast<float>(pivot[0] + localP[0]);
+            pPrev.pos[1] = static_cast<float>(pivot[1] + localP[1]);
+            pPrev.pos[2] = static_cast<float>(pivot[2] + localP[2]);
+            pPrev.q = unpackInstanceQuat(loP, hiP);
+
+            InstancePose pCur = pPrev;
+            pCur.pos[0] = static_cast<float>(pivot[0] + rotLocal[0]);
+            pCur.pos[1] = static_cast<float>(pivot[1] + rotLocal[1]);
+            pCur.pos[2] = static_cast<float>(pivot[2] + rotLocal[2]);
+            pCur.q = unpackInstanceQuat(loC, hiC);
+
+            prevPoses.push_back(pPrev);
+            curPoses.push_back(pCur);
+        }
+
+        const StationMotionSolution sol = solveRotatingStation(prevPoses, curPoses, camNow, camPrev, kW, kH);
+        if (sol.valid && sol.maxPxDelta > 5.0) {
+            std::printf("FAIL: near-plane off-screen corner exploded maxPxDelta=%.3f\n",
+                sol.maxPxDelta);
+            return 22;
+        }
+        // Also verify direct computeMaxStationWorldPxDelta rejects the off-screen vz=1.2m corner:
+        CelestialRecord rec{};
+        rec.relRow0[0] = 1.0f; rec.relRow1[1] = 1.0f; rec.relRow2[2] = 1.0f;
+        rec.relRow0[3] = 0.05f; // tiny 5cm shift
+        const float bMinTest[3] = {-500.0f, -40.0f, 1.2f};
+        const float bMaxTest[3] = { 500.0f,  40.0f, 600.0f};
+        const double meanTest[3] = {0.0, 0.0, 300.0};
+        uint32_t sampledTest = 0u;
+        const double deltaTest = computeMaxStationWorldPxDelta(
+            rec, bMinTest, bMaxTest, meanTest, camPrev, camPrev, kW, kH, &sampledTest);
+        if (sampledTest == 0u || deltaTest > 1.0) {
+            std::printf("FAIL: off-screen near corner leaked into computeMaxStationWorldPxDelta (sampled=%u delta=%.3f)\n",
+                sampledTest, deltaTest);
+            return 22;
+        }
+    }
+
+    // 12. Fully off-screen / behind-camera rotating cluster (sampledCount == 0) must be rejected.
+    {
+        constexpr uint32_t kW = 1920, kH = 1080;
+        const double pivot[3] = {0.0, 0.0, -800.0}; // Behind camera looking along +Z.
+        const Quat4 qPrevToCur = axisAngleQuat(0.0, 0.0, 1.0, 0.15);
+        double rPrevToCur[9]{};
+        quatToMat3(qPrevToCur, rPrevToCur);
+
+        std::vector<InstancePose> prevPoses, curPoses;
+        for (uint32_t i = 0; i < 24u; ++i) {
+            const double ang = static_cast<double>(i) * (6.28318530718 / 24.0);
+            const double localP[3] = {220.0 * std::cos(ang), 220.0 * std::sin(ang), 0.0};
+            double rotLocal[3]{};
+            rotateVec(rPrevToCur, localP, rotLocal);
+
+            const Quat4 baseQ = axisAngleQuat(0.0, 1.0, 0.0, static_cast<double>(i) * 10.0);
+            const Quat4 curQ = canonicalizeQuat(quatMul(qPrevToCur, baseQ));
+            uint32_t loP = 0, hiP = 0, loC = 0, hiC = 0;
+            packQuat(baseQ, loP, hiP);
+            packQuat(curQ, loC, hiC);
+
+            InstancePose pPrev{};
+            pPrev.slot = 2200u + i;
+            pPrev.signature = 0xC00000ull + i;
+            pPrev.scale = 1.0f;
+            pPrev.pos[0] = static_cast<float>(pivot[0] + localP[0]);
+            pPrev.pos[1] = static_cast<float>(pivot[1] + localP[1]);
+            pPrev.pos[2] = static_cast<float>(pivot[2] + localP[2]);
+            pPrev.q = unpackInstanceQuat(loP, hiP);
+
+            InstancePose pCur = pPrev;
+            pCur.pos[0] = static_cast<float>(pivot[0] + rotLocal[0]);
+            pCur.pos[1] = static_cast<float>(pivot[1] + rotLocal[1]);
+            pCur.pos[2] = static_cast<float>(pivot[2] + rotLocal[2]);
+            pCur.q = unpackInstanceQuat(loC, hiC);
+
+            prevPoses.push_back(pPrev);
+            curPoses.push_back(pCur);
+        }
+
+        const CameraProjection cam = makeIdentityCamera(0.0, 0.0, 0.0);
+        const StationMotionSolution sol = solveRotatingStation(prevPoses, curPoses, cam, cam, kW, kH);
+        if (sol.valid) {
+            std::printf("FAIL: behind-camera rotating cluster should be rejected\n");
+            return 23;
+        }
+    }
+
+    // 13. Outlier trimming: 28 clean rotating station instances + 6 corrupted 1.2m outliers
+    //     -> trimmed Kabsch removes outliers, recovers rmsErrorM < 0.05m and accurate rotDeg.
+    {
+        constexpr uint32_t kW = 1920, kH = 1080;
+        const double pivot[3] = {0.0, 0.0, 900.0};
+        const Quat4 qPrevToCur = axisAngleQuat(0.0, 0.0, 1.0, 0.14);
+        double rPrevToCur[9]{};
+        quatToMat3(qPrevToCur, rPrevToCur);
+
+        std::vector<InstancePose> prevPoses, curPoses;
+        for (uint32_t i = 0; i < 34u; ++i) {
+            const double ang = static_cast<double>(i) * (6.28318530718 / 34.0);
+            const double radius = 200.0 + (i % 3u) * 70.0;
+            const double localP[3] = {
+                radius * std::cos(ang),
+                radius * std::sin(ang),
+                -80.0 + static_cast<double>(i % 4u) * 55.0
+            };
+            double rotLocal[3]{};
+            rotateVec(rPrevToCur, localP, rotLocal);
+
+            const Quat4 baseQ = axisAngleQuat(1.0, 0.0, 0.0, static_cast<double>(i) * 8.0);
+            const Quat4 curQ = canonicalizeQuat(quatMul(qPrevToCur, baseQ));
+            uint32_t loP = 0, hiP = 0, loC = 0, hiC = 0;
+            packQuat(baseQ, loP, hiP);
+            packQuat(curQ, loC, hiC);
+
+            InstancePose pPrev{};
+            pPrev.slot = 2400u + i;
+            pPrev.signature = 0xD00000ull + i;
+            pPrev.scale = 1.0f;
+            pPrev.pos[0] = static_cast<float>(pivot[0] + localP[0]);
+            pPrev.pos[1] = static_cast<float>(pivot[1] + localP[1]);
+            pPrev.pos[2] = static_cast<float>(pivot[2] + localP[2]);
+            pPrev.q = unpackInstanceQuat(loP, hiP);
+
+            InstancePose pCur = pPrev;
+            const double outlierShift = (i >= 28u) ? 1.2 : 0.0;
+            pCur.pos[0] = static_cast<float>(pivot[0] + rotLocal[0] + outlierShift);
+            pCur.pos[1] = static_cast<float>(pivot[1] + rotLocal[1] - 0.5 * outlierShift);
+            pCur.pos[2] = static_cast<float>(pivot[2] + rotLocal[2]);
+            pCur.q = unpackInstanceQuat(loC, hiC);
+
+            prevPoses.push_back(pPrev);
+            curPoses.push_back(pCur);
+        }
+
+        const CameraProjection cam = makeIdentityCamera(0.0, 0.0, 0.0);
+        const StationMotionSolution sol = solveRotatingStation(prevPoses, curPoses, cam, cam, kW, kH);
+        if (!sol.valid || !sol.usedKabsch || sol.rmsErrorM > 0.05 || std::fabs(sol.rotationDeg - 0.14) > 0.005) {
+            std::printf("FAIL: outlier trimming failed (valid=%d kabsch=%d rmsM=%.4f rotDeg=%.4f)\n",
+                sol.valid ? 1 : 0, sol.usedKabsch ? 1 : 0, sol.rmsErrorM, sol.rotationDeg);
+            return 24;
+        }
+    }
+
+    // 14. Degraded collinear/non-Kabsch fit with large RMS (> 0.25m) must be rejected.
+    {
+        constexpr uint32_t kW = 1920, kH = 1080;
+        const double pivot[3] = {0.0, 0.0, 900.0};
+        const Quat4 qPrevToCur = axisAngleQuat(0.0, 0.0, 1.0, 0.08);
+        double rPrevToCur[9]{};
+        quatToMat3(qPrevToCur, rPrevToCur);
+
+        std::vector<InstancePose> prevPoses, curPoses;
+        for (uint32_t i = 0; i < 24u; ++i) {
+            const double localP[3] = {-172.5 + static_cast<double>(i) * 15.0, 0.0, 0.0};
+            double rotLocal[3]{};
+            rotateVec(rPrevToCur, localP, rotLocal);
+
+            const Quat4 baseQ = axisAngleQuat(0.0, 1.0, 0.0, static_cast<double>(i) * 5.0);
+            const Quat4 curQ = canonicalizeQuat(quatMul(qPrevToCur, baseQ));
+            uint32_t loP = 0, hiP = 0, loC = 0, hiC = 0;
+            packQuat(baseQ, loP, hiP);
+            packQuat(curQ, loC, hiC);
+
+            InstancePose pPrev{};
+            pPrev.slot = 2600u + i;
+            pPrev.signature = 0xE00000ull + i;
+            pPrev.scale = 1.0f;
+            pPrev.pos[0] = static_cast<float>(pivot[0] + localP[0]);
+            pPrev.pos[1] = static_cast<float>(pivot[1] + localP[1]);
+            pPrev.pos[2] = static_cast<float>(pivot[2] + localP[2]);
+            pPrev.q = unpackInstanceQuat(loP, hiP);
+
+            InstancePose pCur = pPrev;
+            const double jitter = (i % 2u == 0u) ? 0.9 : -0.9;
+            pCur.pos[0] = static_cast<float>(pivot[0] + rotLocal[0]);
+            pCur.pos[1] = static_cast<float>(pivot[1] + rotLocal[1] + jitter);
+            pCur.pos[2] = static_cast<float>(pivot[2] + rotLocal[2]);
+            pCur.q = unpackInstanceQuat(loC, hiC);
+
+            prevPoses.push_back(pPrev);
+            curPoses.push_back(pCur);
+        }
+
+        const CameraProjection cam = makeIdentityCamera(0.0, 0.0, 0.0);
+        const StationMotionSolution sol = solveRotatingStation(prevPoses, curPoses, cam, cam, kW, kH);
+        if (sol.valid) {
+            std::printf("FAIL: high-RMS degraded non-Kabsch cluster should be rejected (rmsM=%.4f)\n",
+                sol.rmsErrorM);
+            return 25;
+        }
+    }
+
     std::printf("PASS: station_motion_test\n");
     return 0;
 }

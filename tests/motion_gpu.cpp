@@ -2337,6 +2337,54 @@ int testStationMotionDepthValidation(ID3D11Device* device, ID3D11DeviceContext* 
         return 534;
     }
 
+    // Case E: Disoccluded edge (!stationMatches && !worldMatches) -> must NOT accept bogus
+    // StationMotion; falls back to worldMv == (0, 0) and kClassDisoccluded.
+    std::array<std::uint64_t, W * H> prevAllNear{};
+    for (auto& cell : prevAllNear) cell = packD(kDepthNear);
+    D3D11_SUBRESOURCE_DATA prevNearInit{prevAllNear.data(), W * sizeof(std::uint64_t), 0};
+    ComPtr<ID3D11Texture2D> prevNearTex;
+    ComPtr<ID3D11ShaderResourceView> prevNearSrv;
+    if (FAILED(device->CreateTexture2D(&dDesc, &prevNearInit, &prevNearTex)) ||
+        FAILED(device->CreateShaderResourceView(prevNearTex.Get(), &dSrvDesc, &prevNearSrv))) {
+        return 535;
+    }
+    if (!pass.render(curSrv.Get(), cam, cam, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, prevNearSrv.Get(),
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true, nullptr, nullptr, stationSrv.Get(), 1u,
+            /*clampCockpit=*/false, /*enableReactiveOutput=*/false)) {
+        return 536;
+    }
+    if (!readPixel(7u, 8u, mvX, mvY, cls)) return 537;
+    if (std::fabs(mvX) > 0.05f || std::fabs(mvY) > 0.05f ||
+        cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Disoccluded)) {
+        return 538;
+    }
+
+    // Case F: Flat stationary deck where both stationMatches and worldMatches succeed with
+    // equal zero error -> must stay kClassWorld (never flicker to Celestial).
+    std::array<std::uint64_t, W * H> flatFar{};
+    for (auto& cell : flatFar) cell = packD(kDepthFar);
+    D3D11_SUBRESOURCE_DATA flatInit{flatFar.data(), W * sizeof(std::uint64_t), 0};
+    ComPtr<ID3D11Texture2D> flatTex;
+    ComPtr<ID3D11ShaderResourceView> flatSrv;
+    if (FAILED(device->CreateTexture2D(&dDesc, &flatInit, &flatTex)) ||
+        FAILED(device->CreateShaderResourceView(flatTex.Get(), &dSrvDesc, &flatSrv))) {
+        return 539;
+    }
+    if (!pass.render(flatSrv.Get(), cam, cam, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, flatSrv.Get(),
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true, nullptr, nullptr, stationSrv.Get(), 1u,
+            /*clampCockpit=*/false, /*enableReactiveOutput=*/false)) {
+        return 540;
+    }
+    if (!readPixel(7u, 8u, mvX, mvY, cls)) return 541;
+    if (std::fabs(mvX) > 0.05f || std::fabs(mvY) > 0.05f ||
+        cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) {
+        return 542;
+    }
+
     return 0;
 }
 

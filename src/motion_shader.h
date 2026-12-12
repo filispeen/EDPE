@@ -590,7 +590,7 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
 #if EDPE_MOTION_HAS_CELESTIAL
 bool tryCelestialOverride(int2 pixCoord, float2 rawPixel, float depth, float3 view,
     float4 rel0, float4 rel1, float4 rel2, float4 prevProjHalf, float prevDepthB,
-    uint celestialCount, bool hasPrevDepth, bool hasWeapon, bool isReset, out MotionResult outRes) {
+    uint celestialCount, bool hasPrevDepth, bool hasWeapon, bool isCockpitStencil, bool isReset, out MotionResult outRes) {
     outRes.mv = float2(0.0, 0.0);
     outRes.canonicalDepth = depth;
     outRes.pixelClass = kClassCelestial;
@@ -613,10 +613,14 @@ bool tryCelestialOverride(int2 pixCoord, float2 rawPixel, float depth, float3 vi
         if (prior.z <= 0.0) continue;
         float2 priorPixel = prior.xy * rcp(prior.z) * prevProjHalf.xy + prevProjHalf.zw;
 
-        // StationMotion records (rec.center.w > 0.5) validate against prevSceneDepth and
-        // yield to per-vertex NPC/ship motion or tighter camera world reprojection.
+        // StationMotion records (rec.center.w > 0.5) never override cockpit stencil pixels,
+        // validate against prevSceneDepth, and yield to per-vertex NPC/ship motion or
+        // static camera world reprojection unless StationMotion is strictly confirmed.
         // Supercruise CelestialRecords (rec.center.w <= 0.5) keep exact legacy behavior.
         if (rec.center.w > 0.5) {
+            if (isCockpitStencil) {
+                continue;
+            }
 #if EDPE_MOTION_HAS_WEAPON
             if (hasWeapon) {
                 float4 npcWm = weaponMotion.Load(int3(pixCoord, 0));
@@ -656,8 +660,13 @@ bool tryCelestialOverride(int2 pixCoord, float2 rawPixel, float depth, float3 vi
                     }
                 }
 
-                if ((!stationMatches && worldMatches) ||
-                    (worldMatches && stationMatches && worldErr < stationErr * 0.5)) {
+                // Require positive prevSceneDepth confirmation for StationMotion so
+                // disoccluded edges behind cockpit struts (!stationMatches && !worldMatches)
+                // never inherit bogus StationMotion MVs, and keep static World MVs on flat
+                // co-moving decks whenever world reprojection already matches unless
+                // StationMotion fits strictly tighter (stationErr < worldErr * 0.5).
+                if (!stationMatches ||
+                    (worldMatches && !(stationErr < worldErr * 0.5))) {
                     continue;
                 }
             }
@@ -1181,9 +1190,10 @@ MotionResult reprojectRel(int2 pixCoord,
     // 2. Supercruise planetary body & rotating station motion override (CelestialRecords):
     if (hasCelestial && celestialCount > 0u) {
         MotionResult celRes;
+        bool isCockpitStencil = clampCockpit && hasSceneStencil && ((st & kCockpitStencilBit) != 0u);
         if (tryCelestialOverride(pixCoord, rawPixel, depth, view,
                 rel0, rel1, rel2, prevProjHalf, prevDepthB,
-                celestialCount, hasPrevDepth, hasWeapon, isReset, celRes)) {
+                celestialCount, hasPrevDepth, hasWeapon, isCockpitStencil, isReset, celRes)) {
             return celRes;
         }
     }

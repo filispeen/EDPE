@@ -550,8 +550,9 @@ inline bool refineRigidRotationKabsch(
 }
 
 // Computes the maximum screen-space pixel difference between StationMotion reprojection
-// (`record`) and static-world camera reprojection (`worldMv`) across the AABB corners and
-// cluster centroid (for sample points with viewZ > 1.0 m).
+// (`record`) and static-world camera reprojection (`worldMv`) across frustum-visible
+// inliers, cluster centroid, and AABB corners (strictly guarded against near-plane and
+// far off-screen projective singularities).
 inline double computeMaxStationWorldPxDelta(
     const CelestialRecord& record,
     const float (&bMin)[3],
@@ -561,7 +562,10 @@ inline double computeMaxStationWorldPxDelta(
     const CameraProjection& camPrev,
     uint32_t width,
     uint32_t height,
-    uint32_t* outSampledCount = nullptr)
+    uint32_t* outSampledCount = nullptr,
+    const std::vector<InstancePose>* curPoses = nullptr,
+    const std::vector<StationMotionScratch::MatchedPair>* pairs = nullptr,
+    const std::vector<size_t>* inliers = nullptr)
 {
     const float* n = camNow.worldFromView;
     const float* p = camPrev.worldFromView;
@@ -586,6 +590,8 @@ inline double computeMaxStationWorldPxDelta(
 
     const double wf = static_cast<double>(width);
     const double hf = static_cast<double>(height);
+    const double padX = 0.10 * wf;
+    const double padY = 0.10 * hf;
     double maxPxDelta = 0.0;
     uint32_t sampled = 0u;
 
@@ -596,7 +602,17 @@ inline double computeMaxStationWorldPxDelta(
         const double vx = n[0] * dx + n[4] * dy + n[8] * dz;
         const double vy = n[1] * dx + n[5] * dy + n[9] * dz;
         const double vz = n[2] * dx + n[6] * dy + n[10] * dz;
-        if (!(vz > 1.0)) return;
+        // StationMotion only applies beyond kStationMinDepthZ; reject near-plane points
+        // so projective division never explodes on near/behind-camera AABB corners.
+        if (!(vz >= static_cast<double>(kStationMinDepthZ))) return;
+
+        const double curPx = (static_cast<double>(camNow.scaleX) * (vx / vz) + 1.0) * 0.5 * wf;
+        const double curPy = (1.0 - static_cast<double>(camNow.scaleY) * (vy / vz)) * 0.5 * hf;
+        if (!std::isfinite(curPx) || !std::isfinite(curPy) ||
+            curPx < -padX || curPx > wf + padX ||
+            curPy < -padY || curPy > hf + padY) {
+            return;
+        }
 
         const double stX = record.relRow0[0] * vx + record.relRow0[1] * vy + record.relRow0[2] * vz + record.relRow0[3];
         const double stY = record.relRow1[0] * vx + record.relRow1[1] * vy + record.relRow1[2] * vz + record.relRow1[3];
@@ -605,7 +621,7 @@ inline double computeMaxStationWorldPxDelta(
         const double wX = camRelR[0] * vx + camRelR[1] * vy + camRelR[2] * vz + camRelT[0];
         const double wY = camRelR[3] * vx + camRelR[4] * vy + camRelR[5] * vz + camRelT[1];
         const double wZ = camRelR[6] * vx + camRelR[7] * vy + camRelR[8] * vz + camRelT[2];
-        if (!(stZ > 0.5) || !(wZ > 0.5)) return;
+        if (!(stZ >= 1.0) || !(wZ >= 1.0)) return;
 
         const double stPx = (static_cast<double>(camPrev.scaleX) * (stX / stZ) + 1.0) * 0.5 * wf;
         const double stPy = (1.0 - static_cast<double>(camPrev.scaleY) * (stY / stZ)) * 0.5 * hf;
@@ -618,6 +634,16 @@ inline double computeMaxStationWorldPxDelta(
         }
     };
 
+    if (curPoses && pairs && inliers && !inliers->empty()) {
+        const size_t step = (std::max<size_t>)(1u, inliers->size() / 64u);
+        for (size_t i = 0; i < inliers->size(); i += step) {
+            const auto& mp = (*pairs)[(*inliers)[i]];
+            const auto& cur = (*curPoses)[mp.curIdx];
+            evalWorldPoint(static_cast<double>(cur.pos[0]),
+                           static_cast<double>(cur.pos[1]),
+                           static_cast<double>(cur.pos[2]));
+        }
+    }
     for (unsigned ci = 0; ci < 8u; ++ci) {
         evalWorldPoint(
             (ci & 1u) ? static_cast<double>(bMax[0]) : static_cast<double>(bMin[0]),
@@ -915,7 +941,103 @@ inline StationMotionSolution solveRotatingStation(
         }
     }
 
-    if (rmsErr > (std::max)(0.35, 0.003 * meanDist)) {
+    // One-step robust outlier trimming: if noisy/drifting instances inflated RMS, trim
+    // residuals above max(0.15m, 2.5 * medianErr) and refit Kabsch on the clean core.
+    if (rmsErr > 0.05 && inliers.size() >= kMinStationClusterInliers + 4u) {
+        std::vector<double> errs;
+        errs.reserve(inliers.size());
+        for (size_t idx : inliers) {
+            const MatchedPair& mp = pairs[idx];
+            const InstancePose& cur = curPoses[mp.curIdx];
+            const InstancePose& prev = prevPoses[mp.prevIdx];
+            const double px = refR[0] * cur.pos[0] + refR[1] * cur.pos[1] + refR[2] * cur.pos[2] + refT[0];
+            const double py = refR[3] * cur.pos[0] + refR[4] * cur.pos[1] + refR[5] * cur.pos[2] + refT[1];
+            const double pz = refR[6] * cur.pos[0] + refR[7] * cur.pos[1] + refR[8] * cur.pos[2] + refT[2];
+            errs.push_back(std::sqrt((px - prev.pos[0]) * (px - prev.pos[0]) +
+                                     (py - prev.pos[1]) * (py - prev.pos[1]) +
+                                     (pz - prev.pos[2]) * (pz - prev.pos[2])));
+        }
+        std::vector<double> sortedErrs = errs;
+        const size_t mid = sortedErrs.size() / 2u;
+        std::nth_element(sortedErrs.begin(), sortedErrs.begin() + mid, sortedErrs.end());
+        const double trimThresh = (std::max)(0.15, 2.5 * sortedErrs[mid]);
+
+        std::vector<size_t> trimmed;
+        trimmed.reserve(inliers.size());
+        double tCurMean[3]{0.0, 0.0, 0.0};
+        double tPrevMean[3]{0.0, 0.0, 0.0};
+        float tMin[3]{1e30f, 1e30f, 1e30f};
+        float tMax[3]{-1e30f, -1e30f, -1e30f};
+        for (size_t k = 0; k < inliers.size(); ++k) {
+            if (errs[k] <= trimThresh) {
+                const size_t idx = inliers[k];
+                trimmed.push_back(idx);
+                const MatchedPair& mp = pairs[idx];
+                const InstancePose& cur = curPoses[mp.curIdx];
+                const InstancePose& prev = prevPoses[mp.prevIdx];
+                for (unsigned a = 0; a < 3; ++a) {
+                    tCurMean[a] += cur.pos[a];
+                    tPrevMean[a] += prev.pos[a];
+                    tMin[a] = (std::min)(tMin[a], cur.pos[a]);
+                    tMax[a] = (std::max)(tMax[a], cur.pos[a]);
+                }
+            }
+        }
+        if (trimmed.size() < inliers.size() && trimmed.size() >= kMinStationClusterInliers) {
+            const float tSpan = std::sqrt(
+                (tMax[0] - tMin[0]) * (tMax[0] - tMin[0]) +
+                (tMax[1] - tMin[1]) * (tMax[1] - tMin[1]) +
+                (tMax[2] - tMin[2]) * (tMax[2] - tMin[2]));
+            if (tSpan >= kMinStationSpatialSpanM) {
+                const double tInvN = 1.0 / static_cast<double>(trimmed.size());
+                for (unsigned a = 0; a < 3; ++a) {
+                    tCurMean[a] *= tInvN;
+                    tPrevMean[a] *= tInvN;
+                }
+                double trimR[9]{};
+                if (refineRigidRotationKabsch(prevPoses, curPoses, pairs, trimmed, tCurMean, tPrevMean, trimR)) {
+                    double trimT[3]{
+                        tPrevMean[0] - (trimR[0] * tCurMean[0] + trimR[1] * tCurMean[1] + trimR[2] * tCurMean[2]),
+                        tPrevMean[1] - (trimR[3] * tCurMean[0] + trimR[4] * tCurMean[1] + trimR[5] * tCurMean[2]),
+                        tPrevMean[2] - (trimR[6] * tCurMean[0] + trimR[7] * tCurMean[1] + trimR[8] * tCurMean[2])
+                    };
+                    double tSumErrSq = 0.0, tMeanDist = 0.0, tMaxDist = 0.0;
+                    for (size_t idx : trimmed) {
+                        const MatchedPair& mp = pairs[idx];
+                        const InstancePose& cur = curPoses[mp.curIdx];
+                        const InstancePose& prev = prevPoses[mp.prevIdx];
+                        const double px = trimR[0] * cur.pos[0] + trimR[1] * cur.pos[1] + trimR[2] * cur.pos[2] + trimT[0];
+                        const double py = trimR[3] * cur.pos[0] + trimR[4] * cur.pos[1] + trimR[5] * cur.pos[2] + trimT[1];
+                        const double pz = trimR[6] * cur.pos[0] + trimR[7] * cur.pos[1] + trimR[8] * cur.pos[2] + trimT[2];
+                        tSumErrSq += (px - prev.pos[0]) * (px - prev.pos[0]) +
+                                     (py - prev.pos[1]) * (py - prev.pos[1]) +
+                                     (pz - prev.pos[2]) * (pz - prev.pos[2]);
+                        tMeanDist += mp.distToCam;
+                        if (mp.distToCam > tMaxDist) tMaxDist = mp.distToCam;
+                    }
+                    const double trimRms = std::sqrt(tSumErrSq * tInvN);
+                    if (std::isfinite(trimRms) && trimRms < rmsErr) {
+                        inliers.swap(trimmed);
+                        for (int i = 0; i < 9; ++i) refR[i] = trimR[i];
+                        for (int i = 0; i < 3; ++i) {
+                            refT[i] = trimT[i];
+                            curMean[i] = tCurMean[i];
+                            prevMean[i] = tPrevMean[i];
+                            bMin[i] = tMin[i];
+                            bMax[i] = tMax[i];
+                        }
+                        rmsErr = trimRms;
+                        meanDist = tMeanDist * tInvN;
+                        maxDist = tMaxDist;
+                        usedKabsch = true;
+                    }
+                }
+            }
+        }
+    }
+
+    const double maxRmsM = (std::min)(0.35, (std::max)(0.12, 0.0005 * meanDist));
+    if (rmsErr > maxRmsM || (!usedKabsch && rmsErr > 0.20)) {
         return sol;
     }
 
@@ -951,15 +1073,14 @@ inline StationMotionSolution solveRotatingStation(
         return sol;
     }
 
-    // Suppress subpixel/no-op overrides regardless of cluster distance: if StationMotion
-    // differs from static-world camera reprojection by < 0.15 px across the AABB, keep worldMv.
+    // Suppress subpixel/no-op or fully off-screen overrides regardless of cluster distance:
+    // if no station sample falls inside the visible frustum (sampledCount == 0) or
+    // StationMotion differs from static-world camera reprojection by < 0.15 px, keep worldMv.
     uint32_t sampledCount = 0u;
     const double maxPxDelta = computeMaxStationWorldPxDelta(
-        record, bMin, bMax, curMean, camNow, camPrev, width, height, &sampledCount);
-    if (sampledCount > 0u && maxPxDelta < 0.15) {
-        return sol;
-    }
-    if (viewRotDeg < 0.01 && viewTransM < 0.05 && maxPxDelta < 0.15) {
+        record, bMin, bMax, curMean, camNow, camPrev, width, height, &sampledCount,
+        &curPoses, &pairs, &inliers);
+    if (sampledCount == 0u || maxPxDelta < 0.15) {
         return sol;
     }
 
@@ -1059,6 +1180,7 @@ private:
     bool active_ = false;
     bool loggedActive_ = false;
     uint32_t consecutiveValidFrames_ = 0;
+    uint32_t missedValidFrames_ = 0;
     uint32_t lastInlierCount_ = 0;
     double lastRotationDeg_ = 0.0;
     uint64_t diagFrameCounter_ = 0;
