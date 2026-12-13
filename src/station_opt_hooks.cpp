@@ -232,7 +232,8 @@ int __fastcall detourPadReader(uintptr_t padObj) {
     if (g_padGate.load(std::memory_order_acquire) != 0u && g_cb.padReader) {
         PadOwnerFields fields{};
         sehReadPadOwnerFields(padObj, &fields);
-        g_cb.padReader(padObj, kReaderIdx, ret, fields);
+        const int normRet = g_origPad[kReaderIdx] ? normalizePadReaderRet(ret) : -1;
+        g_cb.padReader(padObj, kReaderIdx, normRet, fields);
     }
     return ret;
 }

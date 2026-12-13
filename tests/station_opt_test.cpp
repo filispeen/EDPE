@@ -1142,6 +1142,28 @@ void testHookGatePolicyAndSehFaultGuard() {
     }
 }
 
+void testPadReaderRetNormalization() {
+    // Live Elite build 337337 returned 953266433 (0x38D1B501) in EAX for bool AL=1.
+    CHECK(normalizePadReaderRet(953266433) == 1);
+    CHECK(normalizePadReaderRet(0x38D1B500) == 0);
+    CHECK(normalizePadReaderRet(0x00000001) == 1);
+    CHECK(normalizePadReaderRet(0x00000000) == 0);
+    CHECK(normalizePadReaderRet(0x12345602) == 2);
+
+    PadTable<> table{};
+    PadOwnerFields fields{};
+    table.recordReader(0xABCD0000u, 0, normalizePadReaderRet(0x7F000001), 1000u, fields);
+    table.recordReader(0xABCD0000u, 1, normalizePadReaderRet(953266433), 1010u, fields);
+
+    GameTrack gt{};
+    const auto q = gt.update(table, true, 1020u);
+    CHECK(q.hasOwnPad);
+    CHECK(q.r0 == 1);
+    CHECK(q.r1 == 1);
+    CHECK(q.r1Fresh);
+    CHECK(q.padInHangar);
+}
+
 } // namespace
 
 int main() {
@@ -1157,6 +1179,7 @@ int main() {
     testStatusJsonParserAndInstallGates();
     testCoordinatorFullLifecycle();
     testHookGatePolicyAndSehFaultGuard();
+    testPadReaderRetNormalization();
 #ifdef _WIN32
     testD3D11WriteMaskAndSunShadowWarp();
 #endif

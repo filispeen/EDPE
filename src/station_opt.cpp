@@ -108,6 +108,95 @@ bool readRecordSphereSeh(uintptr_t recordAddr, WorldSphere& outSphere) noexcept 
     return isFinite(outSphere.center) && std::isfinite(outSphere.radius);
 }
 
+
+bool isPrintableAsciiName(const char* s, size_t minLen) noexcept {
+    if (!s) return false;
+    size_t len = 0;
+    bool hasAlpha = false;
+    while (len < 31 && s[len] != '\0') {
+        const unsigned char c = static_cast<unsigned char>(s[len]);
+        if (c < 0x20u || c > 0x7Eu) return false;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) hasAlpha = true;
+        ++len;
+    }
+    return len >= minLen && s[len] == '\0' && hasAlpha;
+}
+
+void formatOneShotNodeProbe(const StoreProbeSample& probe, char* outBuf, size_t outCap) noexcept {
+    if (!outBuf || outCap == 0) return;
+    outBuf[0] = '\0';
+    if (!probe.valid) return;
+
+    size_t pos = 0;
+    auto advance = [&](int n) noexcept {
+        if (n > 0) {
+            const size_t adv = static_cast<size_t>(n);
+            pos = (pos + adv < outCap) ? (pos + adv) : (outCap - 1);
+        }
+    };
+
+    advance(std::snprintf(outBuf + pos, outCap - pos, "%s", "EDPE [StationOpt]: probe-layout"));
+    if (pos + 1 < outCap && isValidUserPtr(probe.a5)) {
+        float sp[4]{};
+        if (sehReadBytes(probe.a5 + 0x30u, sp, sizeof(sp), SehFaultSite::kRecordSphere)) {
+            advance(std::snprintf(outBuf + pos, outCap - pos,
+                                  " rec30=(%.1f,%.1f,%.1f,r=%.1f)",
+                                  static_cast<double>(sp[0]), static_cast<double>(sp[1]),
+                                  static_cast<double>(sp[2]), static_cast<double>(sp[3])));
+        }
+    }
+    if (pos + 1 < outCap && isValidUserPtr(probe.a1)) {
+        float cam[3]{};
+        if (sehReadBytes(probe.a1 + 0x580u, cam, sizeof(cam), SehFaultSite::kRenderCtxCam)) {
+            advance(std::snprintf(outBuf + pos, outCap - pos,
+                                  " cam580=(%.1f,%.1f,%.1f)",
+                                  static_cast<double>(cam[0]), static_cast<double>(cam[1]),
+                                  static_cast<double>(cam[2])));
+        }
+    }
+
+    int hits = 0;
+    if (isValidUserPtr(probe.node)) {
+        for (uintptr_t off = 0x00u; off <= 0x98u && hits < 4 && pos + 1 < outCap; off += 0x08u) {
+            char sbuf[32]{};
+            if (sehReadCString(probe.node + off, sbuf, sizeof(sbuf), SehFaultSite::kNodeTextStr) &&
+                isPrintableAsciiName(sbuf, 4)) {
+                advance(std::snprintf(outBuf + pos, outCap - pos,
+                                      " node+0x%02X=\"%s\"", static_cast<unsigned>(off), sbuf));
+                ++hits;
+                continue;
+            }
+            uintptr_t ptr = 0;
+            if (!sehReadPtr(probe.node + off, ptr, SehFaultSite::kNodeTextPtr) || !isValidUserPtr(ptr)) {
+                continue;
+            }
+            if (sehReadCString(ptr, sbuf, sizeof(sbuf), SehFaultSite::kNodeTextStr) &&
+                isPrintableAsciiName(sbuf, 3)) {
+                advance(std::snprintf(outBuf + pos, outCap - pos,
+                                      " *(node+0x%02X)=\"%s\"", static_cast<unsigned>(off), sbuf));
+                ++hits;
+                continue;
+            }
+            static constexpr uintptr_t kSubOffs[3] = {0x00u, 0x08u, 0x10u};
+            for (uintptr_t sub : kSubOffs) {
+                uintptr_t ptr2 = 0;
+                if (sehReadPtr(ptr + sub, ptr2, SehFaultSite::kNodeTextPtr) && isValidUserPtr(ptr2) &&
+                    sehReadCString(ptr2, sbuf, sizeof(sbuf), SehFaultSite::kNodeTextStr) &&
+                    isPrintableAsciiName(sbuf, 3)) {
+                    advance(std::snprintf(outBuf + pos, outCap - pos,
+                                          " *(*(node+0x%02X)+0x%02X)=\"%s\"",
+                                          static_cast<unsigned>(off), static_cast<unsigned>(sub), sbuf));
+                    ++hits;
+                    break;
+                }
+            }
+        }
+    }
+    if (hits == 0 && pos + 1 < outCap) {
+        advance(std::snprintf(outBuf + pos, outCap - pos, "%s", " nodeStr=none"));
+    }
+}
+
 // Per-record callback: ZERO locks, ZERO heap allocs.
 bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr_t currentRig) {
     auto& coord = globalCoordinator();
@@ -656,6 +745,13 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
                 static_cast<unsigned long long>(probe.a5),
                 static_cast<unsigned long long>(probe.node));
             logLine(wbuf);
+            if (mergedPadCount == 0 && mergedShellCount == 0 && probe.valid) {
+                char pbuf[384]{};
+                formatOneShotNodeProbe(probe, pbuf, sizeof(pbuf));
+                if (pbuf[0] != '\0') {
+                    logLine(pbuf);
+                }
+            }
         }
     } else {
         m_waitingStableTicks = 0;

@@ -12,6 +12,13 @@ namespace edpe::station_opt {
 // docking-state readers (r0..r3) + own-pad tracker.
 // ============================================================================
 
+// Cobra's r0..r3 docking-state readers return a 1-byte bool/enum in AL (upper
+// 24 bits of EAX may contain caller/scratch garbage, e.g. 0x38D1B501 for true).
+// Keep the raw return value for the game caller and mask to AL for state logic.
+inline constexpr int normalizePadReaderRet(int rawRet) noexcept {
+    return rawRet & 0xFF;
+}
+
 struct PadStateSnapshot {
     uintptr_t padObj = 0;
     int r0 = -1;
