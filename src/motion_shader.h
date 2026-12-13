@@ -126,6 +126,16 @@ float cockpitSkinnedMaxZ() {
     return (((uint)info.w & 1024u) != 0u) ? 2.5 : 5.0;
 }
 
+// On-foot first-person weapon reach in worldNear-scaled depth units (depthB / rawDepth).
+// Hip-fire uses weaponNear = 0.0675 m (extraParams.x = worldNear / weaponNear ~= 0.3704),
+// mapping 1.62 m physical reach to zView = 0.60 m.
+// ADS switches weaponNear == worldNear (extraParams.x = 1.0), so the same 1.62 m reach maps
+// to zView = 1.62 m; clamping at 0.60 m truncated ADS rifle barrels/scopes/foregrips.
+float onFootWeaponMaxZ() {
+    float vmScale = clamp(extraParams.x, 0.05, 1.0);
+    return clamp(1.62 * vmScale, 0.60, 1.65);
+}
+
 #ifdef EDPE_COCKPIT_TILE_PASS
 RWTexture2D<float4> OutCockpitTiles : register(u0);
 #ifdef EDPE_NO_LDS
@@ -462,7 +472,7 @@ bool sampleWeaponNeighborMotion(int2 pixCoord, int2 maxCoord, float depthB, int 
             if ((st & kCockpitStencilBit) != 0u) continue;
             float nd = sceneDepth.Load(int3(sc, 0));
             if (!(nd > 0.0 && nd <= 1.0 && isfinite(nd))) continue;
-            if (!(depthB > 0.0 && (depthB / nd) < 0.60)) continue;
+            if (!(depthB > 0.0 && (depthB / nd) < onFootWeaponMaxZ())) continue;
             float4 wm = weaponMotion.Load(int3(sc, 0));
             if (wm.w > 0.5 && all(isfinite(wm.xy)) && dot(wm.xy, wm.xy) <= 90000.0) {
                 sum += wm.xy;
@@ -486,7 +496,7 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
     if (clampCockpit ? (masked == 0u) : (masked != kWeaponStencilBit)) return false;
     if (!clampCockpit) {
         float zView = (depth > 0.0 && depth <= 1.0 && isfinite(depth) && depthB > 0.0) ? (depthB / depth) : 1e30;
-        if (zView >= 0.60) return false;
+        if (zView >= onFootWeaponMaxZ()) return false;
     }
     float4 wm = weaponMotion.Load(int3(pixCoord, 0));
     if (wm.w <= 0.5 || !all(isfinite(wm.xyz))) return false;
@@ -554,7 +564,7 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
             if (sc.x < 0 || sc.x >= dims.x || sc.y < 0 || sc.y >= dims.y) continue;
             if ((sceneStencil.Load(int3(sc, 0)).g & (kWeaponStencilBit | kCockpitStencilBit)) != kWeaponStencilBit) continue;
             float nd = sceneDepth.Load(int3(sc, 0));
-            if (!(depthB > 0.0 && nd > 0.0 && nd <= 1.0 && isfinite(nd) && (depthB / nd) < 0.60)) continue;
+            if (!(depthB > 0.0 && nd > 0.0 && nd <= 1.0 && isfinite(nd) && (depthB / nd) < onFootWeaponMaxZ())) continue;
             float4 nwm = weaponMotion.Load(int3(sc, 0));
             if (nwm.w > 0.5 && all(isfinite(nwm.xyz)) && dot(nwm.xy, nwm.xy) <= 90000.0) {
                 nSamples[nCount] = nwm.xy;

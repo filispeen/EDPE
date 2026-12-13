@@ -1139,7 +1139,9 @@ int testViewmodelNearScaleAndNeighborFill(ID3D11Device* device, ID3D11DeviceCont
     auto runCase = [&](const std::array<std::uint64_t, W * H>& dsArr,
                        const std::array<std::uint16_t, W * H * 4>& wmArr,
                        float& outMx, float& outMy, float& outD22, float& outD26,
-                       bool clampCockpit = false) -> bool {
+                       bool clampCockpit = false,
+                       float vmScaleOverride = -1.0f) -> bool {
+        const float activeVmScale = (vmScaleOverride > 0.0f) ? vmScaleOverride : vmScale;
         D3D11_SUBRESOURCE_DATA dsInit{dsArr.data(), W * sizeof(std::uint64_t), 0};
         D3D11_SUBRESOURCE_DATA wmInit{wmArr.data(), W * 4 * sizeof(std::uint16_t), 0};
         ComPtr<ID3D11Texture2D> dsTex, wmTex;
@@ -1156,7 +1158,7 @@ int testViewmodelNearScaleAndNeighborFill(ID3D11Device* device, ID3D11DeviceCont
                 /*enableClassOutput=*/true, wmSrv.Get(), nullptr, nullptr, 0u,
                 clampCockpit, /*enableReactiveOutput=*/false, /*inSrv=*/false,
                 nullptr, 0.85f, nullptr, /*keepPrevCanonicalDepth=*/false, nullptr,
-                /*conservativeReactive=*/false, vmScale)) {
+                /*conservativeReactive=*/false, activeVmScale)) {
             return false;
         }
         context->CopyResource(mvRb.Get(), pass.outputTexture());
@@ -1411,6 +1413,36 @@ int testViewmodelNearScaleAndNeighborFill(ID3D11Device* device, ID3D11DeviceCont
 
         if (!runHeal(0.01f, mx, my)) return 410; // zView = 2.5 >= 0.60 -> ignored, stays (40, 40)
         if (std::fabs(mx - 40.0f) > 0.05f || std::fabs(my - 40.0f) > 0.05f) return 411;
+    }
+
+    // Case 10 (Issue #30): ADS on-foot weapon reach scales with extraParams.x (vmScale = 1.0 when
+    // weaponNear == worldNear == 0.025 m). An ADS rifle barrel/scope pixel at zView = 0.90 m
+    // (0.60 <= zView < 1.62 m) must be accepted by tryWeaponOverride when vmScale = 1.0,
+    // while hip-fire (vmScale = 0.025/0.0675 -> maxZ = 0.60 m) rejects zView = 0.90 m,
+    // and far world pixels (zView = 2.5 m >= 1.62 m) remain rejected even in ADS.
+    {
+        const float adsDepth090 = 0.025f / 0.90f;
+        auto dsAds = dsData;
+        dsAds[2 * W + 2] = packDs(adsDepth090, 0x10u);
+        std::array<std::uint16_t, W * H * 4> wmAds{};
+        wmAds[(2 * W + 2) * 4 + 0] = half(2.5f);
+        wmAds[(2 * W + 2) * 4 + 1] = half(-1.5f);
+        wmAds[(2 * W + 2) * 4 + 2] = half(adsDepth090);
+        wmAds[(2 * W + 2) * 4 + 3] = half(1.0f);
+
+        // ADS (vmScale = 1.0): accepted by tryWeaponOverride -> MV=(2.5, -1.5).
+        if (!runCase(dsAds, wmAds, mx, my, d22, d26, false, 1.0f)) return 412;
+        if (std::fabs(mx - 2.5f) > 0.05f || std::fabs(my - (-1.5f)) > 0.05f) return 413;
+
+        // Hip-fire (vmScale = 0.025/0.0675): zView = 0.90 >= 0.60 -> rejected, falls back to static world MV=(0,0).
+        if (!runCase(dsAds, wmAds, mx, my, d22, d26, false, vmScale)) return 414;
+        if (std::fabs(mx) > 0.05f || std::fabs(my) > 0.05f) return 415;
+
+        // ADS far world pixel (zView = 2.5 m >= 1.62 m): still rejected -> MV=(0,0).
+        auto dsAdsFar = dsAds;
+        dsAdsFar[2 * W + 2] = packDs(0.01f, 0x10u);
+        if (!runCase(dsAdsFar, wmAds, mx, my, d22, d26, false, 1.0f)) return 416;
+        if (std::fabs(mx) > 0.05f || std::fabs(my) > 0.05f) return 417;
     }
 
     return 0;
@@ -3989,6 +4021,85 @@ int main() {
     }
     if (const int rc = testStationMotionDepthValidation(device.Get(), context.Get(), pass); rc != 0) {
         return rc;
+    }
+
+    // Issue #30: Ultrawide 2560x120 (same 2560 width and H % 16 == 8 dispatch remainder as 2560x1080)
+    // stationary sky (depth = 0) under nonzero Halton jitter must produce exact (0,0) MVs across
+    // the right (~24 px) and bottom (~24 px) edge bands with zero reactive spikes.
+    {
+        constexpr UINT kUwW = 2560, kUwH = 120;
+        std::vector<std::uint64_t> skyDepth(static_cast<size_t>(kUwW) * kUwH, 0ull);
+        D3D11_TEXTURE2D_DESC skyDesc{};
+        skyDesc.Width = kUwW;
+        skyDesc.Height = kUwH;
+        skyDesc.MipLevels = 1;
+        skyDesc.ArraySize = 1;
+        skyDesc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+        skyDesc.SampleDesc.Count = 1;
+        skyDesc.Usage = D3D11_USAGE_IMMUTABLE;
+        skyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SHADER_RESOURCE_VIEW_DESC skySrvDesc{};
+        skySrvDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        skySrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        skySrvDesc.Texture2D.MipLevels = 1;
+        D3D11_SUBRESOURCE_DATA skyInit{skyDepth.data(), kUwW * sizeof(std::uint64_t), 0};
+        ComPtr<ID3D11Texture2D> skyTex;
+        ComPtr<ID3D11ShaderResourceView> skySrv;
+        if (FAILED(device->CreateTexture2D(&skyDesc, &skyInit, &skyTex)) ||
+            FAILED(device->CreateShaderResourceView(skyTex.Get(), &skySrvDesc, &skySrv))) {
+            return 418;
+        }
+        edpe::CameraProjection skyCam{{1,0,0,0, 0,1,0,0, 0,0,1,0}, 0.725f, 0.725f * (2560.0f / 1080.0f), 0.025f};
+        const auto jitCur = edpe::projectionJitter(5u, kUwW, 1080u, 32u);
+        const auto jitPrev = edpe::projectionJitter(4u, kUwW, 1080u, 32u);
+        if (!pass.render(skySrv.Get(), skyCam, skyCam, kUwW, kUwH,
+                jitCur.pixelX, jitCur.pixelY, jitPrev.pixelX, jitPrev.pixelY,
+                /*reset=*/false, skySrv.Get(), /*preserveContextState=*/true,
+                /*zeroTranslation=*/false, /*enableClassOutput=*/false,
+                nullptr, nullptr, nullptr, 0u, /*clampCockpit=*/false,
+                /*enableReactiveOutput=*/true)) {
+            return 419;
+        }
+        D3D11_TEXTURE2D_DESC mvRbDesc{kUwW, kUwH, 1, 1, DXGI_FORMAT_R16G16_FLOAT, {1, 0},
+            D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+        D3D11_TEXTURE2D_DESC reactRbDesc{kUwW, kUwH, 1, 1, DXGI_FORMAT_R8_UNORM, {1, 0},
+            D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+        ComPtr<ID3D11Texture2D> mvRb, reactRb;
+        if (FAILED(device->CreateTexture2D(&mvRbDesc, nullptr, &mvRb)) ||
+            FAILED(device->CreateTexture2D(&reactRbDesc, nullptr, &reactRb))) {
+            return 420;
+        }
+        context->CopyResource(mvRb.Get(), pass.outputTexture());
+        context->CopyResource(reactRb.Get(), pass.reactiveMaskTexture());
+        D3D11_MAPPED_SUBRESOURCE mvMap{}, reactMap{};
+        if (FAILED(context->Map(mvRb.Get(), 0, D3D11_MAP_READ, 0, &mvMap))) return 421;
+        for (UINT y = 0; y < kUwH; ++y) {
+            const auto* row = reinterpret_cast<const std::uint16_t*>(
+                static_cast<const std::uint8_t*>(mvMap.pData) + y * mvMap.RowPitch);
+            const UINT xStart = (y >= kUwH - 24u) ? 0u : (kUwW - 24u);
+            for (UINT x = xStart; x < kUwW; ++x) {
+                const float mx = DirectX::PackedVector::XMConvertHalfToFloat(row[x * 2 + 0]);
+                const float my = DirectX::PackedVector::XMConvertHalfToFloat(row[x * 2 + 1]);
+                if (!std::isfinite(mx) || !std::isfinite(my) ||
+                    std::fabs(mx) > 1e-3f || std::fabs(my) > 1e-3f) {
+                    context->Unmap(mvRb.Get(), 0);
+                    return 422;
+                }
+            }
+        }
+        context->Unmap(mvRb.Get(), 0);
+        if (FAILED(context->Map(reactRb.Get(), 0, D3D11_MAP_READ, 0, &reactMap))) return 423;
+        for (UINT y = 0; y < kUwH; ++y) {
+            const auto* row = static_cast<const std::uint8_t*>(reactMap.pData) + y * reactMap.RowPitch;
+            const UINT xStart = (y >= kUwH - 24u) ? 0u : (kUwW - 24u);
+            for (UINT x = xStart; x < kUwW; ++x) {
+                if (row[x] != 0u) {
+                    context->Unmap(reactRb.Get(), 0);
+                    return 424;
+                }
+            }
+        }
+        context->Unmap(reactRb.Get(), 0);
     }
 
     return 0;

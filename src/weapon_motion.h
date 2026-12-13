@@ -187,6 +187,33 @@ inline void unjitterWeaponMotion(float& mvX, float& mvY,
     }
 }
 
+// Per-channel jitter stripping inputs for WeaponMotionTracker::resolve.
+// Viewmodel draws and world skinned NPC/ship draws can have independent jitter states
+// (e.g. when an on-foot ADS/hip-fire viewmodel sub-pass is unjittered while the world is jittered).
+struct WeaponResolveJitter {
+    float nowX = 0.0f;
+    float nowY = 0.0f;
+    float prevX = 0.0f;
+    float prevY = 0.0f;
+    bool apply = false;
+};
+
+// Computes effective jitter phase delta inputs for WeaponMotionTracker::resolve.
+// Only frames whose projection actually received subpixel jitter contribute to
+// +(jitterNow - jitterPrev) unjittering in the resolve shader.
+inline WeaponResolveJitter makeWeaponResolveJitter(float jitterNowX, float jitterNowY,
+                                                   float jitterPrevX, float jitterPrevY,
+                                                   bool curJittered, bool prevJittered) noexcept {
+    WeaponResolveJitter out{};
+    out.nowX = (curJittered && std::isfinite(jitterNowX)) ? jitterNowX : 0.0f;
+    out.nowY = (curJittered && std::isfinite(jitterNowY)) ? jitterNowY : 0.0f;
+    out.prevX = (prevJittered && std::isfinite(jitterPrevX)) ? jitterPrevX : 0.0f;
+    out.prevY = (prevJittered && std::isfinite(jitterPrevY)) ? jitterPrevY : 0.0f;
+    out.apply = (out.nowX != 0.0f || out.nowY != 0.0f ||
+                 out.prevX != 0.0f || out.prevY != 0.0f);
+    return out;
+}
+
 // Non-owning immediate-context shadow hint passed from D3D11 state hooks to skip COM getters.
 struct WeaponCaptureShadowHint {
     bool hasVs = false;
@@ -329,11 +356,14 @@ public:
     void resetTrackedShips() noexcept;
 
     // Rasterize all matched current/previous draws into WeaponMotion (R16G16B16A16_FLOAT).
+    // When npcJitterOverride is non-null, world/NPC pairs strip jitter using *npcJitterOverride
+    // independently of the viewmodel jitter state applied to weaponPairs.
     bool resolve(ID3D11DeviceContext* context,
                  float jitterNowX, float jitterNowY,
                  float jitterPrevX, float jitterPrevY,
                  bool viewmodelJittered,
-                 ID3D11ShaderResourceView* sceneDepthSrv = nullptr);
+                 ID3D11ShaderResourceView* sceneDepthSrv = nullptr,
+                 const WeaponResolveJitter* npcJitterOverride = nullptr);
 
     ID3D11Buffer* currentSoBuffer() const { return soBuffers_[curSlot_].Get(); }
     ID3D11ShaderResourceView* weaponMotionSrv() const { return motionSrv_.Get(); }

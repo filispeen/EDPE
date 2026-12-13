@@ -335,6 +335,34 @@ struct TeleportHoldState {
     }
 };
 
+// True when an on-foot sub-pass belongs to the first-person viewmodel:
+// - Hip-fire viewmodel sub-pass: near plane in [0.04, 0.15] m and > worldNearRef + 1e-3
+//   (e.g. weaponNear = 0.0675 m vs worldNear = 0.025 m).
+// - ADS viewmodel sub-pass: cb1[35..38]-confirmed sub-pass whose near plane equals
+//   worldNearRef (depthB in [0.01, 0.15] m, e.g. 0.025 m) while its projection FOV scale
+//   differs from worldScaleXRef by > 2% (e.g. ADS scaleX = 3.19 vs world scaleX = 1.26).
+inline bool isOnFootViewmodelSubpass(
+    float depthB,
+    float scaleX,
+    float worldNearRef,
+    float worldScaleXRef,
+    bool isCb1Subpass) noexcept
+{
+    if (!std::isfinite(depthB) || !std::isfinite(worldNearRef) || worldNearRef <= 1e-4f) {
+        return false;
+    }
+    if (depthB >= 0.04f && depthB <= 0.15f && depthB > worldNearRef + 1e-3f) {
+        return true;
+    }
+    if (isCb1Subpass &&
+        depthB >= 0.01f && depthB <= 0.15f &&
+        std::isfinite(scaleX) && std::isfinite(worldScaleXRef) && worldScaleXRef > 1e-4f &&
+        std::fabs(scaleX - worldScaleXRef) > 0.02f * worldScaleXRef) {
+        return true;
+    }
+    return false;
+}
+
 // True when a seated ship/SRV camera enters or sustains high-speed normal-space
 // flight (e.g. Orbital Glide at 2,500 m/s -> 15..150 m/frame) inside the main
 // scene with continuous orientation and unchanged projection.
