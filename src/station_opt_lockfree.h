@@ -406,6 +406,7 @@ struct RigCoordinatorEntry {
     RigVerdict verdict = RigVerdict::kUnknown;
     uint32_t epoch = 0;
     bool hasBounds = false;
+    bool hasProtectedNode = false;
     Vec3 boundsMin{};
     Vec3 boundsMax{};
     char savedName[64]{};
@@ -416,6 +417,7 @@ inline void rigReassociate(RigCoordinatorEntry& entry, uintptr_t newCollectionId
     entry.collectionId = newCollectionId;
     entry.verdict = RigVerdict::kUnknown;
     entry.hasBounds = false;
+    entry.hasProtectedNode = false;
     entry.boundsMin = {};
     entry.boundsMax = {};
     entry.savedName[0] = '\0';

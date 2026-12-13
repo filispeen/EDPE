@@ -97,7 +97,7 @@ public:
     SnapshotRing<RuntimeSnapshot, 40, 32>& snapshotRing() noexcept { return m_snapshots; }
     NodeCache<4096, 32>& nodeCache() noexcept { return m_nodeCache; }
     RigPubTable<4096, 32>& rigTable() noexcept { return m_rigTable; }
-    PassGather<3, 2048>& passGather() noexcept { return m_gather; }
+    PassGather<3, 8192>& passGather() noexcept { return m_gather; }
 
     uint64_t currentStamp() const noexcept {
         return m_frameStamp.load(std::memory_order_acquire);
@@ -107,7 +107,7 @@ public:
     }
 
     // Registers/updates a rig's observed bounding box on the coordinator thread.
-    void recordRigObservation(uintptr_t rigAddr, uintptr_t collectionId, const WorldSphere& sphere, const char* name);
+    void recordRigObservation(uintptr_t rigAddr, uintptr_t collectionId, const WorldSphere& sphere, const char* name, bool isProtected = false);
 
     // Telemetry counters (relaxed atomic updates from hot paths)
     void addRigVeto() noexcept { m_rigVetoes.fetch_add(1u, std::memory_order_relaxed); }
@@ -151,7 +151,7 @@ private:
     SnapshotRing<RuntimeSnapshot, 40, 32> m_snapshots{};
     NodeCache<4096, 32> m_nodeCache{};
     RigPubTable<4096, 32> m_rigTable{};
-    PassGather<3, 2048> m_gather{};
+    PassGather<3, 8192> m_gather{};
 
     GameTrack m_gameTrack{};
     StickyPadState m_stickyPad{};
