@@ -742,8 +742,7 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
             float2 relObjMv = npcWm.xy - worldMv;
             float maxNpcRelPx = max(32.0, 0.033 * info.z);
             float relObjSq = dot(relObjMv, relObjMv);
-            if (relObjSq <= maxNpcRelPx * maxNpcRelPx &&
-                (relObjSq > 0.0625 || (hasPrevDepth && !priorOffscreen && !worldMatches))) {
+            if (relObjSq > 0.0625 && relObjSq <= maxNpcRelPx * maxNpcRelPx) {
                 bool npcAccept = true;
                 if (hasPrevDepth && !priorOffscreen && relObjSq > 1.0) {
                     bool npcWorldMatches = worldMatches;

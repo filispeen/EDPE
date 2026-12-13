@@ -4232,6 +4232,116 @@ int main() {
         if (static_npc_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) {
             return 616;
         }
+
+        // Disoccluded & world-matched regression with prevSceneDepth (hasPrevDepth = true):
+        // (a) Stationary npcWm (relObjSq == 0) on a !worldMatches pixel stays kClassDisoccluded.
+        // (b) Swapped/bogus +3px npcWm (relObjSq > 1.0) when worldMatches == true and destination
+        //     mismatches prevSceneDepth is rejected and stays kClassWorld.
+        // (c) Valid moving +3px npcWm on a !worldMatches pixel resolves as kClassWeapon.
+        std::array<std::uint64_t, 16> prev_npc_mismatch_depths{};
+        prev_npc_mismatch_depths.fill(static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(0.25f)) |
+                                      (static_cast<std::uint64_t>(0x04u) << 32));
+        D3D11_SUBRESOURCE_DATA prev_npc_mismatch_init{prev_npc_mismatch_depths.data(), 4 * sizeof(std::uint64_t), 0};
+        ComPtr<ID3D11Texture2D> prev_npc_mismatch_tex;
+        ComPtr<ID3D11ShaderResourceView> prev_npc_mismatch_srv;
+        if (FAILED(device->CreateTexture2D(&vm_depth_desc, &prev_npc_mismatch_init, &prev_npc_mismatch_tex)) ||
+            FAILED(device->CreateShaderResourceView(prev_npc_mismatch_tex.Get(), &view_desc, &prev_npc_mismatch_srv))) {
+            return 617;
+        }
+        // (a) Stationary npcWm + !worldMatches at pixel (0, 1) -> must remain kClassDisoccluded.
+        if (!pass.render(em_depth_srv.Get(), walkPrev, walkPrev, 4, 4,
+                0.0f, 0.0f, 0.0f, 0.0f, false, prev_npc_mismatch_srv.Get(),
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, npc_tracker.weaponMotionSrv(), nullptr, nullptr, 0u,
+                /*clampCockpit=*/false, /*enableReactiveOutput=*/true, /*inSrv=*/false,
+                nullptr) ||
+            !pass.pixelClassTexture()) {
+            return 618;
+        }
+        context->CopyResource(cls_rb.Get(), pass.pixelClassTexture());
+        if (FAILED(context->Map(cls_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 619;
+        const std::uint8_t static_disoccl_cls = (static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch)[0];
+        context->Unmap(cls_rb.Get(), 0);
+        if (static_disoccl_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Disoccluded)) {
+            return 620;
+        }
+
+        // Fast-moving +3.0 px npcWm (prev_quad shifted +1.5 NDC relative to cur_quad) -> relObjSq = 9.0 > 4.0.
+        const std::array<float, 24> prev_fast_quad = {
+            0.5f,  1.0f, npc_d, 1.0f,
+            2.5f,  1.0f, npc_d, 1.0f,
+            0.5f, -1.0f, npc_d, 1.0f,
+            2.5f,  1.0f, npc_d, 1.0f,
+            2.5f, -1.0f, npc_d, 1.0f,
+            0.5f, -1.0f, npc_d, 1.0f,
+        };
+        npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
+        uint32_t off3 = 0;
+        if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off3, true)) return 621;
+        context->UpdateSubresource(npc_tracker.currentSoBuffer(), 0, &quad_box, prev_fast_quad.data(), 0, 0);
+        npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
+        uint32_t off4 = 0;
+        if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off4, true)) return 622;
+        context->UpdateSubresource(npc_tracker.currentSoBuffer(), 0, &quad_box, prev_quad.data(), 0, 0);
+        if (!npc_tracker.resolve(context.Get(), 0.0f, 0.0f, 0.0f, 0.0f, false, em_depth_srv.Get()) ||
+            npc_tracker.matchedNpcDrawCount() != 1u || !npc_tracker.weaponMotionSrv()) {
+            return 623;
+        }
+        // (b) Swapped/bogus +3px npcWm at (0, 1) when worldMatches == true (prevSceneDepth = 0.01f at (0, 1),
+        //     0.25f at destination col 3) -> rejected cleanly into kClassWorld.
+        prev_npc_mismatch_depths[1 * 4 + 0] = static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(0.01f)) |
+                                             (static_cast<std::uint64_t>(0x04u) << 32);
+        ComPtr<ID3D11Texture2D> prev_npc_world_tex;
+        ComPtr<ID3D11ShaderResourceView> prev_npc_world_srv;
+        if (FAILED(device->CreateTexture2D(&vm_depth_desc, &prev_npc_mismatch_init, &prev_npc_world_tex)) ||
+            FAILED(device->CreateShaderResourceView(prev_npc_world_tex.Get(), &view_desc, &prev_npc_world_srv))) {
+            return 624;
+        }
+        if (!pass.render(em_depth_srv.Get(), walkPrev, walkPrev, 4, 4,
+                0.0f, 0.0f, 0.0f, 0.0f, false, prev_npc_world_srv.Get(),
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, npc_tracker.weaponMotionSrv(), nullptr, nullptr, 0u,
+                /*clampCockpit=*/false, /*enableReactiveOutput=*/true, /*inSrv=*/false,
+                nullptr) ||
+            !pass.pixelClassTexture()) {
+            return 625;
+        }
+        context->CopyResource(cls_rb.Get(), pass.pixelClassTexture());
+        if (FAILED(context->Map(cls_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 626;
+        const std::uint8_t bogus_npc_cls = (static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch)[0];
+        context->Unmap(cls_rb.Get(), 0);
+        if (bogus_npc_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) {
+            return 627;
+        }
+
+        // (c) Valid +3px npcWm at (0, 1) on a !worldMatches pixel -> resolves as kClassWeapon.
+        prev_npc_mismatch_depths[1 * 4 + 0] = static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(0.25f)) |
+                                             (static_cast<std::uint64_t>(0x04u) << 32);
+        prev_npc_mismatch_depths[1 * 4 + 3] = static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(0.01f)) |
+                                             (static_cast<std::uint64_t>(0x04u) << 32);
+        prev_npc_mismatch_depths[2 * 4 + 3] = prev_npc_mismatch_depths[1 * 4 + 3];
+        ComPtr<ID3D11Texture2D> prev_npc_match_tex;
+        ComPtr<ID3D11ShaderResourceView> prev_npc_match_srv;
+        if (FAILED(device->CreateTexture2D(&vm_depth_desc, &prev_npc_mismatch_init, &prev_npc_match_tex)) ||
+            FAILED(device->CreateShaderResourceView(prev_npc_match_tex.Get(), &view_desc, &prev_npc_match_srv))) {
+            return 628;
+        }
+        if (!pass.render(em_depth_srv.Get(), walkPrev, walkPrev, 4, 4,
+                0.0f, 0.0f, 0.0f, 0.0f, false, prev_npc_match_srv.Get(),
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, npc_tracker.weaponMotionSrv(), nullptr, nullptr, 0u,
+                /*clampCockpit=*/false, /*enableReactiveOutput=*/true, /*inSrv=*/false,
+                nullptr) ||
+            !pass.pixelClassTexture()) {
+            return 629;
+        }
+        context->CopyResource(cls_rb.Get(), pass.pixelClassTexture());
+        if (FAILED(context->Map(cls_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 630;
+        const std::uint8_t valid_fast_npc_cls = (static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch)[0];
+        context->Unmap(cls_rb.Get(), 0);
+        if (valid_fast_npc_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
+            return 631;
+        }
     }
 
     // 3) Verify MotionPass direct-write into external shared UAV outputs and clean revert to internal outputs.

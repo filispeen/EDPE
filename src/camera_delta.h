@@ -197,9 +197,9 @@ inline bool isStereoEyeOrIpdProbe(
     const Vec3 residual = candPos - predictedPos;
     const float resDist = length(residual);
     const float speed = length(last_velocity);
-    // Longitudinal speed variation / dt jitter during fast ship flight (>= 0.50 m/frame)
+    // Longitudinal speed variation / dt jitter during fast ship flight (>= 0.25 m/frame)
     // is never an orthogonal stereo eye or cockpit head probe.
-    if (speed >= 0.50f && resDist > 1e-5f &&
+    if (speed >= 0.25f && resDist > 1e-5f &&
         std::fabs(dot(residual, last_velocity)) >= 0.85f * resDist * speed) {
         return false;
     }

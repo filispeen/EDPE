@@ -78,8 +78,7 @@ void StationMotionTracker::shutdown() {
     device_.Reset();
     active_ = false;
     loggedActive_ = false;
-    consecutiveValidFrames_ = 0;
-    missedValidFrames_ = 0;
+    temporalGate_.reset();
     lastInlierCount_ = 0;
     lastRotationDeg_ = 0.0;
     diagFrameCounter_ = 0;
@@ -94,8 +93,7 @@ void StationMotionTracker::resetHistory() {
     curPoolRes_ = nullptr;
     curSnapshotFrame_ = ~0ull;
     active_ = false;
-    consecutiveValidFrames_ = 0;
-    missedValidFrames_ = 0;
+    temporalGate_.reset();
     lastInlierCount_ = 0;
     lastRotationDeg_ = 0.0;
 }
@@ -228,23 +226,27 @@ bool StationMotionTracker::solveAndUpload(ID3D11DeviceContext* context,
         const bool stateChanged = (active_ != wasActive);
         const uint64_t frameIdx = diagFrameCounter_++;
         if (stateChanged || (frameIdx % 60ull) == 0ull) {
-            wchar_t msg[256]{};
+            wchar_t msg[320]{};
             swprintf_s(msg,
-                L"EDPE: StationMotion diag (active=%u inliers=%u rotDeg=%.4f rmsM=%.4f kabsch=%u maxPxDelta=%.3f)",
+                L"EDPE: StationMotion diag (active=%u inliers=%u rotDeg=%.4f rmsM=%.4f kabsch=%u maxPxDelta=%.3f span=%.0f meanD=%.0f maxD=%.0f vRot=%.3f vTr=%.2f)",
                 active_ ? 1u : 0u,
                 s.inlierCount,
                 s.rotationDeg,
                 s.rmsErrorM,
                 s.usedKabsch ? 1u : 0u,
-                s.maxPxDelta);
+                s.maxPxDelta,
+                s.spatialSpanM,
+                s.meanDistM,
+                s.maxDistM,
+                s.viewRotDeg,
+                s.viewTransM);
             EdpeLog(msg);
         }
     };
 
     StationMotionSolution sol{};
     if (reset) {
-        consecutiveValidFrames_ = 0;
-        missedValidFrames_ = 0;
+        temporalGate_.reset();
         prevPoses_ = std::move(curPoses_);
         prevPoolRes_ = curPoolRes_;
         curPoses_.clear();
@@ -254,9 +256,7 @@ bool StationMotionTracker::solveAndUpload(ID3D11DeviceContext* context,
     }
 
     if (curPoses_.empty()) {
-        if (++missedValidFrames_ > 2u) {
-            consecutiveValidFrames_ = 0;
-        }
+        temporalGate_.update(sol, false);
         maybeLogDiag(sol);
         return false;
     }
@@ -270,15 +270,7 @@ bool StationMotionTracker::solveAndUpload(ID3D11DeviceContext* context,
     curPoses_.clear();
     curPoolRes_ = nullptr;
 
-    if (!sol.valid || !context || !device) {
-        if (!context || !device || ++missedValidFrames_ > 2u) {
-            consecutiveValidFrames_ = 0;
-        }
-        maybeLogDiag(sol);
-        return false;
-    }
-    missedValidFrames_ = 0;
-    if (++consecutiveValidFrames_ < kMinStationConsecutiveFrames) {
+    if (!temporalGate_.update(sol, context != nullptr && device != nullptr)) {
         maybeLogDiag(sol);
         return false;
     }
@@ -310,8 +302,7 @@ bool StationMotionTracker::solveAndUpload(ID3D11DeviceContext* context,
 void StationMotionTracker::commitFrameWithoutSolve(bool reset) {
     std::lock_guard<std::mutex> lock(mutex_);
     active_ = false;
-    consecutiveValidFrames_ = 0;
-    missedValidFrames_ = 0;
+    temporalGate_.reset();
     lastInlierCount_ = 0;
     lastRotationDeg_ = 0.0;
     if (reset) {

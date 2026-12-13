@@ -26,7 +26,8 @@ inline constexpr uint32_t kMaxInstancePoolRecords = 32768u;
 inline constexpr uint32_t kMinStationClusterInliers = 16u;
 inline constexpr float kMinStationSpatialSpanM = 180.0f;
 inline constexpr float kMinStationRotDegPerFrame = 0.015f;
-inline constexpr uint32_t kMinStationConsecutiveFrames = 3u;
+inline constexpr uint32_t kMinStationConsecutiveFrames = 5u;
+inline constexpr uint32_t kMinStationSteadyLockFrames = 8u;
 inline constexpr float kMaxStationRotDegPerFrame = 0.5f;
 inline constexpr float kStationMinDepthZ = 8.0f;
 
@@ -52,11 +53,85 @@ struct StationMotionSolution {
     double rotationDeg = 0.0;
     double rmsErrorM = 0.0;
     double maxPxDelta = 0.0;
+    double spatialSpanM = 0.0;
+    double meanDistM = 0.0;
+    double maxDistM = 0.0;
+    double viewRotDeg = 0.0;
+    double viewTransM = 0.0;
     double deltaR[9]{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}; // X_prev = deltaR * X_cur + deltaT
     double deltaT[3]{0.0, 0.0, 0.0};
     float bboxMin[3]{0.0f, 0.0f, 0.0f};
     float bboxMax[3]{0.0f, 0.0f, 0.0f};
     CelestialRecord record{};
+};
+
+// Temporal gate requiring sustained, axis- and rate-consistent station rotation
+// before arming StationMotion, preventing 1-on/1-off false flickers on stationary
+// Fleet Carriers while tolerating an isolated 1-frame miss after a steady lock.
+struct StationMotionTemporalGate {
+    uint32_t consecutiveValidFrames = 0u;
+    uint32_t steadyValidRun = 0u;
+    uint32_t missedValidFrames = 0u;
+    bool hasPrevValid = false;
+    double prevAxis[3]{0.0, 0.0, 0.0};
+    double prevRotDeg = 0.0;
+
+    void reset() noexcept {
+        consecutiveValidFrames = 0u;
+        steadyValidRun = 0u;
+        missedValidFrames = 0u;
+        hasPrevValid = false;
+        prevAxis[0] = 0.0;
+        prevAxis[1] = 0.0;
+        prevAxis[2] = 0.0;
+        prevRotDeg = 0.0;
+    }
+
+    bool update(const StationMotionSolution& sol, bool canActivate) noexcept {
+        if (!sol.valid || !canActivate) {
+            const bool hadLongLock = (steadyValidRun >= kMinStationSteadyLockFrames);
+            steadyValidRun = 0u;
+            if (!canActivate || !hadLongLock || ++missedValidFrames > 1u) {
+                reset();
+            }
+            return false;
+        }
+
+        const double ax = sol.deltaR[7] - sol.deltaR[5];
+        const double ay = sol.deltaR[2] - sol.deltaR[6];
+        const double az = sol.deltaR[3] - sol.deltaR[1];
+        const double axisLen = std::sqrt(ax * ax + ay * ay + az * az);
+        const bool axisValid = std::isfinite(axisLen) && (axisLen > 1e-6);
+        const double nx = axisValid ? (ax / axisLen) : 0.0;
+        const double ny = axisValid ? (ay / axisLen) : 0.0;
+        const double nz = axisValid ? (az / axisLen) : 0.0;
+
+        if (hasPrevValid) {
+            const double axisDot = axisValid
+                ? (nx * prevAxis[0] + ny * prevAxis[1] + nz * prevAxis[2])
+                : -1.0;
+            const double rateTol = (std::max)(0.03, 0.50 * (std::max)(sol.rotationDeg, prevRotDeg));
+            if (!axisValid || axisDot < 0.96 || std::fabs(sol.rotationDeg - prevRotDeg) > rateTol) {
+                consecutiveValidFrames = 0u;
+                steadyValidRun = 0u;
+                missedValidFrames = 0u;
+            }
+        }
+
+        missedValidFrames = 0u;
+        ++consecutiveValidFrames;
+        ++steadyValidRun;
+        if (axisValid) {
+            prevAxis[0] = nx;
+            prevAxis[1] = ny;
+            prevAxis[2] = nz;
+            prevRotDeg = sol.rotationDeg;
+            hasPrevValid = true;
+        } else {
+            hasPrevValid = false;
+        }
+        return consecutiveValidFrames >= kMinStationConsecutiveFrames;
+    }
 };
 
 inline Quat4 canonicalizeQuat(Quat4 q) {
@@ -877,6 +952,7 @@ inline StationMotionSolution solveRotatingStation(
     if (spatialSpan < kMinStationSpatialSpanM) {
         return sol; // Too small to be a rotating station (e.g. a single ship).
     }
+    double finalSpan = static_cast<double>(spatialSpan);
 
     const double invN = 1.0 / static_cast<double>(inliers.size());
     for (unsigned a = 0; a < 3; ++a) {
@@ -1029,6 +1105,7 @@ inline StationMotionSolution solveRotatingStation(
                         rmsErr = trimRms;
                         meanDist = tMeanDist * tInvN;
                         maxDist = tMaxDist;
+                        finalSpan = static_cast<double>(tSpan);
                         usedKabsch = true;
                     }
                 }
@@ -1068,8 +1145,18 @@ inline StationMotionSolution solveRotatingStation(
         static_cast<double>(record.relRow2[3]) * record.relRow2[3]);
 
     // Reject near-camera rigid clusters that co-rotate with the player's own camera
-    // (e.g. exterior hull/attachments on a large player ship during pitch/roll/yaw).
-    if (maxDist < 220.0 && viewRotDeg < 0.02 && viewTransM < 0.25) {
+    // (e.g. exterior hull/attachments on a large player ship during pitch/roll/yaw,
+    // allowing modest cockpit head-lag and 1-frame t33 lever-arm lag).
+    const double camDx = static_cast<double>(camNow.worldFromView[3]) - camPrev.worldFromView[3];
+    const double camDy = static_cast<double>(camNow.worldFromView[7]) - camPrev.worldFromView[7];
+    const double camDz = static_cast<double>(camNow.worldFromView[11]) - camPrev.worldFromView[11];
+    const double camStepM = std::sqrt(camDx * camDx + camDy * camDy + camDz * camDz);
+    const bool isPlayerShipScale =
+        (maxDist < 280.0 && meanDist < 180.0) ||
+        (finalSpan < 260.0 && maxDist < 320.0);
+    if (isPlayerShipScale &&
+        viewRotDeg < (std::max)(0.035, 0.35 * refinedRotDeg) &&
+        viewTransM < (std::max)(0.50, 0.45 * camStepM)) {
         return sol;
     }
 
@@ -1090,6 +1177,11 @@ inline StationMotionSolution solveRotatingStation(
     sol.rotationDeg = refinedRotDeg;
     sol.rmsErrorM = rmsErr;
     sol.maxPxDelta = maxPxDelta;
+    sol.spatialSpanM = finalSpan;
+    sol.meanDistM = meanDist;
+    sol.maxDistM = maxDist;
+    sol.viewRotDeg = viewRotDeg;
+    sol.viewTransM = viewTransM;
     for (int i = 0; i < 9; ++i) sol.deltaR[i] = refR[i];
     for (int i = 0; i < 3; ++i) {
         sol.deltaT[i] = refT[i];
@@ -1179,8 +1271,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_;
     bool active_ = false;
     bool loggedActive_ = false;
-    uint32_t consecutiveValidFrames_ = 0;
-    uint32_t missedValidFrames_ = 0;
+    StationMotionTemporalGate temporalGate_{};
     uint32_t lastInlierCount_ = 0;
     double lastRotationDeg_ = 0.0;
     uint64_t diagFrameCounter_ = 0;

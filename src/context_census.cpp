@@ -1196,7 +1196,7 @@ inline void commitMainCamera(unsigned long long rendered_frame, bool& out_scene_
         s_world_zoom_fallback_parse_ok = false;
         s_world_zoom_fallback_world_scale_err = 1e30f;
 
-        if (useProbeOrientationFallback || useProbePositionHold) {
+        if (!out_scene_cut && (useProbeOrientationFallback || useProbePositionHold)) {
             static unsigned s_probe_orient_tokens = 0;
             static unsigned long long s_probe_orient_refill_frame = ~0ull;
             if (ContextCensusIsJitterActive() &&

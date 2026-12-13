@@ -782,5 +782,17 @@ int main() {
         if (!edpe::isReflectionOrAuxiliaryCamera(fwdWithHeadProbe, identity(), fwdFlightVel)) return 164;
     }
 
+    // 43. Moderate lateral strafe (0.30 m/frame >= 0.25 m/frame) with collinear IPD-sized
+    // longitudinal speed jitter (0.0682 m or 0.1364 m) must NOT be flagged as an IPD probe.
+    {
+        const edpe::Vec3 lateralVel{0.30f, 0.0f, 0.0f};
+        for (float jitterStep : {0.0682f, 0.1364f}) {
+            auto strafeAccel = identity();
+            strafeAccel.worldFromView[3] = 0.30f + jitterStep;
+            if (edpe::isStereoEyeOrIpdProbe(strafeAccel, identity(), lateralVel)) return 165;
+            if (edpe::isReflectionOrAuxiliaryCamera(strafeAccel, identity(), lateralVel)) return 166;
+        }
+    }
+
     return 0;
 }

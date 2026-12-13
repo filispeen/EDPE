@@ -854,6 +854,152 @@ int main() {
         }
     }
 
+    // 15. Large rotating/maneuvering player ship with cockpit head-lag & t33 lever-arm lag
+    // (spatialSpan ~ 193m, maxDist ~ 190m, meanDist ~ 112m, viewRot ~ 0.05 deg, viewTrans ~ 0.35m
+    // during 1.8m camera step) must be rejected so Fleet Carrier / ship maneuvers never flicker StationMotion.
+    {
+        constexpr uint32_t kW = 3440, kH = 1440;
+        const Quat4 qShip = axisAngleQuat(0.0, 1.0, 0.0, 0.30);
+        const Quat4 qCamLag = axisAngleQuat(0.0, 1.0, 0.0, 0.25);
+        double rShip[9]{};
+        double rCamLag[9]{};
+        quatToMat3(qShip, rShip);
+        quatToMat3(qCamLag, rCamLag);
+
+        CameraProjection camPrev = makeIdentityCamera(0.0, 0.0, 0.0);
+        CameraProjection camNow = camPrev;
+        for (unsigned r = 0; r < 3; ++r) {
+            for (unsigned c = 0; c < 3; ++c) {
+                camNow.worldFromView[r * 4 + c] = static_cast<float>(rCamLag[r * 3 + c]);
+            }
+        }
+        camNow.worldFromView[11] = 1.8f;
+
+        std::vector<InstancePose> prevPoses, curPoses;
+        for (uint32_t i = 0; i < 24u; ++i) {
+            const double localP[3] = {
+                -60.0 + static_cast<double>(i % 3u) * 60.0,
+                -10.0 + static_cast<double>((i / 3u) % 2u) * 20.0,
+                30.0 + static_cast<double>(i / 6u) * 50.0
+            };
+            double rotP[3]{};
+            rotateVec(rShip, localP, rotP);
+
+            const Quat4 baseQ = axisAngleQuat(0.0, 0.0, 1.0, static_cast<double>(i) * 9.0);
+            const Quat4 curQ = canonicalizeQuat(quatMul(qShip, baseQ));
+            uint32_t loP = 0, hiP = 0, loC = 0, hiC = 0;
+            packQuat(baseQ, loP, hiP);
+            packQuat(curQ, loC, hiC);
+
+            InstancePose pPrev{};
+            pPrev.slot = 2800u + i;
+            pPrev.signature = 0xF00000ull + i;
+            pPrev.scale = 1.0f;
+            pPrev.pos[0] = static_cast<float>(localP[0]);
+            pPrev.pos[1] = static_cast<float>(localP[1]);
+            pPrev.pos[2] = static_cast<float>(localP[2]);
+            pPrev.q = unpackInstanceQuat(loP, hiP);
+
+            InstancePose pCur = pPrev;
+            pCur.pos[0] = static_cast<float>(rotP[0]);
+            pCur.pos[1] = static_cast<float>(rotP[1]);
+            pCur.pos[2] = static_cast<float>(rotP[2] + 1.45);
+            pCur.q = unpackInstanceQuat(loC, hiC);
+
+            prevPoses.push_back(pPrev);
+            curPoses.push_back(pCur);
+        }
+
+        const StationMotionSolution sol = solveRotatingStation(prevPoses, curPoses, camNow, camPrev, kW, kH);
+        if (sol.valid) {
+            std::printf("FAIL: maneuvering large ship with head/lever lag triggered StationMotion (span=%.1f viewRot=%.3f viewTrans=%.2f)\n",
+                sol.spatialSpanM, sol.viewRotDeg, sol.viewTransM);
+            return 26;
+        }
+    }
+
+    // 16. StationMotionTemporalGate: blocks 1-on/1-off flickering, requires 5 consistent frames
+    // to arm, tolerates 1 isolated miss only after >= 8 steady frames, and resets on axis/rate jumps.
+    {
+        auto makeSol = [](double ax, double ay, double az, double deg) -> StationMotionSolution {
+            StationMotionSolution s{};
+            s.valid = true;
+            s.rotationDeg = deg;
+            const Quat4 q = axisAngleQuat(ax, ay, az, deg);
+            quatToMat3(q, s.deltaR);
+            return s;
+        };
+        const StationMotionSolution invalidSol{};
+        const StationMotionSolution steadyZ = makeSol(0.0, 0.0, 1.0, 0.08);
+        const StationMotionSolution shiftedX = makeSol(1.0, 0.0, 0.0, 0.08);
+        const StationMotionSolution fastZ = makeSol(0.0, 0.0, 1.0, 0.35);
+
+        StationMotionTemporalGate gate{};
+        for (int i = 0; i < 20; ++i) {
+            const bool active = gate.update((i % 2 == 0) ? steadyZ : invalidSol, true);
+            if (active) {
+                std::printf("FAIL: 1-on/1-off flicker armed StationMotionTemporalGate at frame %d\n", i);
+                return 27;
+            }
+        }
+
+        gate.reset();
+        for (int f = 1; f <= 4; ++f) {
+            if (gate.update(steadyZ, true)) {
+                std::printf("FAIL: gate armed too early at frame %d\n", f);
+                return 28;
+            }
+        }
+        for (int f = 5; f <= 8; ++f) {
+            if (!gate.update(steadyZ, true)) {
+                std::printf("FAIL: gate failed to stay active at frame %d\n", f);
+                return 29;
+            }
+        }
+        // One isolated miss after >= 8 steady frames suspends for 1 frame, then recovers immediately.
+        if (gate.update(invalidSol, true)) {
+            std::printf("FAIL: gate remained active during missed frame\n");
+            return 30;
+        }
+        if (!gate.update(steadyZ, true)) {
+            std::printf("FAIL: gate failed to recover after single isolated miss post-steady-lock\n");
+            return 31;
+        }
+        // A second miss before rebuilding 8 steady frames resets the gate completely.
+        if (gate.update(invalidSol, true)) {
+            std::printf("FAIL: gate remained active on second miss\n");
+            return 32;
+        }
+        for (int f = 1; f <= 4; ++f) {
+            if (gate.update(steadyZ, true)) {
+                std::printf("FAIL: gate failed to require full 5-frame warmup after reset\n");
+                return 33;
+            }
+        }
+        if (!gate.update(steadyZ, true)) {
+            std::printf("FAIL: gate failed to re-arm on 5th consecutive frame\n");
+            return 34;
+        }
+        // Axis jump resets warmup.
+        if (gate.update(shiftedX, true)) {
+            std::printf("FAIL: gate did not reset on rotation axis change\n");
+            return 35;
+        }
+        for (int f = 2; f <= 4; ++f) {
+            if (gate.update(shiftedX, true)) return 36;
+        }
+        if (!gate.update(shiftedX, true)) return 37;
+        // Rate jump resets warmup.
+        const StationMotionSolution slowX = makeSol(1.0, 0.0, 0.0, 0.08);
+        const StationMotionSolution fastX = makeSol(1.0, 0.0, 0.0, 0.35);
+        (void)slowX;
+        (void)fastZ;
+        if (gate.update(fastX, true)) {
+            std::printf("FAIL: gate did not reset on angular rate jump\n");
+            return 38;
+        }
+    }
+
     std::printf("PASS: station_motion_test\n");
     return 0;
 }
