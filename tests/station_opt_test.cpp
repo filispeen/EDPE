@@ -1338,6 +1338,145 @@ void testCobraWorldSphereAndWaitingAboardGuard() {
     CHECK(sawWaitingAboard);
 }
 
+void testRigVetoProtectionAndRedockReset() {
+    auto coord = std::make_unique<Coordinator>();
+    coord->setEnabled(true);
+    coord->setSunShadowsEnabled(true);
+
+    constexpr uintptr_t kPadObj = 0x910000;
+    constexpr uintptr_t kSharedRig = 0x920001;
+    constexpr uintptr_t kProtectedRig = 0x920002;
+    constexpr uintptr_t kFarRig = 0x920003;
+
+    PadCandidate pad{0xA100, {0.0f, 0.0f, 0.0f}, PadSize::kMedium, 'A', true};
+    ShellCandidate shell{0xB100, {{0.0f, 0.0f, 0.0f}, {}, true}, {40.0f, 20.0f, 40.0f}, PadSize::kMedium, false, true};
+
+    uint64_t t = 50000;
+    auto pushR = [&](int r0, int r1) {
+        PadOwnerFields f{};
+        coord->padTable().recordReader(kPadObj, 0, r0, t, f);
+        coord->padTable().recordReader(kPadObj, 1, r1, t, f);
+    };
+    auto makeIn = [&](bool docked, bool aboard, bool originShifted) {
+        SyntheticFrameInput in{};
+        in.nowMs = t;
+        in.statusKnown = true;
+        in.docked = docked;
+        in.aboard = aboard;
+        in.hasCamera = true;
+        in.cameraPos = {0.0f, 3.0f, 0.0f};
+        in.originShifted = originShifted;
+        in.pads = &pad;
+        in.padCount = 1;
+        in.shells = &shell;
+        in.shellCount = 1;
+        in.totalRecords = 150;
+        return in;
+    };
+
+    // 1. Shared rig receives an interior node then an exterior node with collectionId=0:
+    //    union bounds must span both -> kMixed (never kOutside).
+    coord->recordRigObservation(kSharedRig, 0, {{0.0f, 2.0f, 0.0f}, 5.0f}, "BayWall", false);
+    coord->recordRigObservation(kSharedRig, 0, {{500.0f, 0.0f, 0.0f}, 5.0f}, "ExtTurret", false);
+    // 2. Protected rig (pad/shell/mechanism/ownShip) must NEVER be vetoed even if far.
+    coord->recordRigObservation(kProtectedRig, 0, {{500.0f, 0.0f, 0.0f}, 5.0f}, "LandingPad_M", true);
+    // 3. Truly exterior rig with no protected nodes IS vetoed when sealed.
+    coord->recordRigObservation(kFarRig, 0, {{500.0f, 0.0f, 0.0f}, 5.0f}, "ExtTower", false);
+
+    for (uint32_t i = 0; i < SealState::kCamEnterFrames; ++i) {
+        t += 16;
+        pushR(1, 1);
+        coord->stepFrame(makeIn(true, true, false));
+    }
+    CHECK(coord->sealState().sealed);
+
+    using RigRes = RigPubTable<4096, 32>::LookupResult;
+    CHECK(coord->rigTable().queryAndStep(kSharedRig) == RigRes::kAllow);
+    CHECK(coord->rigTable().queryAndStep(kProtectedRig) == RigRes::kAllow);
+    CHECK(coord->rigTable().queryAndStep(kFarRig) == RigRes::kVeto);
+
+    // 4. Undock -> clears stale m_rigs so kFarRig from 1st hangar is NOT vetoed on 2nd docking.
+    t += 16;
+    coord->stepFrame(makeIn(false, true, false));
+    CHECK(!coord->sealState().sealed);
+
+    // 5. Redock into a new hangar and re-seal without re-observing kFarRig:
+    for (uint32_t i = 0; i < SealState::kCamEnterFrames; ++i) {
+        t += 16;
+        pushR(1, 1);
+        coord->stepFrame(makeIn(true, true, false));
+    }
+    CHECK(coord->sealState().sealed);
+    CHECK(coord->rigTable().queryAndStep(kFarRig) == RigRes::kMiss);
+}
+
+void testConcourseSunShadowCascadeSkip() {
+    auto coord = std::make_unique<Coordinator>();
+    coord->setEnabled(true);
+    coord->setSunShadowsEnabled(true);
+
+    constexpr uintptr_t kPadObj = 0x930000;
+    uint64_t t = 10000;
+    auto pushR = [&](int r0, int r1) {
+        PadOwnerFields f{};
+        coord->padTable().recordReader(kPadObj, 0, r0, t, f);
+        coord->padTable().recordReader(kPadObj, 1, r1, t, f);
+    };
+    auto step = [&](bool docked, bool aboard, bool originShifted) {
+        SyntheticFrameInput in{};
+        in.nowMs = t;
+        in.statusKnown = true;
+        in.docked = docked;
+        in.aboard = aboard;
+        in.originShifted = originShifted;
+        in.totalRecords = 100;
+        coord->stepFrame(in);
+    };
+
+    // 1. On foot in station concourse with sun off (r0=1) and no shiftHold -> skip shadow cascade
+    t += 16;
+    pushR(1, 1);
+    step(true, false, false);
+    CHECK(!coord->sealState().sealed);
+    CHECK(coord->shouldSkipSunDraw());
+    CHECK(coord->shouldSkipSunShadowCascade());
+
+    // 2. Origin shift on foot -> shiftHold pauses shadow cascade skip until 2500 ms elapse
+    t += 16;
+    pushR(1, 1);
+    step(true, false, true);
+    CHECK(coord->sealState().shiftHold);
+    CHECK(!coord->shouldSkipSunShadowCascade());
+
+    t += 2600;
+    pushR(1, 1);
+    step(true, false, false);
+    CHECK(!coord->sealState().shiftHold);
+    CHECK(coord->shouldSkipSunShadowCascade());
+
+    // 3. On foot on outpost surface (r0=0, sun ON) -> must NOT skip shadow cascade
+    t += 16;
+    pushR(0, 0);
+    step(true, false, false);
+    CHECK(!coord->shouldSkipSunDraw());
+    CHECK(!coord->shouldSkipSunShadowCascade());
+
+    // 4. Seated in ship, unsealed, even with r0=1 -> must NOT skip shadow cascade until sealed
+    t += 16;
+    pushR(1, 1);
+    step(true, true, false);
+    CHECK(!coord->sealState().sealed);
+    CHECK(coord->shouldSkipSunDraw());
+    CHECK(!coord->shouldSkipSunShadowCascade());
+
+    // 5. Shadow optimization setting OFF -> must NOT skip in concourse
+    coord->setSunShadowsEnabled(false);
+    t += 16;
+    pushR(1, 1);
+    step(true, false, false);
+    CHECK(!coord->shouldSkipSunShadowCascade());
+}
+
 } // namespace
 
 int main() {
@@ -1355,6 +1494,8 @@ int main() {
     testHookGatePolicyAndSehFaultGuard();
     testPadReaderRetNormalization();
     testCobraWorldSphereAndWaitingAboardGuard();
+    testRigVetoProtectionAndRedockReset();
+    testConcourseSunShadowCascadeSkip();
 #ifdef _WIN32
     testD3D11WriteMaskAndSunShadowWarp();
 #endif

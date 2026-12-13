@@ -419,11 +419,19 @@ bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr
                 ws.push(ev);
             }
         }
-        if (currentRig != 0 && snap->fullPass) {
+        bool isOwnShipForRig = false;
+        if (snap->ownShipPrefix[0] != '\0' && nce.isShipCandidate) {
+            const size_t plen = std::strlen(snap->ownShipPrefix);
+            isOwnShipForRig = (std::strncmp(nce.name, snap->ownShipPrefix, plen) == 0) &&
+                              (nce.name[plen] == '_' || nce.name[plen] == '\0');
+        }
+        const bool isProtectedNode = isSpecial || isOwnShipForRig;
+        if (currentRig != 0 && (snap->fullPass || isProtectedNode)) {
             GatherEvent ev{};
             ev.kind = GatherEventKind::kRigAssoc;
             ev.addr = currentRig;
-            ev.auxAddr = node;
+            ev.auxAddr = 0; // Do not pass per-node address as rig collectionId
+            ev.rigProtected = isProtectedNode;
             ev.pos = sphere.center;
             ev.radius = sphere.radius;
             ev.threadTag = tls.threadTag;
@@ -585,7 +593,7 @@ void Coordinator::logLine(const char* line) const noexcept {
 }
 
 void Coordinator::recordRigObservation(
-    uintptr_t rigAddr, uintptr_t collectionId, const WorldSphere& sphere, const char* name) {
+    uintptr_t rigAddr, uintptr_t collectionId, const WorldSphere& sphere, const char* name, bool isProtected) {
     if (rigAddr == 0 || !isFinite(sphere.center) || !std::isfinite(sphere.radius)) return;
     RigCoordinatorEntry* found = nullptr;
     for (auto& r : m_rigs) {
@@ -603,6 +611,9 @@ void Coordinator::recordRigObservation(
         found = &m_rigs.back();
     } else if (collectionId != 0 && found->collectionId != collectionId) {
         rigReassociate(*found, collectionId);
+    }
+    if (isProtected) {
+        found->hasProtectedNode = true;
     }
 
     const float r = std::max(0.0f, sphere.radius);
@@ -631,7 +642,9 @@ void Coordinator::republishRigs(const WorldBox& box, bool sealed) {
     m_rigPubScratch.clear();
     const uint32_t epoch = m_rigTable.currentEpoch();
     for (auto& r : m_rigs) {
-        if (!sealed || !box.valid || !r.hasBounds) {
+        if (r.hasProtectedNode) {
+            r.verdict = RigVerdict::kMixed;
+        } else if (!sealed || !box.valid || !r.hasBounds) {
             r.verdict = RigVerdict::kUnknown;
         } else {
             const Vec3 center = (r.boundsMin + r.boundsMax) * 0.5f;
@@ -831,7 +844,15 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     if (in.originShifted && wasSealed) {
         logLine("EDPE [StationOpt]: origin shift");
     }
-    if (m_seal.shouldBumpRigEpoch) {
+    const bool clearStaleRigs =
+        !docked ||
+        hangarChanged ||
+        in.originShifted ||
+        (m_seal.releasedThisStep && m_seal.lastReleaseReason == ReleaseReason::kPadMissing);
+    if (clearStaleRigs && !m_rigs.empty()) {
+        m_rigs.clear();
+        m_rigTable.bumpRigEpoch();
+    } else if (m_seal.shouldBumpRigEpoch) {
         m_rigTable.bumpRigEpoch();
     }
     if (m_seal.enteredSealThisStep) {
@@ -899,8 +920,13 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     }
 
     m_skipSunDraw.store(m_sun.sunSkipped, std::memory_order_release);
-    m_skipSunShadowCascade.store(m_seal.sealed && m_sun.sunSkipped && shadowOptOn,
-                                 std::memory_order_release);
+    // Skip D16 sun shadow cascade while sealed in hangar OR on foot in a sun-off
+    // station concourse (outside floating-origin shiftHold). Never skips while
+    // seated in an unsealed ship (elevator/launch/surface) or on outpost surface (r0=0).
+    const bool allowShadowSkip =
+        m_sun.sunSkipped && shadowOptOn &&
+        (m_seal.sealed || (docked && !aboard && !m_seal.shiftHold));
+    m_skipSunShadowCascade.store(allowShadowSkip, std::memory_order_release);
 
     // 9. Republish rig verdicts and immutable RuntimeSnapshot
     republishRigs(m_worldCell, m_seal.sealed);
@@ -1131,7 +1157,7 @@ void onPresentBoundary() noexcept {
                     }
                     break;
                 case GatherEventKind::kRigAssoc:
-                    coord.recordRigObservation(ev.addr, ev.auxAddr, {ev.pos, ev.radius}, ev.name);
+                    coord.recordRigObservation(ev.addr, ev.auxAddr, {ev.pos, ev.radius}, ev.name, ev.rigProtected);
                     break;
                 case GatherEventKind::kRenderCtx:
                     if (isPlausibleWorldCoord(ev.pos)) {

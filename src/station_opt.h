@@ -107,7 +107,7 @@ public:
     }
 
     // Registers/updates a rig's observed bounding box on the coordinator thread.
-    void recordRigObservation(uintptr_t rigAddr, uintptr_t collectionId, const WorldSphere& sphere, const char* name);
+    void recordRigObservation(uintptr_t rigAddr, uintptr_t collectionId, const WorldSphere& sphere, const char* name, bool isProtected = false);
 
     // Telemetry counters (relaxed atomic updates from hot paths)
     void addRigVeto() noexcept { m_rigVetoes.fetch_add(1u, std::memory_order_relaxed); }
