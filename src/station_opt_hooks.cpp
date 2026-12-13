@@ -62,10 +62,10 @@ bool sehWriteU8(uintptr_t dst, uint8_t val, SehFaultSite site) noexcept {
     }
 }
 
-bool sehWriteU32(uintptr_t dst, uint32_t val, SehFaultSite site) noexcept {
+bool sehWriteU64(uintptr_t dst, uint64_t val, SehFaultSite site) noexcept {
     if (!isValidUserPtr(dst)) return false;
     __try {
-        *reinterpret_cast<volatile uint32_t*>(dst) = val;
+        *reinterpret_cast<volatile uint64_t*>(dst) = val;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         noteSehFault(site);
@@ -195,19 +195,25 @@ struct RigScope {
 // Detours
 // ============================================================================
 
+// Elite build 337337 (RVA 0x439F860) ABI:
+//   RCX (a1)      = renderCtx
+//   RDX (a2)      = viewMask (64-bit bitmask, NOT a pointer)
+//   R8  (a3)      = lodNibblesPtr (32-byte LOD table)
+//   R9D (a4)      = frameTag (written to [record + 0x230])
+//   [RSP+0x28](a5)= record (RDI = [RBP + 0x1F0]; +0x18 node, +0x208 qword viewMask, +0x234 admitted)
 uint64_t __fastcall detourAdmissionStore(
-    uintptr_t renderCtx, uintptr_t record, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
-    const uint64_t ret = g_origStore ? g_origStore(renderCtx, record, a3, a4, a5) : 0u;
+    uintptr_t renderCtx, uintptr_t viewMask, uintptr_t lodNibbles, uintptr_t frameTag, uintptr_t record) {
+    const uint64_t ret = g_origStore ? g_origStore(renderCtx, viewMask, lodNibbles, frameTag, record) : 0u;
     if (g_storeGate.load(std::memory_order_acquire) != 0u && g_cb.afterStore) {
         uintptr_t node = 0u;
         const bool gotNode = sehReadPtr(record + kRecordNodeOffset, node, SehFaultSite::kStoreNode);
         if (!g_storeProbeCaptured.load(std::memory_order_relaxed)) {
             if (!g_storeProbeCaptured.exchange(true, std::memory_order_acq_rel)) {
                 g_probeA1.store(renderCtx, std::memory_order_relaxed);
-                g_probeA2.store(record, std::memory_order_relaxed);
-                g_probeA3.store(a3, std::memory_order_relaxed);
-                g_probeA4.store(a4, std::memory_order_relaxed);
-                g_probeA5.store(a5, std::memory_order_relaxed);
+                g_probeA2.store(viewMask, std::memory_order_relaxed);
+                g_probeA3.store(lodNibbles, std::memory_order_relaxed);
+                g_probeA4.store(frameTag, std::memory_order_relaxed);
+                g_probeA5.store(record, std::memory_order_relaxed);
                 g_probeNode.store(gotNode ? node : 0u, std::memory_order_relaxed);
             }
         }
@@ -248,9 +254,13 @@ void __fastcall detourRigVeto(uintptr_t rig, uintptr_t poseCtx) {
 
 template <int kIdx>
 void __fastcall detourProducerB(uintptr_t rec, uintptr_t owner, uintptr_t a3, uintptr_t a4) {
-    if (g_producerBGate.load(std::memory_order_acquire) != 0u && g_cb.producerBVeto) {
-        if (g_cb.producerBVeto(rec, owner)) {
-            return;
+    // 0x370D280 (kIdx == 1) takes a ref-counted handle wrapper in RCX rather than a render record;
+    // fail-open on kIdx == 1 so it never dereferences non-record memory as record+0x18.
+    if constexpr (kIdx == 0) {
+        if (g_producerBGate.load(std::memory_order_acquire) != 0u && g_cb.producerBVeto) {
+            if (g_cb.producerBVeto(rec, owner)) {
+                return;
+            }
         }
     }
     if (g_origProdB[kIdx]) {
@@ -338,7 +348,7 @@ bool sehReadCString(uintptr_t addr, char* outBuf, size_t maxLen, SehFaultSite si
 bool sehCullRecord(uintptr_t recordAddr) noexcept {
     if (!isValidUserPtr(recordAddr)) return false;
     const bool okAdmitted = sehWriteU8(recordAddr + kRecordAdmittedOffset, 0u, SehFaultSite::kCullWrite);
-    const bool okMask = sehWriteU32(recordAddr + kRecordViewMaskOffset, 0u, SehFaultSite::kCullWrite);
+    const bool okMask = sehWriteU64(recordAddr + kRecordViewMaskOffset, 0ull, SehFaultSite::kCullWrite);
     return okAdmitted && okMask;
 }
 
