@@ -16,6 +16,7 @@ constexpr uint32_t kLoadingMeshMagic = 0x4D504445u; // "EDPM"
 constexpr uint32_t kLoadingMeshVersion = 1u;
 constexpr uint32_t kMaxLoadingMeshBones = 48u;
 constexpr uint32_t kLoadingScreenHoloIndexCount = 231870u;
+constexpr float kLoadingScreenTurntableScale = 0.8f;
 
 struct LoadingMeshHeader {
     uint32_t magic;
@@ -82,6 +83,10 @@ public:
     uint64_t replacedDrawCount() const { return replacedDrawCount_.load(std::memory_order_relaxed); }
     uint32_t lastMatchedIndexCount() const { return lastMatchedIndexCount_.load(std::memory_order_relaxed); }
     bool isAssetReady() const { return assetLoaded_.load(std::memory_order_relaxed); }
+    bool hasReplacedInFrame(uint64_t frameIndex) const {
+        return frameIndex != ~0ull &&
+               lastReplacedFrame_.load(std::memory_order_relaxed) == frameIndex;
+    }
 
     bool tryReplaceDrawIndexedInstanced(ID3D11DeviceContext* context,
                                         UINT indexCount,
@@ -89,7 +94,8 @@ public:
                                         UINT startIndex,
                                         INT baseVertex,
                                         UINT startInstance,
-                                        DrawIndexedInstancedFn origDraw);
+                                        DrawIndexedInstancedFn origDraw,
+                                        uint64_t frameIndex = ~0ull);
 
     void shutdown();
 
@@ -122,6 +128,8 @@ private:
     std::atomic<float> animSpeed_{1.0f};
     std::atomic<uint64_t> replacedDrawCount_{0};
     std::atomic<uint32_t> lastMatchedIndexCount_{0};
+    std::atomic<uint64_t> lastReplacedFrame_{~0ull};
+    std::atomic<UINT> lastReplacedStartInstance_{~0u};
     std::atomic<bool> assetLoaded_{false};
     std::atomic<bool> loggedMismatch_{false};
 };

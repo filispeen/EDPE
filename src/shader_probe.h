@@ -33,7 +33,8 @@ constexpr GUID kEdpeVsProjCbGuid =
 constexpr GUID kEdpePsFrostedBackdropGuid =
     {0x6c42d91f, 0x8e3a, 0x4b12, {0xa5, 0x71, 0x2d, 0x90, 0x4e, 0xc8, 0x3b, 0x54}};
 
-// Cached tag (uint8_t: 1) for the Elite Dangerous loading-screen character hologram shaders.
+// Cached tag (uint8_t: 1 = legacy <=4.4 cb1[275] origin, 2 = Odyssey 4.5+ cb1[274] origin)
+// for the Elite Dangerous loading-screen character/ship hologram vertex shader.
 constexpr GUID kEdpeLoadingHoloVsGuid =
     {0xd4a9e312, 0x7b4c, 0x4c9a, {0x91, 0x33, 0x5f, 0x82, 0xa1, 0x0b, 0x66, 0xe7}};
 
@@ -65,4 +66,28 @@ inline bool EdpeMatchesDxbcHash(const void* bytecode, std::size_t size,
            d[1] == EdpeByteSwap32(h1) &&
            d[2] == EdpeByteSwap32(h2) &&
            d[3] == EdpeByteSwap32(h3);
+}
+
+constexpr std::uint8_t kEdpeLoadingHoloVsTagLegacy = 1u;
+constexpr std::uint8_t kEdpeLoadingHoloVsTag45 = 2u;
+
+inline std::uint8_t EdpeClassifyLoadingHoloVs(const void* bytecode, std::size_t size) {
+    // Odyssey 4.5+ (build 337337): reads render origin from cb1[274].xyz.
+    if (EdpeMatchesDxbcHash(bytecode, size, 0x2a5762aau, 0xc2799fc6u, 0xab6764bdu, 0xbc2ea9a4u)) {
+        return kEdpeLoadingHoloVsTag45;
+    }
+    // Legacy <= 4.4: reads render origin from cb1[275].xyz.
+    if (EdpeMatchesDxbcHash(bytecode, size, 0x85c510eeu, 0xeee8af00u, 0x72ea964bu, 0x915a7889u)) {
+        return kEdpeLoadingHoloVsTagLegacy;
+    }
+    return 0u;
+}
+
+inline bool EdpeIsLoadingHoloPs(const void* bytecode, std::size_t size) {
+    // Odyssey 4.5+ (build 337337): reads cb1[276..278].
+    if (EdpeMatchesDxbcHash(bytecode, size, 0x459acbe1u, 0x65046491u, 0x144e7406u, 0x1f610d96u)) {
+        return true;
+    }
+    // Legacy <= 4.4: reads cb1[277..279].
+    return EdpeMatchesDxbcHash(bytecode, size, 0xcdb8de4cu, 0x3ba248aau, 0xbf32bb26u, 0x864a5b22u);
 }

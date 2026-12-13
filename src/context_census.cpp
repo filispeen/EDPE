@@ -7643,9 +7643,11 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
     if (immediate) {
         observeLoadingHologramDraw(context, index_count, instance_count);
     }
-    if (forward && instance_count == 1u && index_count >= 1000u) {
-        if (edpe::LoadingMeshReplacer::instance().tryReplaceDrawIndexedInstanced(
-                context, index_count, instance_count, start_index, base_vertex, start_instance, forward)) {
+    auto& dancer = edpe::LoadingMeshReplacer::instance();
+    const uint64_t curFrame = last_present_frame.load(std::memory_order_relaxed);
+    if (forward && instance_count == 1u && (index_count >= 1000u || dancer.hasReplacedInFrame(curFrame))) {
+        if (dancer.tryReplaceDrawIndexedInstanced(
+                context, index_count, instance_count, start_index, base_vertex, start_instance, forward, curFrame)) {
             if (immediate) {
                 invalidatePrimaryShadowIfCtx(context);
             }

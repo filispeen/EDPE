@@ -81,9 +81,8 @@ HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
             (*shader)->SetPrivateData(
                 kEdpeDxbcDigestGuid, 16u, static_cast<const uint8_t*>(bytecode) + 4);
         }
-        if (EdpeMatchesDxbcHash(bytecode, size, 0x85c510eeu, 0xeee8af00u, 0x72ea964bu, 0x915a7889u)) {
-            const uint8_t tag = 1u;
-            (*shader)->SetPrivateData(kEdpeLoadingHoloVsGuid, sizeof(tag), &tag);
+        if (const uint8_t holoVsTag = EdpeClassifyLoadingHoloVs(bytecode, size); holoVsTag != 0u) {
+            (*shader)->SetPrivateData(kEdpeLoadingHoloVsGuid, sizeof(holoVsTag), &holoVsTag);
         }
         if (size <= 65536) {
             // Always retain VS bytecode (<= 64 KiB, same as PS) so WeaponMotionTracker can
@@ -109,7 +108,7 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
             (*shader)->SetPrivateData(
                 kEdpeDxbcDigestGuid, 16u, static_cast<const uint8_t*>(bytecode) + 4);
         }
-        if (EdpeMatchesDxbcHash(bytecode, size, 0xcdb8de4cu, 0x3ba248aau, 0xbf32bb26u, 0x864a5b22u)) {
+        if (EdpeIsLoadingHoloPs(bytecode, size)) {
             const uint8_t tag = 1u;
             (*shader)->SetPrivateData(kEdpeLoadingHoloPsGuid, sizeof(tag), &tag);
         }
