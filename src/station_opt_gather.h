@@ -24,6 +24,7 @@ struct GatherEvent {
     GatherEventKind kind = GatherEventKind::kNone;
     PadSize padSize = PadSize::kNone;
     char padSuffix = '\0';
+    bool rigProtected = false;
     uintptr_t addr = 0;
     uintptr_t auxAddr = 0; // e.g., rigAddr or renderCtx or collectionId
     Vec3 pos{};
@@ -110,6 +111,24 @@ public:
 
         bool push(const GatherEvent& ev) noexcept {
             if (!slot) return false;
+            const uint32_t idx = slot->writeCursor.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= kMaxEvents) {
+                slot->overflowed.store(true, std::memory_order_release);
+                return false;
+            }
+            slot->events[idx] = ev;
+            return true;
+        }
+
+        // Best-effort push for high-volume non-critical events (ship samples, non-protected rigs).
+        // Stops before the reserved priority headroom without marking the pass overflowed.
+        bool pushBestEffort(const GatherEvent& ev) noexcept {
+            if (!slot) return false;
+            constexpr uint32_t kReserve = (kMaxEvents > 512u) ? 512u : (kMaxEvents / 4u);
+            constexpr uint32_t kSoftCap = static_cast<uint32_t>(kMaxEvents) - kReserve;
+            if (slot->writeCursor.load(std::memory_order_relaxed) >= kSoftCap) {
+                return false;
+            }
             const uint32_t idx = slot->writeCursor.fetch_add(1u, std::memory_order_relaxed);
             if (idx >= kMaxEvents) {
                 slot->overflowed.store(true, std::memory_order_release);
