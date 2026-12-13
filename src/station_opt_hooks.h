@@ -189,6 +189,11 @@ struct StoreProbeSample {
     uintptr_t a4 = 0;
     uintptr_t a5 = 0;
     uintptr_t node = 0;
+    uintptr_t a1Ptr40 = 0;
+    bool hasLiveCam40 = false;
+    Vec3 liveCam40{};
+    bool hasLiveCam580 = false;
+    Vec3 liveCam580{};
 };
 
 // Pure hook gate policy: guarantees zero per-record overhead in space, on planets, menus, or on foot.

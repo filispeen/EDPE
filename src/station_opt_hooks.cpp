@@ -31,6 +31,15 @@ std::atomic<uintptr_t> g_probeA3{0u};
 std::atomic<uintptr_t> g_probeA4{0u};
 std::atomic<uintptr_t> g_probeA5{0u};
 std::atomic<uintptr_t> g_probeNode{0u};
+std::atomic<uintptr_t> g_probeA1Ptr40{0u};
+std::atomic<bool> g_probeHasCam40{false};
+std::atomic<float> g_probeCam40X{0.0f};
+std::atomic<float> g_probeCam40Y{0.0f};
+std::atomic<float> g_probeCam40Z{0.0f};
+std::atomic<bool> g_probeHasCam580{false};
+std::atomic<float> g_probeCam580X{0.0f};
+std::atomic<float> g_probeCam580Y{0.0f};
+std::atomic<float> g_probeCam580Z{0.0f};
 
 inline void noteSehFault(SehFaultSite site) noexcept {
     g_sehFaults.fetch_add(1u, std::memory_order_relaxed);
@@ -215,6 +224,25 @@ uint64_t __fastcall detourAdmissionStore(
                 g_probeA4.store(frameTag, std::memory_order_relaxed);
                 g_probeA5.store(record, std::memory_order_relaxed);
                 g_probeNode.store(gotNode ? node : 0u, std::memory_order_relaxed);
+                uintptr_t ptr40 = 0u;
+                if (sehReadPtr(renderCtx + 0x40u, ptr40, SehFaultSite::kRenderCtxCam)) {
+                    g_probeA1Ptr40.store(ptr40, std::memory_order_relaxed);
+                    Vec3 c40{};
+                    if (isValidUserPtr(ptr40) &&
+                        sehReadVec3(ptr40 + 0x540u, c40, SehFaultSite::kRenderCtxCam)) {
+                        g_probeCam40X.store(c40.x, std::memory_order_relaxed);
+                        g_probeCam40Y.store(c40.y, std::memory_order_relaxed);
+                        g_probeCam40Z.store(c40.z, std::memory_order_relaxed);
+                        g_probeHasCam40.store(true, std::memory_order_release);
+                    }
+                }
+                Vec3 c580{};
+                if (sehReadVec3(renderCtx + kRenderCtxView0Origin, c580, SehFaultSite::kRenderCtxCam)) {
+                    g_probeCam580X.store(c580.x, std::memory_order_relaxed);
+                    g_probeCam580Y.store(c580.y, std::memory_order_relaxed);
+                    g_probeCam580Z.store(c580.z, std::memory_order_relaxed);
+                    g_probeHasCam580.store(true, std::memory_order_release);
+                }
             }
         }
         if (gotNode && isValidUserPtr(node)) {
@@ -534,6 +562,23 @@ StoreProbeSample getStoreProbeSample() noexcept {
     out.a4 = g_probeA4.load(std::memory_order_relaxed);
     out.a5 = g_probeA5.load(std::memory_order_relaxed);
     out.node = g_probeNode.load(std::memory_order_relaxed);
+    out.a1Ptr40 = g_probeA1Ptr40.load(std::memory_order_relaxed);
+    out.hasLiveCam40 = g_probeHasCam40.load(std::memory_order_acquire);
+    if (out.hasLiveCam40) {
+        out.liveCam40 = {
+            g_probeCam40X.load(std::memory_order_relaxed),
+            g_probeCam40Y.load(std::memory_order_relaxed),
+            g_probeCam40Z.load(std::memory_order_relaxed)
+        };
+    }
+    out.hasLiveCam580 = g_probeHasCam580.load(std::memory_order_acquire);
+    if (out.hasLiveCam580) {
+        out.liveCam580 = {
+            g_probeCam580X.load(std::memory_order_relaxed),
+            g_probeCam580Y.load(std::memory_order_relaxed),
+            g_probeCam580Z.load(std::memory_order_relaxed)
+        };
+    }
     return out;
 }
 

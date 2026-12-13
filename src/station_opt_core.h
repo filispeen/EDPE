@@ -41,6 +41,12 @@ inline float length(const Vec3& v) {
 inline bool isFinite(const Vec3& v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
+inline bool isPlausibleWorldCoord(const Vec3& v) noexcept {
+    return isFinite(v) &&
+           std::fabs(v.x) < 1.0e6f &&
+           std::fabs(v.y) < 1.0e6f &&
+           std::fabs(v.z) < 1.0e6f;
+}
 inline Vec3 normalizeOr(const Vec3& v, const Vec3& fallback) {
     const float l = length(v);
     if (!(l > 1e-6f) || !std::isfinite(l)) return fallback;
@@ -79,6 +85,12 @@ struct WorldSphere {
     Vec3 center{};
     float radius = 0.0f;
 };
+
+inline bool isPlausibleSphere(const WorldSphere& s) noexcept {
+    return isPlausibleWorldCoord(s.center) &&
+           std::isfinite(s.radius) &&
+           s.radius >= 0.0f && s.radius < 1.0e6f;
+}
 
 struct LocalBox {
     Vec3 center{};

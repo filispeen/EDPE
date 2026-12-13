@@ -1162,6 +1162,14 @@ void testPadReaderRetNormalization() {
     CHECK(q.r1 == 1);
     CHECK(q.r1Fresh);
     CHECK(q.padInHangar);
+
+    // Coordinate & sphere plausibility bounds (reject bit-pattern garbage like 3.63e35)
+    CHECK(isPlausibleWorldCoord({12.5f, -4.0f, 180.0f}));
+    CHECK(!isPlausibleWorldCoord({3.638e35f, 0.0f, 0.0f}));
+    CHECK(!isPlausibleWorldCoord({-2.498e15f, 0.0f, 0.0f}));
+    CHECK(isPlausibleSphere({{10.0f, 20.0f, 30.0f}, 45.0f}));
+    CHECK(!isPlausibleSphere({{3.638e35f, 0.0f, 0.0f}, 0.0f}));
+    CHECK(!isPlausibleSphere({{0.0f, 0.0f, 0.0f}, -1.0f}));
 }
 
 } // namespace

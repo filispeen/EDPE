@@ -63,8 +63,8 @@ bool readNodeCached(
     NodeCacheEntry& outEntry) noexcept {
     if (nodeAddr == 0) return false;
     uintptr_t textPtr = 0;
-    // Cobra node name pointer at node+0x10 (defensively SEH-read)
-    if (!sehReadPtr(nodeAddr + 0x10u, textPtr, SehFaultSite::kNodeTextPtr) || !isValidUserPtr(textPtr)) {
+    // Cobra node name pointer at node+0x00 (verified on Elite build 337337: *(node+0x00)="SA_Station_01_Apex")
+    if (!sehReadPtr(nodeAddr + 0x00u, textPtr, SehFaultSite::kNodeTextPtr) || !isValidUserPtr(textPtr)) {
         return false;
     }
     uint64_t head[2]{0u, 0u};
@@ -105,7 +105,7 @@ bool readRecordSphereSeh(uintptr_t recordAddr, WorldSphere& outSphere) noexcept 
     }
     outSphere.center = {raw[0], raw[1], raw[2]};
     outSphere.radius = raw[3];
-    return isFinite(outSphere.center) && std::isfinite(outSphere.radius);
+    return isPlausibleSphere(outSphere);
 }
 
 
@@ -122,6 +122,25 @@ bool isPrintableAsciiName(const char* s, size_t minLen) noexcept {
     return len >= minLen && s[len] == '\0' && hasAlpha;
 }
 
+bool readLiveRenderCtxCamSeh(uintptr_t renderCtx, Vec3& outCam) noexcept {
+    if (!isValidUserPtr(renderCtx)) return false;
+    uintptr_t ptr40 = 0u;
+    if (sehReadPtr(renderCtx + 0x40u, ptr40, SehFaultSite::kRenderCtxCam) && isValidUserPtr(ptr40)) {
+        Vec3 c{};
+        if (sehReadVec3(ptr40 + 0x540u, c, SehFaultSite::kRenderCtxCam) && isPlausibleWorldCoord(c)) {
+            outCam = c;
+            return true;
+        }
+    }
+    Vec3 c{};
+    if (sehReadVec3(renderCtx + kRenderCtxView0Origin, c, SehFaultSite::kRenderCtxCam) &&
+        isPlausibleWorldCoord(c)) {
+        outCam = c;
+        return true;
+    }
+    return false;
+}
+
 void formatOneShotNodeProbe(const StoreProbeSample& probe, char* outBuf, size_t outCap) noexcept {
     if (!outBuf || outCap == 0) return;
     outBuf[0] = '\0';
@@ -136,64 +155,54 @@ void formatOneShotNodeProbe(const StoreProbeSample& probe, char* outBuf, size_t 
     };
 
     advance(std::snprintf(outBuf + pos, outCap - pos, "%s", "EDPE [StationOpt]: probe-layout"));
-    if (pos + 1 < outCap && isValidUserPtr(probe.a5)) {
-        float sp[4]{};
-        if (sehReadBytes(probe.a5 + 0x30u, sp, sizeof(sp), SehFaultSite::kRecordSphere)) {
-            advance(std::snprintf(outBuf + pos, outCap - pos,
-                                  " rec30=(%.1f,%.1f,%.1f,r=%.1f)",
-                                  static_cast<double>(sp[0]), static_cast<double>(sp[1]),
-                                  static_cast<double>(sp[2]), static_cast<double>(sp[3])));
+    if (pos + 1 < outCap && isValidUserPtr(probe.node)) {
+        uintptr_t namePtr = 0u;
+        char nbuf[32]{};
+        if (sehReadPtr(probe.node + 0x00u, namePtr, SehFaultSite::kNodeTextPtr) &&
+            isValidUserPtr(namePtr) &&
+            sehReadCString(namePtr, nbuf, sizeof(nbuf), SehFaultSite::kNodeTextStr) &&
+            isPrintableAsciiName(nbuf, 2)) {
+            advance(std::snprintf(outBuf + pos, outCap - pos, " name=\"%s\"", nbuf));
         }
     }
-    if (pos + 1 < outCap && isValidUserPtr(probe.a1)) {
-        float cam[3]{};
-        if (sehReadBytes(probe.a1 + 0x580u, cam, sizeof(cam), SehFaultSite::kRenderCtxCam)) {
-            advance(std::snprintf(outBuf + pos, outCap - pos,
-                                  " cam580=(%.1f,%.1f,%.1f)",
-                                  static_cast<double>(cam[0]), static_cast<double>(cam[1]),
-                                  static_cast<double>(cam[2])));
-        }
+    if (pos + 1 < outCap) {
+        advance(std::snprintf(outBuf + pos, outCap - pos, " a1p40=0x%llX",
+                              static_cast<unsigned long long>(probe.a1Ptr40)));
+    }
+    if (pos + 1 < outCap && probe.hasLiveCam40) {
+        advance(std::snprintf(outBuf + pos, outCap - pos, " lcam40=(%.1f,%.1f,%.1f)",
+                              static_cast<double>(probe.liveCam40.x),
+                              static_cast<double>(probe.liveCam40.y),
+                              static_cast<double>(probe.liveCam40.z)));
+    }
+    if (pos + 1 < outCap && probe.hasLiveCam580) {
+        advance(std::snprintf(outBuf + pos, outCap - pos, " lcam580=(%.1f,%.1f,%.1f)",
+                              static_cast<double>(probe.liveCam580.x),
+                              static_cast<double>(probe.liveCam580.y),
+                              static_cast<double>(probe.liveCam580.z)));
     }
 
-    int hits = 0;
-    if (isValidUserPtr(probe.node)) {
-        for (uintptr_t off = 0x00u; off <= 0x98u && hits < 4 && pos + 1 < outCap; off += 0x08u) {
-            char sbuf[32]{};
-            if (sehReadCString(probe.node + off, sbuf, sizeof(sbuf), SehFaultSite::kNodeTextStr) &&
-                isPrintableAsciiName(sbuf, 4)) {
-                advance(std::snprintf(outBuf + pos, outCap - pos,
-                                      " node+0x%02X=\"%s\"", static_cast<unsigned>(off), sbuf));
-                ++hits;
-                continue;
-            }
-            uintptr_t ptr = 0;
-            if (!sehReadPtr(probe.node + off, ptr, SehFaultSite::kNodeTextPtr) || !isValidUserPtr(ptr)) {
-                continue;
-            }
-            if (sehReadCString(ptr, sbuf, sizeof(sbuf), SehFaultSite::kNodeTextStr) &&
-                isPrintableAsciiName(sbuf, 3)) {
-                advance(std::snprintf(outBuf + pos, outCap - pos,
-                                      " *(node+0x%02X)=\"%s\"", static_cast<unsigned>(off), sbuf));
-                ++hits;
-                continue;
-            }
-            static constexpr uintptr_t kSubOffs[3] = {0x00u, 0x08u, 0x10u};
-            for (uintptr_t sub : kSubOffs) {
-                uintptr_t ptr2 = 0;
-                if (sehReadPtr(ptr + sub, ptr2, SehFaultSite::kNodeTextPtr) && isValidUserPtr(ptr2) &&
-                    sehReadCString(ptr2, sbuf, sizeof(sbuf), SehFaultSite::kNodeTextStr) &&
-                    isPrintableAsciiName(sbuf, 3)) {
-                    advance(std::snprintf(outBuf + pos, outCap - pos,
-                                          " *(*(node+0x%02X)+0x%02X)=\"%s\"",
-                                          static_cast<unsigned>(off), static_cast<unsigned>(sub), sbuf));
-                    ++hits;
-                    break;
-                }
-            }
+    // Scan heap record (a5) for plausible world bounding spheres (xyz + r)
+    int recHits = 0;
+    if (isValidUserPtr(probe.a5)) {
+        for (uintptr_t off = 0x20u; off <= 0x1F0u && recHits < 4 && pos + 1 < outCap; off += 0x10u) {
+            float f[4]{};
+            if (!sehReadBytes(probe.a5 + off, f, sizeof(f), SehFaultSite::kRecordSphere)) continue;
+            const WorldSphere s{{f[0], f[1], f[2]}, f[3]};
+            if (!isPlausibleSphere(s)) continue;
+            const bool hasNonZero = (std::fabs(f[0]) > 0.01f || std::fabs(f[1]) > 0.01f ||
+                                     std::fabs(f[2]) > 0.01f);
+            if (!hasNonZero || s.radius < 0.05f || s.radius > 50000.0f) continue;
+            advance(std::snprintf(outBuf + pos, outCap - pos,
+                                  " rec+0x%02X=(%.1f,%.1f,%.1f,r=%.1f)",
+                                  static_cast<unsigned>(off),
+                                  static_cast<double>(f[0]), static_cast<double>(f[1]),
+                                  static_cast<double>(f[2]), static_cast<double>(f[3])));
+            ++recHits;
         }
     }
-    if (hits == 0 && pos + 1 < outCap) {
-        advance(std::snprintf(outBuf + pos, outCap - pos, "%s", " nodeStr=none"));
+    if (recHits == 0 && pos + 1 < outCap) {
+        advance(std::snprintf(outBuf + pos, outCap - pos, "%s", " recSp=none"));
     }
 }
 
@@ -279,11 +288,14 @@ bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr
             }
         }
         if (renderCtx != 0 && (tls.sampleCounter & 63u) == 0u) {
-            GatherEvent ev{};
-            ev.kind = GatherEventKind::kRenderCtx;
-            ev.auxAddr = renderCtx;
-            ev.threadTag = tls.threadTag;
-            ws.push(ev);
+            Vec3 liveCam{};
+            if (readLiveRenderCtxCamSeh(renderCtx, liveCam)) {
+                GatherEvent ev{};
+                ev.kind = GatherEventKind::kRenderCtx;
+                ev.pos = liveCam;
+                ev.threadTag = tls.threadTag;
+                ws.push(ev);
+            }
         }
         if (currentRig != 0 && snap->fullPass) {
             GatherEvent ev{};
@@ -745,7 +757,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
                 static_cast<unsigned long long>(probe.a5),
                 static_cast<unsigned long long>(probe.node));
             logLine(wbuf);
-            if (mergedPadCount == 0 && mergedShellCount == 0 && probe.valid) {
+            if (probe.valid) {
                 char pbuf[384]{};
                 formatOneShotNodeProbe(probe, pbuf, sizeof(pbuf));
                 if (pbuf[0] != '\0') {
@@ -945,10 +957,11 @@ void onPresentBoundary() noexcept {
     MechanismSample mechs[MechanismLatch::kMaxSlots]{};
     size_t mechCount = 0;
 
-    // Track most active renderCtx thread for view-0 camera origin
-    uintptr_t bestRenderCtx = 0;
+    // Track most active renderCtx thread's live-captured camera origin
+    bool hasBestCam = false;
+    Vec3 bestCamOrigin{};
     uint32_t bestThreadHits = 0;
-    struct ThreadHit { uint32_t tag; uint32_t hits; uintptr_t ctx; };
+    struct ThreadHit { uint32_t tag; uint32_t hits; Vec3 cam; };
     ThreadHit hits[16]{};
     size_t hitCount = 0;
 
@@ -999,25 +1012,27 @@ void onPresentBoundary() noexcept {
                     coord.recordRigObservation(ev.addr, ev.auxAddr, {ev.pos, ev.radius}, ev.name);
                     break;
                 case GatherEventKind::kRenderCtx:
-                    if (ev.auxAddr != 0) {
+                    if (isPlausibleWorldCoord(ev.pos)) {
                         bool found = false;
                         for (size_t h = 0; h < hitCount; ++h) {
                             if (hits[h].tag == ev.threadTag) {
                                 ++hits[h].hits;
-                                hits[h].ctx = ev.auxAddr;
+                                hits[h].cam = ev.pos;
                                 if (hits[h].hits > bestThreadHits) {
                                     bestThreadHits = hits[h].hits;
-                                    bestRenderCtx = ev.auxAddr;
+                                    bestCamOrigin = ev.pos;
+                                    hasBestCam = true;
                                 }
                                 found = true;
                                 break;
                             }
                         }
                         if (!found && hitCount < 16u) {
-                            hits[hitCount++] = {ev.threadTag, 1u, ev.auxAddr};
+                            hits[hitCount++] = {ev.threadTag, 1u, ev.pos};
                             if (1u > bestThreadHits) {
                                 bestThreadHits = 1u;
-                                bestRenderCtx = ev.auxAddr;
+                                bestCamOrigin = ev.pos;
+                                hasBestCam = true;
                             }
                         }
                     }
@@ -1030,15 +1045,11 @@ void onPresentBoundary() noexcept {
         in.totalRecords = 0u;
     }
 
-    // SEH-read camera view-0 origin from most active renderCtx (ctx + 0x40 + 0x540)
-    if (bestRenderCtx != 0) {
-        Vec3 camOrigin{};
-        if (sehReadVec3(bestRenderCtx + kRenderCtxView0Origin, camOrigin, SehFaultSite::kRenderCtxCam)) {
-            in.hasCamera = true;
-            in.cameraPos = camOrigin;
-            if (coord.camHold().valid && length(camOrigin - coord.camHold().pos) > 20.0f) {
-                in.originShifted = true;
-            }
+    if (hasBestCam) {
+        in.hasCamera = true;
+        in.cameraPos = bestCamOrigin;
+        if (coord.camHold().valid && length(bestCamOrigin - coord.camHold().pos) > 20.0f) {
+            in.originShifted = true;
         }
     }
 
