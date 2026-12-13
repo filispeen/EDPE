@@ -9,6 +9,7 @@
 #include "ngx_context.h"
 #include "capture_format.h"
 #include "config.h"
+#include "station_opt.h"
 #include "perf_overlay.h"
 #include "input_hook.h"
 #include "jitter_logger.h"
@@ -2642,6 +2643,42 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 "Tracks rotating Coriolis/Orbis/Ocellus exterior structures in normal space (automatically bypassed when docked, on foot, or in Supercruise).");
                         }
                         if (!backend_active) ImGui::EndDisabled();
+
+                        {
+                            bool optStations = cfg.optimizedStationsEnabled;
+                            if (toggleSwitch("Optimized Stations (Hangar Culling)", &optStations, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.optimizedStationsEnabled = optStations;
+                                edpe::station_opt::setEnabled(optStations);
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Culls exterior geometry and skips the deferred sun lighting pass while docked inside a closed hangar (stations, outposts, fleet carriers).");
+
+                            ImGui::Indent(14.0f * uiScale);
+                            if (!cfg.optimizedStationsEnabled) ImGui::BeginDisabled();
+                            bool optSunShadows = cfg.optimizedStationSunShadowsEnabled;
+                            if (toggleSwitch("Skip Sun Shadow Cascade in Hangar", &optSunShadows, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.optimizedStationSunShadowsEnabled = optSunShadows;
+                                edpe::station_opt::setSunShadowsEnabled(optSunShadows);
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Skips the D16 sun shadow cascade draws while sealed inside a closed hangar by clearing the shadow map to occluded depth.");
+                            if (!cfg.optimizedStationsEnabled) ImGui::EndDisabled();
+                            if (cfg.devMode) {
+                                const auto st = edpe::station_opt::getDebugStatus();
+                                ImGui::TextDisabled(
+                                    "StationOpt: %s (%s) hooks=%d pad=0x%llX shell=0x%llX rigVeto=%llu shadowSkip=%llu",
+                                    st.sealed ? "Sealed" : "Unsealed",
+                                    edpe::station_opt::releaseReasonName(st.lastReason),
+                                    st.hooksInstalled ? 1 : 0,
+                                    static_cast<unsigned long long>(st.ownPadAddr),
+                                    static_cast<unsigned long long>(st.shellAddr),
+                                    static_cast<unsigned long long>(st.rigVetoes),
+                                    static_cast<unsigned long long>(st.shadowDrawsSkipped));
+                            }
+                            ImGui::Unindent(14.0f * uiScale);
+                        }
 
                         if (!backend_active) ImGui::BeginDisabled();
                         float curMipOffset = cfg.mipLodBiasOffset;

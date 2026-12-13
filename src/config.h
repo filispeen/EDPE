@@ -210,6 +210,8 @@ public:
         if (motionScale < 0.0f || motionScale > 2.0f) motionScale = 1.0f;
         residualFlowEnabled = GetPrivateProfileIntW(L"Motion", L"ResidualFlow", 0, path.c_str()) != 0;
         stationMotionEnabled = GetPrivateProfileIntW(L"Motion", L"StationMotion", 1, path.c_str()) != 0;
+        optimizedStationsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStations", 1, path.c_str()) != 0;
+        optimizedStationSunShadowsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStationSunShadows", 1, path.c_str()) != 0;
         emissiveReactiveEnabled = GetPrivateProfileIntW(L"Motion", L"EmissiveReactive", 1, path.c_str()) != 0;
         GetPrivateProfileStringW(L"Motion", L"EmissiveReactiveScale", L"0.85", buf, 64, path.c_str());
         emissiveReactiveScale = static_cast<float>(_wtof(buf));
@@ -485,6 +487,10 @@ public:
         appendBool("StationMotion", stationMotionEnabled);
         appendBool("EmissiveReactive", emissiveReactiveEnabled);
         appendFloat("EmissiveReactiveScale", "%.2f", emissiveReactiveScale);
+
+        appendSection("Optimizations");
+        appendBool("OptimizedStations", optimizedStationsEnabled);
+        appendBool("OptimizedStationSunShadows", optimizedStationSunShadowsEnabled);
 
         appendSection("Overlay");
         appendBool("ShowPerfOverlay", showPerfOverlay);
@@ -1080,6 +1086,8 @@ public:
     float motionScale = 1.0f;
     bool residualFlowEnabled = false;
     bool stationMotionEnabled = true;
+    bool optimizedStationsEnabled = true;
+    bool optimizedStationSunShadowsEnabled = true;
     bool emissiveReactiveEnabled = true;
     float emissiveReactiveScale = 0.85f;
 
