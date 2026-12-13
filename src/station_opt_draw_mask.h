@@ -114,7 +114,7 @@ private:
 
 // ============================================================================
 // SunShadowCascadeTracker
-// Identifies 2048x1024 D16 (R16_TYPELESS / D16_UNORM) sun shadow cascade DSVs,
+// Identifies D16 (R16_TYPELESS / D16_UNORM) sun shadow cascade DSVs,
 // overrides ClearDepthStencilView to occluded depth when sealed && sunSkipped,
 // and gates depth-only draws targeting that DSV for the current frame.
 // ============================================================================
@@ -167,7 +167,8 @@ public:
             if (SUCCEEDED(res.As(&tex)) && tex) {
                 D3D11_TEXTURE2D_DESC desc{};
                 tex->GetDesc(&desc);
-                if (desc.Width == 2048u && desc.Height == 1024u &&
+                if (isSunShadowAtlasSize(desc.Width, desc.Height) &&
+                    desc.SampleDesc.Count == 1u &&
                     (desc.Format == DXGI_FORMAT_R16_TYPELESS ||
                      desc.Format == DXGI_FORMAT_D16_UNORM)) {
                     matched = true;
@@ -189,7 +190,7 @@ public:
     };
 
     // Evaluates ClearDepthStencilView on owner context. Returns overrideDepth=true
-    // ONLY when DSV is 2048x1024 D16, D3D11_CLEAR_DEPTH is set, shouldSkipCascade is true,
+    // ONLY when DSV is a sun shadow cascade D16 atlas, D3D11_CLEAR_DEPTH is set, shouldSkipCascade is true,
     // and sunShadowClearDecision() produces an unambiguous occluded depth.
     ClearOverrideResult onClearDepthStencilView(
         ID3D11DepthStencilView* dsv,
@@ -220,7 +221,7 @@ public:
         return out;
     }
 
-    // Returns true ONLY when this frame's ClearDepthStencilView on the 2048x1024 D16 DSV
+    // Returns true ONLY when this frame's ClearDepthStencilView on the sun shadow cascade D16 DSV
     // was overridden to occluded depth, shouldSkipCascade is still active, all OM RTVs
     // are nullptr (depth-only pass), and the currently bound OM DSV matches m_overriddenDsv.
     bool shouldSkipShadowDraw(ID3D11DeviceContext* ctx, bool shouldSkipCascade) const noexcept {

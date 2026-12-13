@@ -150,6 +150,27 @@ void testSealStateMachineAndPriority() {
         CHECK(p.sealed);
     }
 
+    // kPadMoved sets kPadMovedHoldMs (1500 ms) hold to suppress disembark/elevator chatter
+    {
+        SealState p = st;
+        uint64_t t = now + 100;
+        SealInput in = makeReadyInput(t);
+        in.padMoved = true;
+        sealStep(p, in);
+        CHECK(!p.sealed);
+        CHECK(p.lastReleaseReason == ReleaseReason::kPadMoved);
+        CHECK(p.shiftHold);
+
+        for (int i = 0; i < 15; ++i) {
+            t += 50; // total elapsed < 1500 ms
+            sealStep(p, makeReadyInput(t));
+            CHECK(!p.sealed);
+        }
+        t = now + 100 + SealState::kPadMovedHoldMs + 16;
+        engageSeal(p, t);
+        CHECK(p.sealed);
+    }
+
     // kPadMissing after 3 consecutive informative passes
     {
         SealState p = st;
@@ -270,6 +291,25 @@ void testSunAndSunShadowDecisions() {
     // Setting off restores sun
     sunStep(sun, false, true, 1, true);
     CHECK(!sun.sunSkipped);
+
+    // isSunShadowAtlasSize: matches 2/3/4-cascade horizontal D16 atlases, rejects square/other RTs
+    CHECK(isSunShadowAtlasSize(1024, 512));
+    CHECK(isSunShadowAtlasSize(1536, 512));
+    CHECK(isSunShadowAtlasSize(2048, 512));
+    CHECK(isSunShadowAtlasSize(2048, 1024));
+    CHECK(isSunShadowAtlasSize(3072, 1024));
+    CHECK(isSunShadowAtlasSize(4096, 1024));
+    CHECK(isSunShadowAtlasSize(4096, 2048));
+    CHECK(isSunShadowAtlasSize(6144, 2048));
+    CHECK(isSunShadowAtlasSize(8192, 2048));
+    CHECK(!isSunShadowAtlasSize(256, 256));
+    CHECK(!isSunShadowAtlasSize(512, 512));
+    CHECK(!isSunShadowAtlasSize(1024, 1024));
+    CHECK(!isSunShadowAtlasSize(2048, 2048));
+    CHECK(!isSunShadowAtlasSize(2560, 1440));
+    CHECK(!isSunShadowAtlasSize(3072, 2645));
+    CHECK(!isSunShadowAtlasSize(512, 1024));
+    CHECK(!isSunShadowAtlasSize(0, 0));
 
     // sunShadowClearDecision: fail-closed inversion
     auto d0 = sunShadowClearDecision(true, true, true, true, 0.0f);

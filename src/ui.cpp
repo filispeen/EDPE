@@ -2663,7 +2663,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 cfg.save();
                             }
                             setItemTooltipAllowDisabled(
-                                "Skips the 2048x1024 D16 sun shadow cascade draws while sealed inside a closed hangar by clearing the shadow map to occluded depth.");
+                                "Skips the D16 sun shadow cascade draws while sealed inside a closed hangar by clearing the shadow map to occluded depth.");
                             if (!cfg.optimizedStationsEnabled) ImGui::EndDisabled();
                             if (cfg.devMode) {
                                 const auto st = edpe::station_opt::getDebugStatus();

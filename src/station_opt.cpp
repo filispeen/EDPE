@@ -692,7 +692,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
 
     // 5. ShellMotion & MechanismLatch
     bool padMoved = false;
-    if (m_seal.sealed && m_lastShellXform.valid && ownPadIdx >= 0) {
+    if (informative && m_seal.sealed && m_lastShellXform.valid && ownPadIdx >= 0) {
         padMoved = m_shellMotion.update(m_lastShellXform, mergedPads[ownPadIdx].pos, false);
     }
 
@@ -721,7 +721,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     sIn.padR1 = padQ.r1Fresh ? padQ.r1 : -1;
     sIn.cameraInBay = cameraInBay;
     sIn.cameraOutsideDist = camOutDist;
-    sIn.validCell = m_worldCell.valid;
+    sIn.validCell = m_worldCell.valid && (m_seal.sealed || informative);
     sIn.mechanismMoved = mechEval.moved;
     sIn.mechanismsReturned = mechEval.allReturned;
     sIn.padMoved = padMoved;

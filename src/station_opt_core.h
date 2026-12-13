@@ -966,6 +966,7 @@ struct SealState {
     static constexpr uint32_t kCamLeaveFrames = 10;
     static constexpr float kCamLeaveMarginMeters = 2.0f;
     static constexpr uint64_t kOriginShiftHoldMs = 2500;
+    static constexpr uint64_t kPadMovedHoldMs = 1500;
     static constexpr uint32_t kMechReturnFrames = 30;
     static constexpr uint32_t kPadMissingLimit = 3;
 
@@ -1070,6 +1071,9 @@ inline void sealStep(SealState& st, const SealInput& in) {
                 st.waitingMechReturn = true;
                 st.mechReturnStreak = 0;
                 st.sawR1ZeroSinceMechRelease = false;
+            } else if (reason == ReleaseReason::kPadMoved) {
+                st.holdUntilMs = in.nowMs + SealState::kPadMovedHoldMs;
+                st.shiftHold = true;
             }
         }
     } else {
@@ -1129,7 +1133,18 @@ struct SunShadowClearDecision {
     float occludedDepth = 0.0f;
 };
 
-// Fail-closed decision for skipping 2048x1024 D16 sun shadow cascade draws by
+// Matches Cobra Engine's horizontal D16 sun shadow cascade atlas across all
+// shadow quality presets (e.g. 1024x512, 1536x512, 2048x1024, 3072x1024,
+// 4096x1024, 4096x2048, 6144x2048, 8192x2048) while rejecting square local
+// spot/point shadow maps (256x256, 512x512, 1024x1024) and non-cascade RTs.
+inline constexpr bool isSunShadowAtlasSize(uint32_t width, uint32_t height) noexcept {
+    if (height != 512u && height != 1024u && height != 2048u && height != 4096u) {
+        return false;
+    }
+    return width == height * 2u || width == height * 3u || width == height * 4u;
+}
+
+// Fail-closed decision for skipping D16 sun shadow cascade draws by
 // inverting the DSV clear depth to fully occluded depth.
 inline SunShadowClearDecision sunShadowClearDecision(
     bool sealed,
