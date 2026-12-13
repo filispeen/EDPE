@@ -953,23 +953,17 @@ public:
         return edpe::isRunningInEliteProcess();
     }
 
-    // Synchronizes Elite Dangerous's Custom.*.fxcfg <SSAAMultiplier> with the selected
-    // EDPE UpscaleMode so Cobra renders the 3D scene at true lower internal resolution.
-    bool syncEliteGraphicsConfig() const {
-        if (!autoSyncEliteConfig || !isRunningInEliteProcess()) return false;
-
-        const std::filesystem::path cfgPath = resolveEliteGraphicsConfigPath();
-        if (cfgPath.empty()) return false;
-
-        std::ifstream inFile(cfgPath, std::ios::binary);
-        if (!inFile) return false;
-        std::string content((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
-        inFile.close();
-        if (content.empty()) return false;
-
-        const float mult = getTargetSsaaMultiplier(upscalerBackend, upscaleMode);
-        char ssaaTag[64]{};
-        std::snprintf(ssaaTag, sizeof(ssaaTag), "<SSAAMultiplier>%.6f</SSAAMultiplier>", mult);
+    // Applies EDPE's startup sync rules to Elite Dangerous's Custom.*.fxcfg XML content.
+    // Returns true if content was modified.
+    // - When upscalerBackend == 0 (Bypass), never modifies Elite's config.
+    // - When upscalerBackend != 0, always disables Cobra's internal FSR1/CAS (<UpscalingQuality>)
+    //   and post-process AA (<AAMode>) across all modes including Native AA (mode 0/1) so they do
+    //   not conflict with EDPE temporal reconstruction.
+    // - Only overwrites <SSAAMultiplier> when an explicit sub-native mode (target < 1.0) is set;
+    //   when mode <= 1 (default/unset or Native AA), preserves the user's in-game Supersampling so
+    //   EDPE does not reset it back to 1.000000 on every launch.
+    static bool applyEliteGraphicsConfigSyncXml(std::string& content, int backend, int mode) {
+        if (backend == 0 || content.empty()) return false;
 
         bool modified = false;
         auto replaceTag = [&](const char* openTag, const char* closeTag, const char* newFullTag) {
@@ -984,14 +978,34 @@ public:
             }
         };
 
-        replaceTag("<SSAAMultiplier>", "</SSAAMultiplier>", ssaaTag);
-        if (upscalerBackend != 0 && upscaleMode >= 1) {
-            // Ensure Cobra's internal FSR1/CAS upscaler and SMAA/FXAA are off when EDPE reconstructs.
-            replaceTag("<UpscalingQuality>", "</UpscalingQuality>", "<UpscalingQuality>0</UpscalingQuality>");
-            replaceTag("<AAMode>", "</AAMode>", "<AAMode>0</AAMode>");
+        const float mult = getTargetSsaaMultiplier(backend, mode);
+        if (mult < 1.0f) {
+            char ssaaTag[64]{};
+            std::snprintf(ssaaTag, sizeof(ssaaTag), "<SSAAMultiplier>%.6f</SSAAMultiplier>", mult);
+            replaceTag("<SSAAMultiplier>", "</SSAAMultiplier>", ssaaTag);
         }
 
-        if (!modified) return true;
+        // Ensure Cobra's internal FSR1/CAS upscaler and SMAA/FXAA are off whenever EDPE reconstructs.
+        replaceTag("<UpscalingQuality>", "</UpscalingQuality>", "<UpscalingQuality>0</UpscalingQuality>");
+        replaceTag("<AAMode>", "</AAMode>", "<AAMode>0</AAMode>");
+
+        return modified;
+    }
+
+    // Synchronizes Elite Dangerous's Custom.*.fxcfg with the active EDPE upscaler configuration.
+    bool syncEliteGraphicsConfig() const {
+        if (!autoSyncEliteConfig || upscalerBackend == 0 || !isRunningInEliteProcess()) return false;
+
+        const std::filesystem::path cfgPath = resolveEliteGraphicsConfigPath();
+        if (cfgPath.empty()) return false;
+
+        std::ifstream inFile(cfgPath, std::ios::binary);
+        if (!inFile) return false;
+        std::string content((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
+        inFile.close();
+        if (content.empty()) return false;
+
+        if (!applyEliteGraphicsConfigSyncXml(content, upscalerBackend, upscaleMode)) return true;
 
         return writeFileAtomic(cfgPath, content);
     }
