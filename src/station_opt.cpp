@@ -238,6 +238,86 @@ void formatOneShotNodeProbe(const StoreProbeSample& probe, char* outBuf, size_t 
     }
 }
 
+// Lightweight read-only concourse diagnostic census (1s burst while docked & on foot).
+struct ConcourseDiagState {
+    std::atomic<bool> active{false};
+    std::atomic<uint64_t> sunShadowClears{0u};
+    std::atomic<uint64_t> sunShadowDraws{0u};
+    std::atomic<uint64_t> localShadowClears{0u};
+    std::atomic<uint64_t> localShadowDraws{0u};
+    std::atomic<uint64_t> totalDraws{0u};
+    ConcoursePrefixCensus prefixCensus{};
+
+    uint64_t onFootSinceMs = 0u;
+    uint64_t nextBurstMs = 0u;
+    uint32_t framesLeft = 0u;
+    uint32_t framesCaptured = 0u;
+
+    void resetCounters() noexcept {
+        sunShadowClears.store(0u, std::memory_order_relaxed);
+        sunShadowDraws.store(0u, std::memory_order_relaxed);
+        localShadowClears.store(0u, std::memory_order_relaxed);
+        localShadowDraws.store(0u, std::memory_order_relaxed);
+        totalDraws.store(0u, std::memory_order_relaxed);
+        prefixCensus.reset();
+        framesCaptured = 0u;
+    }
+
+    void emitSummary(const Coordinator& coord) const noexcept {
+        char line1[256]{};
+        std::snprintf(
+            line1, sizeof(line1),
+            "EDPE [ConcourseDiag] %uf: recs=%llu overflow=%llu totalDraws=%llu "
+            "sunShadow(clears=%llu draws=%llu) localShadow(clears=%llu draws=%llu)",
+            framesCaptured,
+            static_cast<unsigned long long>(prefixCensus.totalRecords.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(prefixCensus.overflow.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(totalDraws.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(sunShadowClears.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(sunShadowDraws.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(localShadowClears.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(localShadowDraws.load(std::memory_order_relaxed)));
+        coord.emitLog(line1);
+
+        struct Entry { const char* name; uint64_t count; };
+        Entry items[ConcoursePrefixCensus::kSlots]{};
+        size_t n = 0u;
+        for (size_t i = 0u; i < ConcoursePrefixCensus::kSlots; ++i) {
+            if (prefixCensus.slots[i].state.load(std::memory_order_acquire) == 2u) {
+                items[n++] = {
+                    prefixCensus.slots[i].prefix,
+                    prefixCensus.slots[i].count.load(std::memory_order_relaxed)
+                };
+            }
+        }
+        // Simple selection sort for top 16
+        const size_t topK = (n < 16u) ? n : 16u;
+        for (size_t i = 0u; i < topK; ++i) {
+            size_t best = i;
+            for (size_t j = i + 1u; j < n; ++j) {
+                if (items[j].count > items[best].count) best = j;
+            }
+            if (best != i) {
+                const Entry tmp = items[i];
+                items[i] = items[best];
+                items[best] = tmp;
+            }
+        }
+        char line2[768]{};
+        size_t pos = static_cast<size_t>(std::snprintf(line2, sizeof(line2), "EDPE [ConcourseDiag] top:"));
+        for (size_t i = 0u; i < topK && pos + 32u < sizeof(line2); ++i) {
+            const int w = std::snprintf(
+                line2 + pos, sizeof(line2) - pos, " %s=%llu",
+                items[i].name, static_cast<unsigned long long>(items[i].count));
+            if (w <= 0) break;
+            pos += static_cast<size_t>(w);
+        }
+        coord.emitLog(line2);
+    }
+};
+
+ConcourseDiagState g_concourseDiag{};
+
 // Per-record callback: ZERO locks, ZERO heap allocs.
 bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr_t currentRig) {
     auto& coord = globalCoordinator();
@@ -259,6 +339,12 @@ bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr
     if (!haveNode) {
         if (sampleTime) coord.noteCallbackSampleNs(steadyNowNs() - t0);
         return false; // Fail-open: unreadable record is ALWAYS kept
+    }
+
+    if (!snap->sealed && g_concourseDiag.active.load(std::memory_order_relaxed)) {
+        g_concourseDiag.prefixCensus.record(nce.name);
+        if (sampleTime) coord.noteCallbackSampleNs(steadyNowNs() - t0);
+        return false; // Read-only concourse census: never cull on foot
     }
 
     const bool isSpecial = (nce.nodeClass == NodeClass::kPad ||
@@ -1113,6 +1199,40 @@ void onPresentBoundary() noexcept {
     // Open next pass slot for incoming worker threads
     coord.passGather().openPass(coord.currentStamp());
 
+    // Manage 60-frame read-only concourse diagnostic burst when docked & on foot
+    bool concourseBurstGate = false;
+    const bool inConcourse = in.statusKnown && in.docked && !in.aboard &&
+                             coord.isEnabled() && !coord.isFaultTripped();
+    if (inConcourse) {
+        if (g_concourseDiag.onFootSinceMs == 0u) {
+            g_concourseDiag.onFootSinceMs = in.nowMs;
+            g_concourseDiag.nextBurstMs = in.nowMs + 3000u;
+        }
+        if (g_concourseDiag.framesLeft > 0u) {
+            ++g_concourseDiag.framesCaptured;
+            --g_concourseDiag.framesLeft;
+            if (g_concourseDiag.framesLeft == 0u) {
+                g_concourseDiag.active.store(false, std::memory_order_release);
+                g_concourseDiag.emitSummary(coord);
+                g_concourseDiag.nextBurstMs = in.nowMs + 30000u;
+            } else {
+                concourseBurstGate = true;
+            }
+        } else if (in.nowMs >= g_concourseDiag.nextBurstMs) {
+            g_concourseDiag.resetCounters();
+            g_concourseDiag.framesLeft = 60u;
+            g_concourseDiag.active.store(true, std::memory_order_release);
+            concourseBurstGate = true;
+        }
+    } else {
+        if (g_concourseDiag.active.load(std::memory_order_relaxed)) {
+            g_concourseDiag.active.store(false, std::memory_order_release);
+        }
+        g_concourseDiag.onFootSinceMs = 0u;
+        g_concourseDiag.nextBurstMs = 0u;
+        g_concourseDiag.framesLeft = 0u;
+    }
+
     // Synchronize hot-path hook gates with docked/aboard/sealed/fault state
     if (areHooksInstalled()) {
         const auto plan = computeHookGatePlan(
@@ -1122,7 +1242,7 @@ void onPresentBoundary() noexcept {
             in.aboard,
             coord.sealState().sealed,
             coord.isFaultTripped());
-        setStoreGate(plan.storeGate);
+        setStoreGate(plan.storeGate || concourseBurstGate);
         setRigVetoGate(plan.rigVetoGate);
         setProducerBGate(plan.producerBGate);
         setPadGate(plan.padGate);
@@ -1151,6 +1271,27 @@ void noteSunShadowDrawSkipped() noexcept {
 
 DebugStatus getDebugStatus() noexcept {
     return globalCoordinator().debugStatus(areHooksInstalled());
+}
+
+bool isConcourseDiagActive() noexcept {
+    return g_concourseDiag.active.load(std::memory_order_relaxed);
+}
+
+void noteConcourseShadowClear(bool isSunShadow) noexcept {
+    if (isSunShadow) {
+        g_concourseDiag.sunShadowClears.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+        g_concourseDiag.localShadowClears.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+void noteConcourseDraw(uint8_t dsvKind) noexcept {
+    g_concourseDiag.totalDraws.fetch_add(1u, std::memory_order_relaxed);
+    if (dsvKind == 1u) {
+        g_concourseDiag.sunShadowDraws.fetch_add(1u, std::memory_order_relaxed);
+    } else if (dsvKind == 2u) {
+        g_concourseDiag.localShadowDraws.fetch_add(1u, std::memory_order_relaxed);
+    }
 }
 
 } // namespace edpe::station_opt

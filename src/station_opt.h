@@ -71,6 +71,7 @@ public:
 
     void setSunShadowsEnabled(bool enabled) noexcept;
     bool isSunShadowsEnabled() const noexcept;
+    void emitLog(const char* line) const noexcept { logLine(line); }
 
     // Steps one Present boundary from gathered/synthetic frame inputs.
     void stepFrame(const SyntheticFrameInput& in);
@@ -226,5 +227,10 @@ void noteSunDrawSkipped(bool masked) noexcept;
 void noteSunShadowClearOverride(float origDepth, float occludedDepth) noexcept;
 void noteSunShadowDrawSkipped() noexcept;
 DebugStatus getDebugStatus() noexcept;
+
+// Lightweight read-only concourse diagnostic census (1s burst while docked & on foot).
+bool isConcourseDiagActive() noexcept;
+void noteConcourseShadowClear(bool isSunShadow) noexcept;
+void noteConcourseDraw(uint8_t dsvKind) noexcept; // 0=other, 1=sunShadow, 2=localShadow
 
 } // namespace edpe::station_opt

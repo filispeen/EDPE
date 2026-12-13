@@ -7428,6 +7428,9 @@ static inline StationOptDrawAction evaluateStationOptDrawGate(
     std::uint64_t knownVsHash = 0,
     std::uint64_t knownPsHash = 0) {
     if (!immediate || !context) return StationOptDrawAction::Pass;
+    if (edpe::station_opt::isConcourseDiagActive()) {
+        edpe::station_opt::noteConcourseDraw(s_station_opt_shadow_tracker.boundDepthOnlyDsvKind());
+    }
     const bool skipShadow = edpe::station_opt::shouldSkipSunShadowCascade();
     const bool skipSun = edpe::station_opt::shouldSkipSunDraw();
     if (!skipShadow && !skipSun) return StationOptDrawAction::Pass;
@@ -15919,6 +15922,9 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
     }
     if (forward) forward(context, count, targets, dsv);
 
+    if (immediate && edpe::station_opt::isConcourseDiagActive()) {
+        s_station_opt_shadow_tracker.onOMSetRenderTargets(count, targets, dsv);
+    }
     observeDepthStencilView(context, count, targets, dsv, immediate, ctxData);
 }
 
@@ -16147,6 +16153,14 @@ void STDMETHODCALLTYPE observedClearDepthStencilView(
     UINT8 Stencil) {
     const ClearDepthStencilViewFn forward = resolveOriginalClearDepthStencilView(context);
     if (pDepthStencilView && isObservedImmediateContext(context)) {
+        if ((ClearFlags & D3D11_CLEAR_DEPTH) != 0u && edpe::station_opt::isConcourseDiagActive()) {
+            const auto kind = s_station_opt_shadow_tracker.classifyDsv(pDepthStencilView);
+            if (kind == edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow) {
+                edpe::station_opt::noteConcourseShadowClear(true);
+            } else if (kind == edpe::station_opt::SunShadowCascadeTracker::DsvKind::kLocalShadow) {
+                edpe::station_opt::noteConcourseShadowClear(false);
+            }
+        }
         const auto ov = s_station_opt_shadow_tracker.onClearDepthStencilView(
             pDepthStencilView, ClearFlags, Depth,
             edpe::station_opt::shouldSkipSunShadowCascade());

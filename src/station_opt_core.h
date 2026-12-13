@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -1143,6 +1144,102 @@ inline constexpr bool isSunShadowAtlasSize(uint32_t width, uint32_t height) noex
     }
     return width == height * 2u || width == height * 3u || width == height * 4u;
 }
+
+// Matches square D16 local spot/point shadow maps (256x256, 512x512, 1024x1024).
+inline constexpr bool isLocalShadowD16Size(uint32_t width, uint32_t height) noexcept {
+    return width == height && (width == 256u || width == 512u || width == 1024u);
+}
+
+// Extracts up to the first two '_'-separated tokens (max outCap-1 chars) for
+// lightweight node-prefix census in the concourse.
+inline void extractNodePrefix2(const char* name, char* out, size_t outCap) noexcept {
+    if (!out || outCap == 0u) return;
+    out[0] = '\0';
+    if (!name || name[0] == '\0') {
+        if (outCap >= 8u) {
+            std::memcpy(out, "<empty>", 8u);
+        }
+        return;
+    }
+    size_t len = 0u;
+    int underscores = 0;
+    while (name[len] != '\0' && len + 1u < outCap) {
+        const char c = name[len];
+        if (c == '_') {
+            ++underscores;
+            if (underscores >= 2) break;
+        }
+        out[len++] = c;
+    }
+    out[len] = '\0';
+}
+
+// Lock-free, zero-allocation fixed-size prefix histogram for concourse census.
+struct ConcoursePrefixCensus {
+    static constexpr size_t kSlots = 64u;
+    static constexpr size_t kPrefixCap = 24u;
+
+    struct Slot {
+        std::atomic<uint8_t> state{0u}; // 0=empty, 1=writing, 2=ready
+        uint64_t hash = 0u;
+        char prefix[kPrefixCap]{};
+        std::atomic<uint64_t> count{0u};
+    };
+
+    Slot slots[kSlots]{};
+    std::atomic<uint64_t> totalRecords{0u};
+    std::atomic<uint64_t> overflow{0u};
+
+    void reset() noexcept {
+        totalRecords.store(0u, std::memory_order_relaxed);
+        overflow.store(0u, std::memory_order_relaxed);
+        for (size_t i = 0u; i < kSlots; ++i) {
+            slots[i].state.store(0u, std::memory_order_relaxed);
+            slots[i].hash = 0u;
+            slots[i].prefix[0] = '\0';
+            slots[i].count.store(0u, std::memory_order_relaxed);
+        }
+    }
+
+    static uint64_t fnv1a(const char* str) noexcept {
+        uint64_t h = 14695981039346656037ull;
+        for (size_t i = 0u; str[i] != '\0'; ++i) {
+            h ^= static_cast<uint8_t>(str[i]);
+            h *= 1099511628211ull;
+        }
+        return h ? h : 1ull;
+    }
+
+    void record(const char* nodeName) noexcept {
+        totalRecords.fetch_add(1u, std::memory_order_relaxed);
+        char pref[kPrefixCap]{};
+        extractNodePrefix2(nodeName, pref, sizeof(pref));
+        const uint64_t h = fnv1a(pref);
+        const size_t start = static_cast<size_t>(h) & (kSlots - 1u);
+        for (size_t probe = 0u; probe < kSlots; ++probe) {
+            Slot& sl = slots[(start + probe) & (kSlots - 1u)];
+            const uint8_t st = sl.state.load(std::memory_order_acquire);
+            if (st == 2u) {
+                if (sl.hash == h && std::strncmp(sl.prefix, pref, kPrefixCap) == 0) {
+                    sl.count.fetch_add(1u, std::memory_order_relaxed);
+                    return;
+                }
+                continue;
+            }
+            if (st == 0u) {
+                uint8_t expected = 0u;
+                if (sl.state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
+                    sl.hash = h;
+                    std::memcpy(sl.prefix, pref, kPrefixCap);
+                    sl.count.store(1u, std::memory_order_relaxed);
+                    sl.state.store(2u, std::memory_order_release);
+                    return;
+                }
+            }
+        }
+        overflow.fetch_add(1u, std::memory_order_relaxed);
+    }
+};
 
 // Fail-closed decision for skipping D16 sun shadow cascade draws by
 // inverting the DSV clear depth to fully occluded depth.

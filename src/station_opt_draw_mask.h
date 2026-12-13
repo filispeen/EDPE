@@ -126,16 +126,24 @@ class SunShadowCascadeTracker {
 public:
     static constexpr size_t kCacheSize = 16;
 
+    enum class DsvKind : uint8_t {
+        kOther = 0,
+        kSunShadow = 1,
+        kLocalShadow = 2,
+    };
+
     void reset() noexcept {
         m_cache = {};
         m_cursor = 0;
         m_overriddenDsv = nullptr;
         m_overriddenThisFrame = false;
+        m_boundDsvKind = DsvKind::kOther;
     }
 
     void onPresentBoundary() noexcept {
         m_overriddenDsv = nullptr;
         m_overriddenThisFrame = false;
+        m_boundDsvKind = DsvKind::kOther;
     }
 
     void onResourceCreated(ID3D11Resource* resource) noexcept {
@@ -151,15 +159,15 @@ public:
         }
     }
 
-    bool isSunShadowDsv(ID3D11DepthStencilView* dsv) noexcept {
-        if (!dsv) return false;
+    DsvKind classifyDsv(ID3D11DepthStencilView* dsv) noexcept {
+        if (!dsv) return DsvKind::kOther;
         for (const auto& e : m_cache) {
             if (e.dsv == dsv) {
-                return e.isSunShadow;
+                return e.kind;
             }
         }
 
-        bool matched = false;
+        DsvKind kind = DsvKind::kOther;
         Microsoft::WRL::ComPtr<ID3D11Resource> res;
         dsv->GetResource(res.GetAddressOf());
         if (res) {
@@ -167,11 +175,13 @@ public:
             if (SUCCEEDED(res.As(&tex)) && tex) {
                 D3D11_TEXTURE2D_DESC desc{};
                 tex->GetDesc(&desc);
-                if (isSunShadowAtlasSize(desc.Width, desc.Height) &&
-                    desc.SampleDesc.Count == 1u &&
-                    (desc.Format == DXGI_FORMAT_R16_TYPELESS ||
-                     desc.Format == DXGI_FORMAT_D16_UNORM)) {
-                    matched = true;
+                const bool isD16 = (desc.Format == DXGI_FORMAT_R16_TYPELESS ||
+                                    desc.Format == DXGI_FORMAT_D16_UNORM);
+                if (isD16 && desc.SampleDesc.Count == 1u &&
+                    isSunShadowAtlasSize(desc.Width, desc.Height)) {
+                    kind = DsvKind::kSunShadow;
+                } else if (isD16 && isLocalShadowD16Size(desc.Width, desc.Height)) {
+                    kind = DsvKind::kLocalShadow;
                 }
             }
         }
@@ -180,8 +190,31 @@ public:
         ++m_cursor;
         slot.dsv = dsv;
         slot.resource = res.Get();
-        slot.isSunShadow = matched;
-        return matched;
+        slot.kind = kind;
+        return kind;
+    }
+
+    bool isSunShadowDsv(ID3D11DepthStencilView* dsv) noexcept {
+        return classifyDsv(dsv) == DsvKind::kSunShadow;
+    }
+
+    void onOMSetRenderTargets(UINT rtvCount, ID3D11RenderTargetView* const* rtvs,
+                              ID3D11DepthStencilView* dsv) noexcept {
+        if (!dsv) {
+            m_boundDsvKind = DsvKind::kOther;
+            return;
+        }
+        bool anyRtv = false;
+        if (rtvs) {
+            for (UINT i = 0u; i < rtvCount; ++i) {
+                if (rtvs[i]) { anyRtv = true; break; }
+            }
+        }
+        m_boundDsvKind = anyRtv ? DsvKind::kOther : classifyDsv(dsv);
+    }
+
+    uint8_t boundDepthOnlyDsvKind() const noexcept {
+        return static_cast<uint8_t>(m_boundDsvKind);
     }
 
     struct ClearOverrideResult {
@@ -248,13 +281,14 @@ private:
     struct CacheEntry {
         ID3D11DepthStencilView* dsv = nullptr;
         ID3D11Resource* resource = nullptr;
-        bool isSunShadow = false;
+        DsvKind kind = DsvKind::kOther;
     };
 
     std::array<CacheEntry, kCacheSize> m_cache{};
     size_t m_cursor = 0;
     ID3D11DepthStencilView* m_overriddenDsv = nullptr;
     bool m_overriddenThisFrame = false;
+    DsvKind m_boundDsvKind = DsvKind::kOther;
 };
 
 } // namespace edpe::station_opt

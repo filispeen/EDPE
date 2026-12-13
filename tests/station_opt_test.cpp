@@ -311,6 +311,29 @@ void testSunAndSunShadowDecisions() {
     CHECK(!isSunShadowAtlasSize(512, 1024));
     CHECK(!isSunShadowAtlasSize(0, 0));
 
+    // isLocalShadowD16Size & ConcoursePrefixCensus
+    CHECK(isLocalShadowD16Size(256, 256));
+    CHECK(isLocalShadowD16Size(512, 512));
+    CHECK(isLocalShadowD16Size(1024, 1024));
+    CHECK(!isLocalShadowD16Size(3072, 1024));
+    CHECK(!isLocalShadowD16Size(2048, 1024));
+    {
+        char pref[24]{};
+        extractNodePrefix2("PS_Ext_Single_Gen_Box_1_1_1", pref, sizeof(pref));
+        CHECK(std::strcmp(pref, "PS_Ext") == 0);
+        extractNodePrefix2("Concourse_Bar_Table", pref, sizeof(pref));
+        CHECK(std::strcmp(pref, "Concourse_Bar") == 0);
+        extractNodePrefix2("SingleToken", pref, sizeof(pref));
+        CHECK(std::strcmp(pref, "SingleToken") == 0);
+
+        ConcoursePrefixCensus census{};
+        census.record("PS_Ext_A");
+        census.record("PS_Ext_B");
+        census.record("Concourse_Bar_1");
+        CHECK(census.totalRecords.load() == 3u);
+        CHECK(census.overflow.load() == 0u);
+    }
+
     // sunShadowClearDecision: fail-closed inversion
     auto d0 = sunShadowClearDecision(true, true, true, true, 0.0f);
     CHECK(d0.shouldSkip && std::fabs(d0.occludedDepth - 1.0f) < 1e-6f);
