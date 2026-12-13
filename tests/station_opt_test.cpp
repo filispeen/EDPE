@@ -1172,6 +1172,109 @@ void testPadReaderRetNormalization() {
     CHECK(!isPlausibleSphere({{0.0f, 0.0f, 0.0f}, -1.0f}));
 }
 
+
+void testCobraWorldSphereAndWaitingAboardGuard() {
+    // 1. Identity local & parent matrices + local sphere offset
+    const float ident[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    const float localSp1[4] = {1.0f, 2.0f, 3.0f, 15.0f};
+    WorldSphere sp1{};
+    Basis3 b1{};
+    CHECK(composeCobraWorldSphere(ident, ident, localSp1, sp1, &b1));
+    CHECK(std::fabs(sp1.center.x - 1.0f) < 1e-4f);
+    CHECK(std::fabs(sp1.center.y - 2.0f) < 1e-4f);
+    CHECK(std::fabs(sp1.center.z - 3.0f) < 1e-4f);
+    CHECK(std::fabs(sp1.radius - 15.0f) < 1e-4f);
+    CHECK(isValidBasis(b1));
+
+    // 2. Rotated parent (90 deg around Y: row0=(0,0,-1), row1=(0,1,0), row2=(1,0,0), t=(100,20,30))
+    //    and translated local (t=(10,0,0)), local sphere at (0,5,2,r=4).
+    //    World point = (10,5,2) * R_parent + (100,20,30) = (2 + 100, 5 + 20, -10 + 30) = (102, 25, 20)
+    const float localMat[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        10.0f, 0.0f, 0.0f, 1.0f,
+    };
+    const float parentMat[16] = {
+        0.0f, 0.0f, -1.0f, 0.0f,
+        0.0f, 1.0f,  0.0f, 0.0f,
+        1.0f, 0.0f,  0.0f, 0.0f,
+        100.0f, 20.0f, 30.0f, 1.0f,
+    };
+    const float localSp2[4] = {0.0f, 5.0f, 2.0f, 4.0f};
+    WorldSphere sp2{};
+    Basis3 b2{};
+    CHECK(composeCobraWorldSphere(localMat, parentMat, localSp2, sp2, &b2));
+    CHECK(std::fabs(sp2.center.x - 102.0f) < 1e-4f);
+    CHECK(std::fabs(sp2.center.y - 25.0f) < 1e-4f);
+    CHECK(std::fabs(sp2.center.z - 20.0f) < 1e-4f);
+    CHECK(std::fabs(sp2.radius - 4.0f) < 1e-4f);
+    CHECK(isValidBasis(b2));
+    CHECK(std::fabs(b2.right.z - (-1.0f)) < 1e-4f);
+    CHECK(std::fabs(b2.fwd.x - 1.0f) < 1e-4f);
+
+    // 3. Uniform 2x scale scales radius and normalizes basis
+    const float scaledMat[16] = {
+        2.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 2.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 2.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    WorldSphere sp3{};
+    Basis3 b3{};
+    CHECK(composeCobraWorldSphere(scaledMat, ident, localSp1, sp3, &b3));
+    CHECK(std::fabs(sp3.center.x - 2.0f) < 1e-4f);
+    CHECK(std::fabs(sp3.radius - 30.0f) < 1e-4f);
+    CHECK(isValidBasis(b3));
+
+    // 4. Degenerate zero matrix or implausible coordinates rejected
+    const float zeroMat[16]{};
+    WorldSphere spBad{};
+    CHECK(!composeCobraWorldSphere(zeroMat, ident, localSp1, spBad));
+    const float hugeSp[4] = {1.0e9f, 0.0f, 0.0f, 5.0f};
+    CHECK(!composeCobraWorldSphere(ident, ident, hugeSp, spBad));
+
+    // 5. Waiting diagnostic must NOT fire while docked on foot (aboard == false),
+    //    and MUST fire once docked aboard ship if still unsealed.
+    static std::vector<std::string> s_waitLogs;
+    s_waitLogs.clear();
+    auto coord = std::make_unique<Coordinator>();
+    coord->setEnabled(true);
+    coord->setLogSink([](const char* s) { s_waitLogs.emplace_back(s); });
+    for (int i = 0; i < 12; ++i) {
+        SyntheticFrameInput in{};
+        in.nowMs = 1000u + static_cast<uint64_t>(i) * 16u;
+        in.statusKnown = true;
+        in.docked = true;
+        in.aboard = false; // on foot in concourse
+        coord->stepFrame(in);
+    }
+    bool sawWaitingOnFoot = false;
+    for (const auto& l : s_waitLogs) {
+        if (l.find("waiting") != std::string::npos) sawWaitingOnFoot = true;
+    }
+    CHECK(!sawWaitingOnFoot);
+
+    for (int i = 0; i < 10; ++i) {
+        SyntheticFrameInput in{};
+        in.nowMs = 2000u + static_cast<uint64_t>(i) * 16u;
+        in.statusKnown = true;
+        in.docked = true;
+        in.aboard = true; // boarded ship
+        coord->stepFrame(in);
+    }
+    bool sawWaitingAboard = false;
+    for (const auto& l : s_waitLogs) {
+        if (l.find("waiting") != std::string::npos) sawWaitingAboard = true;
+    }
+    CHECK(sawWaitingAboard);
+}
+
 } // namespace
 
 int main() {
@@ -1188,6 +1291,7 @@ int main() {
     testCoordinatorFullLifecycle();
     testHookGatePolicyAndSehFaultGuard();
     testPadReaderRetNormalization();
+    testCobraWorldSphereAndWaitingAboardGuard();
 #ifdef _WIN32
     testD3D11WriteMaskAndSunShadowWarp();
 #endif

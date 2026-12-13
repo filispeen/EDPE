@@ -64,7 +64,7 @@ bool readNodeCached(
     if (nodeAddr == 0) return false;
     uintptr_t textPtr = 0;
     // Cobra node name pointer at node+0x00 (verified on Elite build 337337: *(node+0x00)="SA_Station_01_Apex")
-    if (!sehReadPtr(nodeAddr + 0x00u, textPtr, SehFaultSite::kNodeTextPtr) || !isValidUserPtr(textPtr)) {
+    if (!sehReadPtr(nodeAddr + kNodeNameOffset, textPtr, SehFaultSite::kNodeTextPtr) || !isValidUserPtr(textPtr)) {
         return false;
     }
     uint64_t head[2]{0u, 0u};
@@ -97,17 +97,69 @@ bool readNodeCached(
     return true;
 }
 
-bool readRecordSphereSeh(uintptr_t recordAddr, WorldSphere& outSphere) noexcept {
-    // Cobra record bounding sphere (xyz + radius) at record+0x30
-    float raw[4]{};
-    if (!sehReadBytes(recordAddr + 0x30u, raw, sizeof(raw), SehFaultSite::kRecordSphere)) {
-        return false;
+bool readRecordSphereSeh(
+    uintptr_t recordAddr,
+    uintptr_t nodeAddr,
+    WorldSphere& outSphere,
+    Basis3* outBasis = nullptr) noexcept {
+    // Path 1 (renderable leaf): *(node+0x08) -> meshDesc, localSphere at meshDesc+0x20,
+    // localXform at *(record+0x190) (4x4 matrix + parentMatPtr at +0x50).
+    uintptr_t meshDesc = 0u;
+    if (isValidUserPtr(nodeAddr) &&
+        sehReadPtr(nodeAddr + kNodeMeshDescOffset, meshDesc, SehFaultSite::kRecordSphere) &&
+        isValidUserPtr(meshDesc)) {
+        float localSphere[4]{};
+        uintptr_t localXformPtr = 0u;
+        if (sehReadBytes(meshDesc + kMeshDescLocalSphereOff, localSphere, sizeof(localSphere),
+                         SehFaultSite::kRecordSphere) &&
+            sehReadPtr(recordAddr + kRecordLocalXformOffset, localXformPtr,
+                       SehFaultSite::kRecordSphere) &&
+            isValidUserPtr(localXformPtr)) {
+            uint8_t localBlock[kLocalXformParentPtrOff + sizeof(uintptr_t)]{};
+            if (sehReadBytes(localXformPtr, localBlock, sizeof(localBlock),
+                             SehFaultSite::kRecordSphere)) {
+                uintptr_t parentMatPtr = 0u;
+                std::memcpy(&parentMatPtr, localBlock + kLocalXformParentPtrOff, sizeof(parentMatPtr));
+                float localMat[16]{};
+                std::memcpy(localMat, localBlock, sizeof(localMat));
+                float parentMat[16]{};
+                if (isValidUserPtr(parentMatPtr) &&
+                    sehReadBytes(parentMatPtr, parentMat, sizeof(parentMat),
+                                 SehFaultSite::kRecordSphere)) {
+                    if (composeCobraWorldSphere(localMat, parentMat, localSphere, outSphere, outBasis)) {
+                        return true;
+                    }
+                }
+            }
+        }
     }
-    outSphere.center = {raw[0], raw[1], raw[2]};
-    outSphere.radius = raw[3];
-    return isPlausibleSphere(outSphere);
-}
 
+    // Path 2 (group/container node): when childCount (+0x2B0) or auxChildCount (+0x290) != 0,
+    // world center lives at record+0x240 and world radius at record+0x280.
+    uint64_t childCount = 0u;
+    uint64_t auxChildCount = 0u;
+    if (sehReadBytes(recordAddr + kRecordChildCountOff, &childCount, sizeof(childCount),
+                     SehFaultSite::kRecordSphere) &&
+        sehReadBytes(recordAddr + kRecordAuxChildCountOff, &auxChildCount, sizeof(auxChildCount),
+                     SehFaultSite::kRecordSphere) &&
+        (childCount != 0u || auxChildCount != 0u)) {
+        Vec3 center{};
+        float radius = 0.0f;
+        if (sehReadVec3(recordAddr + kRecordGroupCenterOffset, center, SehFaultSite::kRecordSphere) &&
+            sehReadBytes(recordAddr + kRecordGroupRadiusOffset, &radius, sizeof(radius),
+                         SehFaultSite::kRecordSphere)) {
+            const WorldSphere s{center, radius};
+            if (isPlausibleSphere(s)) {
+                outSphere = s;
+                if (outBasis) {
+                    *outBasis = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 bool isPrintableAsciiName(const char* s, size_t minLen) noexcept {
     if (!s) return false;
@@ -124,21 +176,18 @@ bool isPrintableAsciiName(const char* s, size_t minLen) noexcept {
 
 bool readLiveRenderCtxCamSeh(uintptr_t renderCtx, Vec3& outCam) noexcept {
     if (!isValidUserPtr(renderCtx)) return false;
-    uintptr_t ptr40 = 0u;
-    if (sehReadPtr(renderCtx + 0x40u, ptr40, SehFaultSite::kRenderCtxCam) && isValidUserPtr(ptr40)) {
-        Vec3 c{};
-        if (sehReadVec3(ptr40 + 0x540u, c, SehFaultSite::kRenderCtxCam) && isPlausibleWorldCoord(c)) {
-            outCam = c;
-            return true;
-        }
+    uintptr_t ctxPtr = 0u;
+    if (!sehReadPtr(renderCtx + kTraversalRenderCtxOff, ctxPtr, SehFaultSite::kRenderCtxCam) ||
+        !isValidUserPtr(ctxPtr)) {
+        return false;
     }
     Vec3 c{};
-    if (sehReadVec3(renderCtx + kRenderCtxView0Origin, c, SehFaultSite::kRenderCtxCam) &&
-        isPlausibleWorldCoord(c)) {
-        outCam = c;
-        return true;
+    if (!sehReadVec3(ctxPtr + kRenderCtxView0OriginOff, c, SehFaultSite::kRenderCtxCam) ||
+        !isPlausibleWorldCoord(c)) {
+        return false;
     }
-    return false;
+    outCam = c;
+    return true;
 }
 
 void formatOneShotNodeProbe(const StoreProbeSample& probe, char* outBuf, size_t outCap) noexcept {
@@ -158,7 +207,7 @@ void formatOneShotNodeProbe(const StoreProbeSample& probe, char* outBuf, size_t 
     if (pos + 1 < outCap && isValidUserPtr(probe.node)) {
         uintptr_t namePtr = 0u;
         char nbuf[32]{};
-        if (sehReadPtr(probe.node + 0x00u, namePtr, SehFaultSite::kNodeTextPtr) &&
+        if (sehReadPtr(probe.node + kNodeNameOffset, namePtr, SehFaultSite::kNodeTextPtr) &&
             isValidUserPtr(namePtr) &&
             sehReadCString(namePtr, nbuf, sizeof(nbuf), SehFaultSite::kNodeTextStr) &&
             isPrintableAsciiName(nbuf, 2)) {
@@ -166,43 +215,26 @@ void formatOneShotNodeProbe(const StoreProbeSample& probe, char* outBuf, size_t 
         }
     }
     if (pos + 1 < outCap) {
-        advance(std::snprintf(outBuf + pos, outCap - pos, " a1p40=0x%llX",
-                              static_cast<unsigned long long>(probe.a1Ptr40)));
+        advance(std::snprintf(outBuf + pos, outCap - pos, " ctx=0x%llX",
+                              static_cast<unsigned long long>(probe.renderCtxPtr)));
     }
-    if (pos + 1 < outCap && probe.hasLiveCam40) {
-        advance(std::snprintf(outBuf + pos, outCap - pos, " lcam40=(%.1f,%.1f,%.1f)",
-                              static_cast<double>(probe.liveCam40.x),
-                              static_cast<double>(probe.liveCam40.y),
-                              static_cast<double>(probe.liveCam40.z)));
+    if (pos + 1 < outCap && probe.hasLiveCam) {
+        advance(std::snprintf(outBuf + pos, outCap - pos, " cam=(%.1f,%.1f,%.1f)",
+                              static_cast<double>(probe.liveCam.x),
+                              static_cast<double>(probe.liveCam.y),
+                              static_cast<double>(probe.liveCam.z)));
     }
-    if (pos + 1 < outCap && probe.hasLiveCam580) {
-        advance(std::snprintf(outBuf + pos, outCap - pos, " lcam580=(%.1f,%.1f,%.1f)",
-                              static_cast<double>(probe.liveCam580.x),
-                              static_cast<double>(probe.liveCam580.y),
-                              static_cast<double>(probe.liveCam580.z)));
-    }
-
-    // Scan heap record (a5) for plausible world bounding spheres (xyz + r)
-    int recHits = 0;
-    if (isValidUserPtr(probe.a5)) {
-        for (uintptr_t off = 0x20u; off <= 0x1F0u && recHits < 4 && pos + 1 < outCap; off += 0x10u) {
-            float f[4]{};
-            if (!sehReadBytes(probe.a5 + off, f, sizeof(f), SehFaultSite::kRecordSphere)) continue;
-            const WorldSphere s{{f[0], f[1], f[2]}, f[3]};
-            if (!isPlausibleSphere(s)) continue;
-            const bool hasNonZero = (std::fabs(f[0]) > 0.01f || std::fabs(f[1]) > 0.01f ||
-                                     std::fabs(f[2]) > 0.01f);
-            if (!hasNonZero || s.radius < 0.05f || s.radius > 50000.0f) continue;
-            advance(std::snprintf(outBuf + pos, outCap - pos,
-                                  " rec+0x%02X=(%.1f,%.1f,%.1f,r=%.1f)",
-                                  static_cast<unsigned>(off),
-                                  static_cast<double>(f[0]), static_cast<double>(f[1]),
-                                  static_cast<double>(f[2]), static_cast<double>(f[3])));
-            ++recHits;
+    if (pos + 1 < outCap && isValidUserPtr(probe.a5) && isValidUserPtr(probe.node)) {
+        WorldSphere sp{};
+        if (readRecordSphereSeh(probe.a5, probe.node, sp)) {
+            advance(std::snprintf(outBuf + pos, outCap - pos, " sp=(%.1f,%.1f,%.1f,r=%.1f)",
+                                  static_cast<double>(sp.center.x),
+                                  static_cast<double>(sp.center.y),
+                                  static_cast<double>(sp.center.z),
+                                  static_cast<double>(sp.radius)));
+        } else {
+            advance(std::snprintf(outBuf + pos, outCap - pos, "%s", " sp=none"));
         }
-    }
-    if (recHits == 0 && pos + 1 < outCap) {
-        advance(std::snprintf(outBuf + pos, outCap - pos, "%s", " recSp=none"));
     }
 }
 
@@ -234,6 +266,18 @@ bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr
                             nce.nodeClass == NodeClass::kMechanism ||
                             nce.nodeClass == NodeClass::kHangarDetail);
 
+    // Capture live view-0 camera origin periodically while renderCtx (stack ptr) is live.
+    if (ws && renderCtx != 0 && (tls.sampleCounter & 63u) == 0u) {
+        Vec3 liveCam{};
+        if (readLiveRenderCtxCamSeh(renderCtx, liveCam)) {
+            GatherEvent ev{};
+            ev.kind = GatherEventKind::kRenderCtx;
+            ev.pos = liveCam;
+            ev.threadTag = tls.threadTag;
+            ws.push(ev);
+        }
+    }
+
     // Non-full pass while unsealed: skip world-coord reads for non-special records.
     if (!snap->sealed && !snap->fullPass && !isSpecial) {
         if (sampleTime) coord.noteCallbackSampleNs(steadyNowNs() - t0);
@@ -241,7 +285,9 @@ bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr
     }
 
     WorldSphere sphere{};
-    if (!readRecordSphereSeh(record, sphere)) {
+    Basis3 basis{};
+    const bool needBasis = (nce.nodeClass == NodeClass::kShell || nce.nodeClass == NodeClass::kMechanism);
+    if (!readRecordSphereSeh(record, node, sphere, needBasis ? &basis : nullptr)) {
         if (sampleTime) coord.noteCallbackSampleNs(steadyNowNs() - t0);
         return false; // Fail-open
     }
@@ -264,7 +310,7 @@ bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr
             ev.addr = node;
             ev.pos = sphere.center;
             ev.auxVec = {sphere.radius, sphere.radius * 0.5f, sphere.radius};
-            ev.basis = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+            ev.basis = basis;
             ev.radius = sphere.radius;
             ev.threadTag = tls.threadTag;
             ws.push(ev);
@@ -273,7 +319,7 @@ bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr
             ev.kind = GatherEventKind::kMechanism;
             ev.addr = node;
             ev.pos = sphere.center;
-            ev.auxVec = {0.0f, 0.0f, 1.0f};
+            ev.auxVec = basis.fwd;
             ev.threadTag = tls.threadTag;
             ws.push(ev);
         } else if (snap->fullPass && nce.isShipCandidate) {
@@ -284,16 +330,6 @@ bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr
             ev.threadTag = tls.threadTag;
             extractShipPrefix(nce.name, ev.name, sizeof(ev.name));
             if (ev.name[0] != '\0') {
-                ws.push(ev);
-            }
-        }
-        if (renderCtx != 0 && (tls.sampleCounter & 63u) == 0u) {
-            Vec3 liveCam{};
-            if (readLiveRenderCtxCamSeh(renderCtx, liveCam)) {
-                GatherEvent ev{};
-                ev.kind = GatherEventKind::kRenderCtx;
-                ev.pos = liveCam;
-                ev.threadTag = tls.threadTag;
                 ws.push(ev);
             }
         }
@@ -370,7 +406,7 @@ bool cbProducerBVeto(uintptr_t record, uintptr_t /*owner*/) {
         return false; // Fail-open
     }
     WorldSphere sphere{};
-    if (!readRecordSphereSeh(record, sphere)) {
+    if (!readRecordSphereSeh(record, node, sphere)) {
         return false; // Fail-open
     }
     bool isOwnShip = false;
@@ -733,7 +769,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
         std::snprintf(buf, sizeof(buf), "EDPE [StationOpt]: released (%s)",
                       releaseReasonName(m_seal.lastReleaseReason));
         logLine(buf);
-    } else if (!m_seal.sealed && docked && sealSettingOn) {
+    } else if (!m_seal.sealed && docked && aboard && sealSettingOn) {
         ++m_waitingStableTicks;
         if (m_waitingStableTicks == 8u && !m_loggedWaiting) {
             m_loggedWaiting = true;

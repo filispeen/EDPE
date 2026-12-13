@@ -92,6 +92,78 @@ inline bool isPlausibleSphere(const WorldSphere& s) noexcept {
            s.radius >= 0.0f && s.radius < 1.0e6f;
 }
 
+// Composes a Cobra world bounding sphere and orthonormal world basis from a node's local
+// sphere (*(node+0x08)+0x20) and row-vector transform pair (localMat = *(record+0x190),
+// parentMat = *(localMat+0x50)), matching Elite build 337337 (RVA 0x439F860).
+inline bool composeCobraWorldSphere(
+    const float localMat[16],
+    const float parentMat[16],
+    const float localSphere[4],
+    WorldSphere& outSphere,
+    Basis3* outBasis = nullptr) noexcept {
+    if (!localMat || !parentMat || !localSphere) return false;
+
+    const Vec3 r0{
+        localMat[0] * parentMat[0] + localMat[1] * parentMat[4] + localMat[2] * parentMat[8],
+        localMat[0] * parentMat[1] + localMat[1] * parentMat[5] + localMat[2] * parentMat[9],
+        localMat[0] * parentMat[2] + localMat[1] * parentMat[6] + localMat[2] * parentMat[10],
+    };
+    const Vec3 r1{
+        localMat[4] * parentMat[0] + localMat[5] * parentMat[4] + localMat[6] * parentMat[8],
+        localMat[4] * parentMat[1] + localMat[5] * parentMat[5] + localMat[6] * parentMat[9],
+        localMat[4] * parentMat[2] + localMat[5] * parentMat[6] + localMat[6] * parentMat[10],
+    };
+    const Vec3 r2{
+        localMat[8] * parentMat[0] + localMat[9] * parentMat[4] + localMat[10] * parentMat[8],
+        localMat[8] * parentMat[1] + localMat[9] * parentMat[5] + localMat[10] * parentMat[9],
+        localMat[8] * parentMat[2] + localMat[9] * parentMat[6] + localMat[10] * parentMat[10],
+    };
+    const Vec3 t{
+        localMat[12] * parentMat[0] + localMat[13] * parentMat[4] + localMat[14] * parentMat[8]  + parentMat[12],
+        localMat[12] * parentMat[1] + localMat[13] * parentMat[5] + localMat[14] * parentMat[9]  + parentMat[13],
+        localMat[12] * parentMat[2] + localMat[13] * parentMat[6] + localMat[14] * parentMat[10] + parentMat[14],
+    };
+
+    const float lx = localSphere[0];
+    const float ly = localSphere[1];
+    const float lz = localSphere[2];
+    const float lr = localSphere[3];
+
+    WorldSphere s{};
+    s.center = {
+        lx * r0.x + ly * r1.x + lz * r2.x + t.x,
+        lx * r0.y + ly * r1.y + lz * r2.y + t.y,
+        lx * r0.z + ly * r1.z + lz * r2.z + t.z,
+    };
+
+    const float len0 = length(r0);
+    const float len1 = length(r1);
+    const float len2 = length(r2);
+    const float maxScale = std::max({len0, len1, len2});
+    if (!std::isfinite(maxScale) || maxScale <= 1e-6f || maxScale > 1.0e4f) {
+        return false;
+    }
+    s.radius = lr * maxScale;
+    if (!isPlausibleSphere(s)) {
+        return false;
+    }
+
+    outSphere = s;
+    if (outBasis) {
+        if (len0 > 1e-5f && len1 > 1e-5f && len2 > 1e-5f) {
+            const Basis3 b{
+                {r0.x / len0, r0.y / len0, r0.z / len0},
+                {r1.x / len1, r1.y / len1, r1.z / len1},
+                {r2.x / len2, r2.y / len2, r2.z / len2},
+            };
+            *outBasis = isValidBasis(b) ? b : Basis3{{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+        } else {
+            *outBasis = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+        }
+    }
+    return true;
+}
+
 struct LocalBox {
     Vec3 center{};
     Vec3 halfExtents{};

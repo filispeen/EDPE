@@ -42,12 +42,24 @@ inline constexpr std::array<uintptr_t, 2> kProducerBVetoRvas = {
     0x370D280ull,
 };
 
-// Internal Cobra struct offsets (build 337337)
-inline constexpr size_t kRecordNodeOffset       = 0x18u;
-inline constexpr size_t kRecordViewMaskOffset   = 0x208u;
-inline constexpr size_t kRecordAdmittedOffset   = 0x234u;
-inline constexpr size_t kRigOffscreenStateOff   = 0x3A8u;
-inline constexpr size_t kRenderCtxView0Origin   = 0x40u + 0x540u;
+// Internal Cobra struct offsets (build 337337, verified via Ghidra on 0x439F860 / 0x43A8840)
+inline constexpr size_t kNodeNameOffset          = 0x00u;  // *(node + 0x00) -> const char* name
+inline constexpr size_t kNodeMeshDescOffset      = 0x08u;  // *(node + 0x08) -> mesh/bounds descriptor
+inline constexpr size_t kMeshDescLocalSphereOff  = 0x20u;  // *(meshDesc + 0x20) -> float[4] (lx, ly, lz, r)
+inline constexpr size_t kRecordNodeOffset        = 0x18u;  // *(record + 0x18) -> node
+inline constexpr size_t kRecordLocalXformOffset  = 0x190u; // *(record + 0x190) -> local 4x4 + parentPtr@+0x50
+inline constexpr size_t kLocalXformParentPtrOff  = 0x50u;  // *(localXform + 0x50) -> parent 4x4 matrix
+inline constexpr size_t kRecordViewMaskOffset    = 0x208u; // *(record + 0x208) -> uint64_t viewMask
+inline constexpr size_t kRecordAdmittedOffset    = 0x234u; // *(record + 0x234) -> uint8_t admitted
+inline constexpr size_t kRecordGroupCenterOffset = 0x240u; // *(record + 0x240) -> float[3] world center (group)
+inline constexpr size_t kRecordGroupRadiusOffset = 0x280u; // *(record + 0x280) -> float world radius (group)
+inline constexpr size_t kRecordAuxChildCountOff  = 0x290u; // *(record + 0x290) -> uint64_t aux child count
+inline constexpr size_t kRecordChildCountOff     = 0x2B0u; // *(record + 0x2B0) -> uint64_t child count
+inline constexpr size_t kRigOffscreenStateOff    = 0x3A8u; // *(rig + 0x3A8) == 4 when active
+inline constexpr size_t kRigDataPtrOffset        = 0x370u; // *(rig + 0x370) -> rig data block
+inline constexpr size_t kRigDataVisibleFlagOff   = 0x629u; // *(rigData + 0x629) = 0 on off-screen branch
+inline constexpr size_t kTraversalRenderCtxOff   = 0x00u;  // *(a1 + 0x00) -> RenderCtx*
+inline constexpr size_t kRenderCtxView0OriginOff = 0x00u;  // *(RenderCtx + 0x00) -> float[3] view-0 cam origin
 
 enum class HookInstallVerdict : uint8_t {
     kOk = 0,
@@ -189,11 +201,9 @@ struct StoreProbeSample {
     uintptr_t a4 = 0;
     uintptr_t a5 = 0;
     uintptr_t node = 0;
-    uintptr_t a1Ptr40 = 0;
-    bool hasLiveCam40 = false;
-    Vec3 liveCam40{};
-    bool hasLiveCam580 = false;
-    Vec3 liveCam580{};
+    uintptr_t renderCtxPtr = 0;
+    bool hasLiveCam = false;
+    Vec3 liveCam{};
 };
 
 // Pure hook gate policy: guarantees zero per-record overhead in space, on planets, menus, or on foot.
