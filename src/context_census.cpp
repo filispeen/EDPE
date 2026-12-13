@@ -1081,7 +1081,7 @@ inline void commitMainCamera(unsigned long long rendered_frame, bool& out_scene_
                 ? std::clamp(s_current_frame_dt / s_last_frame_dt, 0.25f, 4.0f)
                 : 1.0f;
             const edpe::Vec3 predictedPos = edpe::cameraPosition(s_camera_now) +
-                ((edpe::length(s_last_valid_velocity) <= 1.0f)
+                ((edpe::length(s_last_valid_velocity) <= 25.0f)
                     ? (s_last_valid_velocity * fbDtRatio)
                     : edpe::Vec3{0.0f, 0.0f, 0.0f});
             return edpe::preservePositionWithOrientation(orientSrc, predictedPos);
@@ -1095,15 +1095,15 @@ inline void commitMainCamera(unsigned long long rendered_frame, bool& out_scene_
             const bool projCut = edpe::isCameraProjectionCut(committedCam, prevRef);
 
             s_prev_valid_velocity = s_last_valid_velocity;
-            if ((!haveNormalStaged && !useWorldZoomFallback) || useOrientationOnlyHold) {
-                s_camera_previous = s_camera_now;
-                s_camera_previous_frame = s_camera_frame;
-                out_scene_cut = false;
-            } else if (rotTrace < 2.414f || projCut) {
+            if (rotTrace < 2.414f || projCut) {
                 out_scene_cut = true;
                 s_last_valid_velocity = {0.0f, 0.0f, 0.0f};
                 s_camera_previous = s_camera_now;
                 s_camera_previous_frame = s_camera_frame;
+            } else if ((!haveNormalStaged && !useWorldZoomFallback) || useOrientationOnlyHold) {
+                s_camera_previous = s_camera_now;
+                s_camera_previous_frame = s_camera_frame;
+                out_scene_cut = false;
             } else if (s_consecutive_fallback_frames > 0 && s_last_true_camera.scaleX > 0.0f) {
                 s_camera_previous = s_last_true_camera;
                 s_camera_previous_frame = s_last_true_camera_frame;
@@ -1124,7 +1124,7 @@ inline void commitMainCamera(unsigned long long rendered_frame, bool& out_scene_
                     s_last_valid_velocity = {0.0f, 0.0f, 0.0f};
                 } else {
                     out_scene_cut = false;
-                    s_last_valid_velocity = (s_consecutive_fallback_frames == 1 && trueDist <= 2.0f)
+                    s_last_valid_velocity = (s_consecutive_fallback_frames == 1 && trueDist <= 50.0f)
                         ? (trueDelta * (1.0f / static_cast<float>(gap)))
                         : edpe::Vec3{0.0f, 0.0f, 0.0f};
                 }
@@ -1282,7 +1282,7 @@ inline void commitMainCamera(unsigned long long rendered_frame, bool& out_scene_
         s_prev_valid_velocity = s_last_valid_velocity;
         s_camera_previous = s_camera_now;
         s_camera_previous_frame = s_camera_frame;
-        if (s_consecutive_fallback_frames == 1 && edpe::length(s_last_valid_velocity) <= 1.0f) {
+        if (s_consecutive_fallback_frames == 1 && edpe::length(s_last_valid_velocity) <= 25.0f) {
             const edpe::Vec3 extPos = edpe::cameraPosition(s_camera_now) + s_last_valid_velocity;
             edpe::cameraSetPosition(s_camera_now, extPos);
         } else {

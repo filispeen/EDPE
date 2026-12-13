@@ -742,5 +742,45 @@ int main() {
         if (!transJit.apply || std::fabs(transJit.nowX - 0.25f) > 1e-6f || transJit.prevX != 0.0f) return 156;
     }
 
+    // 41. Pure vertical thruster lift (+0.1364m Up, 0 Fwd, 0 Right) must NOT be misclassified
+    // as a cockpit head probe, while straight and 20-deg yaw/pitch head probes (+10.98cm Up, +8.09cm Fwd)
+    // continue to be caught.
+    {
+        auto verticalLift = identity();
+        verticalLift.worldFromView[7] = 0.1364f;
+        if (edpe::isStereoEyeOrIpdProbe(verticalLift, identity())) return 157;
+        if (edpe::isReflectionOrAuxiliaryCamera(verticalLift, identity())) return 158;
+
+        auto straightHeadProbe = identity();
+        straightHeadProbe.worldFromView[7] = 0.1098f;
+        straightHeadProbe.worldFromView[11] = 0.0809f;
+        if (!edpe::isStereoEyeOrIpdProbe(straightHeadProbe, identity())) return 159;
+        if (!edpe::isReflectionOrAuxiliaryCamera(straightHeadProbe, identity())) return 160;
+    }
+
+    // 42. Longitudinal speed variation / dt jitter during fast diagonal ship flight
+    // (speed ~ 5.8 m/frame, residual collinear with last_velocity at |res| == 0.1364m)
+    // must NOT be misclassified as an orthogonal stereo/cockpit head probe, whereas an actual
+    // cockpit head probe (+10.98cm Up, +8.09cm Fwd) during straight forward flight (5.0 m/frame)
+    // continues to be caught.
+    {
+        const edpe::Vec3 diagShipVel{0.5f, -5.2f, 2.5f};
+        const float diagSpeed = edpe::length(diagShipVel);
+        const float resScale = 0.1364f / diagSpeed;
+        auto decelFlight = identity();
+        decelFlight.worldFromView[3] = diagShipVel.x * (1.0f - resScale);
+        decelFlight.worldFromView[7] = diagShipVel.y * (1.0f - resScale);
+        decelFlight.worldFromView[11] = diagShipVel.z * (1.0f - resScale);
+        if (edpe::isStereoEyeOrIpdProbe(decelFlight, identity(), diagShipVel)) return 161;
+        if (edpe::isReflectionOrAuxiliaryCamera(decelFlight, identity(), diagShipVel)) return 162;
+
+        const edpe::Vec3 fwdFlightVel{0.0f, 0.0f, 5.0f};
+        auto fwdWithHeadProbe = identity();
+        fwdWithHeadProbe.worldFromView[7] = 0.1098f;
+        fwdWithHeadProbe.worldFromView[11] = 5.0f + 0.0809f;
+        if (!edpe::isStereoEyeOrIpdProbe(fwdWithHeadProbe, identity(), fwdFlightVel)) return 163;
+        if (!edpe::isReflectionOrAuxiliaryCamera(fwdWithHeadProbe, identity(), fwdFlightVel)) return 164;
+    }
+
     return 0;
 }

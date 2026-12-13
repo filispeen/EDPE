@@ -2393,8 +2393,8 @@ int testStationMotionDepthValidation(ID3D11Device* device, ID3D11DeviceContext* 
         return 538;
     }
 
-    // Case F: Flat stationary deck where both stationMatches and worldMatches succeed with
-    // equal zero error -> must stay kClassWorld (never flicker to Celestial).
+    // Case F: Flat rotating station face where both stationMatches and worldMatches succeed with
+    // equal zero error -> prefer the CPU-confirmed rigid station solver (kClassCelestial, mv == +3).
     std::array<std::uint64_t, W * H> flatFar{};
     for (auto& cell : flatFar) cell = packD(kDepthFar);
     D3D11_SUBRESOURCE_DATA flatInit{flatFar.data(), W * sizeof(std::uint64_t), 0};
@@ -2412,9 +2412,268 @@ int testStationMotionDepthValidation(ID3D11Device* device, ID3D11DeviceContext* 
         return 540;
     }
     if (!readPixel(7u, 8u, mvX, mvY, cls)) return 541;
+    if (std::fabs(mvX - 3.0f) > 0.05f || std::fabs(mvY) > 0.05f ||
+        cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Celestial)) {
+        return 542;
+    }
+
+    // Case G: Non-rotating sloped surface inside station AABB/depth span where worldMatches
+    // has zero error and stationMatches has a non-trivial mismatch (0.4% > 0.2% tie floor,
+    // still inside 1% prevDepthMatchesEx tolerance) -> StationMotion must yield to kClassWorld.
+    std::array<std::uint64_t, W * H> prevSlope{};
+    for (UINT y = 0; y < H; ++y) {
+        for (UINT x = 0; x < W; ++x) {
+            prevSlope[y * W + x] = packD(x < 9u ? kDepthFar : (kDepthFar * 1.004f));
+        }
+    }
+    D3D11_SUBRESOURCE_DATA prevSlopeInit{prevSlope.data(), W * sizeof(std::uint64_t), 0};
+    ComPtr<ID3D11Texture2D> prevSlopeTex;
+    ComPtr<ID3D11ShaderResourceView> prevSlopeSrv;
+    if (FAILED(device->CreateTexture2D(&dDesc, &prevSlopeInit, &prevSlopeTex)) ||
+        FAILED(device->CreateShaderResourceView(prevSlopeTex.Get(), &dSrvDesc, &prevSlopeSrv))) {
+        return 543;
+    }
+    if (!pass.render(curSrv.Get(), cam, cam, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, prevSlopeSrv.Get(),
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true, nullptr, nullptr, stationSrv.Get(), 1u,
+            /*clampCockpit=*/false, /*enableReactiveOutput=*/false)) {
+        return 544;
+    }
+    if (!readPixel(7u, 8u, mvX, mvY, cls)) return 545;
     if (std::fabs(mvX) > 0.05f || std::fabs(mvY) > 0.05f ||
         cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) {
-        return 542;
+        return 546;
+    }
+
+    // Case H & I: Rotating station with t33+t38 npcWm (w == 2.0):
+    //   Case H: Rigidly co-rotating station interior window (npcWm == (+3, 0) ~= stationMv)
+    //           stays kClassCelestial with mv == (+3, 0).
+    //   Case I: Independently flying NPC ship (npcWm == (-2, +1), |diff| > 1.5 px)
+    //           yields out of StationMotion into kClassWeapon with mv == (-2, +1).
+    {
+        auto half = [](float v) -> std::uint16_t {
+            return DirectX::PackedVector::XMConvertFloatToHalf(v);
+        };
+        D3D11_TEXTURE2D_DESC wmDesc{W, H, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
+            D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        std::vector<std::uint16_t> wmData(W * H * 4u, 0u);
+        auto setNpcWm = [&](UINT x, UINT y, float nx, float ny) {
+            const size_t idx = (y * W + x) * 4u;
+            wmData[idx + 0] = half(nx);
+            wmData[idx + 1] = half(ny);
+            wmData[idx + 2] = half(kDepthFar);
+            wmData[idx + 3] = half(2.0f);
+        };
+        setNpcWm(7u, 8u, 3.0f, 0.0f);   // Case H: matches stationMv (+3, 0)
+        setNpcWm(6u, 8u, -2.0f, 1.0f);  // Case I: differs from stationMv (+3, 0)
+        D3D11_SUBRESOURCE_DATA wmInit{wmData.data(), W * 4u * sizeof(std::uint16_t), 0};
+        ComPtr<ID3D11Texture2D> wmTex;
+        ComPtr<ID3D11ShaderResourceView> wmSrv;
+        if (FAILED(device->CreateTexture2D(&wmDesc, &wmInit, &wmTex)) ||
+            FAILED(device->CreateShaderResourceView(wmTex.Get(), nullptr, &wmSrv))) {
+            return 547;
+        }
+        if (!pass.render(curSrv.Get(), cam, cam, W, H,
+                0.0f, 0.0f, 0.0f, 0.0f, false, prevRotatedSrv.Get(),
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, wmSrv.Get(), nullptr, stationSrv.Get(), 1u,
+                /*clampCockpit=*/false, /*enableReactiveOutput=*/false)) {
+            return 548;
+        }
+        if (!readPixel(7u, 8u, mvX, mvY, cls)) return 549;
+        if (std::fabs(mvX - 3.0f) > 0.05f || std::fabs(mvY) > 0.05f ||
+            cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Celestial)) {
+            return 550;
+        }
+        if (!readPixel(6u, 8u, mvX, mvY, cls)) return 551;
+        if (std::fabs(mvX - (-2.0f)) > 0.05f || std::fabs(mvY - 1.0f) > 0.05f ||
+            cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
+            return 552;
+        }
+    }
+
+    return 0;
+}
+
+int testShipInnerCowlClamp(ID3D11Device* device, ID3D11DeviceContext* context, edpe::MotionPass& pass) {
+    // Un-stenciled ship cowl pixel at z = 1.8m (1.5 < z < 2.2) on a flat slope where worldMatches == true:
+    // - inSrv=false (in ship): innerCockpitZ = 2.2 -> cockpit neighbor motion overrides worldMv -> Weapon / CockpitStatic.
+    // - inSrv=true  (in SRV):  innerCockpitZ = 1.5 -> flat worldMatches == true keeps World.
+    constexpr UINT W = 16, H = 16;
+    constexpr float kDepthB = 0.025f;
+    constexpr float kCowlZ = 1.8f;
+    constexpr float kCowlDepth = kDepthB / kCowlZ;
+
+    auto packDs = [](float d, std::uint32_t st) -> std::uint64_t {
+        return static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(d)) |
+               (static_cast<std::uint64_t>(st) << 32);
+    };
+    auto half = [](float v) -> std::uint16_t {
+        return DirectX::PackedVector::XMConvertFloatToHalf(v);
+    };
+
+    std::array<std::uint64_t, W * H> curDepth{};
+    curDepth.fill(packDs(kCowlDepth, 0x80u)); // Neighbor cockpit pixels carry 0x80 stencil
+    curDepth[8u * W + 8u] = packDs(kCowlDepth, 0x00u); // Un-stenciled cowl pixel at (8, 8)
+    D3D11_TEXTURE2D_DESC dDesc{W, H, 1, 1, DXGI_FORMAT_R32G8X24_TYPELESS, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MipLevels = 1;
+    D3D11_SUBRESOURCE_DATA curInit{curDepth.data(), W * sizeof(std::uint64_t), 0};
+    ComPtr<ID3D11Texture2D> curTex;
+    ComPtr<ID3D11ShaderResourceView> curSrv;
+    if (FAILED(device->CreateTexture2D(&dDesc, &curInit, &curTex)) ||
+        FAILED(device->CreateShaderResourceView(curTex.Get(), &srvDesc, &curSrv))) {
+        return 560;
+    }
+
+    D3D11_TEXTURE2D_DESC wmDesc{W, H, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    auto makeWmSrv = [&](float mvx, float mvy, ComPtr<ID3D11ShaderResourceView>& outSrv) -> bool {
+        std::vector<std::uint16_t> wmData(W * H * 4u, 0u);
+        for (UINT y = 0; y < H; ++y) {
+            for (UINT x = 0; x < W; ++x) {
+                if (x == 8u && y == 8u) continue; // No direct wm on cowl pixel
+                const size_t idx = (y * W + x) * 4u;
+                wmData[idx + 0] = half(mvx);
+                wmData[idx + 1] = half(mvy);
+                wmData[idx + 2] = half(kCowlDepth);
+                wmData[idx + 3] = half(1.0f);
+            }
+        }
+        D3D11_SUBRESOURCE_DATA init{wmData.data(), W * 4u * sizeof(std::uint16_t), 0};
+        ComPtr<ID3D11Texture2D> tex;
+        return SUCCEEDED(device->CreateTexture2D(&wmDesc, &init, &tex)) &&
+               SUCCEEDED(device->CreateShaderResourceView(tex.Get(), nullptr, &outSrv));
+    };
+
+    ComPtr<ID3D11ShaderResourceView> wmMovingSrv, wmStaticSrv;
+    if (!makeWmSrv(1.25f, -0.5f, wmMovingSrv) || !makeWmSrv(0.0f, 0.0f, wmStaticSrv)) {
+        return 561;
+    }
+
+    D3D11_TEXTURE2D_DESC mvRbDesc{W, H, 1, 1, DXGI_FORMAT_R16G16_FLOAT, {1, 0},
+        D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+    D3D11_TEXTURE2D_DESC clsRbDesc = mvRbDesc;
+    clsRbDesc.Format = DXGI_FORMAT_R8_UINT;
+    ComPtr<ID3D11Texture2D> mvRb, clsRb;
+    if (FAILED(device->CreateTexture2D(&mvRbDesc, nullptr, &mvRb)) ||
+        FAILED(device->CreateTexture2D(&clsRbDesc, nullptr, &clsRb))) {
+        return 562;
+    }
+
+    const edpe::CameraProjection camPrev{{1,0,0,0, 0,1,0,0, 0,0,1,0}, 1.0f, 1.0f, kDepthB};
+    edpe::CameraProjection camNow = camPrev;
+    camNow.worldFromView[3] = 0.25f; // Produces non-zero worldMv while flat curSrv gives worldMatches == true
+
+    auto readCowl = [&](float& outMx, float& outMy, std::uint8_t& outCls) -> bool {
+        context->CopyResource(mvRb.Get(), pass.outputTexture());
+        context->CopyResource(clsRb.Get(), pass.pixelClassTexture());
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(context->Map(mvRb.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+        const auto* r = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(m.pData) + 8u * m.RowPitch);
+        outMx = DirectX::PackedVector::XMConvertHalfToFloat(r[8u * 2u + 0u]);
+        outMy = DirectX::PackedVector::XMConvertHalfToFloat(r[8u * 2u + 1u]);
+        context->Unmap(mvRb.Get(), 0);
+        if (FAILED(context->Map(clsRb.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+        outCls = (static_cast<const std::uint8_t*>(m.pData) + 8u * m.RowPitch)[8u];
+        context->Unmap(clsRb.Get(), 0);
+        return true;
+    };
+
+    float mx = 0.0f, my = 0.0f;
+    std::uint8_t cls = 0u;
+
+    // 1. Ship moving cockpit (inSrv=false): un-stenciled cowl at z=1.8m gets shipMv -> kClassWeapon.
+    if (!pass.render(curSrv.Get(), camNow, camPrev, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, curSrv.Get(),
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true, wmMovingSrv.Get(), nullptr, nullptr, 0u,
+            /*clampCockpit=*/true, /*enableReactiveOutput=*/false, /*inSrv=*/false)) {
+        return 563;
+    }
+    if (!readCowl(mx, my, cls)) return 564;
+    if (std::fabs(mx - 1.25f) > 0.05f || std::fabs(my - (-0.5f)) > 0.05f ||
+        cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
+        return 565;
+    }
+
+    // 2. Ship static cockpit (inSrv=false): un-stenciled cowl at z=1.8m gets (0,0) -> kClassCockpitStatic.
+    if (!pass.render(curSrv.Get(), camNow, camPrev, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, curSrv.Get(),
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true, wmStaticSrv.Get(), nullptr, nullptr, 0u,
+            /*clampCockpit=*/true, /*enableReactiveOutput=*/false, /*inSrv=*/false)) {
+        return 566;
+    }
+    if (!readCowl(mx, my, cls)) return 567;
+    if (std::fabs(mx) > 0.05f || std::fabs(my) > 0.05f ||
+        cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::CockpitStatic)) {
+        return 568;
+    }
+
+    // 3. SRV (inSrv=true): innerCockpitZ remains 1.5m, so flat worldMatches == true at z=1.8m stays kClassWorld.
+    if (!pass.render(curSrv.Get(), camNow, camPrev, W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, false, curSrv.Get(),
+            /*preserveContextState=*/true, /*zeroTranslation=*/false,
+            /*enableClassOutput=*/true, wmMovingSrv.Get(), nullptr, nullptr, 0u,
+            /*clampCockpit=*/true, /*enableReactiveOutput=*/false, /*inSrv=*/true)) {
+        return 569;
+    }
+    if (!readCowl(mx, my, cls)) return 570;
+    if (cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) {
+        return 571;
+    }
+
+    // 4. World hangar wall at z = 15.0m (un-stenciled, z >= innerCockpitZ) where worldMatches == true
+    // has a small 0.3% depth quantization residual (within 1% tol) while prevDepth at rawPixel and
+    // rawPixel + shipMv matches exactly (err == 0). Both Headlook (wmMovingSrv) and elevator/static
+    // cockpit (wmStaticSrv) must preserve kClassWorld with worldMv (+3, 0), never leaking Weapon
+    // or CockpitStatic patches onto world hangar walls.
+    {
+        constexpr float kWallZ = 15.0f;
+        constexpr float kWallDepth = kDepthB / kWallZ;
+        std::array<std::uint64_t, W * H> wallCurDepth = curDepth;
+        wallCurDepth[8u * W + 8u] = packDs(kWallDepth, 0x00u);
+        std::array<std::uint64_t, W * H> wallPrevDepth{};
+        for (UINT y = 0; y < H; ++y) {
+            for (UINT x = 0; x < W; ++x) {
+                const float d = (x < 11u) ? kWallDepth : (kWallDepth * 1.003f);
+                wallPrevDepth[y * W + x] = packDs(d, 0x00u);
+            }
+        }
+        D3D11_SUBRESOURCE_DATA wallCurInit{wallCurDepth.data(), W * sizeof(std::uint64_t), 0};
+        D3D11_SUBRESOURCE_DATA wallPrevInit{wallPrevDepth.data(), W * sizeof(std::uint64_t), 0};
+        ComPtr<ID3D11Texture2D> wallCurTex, wallPrevTex;
+        ComPtr<ID3D11ShaderResourceView> wallCurSrv, wallPrevSrv;
+        if (FAILED(device->CreateTexture2D(&dDesc, &wallCurInit, &wallCurTex)) ||
+            FAILED(device->CreateShaderResourceView(wallCurTex.Get(), &srvDesc, &wallCurSrv)) ||
+            FAILED(device->CreateTexture2D(&dDesc, &wallPrevInit, &wallPrevTex)) ||
+            FAILED(device->CreateShaderResourceView(wallPrevTex.Get(), &srvDesc, &wallPrevSrv))) {
+            return 572;
+        }
+        edpe::CameraProjection camWallNow = camPrev;
+        camWallNow.worldFromView[3] = 5.625f; // At z=15m, scaleX=1, W=16: priorPixel = (11.5, 8.5), worldMv = (+3.0, 0.0)
+
+        for (int variant = 0; variant < 2; ++variant) {
+            ID3D11ShaderResourceView* wmVariant = (variant == 0) ? wmMovingSrv.Get() : wmStaticSrv.Get();
+            if (!pass.render(wallCurSrv.Get(), camWallNow, camPrev, W, H,
+                    0.0f, 0.0f, 0.0f, 0.0f, false, wallPrevSrv.Get(),
+                    /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                    /*enableClassOutput=*/true, wmVariant, nullptr, nullptr, 0u,
+                    /*clampCockpit=*/true, /*enableReactiveOutput=*/false, /*inSrv=*/false)) {
+                return 573 + variant * 4;
+            }
+            if (!readCowl(mx, my, cls)) return 574 + variant * 4;
+            if (std::fabs(mx - 3.0f) > 0.05f || std::fabs(my) > 0.05f ||
+                cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) {
+                return 575 + variant * 4;
+            }
+        }
     }
 
     return 0;
@@ -3081,13 +3340,16 @@ int main() {
     context->Unmap(cls_rb.Get(), 0);
     if (cel_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Celestial)) return 85;
 
-    // Ship cockpit/hull stencil mask (0x80): pixel with 0x95 at z=10m clamps to (0,0) CockpitStatic
-    // even without prevDepth, while neighboring world pixel with 0x05 preserves world MV.
+    // Ship cockpit stencil mask (0x80): cockpit interior (z=2.0m < 5.0m, stencil=0x95) clamps to
+    // (0,0) CockpitStatic even without prevDepth, whereas distant world surfaces carrying 0x80
+    // (e.g. station window / hangar floor at z=20.0m >= 5.0m) are NOT hijacked and preserve World MV.
     std::array<std::uint64_t, 16> ship_st_depths{};
     ship_st_depths.fill(static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(0.0025f)) |
                         (static_cast<std::uint64_t>(0x05u) << 32)); // hangar wall (z=10m, stencil=0x05)
-    ship_st_depths[5] = static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(0.0025f)) |
-                        (static_cast<std::uint64_t>(0x95u) << 32); // ship nose (z=10m, stencil=0x95)
+    ship_st_depths[5] = static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(0.0125f)) |
+                        (static_cast<std::uint64_t>(0x95u) << 32); // cockpit interior (z=2.0m < 5.0m, stencil=0x95)
+    ship_st_depths[7] = static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(0.00125f)) |
+                        (static_cast<std::uint64_t>(0x80u) << 32); // distant 0x80 world surface (z=20.0m >= 5.0m)
     D3D11_SUBRESOURCE_DATA ship_st_init{ship_st_depths.data(), 4 * sizeof(std::uint64_t), 0};
     ComPtr<ID3D11Texture2D> ship_st_tex;
     ComPtr<ID3D11ShaderResourceView> ship_st_srv;
@@ -3107,16 +3369,65 @@ int main() {
     const float ship_nose_x = DirectX::PackedVector::XMConvertHalfToFloat(ship_row1[2]);
     const float ship_nose_y = DirectX::PackedVector::XMConvertHalfToFloat(ship_row1[3]);
     const float ship_wall_x = DirectX::PackedVector::XMConvertHalfToFloat(ship_row1[4]);
+    const float ship_dist80_x = DirectX::PackedVector::XMConvertHalfToFloat(ship_row1[6]);
     context->Unmap(readback.Get(), 0);
     if (std::fabs(ship_nose_x) >= 1e-4f || std::fabs(ship_nose_y) >= 1e-4f) return 89;
     if (std::fabs(ship_wall_x) < 0.1f) return 90;
+    if (std::fabs(ship_dist80_x - 0.10f) >= 0.02f) return 601;
     if (FAILED(context->Map(cls_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 91;
     const auto* ship_cls_row1 = static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch;
     const std::uint8_t ship_nose_cls = ship_cls_row1[1];
     const std::uint8_t ship_wall_cls = ship_cls_row1[2];
+    const std::uint8_t ship_dist80_cls = ship_cls_row1[3];
     context->Unmap(cls_rb.Get(), 0);
     if (ship_nose_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::CockpitStatic)) return 92;
     if (ship_wall_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) return 93;
+    if (ship_dist80_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) return 602;
+
+    // Static cockpit pixel (clampCockpit=true, z < 5.0m, wm=(0,0,depth,1.0)) must classify as
+    // CockpitStatic rather than Weapon, while moving cockpit (wm=(5,-1,depth,1.0)) classifies as Weapon.
+    {
+        std::array<std::uint16_t, 16 * 4> ckp_wm{};
+        ckp_wm[5 * 4 + 0] = DirectX::PackedVector::XMConvertFloatToHalf(0.0f);
+        ckp_wm[5 * 4 + 1] = DirectX::PackedVector::XMConvertFloatToHalf(0.0f);
+        ckp_wm[5 * 4 + 2] = DirectX::PackedVector::XMConvertFloatToHalf(0.0125f);
+        ckp_wm[5 * 4 + 3] = DirectX::PackedVector::XMConvertFloatToHalf(1.0f);
+        D3D11_SUBRESOURCE_DATA ckp_sub{ckp_wm.data(), 4 * 4 * sizeof(std::uint16_t), 0};
+        ComPtr<ID3D11Texture2D> ckp_tex;
+        ComPtr<ID3D11ShaderResourceView> ckp_srv;
+        if (FAILED(device->CreateTexture2D(&wm_desc, &ckp_sub, &ckp_tex)) ||
+            FAILED(device->CreateShaderResourceView(ckp_tex.Get(), nullptr, &ckp_srv))) return 603;
+        if (!pass.render(ship_st_srv.Get(), walkNow, walkPrev, 4, 4,
+                0.0f, 0.0f, 0.0f, 0.0f, false, nullptr,
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, ckp_srv.Get(), nullptr, nullptr, 0u,
+                /*clampCockpit=*/true)) return 604;
+        context->CopyResource(cls_rb.Get(), pass.pixelClassTexture());
+        if (FAILED(context->Map(cls_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 605;
+        const auto* ckp_cls_row = static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch;
+        const std::uint8_t static_ckp_cls = ckp_cls_row[1];
+        const std::uint8_t dist80_with_wm_cls = ckp_cls_row[3];
+        context->Unmap(cls_rb.Get(), 0);
+        if (static_ckp_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::CockpitStatic)) return 606;
+        if (dist80_with_wm_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) return 607;
+
+        ckp_wm[5 * 4 + 0] = DirectX::PackedVector::XMConvertFloatToHalf(5.0f);
+        ckp_wm[5 * 4 + 1] = DirectX::PackedVector::XMConvertFloatToHalf(-1.0f);
+        ComPtr<ID3D11Texture2D> ckp_mov_tex;
+        ComPtr<ID3D11ShaderResourceView> ckp_mov_srv;
+        if (FAILED(device->CreateTexture2D(&wm_desc, &ckp_sub, &ckp_mov_tex)) ||
+            FAILED(device->CreateShaderResourceView(ckp_mov_tex.Get(), nullptr, &ckp_mov_srv))) return 608;
+        if (!pass.render(ship_st_srv.Get(), walkNow, walkPrev, 4, 4,
+                0.0f, 0.0f, 0.0f, 0.0f, false, nullptr,
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, ckp_mov_srv.Get(), nullptr, nullptr, 0u,
+                /*clampCockpit=*/true)) return 609;
+        context->CopyResource(cls_rb.Get(), pass.pixelClassTexture());
+        if (FAILED(context->Map(cls_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 610;
+        const std::uint8_t mov_ckp_cls = (static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch)[1];
+        context->Unmap(cls_rb.Get(), 0);
+        if (mov_ckp_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) return 611;
+    }
 
     // On-foot weapon fallback (clampCockpit=false, weaponMotion=nullptr):
     // stencil 0x14 barrel and un-stenciled z<0.60m muzzle clamp to (0,0) Weapon,
@@ -3895,6 +4206,32 @@ int main() {
         if (npc_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
             return 199;
         }
+
+        // Stationary npcWm pixel (wm.w == 2.0, npcWm.xy == worldMv == (0,0)) must remain kClassWorld.
+        npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
+        uint32_t off2 = 0;
+        if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off2, true)) return 612;
+        context->UpdateSubresource(npc_tracker.currentSoBuffer(), 0, &quad_box, cur_quad.data(), 0, 0);
+        if (!npc_tracker.resolve(context.Get(), 0.0f, 0.0f, 0.0f, 0.0f, false, em_depth_srv.Get()) ||
+            npc_tracker.matchedNpcDrawCount() != 1u || !npc_tracker.weaponMotionSrv()) {
+            return 613;
+        }
+        if (!pass.render(em_depth_srv.Get(), walkPrev, walkPrev, 4, 4,
+                0.0f, 0.0f, 0.0f, 0.0f, false, nullptr,
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, npc_tracker.weaponMotionSrv(), nullptr, nullptr, 0u,
+                /*clampCockpit=*/false, /*enableReactiveOutput=*/true, /*inSrv=*/false,
+                nullptr) ||
+            !pass.outputTexture() || !pass.pixelClassTexture()) {
+            return 614;
+        }
+        context->CopyResource(cls_rb.Get(), pass.pixelClassTexture());
+        if (FAILED(context->Map(cls_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 615;
+        const std::uint8_t static_npc_cls = (static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch)[1];
+        context->Unmap(cls_rb.Get(), 0);
+        if (static_npc_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) {
+            return 616;
+        }
     }
 
     // 3) Verify MotionPass direct-write into external shared UAV outputs and clean revert to internal outputs.
@@ -4020,6 +4357,9 @@ int main() {
         return rc;
     }
     if (const int rc = testStationMotionDepthValidation(device.Get(), context.Get(), pass); rc != 0) {
+        return rc;
+    }
+    if (const int rc = testShipInnerCowlClamp(device.Get(), context.Get(), pass); rc != 0) {
         return rc;
     }
 

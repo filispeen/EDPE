@@ -162,7 +162,7 @@ void cs_cockpit_tiles(uint3 gid : SV_GroupID) {
             if ((st & kCockpitStencilBit) != 0u) {
                 float4 nwm = weaponMotion.Load(int3(px, py, 0));
                 bool nValid = (nwm.w > 0.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq);
-                if (nValid && nwm.w > 1.5) {
+                if (nValid) {
                     float nd = sceneDepth.Load(int3(px, py, 0));
                     nValid = (near > 0.0 && nd > 0.0 && nd <= 1.0 && isfinite(nd) && (near / nd) < maxCockpitZ);
                 }
@@ -193,7 +193,7 @@ void cs_cockpit_tiles(uint3 gid : SV_GroupID) {
                 bool nValid = (nwm.w > 0.5 && all(isfinite(nwm.xy)) &&
                     dot(nwm.xy, nwm.xy) <= maxCockpitMvSq &&
                     length(nwm.xy - tileAvg) <= outlierThresh);
-                if (nValid && nwm.w > 1.5) {
+                if (nValid) {
                     float nd = sceneDepth.Load(int3(px, py, 0));
                     nValid = (near > 0.0 && nd > 0.0 && nd <= 1.0 && isfinite(nd) && (near / nd) < maxCockpitZ);
                 }
@@ -226,7 +226,7 @@ void cs_cockpit_tiles(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, u
         if ((st & kCockpitStencilBit) != 0u) {
             float4 nwm = weaponMotion.Load(int3(tid.xy, 0));
             bool nValid = (nwm.w > 0.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq);
-            if (nValid && nwm.w > 1.5) {
+            if (nValid) {
                 float nd = sceneDepth.Load(int3(tid.xy, 0));
                 nValid = (near > 0.0 && nd > 0.0 && nd <= 1.0 && isfinite(nd) && (near / nd) < maxCockpitZ);
             }
@@ -322,7 +322,7 @@ bool prevDepthMatchesEx(float2 prevRasterPx, float expectedDepth, int2 maxCoord,
     if (!(expectedDepth > 0.0) || !isfinite(expectedDepth)) return false;
     float2 raster = prevRasterPx - 0.5;
     int2 base = int2(floor(raster));
-    float tol = max(1e-6, 0.01 * expectedDepth);
+    float tol = max(1e-7, 0.01 * expectedDepth);
 
 #ifdef EDPE_NO_GATHER
     int2 c00 = clamp(base, int2(0, 0), maxCoord);
@@ -434,7 +434,7 @@ bool sampleCockpitNeighborMotion(int2 pixCoord, int2 maxCoord, out float2 outMv)
             if ((st & kCockpitStencilBit) == 0u) continue;
             float4 nwm = weaponMotion.Load(int3(sc, 0));
             bool nValid = (nwm.w > 0.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq);
-            if (nValid && nwm.w > 1.5) {
+            if (nValid) {
                 float nd = sceneDepth.Load(int3(sc, 0));
                 nValid = (near > 0.0 && nd > 0.0 && nd <= 1.0 && isfinite(nd) && (near / nd) < maxCockpitZ);
             }
@@ -501,7 +501,7 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
     float4 wm = weaponMotion.Load(int3(pixCoord, 0));
     if (wm.w <= 0.5 || !all(isfinite(wm.xyz))) return false;
     float maxCockpitZ = cockpitSkinnedMaxZ();
-    if (wm.w > 1.5 && clampCockpit) {
+    if (clampCockpit) {
         if (!(depthB > 0.0 && depth > 0.0 && depth <= 1.0 && isfinite(depth) && (depthB / depth) < maxCockpitZ)) {
             return false;
         }
@@ -528,7 +528,7 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
                 if ((sceneStencil.Load(int3(sc, 0)).g & kCockpitStencilBit) == 0u) continue;
                 float4 nwm = weaponMotion.Load(int3(sc, 0));
                 bool nValid = (nwm.w > 0.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq);
-                if (nValid && nwm.w > 1.5) {
+                if (nValid) {
                     float nd = sceneDepth.Load(int3(sc, 0));
                     nValid = (depthB > 0.0 && nd > 0.0 && nd <= 1.0 && isfinite(nd) && (depthB / nd) < maxCockpitZ);
                 }
@@ -592,7 +592,8 @@ bool tryWeaponOverride(int2 pixCoord, float depth, float depthB, bool isReset, b
     outRes.canonicalDepth = (wm.w < 1.5)
         ? wm.z
         : (clampCockpit ? depth : saturate(depth * extraParams.x));
-    outRes.pixelClass = isReset ? kClassReset : kClassWeapon;
+    bool isStaticCockpit = clampCockpit && (dot(outRes.mv, outRes.mv) < 0.0025);
+    outRes.pixelClass = isReset ? kClassReset : (isStaticCockpit ? kClassCockpitStatic : kClassWeapon);
     return true;
 }
 #endif
@@ -622,10 +623,13 @@ bool tryCelestialOverride(int2 pixCoord, float2 rawPixel, float depth, float3 vi
                               dot(rec.relRow2.xyz, view) + rec.relRow2.w);
         if (prior.z <= 0.0) continue;
         float2 priorPixel = prior.xy * rcp(prior.z) * prevProjHalf.xy + prevProjHalf.zw;
+        float2 stationMv = priorPixel - rawPixel;
 
         // StationMotion records (rec.center.w > 0.5) never override cockpit stencil pixels,
-        // validate against prevSceneDepth, and yield to per-vertex NPC/ship motion or
-        // static camera world reprojection unless StationMotion is strictly confirmed.
+        // validate against prevSceneDepth, and yield to independently moving NPC/ship motion
+        // or static camera world reprojection unless StationMotion is strictly confirmed.
+        // Rigid station-attached t33+t38 draws (e.g. rotating interior habitation windows) whose
+        // per-vertex MV agrees with stationMv stay kClassCelestial.
         // Supercruise CelestialRecords (rec.center.w <= 0.5) keep exact legacy behavior.
         if (rec.center.w > 0.5) {
             if (isCockpitStencil) {
@@ -635,18 +639,21 @@ bool tryCelestialOverride(int2 pixCoord, float2 rawPixel, float depth, float3 vi
             if (hasWeapon) {
                 float4 npcWm = weaponMotion.Load(int3(pixCoord, 0));
                 if (npcWm.w > 1.5 && all(isfinite(npcWm.xy))) {
-                    continue;
+                    float2 npcStationDiff = npcWm.xy - stationMv;
+                    if (dot(npcStationDiff, npcStationDiff) > 2.25) {
+                        continue;
+                    }
                 }
             }
 #endif
             if (hasPrevDepth) {
                 bool stationOffscreen = (priorPixel.x < 0.0 || priorPixel.x >= info.y ||
                                          priorPixel.y < 0.0 || priorPixel.y >= info.z);
+                float stationExpectedPriorDepth = prevDepthB / prior.z;
                 float stationErr = 1e30;
                 float stationMaxPrevD = 0.0;
                 bool stationMatches = false;
                 if (!stationOffscreen) {
-                    float stationExpectedPriorDepth = prevDepthB / prior.z;
                     stationMatches = prevDepthMatchesEx(
                         priorPixel + jitterInfo.zw, stationExpectedPriorDepth, maxCoord,
                         stationErr, stationMaxPrevD);
@@ -670,19 +677,20 @@ bool tryCelestialOverride(int2 pixCoord, float2 rawPixel, float depth, float3 vi
                     }
                 }
 
-                // Require positive prevSceneDepth confirmation for StationMotion so
-                // disoccluded edges behind cockpit struts (!stationMatches && !worldMatches)
-                // never inherit bogus StationMotion MVs, and keep static World MVs on flat
-                // co-moving decks whenever world reprojection already matches unless
-                // StationMotion fits strictly tighter (stationErr < worldErr * 0.5).
+                // Require positive prevSceneDepth confirmation so disoccluded edges behind cockpit
+                // struts (!stationMatches) never inherit StationMotion MVs. On flat rotating station
+                // faces where depth varies slowly along the rotation tangent (stationErr ~= worldErr),
+                // prefer the CPU-confirmed rigid station solver; yield to static world reprojection
+                // only when worldMatches fits strictly tighter.
+                float stationTieFloor = max(1e-7, stationExpectedPriorDepth * 0.002);
                 if (!stationMatches ||
-                    (worldMatches && !(stationErr < worldErr * 0.5))) {
+                    (worldMatches && stationErr > stationTieFloor && worldErr < stationErr * 0.5)) {
                     continue;
                 }
             }
         }
 
-        outRes.mv = priorPixel - rawPixel;
+        outRes.mv = stationMv;
         outRes.canonicalDepth = depth;
         outRes.pixelClass = isReset ? kClassReset : kClassCelestial;
         return true;
@@ -734,7 +742,8 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
             float2 relObjMv = npcWm.xy - worldMv;
             float maxNpcRelPx = max(32.0, 0.033 * info.z);
             float relObjSq = dot(relObjMv, relObjMv);
-            if (relObjSq <= maxNpcRelPx * maxNpcRelPx) {
+            if (relObjSq <= maxNpcRelPx * maxNpcRelPx &&
+                (relObjSq > 0.0625 || (hasPrevDepth && !priorOffscreen && !worldMatches))) {
                 bool npcAccept = true;
                 if (hasPrevDepth && !priorOffscreen && relObjSq > 1.0) {
                     bool npcWorldMatches = worldMatches;
@@ -783,12 +792,28 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
     }
 
     if (clampCockpit && canClampDistance && hasPrevDepth) {
-        // Un-stenciled exterior ship hull/wings/nacelles (e.g. Imperial Courier wings & nacelles):
-        // validate against prevSceneDepth using the nearest captured cockpit WeaponMotion MV.
-        // During Headlook + flight, worldMatches fails and staticMatches fails on thin nacelle edges,
-        // whereas rawPixel + shipMv lands directly on the same hull depth in the previous frame.
 #if EDPE_MOTION_HAS_WEAPON
-        if (hasWeapon && (!worldMatches || z < 1.5)) {
+        // Un-stenciled inner cockpit / ship cowl (z < innerCockpitZ) and exterior ship
+        // hull/wings/nacelles (z < 150m): validate against prevSceneDepth using direct or
+        // neighbor cockpit WeaponMotion MV.
+        float innerCockpitZ = inSrv ? 1.5 : 2.2;
+        if (hasWeapon && (!worldMatches || z < innerCockpitZ)) {
+            float4 wm = weaponMotion.Load(int3(pixCoord, 0));
+            if (wm.w > 0.5 && wm.w < 1.5 && all(isfinite(wm.xy))) {
+                float maxCockpitMvPx = max(64.0, 0.06 * max(info.y, info.z));
+                if (dot(wm.xy, wm.xy) <= maxCockpitMvPx * maxCockpitMvPx) {
+                    float2 directPrevPx = rawPixel + wm.xy + jitterInfo.zw;
+                    if (directPrevPx.x >= 0.0 && directPrevPx.x < info.y &&
+                        directPrevPx.y >= 0.0 && directPrevPx.y < info.z) {
+                        float directErr = 1e30;
+                        if (prevDepthMatches(directPrevPx, depth, maxCoord, directErr)) {
+                            res.mv = wm.xy;
+                            res.pixelClass = isReset ? kClassReset : ((dot(wm.xy, wm.xy) < 0.0025) ? kClassCockpitStatic : kClassWeapon);
+                            return res;
+                        }
+                    }
+                }
+            }
             float2 shipMv = float2(0.0, 0.0);
             if (sampleCockpitNeighborMotion(pixCoord, maxCoord, shipMv)) {
                 float2 shipPrevPx = rawPixel + shipMv + jitterInfo.zw;
@@ -856,10 +881,10 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                         }
                         shipMatches = (shipErr <= shipTol);
                     }
-                    bool preferShip = !worldMatches || (z < 1.5);
+                    bool preferShip = !worldMatches || (z < innerCockpitZ);
                     if (shipMatches && preferShip) {
                         res.mv = shipMv;
-                        res.pixelClass = isReset ? kClassReset : kClassWeapon;
+                        res.pixelClass = isReset ? kClassReset : ((dot(shipMv, shipMv) < 0.0025) ? kClassCockpitStatic : kClassWeapon);
                         return res;
                     }
                 }
@@ -1097,20 +1122,12 @@ MotionResult reprojectRel(int2 pixCoord,
     //     During external Camera Suite translation, falls back to worldMv if worldMatches.
     //   - On foot (!clampCockpit): bit 0x10/0x80 or zView < 0.60m fallback when WeaponMotion
     //     did not cover the pixel.
-    bool skipCockpit0b = false;
     if (hasSceneStencil && depth > 0.0 && depth <= 1.0) {
         if (!stLoaded) {
             st = sceneStencil.Load(int3(pixCoord, 0)).g;
         }
-#if EDPE_MOTION_HAS_WEAPON
-        if (hasWeapon && clampCockpit && (st & kCockpitStencilBit) != 0u) {
-            float4 wm0b = weaponMotion.Load(int3(pixCoord, 0));
-            skipCockpit0b = (wm0b.w > 1.5 && all(isfinite(wm0b.xy)) &&
-                             depthB > 0.0 && depth > 0.0 && depth <= 1.0 && isfinite(depth) &&
-                             (depthB / depth) >= cockpitSkinnedMaxZ());
-        }
-#endif
-        if (clampCockpit && (st & kCockpitStencilBit) != 0u && !skipCockpit0b) {
+        float z0b = (depthB > 0.0 && isfinite(depth)) ? (depthB / depth) : 1e30;
+        if (clampCockpit && (st & kCockpitStencilBit) != 0u && z0b < cockpitSkinnedMaxZ()) {
             float2 fillMv = float2(0.0, 0.0);
 #if EDPE_MOTION_HAS_WEAPON
             int2 maxCoord = int2(info.y - 1.0, info.z - 1.0);
@@ -1120,7 +1137,7 @@ MotionResult reprojectRel(int2 pixCoord,
 #endif
             res.mv = fillMv;
             res.canonicalDepth = depth;
-            res.pixelClass = isReset ? kClassReset : (filled ? kClassWeapon : kClassCockpitStatic);
+            res.pixelClass = isReset ? kClassReset : ((filled && dot(fillMv, fillMv) >= 0.0025) ? kClassWeapon : kClassCockpitStatic);
             return res;
         }
         if (!clampCockpit) {
@@ -1165,7 +1182,7 @@ MotionResult reprojectRel(int2 pixCoord,
             res.mv = fillMv;
             float holoDepth = (depthB > 0.0) ? min(1.0, depthB / 0.85) : 0.03;
             res.canonicalDepth = max(depth, holoDepth);
-            res.pixelClass = isReset ? kClassReset : (filled ? kClassWeapon : kClassCockpitStatic);
+            res.pixelClass = isReset ? kClassReset : ((filled && dot(fillMv, fillMv) >= 0.0025) ? kClassWeapon : kClassCockpitStatic);
             return res;
         }
     }
@@ -1225,7 +1242,7 @@ MotionResult reprojectRel(int2 pixCoord,
     // 2. Supercruise planetary body & rotating station motion override (CelestialRecords):
     if (hasCelestial && celestialCount > 0u) {
         MotionResult celRes;
-        bool isCockpitStencil = clampCockpit && hasSceneStencil && ((st & kCockpitStencilBit) != 0u);
+        bool isCockpitStencil = clampCockpit && hasSceneStencil && ((st & kCockpitStencilBit) != 0u) && (z < cockpitSkinnedMaxZ());
         if (tryCelestialOverride(pixCoord, rawPixel, depth, view,
                 rel0, rel1, rel2, prevProjHalf, prevDepthB,
                 celestialCount, hasPrevDepth, hasWeapon, isCockpitStencil, isReset, celRes)) {

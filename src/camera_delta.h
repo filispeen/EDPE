@@ -142,7 +142,8 @@ inline bool matchesIpdOrCockpitProbeDisplacement(
     // Обмежуємо перевірку лише гармонікою 136.4 мм, щоб звичайний рух по схилах/сходах (~68.2 мм/кадр)
     // або вертикальний тяг/джетпак (~272.8 мм/кадр) не класифікувались як зонд.
     const bool isCockpitHeadProbe =
-        (std::fabs(dist - 0.1364f) < 0.012f) && (dUp >= 0.40f * dist);
+        (std::fabs(dist - 0.1364f) < 0.012f) && (dUp >= 0.40f * dist) &&
+        (dFwd >= 0.20f * dist) && (dRight <= 0.45f * dist);
 
     return isLateralIpd || isCockpitHeadProbe;
 }
@@ -195,6 +196,13 @@ inline bool isStereoEyeOrIpdProbe(
     const Vec3 predictedPos = prevPos + (last_velocity * clampedDtRatio);
     const Vec3 residual = candPos - predictedPos;
     const float resDist = length(residual);
+    const float speed = length(last_velocity);
+    // Longitudinal speed variation / dt jitter during fast ship flight (>= 0.50 m/frame)
+    // is never an orthogonal stereo eye or cockpit head probe.
+    if (speed >= 0.50f && resDist > 1e-5f &&
+        std::fabs(dot(residual, last_velocity)) >= 0.85f * resDist * speed) {
+        return false;
+    }
 
     return matchesIpdOrCockpitProbeDisplacement(residual, resDist, right, up, fwd);
 }
