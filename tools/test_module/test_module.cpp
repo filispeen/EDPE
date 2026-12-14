@@ -783,19 +783,23 @@ void drawMenu() {
     if (running || fgOn) ImGui::BeginDisabled();
     if (ImGui::Button("Run self-test")) startRun(false);
     if (running || fgOn) ImGui::EndDisabled();
-    ImGui::SameLine();
+    // Abort stays on its own line: SameLine here would land it after the orange fgOn warning
+    // (below), and when !running Abort is disabled anyway, so pairing it there is pointless.
     if (running) ImGui::BeginDisabled();
     ImGui::Checkbox("Include switch stress at the end", &g_cfg.runStress);
     if (running) ImGui::EndDisabled();
-    if (fgOn) ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Frame generation is on: turn it off to run the self-test.");
-    ImGui::SameLine();
-    if (!running) ImGui::BeginDisabled();
-    if (ImGui::Button("Abort")) {
-        g_host->setState(g_run.savedBackend, g_run.savedMode, g_run.savedFsr4);
-        g_run.state = RunState::Idle;
-        g_host->log(L"EDPE debug: self-test aborted, settings restored");
+    if (fgOn) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Frame generation is on: turn it off to run the self-test.");
     }
-    if (!running) ImGui::EndDisabled();
+    if (running) {
+        ImGui::SameLine();  // Abort only when running (enabled); otherwise it sits on a fresh line, greyed with the checkbox
+        if (ImGui::Button("Abort")) {
+            g_host->setState(g_run.savedBackend, g_run.savedMode, g_run.savedFsr4);
+            g_run.state = RunState::Idle;
+            g_host->log(L"EDPE debug: self-test aborted, settings restored");
+        }
+    }
 
     ImGui::Separator();
     ImGui::TextUnformatted("Frame generation cycle capture (scripted, recorded by PresentMon)");
@@ -813,15 +817,20 @@ void drawMenu() {
     if (capBusy) ImGui::EndDisabled();
     ImGui::TextDisabled("%s", g_cap.statusText.empty() ? "Schedule: CaptureSequence in edpe_debug.ini. The menu can be closed during a capture; a banner marks each phase." : g_cap.statusText.c_str());
     ImGui::Separator();
-    // Estimated length from the host's dynamic provider list: steady options are the available
-    // entries (FSR backend counts as two providers, 3.1.2 + 4.1.2), minus IncludeTaa=0.
+    // Estimated length from the host's dynamic provider list: steady options are the available,
+    // non-refused entries actually measured — same filter as buildPhases (376-387). The FSR
+    // backend id==2 counts as two only when both provider versions are selectable (FSR 4
+    // available); with FSR 4 down it collapses to the single FSR 3.1.2 option, so the estimate
+    // never over-counts a phase that will not run (owner #58 round 7 point 12).
+    const bool fsr4Ok = g_host->isFsr4Available && g_host->isFsr4Available();
     int steadyOptions = 0;
     const int pcount = g_host->providerCount ? g_host->providerCount() : 0;
     for (int i = 0; i < pcount; ++i) {
         int id = 0, avail = 0;
         if (!g_host->providerInfo(i, &id, nullptr, 0, &avail, nullptr, 0) || !avail) continue;
         if (id == EDPE_DEBUG_PROVIDER_TAA && !g_cfg.includeTaa) continue;
-        steadyOptions += (id == 2) ? 2 : 1;
+        if (optionRefused(id)) continue;  // refused switches produce no measured phase
+        steadyOptions += (id == 2) ? (fsr4Ok ? 2 : 1) : 1;
     }
     const int frames = g_cfg.rounds * steadyOptions * (g_cfg.warmFrames + g_cfg.holdFrames) +
                        (g_cfg.runStress ? 2 * g_cfg.warmFrames + g_cfg.stressFrames + g_cfg.holdFrames : 0);
