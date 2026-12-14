@@ -542,14 +542,18 @@ void writeReport() {
         }
         t << "\nBlocks\n";
         for (const auto& p : g_run.phases) {
-            // std::string tail, not a fixed char[256]: a long option label must never truncate
-            // the key=value fields (the harness parses frames=/median= after " frames=").
-            char head[96];
-            std::snprintf(head, sizeof(head), "%-5s frames=%d median=%.2f ms p99=%.2f ms max=%.2f ms gpu=%.2f ms switches=%d",
-                          outcomeName(p.outcome), p.samples, p.medianMs, p.p99Ms, p.maxMs, p.gpuMedianMs, p.switches);
-            std::string line(head);
+            // Original order (owner directive #58): "OUTCOME name frames=... switches=N" — the parser
+            // splits at " frames=" and reads the name from label+4, so the name must precede the stats.
+            // std::string tail, not a fixed char[96]: a long option label must never truncate the
+            // key=value fields (the harness parses frames=/median= after " frames=").
+            char statsTail[128];
+            std::snprintf(statsTail, sizeof(statsTail), "frames=%d median=%.2f ms p99=%.2f ms max=%.2f ms gpu=%.2f ms switches=%d",
+                          p.samples, p.medianMs, p.p99Ms, p.maxMs, p.gpuMedianMs, p.switches);
+            std::string line(outcomeName(p.outcome));
             line += " ";
             line += p.name;  // full label, never truncated by a fixed buffer
+            line += " ";
+            line += statsTail;
             t << line << "\n";
             if (!p.detail.empty()) t << "      " << p.detail << "\n";
         }
@@ -798,7 +802,7 @@ void drawMenu() {
     // SDK on pre-FSR4 trees) — a capture that cannot select its provider must not be offered.
     if (!fsr4Avail) ImGui::BeginDisabled();
     if (ImGui::Button("Capture: FSR 4.1.2")) startCapture(EDPE_DEBUG_PROVIDER_FSR4);
-    ImGui::EndDisabled();  // closes the fsr4 gate before SameLine: it must not cover the next button
+    if (!fsr4Avail) ImGui::EndDisabled();  // symmetric with the Begin above: when FSR 4 is available there is no fsr4 gate to close, so an unconditional EndDisabled() would pop capBusy's scope (underflow at the capBusy End below)
     ImGui::SameLine();
     if (!fsr31Avail) ImGui::BeginDisabled();
     if (ImGui::Button("Capture: FSR 3.1.2")) startCapture(EDPE_DEBUG_PROVIDER_FSR31);
