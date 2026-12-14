@@ -38,8 +38,10 @@ def main():
     folder = Path(args[0])
     show_timeline = "--timeline" in sys.argv
 
-    events = list(csv.DictReader(open(folder / "events.csv", encoding="utf-8-sig")))
-    pm_rows = list(csv.DictReader(open(folder / "presentmon.csv", encoding="utf-8-sig")))
+    with open(folder / "events.csv", encoding="utf-8-sig") as fh:
+        events = list(csv.DictReader(fh))
+    with open(folder / "presentmon.csv", encoding="utf-8-sig") as fh:
+        pm_rows = list(csv.DictReader(fh))
     if not pm_rows:
         sys.exit("presentmon.csv has no rows")
     qcol = next((c for c in pm_rows[0] if "QPC" in c.upper()), None)
@@ -72,6 +74,9 @@ def main():
     for idx, (t0, t1, name) in enumerate(bounds):
         rs = [r for r in pm_rows if num(r[qcol]) is not None and t0 <= num(r[qcol]) < t1]
         secs = (t1 - t0) / 1000.0
+        if secs <= 0:
+            print("%-3d %-9s %5.0f (zero-length phase, skipped)" % (idx, name, secs))
+            continue
         if not rs:
             print("%-3d %-9s %5.0f (no PresentMon rows in this phase)" % (idx, name, secs))
             continue
