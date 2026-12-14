@@ -684,7 +684,8 @@ inline uint32_t readU32Unaligned(const BYTE* p) noexcept {
 
 inline bool parseVsProjOperand(const BYTE* chunkBase, size_t chunkWords,
                                size_t& q, size_t end, int depth,
-                               bool& readsCb0Proj, bool& readsCb1Proj) noexcept {
+                               bool& readsCb0Proj, bool& readsCb1Proj,
+                               bool* refsT0 = nullptr) noexcept {
     if (depth > 3 || q >= end || end > chunkWords) return false;
     const uint32_t tok = readU32Unaligned(chunkBase + q * 4);
     ++q;
@@ -727,21 +728,21 @@ inline bool parseVsProjOperand(const BYTE* chunkBase, size_t chunkWords,
             imm[d] = readU32Unaligned(chunkBase + q * 4);
             q += 2;
         } else if (rep == 2u) { // RELATIVE
-            if (!parseVsProjOperand(chunkBase, chunkWords, q, end, depth + 1, readsCb0Proj, readsCb1Proj)) {
+            if (!parseVsProjOperand(chunkBase, chunkWords, q, end, depth + 1, readsCb0Proj, readsCb1Proj, refsT0)) {
                 return false;
             }
         } else if (rep == 3u) { // IMMEDIATE32_PLUS_RELATIVE
             if (q >= end) return false;
             imm[d] = readU32Unaligned(chunkBase + q * 4);
             ++q;
-            if (!parseVsProjOperand(chunkBase, chunkWords, q, end, depth + 1, readsCb0Proj, readsCb1Proj)) {
+            if (!parseVsProjOperand(chunkBase, chunkWords, q, end, depth + 1, readsCb0Proj, readsCb1Proj, refsT0)) {
                 return false;
             }
         } else if (rep == 4u) { // IMMEDIATE64_PLUS_RELATIVE
             if (q + 2 > end) return false;
             imm[d] = readU32Unaligned(chunkBase + q * 4);
             q += 2;
-            if (!parseVsProjOperand(chunkBase, chunkWords, q, end, depth + 1, readsCb0Proj, readsCb1Proj)) {
+            if (!parseVsProjOperand(chunkBase, chunkWords, q, end, depth + 1, readsCb0Proj, readsCb1Proj, refsT0)) {
                 return false;
             }
         } else {
@@ -758,6 +759,109 @@ inline bool parseVsProjOperand(const BYTE* chunkBase, size_t chunkWords,
                 readsCb1Proj = true;
             }
         }
+    } else if (refsT0 && opType == 7u && idxDim == 1u && reps[0] == 0u && imm[0] == 0u) {
+        *refsT0 = true;
+    }
+    return true;
+}
+
+inline bool inspectVsProjAndDepthT0(const void* bytecode, size_t size,
+                                    bool& readsCb0Proj, bool& readsCb1Proj,
+                                    bool& declaresTex2dT0, bool& readsT0) noexcept {
+    readsCb0Proj = false;
+    readsCb1Proj = false;
+    declaresTex2dT0 = false;
+    readsT0 = false;
+    if (!bytecode || size < 32u || size > 1024u * 1024u) {
+        return false;
+    }
+    const auto* bytes = static_cast<const BYTE*>(bytecode);
+    if (std::memcmp(bytes, "DXBC", 4) != 0) {
+        return false;
+    }
+    const uint32_t totalSize = readU32Unaligned(bytes + 24u);
+    const uint32_t chunkCount = readU32Unaligned(bytes + 28u);
+    if (totalSize != size || chunkCount == 0u || chunkCount > 128u) {
+        return false;
+    }
+    if (32u + static_cast<size_t>(chunkCount) * 4u > size) {
+        return false;
+    }
+
+    const BYTE* progBase = nullptr;
+    size_t progWords = 0;
+    for (uint32_t i = 0; i < chunkCount; ++i) {
+        const uint32_t off = readU32Unaligned(bytes + 32u + static_cast<size_t>(i) * 4u);
+        if (off > size || size - off < 8u) return false;
+        const uint32_t tag = readU32Unaligned(bytes + off);
+        const uint32_t chunkSize = readU32Unaligned(bytes + off + 4u);
+        if (chunkSize > size - off - 8u) return false;
+        if (tag == 0x58454853u || tag == 0x52444853u) { // SHEX or SHDR
+            if (chunkSize < 8u || (chunkSize % 4u) != 0u) return false;
+            progBase = bytes + off + 8u;
+            progWords = chunkSize / 4u;
+            break;
+        }
+    }
+    if (!progBase || progWords < 2u) {
+        return false;
+    }
+
+    const uint32_t version = readU32Unaligned(progBase);
+    const uint32_t declaredWords = readU32Unaligned(progBase + 4u);
+    if ((version >> 16u) != 1u || declaredWords != progWords) {
+        return false;
+    }
+
+    for (size_t p = 2; p < progWords;) {
+        const uint32_t opTok = readU32Unaligned(progBase + p * 4u);
+        const uint32_t op = opTok & 0x7FFu;
+        uint32_t len = 0u;
+        if (op == 53u) { // CUSTOMDATA
+            if (p + 1u >= progWords) return false;
+            len = readU32Unaligned(progBase + (p + 1u) * 4u);
+            if (len < 2u || len > progWords - p) return false;
+            p += len;
+            continue;
+        }
+        len = (opTok >> 24u) & 127u;
+        if (len == 0u || len > progWords - p) {
+            return false;
+        }
+        const bool isDecl = (op >= 88u && op <= 107u) || (op >= 143u && op <= 160u);
+        const size_t instrEnd = p + len;
+        size_t q = p + 1u;
+        while (q < instrEnd &&
+               (readU32Unaligned(progBase + (q - 1u) * 4u) & 0x80000000u) != 0u) {
+            ++q;
+        }
+        if (isDecl) {
+            if (op == 88u && ((opTok >> 11u) & 0x1Fu) == 3u) { // DCL_RESOURCE TEXTURE2D (dim=3)
+                bool dclT0 = false;
+                if (!parseVsProjOperand(progBase, progWords, q, instrEnd, 0, readsCb0Proj, readsCb1Proj, &dclT0)) {
+                    return false;
+                }
+                if (dclT0) {
+                    declaresTex2dT0 = true;
+                }
+            }
+        } else {
+            const bool isTexRead = (op == 45u) || (op >= 69u && op <= 74u) || (op == 109u);
+            uint32_t opIdx = 0u;
+            while (q < instrEnd) {
+                bool opRefsT0 = false;
+                if (!parseVsProjOperand(
+                        progBase, progWords, q, instrEnd, 0,
+                        readsCb0Proj, readsCb1Proj, (isTexRead && opIdx >= 1u) ? &opRefsT0 : nullptr)) {
+                    return false;
+                }
+                if (opRefsT0) {
+                    readsT0 = true;
+                }
+                ++opIdx;
+            }
+        }
+        p += len;
     }
     return true;
 }
@@ -766,86 +870,32 @@ inline bool parseVsProjOperand(const BYTE* chunkBase, size_t chunkWords,
 // Inspects executable instructions in an SM4/SM5 vertex shader DXBC container to
 // determine whether clip projection reads cb0[4..7], cb1[270..273], both, or neither.
 inline VsProjectionCb classifyVsProjectionCb(const void* bytecode, size_t size) noexcept {
-    if (!bytecode || size < 32u || size > 1024u * 1024u) {
-        return VsProjectionCb::Unknown;
-    }
-    const auto* bytes = static_cast<const BYTE*>(bytecode);
-    if (std::memcmp(bytes, "DXBC", 4) != 0) {
-        return VsProjectionCb::Unknown;
-    }
-    const uint32_t totalSize = dxbc_fanout_detail::readU32Unaligned(bytes + 24u);
-    const uint32_t chunkCount = dxbc_fanout_detail::readU32Unaligned(bytes + 28u);
-    if (totalSize != size || chunkCount == 0u || chunkCount > 128u) {
-        return VsProjectionCb::Unknown;
-    }
-    if (32u + static_cast<size_t>(chunkCount) * 4u > size) {
-        return VsProjectionCb::Unknown;
-    }
-
-    const BYTE* progBase = nullptr;
-    size_t progWords = 0;
-    for (uint32_t i = 0; i < chunkCount; ++i) {
-        const uint32_t off = dxbc_fanout_detail::readU32Unaligned(bytes + 32u + static_cast<size_t>(i) * 4u);
-        if (off > size || size - off < 8u) return VsProjectionCb::Unknown;
-        const uint32_t tag = dxbc_fanout_detail::readU32Unaligned(bytes + off);
-        const uint32_t chunkSize = dxbc_fanout_detail::readU32Unaligned(bytes + off + 4u);
-        if (chunkSize > size - off - 8u) return VsProjectionCb::Unknown;
-        if (tag == 0x58454853u || tag == 0x52444853u) { // SHEX or SHDR
-            if (chunkSize < 8u || (chunkSize % 4u) != 0u) return VsProjectionCb::Unknown;
-            progBase = bytes + off + 8u;
-            progWords = chunkSize / 4u;
-            break;
-        }
-    }
-    if (!progBase || progWords < 2u) {
-        return VsProjectionCb::Unknown;
-    }
-
-    const uint32_t version = dxbc_fanout_detail::readU32Unaligned(progBase);
-    const uint32_t declaredWords = dxbc_fanout_detail::readU32Unaligned(progBase + 4u);
-    if ((version >> 16u) != 1u || declaredWords != progWords) {
-        return VsProjectionCb::Unknown;
-    }
-
     bool readsCb0Proj = false;
     bool readsCb1Proj = false;
-    for (size_t p = 2; p < progWords;) {
-        const uint32_t opTok = dxbc_fanout_detail::readU32Unaligned(progBase + p * 4u);
-        const uint32_t op = opTok & 0x7FFu;
-        uint32_t len = 0u;
-        if (op == 53u) { // CUSTOMDATA
-            if (p + 1u >= progWords) return VsProjectionCb::Unknown;
-            len = dxbc_fanout_detail::readU32Unaligned(progBase + (p + 1u) * 4u);
-            if (len < 2u || len > progWords - p) return VsProjectionCb::Unknown;
-            p += len;
-            continue;
-        }
-        len = (opTok >> 24u) & 127u;
-        if (len == 0u || len > progWords - p) {
-            return VsProjectionCb::Unknown;
-        }
-        const bool isDecl = (op >= 88u && op <= 107u) || (op >= 143u && op <= 160u);
-        if (!isDecl) {
-            const size_t instrEnd = p + len;
-            size_t q = p + 1u;
-            while (q < instrEnd &&
-                   (dxbc_fanout_detail::readU32Unaligned(progBase + (q - 1u) * 4u) & 0x80000000u) != 0u) {
-                ++q;
-            }
-            while (q < instrEnd) {
-                if (!dxbc_fanout_detail::parseVsProjOperand(
-                        progBase, progWords, q, instrEnd, 0, readsCb0Proj, readsCb1Proj)) {
-                    return VsProjectionCb::Unknown;
-                }
-            }
-        }
-        p += len;
+    bool declaresTex2dT0 = false;
+    bool readsT0 = false;
+    if (!dxbc_fanout_detail::inspectVsProjAndDepthT0(
+            bytecode, size, readsCb0Proj, readsCb1Proj, declaresTex2dT0, readsT0)) {
+        return VsProjectionCb::Unknown;
     }
-
     if (readsCb0Proj && readsCb1Proj) return VsProjectionCb::Both;
     if (readsCb0Proj) return VsProjectionCb::Cb0Dot4To7;
     if (readsCb1Proj) return VsProjectionCb::Cb1Proj270To273;
     return VsProjectionCb::None;
+}
+
+// Returns true when an SM4/SM5 vertex shader declares Texture2D t0, samples/loads t0,
+// and reads clip-space projection cb0[4..7] or cb1[269..273] (depth-occlusion flare sprite).
+inline bool isDepthOcclusionFlareVertexShader(const void* bytecode, size_t size) noexcept {
+    bool readsCb0Proj = false;
+    bool readsCb1Proj = false;
+    bool declaresTex2dT0 = false;
+    bool readsT0 = false;
+    if (!dxbc_fanout_detail::inspectVsProjAndDepthT0(
+            bytecode, size, readsCb0Proj, readsCb1Proj, declaresTex2dT0, readsT0)) {
+        return false;
+    }
+    return declaresTex2dT0 && readsT0 && (readsCb0Proj || readsCb1Proj);
 }
 
 namespace dxbc_fanout_detail {

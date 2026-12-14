@@ -92,6 +92,8 @@ HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
             (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
             const auto projCb = edpe::classifyVsProjectionCb(bytecode, size);
             (*shader)->SetPrivateData(kEdpeVsProjCbGuid, sizeof(projCb), &projCb);
+            const uint8_t readsDepthT0 = edpe::isDepthOcclusionFlareVertexShader(bytecode, size) ? 1u : 0u;
+            (*shader)->SetPrivateData(kEdpeVsReadsDepthT0Guid, sizeof(readsDepthT0), &readsDepthT0);
         }
         ContextCensusOnVertexShaderCreated();
     }

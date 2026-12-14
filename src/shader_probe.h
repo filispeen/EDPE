@@ -29,6 +29,11 @@ constexpr GUID kEdpeShaderHashGuid =
 constexpr GUID kEdpeVsProjCbGuid =
     {0x3a91c8e2, 0x4b5d, 0x4f71, {0x9e, 0x12, 0x6c, 0x84, 0xd0, 0x25, 0x7b, 0x91}};
 
+// Cached flag (uint8_t: 1 = vertex shader declares and samples/loads Texture2D t0 alongside
+// clip-space projection cb0[4..7] or cb1[269..273] for depth-buffer occlusion testing).
+constexpr GUID kEdpeVsReadsDepthT0Guid =
+    {0x91e4c2b8, 0x3f7a, 0x4d19, {0xa8, 0x5c, 0x2e, 0x71, 0x6b, 0x90, 0x44, 0xd2}};
+
 // Cached flag (uint8_t: 1 = frosted backdrop PS sampling blurred scene t0 via SV_Position * cb1[332].zw).
 constexpr GUID kEdpePsFrostedBackdropGuid =
     {0x6c42d91f, 0x8e3a, 0x4b12, {0xa5, 0x71, 0x2d, 0x90, 0x4e, 0xc8, 0x3b, 0x54}};
