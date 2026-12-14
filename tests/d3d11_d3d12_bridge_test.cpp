@@ -488,6 +488,10 @@ int runSharedDeviceAndHandoffTest(ID3D11Device* d3d11Dev, ID3D11DeviceContext* d
     edpe::D3D11D3D12Bridge bridgeB;
     if (!bridgeA.initialize(d3d11Dev) || !bridgeB.initialize(d3d11Dev)) return 201;
     if (!bridgeA.d3d12Device() || bridgeA.d3d12Device() != bridgeB.d3d12Device()) return 202;
+    if (bridgeA.sharedDeviceId() == 0 || bridgeA.sharedDeviceId() != bridgeB.sharedDeviceId()) {
+        return 215;
+    }
+    const uint64_t firstSharedId = bridgeA.sharedDeviceId();
     if (!bridgeA.commandQueue() || !bridgeB.commandQueue() ||
         bridgeA.commandQueue() == bridgeB.commandQueue()) {
         return 203;
@@ -561,7 +565,9 @@ int runSharedDeviceAndHandoffTest(ID3D11Device* d3d11Dev, ID3D11DeviceContext* d
     // Fresh bridge initialization after all prior shared-device bridges released.
     edpe::D3D11D3D12Bridge bridgeC;
     if (!bridgeC.initialize(d3d11Dev) || !bridgeC.d3d12Device()) return 214;
+    if (bridgeC.sharedDeviceId() == 0 || bridgeC.sharedDeviceId() == firstSharedId) return 216;
     bridgeC.shutdown();
+    if (bridgeC.sharedDeviceId() != 0) return 217;
     return 0;
 }
 

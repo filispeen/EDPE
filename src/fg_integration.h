@@ -97,12 +97,14 @@ public:
     }
 
     // Called from observedPresent after UiOnPresent(). If *outPresentedViaProxy is true,
-    // observedPresent must skip original(gameSwapChain->Present) for this frame.
+    // observedPresent must skip original(gameSwapChain->Present) for this frame and return
+    // *outProxyPresentHr (if provided) as the Present HRESULT.
     void onPresent(IDXGISwapChain* gameSwapChain,
                    UINT syncInterval,
                    UINT flags,
                    bool* outPresentedViaProxy,
-                   bool overlayMenuVisible = false);
+                   bool overlayMenuVisible = false,
+                   HRESULT* outProxyPresentHr = nullptr);
 
     // Called from observedResizeBuffers before native ResizeBuffers executes.
     void onResize(IDXGISwapChain* gameSwapChain);
@@ -151,15 +153,11 @@ private:
 
     bool ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t height);
     void destroyOverlayWindow();
-    void syncOverlayWindowSize(uint32_t width, uint32_t height);
+    void syncOverlayWindowSize(uint32_t fallbackWidth, uint32_t fallbackHeight);
 
-    bool ensureBridgeResources(ID3D11Device* dev11,
-                               ID3D11DeviceContext* ctx11,
-                               uint32_t renderW,
-                               uint32_t renderH,
-                               uint32_t outW,
-                               uint32_t outH,
-                               DXGI_FORMAT bbFormat);
+    bool ensureSharedHudlessSlot(uint32_t slot, uint32_t outW, uint32_t outH, DXGI_FORMAT cleanFmt);
+    bool ensureSharedDepthSlot(ID3D11Device* dev11, uint32_t slot, uint32_t renderW, uint32_t renderH);
+    bool ensureSharedMvecSlot(ID3D11Device* dev11, uint32_t slot, uint32_t renderW, uint32_t renderH);
     bool ensureDepthExtractCs(ID3D11Device* dev11);
     bool extractDepthToShared(ID3D11DeviceContext* ctx,
                               ID3D11ShaderResourceView* depthSrv,
@@ -227,6 +225,8 @@ private:
     std::atomic<float> frameLimitFps_{0.0f};
 
     uint64_t monotonicFrameIndex_ = 0;
+    uint32_t waitedSlotForFrame_ = UINT32_MAX;
+    DXGI_COLOR_SPACE_TYPE lastAppliedColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     uint32_t lastValidRenderW_ = 0;
     uint32_t lastValidRenderH_ = 0;
     uint64_t missedSnapLogCount_ = 0;

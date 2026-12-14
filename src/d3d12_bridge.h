@@ -59,7 +59,7 @@ public:
     D3D11D3D12Bridge(const D3D11D3D12Bridge&) = delete;
     D3D11D3D12Bridge& operator=(const D3D11D3D12Bridge&) = delete;
 
-    // Initializes secondary D3D12 device, high-priority queue, command allocators, and shared fence
+    // Initializes secondary D3D12 device, direct command queue, command allocators, and shared fence
     // on the exact DXGI adapter backing d3d11Device (reusing an existing shared ID3D12Device for the
     // same d3d11Device + adapter when compatible).
     // When agilitySdkDir is non-null and holds D3D12Core.dll, the device is created through
@@ -124,6 +124,9 @@ public:
     // Queues GPU waits for any pending external fences recorded on `slot` onto D3D11 (no-op if none).
     bool waitSlotExternalWaitsOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot);
 
+    // Returns true if an external D3D12 fence is recorded on `slot` (populates first active fence).
+    bool getSlotExternalFence(uint32_t slot, ID3D12Fence** outFence, uint64_t* outValue) const;
+
     // Blocks CPU until all previously submitted D3D12 work completes (used on resize/shutdown).
     void waitGpuIdle();
 
@@ -147,6 +150,7 @@ public:
     ID3D11Fence* d11ToD12Fence11() const { return d11ToD12Fence11_.Get(); }
     ID3D12Fence* d12ToD11Fence12() const { return d12ToD11Fence12_.Get(); }
     ID3D11Fence* d12ToD11Fence11() const { return d12ToD11Fence11_.Get(); }
+    uint64_t sharedDeviceId() const { return sharedDeviceId_; }
     uint64_t timestampFrequency() const { return timestampFrequency_; }
 
     // Helper to dynamically serialize a D3D12 root signature without hard-linking d3d12.dll.
@@ -170,6 +174,7 @@ private:
     ID3D11Device* device11_ = nullptr; // Non-owning
     Microsoft::WRL::ComPtr<ID3D11Device5> device11_5_;
     std::shared_ptr<SharedD3D12Device> sharedDevice_; // keeps shared ID3D12Device + Agility runtime alive
+    uint64_t sharedDeviceId_ = 0;
     bool usingAgilitySdk_ = false;
     Microsoft::WRL::ComPtr<ID3D12Device> device12_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;

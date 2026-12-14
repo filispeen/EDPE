@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cfloat>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -88,7 +89,7 @@ struct AmdFsrFgBackend::Impl {
     bool asyncWorkloadsSupported = false;
     bool hasRegisteredUiState = false;
     ID3D12Resource* lastRegisteredUiRes = nullptr;
-    std::string providerVersion = "unavailable";
+    char providerVersion[64] = "unavailable";
     std::vector<uint64_t> offeredVersionIds;
     std::vector<std::string> offeredVersionNames;
     bool queriedOfferedVersions = false;
@@ -372,7 +373,7 @@ struct AmdFsrFgBackend::Impl {
         const ffxReturnCode_t verRc = callFfxGuarded(L"ffxQuery(ProviderVersion)", &faulted,
                                                      [&] { return ffx.Query(&fgCtx, &verQuery.header); });
         if (verRc == FFX_API_RETURN_OK && verQuery.versionName) {
-            providerVersion = verQuery.versionName;
+            std::snprintf(providerVersion, sizeof(providerVersion), "%s", verQuery.versionName);
         }
         if (faulted) return false;
 
@@ -383,14 +384,14 @@ struct AmdFsrFgBackend::Impl {
                 fg_logic::decodeFfxVersion(succeededAttempt.apiVersion, &maj, &min, &pat);
                 std::swprintf(msg, 320,
                               L"EDPE AmdFsrFg: FG context created (provider=%hs, api=%u.%u.%u, %ux%u, lowResMv=%d, hdr=%d, override=%d)",
-                              providerVersion.c_str(), maj, min, pat,
+                              providerVersion, maj, min, pat,
                               inputs.outputWidth, inputs.outputHeight,
                               lowResMv ? 1 : 0, inputs.isHdr ? 1 : 0,
                               succeededAttempt.overrideVersionId != 0 ? 1 : 0);
             } else {
                 std::swprintf(msg, 320,
                               L"EDPE AmdFsrFg: FG context created (provider=%hs, api=default, %ux%u, lowResMv=%d, hdr=%d, override=%d)",
-                              providerVersion.c_str(),
+                              providerVersion,
                               inputs.outputWidth, inputs.outputHeight,
                               lowResMv ? 1 : 0, inputs.isHdr ? 1 : 0,
                               succeededAttempt.overrideVersionId != 0 ? 1 : 0);
@@ -450,8 +451,8 @@ bool AmdFsrFgBackend::initialize(D3D12ProxyPresenter* presenter) {
     // A fault belongs to the contexts that threw. Clear it only once none is left, so a throw on a live context
     // (for example from the present thread) is never discarded by this reset.
     if (!impl_->fgCtx && !impl_->swapChainCtx) impl_->faulted = false;
-    if (!presenter || !presenter->isInitialized() || !presenter->swapChain() ||
-        !presenter->bridge().commandQueue()) {
+    if (!presenter || !presenter->isInitialized() || !presenter->dxgiFactory() ||
+        !presenter->targetHwnd() || !presenter->bridge().commandQueue()) {
         return false;
     }
     if (!impl_->ensureLoaderLoaded()) {
@@ -463,58 +464,86 @@ bool AmdFsrFgBackend::initialize(D3D12ProxyPresenter* presenter) {
     impl_->offeredVersionIds.clear();
     impl_->offeredVersionNames.clear();
 
-    IDXGISwapChain4* rawSc = presenter->detachSwapChainForWrap();
-    if (!rawSc) return false;
+    const bool hadPlainSc = (presenter->swapChain() != nullptr);
+    if (hadPlainSc) {
+        IDXGISwapChain4* rawSc = presenter->detachSwapChainForWrap();
+        if (rawSc) rawSc->Release();
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 scDesc = sanitizeFlipSwapChainDesc(
+        presenter->width(), presenter->height(),
+        presenter->format(), presenter->bufferCount(),
+        presenter->swapChainFlags(), presenter->isTearingSupported());
 
     const auto scCandidates =
         fg_logic::buildSwapChainVersionCandidates(FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION);
-    IDXGISwapChain4* wrappedSc = rawSc;
+    IDXGISwapChain4* wrappedSc = nullptr;
     ffxReturnCode_t rc = FFX_API_RETURN_ERROR;
 
     for (const uint32_t verCandidate : scCandidates) {
         if (impl_->faulted) break;
-        wrappedSc = rawSc;
+        wrappedSc = nullptr;
 
         ffxCreateContextDescFrameGenerationSwapChainVersionDX12 scVer{};
         scVer.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;
         scVer.version = verCandidate;
 
-        ffxCreateContextDescFrameGenerationSwapChainWrapDX12 wrapDesc{};
-        wrapDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WRAP_DX12;
-        wrapDesc.header.pNext = (verCandidate != 0) ? &scVer.header : nullptr;
-        wrapDesc.swapchain = &wrappedSc;
-        wrapDesc.gameQueue = presenter->bridge().commandQueue();
+        ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 hwndDesc{};
+        hwndDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12;
+        hwndDesc.header.pNext = (verCandidate != 0) ? &scVer.header : nullptr;
+        hwndDesc.swapchain = &wrappedSc;
+        hwndDesc.hwnd = presenter->targetHwnd();
+        hwndDesc.desc = &scDesc;
+        hwndDesc.fullscreenDesc = nullptr;
+        hwndDesc.dxgiFactory = presenter->dxgiFactory();
+        hwndDesc.gameQueue = presenter->bridge().commandQueue();
 
         impl_->swapChainCtx = nullptr;
-        rc = callFfxGuarded(L"ffxCreateContext(SwapChainWrapDX12)", &impl_->faulted,
-                            [&] { return impl_->ffx.CreateContext(&impl_->swapChainCtx, &wrapDesc.header, nullptr); });
+        rc = callFfxGuarded(L"ffxCreateContext(SwapChainForHwndDX12)", &impl_->faulted,
+                            [&] { return impl_->ffx.CreateContext(&impl_->swapChainCtx, &hwndDesc.header, nullptr); });
         if (rc == FFX_API_RETURN_OK && impl_->swapChainCtx && wrappedSc) {
             break;
         }
+        if (impl_->swapChainCtx && !impl_->faulted) {
+            callFfxGuarded(L"ffxDestroyContext(SwapChain, partial)", &impl_->faulted,
+                           [&] { return impl_->ffx.DestroyContext(&impl_->swapChainCtx, nullptr); });
+        }
         impl_->swapChainCtx = nullptr;
-        if (impl_->faulted || wrappedSc != rawSc || !Impl::isVersionNegotiationRetryable(rc)) {
+        if (wrappedSc) {
+            wrappedSc->Release();
+            wrappedSc = nullptr;
+        }
+        if (impl_->faulted || !Impl::isVersionNegotiationRetryable(rc)) {
             break;
         }
     }
 
     if (rc != FFX_API_RETURN_OK || !impl_->swapChainCtx || !wrappedSc) {
-        logFfxError(L"ffxCreateContext(SwapChainWrapDX12)", rc);
-        std::swprintf(impl_->lastErrorMsg, 256, L"SwapChainWrapDX12 failed (rc=%u)", rc);
+        logFfxError(L"ffxCreateContext(SwapChainForHwndDX12)", rc);
+        std::swprintf(impl_->lastErrorMsg, 256, L"SwapChainForHwndDX12 failed (rc=%u)", rc);
         impl_->swapChainCtx = nullptr;
-        // Re-attach raw swapchain if wrap failed before replacing, or recreate plain swapchain.
-        if (!presenter->attachWrappedSwapChain(rawSc)) {
+        if (hadPlainSc && !presenter->suppressPlainSwapChainRestore()) {
             presenter->recreatePlainSwapChain();
         }
         return false;
     }
 
     if (!presenter->attachWrappedSwapChain(wrappedSc)) {
-        callFfxGuarded(L"ffxDestroyContext(SwapChain, attach failed)", &impl_->faulted,
-                       [&] { return impl_->ffx.DestroyContext(&impl_->swapChainCtx, nullptr); });
+        if (IDXGISwapChain4* detached = presenter->detachSwapChainForWrap()) {
+            detached->Release();
+        }
+        if (!impl_->faulted) {
+            callFfxGuarded(L"ffxDestroyContext(SwapChain, attach failed)", &impl_->faulted,
+                           [&] { return impl_->ffx.DestroyContext(&impl_->swapChainCtx, nullptr); });
+        }
         impl_->swapChainCtx = nullptr;
-        presenter->recreatePlainSwapChain();
+        if (hadPlainSc && !presenter->suppressPlainSwapChainRestore()) {
+            presenter->recreatePlainSwapChain();
+        }
         return false;
     }
+
+    presenter->dxgiFactory()->MakeWindowAssociation(presenter->targetHwnd(), DXGI_MWA_NO_ALT_ENTER);
 
     impl_->presenter = presenter;
     impl_->swapChainWrapped = true;
@@ -538,10 +567,16 @@ void AmdFsrFgBackend::shutdown() {
     impl_->hasRegisteredUiState = false;
     impl_->lastRegisteredUiRes = nullptr;
 
-    if (impl_->swapChainCtx) {
-        if (impl_->presenter) {
-            impl_->presenter->bridge().waitGpuIdle();
+    if (impl_->presenter) {
+        impl_->presenter->waitAllGpuIdle();
+    }
+    if (impl_->swapChainWrapped && impl_->presenter) {
+        if (IDXGISwapChain4* sc = impl_->presenter->detachSwapChainForWrap()) {
+            sc->Release();
         }
+    }
+
+    if (impl_->swapChainCtx) {
         if (!impl_->faulted) {
             callFfxGuarded(L"ffxDestroyContext(SwapChain)", &impl_->faulted,
                            [&] { return impl_->ffx.DestroyContext(&impl_->swapChainCtx, nullptr); });
@@ -549,7 +584,8 @@ void AmdFsrFgBackend::shutdown() {
         impl_->swapChainCtx = nullptr;
     }
 
-    if (impl_->swapChainWrapped && impl_->presenter && impl_->presenter->isInitialized()) {
+    if (impl_->swapChainWrapped && impl_->presenter && impl_->presenter->isInitialized() &&
+        !impl_->presenter->suppressPlainSwapChainRestore()) {
         impl_->presenter->recreatePlainSwapChain();
     }
 
@@ -659,10 +695,6 @@ bool AmdFsrFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     if (cfgRc != FFX_API_RETURN_OK) {
         logFfxError(L"ffxConfigure(FrameGeneration)", cfgRc);
         return false;
-    }
-
-    if (!enabled) {
-        return true;
     }
 
     FgCameraMatrices camMats{};
@@ -792,7 +824,8 @@ bool AmdFsrFgBackend::queryGpuMemoryUsage(uint64_t* outFgTotalBytes,
 }
 
 const char* AmdFsrFgBackend::providerVersionString() const {
-    return impl_->providerVersion.c_str();
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->providerVersion;
 }
 
 } // namespace edpe

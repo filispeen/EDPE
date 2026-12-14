@@ -38,6 +38,8 @@ public:
                   uint32_t requestedExtraFrames,
                   uint32_t* outGeneratedFrames) override {
         lastReset = inputs.reset;
+        lastEnabled = enabled;
+        ++evaluateCalls;
         if (shouldFail) {
             if (outGeneratedFrames) *outGeneratedFrames = 0;
             return false;
@@ -55,6 +57,8 @@ public:
     bool shouldFail = false;
     bool debugView = false;
     bool lastReset = false;
+    bool lastEnabled = false;
+    uint32_t evaluateCalls = 0;
     bool shutdownCalled = false;
     uint32_t maxGen = 1;
 };
@@ -185,7 +189,7 @@ int testManagerContracts() {
         return fail("selectBackend with mock backend failed");
     }
 
-    // Invalid inputs (null resources) fail open.
+    // Invalid inputs (null resources) fail open and stand down the active backend when cmdList is non-null.
     edpe::FrameGenerationInputs inputs{};
     inputs.renderWidth = 1706;
     inputs.renderHeight = 960;
@@ -195,15 +199,26 @@ int testManagerContracts() {
     inputs.frameIndex = 1;
     inputs.cameraNow = {{1,0,0,0, 0,1,0,0, 0,0,1,0}, 1.0f, 1.0f, 0.025f};
     inputs.cameraPrevious = inputs.cameraNow;
-    if (mgr.evaluate(nullptr, inputs, true)) {
+    auto* fakeCmdList = reinterpret_cast<ID3D12GraphicsCommandList*>(0x2000);
+    mockPtr->evaluateCalls = 0;
+    mockPtr->lastEnabled = true;
+    if (mgr.evaluate(fakeCmdList, inputs, true)) {
         return fail("evaluate with null D3D12 resources must fail-open");
     }
+    if (mockPtr->evaluateCalls != 1 || mockPtr->lastEnabled) {
+        return fail("evaluate with invalid inputs must stand down active backend");
+    }
 
-    // Non-null sentinel pointers validate monotonic frameIndex + Rendered vs Presented FPS.
+    // packedUiColorAndAlpha alone (without hudlessColor) must satisfy isValid().
     auto* fakeRes = reinterpret_cast<ID3D12Resource*>(0x1000);
-    inputs.hudlessColor = fakeRes;
     inputs.depth = fakeRes;
     inputs.motionVectors = fakeRes;
+    inputs.packedUiColorAndAlpha = fakeRes;
+    if (!inputs.isValid()) {
+        return fail("FrameGenerationInputs::isValid must accept packedUiColorAndAlpha without hudlessColor");
+    }
+    inputs.packedUiColorAndAlpha = nullptr;
+    inputs.hudlessColor = fakeRes;
 
     // Frame 1 -> forces reset=true on first frame.
     if (!mgr.evaluate(nullptr, inputs, true) || !mockPtr->lastReset) {

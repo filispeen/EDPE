@@ -87,6 +87,7 @@ public:
                   uint32_t* outGeneratedFrames) override;
 
     void resetHistory() override;
+    bool isFaulted() const override;
 
     // Reflex Boost (eLowLatency vs eLowLatencyWithBoost) and Dynamic MFG controls.
     void setLowLatencyBoost(bool boost);

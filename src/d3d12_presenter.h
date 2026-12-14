@@ -10,7 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <shared_mutex>
+#include <mutex>
 #include <vector>
 
 namespace edpe {
@@ -93,14 +93,15 @@ public:
     D3D12ProxyPresenter& operator=(const D3D12ProxyPresenter&) = delete;
 
     // Initializes the bridge, system DXGI factory (bypassing EDPE proxy recursion),
-    // and D3D12 Flip-model swapchain bound to targetHwnd.
+    // and optionally a D3D12 Flip-model swapchain bound to targetHwnd.
     bool initialize(ID3D11Device* d3d11Device,
                     HWND targetHwnd,
                     uint32_t width,
                     uint32_t height,
                     DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM,
                     uint32_t bufferCount = 3,
-                    UINT flags = 0);
+                    UINT flags = 0,
+                    bool createSwapChain = true);
 
     void shutdown(bool keepBridge = false);
 
@@ -158,14 +159,16 @@ public:
     // the most recently presented ring slot, so the Direct queue waits only when that slot wraps.
     void recordCurrentSlotExternalFence(ID3D12Fence* fence, uint64_t value);
 
+    // Blocks CPU until all D3D12 queue work and tracked external slot fences complete.
+    void waitAllGpuIdle();
+
+    void setSuppressPlainSwapChainRestore(bool suppress) { suppressPlainSwapChainRestore_ = suppress; }
+    bool suppressPlainSwapChainRestore() const { return suppressPlainSwapChainRestore_; }
+
     uint64_t lastPresentDoneFence() const { return lastPresentDoneFence_; }
     bool lastPresentedExternalFence(ID3D12Fence** outFence, uint64_t* outValue) const {
         if (lastPresentedSlot_ >= D3D11D3D12Bridge::kAllocatorCount) return false;
-        const auto& ext = slotExternalFence_[lastPresentedSlot_];
-        if (!ext.fence || ext.value == 0) return false;
-        if (outFence) *outFence = ext.fence.Get();
-        if (outValue) *outValue = ext.value;
-        return true;
+        return bridge_.getSlotExternalFence(lastPresentedSlot_, outFence, outValue);
     }
 
     void setTelemetryTimingEnabled(bool enabled) {
@@ -213,12 +216,11 @@ private:
     void releaseBackBuffers();
     bool ensureSharedInput(uint32_t width, uint32_t height, DXGI_FORMAT format);
     bool ensureTimestampQueries();
-    void waitSlotExternalFenceOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot);
-    void drainExternalSlotFences();
 
-    mutable std::shared_mutex presentResizeMutex_;
+    mutable std::mutex presentResizeMutex_;
     bool initialized_ = false;
     bool tearingSupported_ = false;
+    bool suppressPlainSwapChainRestore_ = false;
     HWND targetHwnd_ = nullptr;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
@@ -231,13 +233,8 @@ private:
     Microsoft::WRL::ComPtr<IDXGIFactory4> factory_;
     Microsoft::WRL::ComPtr<IDXGISwapChain4> swapChain_;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> backBuffers_;
-    struct ExternalSlotFence {
-        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-        uint64_t value = 0;
-    };
     std::array<SharedBridgeTexture, D3D11D3D12Bridge::kAllocatorCount> sharedInputs_{};
     std::array<uint64_t, D3D11D3D12Bridge::kAllocatorCount> slotPresentFence_{};
-    std::array<ExternalSlotFence, D3D11D3D12Bridge::kAllocatorCount> slotExternalFence_{};
     uint32_t lastPresentedSlot_ = 0;
 
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> queryHeap_;

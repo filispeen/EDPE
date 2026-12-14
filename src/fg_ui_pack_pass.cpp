@@ -50,8 +50,18 @@ float3 sampleUiBlackFloor() {
     return blackFloor;
 }
 
+#ifndef EDPE_NO_LDS
+groupshared float3 gs_blackFloor;
+#endif
+
 [numthreads(32, 8, 1)]
-void cs_main(uint3 id : SV_DispatchThreadID) {
+void cs_main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+#ifndef EDPE_NO_LDS
+    if (gi == 0) {
+        gs_blackFloor = sampleUiBlackFloor();
+    }
+    GroupMemoryBarrierWithGroupSync();
+#endif
     if (id.x >= outputSize.x || id.y >= outputSize.y) return;
     int3 p = int3(id.xy, 0);
 
@@ -66,7 +76,11 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     }
 
     float4 ui = tLdrUi.Load(p);
+#ifndef EDPE_NO_LDS
+    float3 blackFloor = gs_blackFloor;
+#else
     float3 blackFloor = sampleUiBlackFloor();
+#endif
 
     float3 uiRaw = max(ui.rgb - blackFloor * transmittance, 0.0);
     // Combine linear transmittance and backdrop darkening into scalar premultiplied alpha
@@ -102,7 +116,9 @@ bool FgUiPackPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context
 
     Microsoft::WRL::ComPtr<ID3DBlob> csBlob;
     const UINT compileFlags = d3dCompileOptFlags();
-    if (FAILED(edpe::compileShaderCached(kFgUiPackCs, sizeof(kFgUiPackCs) - 1, nullptr, nullptr, nullptr,
+    const D3D_SHADER_MACRO wineMacros[] = {{"EDPE_NO_LDS", "1"}, {nullptr, nullptr}};
+    const D3D_SHADER_MACRO* macros = isWineShaderRuntime() ? wineMacros : nullptr;
+    if (FAILED(edpe::compileShaderCached(kFgUiPackCs, sizeof(kFgUiPackCs) - 1, nullptr, macros, nullptr,
                           "cs_main", "cs_5_0", compileFlags, 0, &csBlob, nullptr)) ||
         FAILED(device->CreateComputeShader(
             csBlob->GetBufferPointer(), csBlob->GetBufferSize(), nullptr, &compute_))) {

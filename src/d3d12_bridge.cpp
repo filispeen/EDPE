@@ -10,6 +10,7 @@
 #include "system_dll.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
@@ -19,6 +20,7 @@
 namespace edpe {
 
 struct SharedD3D12Device {
+    uint64_t id = 0;
     ID3D11Device* d3d11Key = nullptr; // Non-owning key; valid while any bridge holds device11_5_
     LUID adapterLuid{};
     Microsoft::WRL::ComPtr<ID3D12DeviceFactory> deviceFactory; // keeps the Agility runtime alive
@@ -39,6 +41,11 @@ namespace {
 std::mutex& sharedDeviceRegistryMutex() {
     static std::mutex m;
     return m;
+}
+
+std::atomic<uint64_t>& nextSharedDeviceIdCounter() {
+    static std::atomic<uint64_t> counter{1};
+    return counter;
 }
 
 std::vector<std::weak_ptr<SharedD3D12Device>>& sharedDeviceRegistry() {
@@ -212,6 +219,7 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
                     SUCCEEDED(existing->device12->GetDeviceRemovedReason()) &&
                     (!wantsAgility || existing->usingAgilitySdk || existing->agilityAttempted)) {
                     sharedDevice_ = std::move(existing);
+                    sharedDeviceId_ = sharedDevice_->id;
                     device12_ = sharedDevice_->device12;
                     usingAgilitySdk_ = sharedDevice_->usingAgilitySdk;
                     break;
@@ -239,6 +247,7 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
         }
 
         auto created = std::make_shared<SharedD3D12Device>();
+        created->id = nextSharedDeviceIdCounter().fetch_add(1, std::memory_order_relaxed);
         created->d3d11Key = d3d11Device;
         created->adapterLuid = adapterDesc.AdapterLuid;
         created->agilityAttempted = wantsAgility;
@@ -295,6 +304,7 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
         }
 
         sharedDevice_ = std::move(created);
+        sharedDeviceId_ = sharedDevice_->id;
         device12_ = sharedDevice_->device12;
         usingAgilitySdk_ = sharedDevice_->usingAgilitySdk;
 
@@ -308,7 +318,7 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
 
     D3D12_COMMAND_QUEUE_DESC qDesc{};
     qDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        qDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    qDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
     hr = device12_->CreateCommandQueue(&qDesc, IID_PPV_ARGS(&queue_));
     if (FAILED(hr)) {
         logBridgeFailure(L"CreateCommandQueue", hr);
@@ -414,6 +424,7 @@ void D3D11D3D12Bridge::shutdown() {
     queue_.Reset();
     device12_.Reset();
     sharedDevice_.reset();
+    sharedDeviceId_ = 0;
     usingAgilitySdk_ = false;
     device11_5_.Reset();
     device11_ = nullptr;
@@ -545,18 +556,23 @@ ID3D12GraphicsCommandList* D3D11D3D12Bridge::beginCommandList(uint32_t& outSlot,
     if (outDidCpuWait) *outDidCpuWait = false;
     if (!initialized_) return nullptr;
 
-    outSlot = frameCounter_++ % kAllocatorCount;
-    const uint64_t waitVal = allocatorFence_[outSlot];
+    const uint32_t slot = frameCounter_ % kAllocatorCount;
+    const uint64_t waitVal = allocatorFence_[slot];
     if (waitVal > 0 && d12ToD11Fence12_->GetCompletedValue() < waitVal) {
         ++cpuWaitCount_;
         if (outDidCpuWait) *outDidCpuWait = true;
-        if (SUCCEEDED(d12ToD11Fence12_->SetEventOnCompletion(waitVal, fenceEvent_))) {
-            WaitForSingleObject(fenceEvent_, 5000);
+        if (FAILED(d12ToD11Fence12_->SetEventOnCompletion(waitVal, fenceEvent_))) {
+            return nullptr;
+        }
+        const DWORD waitRc = WaitForSingleObject(fenceEvent_, 5000);
+        if (waitRc != WAIT_OBJECT_0 && d12ToD11Fence12_->GetCompletedValue() < waitVal) {
+            EdpeLog(L"EDPE D3D12Bridge: beginCommandList timed out waiting for allocator fence; refusing Reset");
+            return nullptr;
         }
     }
 
     if (auto* q = activeQueue()) {
-        for (auto& ext : slotExternalWaits_[outSlot]) {
+        for (auto& ext : slotExternalWaits_[slot]) {
             if (ext.fence && ext.value > 0 && ext.fence->GetCompletedValue() < ext.value) {
                 q->Wait(ext.fence.Get(), ext.value);
             }
@@ -564,8 +580,10 @@ ID3D12GraphicsCommandList* D3D11D3D12Bridge::beginCommandList(uint32_t& outSlot,
         }
     }
 
-    if (FAILED(allocators_[outSlot]->Reset())) return nullptr;
-    if (FAILED(cmdList_->Reset(allocators_[outSlot].Get(), nullptr))) return nullptr;
+    if (FAILED(allocators_[slot]->Reset())) return nullptr;
+    if (FAILED(cmdList_->Reset(allocators_[slot].Get(), nullptr))) return nullptr;
+    ++frameCounter_;
+    outSlot = slot;
     return cmdList_.Get();
 }
 
@@ -659,6 +677,22 @@ bool D3D11D3D12Bridge::waitSlotExternalWaitsOnD3D11(ID3D11DeviceContext4* ctx4, 
         }
     }
     return true;
+}
+
+bool D3D11D3D12Bridge::getSlotExternalFence(uint32_t slot,
+                                           ID3D12Fence** outFence,
+                                           uint64_t* outValue) const {
+    if (outFence) *outFence = nullptr;
+    if (outValue) *outValue = 0;
+    if (!initialized_ || slot >= kAllocatorCount) return false;
+    for (const auto& ext : slotExternalWaits_[slot]) {
+        if (ext.fence && ext.value > 0) {
+            if (outFence) *outFence = ext.fence.Get();
+            if (outValue) *outValue = ext.value;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool D3D11D3D12Bridge::waitSlotOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot) {

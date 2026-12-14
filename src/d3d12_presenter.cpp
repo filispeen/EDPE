@@ -90,8 +90,9 @@ bool D3D12ProxyPresenter::initialize(ID3D11Device* d3d11Device,
                                      uint32_t height,
                                      DXGI_FORMAT format,
                                      uint32_t bufferCount,
-                                     UINT flags) {
-    std::unique_lock lock(presentResizeMutex_);
+                                     UINT flags,
+                                     bool createSwapChain) {
+    std::unique_lock<std::mutex> lock(presentResizeMutex_);
     const bool reuseBridge =
         (d3d11Device != nullptr) && bridge_.isInitialized() && (bridge_.d3d11Device() == d3d11Device);
     shutdownInternal(reuseBridge);
@@ -147,29 +148,31 @@ bool D3D12ProxyPresenter::initialize(ID3D11Device* d3d11Device,
     const DXGI_SWAP_CHAIN_DESC1 scDesc = sanitizeFlipSwapChainDesc(
         width, height, format, bufferCount, flags, tearingSupported_);
 
-    Microsoft::WRL::ComPtr<IDXGISwapChain1> sc1;
-    hr = factory_->CreateSwapChainForHwnd(
-        bridge_.commandQueue(),
-        targetHwnd,
-        &scDesc,
-        nullptr,
-        nullptr,
-        &sc1);
-    if (FAILED(hr)) {
-        logPresenterFailure(L"CreateSwapChainForHwnd(D3D12)", hr);
-        shutdownInternal(reuseBridge);
-        return false;
-    }
+    if (createSwapChain) {
+        Microsoft::WRL::ComPtr<IDXGISwapChain1> sc1;
+        hr = factory_->CreateSwapChainForHwnd(
+            bridge_.commandQueue(),
+            targetHwnd,
+            &scDesc,
+            nullptr,
+            nullptr,
+            &sc1);
+        if (FAILED(hr)) {
+            logPresenterFailure(L"CreateSwapChainForHwnd(D3D12)", hr);
+            shutdownInternal(reuseBridge);
+            return false;
+        }
 
-    // Keep Alt+Enter handling owned by the game/D3D11 window path rather than DXGI auto-fullscreen.
-    factory_->MakeWindowAssociation(targetHwnd, DXGI_MWA_NO_ALT_ENTER);
+        // Keep Alt+Enter handling owned by the game/D3D11 window path rather than DXGI auto-fullscreen.
+        factory_->MakeWindowAssociation(targetHwnd, DXGI_MWA_NO_ALT_ENTER);
 
-    hr = sc1.As(&swapChain_);
-    if (FAILED(hr)) {
-        logPresenterFailure(L"As(IDXGISwapChain4)", hr);
-        sc1.Reset();
-        shutdownInternal(reuseBridge);
-        return false;
+        hr = sc1.As(&swapChain_);
+        if (FAILED(hr)) {
+            logPresenterFailure(L"As(IDXGISwapChain4)", hr);
+            sc1.Reset();
+            shutdownInternal(reuseBridge);
+            return false;
+        }
     }
 
     targetHwnd_ = targetHwnd;
@@ -180,34 +183,22 @@ bool D3D12ProxyPresenter::initialize(ID3D11Device* d3d11Device,
     swapChainFlags_ = scDesc.Flags;
 
     slotPresentFence_.fill(0);
-    slotExternalFence_.fill({});
     lastPresentedSlot_ = 0;
-    if (!acquireBackBuffers() || !ensureSharedInput(width_, height_, format_) ||
+    if ((createSwapChain && !acquireBackBuffers()) ||
+        !ensureSharedInput(width_, height_, format_) ||
         !ensureTimestampQueries()) {
-        releaseBackBuffers();
-        for (auto& s : sharedInputs_) {
-            s.reset();
-        }
-        if (mappedTimestamps_ && queryReadback_) {
-            const D3D12_RANGE emptyRange{0, 0};
-            queryReadback_->Unmap(0, &emptyRange);
-            mappedTimestamps_ = nullptr;
-        }
-        queryReadback_.Reset();
-        queryHeap_.Reset();
-        swapChain_.Reset();
-        factory_.Reset();
-        bridge_.shutdown();
+        shutdownInternal(reuseBridge);
         return false;
     }
 
-    swapChain_->SetColorSpace1(colorSpace_);
+    if (swapChain_) {
+        swapChain_->SetColorSpace1(colorSpace_);
+    }
     initialized_ = true;
     return true;
 }
 
 void D3D12ProxyPresenter::shutdownInternal(bool keepBridge) {
-    drainExternalSlotFences();
     bridge_.waitGpuIdle();
     bridge_.setOverrideCommandQueue(nullptr);
     releaseBackBuffers();
@@ -215,7 +206,6 @@ void D3D12ProxyPresenter::shutdownInternal(bool keepBridge) {
         s.reset();
     }
     slotPresentFence_.fill(0);
-    slotExternalFence_.fill({});
     lastPresentedSlot_ = 0;
     if (mappedTimestamps_ && queryReadback_) {
         const D3D12_RANGE emptyRange{0, 0};
@@ -237,6 +227,7 @@ void D3D12ProxyPresenter::shutdownInternal(bool keepBridge) {
     bufferCount_ = 0;
     swapChainFlags_ = 0;
     tearingSupported_ = false;
+    suppressPlainSwapChainRestore_ = false;
     prePresentMarkerCb_ = nullptr;
     postPresentMarkerCb_ = nullptr;
     submitAbortedMarkerCb_ = nullptr;
@@ -247,7 +238,7 @@ void D3D12ProxyPresenter::shutdownInternal(bool keepBridge) {
 }
 
 void D3D12ProxyPresenter::shutdown(bool keepBridge) {
-    // Caller may hold presentResizeMutex_ or call externally; guard safely.
+    std::unique_lock<std::mutex> lock(presentResizeMutex_);
     shutdownInternal(keepBridge);
 }
 
@@ -363,10 +354,9 @@ bool D3D12ProxyPresenter::resizeBuffers(uint32_t bufferCount,
                                         uint32_t height,
                                         DXGI_FORMAT format,
                                         UINT flags) {
-    std::unique_lock lock(presentResizeMutex_);
+    std::unique_lock<std::mutex> lock(presentResizeMutex_);
     if (!initialized_ || !swapChain_ || !width || !height) return false;
 
-    drainExternalSlotFences();
     bridge_.waitGpuIdle();
     lastPresentDoneFence_ = 0;
     slotPresentFence_.fill(0);
@@ -409,7 +399,7 @@ bool D3D12ProxyPresenter::resizeBuffers(uint32_t bufferCount,
 }
 
 bool D3D12ProxyPresenter::setColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace) {
-    std::unique_lock lock(presentResizeMutex_);
+    std::unique_lock<std::mutex> lock(presentResizeMutex_);
     colorSpace_ = colorSpace;
     if (!initialized_ || !swapChain_) return false;
     return SUCCEEDED(swapChain_->SetColorSpace1(colorSpace_));
@@ -428,37 +418,7 @@ bool D3D12ProxyPresenter::waitForLastPresentOnD3D11(ID3D11DeviceContext4* ctx4) 
 
 void D3D12ProxyPresenter::recordCurrentSlotExternalFence(ID3D12Fence* fence, uint64_t value) {
     if (!fence || value == 0 || lastPresentedSlot_ >= D3D11D3D12Bridge::kAllocatorCount) return;
-    slotExternalFence_[lastPresentedSlot_] = {fence, value};
-}
-
-void D3D12ProxyPresenter::waitSlotExternalFenceOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot) {
-    if (slot >= D3D11D3D12Bridge::kAllocatorCount) return;
-    auto& ext = slotExternalFence_[slot];
-    if (!ext.fence || ext.value == 0) return;
-    if (ext.fence->GetCompletedValue() >= ext.value) {
-        ext = {};
-        return;
-    }
-    if (auto* q = bridge_.commandQueue()) {
-        q->Wait(ext.fence.Get(), ext.value);
-        if (ctx4) {
-            const uint64_t syncVal = bridge_.signalD3D12Queue();
-            if (syncVal != 0) {
-                bridge_.waitOnD3D11(ctx4, syncVal);
-            }
-        }
-    }
-    ext = {};
-}
-
-void D3D12ProxyPresenter::drainExternalSlotFences() {
-    auto* q = bridge_.commandQueue();
-    for (auto& ext : slotExternalFence_) {
-        if (ext.fence && ext.value > 0 && q && ext.fence->GetCompletedValue() < ext.value) {
-            q->Wait(ext.fence.Get(), ext.value);
-        }
-        ext = {};
-    }
+    bridge_.recordSlotExternalFence(lastPresentedSlot_, fence, value);
 }
 
 void D3D12ProxyPresenter::waitForSharedSlotOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot) {
@@ -467,18 +427,25 @@ void D3D12ProxyPresenter::waitForSharedSlotOnD3D11(ID3D11DeviceContext4* ctx4, u
     if (fence != 0) {
         bridge_.waitOnD3D11(ctx4, fence);
     }
-    waitSlotExternalFenceOnD3D11(ctx4, slot);
+    bridge_.waitSlotExternalWaitsOnD3D11(ctx4, slot);
+}
+
+void D3D12ProxyPresenter::waitAllGpuIdle() {
+    std::unique_lock<std::mutex> lock(presentResizeMutex_);
+    if (bridge_.isInitialized()) {
+        bridge_.waitGpuIdle();
+    }
 }
 
 IDXGISwapChain4* D3D12ProxyPresenter::detachSwapChainForWrap() {
-    drainExternalSlotFences();
+    std::unique_lock<std::mutex> lock(presentResizeMutex_);
     bridge_.waitGpuIdle();
     releaseBackBuffers();
     return swapChain_.Detach();
 }
 
 bool D3D12ProxyPresenter::attachWrappedSwapChain(IDXGISwapChain4* wrappedSwapChain) {
-    drainExternalSlotFences();
+    std::unique_lock<std::mutex> lock(presentResizeMutex_);
     bridge_.waitGpuIdle();
     releaseBackBuffers();
     if (wrappedSwapChain) {
@@ -494,9 +461,8 @@ bool D3D12ProxyPresenter::attachWrappedSwapChain(IDXGISwapChain4* wrappedSwapCha
 }
 
 bool D3D12ProxyPresenter::recreatePlainSwapChain() {
-    std::unique_lock lock(presentResizeMutex_);
+    std::unique_lock<std::mutex> lock(presentResizeMutex_);
     if (!initialized_ || !factory_ || !targetHwnd_ || !bridge_.commandQueue()) return false;
-    drainExternalSlotFences();
     bridge_.waitGpuIdle();
     releaseBackBuffers();
     swapChain_.Reset();
@@ -527,7 +493,7 @@ bool D3D12ProxyPresenter::presentFromD3D11Texture(ID3D11DeviceContext4* ctx4,
     if (outGpuCopyMs) *outGpuCopyMs = 0.0;
     if (outGpuPrepareMs) *outGpuPrepareMs = 0.0;
 
-    std::shared_lock lock(presentResizeMutex_);
+    std::unique_lock<std::mutex> lock(presentResizeMutex_);
     auto abortSubmit = [&]() -> bool {
         const auto abortCb = submitAbortedMarkerCb_;
         void* const abortCtx = presentMarkerUserCtx_;
@@ -553,7 +519,7 @@ bool D3D12ProxyPresenter::presentFromD3D11Texture(ID3D11DeviceContext4* ctx4,
         if (slotPresentFence_[expectedSlot] != 0) {
             bridge_.waitOnD3D11(ctx4, slotPresentFence_[expectedSlot]);
         }
-        waitSlotExternalFenceOnD3D11(ctx4, expectedSlot);
+        bridge_.waitSlotExternalWaitsOnD3D11(ctx4, expectedSlot);
     }
     ctx4->CopyResource(sharedInputs_[expectedSlot].d3d11.Get(), srcD3D11);
 

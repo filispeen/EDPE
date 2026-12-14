@@ -88,8 +88,8 @@ bool FrameGenerationInputs::isValid(const wchar_t** outReason) const {
         if (outReason) *outReason = L"FG render dimensions exceed output dimensions";
         return false;
     }
-    if (!hudlessColor) {
-        if (outReason) *outReason = L"FG hudlessColor resource missing";
+    if (!hudlessColor && !packedUiColorAndAlpha && !finalBackbuffer) {
+        if (outReason) *outReason = L"FG color/UI resource missing";
         return false;
     }
     if (!depth) {
@@ -289,7 +289,20 @@ bool FrameGenerationManager::evaluate(ID3D12GraphicsCommandList* cmdList,
     diagnostics_.renderedFps = (inputs.frameTimeMs > 0.0f) ? (1000.0f / inputs.frameTimeMs) : 0.0f;
     diagnostics_.presentedFps = diagnostics_.renderedFps;
 
+    auto standDownBackend = [&]() {
+        if (selected_ == FrameGenerationBackend::Off) return;
+        auto* backend = backends_[static_cast<size_t>(selected_)].get();
+        if (backend && backend->isAvailable() && cmdList) {
+            FrameGenerationInputs standDownInputs = inputs;
+            standDownInputs.isPauseOrMenu = true;
+            uint32_t dummyGen = 0;
+            backend->evaluate(cmdList, standDownInputs, false, 0, &dummyGen);
+        }
+    };
+
     if (!userEnabled || selected_ == FrameGenerationBackend::Off) {
+        standDownBackend();
+        hasLastFrameIndex_ = false;
         std::swprintf(diagnostics_.statusMessage, 256, L"Off");
         diagnostics_.success = true;
         return true;
@@ -302,11 +315,7 @@ bool FrameGenerationManager::evaluate(ID3D12GraphicsCommandList* cmdList,
     }
 
     if (inputs.isPauseOrMenu) {
-        auto* backend = backends_[static_cast<size_t>(selected_)].get();
-        if (backend && backend->isAvailable() && cmdList) {
-            uint32_t dummyGen = 0;
-            backend->evaluate(cmdList, inputs, false, 0, &dummyGen);
-        }
+        standDownBackend();
         hasLastFrameIndex_ = false;
         std::swprintf(diagnostics_.statusMessage, 256, L"Stand down (menu/loading)");
         diagnostics_.success = true;
@@ -315,6 +324,7 @@ bool FrameGenerationManager::evaluate(ID3D12GraphicsCommandList* cmdList,
 
     const wchar_t* reason = nullptr;
     if (!inputs.isValid(&reason)) {
+        standDownBackend();
         std::swprintf(diagnostics_.statusMessage, 256, L"Bypassed: %ls",
                       reason ? reason : L"invalid inputs");
         hasLastFrameIndex_ = false;
