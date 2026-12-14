@@ -57,6 +57,17 @@ jobs:
               return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
+          def md_escape(value: str) -> str:
+              return value.replace("|", "\\|").replace("\n", " ").strip()
+
+
+          def write_summary(lines: list[str]) -> None:
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write("\n".join(lines) + "\n")
+
+
           def main() -> int:
               repo = os.environ["REPO"]
               tag = os.environ.get("TAG_NAME", "test-builds")
@@ -71,11 +82,21 @@ jobs:
                   print(f"::error::max_age_days must be positive, got {max_age_days}", file=sys.stderr)
                   return 1
 
+              now = datetime.now(timezone.utc)
+              cutoff = now - timedelta(days=max_age_days)
+              mode_badge = " _(Dry Run)_" if dry_run else ""
+
               rel_proc = gh_api(f"repos/{repo}/releases/tags/{tag}")
               if rel_proc.returncode != 0:
                   err = f"{rel_proc.stderr}\n{rel_proc.stdout}"
                   if "404" in err or "Not Found" in err:
                       print(f"Release '{tag}' does not exist in {repo}; nothing to clean up.")
+                      write_summary([
+                          f"## Cleanup Stale Test Builds (`{tag}`){mode_badge}",
+                          "",
+                          f"Release `{tag}` does not exist — nothing to clean up.",
+                          "",
+                      ])
                       return 0
                   print(f"::error::Failed to fetch release '{tag}': {err.strip()}", file=sys.stderr)
                   return 1
@@ -91,64 +112,93 @@ jobs:
               pages = json.loads(assets_proc.stdout) if assets_proc.stdout.strip() else []
               assets = [item for page in pages for item in page]
 
-              now = datetime.now(timezone.utc)
-              cutoff = now - timedelta(days=max_age_days)
               print(f"Checking {len(assets)} asset(s) in '{tag}' (cutoff: {cutoff.isoformat()}, dry_run={dry_run})")
 
-              deleted: list[str] = []
-              kept: list[str] = []
-              failed: list[str] = []
+              deleted: list[tuple[str, str, str]] = []
+              kept: list[tuple[str, str, str]] = []
+              failed: list[tuple[str, str]] = []
 
-              for asset in assets:
+              for asset in sorted(assets, key=lambda a: a.get("name", "")):
                   asset_id = asset["id"]
                   name = asset["name"]
                   ts_raw = asset.get("updated_at") or asset.get("created_at")
                   if not ts_raw:
-                      print(f"Skipping {name}: missing timestamp")
-                      kept.append(name)
+                      print(f"Keeping {name}: missing timestamp")
+                      kept.append((name, "—", "Missing timestamp"))
                       continue
 
                   asset_time = parse_timestamp(ts_raw)
                   age_days = (now - asset_time).total_seconds() / 86400.0
+                  updated_fmt = asset_time.strftime("%Y-%m-%d %H:%M UTC")
 
                   if asset_time < cutoff:
                       if dry_run:
                           print(f"[DRY RUN] Would delete {name} (age: {age_days:.1f}d, updated: {ts_raw})")
-                          deleted.append(f"{name} ({age_days:.1f}d)")
+                          deleted.append((name, f"{age_days:.1f}d", updated_fmt))
                       else:
                           print(f"Deleting expired test asset: {name} (age: {age_days:.1f}d, updated: {ts_raw})")
                           del_proc = gh_api(f"repos/{repo}/releases/assets/{asset_id}", method="DELETE")
                           if del_proc.returncode == 0:
-                              deleted.append(f"{name} ({age_days:.1f}d)")
+                              deleted.append((name, f"{age_days:.1f}d", updated_fmt))
                           else:
-                              print(
-                                  f"::error::Failed to delete {name} (id={asset_id}): {del_proc.stderr.strip()}",
-                                  file=sys.stderr,
-                              )
-                              failed.append(name)
+                              err_msg = del_proc.stderr.strip() or "Unknown error"
+                              print(f"::error::Failed to delete {name} (id={asset_id}): {err_msg}", file=sys.stderr)
+                              failed.append((name, err_msg))
                   else:
+                      remaining_days = max(0.0, max_age_days - age_days)
+                      reason = f"Newer than {max_age_days:g}d limit ({remaining_days:.1f}d remaining)"
                       print(f"Keeping {name} (age: {age_days:.1f}d, updated: {ts_raw})")
-                      kept.append(name)
+                      kept.append((name, f"{age_days:.1f}d", reason))
 
-              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-              if summary_path:
-                  action_label = "Would delete (dry run)" if dry_run else "Deleted"
-                  lines = [
-                      f"### Cleanup Stale Test Builds (`{tag}`)",
-                      f"- **Max age:** {max_age_days:g} days (cutoff `{cutoff.strftime('%Y-%m-%d %H:%M UTC')}`)",
-                      f"- **Checked:** {len(assets)} | **{action_label}:** {len(deleted)} | **Kept:** {len(kept)} | **Failed:** {len(failed)}",
-                  ]
-                  if deleted:
-                      lines.append("")
-                      lines.append(f"**{action_label} assets:**")
-                      lines.extend(f"- `{item}`" for item in deleted)
-                  if failed:
-                      lines.append("")
-                      lines.append("**Failed deletions:**")
-                      lines.extend(f"- `{item}`" for item in failed)
-                  with open(summary_path, "a", encoding="utf-8") as fh:
-                      fh.write("\n".join(lines) + "\n")
+              action_col = "Would Delete" if dry_run else "Deleted"
+              summary_lines = [
+                  f"## Cleanup Stale Test Builds (`{tag}`){mode_badge}",
+                  "",
+                  f"**Max age:** `{max_age_days:g}d` · **Cutoff:** `{cutoff.strftime('%Y-%m-%d %H:%M UTC')}`",
+                  "",
+                  f"| Checked | {action_col} | Kept | Failed |",
+                  "| :---: | :---: | :---: | :---: |",
+                  f"| {len(assets)} | {len(deleted)} | {len(kept)} | {len(failed)} |",
+              ]
 
+              if deleted:
+                  summary_lines.extend([
+                      "",
+                      f"### {action_col} Assets ({len(deleted)})",
+                      "",
+                      "| Asset | Age | Last Updated |",
+                      "| :--- | ---: | :--- |",
+                  ])
+                  for name, age_str, updated_fmt in deleted:
+                      summary_lines.append(f"| `{md_escape(name)}` | {age_str} | `{updated_fmt}` |")
+
+              if kept:
+                  summary_lines.extend([
+                      "",
+                      f"### Kept Assets ({len(kept)})",
+                      "",
+                      "| Asset | Age | Reason |",
+                      "| :--- | ---: | :--- |",
+                  ])
+                  for name, age_str, reason in kept:
+                      summary_lines.append(f"| `{md_escape(name)}` | {age_str} | {md_escape(reason)} |")
+
+              if failed:
+                  summary_lines.extend([
+                      "",
+                      f"### Failed Deletions ({len(failed)})",
+                      "",
+                      "| Asset | Error |",
+                      "| :--- | :--- |",
+                  ])
+                  for name, err_msg in failed:
+                      summary_lines.append(f"| `{md_escape(name)}` | {md_escape(err_msg)} |")
+
+              if not assets:
+                  summary_lines.extend(["", f"No assets found in `{tag}`."])
+
+              summary_lines.append("")
+              write_summary(summary_lines)
               return 1 if failed else 0
 
 
@@ -250,6 +300,10 @@ jobs:
               return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
+          def md_escape(value: str) -> str:
+              return value.replace("|", "\\|").replace("\n", " ").strip()
+
+
           def commit_timestamp(rev: str) -> datetime:
               proc = run_git("show", "-s", "--format=%ct", rev)
               if proc.returncode != 0:
@@ -345,16 +399,17 @@ jobs:
                   print(f"::error::Failed to list open PRs: {prs_proc.stderr.strip()}", file=sys.stderr)
                   return 1
               pr_pages = json.loads(prs_proc.stdout) if prs_proc.stdout.strip() else []
-              open_pr_branches: set[str] = set()
+              open_pr_refs: dict[str, list[int]] = {}
               for page in pr_pages:
                   for pr in page:
+                      pr_num = pr.get("number")
                       head = pr.get("head") or {}
                       head_repo = (head.get("repo") or {}).get("full_name")
                       if head.get("ref") and (head_repo is None or head_repo.lower() == repo.lower()):
-                          open_pr_branches.add(head["ref"])
+                          open_pr_refs.setdefault(head["ref"], []).append(pr_num)
                       base = pr.get("base") or {}
                       if base.get("ref"):
-                          open_pr_branches.add(base["ref"])
+                          open_pr_refs.setdefault(base["ref"], []).append(pr_num)
 
               try:
                   open_issue_links = get_open_issue_branch_links(owner, name)
@@ -388,31 +443,41 @@ jobs:
               print(f"Checking {len(all_branches)} branch(es) (cutoff: {cutoff.isoformat()}, dry_run={dry_run})")
 
               first_parent_cache: dict[str, set[str]] = {}
-              deleted: list[str] = []
-              kept: list[str] = []
-              failed: list[str] = []
+              deleted: list[tuple[str, str, str, str]] = []
+              kept: list[tuple[str, str]] = []
+              failed: list[tuple[str, str]] = []
 
               for branch in sorted(all_branches):
                   if branch in protected_branches:
-                      print(f"Keeping '{branch}': protected/default branch")
-                      kept.append(branch)
+                      if branch == default_branch:
+                          reason = "Default branch"
+                      elif all_branches[branch].get("protected"):
+                          reason = "Branch protection enabled"
+                      else:
+                          reason = "Protected branch name"
+                      print(f"Keeping '{branch}': {reason}")
+                      kept.append((branch, reason))
                       continue
 
                   if branch in open_issue_links:
-                      refs = ", ".join(f"#{n}" for n in open_issue_links[branch])
-                      print(f"Keeping '{branch}': linked to open issue(s) {refs}")
-                      kept.append(branch)
+                      refs = ", ".join(f"#{n}" for n in sorted(set(open_issue_links[branch])))
+                      reason = f"Linked to open issue(s) {refs}"
+                      print(f"Keeping '{branch}': {reason}")
+                      kept.append((branch, reason))
                       continue
 
-                  if branch in open_pr_branches:
-                      print(f"Keeping '{branch}': referenced by an open PR")
-                      kept.append(branch)
+                  if branch in open_pr_refs:
+                      pr_list = ", ".join(f"#{n}" for n in sorted(set(open_pr_refs[branch])) if n)
+                      reason = f"Referenced by open PR(s) {pr_list}" if pr_list else "Referenced by an open PR"
+                      print(f"Keeping '{branch}': {reason}")
+                      kept.append((branch, reason))
                       continue
 
                   branch_sha = local_shas.get(branch)
                   if not branch_sha:
-                      print(f"Skipping '{branch}': remote ref not found locally")
-                      kept.append(branch)
+                      reason = "Remote ref not found locally"
+                      print(f"Keeping '{branch}': {reason}")
+                      kept.append((branch, reason))
                       continue
 
                   branch_ref = f"refs/remotes/origin/{branch}"
@@ -460,6 +525,11 @@ jobs:
                                   continue
                               pr_merged_at = parse_timestamp(pr_merged_raw)
                               if pr_merged_at >= cutoff:
+                                  if merged_at is None or pr_merged_at < merged_at:
+                                      if has_no_mergeable_diff(f"refs/remotes/origin/{base_ref_name}", branch_ref):
+                                          merged_into = base_ref_name
+                                          merged_at = pr_merged_at
+                                          merge_method = f"PR #{pr['number']}"
                                   continue
                               if has_no_mergeable_diff(f"refs/remotes/origin/{base_ref_name}", branch_ref):
                                   merged_into = base_ref_name
@@ -474,7 +544,7 @@ jobs:
                               f"[DRY RUN] Would delete '{branch}' "
                               f"(merged into '{merged_into}' {age_days:.1f}d ago via {merge_method})"
                           )
-                          deleted.append(f"`{branch}` → `{merged_into}` ({age_days:.1f}d, {merge_method})")
+                          deleted.append((branch, merged_into, f"{age_days:.1f}d", merge_method))
                       else:
                           print(
                               f"Deleting stale merged branch '{branch}' "
@@ -483,37 +553,76 @@ jobs:
                           ref_enc = urllib.parse.quote(branch, safe="/")
                           del_proc = gh_api(f"repos/{repo}/git/refs/heads/{ref_enc}", method="DELETE")
                           if del_proc.returncode == 0:
-                              deleted.append(f"`{branch}` → `{merged_into}` ({age_days:.1f}d, {merge_method})")
+                              deleted.append((branch, merged_into, f"{age_days:.1f}d", merge_method))
                           else:
-                              print(
-                                  f"::error::Failed to delete branch '{branch}': {del_proc.stderr.strip()}",
-                                  file=sys.stderr,
-                              )
-                              failed.append(branch)
+                              err_msg = del_proc.stderr.strip() or "Unknown error"
+                              print(f"::error::Failed to delete branch '{branch}': {err_msg}", file=sys.stderr)
+                              failed.append((branch, err_msg))
                   elif merged_into and merged_at:
                       age_days = (now - merged_at).total_seconds() / 86400.0
-                      print(f"Keeping '{branch}': merged into '{merged_into}' only {age_days:.1f}d ago")
-                      kept.append(branch)
+                      remaining_days = max(0.0, max_age_days - age_days)
+                      reason = f"Merged into `{merged_into}` {age_days:.1f}d ago ({remaining_days:.1f}d remaining)"
+                      print(f"Keeping '{branch}': {reason}")
+                      kept.append((branch, reason))
                   else:
-                      print(f"Keeping '{branch}': has unmerged changes")
-                      kept.append(branch)
+                      default_sha = local_shas.get(default_branch)
+                      reason = "Has unmerged changes"
+                      if default_sha:
+                          ahead_def = run_git("rev-list", "--count", f"{default_sha}..{branch_sha}")
+                          if ahead_def.returncode == 0:
+                              cnt = int(ahead_def.stdout.strip())
+                              if cnt > 0:
+                                  unit = "commit" if cnt == 1 else "commits"
+                                  reason = f"Unmerged ({cnt} {unit} ahead of `{default_branch}`)"
+                      print(f"Keeping '{branch}': {reason}")
+                      kept.append((branch, reason))
 
               summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
               if summary_path:
-                  action_label = "Would delete (dry run)" if dry_run else "Deleted"
+                  mode_badge = " _(Dry Run)_" if dry_run else ""
+                  action_col = "Would Delete" if dry_run else "Deleted"
                   lines = [
-                      "### Cleanup Stale Merged Branches",
-                      f"- **Max age:** {max_age_days:g} days (cutoff `{cutoff.strftime('%Y-%m-%d %H:%M UTC')}`)",
-                      f"- **Checked:** {len(all_branches)} | **{action_label}:** {len(deleted)} | **Kept:** {len(kept)} | **Failed:** {len(failed)}",
+                      f"## Cleanup Stale Merged Branches{mode_badge}",
+                      "",
+                      f"**Max age:** `{max_age_days:g}d` · **Cutoff:** `{cutoff.strftime('%Y-%m-%d %H:%M UTC')}`",
+                      "",
+                      f"| Checked | {action_col} | Kept | Failed |",
+                      "| :---: | :---: | :---: | :---: |",
+                      f"| {len(all_branches)} | {len(deleted)} | {len(kept)} | {len(failed)} |",
                   ]
                   if deleted:
-                      lines.append("")
-                      lines.append(f"**{action_label} branches:**")
-                      lines.extend(f"- {item}" for item in deleted)
+                      lines.extend([
+                          "",
+                          f"### {action_col} Branches ({len(deleted)})",
+                          "",
+                          "| Branch | Merged Into | Age | Method |",
+                          "| :--- | :--- | ---: | :--- |",
+                      ])
+                      for bname, target_name, age_str, method in deleted:
+                          lines.append(
+                              f"| `{md_escape(bname)}` | `{md_escape(target_name)}` | {age_str} | {md_escape(method)} |"
+                          )
+                  if kept:
+                      lines.extend([
+                          "",
+                          f"### Kept Branches ({len(kept)})",
+                          "",
+                          "| Branch | Reason |",
+                          "| :--- | :--- |",
+                      ])
+                      for bname, reason in kept:
+                          lines.append(f"| `{md_escape(bname)}` | {md_escape(reason)} |")
                   if failed:
-                      lines.append("")
-                      lines.append("**Failed deletions:**")
-                      lines.extend(f"- `{item}`" for item in failed)
+                      lines.extend([
+                          "",
+                          f"### Failed Deletions ({len(failed)})",
+                          "",
+                          "| Branch | Error |",
+                          "| :--- | :--- |",
+                      ])
+                      for bname, err_msg in failed:
+                          lines.append(f"| `{md_escape(bname)}` | {md_escape(err_msg)} |")
+                  lines.append("")
                   with open(summary_path, "a", encoding="utf-8") as fh:
                       fh.write("\n".join(lines) + "\n")
 
