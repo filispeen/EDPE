@@ -63,8 +63,18 @@ def read_phases(events_path):
                 continue
             qpc = f(r.get("qpc_ms"))
             detail = r.get("detail", "") or ""
+            # The phase index lives in the detail field ("phase=N ..."), not a column of its own:
+            # events.csv has columns event,qpc_ms,detail. Parse it from detail, fall back to the
+            # column if a future writer adds one. Rows before the first phase_start carry no phase
+            # and are excluded above, so they never land in a bucket here.
+            pnum = ""
+            for tok in detail.split():
+                if tok.startswith("phase="):
+                    pnum = tok[len("phase="):]
+                    break
+            if not pnum:
+                pnum = (r.get("phase", "") or "").strip()
             name = detail.split("name=")[-1].split()[0] if "name=" in detail else ""
-            pnum = (r.get("phase", "") or "").strip()
             label = f"{pnum} {name}".strip() if pnum else name
             phases.append((qpc, label))
     return phases
