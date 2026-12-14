@@ -520,7 +520,7 @@ if(EDPE_BUILD_TEST_MODULE)
     target_compile_features(edpe_debug PRIVATE cxx_std_20)
     target_compile_definitions(edpe_debug PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_include_directories(edpe_debug PRIVATE tools/test_module external/imgui)
-    target_link_libraries(edpe_debug PRIVATE EDPE_IMGUI dwmapi)
+    target_link_libraries(edpe_debug PRIVATE EDPE_IMGUI)  # dwmapi dropped: DwmGetCompositionTimingInfo is resolved via LoadLibraryExW+GetProcAddress (capture_section.inc), no static import
     # Offline self-test report parser test: loads the built edpe_debug.dll and parses a fixture
     # report through its exported EdpeDebugParseReport. No GPU, no game session; the whole test
     # exists only under EDPE_BUILD_TEST_MODULE, so CI (which leaves the option OFF) never runs it.
