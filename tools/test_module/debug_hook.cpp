@@ -214,30 +214,15 @@ std::filesystem::path hostDirectory() {
 
 std::filesystem::path g_edpeIniPath;  // edpe.ini beside dxgi.dll (the game folder)
 
-// [Test] Dred in edpe.ini (default 0). Read exactly once at the first tick via
-// refreshDredFlagOnce/std::call_once - ordinary code on the render thread, never inside DllMain
-// (loader lock) - and cached in g_edpeDredEnabled for the DRED wrappers, so no call site touches
-// the ini every frame. hostSetDredEnabled (the developer window's checkbox) writes the key and
-// refreshes the cache, so the toggle applies immediately.
-void refreshDredFlag() {
-    if (g_edpeIniPath.empty()) g_edpeIniPath = hostDirectory() / L"edpe.ini";
-    const bool on = GetPrivateProfileIntW(L"Test", L"Dred", 0, g_edpeIniPath.c_str()) != 0;
-    g_edpeDredEnabled.store(on, std::memory_order_relaxed);
-}
+// [Test] Dred lives in debug_dred.cpp: EdpeDebugDredRefresh() there reads the ini once
+// (std::call_once) and caches it in g_edpeDredEnabled, triggered by the gated DRED wrappers on
+// first device creation — so a bridge initialized before any EdpeDebugTick, and a session without
+// edpe_debug.dll, still arm DRED from the ini. hostSetDredEnabled (the developer window's
+// checkbox) writes the key and updates the cache directly, so a toggle applies immediately.
 
-void hostGetRenderSize(int* rw, int* rh, int* ow, int* oh);  // defined below; refreshDredFlag's first-call log uses it
+void hostGetRenderSize(int* rw, int* rh, int* ow, int* oh);  // defined below
 
-// [Test] Dred, read exactly once (std::call_once): ordinary code on the render thread, never
-// inside DllMain (loader lock). EdpeDebugTick calls it before tryLoad, and the bridge's DRED
-// wrappers call it on first device creation, so a bridge initialized before any tick still sees
-// the ini value. hostSetDredEnabled (the developer window's checkbox) writes the key and updates
-// the cache directly, so the toggle applies immediately without re-reading.
-void refreshDredFlagOnce() {
-    static std::once_flag s_once;
-    std::call_once(s_once, [] { refreshDredFlag(); });
-}
-
-int hostDredEnabled() { refreshDredFlagOnce(); return EdpeDebugDredEnabled() ? 1 : 0; }
+int hostDredEnabled() { EdpeDebugDredRefresh(); return EdpeDebugDredEnabled() ? 1 : 0; }
 
 void hostSetDredEnabled(int enabled) {
     if (g_edpeIniPath.empty()) g_edpeIniPath = hostDirectory() / L"edpe.ini";
@@ -420,12 +405,13 @@ void logTimeline(bool menuVisible) {
 
 void EdpeDebugTick(bool devMode, bool menuVisible) {
     if (!devMode) return;
+    // Refresh [Test] Dred before the module-load gate: the ini flag must be cached even when
+    // edpe_debug.dll is absent, so DRED still arms from the ini (the gated wrappers in
+    // debug_dred.h trigger the same call_once on first device creation).
+    EdpeDebugDredRefresh();  // exactly one GetPrivateProfileIntW per process (std::call_once)
     if (!g.tried) tryLoad();
-    // No per-frame work while the module is not loaded: no consumer, so don't even pay the
-    // call_once latch. If the dll was present, tryLoad() already ran refreshDredFlagOnce()
-    // while building the host table (hostDredEnabled), so the flag is read either way.
+    // No per-frame work while the module is not loaded: no consumer for tick/timeline/poll.
     if (!g.ok) return;
-    refreshDredFlagOnce();  // exactly one GetPrivateProfileIntW per process, on the first tick
     logTimeline(menuVisible);
     EdpeDredPoll();
     if (g.ok && g.module.tick) g.module.tick();

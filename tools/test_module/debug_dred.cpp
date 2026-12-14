@@ -6,6 +6,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cwchar>
+#include <filesystem>
 #include <mutex>
 #include <vector>
 #include <wrl/client.h>
@@ -20,6 +21,25 @@ struct Tracked {
 
 std::mutex g_mutex;
 std::vector<Tracked> g_tracked;
+
+// [Test] Dred ini read, exactly once (std::call_once). Lives here — not in debug_hook.cpp — so the
+// gated wrappers in debug_dred.h trigger it on first device creation: a bridge initialized before any
+// EdpeDebugTick, and a session without edpe_debug.dll loaded at all, still arm DRED from the ini.
+// Ordinary code on the render thread; never inside DllMain (loader lock). hostSetDredEnabled
+// (debug_hook.cpp, the developer window's checkbox) writes the ini key and updates the cache
+// directly, so a toggle applies immediately without re-reading.
+void EdpeDebugDredRefresh() {
+    static std::once_flag s_once;
+    std::call_once(s_once, [] {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        std::filesystem::path dir(exePath);
+        if (!dir.empty()) dir.remove_filename();
+        const std::filesystem::path ini = dir / L"edpe.ini";
+        const bool on = GetPrivateProfileIntW(L"Test", L"Dred", 0, ini.c_str()) != 0;
+        g_edpeDredEnabled.store(on, std::memory_order_relaxed);
+    });
+}
 
 // Arming provenance: set once when applySettings succeeds on the system runtime or a device
 // factory (DRED settings apply to devices created after this point). Read by the developer
@@ -174,6 +194,7 @@ struct Registrar {
         g_edpeDredFns.enableSystem = enableSystem;
         g_edpeDredFns.registerDevice = registerDevice;
         g_edpeDredFns.unregisterDevice = unregisterDevice;
+        g_edpeDredFns.refresh = EdpeDebugDredRefresh;
     }
 } g_registrar;
 

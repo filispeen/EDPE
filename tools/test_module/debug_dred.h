@@ -20,7 +20,9 @@
 #include <atomic>
 
 // [Test] Dred, cached. Written by the host hook (debug_hook.cpp) at its first call and on every
-// checkbox toggle; read by the wrappers below. Default 0: an off run makes no DRED calls at all.
+// checkbox toggle; refreshed by the DRED wrappers below via g_edpeDredFns.refresh (call_once) so a
+// bridge created before the first tick still sees the ini value. Default 0: an off run makes no
+// DRED calls at all (the refresh itself reads the ini once; a 0 result keeps every call site gated).
 inline std::atomic<bool> g_edpeDredEnabled{false};
 
 // True when [Test] Dred is on. No file access: one relaxed atomic load per call.
@@ -30,18 +32,30 @@ struct EdpeDredFns {
     void (*enableSystem)(HMODULE) = nullptr;
     void (*registerDevice)(ID3D12Device*, ID3D11Device*) = nullptr;
     void (*unregisterDevice)(ID3D12Device*) = nullptr;
+    // Reads [Test] Dred from edpe.ini exactly once (std::call_once) and caches it in
+    // g_edpeDredEnabled. Provided by debug_dred.cpp; the gated wrappers call it before reading
+    // the flag, so first device creation arms DRED even when no EdpeDebugTick ran yet and even
+    // when edpe_debug.dll is absent (the host hook only wires the flag path through this TU).
+    void (*refresh)() = nullptr;
 };
 inline EdpeDredFns g_edpeDredFns;
 
 inline bool EdpeDebugDredEnabled() { return g_edpeDredEnabled.load(std::memory_order_relaxed); }
 
+// Refreshes the cached [Test] Dred flag from edpe.ini exactly once (std::call_once); defined in
+// debug_dred.cpp so the ini path and read live in the same TU as the DRED arming they gate.
+void EdpeDebugDredRefresh();
+
 inline void EdpeDredEnableForFactory(ID3D12DeviceFactory* factory) {
+    if (g_edpeDredFns.refresh) g_edpeDredFns.refresh();
     if (EdpeDebugDredEnabled() && g_edpeDredFns.enableFactory) g_edpeDredFns.enableFactory(factory);
 }
 inline void EdpeDredEnableForSystem(HMODULE d3d12) {
+    if (g_edpeDredFns.refresh) g_edpeDredFns.refresh();
     if (EdpeDebugDredEnabled() && g_edpeDredFns.enableSystem) g_edpeDredFns.enableSystem(d3d12);
 }
 inline void EdpeDredRegister(ID3D12Device* device12, ID3D11Device* device11) {
+    if (g_edpeDredFns.refresh) g_edpeDredFns.refresh();
     if (EdpeDebugDredEnabled() && g_edpeDredFns.registerDevice) g_edpeDredFns.registerDevice(device12, device11);
 }
 // NOT gated by the flag: removal must be tracked whenever a device might have been registered.
