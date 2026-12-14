@@ -23,8 +23,8 @@ If a behavior can be checked without the game, write a test in `tests/` instead.
 
 1. `edpe-test.ps1 Build` builds the ref under test: tracked refs (those containing `tools/test_module/`) configure the checkout once with `-DEDPE_BUILD_TEST_MODULE=ON` — no worktree, no patcher; if HEAD differs from `-Ref`, that commit is exported with `git archive` and built from the export. Legacy pre-test-module refs fall back to a throwaway detached worktree where `apply_hook.py` injects the host-side hook into `src/` with small anchored edits; if an anchor no longer matches, it stops with an error.
 2. The proxy (`dxgi.dll`, with the host hook compiled in) and the module (`edpe_debug.dll`) are built and stored in a per-commit archive, so a build can be deployed again without rebuilding.
-4. The hook loads `edpe_debug.dll` when dev mode is on: config reads `[Overlay] DEV` first, then falls back to `[General] DEV` (`config.h`). Without the module the hooked proxy does nothing extra.
-5. `Deploy` copies the build into the game folder, and `Collect` copies the results out.
+3. The hook loads `edpe_debug.dll` when dev mode is on: config reads `[Overlay] DEV` first, then falls back to `[General] DEV` (`config.h`). Without the module the hooked proxy does nothing extra.
+4. `Deploy` copies the build into the game folder, and `Collect` copies the results out.
 
 The module talks to the hook through a versioned C ABI (`tools/test_module/edpe_debug_api.h`), so it never includes EDPE headers.
 
@@ -70,10 +70,10 @@ cd <your EDPE checkout>            # any checkout containing tools\test_module
 | EDPE checkout | The repository that contains the script | `-RepoDir` |
 | Game folder | `$env:EDPE_GAME_DIR`, then the Steam library | `-GameDir` |
 | Worktree, build archive, backups | `$env:EDPE_TEST_DIR`, then `%LOCALAPPDATA%\edpe-test` | `-WorkDir` |
-
-Set `EDPE_TEST_DIR` if the script also runs from a packaged (MSIX) app, such as an AI coding assistant's desktop app. Those apps redirect writes under `%LOCALAPPDATA%` to a private folder, so a build or backup made from the app is invisible to a normal terminal.
 | Results | `.\edpe-test-results` | `-OutDir` |
 | `external/` | `<RepoDir>\external` | `-ExternalDir` |
+
+Set `EDPE_TEST_DIR` if the script also runs from a packaged (MSIX) app, such as an AI coding assistant's desktop app. Those apps redirect writes under `%LOCALAPPDATA%` to a private folder, so a build or backup made from the app is invisible to a normal terminal.
 
 ### What Deploy changes
 
