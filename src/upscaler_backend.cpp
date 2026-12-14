@@ -1,8 +1,13 @@
 #include "upscaler_backend.h"
 #include "context_census.h"
+#include "d3d12_bridge.h"
 #include "log.h"
 #include "ngx_context.h"
 #include "temporal_math.h"
+#include "amd_fsr4_engine.h"
+#include "config.h"
+#include "fsr4_logic.h"
+#include "gpu_vendor.h"
 
 std::atomic<bool> g_is_evaluating_upscaler{false};
 std::atomic<int> g_evaluating_upscaler_depth{0};
@@ -119,6 +124,18 @@ void NvidiaUpscalerBackend::shutdown() {
     }
 }
 
+void NvidiaUpscalerBackend::releaseResources() {
+    outputTexture_.Reset();
+    outputUav_.Reset();
+    outputDevice_ = nullptr;
+    outputWidth_ = 0;
+    outputHeight_ = 0;
+    outputFormat_ = DXGI_FORMAT_UNKNOWN;
+    if (initialized_) {
+        NgxContext::releaseFeature();
+    }
+}
+
 bool NvidiaUpscalerBackend::ensureOutputTexture(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format) {
     const DXGI_FORMAT uavFormat = sanitizeConcreteUavFormat(format);
     if (outputTexture_ && outputUav_ && outputDevice_ == device &&
@@ -219,7 +236,8 @@ bool NvidiaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
         colorIn, evalOut, depthIn, motionIn,
         inputs.renderWidth, inputs.renderHeight,
         inputs.outputWidth, inputs.outputHeight,
-        mode, NgxContext::get_preset());
+        mode, NgxContext::get_preset(),
+        inputs.reactiveMask);
 
     if (!evalOk) {
         return false;
@@ -241,6 +259,27 @@ void NvidiaUpscalerBackend::resetHistory() {
 // -------------------------------------------------------------------------
 // AmdUpscalerBackend
 // -------------------------------------------------------------------------
+
+namespace {
+
+// FSR 4 runs only on AMD GPUs. Returns false and writes the reason when the adapter behind `device` is a known
+// vendor other than AMD. An adapter that cannot be identified is allowed, so the engine's own probe decides.
+bool adapterAllowsFsr4(ID3D11Device* device, wchar_t* reason, size_t reasonCount) {
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC desc{};
+    if (!device || FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) ||
+        FAILED(dxgiDevice->GetAdapter(&adapter)) || FAILED(adapter->GetDesc(&desc))) {
+        return true;
+    }
+    const GpuVendor vendor = classifyGpuVendor(desc.VendorId, desc.DeviceId, desc.Description, isRunningUnderWine());
+    if (vendor == GpuVendor::Amd || vendor == GpuVendor::Unknown) return true;
+    swprintf_s(reason, reasonCount, L"FSR 4 needs an AMD GPU (detected %ls: %ls)", gpuVendorNameW(vendor),
+               desc.Description);
+    return false;
+}
+
+} // namespace
 
 struct AmdUpscalerBackend::Impl {
     bool initialized = false;
@@ -267,6 +306,14 @@ struct AmdUpscalerBackend::Impl {
     std::atomic<float> velocityFactor{AmdUpscalerBackend::kDefaultVelocityFactor};
     float appliedVelocityFactor = -1.0f;
     wchar_t lastErrorReason[256]{};
+
+    // Optional FSR 4 provider: the official FidelityFX D3D12 upscaler through the D3D11/D3D12 bridge. The D3D11
+    // FSR 3.1.2 path stays the fallback.
+    std::unique_ptr<Fsr4Engine> fsr4;
+    ID3D11Device* fsr4Device = nullptr;
+    fsr4::ProviderState fsr4State;  // selection, init and failure-gate state (pure logic, see fsr4_logic.h)
+    wchar_t fsr4SkipReason[192]{};  // why FSR 4 was not probed (not an AMD GPU); empty otherwise
+    bool fsr4HistoryStale = false;  // FSR 3.1.2 rendered frames since FSR 4 last did: reset FSR 4 before its next frame
 
     void applyVelocityFactorIfNeeded() {
 #if defined(EDPE_ENABLE_FSR)
@@ -593,14 +640,140 @@ bool AmdUpscalerBackend::initialize(ID3D11Device* device, ID3D11DeviceContext* /
     impl_->device = device;
     impl_->lastErrorReason[0] = L'\0';
     EdpeLog(L"EDPE: AMD FSR 3.1 D3D11 backend initialized successfully");
+
+    // Optional FSR 4 path through the D3D11/D3D12 bridge; the FSR 3.1.2 path above stays the fallback.
+    impl_->fsr4 = std::make_unique<Fsr4Engine>();
+    impl_->fsr4Device = device;
+    impl_->fsr4State.onBackendInitialize();
+    // The saved selection is applied here, before the probe, so a startup on Backend=5 keeps the probed engine
+    // instead of releasing it and initializing it again when the menu code applies the selection later.
+    if (Config::instance().upscalerBackend == 5) impl_->fsr4State.setSelected(true);
+    impl_->fsr4SkipReason[0] = L'\0';
+    if (!adapterAllowsFsr4(device, impl_->fsr4SkipReason, std::size(impl_->fsr4SkipReason))) {
+        wchar_t buf[256];
+        swprintf_s(buf, L"EDPE: FSR 4 not probed: %ls", impl_->fsr4SkipReason);
+        EdpeLog(buf);
+    } else if (Fsr4Engine::filesPresent() && Config::instance().upscalerBackend == 5) {
+        // Initialize FSR 4 eagerly only when selected at startup (Backend=5); otherwise defer creating
+        // its D3D12 bridge/device until FSR 4 is selected or evaluated.
+        tryInitFsr4();
+    }
     return true;
 #else
     return false;
 #endif
 }
 
+bool AmdUpscalerBackend::tryInitFsr4() {
+    if (impl_->fsr4State.isEngineReady()) return true;
+    if (!impl_->fsr4 || !impl_->fsr4Device) return false;
+    // If the D3D12 bridge and 4.x provider are already initialized (for example retrying after evaluate
+    // failures), drop only the FFX context and shared textures instead of recreating ID3D12Device.
+    bool ok = false;
+    if (impl_->fsr4SkipReason[0] == L'\0') {
+        if (impl_->fsr4->isReady()) {
+            impl_->fsr4->releaseResources();
+            ok = true;
+        } else {
+            ok = impl_->fsr4->initialize(impl_->fsr4Device);
+        }
+    }
+    impl_->fsr4State.onInitResult(ok);
+    if (ok) {
+        EdpeLog(L"EDPE: FSR 4 available; the D3D11 FSR 3.1.2 path stays the fallback");
+        return true;
+    }
+    wchar_t buf[320];
+    swprintf_s(buf, L"EDPE: FSR 4 unavailable: %ls; using FSR 3.1.2", fsr4LastError());
+    EdpeLog(buf);
+    return false;
+}
+
+void AmdUpscalerBackend::releaseFsr4Resources() {
+    if (!impl_->fsr4) return;
+    impl_->fsr4->releaseResources();
+}
+
+void AmdUpscalerBackend::setFsr4Selected(bool selected) {
+    if (!impl_->fsr4State.setSelected(selected)) return;  // a fresh selection of FSR 4 retries a failed initialization
+    EdpeLog(selected ? L"EDPE: AMD FSR provider switched to FSR 4" : L"EDPE: AMD FSR provider switched to FSR 3.1.2");
+    if (selected) {
+        if (impl_->fsr4State.needsInit()) tryInitFsr4();
+    } else {
+        releaseFsr4Resources();
+    }
+    resetHistory();  // the two providers keep separate histories
+}
+
+void AmdUpscalerBackend::retryFsr4() {
+    if (!impl_->fsr4State.retry()) return;
+    EdpeLog(L"EDPE: retrying FSR 4 initialization");
+    resetHistory();
+}
+
+std::string AmdUpscalerBackend::describeProvider() const {
+    const char* version = (impl_ && impl_->fsr4) ? impl_->fsr4->providerVersion() : "4";
+    return fsr4::formatProviderLabel(impl_->fsr4State.label(), version);
+}
+
+bool AmdUpscalerBackend::isFsr4Selected() const { return impl_->fsr4State.isSelected(); }
+
+bool AmdUpscalerBackend::isFsr4Running() const {
+    return impl_->fsr4State.running() && !impl_->fsr4State.isHdrFallback();
+}
+
+bool AmdUpscalerBackend::isFsr4Capable() const { return impl_->fsr4State.isCapable(); }
+
+bool AmdUpscalerBackend::isFsr4ProbeAttempted() const { return impl_ && impl_->fsr4State.initTried(); }
+
+bool AmdUpscalerBackend::isFsr4VendorBlocked() const { return impl_->fsr4SkipReason[0] != L'\0'; }
+
+void AmdUpscalerBackend::setFsr4AllowZeroCopyOutput(bool allow) {
+    if (impl_ && impl_->fsr4) impl_->fsr4->setAllowZeroCopyOutput(allow);
+}
+
+bool AmdUpscalerBackend::wasLastEvalFsr4ZeroCopy() const {
+    return impl_ && impl_->fsr4 && impl_->fsr4->wasLastEvalZeroCopy();
+}
+
+ID3D11Texture2D* AmdUpscalerBackend::latestFsr4OutputTexture() const {
+    return (impl_ && impl_->fsr4) ? impl_->fsr4->latestOutputTexture() : nullptr;
+}
+
+ID3D11ShaderResourceView* AmdUpscalerBackend::latestFsr4OutputSrv() const {
+    return (impl_ && impl_->fsr4) ? impl_->fsr4->latestOutputSrv() : nullptr;
+}
+
+bool AmdUpscalerBackend::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+    uint32_t renderWidth,
+    uint32_t renderHeight,
+    MotionPassExternalOutputs* out) {
+    if (!impl_ || !impl_->fsr4 || !isFsr4Running()) return false;
+    return impl_->fsr4->acquireSharedMotionDepthSlot(ctx4, renderWidth, renderHeight, out);
+}
+
+bool AmdUpscalerBackend::getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const {
+    if (!impl_ || !impl_->fsr4 || !isFsr4Running()) return false;
+    return impl_->fsr4->getLatestBridgeFrameOutputs(out);
+}
+
+void AmdUpscalerBackend::recordBridgeSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) {
+    if (impl_ && impl_->fsr4) {
+        impl_->fsr4->recordSlotExternalFence(slot, fence, value);
+    }
+}
+
+const wchar_t* AmdUpscalerBackend::fsr4LastError() const {
+    if (impl_->fsr4SkipReason[0] != L'\0') return impl_->fsr4SkipReason;
+    return impl_->fsr4 ? impl_->fsr4->lastError() : L"";
+}
+
 void AmdUpscalerBackend::shutdown() {
     if (!impl_) return;
+    if (impl_->fsr4) impl_->fsr4->shutdown();
+    impl_->fsr4State.onShutdown();
+    impl_->fsr4Device = nullptr;
+    impl_->fsr4SkipReason[0] = L'\0';
     impl_->destroyFsrContext();
     impl_->outputTexture.Reset();
     impl_->outputUav.Reset();
@@ -612,12 +785,72 @@ void AmdUpscalerBackend::shutdown() {
     impl_->lastErrorReason[0] = L'\0';
 }
 
+void AmdUpscalerBackend::releaseResources() {
+    if (!impl_) return;
+    releaseFsr4Resources();
+    impl_->destroyFsrContext();
+    impl_->outputTexture.Reset();
+    impl_->outputUav.Reset();
+    impl_->outputWidth = 0;
+    impl_->outputHeight = 0;
+    impl_->outputFormat = DXGI_FORMAT_UNKNOWN;
+}
+
 bool AmdUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     const TemporalFrameInputs& inputs,
     ID3D11RenderTargetView* destinationRtv,
     ID3D11Texture2D* destinationTexture) {
 #if defined(EDPE_ENABLE_FSR)
     if (!isAvailable() || !context || !impl_) return false;
+
+    // Initialize on first use when the startup probe did not leave the engine active (for example after a retry).
+    if (impl_->fsr4State.needsInit()) tryInitFsr4();
+
+    if (impl_->fsr4State.running() && impl_->fsr4) {
+        // HDR (linear) color input is not supported by FSR 4 yet: use FSR 3.1.2 while HdrInput is on, without counting
+        // these frames as failures. Whichever provider takes over has not seen the frames the other one rendered, so it
+        // starts from a clean history.
+        switch (impl_->fsr4State.setHdrFallback(inputs.colorIsHdr)) {
+        case fsr4::ProviderState::HdrTransition::Started:
+            EdpeLog(L"EDPE: FSR 4 does not support HDR color input (HdrInput=1); using FSR 3.1.2 while it is on");
+            impl_->resetRequested = true;
+            break;
+        case fsr4::ProviderState::HdrTransition::Ended:
+            impl_->fsr4HistoryStale = true;
+            break;
+        case fsr4::ProviderState::HdrTransition::None:
+            break;
+        }
+    }
+
+    if (impl_->fsr4State.running() && impl_->fsr4 && !impl_->fsr4State.isHdrFallback()) {
+        ID3D11Texture2D* fsr4Dest = destinationTexture ? destinationTexture : inputs.color;
+        if (impl_->fsr4HistoryStale) {
+            impl_->fsr4->resetHistory();
+            impl_->fsr4HistoryStale = false;
+        }
+        if (impl_->fsr4->evaluate(context, inputs, fsr4Dest)) {
+            impl_->fsr4State.onEvaluateSuccess();
+            return true;
+        }
+        const auto failure = impl_->fsr4State.onEvaluateFailure();
+        impl_->fsr4HistoryStale = true;  // FSR 3.1.2 renders the following frames until FSR 4 succeeds again
+        if (failure.startedStreak) impl_->resetRequested = true;  // FSR 3.1.2 has not run since before FSR 4 took over
+        if (failure.logFirstFailure) {
+            wchar_t buf[320];
+            swprintf_s(buf, L"EDPE: FSR 4 evaluate failed: %ls; falling back to FSR 3.1.2 for this frame",
+                       impl_->fsr4->lastError());
+            EdpeLog(buf);
+        }
+        if (failure.disabled) {
+            releaseFsr4Resources();
+            wchar_t buf[200];
+            swprintf_s(buf, L"EDPE: FSR 4 disabled after %d consecutive failures; using FSR 3.1.2",
+                       fsr4::kMaxConsecutiveFailures);
+            EdpeLog(buf);
+        }
+        // fall through to the D3D11 FSR 3.1.2 path
+    }
 
     AmdFsrInputParams params{};
     const wchar_t* reason = nullptr;
@@ -753,6 +986,7 @@ bool AmdUpscalerBackend::evaluate(ID3D11DeviceContext* context,
 
 void AmdUpscalerBackend::resetHistory() {
     if (impl_) {
+        if (impl_->fsr4) impl_->fsr4->resetHistory();
         impl_->resetRequested = true;
     }
 }
@@ -786,6 +1020,19 @@ void TaaUpscalerBackend::shutdown() {
     cachedDepthW_ = cachedDepthH_ = 0;
     device_ = nullptr;
     pass_.shutdown();
+}
+
+void TaaUpscalerBackend::releaseResources() {
+    cachedColorSrv_.Reset();
+    cachedColorTex_ = nullptr;
+    cachedColorW_ = cachedColorH_ = 0;
+    cachedMotionSrv_.Reset();
+    cachedMotionTex_ = nullptr;
+    cachedMotionW_ = cachedMotionH_ = 0;
+    cachedDepthSrv_.Reset();
+    cachedDepthTex_ = nullptr;
+    cachedDepthW_ = cachedDepthH_ = 0;
+    pass_.releaseResources();
 }
 
 bool TaaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
@@ -912,7 +1159,7 @@ const wchar_t* BasicTaaUpscalerBackend::unavailableReason() const {
 
 bool BasicTaaUpscalerBackend::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
     device_ = device;
-    return pass_.initialize(device, context);
+    return pass_.initialize(device, context, /*basicOnly=*/true);
 }
 
 void BasicTaaUpscalerBackend::shutdown() {
@@ -924,6 +1171,16 @@ void BasicTaaUpscalerBackend::shutdown() {
     cachedMotionW_ = cachedMotionH_ = 0;
     device_ = nullptr;
     pass_.shutdown();
+}
+
+void BasicTaaUpscalerBackend::releaseResources() {
+    cachedColorSrv_.Reset();
+    cachedColorTex_ = nullptr;
+    cachedColorW_ = cachedColorH_ = 0;
+    cachedMotionSrv_.Reset();
+    cachedMotionTex_ = nullptr;
+    cachedMotionW_ = cachedMotionH_ = 0;
+    pass_.releaseResources();
 }
 
 bool BasicTaaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
@@ -999,6 +1256,130 @@ unsigned BasicTaaUpscalerBackend::recommendedJitterPhaseCount(unsigned configure
 }
 
 // -------------------------------------------------------------------------
+// DittoSrUpscalerBackend (Native D3D11 SM 5.0)
+// -------------------------------------------------------------------------
+
+bool DittoSrUpscalerBackend::isAvailable() const {
+    return pass_.isInitialized();
+}
+
+const wchar_t* DittoSrUpscalerBackend::unavailableReason() const {
+    if (pass_.isInitialized()) return L"";
+    const wchar_t* err = pass_.lastError();
+    return (err && err[0] != L'\0') ? err : L"DittoSR D3D11 compute shaders not initialized";
+}
+
+bool DittoSrUpscalerBackend::isModeSupported(UpscaleMode mode) const {
+    switch (mode) {
+    case UpscaleMode::Native:
+    case UpscaleMode::NativeAA:
+    case UpscaleMode::Quality:
+    case UpscaleMode::Balanced:
+    case UpscaleMode::Performance:
+    case UpscaleMode::UltraPerformance:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool DittoSrUpscalerBackend::initialize(ID3D11Device* device, ID3D11DeviceContext* /*context*/) {
+    device_ = device;
+    return pass_.initialize(device);
+}
+
+void DittoSrUpscalerBackend::shutdown() {
+    pass_.shutdown();
+    device_ = nullptr;
+}
+
+void DittoSrUpscalerBackend::releaseResources() {
+    pass_.releaseResources();
+}
+
+bool DittoSrUpscalerBackend::evaluate(ID3D11DeviceContext* context,
+    const TemporalFrameInputs& inputs,
+    ID3D11RenderTargetView* /*destinationRtv*/,
+    ID3D11Texture2D* destinationTexture) {
+    if (!isAvailable() || !context) return false;
+    return pass_.evaluate(context, inputs, destinationTexture, callerRestoresState_);
+}
+
+void DittoSrUpscalerBackend::resetHistory() {
+    pass_.resetHistory();
+}
+
+unsigned DittoSrUpscalerBackend::recommendedJitterPhaseCount(unsigned configuredBasePhases,
+    uint32_t renderWidth, uint32_t renderHeight,
+    uint32_t outputWidth, uint32_t outputHeight) const {
+    return computeEffectiveJitterPhaseCount(
+        configuredBasePhases, renderWidth, renderHeight, outputWidth, outputHeight, 8u);
+}
+
+// -------------------------------------------------------------------------
+// IntelUpscalerBackend (Intel XeSS via D3D11/D3D12 bridge)
+// -------------------------------------------------------------------------
+
+bool IntelUpscalerBackend::isAvailable() const {
+    return engine_.isReady();
+}
+
+const wchar_t* IntelUpscalerBackend::unavailableReason() const {
+    if (engine_.isReady()) return L"";
+    const wchar_t* err = engine_.lastError();
+    if (err && err[0] != L'\0') return err;
+    if (!IntelXessEngine::filesPresent()) {
+        return L"libxess.dll not found beside dxgi.dll";
+    }
+    return L"Intel XeSS not initialized";
+}
+
+bool IntelUpscalerBackend::isModeSupported(UpscaleMode mode) const {
+    switch (mode) {
+    case UpscaleMode::Native:
+    case UpscaleMode::NativeAA:
+    case UpscaleMode::Quality:
+    case UpscaleMode::Balanced:
+    case UpscaleMode::Performance:
+    case UpscaleMode::UltraPerformance:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IntelUpscalerBackend::initialize(ID3D11Device* device, ID3D11DeviceContext* /*context*/) {
+    device_ = device;
+    if (!IntelXessEngine::filesPresent()) return false;
+    return engine_.initialize(device);
+}
+
+void IntelUpscalerBackend::shutdown() {
+    engine_.shutdown();
+    device_ = nullptr;
+}
+
+bool IntelUpscalerBackend::evaluate(ID3D11DeviceContext* context,
+    const TemporalFrameInputs& inputs,
+    ID3D11RenderTargetView* /*destinationRtv*/,
+    ID3D11Texture2D* destinationTexture) {
+    if (!isAvailable() || !context) return false;
+    ID3D11Texture2D* dest = destinationTexture ? destinationTexture : inputs.color;
+    return engine_.evaluate(context, inputs, dest);
+}
+
+void IntelUpscalerBackend::resetHistory() {
+    engine_.resetHistory();
+}
+
+unsigned IntelUpscalerBackend::recommendedJitterPhaseCount(unsigned configuredBasePhases,
+    uint32_t renderWidth, uint32_t renderHeight,
+    uint32_t outputWidth, uint32_t outputHeight) const {
+    return computeEffectiveJitterPhaseCount(
+        configuredBasePhases, renderWidth, renderHeight, outputWidth, outputHeight, 8u);
+}
+
+// -------------------------------------------------------------------------
 // UpscalerManager
 // -------------------------------------------------------------------------
 
@@ -1022,6 +1403,8 @@ bool UpscalerManager::initialize(ID3D11Device* device, ID3D11DeviceContext* cont
     amdBackend_.initialize(device, context);
     taaBackend_.initialize(device, context);
     basicTaaBackend_.initialize(device, context);
+    dittoSrBackend_.initialize(device, context);
+    intelBackend_.initialize(device, context);
     sharpenPass_.initialize(device, context);
 
     if (device) {
@@ -1045,6 +1428,8 @@ void UpscalerManager::shutdown() {
     amdBackend_.shutdown();
     taaBackend_.shutdown();
     basicTaaBackend_.shutdown();
+    dittoSrBackend_.shutdown();
+    intelBackend_.shutdown();
     sharpenPass_.shutdown();
 
     for (auto& slot : timingRing_) {
@@ -1077,6 +1462,10 @@ IUpscalerBackend* UpscalerManager::getBackendInstance(UpscalerBackend backend) {
         return &taaBackend_;
     case UpscalerBackend::BasicTaa:
         return &basicTaaBackend_;
+    case UpscalerBackend::DittoSr:
+        return &dittoSrBackend_;
+    case UpscalerBackend::IntelXess:
+        return &intelBackend_;
     default:
         return &nullBackend_;
     }
@@ -1094,6 +1483,10 @@ const IUpscalerBackend* UpscalerManager::getBackendInstance(UpscalerBackend back
         return &taaBackend_;
     case UpscalerBackend::BasicTaa:
         return &basicTaaBackend_;
+    case UpscalerBackend::DittoSr:
+        return &dittoSrBackend_;
+    case UpscalerBackend::IntelXess:
+        return &intelBackend_;
     default:
         return &nullBackend_;
     }
@@ -1111,9 +1504,39 @@ bool UpscalerManager::isBackendAvailable(UpscalerBackend backend) const {
         return taaBackend_.isAvailable();
     case UpscalerBackend::BasicTaa:
         return basicTaaBackend_.isAvailable();
+    case UpscalerBackend::DittoSr:
+        return dittoSrBackend_.isAvailable();
+    case UpscalerBackend::IntelXess:
+        return intelBackend_.isAvailable();
     default:
         return false;
     }
+}
+
+void UpscalerManager::setFsr4Selected(bool selected) {
+    if (selected == amdBackend_.isFsr4Selected()) return;
+    amdBackend_.setFsr4Selected(selected);
+    pendingReset_ = true;
+}
+
+bool UpscalerManager::isFsr4Available() const {
+    return amdBackend_.isAvailable() &&
+           Fsr4Engine::filesPresent() &&
+           !amdBackend_.isFsr4VendorBlocked() &&
+           (amdBackend_.isFsr4Capable() || !amdBackend_.isFsr4ProbeAttempted());
+}
+
+const wchar_t* UpscalerManager::getFsr4UnavailableReason() const {
+    if (!amdBackend_.isAvailable()) return amdBackend_.unavailableReason();
+    if (amdBackend_.isFsr4VendorBlocked()) return amdBackend_.fsr4LastError();
+    if (!Fsr4Engine::filesPresent()) {
+        return L"amd_fidelityfx_loader_dx12.dll / amd_fidelityfx_upscaler_dx12.dll not found beside dxgi.dll (or FSR 4 not compiled in)";
+    }
+    if ((amdBackend_.isFsr4ProbeAttempted() && !amdBackend_.isFsr4Capable()) ||
+        (amdBackend_.isFsr4Selected() && !amdBackend_.isFsr4Running())) {
+        return amdBackend_.fsr4LastError();
+    }
+    return L"";
 }
 
 const wchar_t* UpscalerManager::getBackendUnavailableReason(UpscalerBackend backend) const {
@@ -1128,6 +1551,10 @@ const wchar_t* UpscalerManager::getBackendUnavailableReason(UpscalerBackend back
         return taaBackend_.unavailableReason();
     case UpscalerBackend::BasicTaa:
         return basicTaaBackend_.unavailableReason();
+    case UpscalerBackend::DittoSr:
+        return dittoSrBackend_.unavailableReason();
+    case UpscalerBackend::IntelXess:
+        return intelBackend_.unavailableReason();
     default:
         return L"Unknown backend";
     }
@@ -1137,7 +1564,8 @@ bool UpscalerManager::setBackend(UpscalerBackend backend) {
     if (backend == currentBackendType_) return true;
 
     auto* instance = getBackendInstance(backend);
-    if (!instance->isAvailable()) {
+    if (!instance->isAvailable() ||
+        (backend == UpscalerBackend::IntelXess && !intelBackend_.ensureBridgeReady())) {
         wchar_t message[256];
         swprintf_s(message, L"EDPE: cannot select upscaler backend %ls: %ls",
             getUpscalerBackendName(backend), instance->unavailableReason());
@@ -1145,6 +1573,9 @@ bool UpscalerManager::setBackend(UpscalerBackend backend) {
         return false;
     }
 
+    if (auto* outgoing = getBackendInstance(currentBackendType_)) {
+        outgoing->releaseResources();
+    }
     currentBackendType_ = backend;
     pendingReset_ = true;
     evalCount_ = 0;
@@ -1269,8 +1700,11 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
     bool evalSuccess = false;
     {
         EvaluatingUpscalerGuard evalGuard;
+        dittoSrBackend_.setCallerRestoresState(callerRestoresState);
         evalSuccess = backend->evaluate(context, inputs, destinationRtv, destinationTexture);
-        if (evalSuccess && inputs.sharpness > 0.0f && currentBackendType_ != UpscalerBackend::Taa) {
+        if (evalSuccess && inputs.sharpness > 0.0f &&
+            currentBackendType_ != UpscalerBackend::Taa &&
+            currentBackendType_ != UpscalerBackend::DittoSr) {
             ID3D11Texture2D* sharpenTarget = destinationTexture ? destinationTexture : inputs.color;
             if (sharpenTarget &&
                 !sharpenPass_.apply(context, sharpenTarget, inputs.sharpness, inputs.colorIsHdr, callerRestoresState)) {
@@ -1386,8 +1820,11 @@ bool UpscalerManager::evaluateBackend(UpscalerBackend backendType,
     bool evalSuccess = false;
     {
         EvaluatingUpscalerGuard evalGuard;
+        dittoSrBackend_.setCallerRestoresState(false);
         evalSuccess = backend->evaluate(context, inputs, destinationRtv, destinationTexture);
-        if (evalSuccess && inputs.sharpness > 0.0f && backendType != UpscalerBackend::Taa) {
+        if (evalSuccess && inputs.sharpness > 0.0f &&
+            backendType != UpscalerBackend::Taa &&
+            backendType != UpscalerBackend::DittoSr) {
             ID3D11Texture2D* sharpenTarget = destinationTexture ? destinationTexture : inputs.color;
             if (!sharpenPass_.apply(context, sharpenTarget, inputs.sharpness, inputs.colorIsHdr)) {
                 static bool s_sharpenFailLogged = false;
@@ -1430,6 +1867,10 @@ bool UpscalerManager::isBackendModeSupported(UpscalerBackend backendType) const 
         return taaBackend_.isModeSupported(currentMode_);
     case UpscalerBackend::BasicTaa:
         return basicTaaBackend_.isModeSupported(currentMode_);
+    case UpscalerBackend::DittoSr:
+        return dittoSrBackend_.isModeSupported(currentMode_);
+    case UpscalerBackend::IntelXess:
+        return intelBackend_.isModeSupported(currentMode_);
     default:
         return false;
     }
@@ -1455,6 +1896,28 @@ void UpscalerManager::setFsrVelocityFactor(float factor) {
 
 float UpscalerManager::getFsrVelocityFactor() const {
     return amdBackend_.getVelocityFactor();
+}
+
+bool UpscalerManager::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+    uint32_t renderWidth,
+    uint32_t renderHeight,
+    MotionPassExternalOutputs* out) {
+    if (!ctx4 || !out || !isReconstructionActive()) return false;
+    auto* backend = getBackendInstance(currentBackendType_);
+    return backend ? backend->acquireSharedMotionDepthSlot(ctx4, renderWidth, renderHeight, out) : false;
+}
+
+bool UpscalerManager::getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const {
+    if (!out || !isReconstructionActive()) return false;
+    const auto* backend = getBackendInstance(currentBackendType_);
+    return backend ? backend->getLatestBridgeFrameOutputs(out) : false;
+}
+
+void UpscalerManager::recordBridgeSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) {
+    if (!isReconstructionActive()) return;
+    if (auto* backend = getBackendInstance(currentBackendType_)) {
+        backend->recordBridgeSlotExternalFence(slot, fence, value);
+    }
 }
 
 } // namespace edpe

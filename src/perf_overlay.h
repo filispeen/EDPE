@@ -126,6 +126,7 @@ public:
                        const PerfOverlayOverride* override = nullptr,
                        ImTextureID blurTex = 0,
                        const ui_theme::FontSet* fonts = nullptr);
+    bool lastOverlayRect(float outMinMax[4]) const;
     void initNvml();
     void shutdown();
     void updateCachedStats();
@@ -225,6 +226,9 @@ private:
     uint64_t prevCpuUser_ = 0;
     bool hasPrevCpuTimes_ = false;
     int reanchorFrames_ = 0;
+    float lastWinMin_[2]{};
+    float lastWinMax_[2]{};
+    bool hasLastWinRect_ = false;
 };
 
 } // namespace edpe

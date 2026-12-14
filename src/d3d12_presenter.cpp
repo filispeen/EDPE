@@ -80,7 +80,8 @@ D3D12ProxyPresenter::~D3D12ProxyPresenter() {
 bool D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc() {
     // Windows renderdoc.dll cannot track mid-frame cross-API OpenSharedHandle updates;
     // Linux/Proton Vulkan capture (librenderdoc.so) attaches below DXVK/vkd3d-proton.
-    return GetModuleHandleW(L"renderdoc.dll") != nullptr;
+    static const bool s_rdocBlocked = (GetModuleHandleW(L"renderdoc.dll") != nullptr);
+    return s_rdocBlocked;
 }
 
 bool D3D12ProxyPresenter::initialize(ID3D11Device* d3d11Device,
@@ -102,8 +103,11 @@ bool D3D12ProxyPresenter::initialize(ID3D11Device* d3d11Device,
         return false;
     }
 
-    if (!reuseBridge && !bridge_.initialize(d3d11Device)) {
-        return false;
+    if (!reuseBridge) {
+        const std::wstring agilityDir = D3D11D3D12Bridge::stagedAgilitySdkDir();
+        if (!bridge_.initialize(d3d11Device, agilityDir.empty() ? nullptr : agilityDir.c_str())) {
+            return false;
+        }
     }
 
     // Resolve system DXGI directly (System32 on Windows, DXVK/vkd3d-proton under Wine)
@@ -176,6 +180,8 @@ bool D3D12ProxyPresenter::initialize(ID3D11Device* d3d11Device,
     swapChainFlags_ = scDesc.Flags;
 
     slotPresentFence_.fill(0);
+    slotExternalFence_.fill({});
+    lastPresentedSlot_ = 0;
     if (!acquireBackBuffers() || !ensureSharedInput(width_, height_, format_) ||
         !ensureTimestampQueries()) {
         releaseBackBuffers();
@@ -201,6 +207,7 @@ bool D3D12ProxyPresenter::initialize(ID3D11Device* d3d11Device,
 }
 
 void D3D12ProxyPresenter::shutdownInternal(bool keepBridge) {
+    drainExternalSlotFences();
     bridge_.waitGpuIdle();
     bridge_.setOverrideCommandQueue(nullptr);
     releaseBackBuffers();
@@ -208,6 +215,8 @@ void D3D12ProxyPresenter::shutdownInternal(bool keepBridge) {
         s.reset();
     }
     slotPresentFence_.fill(0);
+    slotExternalFence_.fill({});
+    lastPresentedSlot_ = 0;
     if (mappedTimestamps_ && queryReadback_) {
         const D3D12_RANGE emptyRange{0, 0};
         queryReadback_->Unmap(0, &emptyRange);
@@ -228,6 +237,10 @@ void D3D12ProxyPresenter::shutdownInternal(bool keepBridge) {
     bufferCount_ = 0;
     swapChainFlags_ = 0;
     tearingSupported_ = false;
+    prePresentMarkerCb_ = nullptr;
+    postPresentMarkerCb_ = nullptr;
+    submitAbortedMarkerCb_ = nullptr;
+    presentMarkerUserCtx_ = nullptr;
     lastPresentDoneFence_ = 0;
     lastLoggedSyncInterval_ = ~0u;
     initialized_ = false;
@@ -308,9 +321,10 @@ bool D3D12ProxyPresenter::ensureTimestampQueries() {
     queryHeap_.Reset();
 
     constexpr uint32_t kSlots = D3D11D3D12Bridge::kAllocatorCount;
+    constexpr uint32_t kTimestampsPerSlot = 3;
     D3D12_QUERY_HEAP_DESC qh{};
     qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-    qh.Count = kSlots * 2;
+    qh.Count = kSlots * kTimestampsPerSlot;
     if (FAILED(dev->CreateQueryHeap(&qh, IID_PPV_ARGS(&queryHeap_)))) {
         return false;
     }
@@ -319,7 +333,7 @@ bool D3D12ProxyPresenter::ensureTimestampQueries() {
     rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
     D3D12_RESOURCE_DESC rbDesc{};
     rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rbDesc.Width = sizeof(uint64_t) * kSlots * 2;
+    rbDesc.Width = sizeof(uint64_t) * kSlots * kTimestampsPerSlot;
     rbDesc.Height = 1;
     rbDesc.DepthOrArraySize = 1;
     rbDesc.MipLevels = 1;
@@ -332,7 +346,7 @@ bool D3D12ProxyPresenter::ensureTimestampQueries() {
         return false;
     }
 
-    const D3D12_RANGE fullReadRange{0, sizeof(uint64_t) * kSlots * 2};
+    const D3D12_RANGE fullReadRange{0, sizeof(uint64_t) * kSlots * kTimestampsPerSlot};
     void* mapped = nullptr;
     if (FAILED(queryReadback_->Map(0, &fullReadRange, &mapped)) || !mapped) {
         queryReadback_.Reset();
@@ -352,6 +366,7 @@ bool D3D12ProxyPresenter::resizeBuffers(uint32_t bufferCount,
     std::unique_lock lock(presentResizeMutex_);
     if (!initialized_ || !swapChain_ || !width || !height) return false;
 
+    drainExternalSlotFences();
     bridge_.waitGpuIdle();
     lastPresentDoneFence_ = 0;
     slotPresentFence_.fill(0);
@@ -411,21 +426,59 @@ bool D3D12ProxyPresenter::waitForLastPresentOnD3D11(ID3D11DeviceContext4* ctx4) 
     return bridge_.waitOnD3D11(ctx4, lastPresentDoneFence_);
 }
 
-void D3D12ProxyPresenter::waitForSharedSlotOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot) const {
+void D3D12ProxyPresenter::recordCurrentSlotExternalFence(ID3D12Fence* fence, uint64_t value) {
+    if (!fence || value == 0 || lastPresentedSlot_ >= D3D11D3D12Bridge::kAllocatorCount) return;
+    slotExternalFence_[lastPresentedSlot_] = {fence, value};
+}
+
+void D3D12ProxyPresenter::waitSlotExternalFenceOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot) {
+    if (slot >= D3D11D3D12Bridge::kAllocatorCount) return;
+    auto& ext = slotExternalFence_[slot];
+    if (!ext.fence || ext.value == 0) return;
+    if (ext.fence->GetCompletedValue() >= ext.value) {
+        ext = {};
+        return;
+    }
+    if (auto* q = bridge_.commandQueue()) {
+        q->Wait(ext.fence.Get(), ext.value);
+        if (ctx4) {
+            const uint64_t syncVal = bridge_.signalD3D12Queue();
+            if (syncVal != 0) {
+                bridge_.waitOnD3D11(ctx4, syncVal);
+            }
+        }
+    }
+    ext = {};
+}
+
+void D3D12ProxyPresenter::drainExternalSlotFences() {
+    auto* q = bridge_.commandQueue();
+    for (auto& ext : slotExternalFence_) {
+        if (ext.fence && ext.value > 0 && q && ext.fence->GetCompletedValue() < ext.value) {
+            q->Wait(ext.fence.Get(), ext.value);
+        }
+        ext = {};
+    }
+}
+
+void D3D12ProxyPresenter::waitForSharedSlotOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot) {
     if (!initialized_ || !ctx4 || slot >= D3D11D3D12Bridge::kAllocatorCount) return;
     const uint64_t fence = slotPresentFence_[slot];
     if (fence != 0) {
         bridge_.waitOnD3D11(ctx4, fence);
     }
+    waitSlotExternalFenceOnD3D11(ctx4, slot);
 }
 
 IDXGISwapChain4* D3D12ProxyPresenter::detachSwapChainForWrap() {
+    drainExternalSlotFences();
     bridge_.waitGpuIdle();
     releaseBackBuffers();
     return swapChain_.Detach();
 }
 
 bool D3D12ProxyPresenter::attachWrappedSwapChain(IDXGISwapChain4* wrappedSwapChain) {
+    drainExternalSlotFences();
     bridge_.waitGpuIdle();
     releaseBackBuffers();
     if (wrappedSwapChain) {
@@ -443,6 +496,7 @@ bool D3D12ProxyPresenter::attachWrappedSwapChain(IDXGISwapChain4* wrappedSwapCha
 bool D3D12ProxyPresenter::recreatePlainSwapChain() {
     std::unique_lock lock(presentResizeMutex_);
     if (!initialized_ || !factory_ || !targetHwnd_ || !bridge_.commandQueue()) return false;
+    drainExternalSlotFences();
     bridge_.waitGpuIdle();
     releaseBackBuffers();
     swapChain_.Reset();
@@ -467,24 +521,39 @@ bool D3D12ProxyPresenter::presentFromD3D11Texture(ID3D11DeviceContext4* ctx4,
                                                   UINT flags,
                                                   HRESULT* outPresentHr,
                                                   double* outGpuCopyMs,
-                                                  bool callerWaitedForSlot) {
+                                                  bool callerWaitedForSlot,
+                                                  double* outGpuPrepareMs) {
     if (outPresentHr) *outPresentHr = E_FAIL;
     if (outGpuCopyMs) *outGpuCopyMs = 0.0;
+    if (outGpuPrepareMs) *outGpuPrepareMs = 0.0;
 
     std::shared_lock lock(presentResizeMutex_);
+    auto abortSubmit = [&]() -> bool {
+        const auto abortCb = submitAbortedMarkerCb_;
+        void* const abortCtx = presentMarkerUserCtx_;
+        lock.unlock();
+        if (abortCb) {
+            abortCb(abortCtx);
+        }
+        return false;
+    };
+
     const uint32_t expectedSlot = bridge_.nextAllocatorSlot();
     if (!initialized_ || !ctx4 || !srcD3D11 || !swapChain_ ||
         !sharedInputs_[expectedSlot].isValid()) {
-        return false;
+        return abortSubmit();
     }
 
     const UINT bbIdx = swapChain_->GetCurrentBackBufferIndex();
-    if (bbIdx >= backBuffers_.size() || !backBuffers_[bbIdx]) return false;
+    if (bbIdx >= backBuffers_.size() || !backBuffers_[bbIdx]) return abortSubmit();
     ID3D12Resource* backBuffer = backBuffers_[bbIdx].Get();
 
     // 1. Wait on GPU for prior D3D12 Present/FG reads on this ring slot before overwriting it.
-    if (!callerWaitedForSlot && slotPresentFence_[expectedSlot] != 0) {
-        bridge_.waitOnD3D11(ctx4, slotPresentFence_[expectedSlot]);
+    if (!callerWaitedForSlot) {
+        if (slotPresentFence_[expectedSlot] != 0) {
+            bridge_.waitOnD3D11(ctx4, slotPresentFence_[expectedSlot]);
+        }
+        waitSlotExternalFenceOnD3D11(ctx4, expectedSlot);
     }
     ctx4->CopyResource(sharedInputs_[expectedSlot].d3d11.Get(), srcD3D11);
 
@@ -492,7 +561,7 @@ bool D3D12ProxyPresenter::presentFromD3D11Texture(ID3D11DeviceContext4* ctx4,
     uint32_t slot = 0;
     bool didCpuWait = false;
     auto* cmdList = bridge_.beginCommandList(slot, &didCpuWait);
-    if (!cmdList) return false;
+    if (!cmdList) return abortSubmit();
     if (didCpuWait) {
         const uint64_t waits = bridge_.cpuWaitCount();
         if (waits <= 4 || (waits % 60) == 0) {
@@ -504,23 +573,31 @@ bool D3D12ProxyPresenter::presentFromD3D11Texture(ID3D11DeviceContext4* ctx4,
     }
 
     const bool recordTiming = telemetryTimingEnabled_.load(std::memory_order_relaxed);
-    if (outGpuCopyMs && slotHasTimestamp_[slot] && mappedTimestamps_ && bridge_.timestampFrequency() > 0) {
-        const uint64_t t0 = mappedTimestamps_[slot * 2];
-        const uint64_t t1 = mappedTimestamps_[slot * 2 + 1];
-        if (t1 >= t0) {
-            *outGpuCopyMs = static_cast<double>(t1 - t0) /
-                            (static_cast<double>(bridge_.timestampFrequency()) / 1000.0);
+    if ((outGpuCopyMs || outGpuPrepareMs) && slotHasTimestamp_[slot] && mappedTimestamps_ && bridge_.timestampFrequency() > 0) {
+        const double freqMs = static_cast<double>(bridge_.timestampFrequency()) / 1000.0;
+        const uint64_t t0 = mappedTimestamps_[slot * 3 + 0];
+        const uint64_t t1 = mappedTimestamps_[slot * 3 + 1];
+        const uint64_t t2 = mappedTimestamps_[slot * 3 + 2];
+        if (outGpuPrepareMs && t1 >= t0) {
+            *outGpuPrepareMs = static_cast<double>(t1 - t0) / freqMs;
+        }
+        if (outGpuCopyMs && t2 >= t1) {
+            *outGpuCopyMs = static_cast<double>(t2 - t1) / freqMs;
         }
     }
 
     {
         ScopedD3D12RenderDocEvent ev(cmdList, L"EDPE: D3D12ProxyPresentBlit");
         if (recordTiming && queryHeap_ && queryReadback_) {
-            cmdList->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
+            cmdList->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 3 + 0);
         }
 
         if (prePresentCb_) {
             prePresentCb_(cmdList, prePresentUserCtx_);
+        }
+
+        if (recordTiming && queryHeap_ && queryReadback_) {
+            cmdList->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 3 + 1);
         }
 
         ID3D12Resource* sharedD3D12 = sharedInputs_[slot].d3d12.Get();
@@ -537,11 +614,11 @@ bool D3D12ProxyPresenter::presentFromD3D11Texture(ID3D11DeviceContext4* ctx4,
             sharedD3D12, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
 
         if (recordTiming && queryHeap_ && queryReadback_) {
-            cmdList->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
+            cmdList->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 3 + 2);
             cmdList->ResolveQueryData(
                 queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
-                slot * 2, 2,
-                queryReadback_.Get(), sizeof(uint64_t) * slot * 2);
+                slot * 3, 3,
+                queryReadback_.Get(), sizeof(uint64_t) * slot * 3);
             slotHasTimestamp_[slot] = true;
         } else {
             slotHasTimestamp_[slot] = false;
@@ -549,7 +626,7 @@ bool D3D12ProxyPresenter::presentFromD3D11Texture(ID3D11DeviceContext4* ctx4,
     }
 
     if (bridge_.submitAfterD3D11Signal(ctx4, slot, true) == 0) {
-        return false;
+        return abortSubmit();
     }
 
     UINT presentFlags = flags;
@@ -571,6 +648,7 @@ bool D3D12ProxyPresenter::presentFromD3D11Texture(ID3D11DeviceContext4* ctx4,
     if (prePresentMarkerCb_) {
         prePresentMarkerCb_(presentMarkerUserCtx_);
     }
+    lastPresentedSlot_ = slot;
     const HRESULT presentHr = swapChain_->Present(syncInterval, presentFlags);
     if (postPresentMarkerCb_) {
         postPresentMarkerCb_(presentMarkerUserCtx_);

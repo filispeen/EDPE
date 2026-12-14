@@ -285,10 +285,35 @@ int main() {
     if (std::wcscmp(edpe::getUpscalerBackendName(edpe::UpscalerBackend::BasicTaa), L"TAA") != 0) return 81;
     if (std::fabs(edpe::Config::getTargetSsaaMultiplier(4, 1) - 1.0f) > 1e-5f) return 81;
 
-    // Manager should know about both Modded TAA and classic TAA
+    edpe::DittoSrUpscalerBackend dittoBackend;
+    if (dittoBackend.backendType() != edpe::UpscalerBackend::DittoSr) return 81;
+    if (std::wcscmp(dittoBackend.name(), L"DittoSR") != 0) return 81;
+    if (!dittoBackend.isModeSupported(edpe::UpscaleMode::NativeAA)) return 81;
+    if (!dittoBackend.isModeSupported(edpe::UpscaleMode::Quality)) return 81;
+    if (!dittoBackend.isModeSupported(edpe::UpscaleMode::UltraPerformance)) return 81;
+    if (dittoBackend.evaluate(nullptr, inputs, nullptr, nullptr)) return 81;
+    if (std::wcscmp(edpe::getUpscalerBackendName(edpe::UpscalerBackend::DittoSr), L"DittoSR") != 0) return 81;
+    if (std::fabs(edpe::Config::getTargetSsaaMultiplier(6, 2) - 0.666667f) > 1e-4f) return 81;
+
+    edpe::IntelXessInputParams intelParams{};
+    const wchar_t* intelReason = nullptr;
+    if (!edpe::translateToIntel(inputs, &intelParams, &intelReason)) return 81;
+    if (!intelParams.depthInverted || !intelParams.motionIsLowRes || intelParams.motionJittered) return 81;
+    edpe::IntelUpscalerBackend intelBackend;
+    if (intelBackend.backendType() != edpe::UpscalerBackend::IntelXess) return 81;
+    if (std::wcscmp(intelBackend.name(), L"Intel XeSS") != 0) return 81;
+    if (!intelBackend.isModeSupported(edpe::UpscaleMode::NativeAA)) return 81;
+    if (!intelBackend.isModeSupported(edpe::UpscaleMode::UltraPerformance)) return 81;
+    if (intelBackend.evaluate(nullptr, inputs, nullptr, nullptr)) return 81;
+    if (std::wcscmp(edpe::getUpscalerBackendName(edpe::UpscalerBackend::IntelXess), L"Intel XeSS") != 0) return 81;
+    if (std::fabs(edpe::Config::getTargetSsaaMultiplier(7, 2) - 0.666667f) > 1e-4f) return 81;
+
+    // Manager should know about Modded TAA, classic TAA, DittoSR, and Intel XeSS
     const wchar_t* taaReason = manager.getBackendUnavailableReason(edpe::UpscalerBackend::Taa);
     const wchar_t* basicTaaReason = manager.getBackendUnavailableReason(edpe::UpscalerBackend::BasicTaa);
-    if (!taaReason || !basicTaaReason) return 79;
+    const wchar_t* dittoReason = manager.getBackendUnavailableReason(edpe::UpscalerBackend::DittoSr);
+    const wchar_t* xessReason = manager.getBackendUnavailableReason(edpe::UpscalerBackend::IntelXess);
+    if (!taaReason || !basicTaaReason || !dittoReason || !xessReason) return 79;
 
     // -------------------------------------------------------------------------
     // Test 10: TemporalFrameInputs fail-open validation

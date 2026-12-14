@@ -59,6 +59,56 @@ int runUnitTests() {
         return fail("isCrossApiPresentBlockedByRenderDoc mismatch");
     }
 
+    // 4. submitAborted marker hook fires on early presentFromD3D11Texture failure (no GPU required).
+    {
+        edpe::D3D12ProxyPresenter presenter;
+        int abortCount = 0;
+        presenter.setPresentMarkerHooks(
+            nullptr,
+            nullptr,
+            &abortCount,
+            [](void* ctx) {
+                if (ctx) ++(*static_cast<int*>(ctx));
+            });
+
+        HRESULT hr = S_OK;
+        if (presenter.presentFromD3D11Texture(nullptr, nullptr, 0, 0, &hr)) {
+            return fail("presentFromD3D11Texture(nullptr, nullptr) must fail");
+        }
+        if (abortCount != 1) {
+            return fail("submitAborted hook must fire once on early present failure");
+        }
+
+        presenter.setPresentMarkerHooks(nullptr, nullptr, nullptr);
+        if (presenter.presentFromD3D11Texture(nullptr, nullptr, 0, 0, &hr)) {
+            return fail("presentFromD3D11Texture(nullptr, nullptr) must fail after clearing hooks");
+        }
+        if (abortCount != 1) {
+            return fail("submitAborted hook must not fire after clearing hooks");
+        }
+    }
+
+    {
+        edpe::D3D12ProxyPresenter presenter;
+        int abortCount = 0;
+        presenter.setPresentMarkerHooks(
+            nullptr,
+            nullptr,
+            &abortCount,
+            [](void* ctx) {
+                if (ctx) ++(*static_cast<int*>(ctx));
+            });
+        presenter.shutdown();
+
+        HRESULT hr = S_OK;
+        if (presenter.presentFromD3D11Texture(nullptr, nullptr, 0, 0, &hr)) {
+            return fail("presentFromD3D11Texture(nullptr, nullptr) must fail after shutdown");
+        }
+        if (abortCount != 0) {
+            return fail("submitAborted hook must not fire after shutdown");
+        }
+    }
+
     return 0;
 }
 

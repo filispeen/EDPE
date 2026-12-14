@@ -6,6 +6,7 @@
 #include "renderdoc_support.h"
 #include "system_dll.h"
 #include "input_hook.h"
+#include "station_opt.h"
 
 #include <dxgi1_3.h>
 #include <intrin.h>
@@ -67,6 +68,7 @@ void syncConfigOnce() {
         LoadSystemDll(L"d3d11.dll");
         if (edpe::isRunningInEliteProcess()) {
             edpe::installInputHooks();
+            edpe::station_opt::initialize(cfg.optimizedStationsEnabled, cfg.optimizedStationSunShadowsEnabled);
         }
         edpe::installD3D11Hooks();
         if (cfg.syncEliteGraphicsConfig()) {

@@ -192,6 +192,8 @@ int main() {
         saved.renderDocAnnotations = false;
         saved.wrapDirectInputMouse = false;
         saved.wrapDirectInputKeyboard = true;
+        if (saved.frameGenDilateMvec) return fail(78, "frameGenDilateMvec default must be false");
+        saved.frameGenDilateMvec = true;
         saved.gameFpsLimit = 120.0f;
         saved.uiPreset = 3;
         saved.uiColorTheme = 2;
@@ -251,6 +253,8 @@ int main() {
         if (loaded.renderDocAnnotations != saved.renderDocAnnotations) return fail(35, "renderDocAnnotations mismatch");
         if (loaded.wrapDirectInputMouse != saved.wrapDirectInputMouse) return fail(36, "wrapDirectInputMouse mismatch");
         if (loaded.wrapDirectInputKeyboard != saved.wrapDirectInputKeyboard) return fail(37, "wrapDirectInputKeyboard mismatch");
+        if (loaded.frameGenDilateMvec != saved.frameGenDilateMvec) return fail(79, "frameGenDilateMvec round-trip mismatch");
+        if (saved.serializeIni().find("DilateMvec=1") == std::string::npos) return fail(82, "serializeIni missing DilateMvec=1");
         if (std::fabs(loaded.gameFpsLimit - saved.gameFpsLimit) > 0.1f) return fail(47, "gameFpsLimit mismatch");
         if (loaded.uiPreset != saved.uiPreset) return fail(58, "uiPreset mismatch");
         if (loaded.uiColorTheme != saved.uiColorTheme) return fail(59, "uiColorTheme mismatch");
@@ -294,8 +298,8 @@ int main() {
             return fail(73, "legacy [Overlay] corner/showPerfOverlay failed");
         }
         if (legacyLoaded.uiPreset != 0 || legacyLoaded.uiColorTheme != 1 || !legacyLoaded.uiFrostEnabled ||
-            legacyLoaded.uiMenuLayout != -1 || legacyLoaded.uiHudLayout != -1) {
-            return fail(74, "legacy INI missing [Appearance] must fall back to defaults");
+            legacyLoaded.uiMenuLayout != -1 || legacyLoaded.uiHudLayout != -1 || legacyLoaded.frameGenDilateMvec) {
+            return fail(74, "legacy INI missing [Appearance]/[FrameGeneration] must fall back to defaults");
         }
 
         const std::filesystem::path clampIniPath = dir / L"edpe_config_clamp_test.ini";
@@ -411,6 +415,22 @@ int main() {
         }
 
         std::filesystem::remove_all(gfxDir, ec);
+    }
+
+    // 8b. The AMD FSR 4.1.2 menu entry persists as Backend=5 and Backend=2 stays AMD FSR 3.1.2.
+    {
+        const std::filesystem::path iniPath = std::filesystem::temp_directory_path() / L"edpe_config_fsr4_test.ini";
+        std::error_code ec;
+        std::filesystem::remove(iniPath, ec);
+
+        Config saved{};
+        saved.upscalerBackend = 5;
+        if (!saved.saveTo(iniPath.wstring())) return fail(80, "Config::saveTo(Backend=5) failed");
+
+        Config loaded{};
+        loaded.loadFrom(iniPath.wstring());
+        std::filesystem::remove(iniPath, ec);
+        if (loaded.upscalerBackend != 5) return fail(81, "upscalerBackend=5 (FSR 4.1.2) did not round-trip");
     }
 
     // 9. Ambient Occlusion XML parser tests.

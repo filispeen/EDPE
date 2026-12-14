@@ -7,6 +7,19 @@
 
 namespace edpe {
 
+namespace {
+bool isStationDiagEnabled() {
+    static const bool s_diag = []() {
+        wchar_t buf[16]{};
+        DWORD len = GetEnvironmentVariableW(L"EDPE_STATION_DIAG", buf, 16);
+        if (len == 1 && buf[0] == L'1') return true;
+        len = GetEnvironmentVariableW(L"EDPE_MOTION_DIAG", buf, 16);
+        return len == 1 && buf[0] == L'1';
+    }();
+    return s_diag;
+}
+} // namespace
+
 bool StationMotionTracker::initialize(ID3D11Device* device) {
     if (!device) return false;
     if (device_.Get() == device && buffer_ && srv_) return true;
@@ -17,8 +30,9 @@ bool StationMotionTracker::initialize(ID3D11Device* device) {
 
     D3D11_BUFFER_DESC desc{};
     desc.ByteWidth = sizeof(CelestialRecord);
-    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.Usage = D3D11_USAGE_DYNAMIC;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
     desc.StructureByteStride = sizeof(CelestialRecord);
     if (FAILED(device->CreateBuffer(&desc, nullptr, &buffer_))) {
@@ -53,7 +67,8 @@ void StationMotionTracker::shutdown() {
         lease.ramBuffer.shrink_to_fit();
     }
     activeLeaseCount_.store(0, std::memory_order_release);
-    activePoolRes_ = nullptr;
+    prevPoolRes_ = nullptr;
+    curPoolRes_ = nullptr;
     curSnapshotFrame_ = ~0ull;
     curPoses_.clear();
     prevPoses_.clear();
@@ -63,9 +78,10 @@ void StationMotionTracker::shutdown() {
     device_.Reset();
     active_ = false;
     loggedActive_ = false;
-    consecutiveValidFrames_ = 0;
+    temporalGate_.reset();
     lastInlierCount_ = 0;
     lastRotationDeg_ = 0.0;
+    diagFrameCounter_ = 0;
 }
 
 void StationMotionTracker::resetHistory() {
@@ -73,10 +89,11 @@ void StationMotionTracker::resetHistory() {
     prevPoses_.clear();
     curPoses_.clear();
     scratchPoses_.clear();
-    activePoolRes_ = nullptr;
+    prevPoolRes_ = nullptr;
+    curPoolRes_ = nullptr;
     curSnapshotFrame_ = ~0ull;
     active_ = false;
-    consecutiveValidFrames_ = 0;
+    temporalGate_.reset();
     lastInlierCount_ = 0;
     lastRotationDeg_ = 0.0;
 }
@@ -148,24 +165,36 @@ bool StationMotionTracker::flushBeforeUnmap(ID3D11Resource* resource,
     return false;
 }
 
-void StationMotionTracker::extractAfterUnmap(uint64_t leaseToken, uint64_t frame) {
+void StationMotionTracker::extractAfterUnmap(
+    uint64_t leaseToken, uint64_t frame, bool extractStationPoses,
+    void (*onRawSnapshot)(void* user, ID3D11Resource* res, const uint8_t* data, size_t bytes),
+    void* user) {
     if (leaseToken == 0) return;
 
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& lease : leases_) {
         if (lease.active && lease.token == leaseToken) {
-            scratchPoses_.clear();
-            extractRigidInstancePoses(lease.ramBuffer.data(), lease.byteWidth, scratchPoses_);
+            if (onRawSnapshot && lease.byteWidth > 0 && lease.ramBuffer.size() >= lease.byteWidth) {
+                onRawSnapshot(user, lease.resource, lease.ramBuffer.data(), lease.byteWidth);
+            }
+            if (extractStationPoses) {
+                scratchPoses_.clear();
+                extractRigidInstancePoses(lease.ramBuffer.data(), lease.byteWidth, scratchPoses_);
 
-            // Track the largest active 336-byte pool written this frame; if the pool
-            // pointer switches, reset previous history so two pools never cross-match.
-            if (curSnapshotFrame_ != frame || scratchPoses_.size() >= curPoses_.size()) {
-                if (activePoolRes_ != nullptr && activePoolRes_ != lease.resource) {
-                    prevPoses_.clear();
+                // Track the largest active 336-byte pool written this frame without
+                // wiping prevPoses_ on earlier smaller secondary pools; cross-pool
+                // matching is prevented at solve time via (curPoolRes_ == prevPoolRes_).
+                const bool isNewFrame = (curSnapshotFrame_ != frame);
+                const bool isLarger = scratchPoses_.size() > curPoses_.size();
+                const bool prefersPrevPool =
+                    (scratchPoses_.size() == curPoses_.size() &&
+                     prevPoolRes_ != nullptr &&
+                     lease.resource == prevPoolRes_);
+                if (isNewFrame || isLarger || prefersPrevPool) {
+                    curPoolRes_ = lease.resource;
+                    curSnapshotFrame_ = frame;
+                    curPoses_.swap(scratchPoses_);
                 }
-                activePoolRes_ = lease.resource;
-                curSnapshotFrame_ = frame;
-                curPoses_.swap(scratchPoses_);
             }
 
             lease.resource = nullptr;
@@ -187,70 +216,106 @@ bool StationMotionTracker::solveAndUpload(ID3D11DeviceContext* context,
                                           uint32_t height,
                                           bool reset) {
     std::lock_guard<std::mutex> lock(mutex_);
+    const bool wasActive = active_;
     active_ = false;
     lastInlierCount_ = 0;
     lastRotationDeg_ = 0.0;
 
+    auto maybeLogDiag = [&](const StationMotionSolution& s) {
+        if (!isStationDiagEnabled()) return;
+        const bool stateChanged = (active_ != wasActive);
+        const uint64_t frameIdx = diagFrameCounter_++;
+        if (stateChanged || (frameIdx % 60ull) == 0ull) {
+            wchar_t msg[320]{};
+            swprintf_s(msg,
+                L"EDPE: StationMotion diag (active=%u inliers=%u rotDeg=%.4f rmsM=%.4f kabsch=%u maxPxDelta=%.3f span=%.0f meanD=%.0f maxD=%.0f vRot=%.3f vTr=%.2f)",
+                active_ ? 1u : 0u,
+                s.inlierCount,
+                s.rotationDeg,
+                s.rmsErrorM,
+                s.usedKabsch ? 1u : 0u,
+                s.maxPxDelta,
+                s.spatialSpanM,
+                s.meanDistM,
+                s.maxDistM,
+                s.viewRotDeg,
+                s.viewTransM);
+            EdpeLog(msg);
+        }
+    };
+
+    StationMotionSolution sol{};
     if (reset) {
-        consecutiveValidFrames_ = 0;
+        temporalGate_.reset();
         prevPoses_ = std::move(curPoses_);
+        prevPoolRes_ = curPoolRes_;
         curPoses_.clear();
+        curPoolRes_ = nullptr;
+        maybeLogDiag(sol);
         return false;
     }
 
     if (curPoses_.empty()) {
-        consecutiveValidFrames_ = 0;
+        temporalGate_.update(sol, false);
+        maybeLogDiag(sol);
         return false;
     }
 
-    StationMotionSolution sol{};
-    if (!prevPoses_.empty()) {
+    if (!prevPoses_.empty() && prevPoolRes_ != nullptr && curPoolRes_ == prevPoolRes_) {
         sol = solveRotatingStation(prevPoses_, curPoses_, camNow, camPrev, width, height, &solverScratch_);
     }
 
     prevPoses_ = std::move(curPoses_);
+    prevPoolRes_ = curPoolRes_;
     curPoses_.clear();
+    curPoolRes_ = nullptr;
 
-    if (!sol.valid || !context || !device) {
-        consecutiveValidFrames_ = 0;
-        return false;
-    }
-    if (++consecutiveValidFrames_ < kMinStationConsecutiveFrames) {
+    if (!temporalGate_.update(sol, context != nullptr && device != nullptr)) {
+        maybeLogDiag(sol);
         return false;
     }
     if (!initialize(device) || !buffer_ || !srv_) {
+        maybeLogDiag(sol);
         return false;
     }
 
-    context->UpdateSubresource(buffer_.Get(), 0, nullptr, &sol.record, 0, 0);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(context->Map(buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
+        std::memcpy(mapped.pData, &sol.record, sizeof(sol.record));
+        context->Unmap(buffer_.Get(), 0);
+    }
     active_ = true;
     lastInlierCount_ = sol.inlierCount;
     lastRotationDeg_ = sol.rotationDeg;
 
     if (!loggedActive_) {
         loggedActive_ = true;
-        wchar_t msg[192]{};
-        swprintf_s(msg, L"EDPE: StationMotion active (inliers=%u rotDeg=%.4f rmsM=%.4f)",
-            sol.inlierCount, sol.rotationDeg, sol.rmsErrorM);
+        wchar_t msg[224]{};
+        swprintf_s(msg, L"EDPE: StationMotion active (inliers=%u rotDeg=%.4f rmsM=%.4f kabsch=%u)",
+            sol.inlierCount, sol.rotationDeg, sol.rmsErrorM, sol.usedKabsch ? 1u : 0u);
         EdpeLog(msg);
     }
+    maybeLogDiag(sol);
     return true;
 }
 
 void StationMotionTracker::commitFrameWithoutSolve(bool reset) {
     std::lock_guard<std::mutex> lock(mutex_);
     active_ = false;
-    consecutiveValidFrames_ = 0;
+    temporalGate_.reset();
     lastInlierCount_ = 0;
     lastRotationDeg_ = 0.0;
     if (reset) {
         prevPoses_.clear();
         curPoses_.clear();
-        activePoolRes_ = nullptr;
+        prevPoolRes_ = nullptr;
+        curPoolRes_ = nullptr;
         curSnapshotFrame_ = ~0ull;
     } else if (!curPoses_.empty()) {
         prevPoses_ = std::move(curPoses_);
+        prevPoolRes_ = curPoolRes_;
         curPoses_.clear();
+        curPoolRes_ = nullptr;
     }
 }
 

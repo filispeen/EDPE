@@ -9,6 +9,7 @@
 #include "ngx_context.h"
 #include "capture_format.h"
 #include "config.h"
+#include "station_opt.h"
 #include "perf_overlay.h"
 #include "input_hook.h"
 #include "jitter_logger.h"
@@ -42,6 +43,27 @@
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
 namespace {
+struct UiBlurCallbackState {
+    edpe::UiBlurPass* pass = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11Texture2D* backbuffer = nullptr;
+    ID3D11RenderTargetView* backbufferRtv = nullptr;
+    float radius = 0.0f;
+    D3D11_RECT rect{};
+    bool hasRect = false;
+};
+
+void runUiBlurCallback(const ImDrawList* /*parentList*/, const ImDrawCmd* cmd) {
+    const auto* st = cmd ? static_cast<const UiBlurCallbackState*>(cmd->UserCallbackData) : nullptr;
+    if (!st || !st->pass || !st->ctx || !st->backbuffer) return;
+    EvaluatingUpscalerGuard blurOwnDrawGuard;
+    st->pass->executeBlur(st->ctx, st->backbuffer, st->radius,
+                          st->hasRect ? &st->rect : nullptr, /*preserveState=*/false);
+    if (st->backbufferRtv) {
+        st->ctx->OMSetRenderTargets(1, &st->backbufferRtv, nullptr);
+    }
+}
+
 struct InputMessage {
     HWND window;
     UINT message;
@@ -535,7 +557,9 @@ void queueComparisonItemInternal(ID3D11DeviceContext* context, const wchar_t* na
                 if (backendId > 0) {
                     const auto backend = (backendId == 1) ? edpe::UpscalerBackend::NvidiaDlss :
                                          (backendId == 2) ? edpe::UpscalerBackend::AmdFsr :
-                                         (backendId == 4) ? edpe::UpscalerBackend::BasicTaa : edpe::UpscalerBackend::Taa;
+                                         (backendId == 4) ? edpe::UpscalerBackend::BasicTaa :
+                                         (backendId == 6) ? edpe::UpscalerBackend::DittoSr :
+                                         (backendId == 7) ? edpe::UpscalerBackend::IntelXess : edpe::UpscalerBackend::Taa;
                     upscalerMs = edpe::UpscalerManager::instance().getBackendGpuTimeMs(backend);
                 }
                 ui.overlay_items.push_back({copy, rtv, name ? name : L"", now, backendId, upscalerMs});
@@ -1552,8 +1576,10 @@ bool initializeUi(IDXGISwapChain* swap_chain) {
             edpe::UpscalerManager::instance().setBackend(edpe::UpscalerBackend::NvidiaDlss);
             const int m = (cfg.upscaleMode >= 1 && cfg.upscaleMode <= 5) ? cfg.upscaleMode : 1;
             edpe::UpscalerManager::instance().setMode(static_cast<edpe::UpscaleMode>(m));
-        } else if (cfg.upscalerBackend == 2 &&
+        } else if ((cfg.upscalerBackend == 2 || cfg.upscalerBackend == 5) &&
             edpe::UpscalerManager::instance().isBackendAvailable(edpe::UpscalerBackend::AmdFsr)) {
+            // Backend=5 is "AMD FSR 4.1.2"; Backend=2 is "AMD FSR 3.1.2".
+            edpe::UpscalerManager::instance().setFsr4Selected(cfg.upscalerBackend == 5);
             edpe::UpscalerManager::instance().setBackend(edpe::UpscalerBackend::AmdFsr);
             const int m = (cfg.upscaleMode >= 1 && cfg.upscaleMode <= 5) ? cfg.upscaleMode : 1;
             edpe::UpscalerManager::instance().setMode(static_cast<edpe::UpscaleMode>(m));
@@ -1565,7 +1591,18 @@ bool initializeUi(IDXGISwapChain* swap_chain) {
             edpe::UpscalerManager::instance().isBackendAvailable(edpe::UpscalerBackend::BasicTaa)) {
             edpe::UpscalerManager::instance().setBackend(edpe::UpscalerBackend::BasicTaa);
             edpe::UpscalerManager::instance().setMode(edpe::UpscaleMode::NativeAA);
+        } else if (cfg.upscalerBackend == 6 &&
+            edpe::UpscalerManager::instance().isBackendAvailable(edpe::UpscalerBackend::DittoSr)) {
+            edpe::UpscalerManager::instance().setBackend(edpe::UpscalerBackend::DittoSr);
+            const int m = (cfg.upscaleMode >= 1 && cfg.upscaleMode <= 5) ? cfg.upscaleMode : 1;
+            edpe::UpscalerManager::instance().setMode(static_cast<edpe::UpscaleMode>(m));
+        } else if (cfg.upscalerBackend == 7 &&
+            edpe::UpscalerManager::instance().isBackendAvailable(edpe::UpscalerBackend::IntelXess)) {
+            edpe::UpscalerManager::instance().setBackend(edpe::UpscalerBackend::IntelXess);
+            const int m = (cfg.upscaleMode >= 1 && cfg.upscaleMode <= 5) ? cfg.upscaleMode : 1;
+            edpe::UpscalerManager::instance().setMode(static_cast<edpe::UpscaleMode>(m));
         }
+        ContextCensusApplyDittoSrSettings();
         ContextCensusRefreshMipLodBias();
         edpe::FgRuntime::instance().startCapabilitiesProbeAsync(ui.device);
         if (ui.font_proggy_forever && ui.font_proggy_forever->OwnerAtlas &&
@@ -1700,6 +1737,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool show_debug_view = false;
 
     if (!show_menu && !show_perf && !show_debug_view) {
+        ui.blur_pass.releaseTargets();
         std::lock_guard lock(input_mutex);
         pending_input.clear();
         return;
@@ -1739,21 +1777,40 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
     const auto app = edpe::ui_theme::resolveAppearance(cfg);
     ImTextureID blurTex = 0;
+    float blurRadius = 0.0f;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> blurBackbuffer;
+    D3D11_RECT blurDirtyRect{};
+    bool hasBlurDirtyRect = false;
+    auto unionBlurRect = [&](float minX, float minY, float maxX, float maxY) {
+        const LONG l = static_cast<LONG>(std::floor(minX));
+        const LONG t = static_cast<LONG>(std::floor(minY));
+        const LONG r = static_cast<LONG>(std::ceil(maxX));
+        const LONG b = static_cast<LONG>(std::ceil(maxY));
+        if (l >= r || t >= b) return;
+        if (!hasBlurDirtyRect) {
+            blurDirtyRect = {l, t, r, b};
+            hasBlurDirtyRect = true;
+        } else {
+            blurDirtyRect.left = (std::min)(blurDirtyRect.left, l);
+            blurDirtyRect.top = (std::min)(blurDirtyRect.top, t);
+            blurDirtyRect.right = (std::max)(blurDirtyRect.right, r);
+            blurDirtyRect.bottom = (std::max)(blurDirtyRect.bottom, b);
+        }
+    };
     const bool wantMenuBlur = draw_menu && app.menu.frostEnabled && app.menu.frostRadius > 0;
     const bool wantHudBlur  = show_perf && !overlay_capture_pending && app.hud.frostEnabled && app.hud.frostRadius > 0;
     if (wantMenuBlur || wantHudBlur) {
-        const float blurRadius = static_cast<float>((std::max)(
+        blurRadius = static_cast<float>((std::max)(
             wantMenuBlur ? app.menu.frostRadius : 0,
             wantHudBlur  ? app.hud.frostRadius  : 0));
-        ID3D11Texture2D* backbuffer = nullptr;
         if (SUCCEEDED(swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D),
-                                            reinterpret_cast<void**>(&backbuffer))) && backbuffer) {
-            EvaluatingUpscalerGuard blurOwnDrawGuard;
-            if (auto* blurredSrv = ui.blur_pass.captureAndBlur(ui.device, ui.context, backbuffer, blurRadius)) {
+                                            reinterpret_cast<void**>(blurBackbuffer.GetAddressOf()))) && blurBackbuffer) {
+            if (auto* blurredSrv = ui.blur_pass.prepare(ui.device, blurBackbuffer.Get(), blurRadius)) {
                 blurTex = reinterpret_cast<ImTextureID>(blurredSrv);
             }
-            backbuffer->Release();
         }
+    } else {
+        ui.blur_pass.releaseTargets();
     }
 
     ImGui_ImplDX11_NewFrame();
@@ -1772,6 +1829,12 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
         edpe::PerfTracker::instance().renderOverlay(
             draw_menu, cfg.perfOverlayCorner, hudScale, nullptr,
             wantHudBlur ? blurTex : 0, &ui.fonts);
+        if (wantHudBlur && blurTex != 0) {
+            float hudRect[4]{};
+            if (edpe::PerfTracker::instance().lastOverlayRect(hudRect)) {
+                unionBlurRect(hudRect[0], hudRect[1], hudRect[2], hudRect[3]);
+            }
+        }
     }
 
     const float uiScale = std::clamp(cfg.uiScale, 0.5f, 2.5f);
@@ -2086,18 +2149,22 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             auto& upscaler = edpe::UpscalerManager::instance();
             const bool nvidia_available = upscaler.isBackendAvailable(edpe::UpscalerBackend::NvidiaDlss);
             const bool amd_available = upscaler.isBackendAvailable(edpe::UpscalerBackend::AmdFsr);
+            const bool dittosr_available = upscaler.isBackendAvailable(edpe::UpscalerBackend::DittoSr);
+            const bool intel_available = upscaler.isBackendAvailable(edpe::UpscalerBackend::IntelXess);
             bool backend_active = (upscaler.getBackend() != edpe::UpscalerBackend::None);
             bool nvidia_active = (upscaler.getBackend() == edpe::UpscalerBackend::NvidiaDlss);
             bool amd_active = (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr);
             bool taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::Taa);
             bool basic_taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa);
+            bool dittosr_active = (upscaler.getBackend() == edpe::UpscalerBackend::DittoSr);
+            bool intel_active = (upscaler.getBackend() == edpe::UpscalerBackend::IntelXess);
             const auto& cached_tel = edpe::PerfTracker::instance().getCachedTelemetry();
 
             // =========================================================================
             // TAB 1: UPSCALING & FPS
             // =========================================================================
             if ((isDrawer || ui.active_tab == 0)) {
-                const bool showUpCard = matchesFilter("upscaler dlss dlaa fsr taa sharpening mip native ui cockpit");
+                const bool showUpCard = matchesFilter("upscaler dlss dlaa fsr xess intel dittosr taa sharpening mip native ui cockpit");
                 const bool showFgCard = matchesFilter("frame generation fg dlss-g fsr reflex mfg");
                 const bool showLimCard = matchesFilter("fps limiter cap async timer presets");
                 drawDrawerSection("UPSCALING & FPS", showUpCard || showFgCard || showLimCard);
@@ -2156,18 +2223,25 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         TextDisabledWrapped("Upscaling quality ratios are controlled via in-game Graphics > Supersampling (< 1.0x enables upscaling, 1.0x uses Native AA).");
                         ImGui::Spacing();
 
+                        const bool fsr4_available = upscaler.isFsr4Available();
                         const char* upscaler_items[] = {
                             "Native (Bypass)",
                             nvidia_available ? "NVIDIA DLSS / DLAA" : "NVIDIA DLSS / DLAA (unavailable)",
-                            amd_available ? "AMD FSR (Native AA / SR)" : "AMD FSR (unavailable)",
+                            amd_available ? "AMD FSR 3.1.2 (Native AA / SR)" : "AMD FSR 3.1.2 (unavailable)",
+                            fsr4_available ? "AMD FSR 4.1.2 (Native AA / SR, D3D12 bridge)" : "AMD FSR 4.1.2 (unavailable)",
+                            intel_available ? "Intel XeSS (Native AA / SR, D3D12 bridge)" : "Intel XeSS (unavailable)",
+                            dittosr_available ? "DittoSR (Native AA / SR, D3D11)" : "DittoSR (unavailable)",
                             "TAA",
                             "Modded TAA"
                         };
-                        const bool upscaler_avail[] = { true, nvidia_available, amd_available, true, true };
+                        const bool upscaler_avail[] = { true, nvidia_available, amd_available, fsr4_available, intel_available, dittosr_available, true, true };
                         int current_backend_idx = (upscaler.getBackend() == edpe::UpscalerBackend::NvidiaDlss) ? 1 :
-                                                  (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr) ? 2 :
-                                                  (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa) ? 3 :
-                                                  (upscaler.getBackend() == edpe::UpscalerBackend::Taa) ? 4 : 0;
+                                                  (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr)
+                                                      ? (upscaler.isFsr4Selected() ? 3 : 2) :
+                                                  (upscaler.getBackend() == edpe::UpscalerBackend::IntelXess) ? 4 :
+                                                  (upscaler.getBackend() == edpe::UpscalerBackend::DittoSr) ? 5 :
+                                                  (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa) ? 6 :
+                                                  (upscaler.getBackend() == edpe::UpscalerBackend::Taa) ? 7 : 0;
 
                         bool backendChanged = false;
                         if (ImGui::BeginCombo("Upscaler Backend", upscaler_items[current_backend_idx])) {
@@ -2182,7 +2256,13 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 if (!isAvail) {
                                     const wchar_t* reasonW = (i == 1)
                                         ? upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::NvidiaDlss)
-                                        : upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::AmdFsr);
+                                        : (i == 3)
+                                            ? upscaler.getFsr4UnavailableReason()
+                                            : (i == 4)
+                                                ? upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::IntelXess)
+                                                : (i == 5)
+                                                    ? upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::DittoSr)
+                                                    : upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::AmdFsr);
                                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                                         ImGui::SetTooltip("%ls", reasonW);
                                     }
@@ -2193,27 +2273,67 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             ImGui::EndCombo();
                         }
                         if (backendChanged) {
+                            // When the backend really changes, frame generation goes off first (waiting for its GPU work) and
+                            // starts again on the next frame, the same as turning it off, switching and turning it back on by
+                            // hand. Choosing a backend that is unavailable changes nothing and leaves frame generation running.
+                            auto restartFgForSwitch = [] { edpe::FgRuntime::instance().restartForUpscalerChange(); };
                             if (current_backend_idx == 1 && nvidia_available) {
+                                restartFgForSwitch();
+                                upscaler.setFsr4Selected(false);
                                 upscaler.setBackend(edpe::UpscalerBackend::NvidiaDlss);
                                 upscaler.setMode(edpe::UpscaleMode::NativeAA);
                                 cfg.upscalerBackend = 1;
                                 cfg.save();
                             } else if (current_backend_idx == 2 && amd_available) {
+                                restartFgForSwitch();
+                                const bool was_fsr = (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr);
+                                upscaler.setFsr4Selected(false);
                                 upscaler.setBackend(edpe::UpscalerBackend::AmdFsr);
-                                upscaler.setMode(edpe::UpscaleMode::NativeAA);
+                                if (!was_fsr) upscaler.setMode(edpe::UpscaleMode::NativeAA);
                                 cfg.upscalerBackend = 2;
                                 cfg.save();
-                            } else if (current_backend_idx == 3) {
+                            } else if (current_backend_idx == 3 && fsr4_available) {
+                                restartFgForSwitch();
+                                const bool was_fsr = (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr);
+                                upscaler.setFsr4Selected(true);
+                                // Reselecting FSR 4 while it is selected but not running retries its initialization.
+                                if (was_fsr) upscaler.retryFsr4();
+                                upscaler.setBackend(edpe::UpscalerBackend::AmdFsr);
+                                if (!was_fsr) upscaler.setMode(edpe::UpscaleMode::NativeAA);
+                                cfg.upscalerBackend = 5;
+                                cfg.save();
+                            } else if (current_backend_idx == 4 && intel_available) {
+                                restartFgForSwitch();
+                                if (upscaler.setBackend(edpe::UpscalerBackend::IntelXess)) {
+                                    upscaler.setFsr4Selected(false);
+                                    upscaler.setMode(edpe::UpscaleMode::NativeAA);
+                                    cfg.upscalerBackend = 7;
+                                    cfg.save();
+                                }
+                            } else if (current_backend_idx == 5 && dittosr_available) {
+                                restartFgForSwitch();
+                                upscaler.setFsr4Selected(false);
+                                upscaler.setBackend(edpe::UpscalerBackend::DittoSr);
+                                upscaler.setMode(edpe::UpscaleMode::NativeAA);
+                                cfg.upscalerBackend = 6;
+                                cfg.save();
+                            } else if (current_backend_idx == 6) {
+                                restartFgForSwitch();
+                                upscaler.setFsr4Selected(false);
                                 upscaler.setBackend(edpe::UpscalerBackend::BasicTaa);
                                 upscaler.setMode(edpe::UpscaleMode::NativeAA);
                                 cfg.upscalerBackend = 4;
                                 cfg.save();
-                            } else if (current_backend_idx == 4) {
+                            } else if (current_backend_idx == 7) {
+                                restartFgForSwitch();
+                                upscaler.setFsr4Selected(false);
                                 upscaler.setBackend(edpe::UpscalerBackend::Taa);
                                 upscaler.setMode(edpe::UpscaleMode::NativeAA);
                                 cfg.upscalerBackend = 3;
                                 cfg.save();
                             } else if (current_backend_idx == 0) {
+                                restartFgForSwitch();
+                                upscaler.setFsr4Selected(false);
                                 upscaler.setBackend(edpe::UpscalerBackend::None);
                                 upscaler.setMode(edpe::UpscaleMode::Native);
                                 cfg.upscalerBackend = 0;
@@ -2224,6 +2344,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             amd_active = (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr);
                             taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::Taa);
                             basic_taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa);
+                            dittosr_active = (upscaler.getBackend() == edpe::UpscalerBackend::DittoSr);
+                            intel_active = (upscaler.getBackend() == edpe::UpscalerBackend::IntelXess);
                             ContextCensusRefreshMipLodBias();
                             edpe::PerfTracker::instance().updateCachedStats();
                         }
@@ -2232,8 +2354,25 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::NvidiaDlss));
                         }
                         if (!amd_available) {
-                            ImGui::TextDisabled("AMD FSR reason: %ls",
+                            // Both AMD entries depend on the same backend, so they share one reason line.
+                            ImGui::TextDisabled("AMD FSR 3.1.2 / 4.1.2 reason: %ls",
                                 upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::AmdFsr));
+                        } else {
+                            if (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr) {
+                                ImGui::TextDisabled("Active AMD provider: %s", upscaler.describeAmdProvider().c_str());
+                            }
+                            // One FSR 4.1.2 line: it cannot be selected, or it is selected but not running (its initialization
+                            // failed or failures disabled it).
+                            const wchar_t* fsr4_reason = upscaler.getFsr4UnavailableReason();
+                            if ((!fsr4_available || (upscaler.isFsr4Selected() && !upscaler.isFsr4Running())) && fsr4_reason[0]) {
+                                ImGui::TextDisabled("AMD FSR 4.1.2 reason: %ls", fsr4_reason);
+                            }
+                        }
+                        if (!intel_available) {
+                            ImGui::TextDisabled("Intel XeSS reason: %ls",
+                                upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::IntelXess));
+                        } else if (intel_active) {
+                            ImGui::TextDisabled("Active Intel provider: %s", upscaler.describeIntelProvider().c_str());
                         }
 
                         if (nvidia_active) {
@@ -2320,8 +2459,98 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             setItemTooltipAllowDisabled("Controls FSR history weight drop during camera motion. 0.50 (default) balances stability and foliage anti-ghosting; 0.00 keeps maximum history, 1.00 = FSR SDK default.");
                         }
 
+                        if (dittosr_active) {
+                            const char* ditto_presets[] = {
+                                "Stability (Recommended - Thin-Line Lock)",
+                                "Default (DittoSR 0.7.0)",
+                                "Motion (Crisp / Fast Response)"
+                            };
+                            int curPreset = std::clamp(cfg.dittoSrPreset, 0, 2);
+                            if (ImGui::Combo("DittoSR Preset", &curPreset, ditto_presets, IM_ARRAYSIZE(ditto_presets))) {
+                                cfg.dittoSrPreset = curPreset;
+                                cfg.dittoSrFrameWeight = (curPreset == 0) ? 1.00f : (curPreset == 1) ? 2.00f : 3.00f;
+                                ContextCensusApplyDittoSrSettings();
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled("Stability protects 1-2px lines and reduces static jitter shimmer. Default uses upstream DittoSR 0.7.0 tuning. Motion prioritizes fast response.");
+
+                            const float presetDefaultFw = (cfg.dittoSrPreset == 0) ? 1.00f : (cfg.dittoSrPreset == 1) ? 2.00f : 3.00f;
+                            float curFw = cfg.dittoSrFrameWeight;
+                            if (sliderFloat("DittoSR Frame Weight", &curFw, 0.25f, 4.00f, "%.2f", mStyle, uiScale)) {
+                                cfg.dittoSrFrameWeight = std::clamp(curFw, 0.25f, 4.00f);
+                                ContextCensusApplyDittoSrSettings();
+                            }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            if (std::fabs(curFw - presetDefaultFw) > 0.01f) {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Reset##DittoFw")) {
+                                    cfg.dittoSrFrameWeight = presetDefaultFw;
+                                    ContextCensusApplyDittoSrSettings();
+                                    cfg.save();
+                                }
+                            }
+                            setItemTooltipAllowDisabled("New frame share multiplier (0.25..4.00). Lower is steadier on 1-2px details; higher is crisper in motion.");
+
+                            const char* sharpen_modes[] = { "CAS (Default)", "RCAS (Robust)", "Off" };
+                            int curSm = std::clamp(cfg.dittoSrSharpenMode, 0, 2);
+                            if (ImGui::Combo("DittoSR Sharpen Filter", &curSm, sharpen_modes, IM_ARRAYSIZE(sharpen_modes))) {
+                                cfg.dittoSrSharpenMode = curSm;
+                                ContextCensusApplyDittoSrSettings();
+                                cfg.save();
+                            }
+
+                            bool autoAs = (cfg.dittoSrAntiShimmer < 0.0f);
+                            if (toggleSwitch("DittoSR Anti-Shimmer Auto", &autoAs, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.dittoSrAntiShimmer = autoAs ? -1.0f : 0.60f;
+                                ContextCensusApplyDittoSrSettings();
+                                cfg.save();
+                            }
+                            if (!autoAs) {
+                                float curAs = std::clamp(cfg.dittoSrAntiShimmer, 0.0f, 0.90f);
+                                if (sliderFloat("DittoSR Anti-Shimmer", &curAs, 0.0f, 0.90f, "%.2f", mStyle, uiScale)) {
+                                    cfg.dittoSrAntiShimmer = std::clamp(curAs, 0.0f, 0.90f);
+                                    ContextCensusApplyDittoSrSettings();
+                                }
+                                if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            }
+
+                            bool hist10 = cfg.dittoSrHistory10Bit;
+                            if (toggleSwitch("DittoSR 10-bit History (RGB10A2)", &hist10, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.dittoSrHistory10Bit = hist10;
+                                ContextCensusApplyDittoSrSettings();
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled("Stores temporal history in RGB10A2 (half bandwidth) instead of RGBA16F.");
+
+                            if (cfg.devMode) {
+                                const char* ditto_dbg[] = { "Off", "Motion", "New Frame Share", "Stability", "Clip / Cut / Conf" };
+                                int curDbg = std::clamp(cfg.dittoSrDebugView, 0, 4);
+                                if (ImGui::Combo("DittoSR Debug View (DEV)", &curDbg, ditto_dbg, IM_ARRAYSIZE(ditto_dbg))) {
+                                    cfg.dittoSrDebugView = curDbg;
+                                    ContextCensusApplyDittoSrSettings();
+                                    cfg.save();
+                                }
+                            }
+                        }
+
                         if (!backend_active) ImGui::BeginDisabled();
-                        if (taa_active) {
+                        if (dittosr_active) {
+                            float curDSharp = cfg.dittoSrSharpness;
+                            if (sliderFloat("DittoSR Sharpness", &curDSharp, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
+                                cfg.dittoSrSharpness = std::clamp(curDSharp, 0.0f, 1.0f);
+                                ContextCensusApplyDittoSrSettings();
+                            }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            if (std::fabs(curDSharp - 0.60f) > 0.005f) {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Reset##DittoSharp")) {
+                                    cfg.dittoSrSharpness = 0.60f;
+                                    ContextCensusApplyDittoSrSettings();
+                                    cfg.save();
+                                }
+                            }
+                            setItemTooltipAllowDisabled("0.00 = soft, 0.60 = as reconstructed (default, skips CAS pass), 1.00 = sharpened.");
+                        } else if (taa_active) {
                             float curRcas = cfg.taaRcasSharpness;
                             if (sliderFloat("Modded TAA RCAS Sharpness", &curRcas, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
                                 cfg.taaRcasSharpness = std::clamp(curRcas, 0.0f, 1.0f);
@@ -2414,6 +2643,42 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 "Tracks rotating Coriolis/Orbis/Ocellus exterior structures in normal space (automatically bypassed when docked, on foot, or in Supercruise).");
                         }
                         if (!backend_active) ImGui::EndDisabled();
+
+                        {
+                            bool optStations = cfg.optimizedStationsEnabled;
+                            if (toggleSwitch("Optimized Stations (Hangar Culling)", &optStations, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.optimizedStationsEnabled = optStations;
+                                edpe::station_opt::setEnabled(optStations);
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Culls exterior geometry and skips the deferred sun lighting pass while docked inside a closed hangar (stations, outposts, fleet carriers).");
+
+                            ImGui::Indent(14.0f * uiScale);
+                            if (!cfg.optimizedStationsEnabled) ImGui::BeginDisabled();
+                            bool optSunShadows = cfg.optimizedStationSunShadowsEnabled;
+                            if (toggleSwitch("Skip Sun Shadow Cascade in Hangar", &optSunShadows, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.optimizedStationSunShadowsEnabled = optSunShadows;
+                                edpe::station_opt::setSunShadowsEnabled(optSunShadows);
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Skips the D16 sun shadow cascade draws while sealed inside a closed hangar by clearing the shadow map to occluded depth.");
+                            if (!cfg.optimizedStationsEnabled) ImGui::EndDisabled();
+                            if (cfg.devMode) {
+                                const auto st = edpe::station_opt::getDebugStatus();
+                                ImGui::TextDisabled(
+                                    "StationOpt: %s (%s) hooks=%d pad=0x%llX shell=0x%llX rigVeto=%llu shadowSkip=%llu",
+                                    st.sealed ? "Sealed" : "Unsealed",
+                                    edpe::station_opt::releaseReasonName(st.lastReason),
+                                    st.hooksInstalled ? 1 : 0,
+                                    static_cast<unsigned long long>(st.ownPadAddr),
+                                    static_cast<unsigned long long>(st.shellAddr),
+                                    static_cast<unsigned long long>(st.rigVetoes),
+                                    static_cast<unsigned long long>(st.shadowDrawsSkipped));
+                            }
+                            ImGui::Unindent(14.0f * uiScale);
+                        }
 
                         if (!backend_active) ImGui::BeginDisabled();
                         float curMipOffset = cfg.mipLodBiasOffset;
@@ -2569,9 +2834,15 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                         fgTel.renderedFps > 0.0f ? fgTel.renderedFps : cached_tel.fps,
                                         fgTel.presentedFps > 0.0f ? fgTel.presentedFps : cached_tel.fps,
                                         fgTel.generatedFramesThisCycle);
-                            ImGui::Text("Total Generated: %llu | D3D12 Copy: %.2f ms",
+                            ImGui::Text("Total Generated: %llu | D3D12 Copy: %.2f ms | FG Prep: %.2f ms",
                                         static_cast<unsigned long long>(fgTel.totalGeneratedFrames),
-                                        fgTel.d3d12CopyMs);
+                                        fgTel.d3d12CopyMs,
+                                        fgTel.d3d12PrepareMs);
+                            if (fgTel.inGameVsyncActive) {
+                                ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
+                                ImGui::TextWrapped("Warning: In-game Vertical Sync (VSync) is ON. Disable VSync in Elite's Graphics -> Display settings to avoid half-rate / 60 Hz locks with Frame Generation.");
+                                ImGui::PopStyleColor();
+                            }
                         } else if (fgTel.statusMessage[0] != L'\0' && wcscmp(fgTel.statusMessage, L"Off") != 0) {
                             ImGui::TextColored(pal.statusWarn, "FG Notice: %ls", fgTel.statusMessage);
                         }
@@ -3367,7 +3638,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if ((isDrawer || ui.active_tab == 4)) {
                 auto& rdoc = edpe::RenderDocBridge::instance();
                 rdoc.refresh();
-                const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg");
+                const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg dlss-g diagnostics depth separation camerafar hudless lifecycle mvec scale proj fence");
                 const bool showDbgKeysCard = matchesFilter("profiler keybinds shortcuts f5 f7 f9");
                 const bool showRdocCard = (rdoc.isAvailable() || rdoc.isVulkanLayerActive() || cfg.devMode) &&
                     matchesFilter("renderdoc capture annotations vulkan replay");
@@ -3720,6 +3991,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             drawWindowBackdropAndChrome(winDl, winPos, winMax, mStyle, uiScale,
                                         wantMenuBlur ? blurTex : 0, display);
             winDl->ChannelsMerge();
+            if (wantMenuBlur && blurTex != 0) {
+                unionBlurRect(winPos.x, winPos.y, winMax.x, winMax.y);
+            }
         }
         ImGui::End();
 
@@ -3806,6 +4080,22 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
         }
     } // if (draw_menu)
 
+
+    static UiBlurCallbackState s_blurCbState{};
+    if (blurTex != 0 && blurBackbuffer) {
+        s_blurCbState = UiBlurCallbackState{
+            &ui.blur_pass,
+            ui.context,
+            blurBackbuffer.Get(),
+            ui.backbuffer_rtv,
+            blurRadius,
+            blurDirtyRect,
+            hasBlurDirtyRect
+        };
+        ImDrawList* bgDl = ImGui::GetBackgroundDrawList();
+        bgDl->AddCallback(runUiBlurCallback, &s_blurCbState);
+        bgDl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+    }
 
     ImGui::Render();
 

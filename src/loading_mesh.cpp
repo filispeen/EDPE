@@ -5,6 +5,7 @@
 
 #include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 #include <windows.h>
 
 #include <algorithm>
@@ -17,7 +18,7 @@ namespace edpe {
 namespace {
 
 struct alignas(16) LoadingMeshCb2 {
-    float params[4];                       // x = useGameSpin
+    float params[4];                        // x = useGameSpin, y = useCb1Origin274 (4.5+), z = turntableScaleOverride
     float bones[kMaxLoadingMeshBones * 12]; // 48 bones * 3 float4 rows
 };
 static_assert(sizeof(LoadingMeshCb2) == (1 + kMaxLoadingMeshBones * 3) * 16,
@@ -101,8 +102,14 @@ VSOutput main(VSInput input) {
     InstanceData inst = gInstances[input.instIdx.x];
     // Facing-viewer fallback: Ry(180 deg) followed by Rx(-23 deg) -> q = (0, cos(11.5 deg), sin(11.5 deg), 0)
     float4 q = (gParams.x > 0.5f) ? unpackQuat(inst.header.zw) : float4(0.0f, 0.9799247f, 0.1993679f, 0.0f);
+    float3 cbOrigin = (gParams.y > 0.5f) ? gCb1[274].xyz : gCb1[275].xyz;
+    float3 instPos = inst.pos - cbOrigin;
     float scale = asfloat(inst.header.y);
-    float3 instPos = inst.pos - gCb1[275].xyz;
+    if (gParams.z > 0.0f &&
+        dot(cbOrigin, cbOrigin) < 1e-4f &&
+        length(instPos - float3(0.0f, 0.2f, 2.0f)) < 1.0f) {
+        scale = gParams.z;
+    }
 
     float3 worldPos = quatRotate(q, localPos) * scale + instPos;
     float3 worldN   = normalize(quatRotate(q, localN));
@@ -142,11 +149,11 @@ const D3D11_INPUT_ELEMENT_DESC kLoadingMeshInputElements[] = {
     {"BLENDWEIGHT",               0, DXGI_FORMAT_R8G8B8A8_UNORM,     1, 52, D3D11_INPUT_PER_VERTEX_DATA,   0},
 };
 
-bool hasPrivateTag(ID3D11DeviceChild* child, const GUID& guid) {
-    if (!child) return false;
-    uint8_t tag = 0;
+uint8_t getPrivateTag(ID3D11DeviceChild* child, const GUID& guid) {
+    if (!child) return 0u;
+    uint8_t tag = 0u;
     UINT sz = sizeof(tag);
-    return SUCCEEDED(child->GetPrivateData(guid, &sz, &tag)) && sz == sizeof(tag) && tag == 1u;
+    return (SUCCEEDED(child->GetPrivateData(guid, &sz, &tag)) && sz == sizeof(tag)) ? tag : 0u;
 }
 
 bool querySrv2dDims(ID3D11ShaderResourceView* srv, UINT& outW, UINT& outH) {
@@ -276,7 +283,7 @@ bool LoadingMeshReplacer::compileVertexShader(ID3DBlob** outBytecode, std::strin
     if (!outBytecode) return false;
     *outBytecode = nullptr;
     Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
-    const HRESULT hr = D3DCompile(
+    const HRESULT hr = edpe::compileShaderCached(
         kLoadingMeshVsHlsl,
         sizeof(kLoadingMeshVsHlsl) - 1,
         "loading_mesh_vs.hlsl",
@@ -461,31 +468,59 @@ bool LoadingMeshReplacer::tryReplaceDrawIndexedInstanced(
     UINT /*startIndex*/,
     INT /*baseVertex*/,
     UINT startInstance,
-    DrawIndexedInstancedFn origDraw) {
+    DrawIndexedInstancedFn origDraw,
+    uint64_t frameIndex) {
     if (!context || !origDraw) return false;
     if (!enabled_.load(std::memory_order_relaxed)) return false;
-    if (instanceCount != 1u || indexCount < 1000u) return false;
+    if (instanceCount != 1u || indexCount == 0u) return false;
     const bool allHolo = replaceAllHolograms_.load(std::memory_order_relaxed);
-    if (!allHolo && indexCount != kLoadingScreenHoloIndexCount) return false;
+    const bool isSameFrameSameInst =
+        allHolo &&
+        frameIndex != ~0ull &&
+        lastReplacedFrame_.load(std::memory_order_relaxed) == frameIndex &&
+        lastReplacedStartInstance_.load(std::memory_order_relaxed) == startInstance;
+    if (!isSameFrameSameInst) {
+        if (indexCount < 1000u) return false;
+        if (!allHolo && indexCount != kLoadingScreenHoloIndexCount) return false;
+    }
 
     Microsoft::WRL::ComPtr<ID3D11VertexShader> boundVs;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> boundPs;
     context->VSGetShader(boundVs.GetAddressOf(), nullptr, nullptr);
     context->PSGetShader(boundPs.GetAddressOf(), nullptr, nullptr);
-    const bool vsOk = hasPrivateTag(boundVs.Get(), kEdpeLoadingHoloVsGuid);
-    const bool psOk = hasPrivateTag(boundPs.Get(), kEdpeLoadingHoloPsGuid);
-    if (!vsOk || !psOk) {
+    const uint8_t vsTag = getPrivateTag(boundVs.Get(), kEdpeLoadingHoloVsGuid);
+    const uint8_t psTag = getPrivateTag(boundPs.Get(), kEdpeLoadingHoloPsGuid);
+    if (vsTag == 0u || psTag == 0u) {
         if (indexCount == kLoadingScreenHoloIndexCount &&
             !loggedMismatch_.exchange(true, std::memory_order_relaxed)) {
             uint64_t vsHash = 0, psHash = 0;
+            uint32_t vsDxbc[4]{}, psDxbc[4]{};
             UINT sz = sizeof(uint64_t);
-            if (boundVs) boundVs->GetPrivateData(kEdpeShaderHashGuid, &sz, &vsHash);
+            if (boundVs) {
+                boundVs->GetPrivateData(kEdpeShaderHashGuid, &sz, &vsHash);
+                sz = sizeof(vsDxbc);
+                if (FAILED(boundVs->GetPrivateData(kEdpeDxbcDigestGuid, &sz, vsDxbc)) || sz != sizeof(vsDxbc)) {
+                    std::memset(vsDxbc, 0, sizeof(vsDxbc));
+                }
+            }
             sz = sizeof(uint64_t);
-            if (boundPs) boundPs->GetPrivateData(kEdpeShaderHashGuid, &sz, &psHash);
-            wchar_t msg[192];
-            swprintf_s(msg, L"EDPE: LoadingMeshReplacer indexCount=231870 shader tag mismatch (vsOk=%u vsHash=0x%016llX psOk=%u psHash=0x%016llX)",
-                static_cast<unsigned>(vsOk), static_cast<unsigned long long>(vsHash),
-                static_cast<unsigned>(psOk), static_cast<unsigned long long>(psHash));
+            if (boundPs) {
+                boundPs->GetPrivateData(kEdpeShaderHashGuid, &sz, &psHash);
+                sz = sizeof(psDxbc);
+                if (FAILED(boundPs->GetPrivateData(kEdpeDxbcDigestGuid, &sz, psDxbc)) || sz != sizeof(psDxbc)) {
+                    std::memset(psDxbc, 0, sizeof(psDxbc));
+                }
+            }
+            wchar_t msg[320];
+            swprintf_s(msg,
+                L"EDPE: LoadingMeshReplacer indexCount=%u shader tag mismatch "
+                L"(vsTag=%u vsHash=0x%016llX vsDxbc={0x%08X,0x%08X,0x%08X,0x%08X} "
+                L"psTag=%u psHash=0x%016llX psDxbc={0x%08X,0x%08X,0x%08X,0x%08X})",
+                indexCount,
+                static_cast<unsigned>(vsTag), static_cast<unsigned long long>(vsHash),
+                vsDxbc[0], vsDxbc[1], vsDxbc[2], vsDxbc[3],
+                static_cast<unsigned>(psTag), static_cast<unsigned long long>(psHash),
+                psDxbc[0], psDxbc[1], psDxbc[2], psDxbc[3]);
             EdpeLog(msg);
         }
         return false;
@@ -502,6 +537,10 @@ bool LoadingMeshReplacer::tryReplaceDrawIndexedInstanced(
         if (s) { s->Release(); s = nullptr; }
     }
     if (!srvOk) return false;
+    if (isSameFrameSameInst) {
+        // Multi-part ship holograms draw secondary submeshes with the same startInstance in one frame.
+        return true;
+    }
 
     Microsoft::WRL::ComPtr<ID3D11Device> device;
     context->GetDevice(device.GetAddressOf());
@@ -512,6 +551,8 @@ bool LoadingMeshReplacer::tryReplaceDrawIndexedInstanced(
         std::lock_guard<std::mutex> lock(mutex_);
         if (!ready_) return false;
         cbData.params[0] = useGameSpin_.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
+        cbData.params[1] = (vsTag == kEdpeLoadingHoloVsTag45) ? 1.0f : 0.0f;
+        cbData.params[2] = kLoadingScreenTurntableScale;
         const float speed = std::clamp(animSpeed_.load(std::memory_order_relaxed), 0.1f, 5.0f);
         const float t = currentElapsedSeconds() * speed;
         sampleLoadingMeshBones(mesh_, t, cbData.bones);
@@ -570,6 +611,10 @@ bool LoadingMeshReplacer::tryReplaceDrawIndexedInstanced(
         if (prevVsClass[i]) prevVsClass[i]->Release();
     }
 
+    if (frameIndex != ~0ull) {
+        lastReplacedFrame_.store(frameIndex, std::memory_order_relaxed);
+        lastReplacedStartInstance_.store(startInstance, std::memory_order_relaxed);
+    }
     lastMatchedIndexCount_.store(indexCount, std::memory_order_relaxed);
     const uint64_t count = replacedDrawCount_.fetch_add(1, std::memory_order_relaxed) + 1;
     if (count == 1) {
@@ -591,6 +636,8 @@ void LoadingMeshReplacer::shutdown() {
     device_ = nullptr;
     ready_ = false;
     failed_ = false;
+    lastReplacedFrame_.store(~0ull, std::memory_order_relaxed);
+    lastReplacedStartInstance_.store(~0u, std::memory_order_relaxed);
 }
 
 } // namespace edpe

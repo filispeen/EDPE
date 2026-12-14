@@ -78,7 +78,12 @@ Replaces simple diff-only UI extraction with live native-resolution draw redirec
 
 - **Binary Format (`EDPM` v1):** `tools/bake_loading_mesh.py` bakes `src/assets/loading_character.fbx` at CMake configure/build time into `src/assets/loading_dancer.bin`, embedded into `dxgi.dll` via `src/loading_mesh.rc` (`EDPE_HAVE_EMBEDDED_LOADING_MESH=1`).
 - **Structure:** 32-byte `LoadingMeshHeader` (`magic = 0x4D504445`), 56-byte `LoadingMeshVertex` (pos, normal, tangent, UV, 4 bone indices/weights), `uint16_t` indices, and row-major 3×4 bone animation frames (up to `kMaxLoadingMeshBones = 48`).
-- **Runtime Replacement:** Matches Cobra's spinning ship loading hologram (`kLoadingScreenHoloIndexCount = 231870`, or all holograms when `DancerAllHolograms=1`) in `DrawIndexedInstanced` and substitutes EDPE's skinned vertex shader (`cb2_` bone palette) while reusing Cobra's hologram pixel shader. Controlled via `[LoadingScreen]` in `edpe.ini`.
+- **Runtime Replacement:** Matches Cobra's spinning loading hologram (`kLoadingScreenHoloIndexCount = 231870` on Commander loading screens, or all loading holograms when `DancerAllHolograms=1`) in `DrawIndexedInstanced` and substitutes EDPE's skinned vertex shader (`cb2_` bone palette) while reusing Cobra's hologram pixel shader. Controlled via `[LoadingScreen]` in `edpe.ini`.
+- **Elite Dangerous 4.5 (build 337337) RE Findings (`VERIFIED` 2026-12-13 via RenderDoc captures `4.5Loading-frame10547.rdc` & `4.5Loading-frame30227.rdc`):**
+  - **Shifted CB1 & Shader Digests:** Shrinking `cb1` from 336 to 335 rows shifted the hologram VS render-origin read (`cb1[275]` -> `cb1[274]`) and PS lighting reads (`cb1[277..279]` -> `cb1[276..278]`), changing DXBC header digests:
+    - VS: `85c510ee-eee8af00-72ea964b-915a7889` (`<= 4.4`) -> `2a5762aa-c2799fc6-ab6764bd-bc2ea9a4` (`4.5+`)
+    - PS: `cdb8de4c-3ba248aa-bf32bb26-864a5b22` (`<= 4.4`) -> `459acbe1-65046491-144e7406-1f610d96` (`4.5+`)
+  - **Ship Loading Screens (`4.5Loading-frame10547.rdc`, EID 75/76):** Ship holograms render with smaller `t33` instance scale (e.g. `0.043` vs `0.8` for Commander) and multiple submesh draws sharing `startInstance` (`indexCount = 90669` + `13632`). `LoadingMeshReplacer` normalizes turntable scale to `kLoadingScreenTurntableScale = 0.8f` when `cbOrigin == (0,0,0)` and `instPos` is near `(0, 0.2, 2.0)`, and suppresses secondary submeshes in the same frame/instance after replacing the first draw.
 
 ---
 

@@ -124,7 +124,8 @@ public:
                                  UINT flags,
                                  HRESULT* outPresentHr = nullptr,
                                  double* outGpuCopyMs = nullptr,
-                                 bool callerWaitedForSlot = false);
+                                 bool callerWaitedForSlot = false,
+                                 double* outGpuPrepareMs = nullptr);
 
     // Returns true when Windows renderdoc.dll is in-process, where cross-API shared-handle
     // swapchains are unsupported by RenderDoc and EDPE should fail-open to D3D11 Present.
@@ -151,7 +152,21 @@ public:
     uint32_t nextSharedSlot() const { return bridge_.nextAllocatorSlot(); }
 
     // Queues a GPU-side D3D11 wait for the prior D3D12 Present + FG workload on `slot`.
-    void waitForSharedSlotOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot) const;
+    void waitForSharedSlotOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot);
+
+    // Records an external async fence (e.g. DLSS-G optical flow completion) associated with
+    // the most recently presented ring slot, so the Direct queue waits only when that slot wraps.
+    void recordCurrentSlotExternalFence(ID3D12Fence* fence, uint64_t value);
+
+    uint64_t lastPresentDoneFence() const { return lastPresentDoneFence_; }
+    bool lastPresentedExternalFence(ID3D12Fence** outFence, uint64_t* outValue) const {
+        if (lastPresentedSlot_ >= D3D11D3D12Bridge::kAllocatorCount) return false;
+        const auto& ext = slotExternalFence_[lastPresentedSlot_];
+        if (!ext.fence || ext.value == 0) return false;
+        if (outFence) *outFence = ext.fence.Get();
+        if (outValue) *outValue = ext.value;
+        return true;
+    }
 
     void setTelemetryTimingEnabled(bool enabled) {
         telemetryTimingEnabled_.store(enabled, std::memory_order_relaxed);
@@ -184,9 +199,11 @@ public:
     using PresentMarkerCallback = void (*)(void* userCtx);
     void setPresentMarkerHooks(PresentMarkerCallback prePresent,
                                PresentMarkerCallback postPresent,
-                               void* userCtx) {
+                               void* userCtx,
+                               PresentMarkerCallback submitAborted = nullptr) {
         prePresentMarkerCb_ = prePresent;
         postPresentMarkerCb_ = postPresent;
+        submitAbortedMarkerCb_ = submitAborted;
         presentMarkerUserCtx_ = userCtx;
     }
 
@@ -196,6 +213,8 @@ private:
     void releaseBackBuffers();
     bool ensureSharedInput(uint32_t width, uint32_t height, DXGI_FORMAT format);
     bool ensureTimestampQueries();
+    void waitSlotExternalFenceOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot);
+    void drainExternalSlotFences();
 
     mutable std::shared_mutex presentResizeMutex_;
     bool initialized_ = false;
@@ -212,8 +231,14 @@ private:
     Microsoft::WRL::ComPtr<IDXGIFactory4> factory_;
     Microsoft::WRL::ComPtr<IDXGISwapChain4> swapChain_;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> backBuffers_;
+    struct ExternalSlotFence {
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        uint64_t value = 0;
+    };
     std::array<SharedBridgeTexture, D3D11D3D12Bridge::kAllocatorCount> sharedInputs_{};
     std::array<uint64_t, D3D11D3D12Bridge::kAllocatorCount> slotPresentFence_{};
+    std::array<ExternalSlotFence, D3D11D3D12Bridge::kAllocatorCount> slotExternalFence_{};
+    uint32_t lastPresentedSlot_ = 0;
 
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> queryHeap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> queryReadback_;
@@ -224,6 +249,7 @@ private:
     void* prePresentUserCtx_ = nullptr;
     PresentMarkerCallback prePresentMarkerCb_ = nullptr;
     PresentMarkerCallback postPresentMarkerCb_ = nullptr;
+    PresentMarkerCallback submitAbortedMarkerCb_ = nullptr;
     void* presentMarkerUserCtx_ = nullptr;
     uint64_t lastPresentDoneFence_ = 0;
     UINT lastLoggedSyncInterval_ = ~0u;

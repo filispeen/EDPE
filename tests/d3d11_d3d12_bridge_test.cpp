@@ -269,8 +269,23 @@ int runCorrectnessTest(ID3D11Device* d3d11Dev, ID3D11DeviceContext* d3d11Ctx) {
         if (nullBridge.isInitialized()) return 12;
     }
 
+    // An Agility SDK directory without D3D12Core.dll must not stop the bridge from initializing: it falls back to
+    // the system D3D12 runtime. usingAgilitySdk() is not asserted, because a system runtime that already provides
+    // the requested SDK version can satisfy CreateDeviceFactory without the file (seen on a CI runner).
+    {
+        edpe::D3D11D3D12Bridge fallback;
+        if (!fallback.initialize(d3d11Dev, L"C:\\edpe-no-such-agility-dir\\")) return 140;
+        if (!fallback.isInitialized()) return 141;
+        fallback.shutdown();
+        if (fallback.usingAgilitySdk()) return 142;
+        // Re-initializing after shutdown must work.
+        if (!fallback.initialize(d3d11Dev, L"C:\\edpe-no-such-agility-dir\\")) return 143;
+    }
+
     edpe::D3D11D3D12Bridge bridge;
     if (!bridge.initialize(d3d11Dev)) return 13;
+    // The default path passes no Agility SDK directory, so it never uses the device factory.
+    if (bridge.usingAgilitySdk()) return 144;
     if (!bridge.d11ToD12Fence12() || !bridge.d11ToD12Fence11() ||
         !bridge.d12ToD11Fence12() || !bridge.d12ToD11Fence11() ||
         bridge.d11ToD12Fence12() == bridge.d12ToD11Fence12() ||
@@ -461,6 +476,92 @@ int runCorrectnessTest(ID3D11Device* d3d11Dev, ID3D11DeviceContext* d3d11Ctx) {
     shared.reset();
     d12Compute.reset();
     bridge.shutdown();
+    if (bridge.usingAgilitySdk()) return 145;
+    return 0;
+}
+
+int runSharedDeviceAndHandoffTest(ID3D11Device* d3d11Dev, ID3D11DeviceContext* d3d11Ctx) {
+    ComPtr<ID3D11DeviceContext4> ctx4;
+    if (FAILED(d3d11Ctx->QueryInterface(IID_PPV_ARGS(&ctx4)))) return 200;
+
+    edpe::D3D11D3D12Bridge bridgeA;
+    edpe::D3D11D3D12Bridge bridgeB;
+    if (!bridgeA.initialize(d3d11Dev) || !bridgeB.initialize(d3d11Dev)) return 201;
+    if (!bridgeA.d3d12Device() || bridgeA.d3d12Device() != bridgeB.d3d12Device()) return 202;
+    if (!bridgeA.commandQueue() || !bridgeB.commandQueue() ||
+        bridgeA.commandQueue() == bridgeB.commandQueue()) {
+        return 203;
+    }
+    if (!bridgeA.d12ToD11Fence12() || !bridgeB.d12ToD11Fence12() ||
+        bridgeA.d12ToD11Fence12() == bridgeB.d12ToD11Fence12()) {
+        return 204;
+    }
+
+    constexpr uint32_t W = 16;
+    constexpr uint32_t H = 16;
+    edpe::SharedBridgeTexture texA;
+    edpe::SharedBridgeTexture texB;
+    if (!bridgeA.createSharedTexture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, texA) ||
+        !bridgeB.createSharedTexture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, texB)) {
+        return 205;
+    }
+
+    std::vector<uint32_t> pattern(W * H, 0xFF336699u);
+    d3d11Ctx->UpdateSubresource(texA.d3d11.Get(), 0, nullptr, pattern.data(), W * 4, 0);
+
+    uint32_t slotB = 0;
+    ID3D12GraphicsCommandList* clB = bridgeB.beginCommandList(slotB);
+    if (!clB) return 206;
+    edpe::D3D11D3D12Bridge::transitionResources2(
+        clB,
+        texA.d3d12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE,
+        texB.d3d12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    clB->CopyResource(texB.d3d12.Get(), texA.d3d12.Get());
+    edpe::D3D11D3D12Bridge::transitionResources2(
+        clB,
+        texA.d3d12.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+        texB.d3d12.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+
+    const uint64_t doneB = bridgeB.submitAfterD3D11Signal(ctx4.Get(), slotB, true);
+    if (doneB == 0) return 207;
+
+    bridgeA.recordSlotExternalFence(0, bridgeB.d12ToD11Fence12(), doneB);
+    if (!bridgeA.waitSlotExternalWaitsOnD3D11(ctx4.Get(), 0)) return 208;
+
+    D3D11_TEXTURE2D_DESC sd{};
+    sd.Width = W;
+    sd.Height = H;
+    sd.MipLevels = 1;
+    sd.ArraySize = 1;
+    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(d3d11Dev->CreateTexture2D(&sd, nullptr, &staging))) return 209;
+    d3d11Ctx->CopyResource(staging.Get(), texB.d3d11.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(d3d11Ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 210;
+    const uint32_t px = *reinterpret_cast<const uint32_t*>(mapped.pData);
+    d3d11Ctx->Unmap(staging.Get(), 0);
+    if (px != 0xFF336699u) return 211;
+
+    // Shutting down bridgeA must leave bridgeB operational and able to clean up.
+    bridgeA.recordSlotExternalFence(1, bridgeB.d12ToD11Fence12(), doneB);
+    texA.reset();
+    bridgeA.shutdown();
+
+    uint32_t slotB2 = 0;
+    if (!bridgeB.beginCommandList(slotB2)) return 212;
+    if (bridgeB.submitAfterD3D11Signal(ctx4.Get(), slotB2, true) == 0) return 213;
+    texB.reset();
+    bridgeB.shutdown();
+
+    // Fresh bridge initialization after all prior shared-device bridges released.
+    edpe::D3D11D3D12Bridge bridgeC;
+    if (!bridgeC.initialize(d3d11Dev) || !bridgeC.d3d12Device()) return 214;
+    bridgeC.shutdown();
     return 0;
 }
 
@@ -802,6 +903,12 @@ int main() {
     if (rc != 0) {
         std::printf("Correctness test failed with code %d on %ls.\n", rc, adapterName.c_str());
         return rc;
+    }
+    const int sharedRc = runSharedDeviceAndHandoffTest(d3d11Dev.Get(), d3d11Ctx.Get());
+    if (sharedRc != 0) {
+        std::printf("Shared device & handoff test failed with code %d on %ls.\n",
+                    sharedRc, adapterName.c_str());
+        return sharedRc;
     }
     std::printf("Correctness test PASSED on %ls.\n", adapterName.c_str());
 

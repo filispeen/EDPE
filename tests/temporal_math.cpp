@@ -1203,5 +1203,85 @@ int main() {
     if (edpe::shouldApplyDeferredViewportJitter(2560.0f, 1080.0f, 0u, 1080u)) return 179;
     if (edpe::shouldApplyDeferredViewportJitter(std::numeric_limits<float>::quiet_NaN(), 1080.0f, 2560u, 1080u)) return 180;
 
+    // Loading-screen camera-origin check (s_camera_origin_near_zero reset contract).
+    {
+        edpe::CameraProjection uninitCam{};
+        if (edpe::isCameraOriginNearZero(uninitCam)) return 181;
+
+        edpe::CameraProjection negScaleCam{};
+        negScaleCam.scaleX = -1.0f;
+        if (edpe::isCameraOriginNearZero(negScaleCam)) return 182;
+
+        edpe::CameraProjection nanScaleCam{};
+        nanScaleCam.scaleX = std::numeric_limits<float>::quiet_NaN();
+        if (edpe::isCameraOriginNearZero(nanScaleCam)) return 183;
+
+        // Simulate s_camera_origin_near_zero lifecycle: starts true, remains true on loading screen
+        // (valid scaleX and origin near zero), then resets to false upon entering live world camera.
+        bool cameraOriginNearZero = true;
+        edpe::CameraProjection loadingCam{};
+        loadingCam.scaleX = 1.263396f;
+        edpe::cameraSetPosition(loadingCam, {0.0f, 0.0f, 0.0f});
+        cameraOriginNearZero = edpe::isCameraOriginNearZero(loadingCam);
+        if (!cameraOriginNearZero) return 184;
+
+        edpe::cameraSetPosition(loadingCam, {5e-4f, -5e-4f, 9e-4f});
+        cameraOriginNearZero = edpe::isCameraOriginNearZero(loadingCam);
+        if (!cameraOriginNearZero) return 185;
+
+        // Boundary: |pos| >= 1e-3f on any axis must clear the flag.
+        edpe::cameraSetPosition(loadingCam, {1e-3f, 0.0f, 0.0f});
+        if (edpe::isCameraOriginNearZero(loadingCam)) return 186;
+        edpe::cameraSetPosition(loadingCam, {0.0f, -1e-3f, 0.0f});
+        if (edpe::isCameraOriginNearZero(loadingCam)) return 187;
+        edpe::cameraSetPosition(loadingCam, {0.0f, 0.0f, 1e-3f});
+        if (edpe::isCameraOriginNearZero(loadingCam)) return 188;
+        edpe::cameraSetPosition(loadingCam, {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f});
+        if (edpe::isCameraOriginNearZero(loadingCam)) return 189;
+
+        // Exiting loading screen into live world camera must reset cameraOriginNearZero to false.
+        edpe::CameraProjection liveWorldCam{};
+        liveWorldCam.scaleX = 1.263396f;
+        edpe::cameraSetPosition(liveWorldCam, {-168.080521f, 357.418030f, 333.031158f});
+        cameraOriginNearZero = edpe::isCameraOriginNearZero(liveWorldCam);
+        if (cameraOriginNearZero) return 190;
+
+        // Invalidated/reset camera (scaleX <= 0) must also reset the flag to false.
+        cameraOriginNearZero = true;
+        cameraOriginNearZero = edpe::isCameraOriginNearZero(uninitCam);
+        if (cameraOriginNearZero) return 191;
+    }
+
+    // Issue #30: isSubpixelNdcOffset accepts genuine Halton subpixel jitter (<= 0.75 px)
+    // and rejects legitimate multi-pixel oblique/off-center projection offsets (e.g. ~24 px
+    // sky/atmosphere CB0 offsets at 2560x1080 that were previously stripped by the 0.05 NDC cap).
+    {
+        // All 32 Halton (2, 3) jitter phases at 2560x1080 and 1280x720 must be recognized as subpixel.
+        for (std::uint64_t f = 0; f < 32; ++f) {
+            const auto j2560 = edpe::projectionJitter(f, 2560u, 1080u, 32u);
+            if (!edpe::isSubpixelNdcOffset({j2560.ndcX, j2560.ndcY}, 2560u, 1080u)) return 192;
+            const auto j720 = edpe::projectionJitter(f, 1280u, 720u, 32u);
+            if (!edpe::isSubpixelNdcOffset({j720.ndcX, j720.ndcY}, 1280u, 720u)) return 193;
+        }
+        // ~24 px horizontal / vertical off-center shift at 2560x1080 (~0.01875 / ~0.04444 NDC) must NOT be stripped.
+        if (edpe::isSubpixelNdcOffset({2.0f * 24.0f / 2560.0f, 0.0f}, 2560u, 1080u)) return 194;
+        if (edpe::isSubpixelNdcOffset({0.0f, 2.0f * 24.0f / 1080.0f}, 2560u, 1080u)) return 195;
+        // Even a 2 px shift at 2560x1080 is non-subpixel and must be rejected.
+        if (edpe::isSubpixelNdcOffset({2.0f * 2.0f / 2560.0f, 0.0f}, 2560u, 1080u)) return 196;
+        if (edpe::isSubpixelNdcOffset({0.0f, 2.0f * 2.0f / 1080.0f}, 2560u, 1080u)) return 197;
+        // Zero and non-finite offsets must be rejected.
+        if (edpe::isSubpixelNdcOffset({0.0f, 0.0f}, 2560u, 1080u)) return 198;
+        if (edpe::isSubpixelNdcOffset({std::numeric_limits<float>::quiet_NaN(), 0.0f}, 2560u, 1080u)) return 199;
+        if (edpe::isSubpixelNdcOffset({0.0f, std::numeric_limits<float>::infinity()}, 2560u, 1080u)) return 200;
+        // Small 64x64 render target (e.g. proxy_smoke) must still recognize its own Halton jitter.
+        for (std::uint64_t f = 0; f < 32; ++f) {
+            const auto j64 = edpe::projectionJitter(f, 64u, 64u, 32u);
+            if (!edpe::isSubpixelNdcOffset({j64.ndcX, j64.ndcY}, 64u, 64u)) return 201;
+        }
+        // Fallback when render dims are not yet observed (0x0) still rejects ~24 px shifts.
+        if (edpe::isSubpixelNdcOffset({0.01875f, 0.0f}, 0u, 0u)) return 202;
+        if (!edpe::isSubpixelNdcOffset({0.0003f, -0.0005f}, 0u, 0u)) return 203;
+    }
+
     return 0; // All temporal math tests passed
 }

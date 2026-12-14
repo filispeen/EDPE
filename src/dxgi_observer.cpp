@@ -262,7 +262,7 @@ HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_
         edpe::setLastD3D11HResult(result);
         return result;
     }
-    if (edpe::isRunningInEliteProcess() && (flags & DXGI_PRESENT_TEST)) {
+    if ((flags & DXGI_PRESENT_TEST) && edpe::isRunningInEliteProcess()) {
         const HRESULT result = original(swap_chain, sync_interval, flags);
         edpe::setLastD3D11HResult(result);
         return result;

@@ -26,18 +26,24 @@ extern const char* const kBuildConfig;
 extern const char* const kEnabledSdks;
 
 inline bool isRunningInEliteProcess() {
-    wchar_t modulePath[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
-    if (!len || len >= MAX_PATH) return false;
-    std::wstring filename = std::filesystem::path(modulePath).filename().wstring();
-    for (auto& ch : filename) ch = static_cast<wchar_t>(towlower(ch));
-    return filename.find(L"elitedangerous") != std::wstring::npos;
+    static const bool s_inElite = []() {
+        wchar_t modulePath[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
+        if (!len || len >= MAX_PATH) return false;
+        std::wstring filename = std::filesystem::path(modulePath).filename().wstring();
+        for (auto& ch : filename) ch = static_cast<wchar_t>(towlower(ch));
+        return filename.find(L"elitedangerous") != std::wstring::npos;
+    }();
+    return s_inElite;
 }
 
 // Used to apply Proton/Wine on Linux compatibility defaults (e.g. DirectInput keyboard proxy).
 inline bool isRunningUnderWine() {
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+    static const bool s_underWine = []() {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+    }();
+    return s_underWine;
 }
 
 class Config {
@@ -110,6 +116,30 @@ public:
         taaForceAniso16x = GetPrivateProfileIntW(L"TAA", L"ForceAniso16x", 1, path.c_str()) != 0;
         taaDebugView = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"TAA", L"DebugView", 0, path.c_str())), 0, 4);
 
+        dittoSrPreset = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"DittoSR", L"Preset", 0, path.c_str())), 0, 2);
+
+        wchar_t dittoBuf[64]{};
+        GetPrivateProfileStringW(L"DittoSR", L"FrameWeight", L"1.00", dittoBuf, 64, path.c_str());
+        dittoSrFrameWeight = static_cast<float>(_wtof(dittoBuf));
+        if (!std::isfinite(dittoSrFrameWeight)) dittoSrFrameWeight = 1.0f;
+        dittoSrFrameWeight = std::clamp(dittoSrFrameWeight, 0.25f, 4.0f);
+
+        GetPrivateProfileStringW(L"DittoSR", L"Sharpness", L"0.60", dittoBuf, 64, path.c_str());
+        dittoSrSharpness = static_cast<float>(_wtof(dittoBuf));
+        if (!std::isfinite(dittoSrSharpness)) dittoSrSharpness = 0.60f;
+        dittoSrSharpness = std::clamp(dittoSrSharpness, 0.0f, 1.0f);
+
+        dittoSrSharpenMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"DittoSR", L"SharpenMode", 0, path.c_str())), 0, 2);
+
+        GetPrivateProfileStringW(L"DittoSR", L"AntiShimmer", L"-1.00", dittoBuf, 64, path.c_str());
+        dittoSrAntiShimmer = static_cast<float>(_wtof(dittoBuf));
+        if (!std::isfinite(dittoSrAntiShimmer)) dittoSrAntiShimmer = -1.0f;
+        if (dittoSrAntiShimmer < 0.0f) dittoSrAntiShimmer = -1.0f;
+        else dittoSrAntiShimmer = std::clamp(dittoSrAntiShimmer, 0.0f, 0.90f);
+
+        dittoSrHistory10Bit = GetPrivateProfileIntW(L"DittoSR", L"History10Bit", 0, path.c_str()) != 0;
+        dittoSrDebugView = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"DittoSR", L"DebugView", 0, path.c_str())), 0, 4);
+
         frameGenBackend = GetPrivateProfileIntW(L"FrameGeneration", L"Backend", 0, path.c_str());
         if (frameGenBackend < 0 || frameGenBackend > 2) frameGenBackend = 0;
         frameGenMultiplier = GetPrivateProfileIntW(L"FrameGeneration", L"Multiplier", 2, path.c_str());
@@ -120,6 +150,7 @@ public:
         frameGenDynamicTargetFps = static_cast<float>(_wtof(fgTargetBuf));
         if (frameGenDynamicTargetFps < 0.0f || frameGenDynamicTargetFps > 1000.0f) frameGenDynamicTargetFps = 0.0f;
         frameGenReflexBoost = GetPrivateProfileIntW(L"FrameGeneration", L"ReflexBoost", 0, path.c_str()) != 0;
+        frameGenDilateMvec = GetPrivateProfileIntW(L"FrameGeneration", L"DilateMvec", 0, path.c_str()) != 0;
 
         wchar_t fpsLimitBuf[64]{};
         GetPrivateProfileStringW(L"FrameLimiter", L"GameFpsLimit", L"0.0", fpsLimitBuf, 64, path.c_str());
@@ -179,6 +210,8 @@ public:
         if (motionScale < 0.0f || motionScale > 2.0f) motionScale = 1.0f;
         residualFlowEnabled = GetPrivateProfileIntW(L"Motion", L"ResidualFlow", 0, path.c_str()) != 0;
         stationMotionEnabled = GetPrivateProfileIntW(L"Motion", L"StationMotion", 1, path.c_str()) != 0;
+        optimizedStationsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStations", 1, path.c_str()) != 0;
+        optimizedStationSunShadowsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStationSunShadows", 1, path.c_str()) != 0;
         emissiveReactiveEnabled = GetPrivateProfileIntW(L"Motion", L"EmissiveReactive", 1, path.c_str()) != 0;
         GetPrivateProfileStringW(L"Motion", L"EmissiveReactiveScale", L"0.85", buf, 64, path.c_str());
         emissiveReactiveScale = static_cast<float>(_wtof(buf));
@@ -305,6 +338,32 @@ public:
         if (!std::isfinite(loadingScreenDancerSpeed) || loadingScreenDancerSpeed < 0.1f || loadingScreenDancerSpeed > 5.0f) {
             loadingScreenDancerSpeed = 1.0f;
         }
+
+        iniCameraTraceEnabled = GetPrivateProfileIntW(L"Diagnostics", L"CameraTrace", 0, path.c_str()) != 0;
+        const int traceMaxFramesVal = static_cast<int>(
+            GetPrivateProfileIntW(L"Diagnostics", L"CameraTraceMaxFrames", 300, path.c_str()));
+        iniCameraTraceMaxFrames = static_cast<unsigned>(std::clamp(traceMaxFramesVal, 10, 1000));
+        iniCameraTraceMvReadback = GetPrivateProfileIntW(L"Diagnostics", L"CameraTraceMvReadback", 0, path.c_str()) != 0;
+        iniCameraTraceOnFootOnly = GetPrivateProfileIntW(L"Diagnostics", L"CameraTraceOnFootOnly", 1, path.c_str()) != 0;
+
+        cameraTraceEnabled = iniCameraTraceEnabled;
+        cameraTraceMaxFrames = iniCameraTraceMaxFrames;
+        cameraTraceMvReadback = iniCameraTraceMvReadback;
+        cameraTraceOnFootOnly = iniCameraTraceOnFootOnly;
+
+        auto applyBoolEnvOverride = [](const wchar_t* name, bool& target) {
+            wchar_t envBuf[16]{};
+            const DWORD envLen = GetEnvironmentVariableW(
+                name, envBuf, static_cast<DWORD>(sizeof(envBuf) / sizeof(envBuf[0])));
+            if (envLen == 1 && envBuf[0] == L'1') {
+                target = true;
+            } else if (envLen == 1 && envBuf[0] == L'0') {
+                target = false;
+            }
+        };
+        applyBoolEnvOverride(L"EDPE_CAMERA_TRACE", cameraTraceEnabled);
+        applyBoolEnvOverride(L"EDPE_CAMERA_TRACE_MV", cameraTraceMvReadback);
+        applyBoolEnvOverride(L"EDPE_CAMERA_TRACE_ON_FOOT_ONLY", cameraTraceOnFootOnly);
     }
 
     void save() {
@@ -377,12 +436,22 @@ public:
         appendBool("ForceAniso16x", taaForceAniso16x);
         appendInt("DebugView", taaDebugView);
 
+        appendSection("DittoSR");
+        appendInt("Preset", dittoSrPreset);
+        appendFloat("FrameWeight", "%.2f", dittoSrFrameWeight);
+        appendFloat("Sharpness", "%.2f", dittoSrSharpness);
+        appendInt("SharpenMode", dittoSrSharpenMode);
+        appendFloat("AntiShimmer", "%.2f", dittoSrAntiShimmer);
+        appendBool("History10Bit", dittoSrHistory10Bit);
+        appendInt("DebugView", dittoSrDebugView);
+
         appendSection("FrameGeneration");
         appendInt("Backend", frameGenBackend);
         appendInt("Multiplier", frameGenMultiplier);
         appendBool("DynamicMfg", frameGenDynamicMfg);
         appendFloat("DynamicTargetFps", "%.1f", frameGenDynamicTargetFps);
         appendBool("ReflexBoost", frameGenReflexBoost);
+        appendBool("DilateMvec", frameGenDilateMvec);
 
         appendSection("FrameLimiter");
         appendFloat("GameFpsLimit", "%.1f", gameFpsLimit);
@@ -418,6 +487,10 @@ public:
         appendBool("StationMotion", stationMotionEnabled);
         appendBool("EmissiveReactive", emissiveReactiveEnabled);
         appendFloat("EmissiveReactiveScale", "%.2f", emissiveReactiveScale);
+
+        appendSection("Optimizations");
+        appendBool("OptimizedStations", optimizedStationsEnabled);
+        appendBool("OptimizedStationSunShadows", optimizedStationSunShadowsEnabled);
 
         appendSection("Overlay");
         appendBool("ShowPerfOverlay", showPerfOverlay);
@@ -494,6 +567,17 @@ public:
         appendBool("DancerSpin", loadingScreenDancerSpin);
         appendBool("DancerAllHolograms", loadingScreenDancerAllHolograms);
         appendFloat("DancerSpeed", "%.2f", loadingScreenDancerSpeed);
+
+        if (iniCameraTraceEnabled != false ||
+            iniCameraTraceMaxFrames != 300u ||
+            iniCameraTraceMvReadback != false ||
+            iniCameraTraceOnFootOnly != true) {
+            appendSection("Diagnostics");
+            appendBool("CameraTrace", iniCameraTraceEnabled);
+            appendUInt("CameraTraceMaxFrames", iniCameraTraceMaxFrames);
+            appendBool("CameraTraceMvReadback", iniCameraTraceMvReadback);
+            appendBool("CameraTraceOnFootOnly", iniCameraTraceOnFootOnly);
+        }
 
         return out;
     }
@@ -688,23 +772,81 @@ public:
 
     static EliteGraphicsWarnings readEliteGraphicsWarnings() {
         static ULONGLONG s_lastCheckTick = 0;
+        static std::filesystem::path s_gfxDir;
+        static std::filesystem::path s_cachedCfgPath;
+        static FILETIME s_lastWriteTime{};
+        static DWORD s_lastFileSize = 0;
+        static bool s_hasReadOnce = false;
         static EliteGraphicsWarnings s_cached{};
         const ULONGLONG now = GetTickCount64();
         if (s_lastCheckTick != 0 && (now - s_lastCheckTick) < 5000ull) {
             return s_cached;
         }
         s_lastCheckTick = now;
-        s_cached = {};
-        if (!edpe::isRunningInEliteProcess()) return s_cached;
-        const std::filesystem::path cfgPath = resolveEliteGraphicsConfigPath();
-        if (cfgPath.empty()) return s_cached;
-        std::ifstream inFile(cfgPath, std::ios::binary);
-        if (!inFile) return s_cached;
+        if (!edpe::isRunningInEliteProcess()) {
+            s_cached = {};
+            return s_cached;
+        }
+        if (s_gfxDir.empty()) {
+            wchar_t localAppData[MAX_PATH]{};
+            const DWORD envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+            if (!envLen || envLen >= MAX_PATH) {
+                s_cached = {};
+                return s_cached;
+            }
+            s_gfxDir = std::filesystem::path(localAppData) /
+                L"Frontier Developments" / L"Elite Dangerous" / L"Options" / L"Graphics";
+        }
+
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        bool haveAttr = false;
+        if (!s_cachedCfgPath.empty()) {
+            if (GetFileAttributesExW(s_cachedCfgPath.c_str(), GetFileExInfoStandard, &attr)) {
+                haveAttr = true;
+                if (s_hasReadOnce &&
+                    attr.ftLastWriteTime.dwLowDateTime == s_lastWriteTime.dwLowDateTime &&
+                    attr.ftLastWriteTime.dwHighDateTime == s_lastWriteTime.dwHighDateTime &&
+                    attr.nFileSizeLow == s_lastFileSize) {
+                    return s_cached;
+                }
+            } else {
+                s_cachedCfgPath.clear();
+            }
+        }
+        if (s_cachedCfgPath.empty()) {
+            s_cachedCfgPath = resolveEliteGraphicsConfigPathInDir(s_gfxDir);
+            if (s_cachedCfgPath.empty()) {
+                s_cached = {};
+                s_hasReadOnce = false;
+                return s_cached;
+            }
+            if (GetFileAttributesExW(s_cachedCfgPath.c_str(), GetFileExInfoStandard, &attr)) {
+                haveAttr = true;
+                if (s_hasReadOnce &&
+                    attr.ftLastWriteTime.dwLowDateTime == s_lastWriteTime.dwLowDateTime &&
+                    attr.ftLastWriteTime.dwHighDateTime == s_lastWriteTime.dwHighDateTime &&
+                    attr.nFileSizeLow == s_lastFileSize) {
+                    return s_cached;
+                }
+            }
+        }
+
+        std::ifstream inFile(s_cachedCfgPath, std::ios::binary);
+        if (!inFile) {
+            s_cached = {};
+            return s_cached;
+        }
         std::string content((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
+        s_cached = {};
         s_cached.aaMode = parseEliteAaModeXml(content);
         s_cached.terrainCheckerboard = parseEliteTerrainCheckerboardXml(content);
         s_cached.aoQuality = parseEliteAoQualityXml(content);
         s_cached.ssaaMultiplier = parseEliteSsaaMultiplierXml(content);
+        if (haveAttr) {
+            s_lastWriteTime = attr.ftLastWriteTime;
+            s_lastFileSize = attr.nFileSizeLow;
+            s_hasReadOnce = true;
+        }
         return s_cached;
     }
 
@@ -780,11 +922,11 @@ public:
         }
         s_lastCheckTick = now;
 
-        const std::filesystem::path dispPath = resolveEliteDisplaySettingsPath();
-        if (dispPath.empty()) return s_cached;
+        static const std::filesystem::path s_dispPath = resolveEliteDisplaySettingsPath();
+        if (s_dispPath.empty()) return s_cached;
 
         WIN32_FILE_ATTRIBUTE_DATA attr{};
-        if (GetFileAttributesExW(dispPath.c_str(), GetFileExInfoStandard, &attr)) {
+        if (GetFileAttributesExW(s_dispPath.c_str(), GetFileExInfoStandard, &attr)) {
             if (s_hasReadOnce &&
                 attr.ftLastWriteTime.dwLowDateTime == s_lastWriteTime.dwLowDateTime &&
                 attr.ftLastWriteTime.dwHighDateTime == s_lastWriteTime.dwHighDateTime &&
@@ -795,7 +937,7 @@ public:
             s_lastFileSize = attr.nFileSizeLow;
         }
 
-        std::ifstream inFile(dispPath, std::ios::binary);
+        std::ifstream inFile(s_dispPath, std::ios::binary);
         if (!inFile) return s_cached;
         std::string content((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
         s_cached = parseEliteDisplaySettingsXml(content);
@@ -881,6 +1023,13 @@ public:
     float taaRcasSharpness = 0.30f;
     bool taaForceAniso16x = true;
     int taaDebugView = 0; // 0=Off, 1=Disocclusion, 2=ThinFeatureLock, 3=LumaInstability, 4=SampleCount
+    int dittoSrPreset = 0; // 0=Stability, 1=Default (DittoSR), 2=Motion
+    float dittoSrFrameWeight = 1.0f;
+    float dittoSrSharpness = 0.60f;
+    int dittoSrSharpenMode = 0; // 0=CAS, 1=RCAS, 2=Off
+    float dittoSrAntiShimmer = -1.0f; // <0=Auto, 0=Off, 0..0.90=manual
+    bool dittoSrHistory10Bit = false;
+    int dittoSrDebugView = 0; // 0=Off, 1=Motion, 2=NewFrameShare, 3=Stability, 4=ClipCutConf
     bool autoSyncEliteConfig = true;
     bool preserveNativeUi = true;
     bool preserveCockpitHud = true;
@@ -891,6 +1040,7 @@ public:
     bool frameGenDynamicMfg = false;
     float frameGenDynamicTargetFps = 0.0f;
     bool frameGenReflexBoost = false;
+    bool frameGenDilateMvec = false;
 
     float gameFpsLimit = 0.0f;
 
@@ -936,6 +1086,8 @@ public:
     float motionScale = 1.0f;
     bool residualFlowEnabled = false;
     bool stationMotionEnabled = true;
+    bool optimizedStationsEnabled = true;
+    bool optimizedStationSunShadowsEnabled = true;
     bool emissiveReactiveEnabled = true;
     float emissiveReactiveScale = 0.85f;
 
@@ -1033,6 +1185,16 @@ public:
     bool loadingScreenDancerSpin = true;
     bool loadingScreenDancerAllHolograms = false;
     float loadingScreenDancerSpeed = 1.0f;
+
+    bool cameraTraceEnabled = false;
+    unsigned cameraTraceMaxFrames = 300;
+    bool cameraTraceMvReadback = false;
+    bool cameraTraceOnFootOnly = true;
+
+    bool iniCameraTraceEnabled = false;
+    unsigned iniCameraTraceMaxFrames = 300;
+    bool iniCameraTraceMvReadback = false;
+    bool iniCameraTraceOnFootOnly = true;
 };
 
 } // namespace edpe

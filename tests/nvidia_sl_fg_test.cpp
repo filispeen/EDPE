@@ -13,7 +13,6 @@
 #endif
 
 #include <chrono>
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <d3d11_4.h>
@@ -79,6 +78,11 @@ int runUnitChecks() {
     REQUIRE(backend.backendType() == edpe::FrameGenerationBackend::NvidiaDlssG);
     uint32_t genCount = 99;
     edpe::FrameGenerationInputs dummy{};
+    REQUIRE(!dummy.motionVectorsDilated);
+    REQUIRE(!edpe::shouldMarkSlMotionVectorsDilated(dummy));
+    dummy.motionVectorsDilated = true;
+    REQUIRE(edpe::shouldMarkSlMotionVectorsDilated(dummy));
+    dummy.motionVectorsDilated = false;
     REQUIRE(!backend.evaluate(nullptr, dummy, true, 1, &genCount));
     REQUIRE(genCount == 0);
 
@@ -94,6 +98,42 @@ int runUnitChecks() {
     backend.setDebugView(false);
     REQUIRE(!backend.isDebugViewEnabled());
     REQUIRE(backend.presentsRealFrame());
+
+    // Task 3: Streamline SDK contract helpers (renderingGameFrames + reprojection transpose).
+    REQUIRE(edpe::shouldSetSlRenderingGameFrames(false));
+    REQUIRE(!edpe::shouldSetSlRenderingGameFrames(true));
+
+    enum class MockBool : uint32_t { eFalse = 0, eTrue = 1 };
+    struct MockConstsEnum {
+        MockBool renderingGameFrames = MockBool::eFalse;
+    };
+    struct MockConstsBool {
+        bool renderingGameFrames = false;
+    };
+    struct MockConstsNoField {
+        int sentinel = 42;
+    };
+
+    REQUIRE(edpe::hasSlRenderingGameFramesField<MockConstsEnum>());
+    REQUIRE(edpe::hasSlRenderingGameFramesField<MockConstsBool>());
+    REQUIRE(!edpe::hasSlRenderingGameFramesField<MockConstsNoField>());
+
+    MockConstsEnum mcEnum{};
+    edpe::assignSlRenderingGameFrames(mcEnum, true);
+    REQUIRE(mcEnum.renderingGameFrames == MockBool::eTrue);
+    edpe::assignSlRenderingGameFrames(mcEnum, false);
+    REQUIRE(mcEnum.renderingGameFrames == MockBool::eFalse);
+
+    MockConstsBool mcBool{};
+    edpe::assignSlRenderingGameFrames(mcBool, true);
+    REQUIRE(mcBool.renderingGameFrames);
+    edpe::assignSlRenderingGameFrames(mcBool, false);
+    REQUIRE(!mcBool.renderingGameFrames);
+
+    MockConstsNoField mcNoField{};
+    edpe::assignSlRenderingGameFrames(mcNoField, true);
+    REQUIRE(mcNoField.sentinel == 42);
+
     return 0;
 }
 

@@ -16,7 +16,7 @@ This document synthesizes comprehensive SDK, reverse-engineering, and open-sourc
 | **13** | D3D11 / D3D12 Interoperability (`D3D11D3D12Bridge` + `D3D12ProxyPresenter`) | [phase-13-d3d11-d3d12-interop-research.md](phase-13-d3d11-d3d12-interop-research.md) | `Verified in-game (v0.8.0)` |
 | **14** | AMD FSR Frame Generation (`AmdFsrFgBackend` + `FgUiPackPass` + `FgRuntime`) | [phase-14-amd-fsr-frame-generation-research.md](phase-14-amd-fsr-frame-generation-research.md) | `Verified in-game (v0.8.0)` |
 | **15** | NVIDIA Streamline / DLSS Frame Generation (`NvidiaStreamlineFgBackend`) | [phase-15-nvidia-streamline-dlssg-research.md](phase-15-nvidia-streamline-dlssg-research.md) | `Capability-gated prototype (awaiting RTX 40+/50+)` |
-| **16** | Intel XeSS, AMD FSR 4.1.2 & DittoSR (D3D12 Interop) | [phase-16-intel-xess-research.md](phase-16-intel-xess-research.md) | `Planned` |
+| **16** | Intel XeSS, AMD FSR 4.1.2 & DittoSR | [phase-16-intel-xess-research.md](phase-16-intel-xess-research.md) | `In Progress (FSR 4.1.2 verified by DoctorEvil; DittoSR D3D11 implemented; XeSS planned)` |
 | **17** | Low-Latency Integration (Reflex & Anti-Lag 2; `FrameLimiter` shipped) | [phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) | `Planned (FrameLimiter implemented)` |
 | **18** | NVIDIA DLSS-NR (DLSS-RR / `dlssd`) | [phase-18-nvidia-dlss-rr-research.md](phase-18-nvidia-dlss-rr-research.md) | `Research` |
 | **19** | Third-Party Mod Compatibility (`[Proxy] ChainDxgiDll` shipped; EDHM hardening planned) | [phase-19-mod-compatibility-research.md](phase-19-mod-compatibility-research.md) | `Partial (DXGI chaining implemented)` |
