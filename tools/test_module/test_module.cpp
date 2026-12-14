@@ -922,11 +922,13 @@ extern "C" __declspec(dllexport) int EdpeDebugInit(const EdpeDebugHost* host, Ed
     // them after init and refuses a half-filled table).
     out->version = EDPE_DEBUG_API_VERSION;
     // Size before version: an undersized host table makes the version read unsafe. The threshold
-    // is the full struct: every member this module calls must be covered, not just the first
-    // few. Major must match exactly; a newer minor is accepted (appended members only — the
-    // module reads what its size threshold covers). v1 hosts (version < 2.0 packed) are
-    // refused, not adapted.
-    if (host->size < sizeof(EdpeDebugHost)) return 0;
+    // is the offset of the first optional member (dredArmed, ABI v2.1): every member this module
+    // calls *unconditionally* must be covered, but dredArmed/dredTrackedCount/wantsFrame are
+    // documented optional (api.h) and every call site null-checks them, so a v2.0 host that stops
+    // before dredArmed is accepted, not refused. Major must match exactly; a newer minor is
+    // accepted (appended members only — the module reads what its size threshold covers). v1 hosts
+    // (version < 2.0 packed) are refused, not adapted.
+    if (host->size < static_cast<uint32_t>(offsetof(EdpeDebugHost, dredArmed))) return 0;
     if ((host->version >> 16) != EDPE_DEBUG_API_MAJOR) return 0;
     // The host table lives on the host's stack during init: keep a copy, byte count clamped to
     // what the host declared (a newer host may append members; uncovered pointers stay NULL and
