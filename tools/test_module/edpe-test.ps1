@@ -266,9 +266,26 @@ function Invoke-Build([string]$repo, [string]$sha) {
             $src = Join-Path $work "src-$sha"
             if (Test-Path $src) { Remove-Item $src -Recurse -Force }
             New-Item -ItemType Directory -Force $src | Out-Null
-            & git -C $repo archive --format=zip $sha | Expand-Archive -DestinationPath $src -Force
+            # Expand-Archive takes a file path, not piped zip bytes: write the archive first (-o).
+            $zip = Join-Path $work "src-$sha.zip"
+            & git -C $repo archive --format=zip -o $zip $sha
             if ($LASTEXITCODE -ne 0) { throw "git archive $sha failed with exit code $LASTEXITCODE" }
+            Expand-Archive -Path $zip -DestinationPath $src -Force
             if (-not (Test-Path (Join-Path $src 'CMakeLists.txt'))) { throw "git archive of $sha produced no CMakeLists.txt in $src" }
+            # external\ (SDKs, imgui) is not tracked: the export has none. Junction the checkout's
+            # copy so cmake finds it, mirroring the worktree path below.
+            $ext = if ($ExternalDir) { $ExternalDir } else { Join-Path $repo 'external' }
+            if (-not (Test-Path $ext) -and -not $ExternalDir) {
+                $common = (& git -C $repo rev-parse --git-common-dir 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $common) {
+                    $main = Split-Path ([IO.Path]::GetFullPath([IO.Path]::Combine($repo, $common))) -Parent
+                    if (Test-Path (Join-Path $main 'external')) { $ext = Join-Path $main 'external' }
+                }
+            }
+            if (Test-Path $ext) { New-Item -ItemType Junction -Path (Join-Path $src 'external') -Target $ext | Out-Null }
+            else { throw "external folder not found: $ext. Run 'git submodule update --init --recursive' and fetch the SDKs as BUILD.md describes, or pass -ExternalDir." }
+            # One build dir per source tree: a cache configured for $repo refuses -S src-$sha.
+            $build = Join-Path $work "build-test-$sha"
         }
         Invoke-Native cmake @('-S', $src, '-B', $build, '-A', 'x64', '-DEDPE_BUILD_TEST_MODULE=ON')
         Invoke-Native cmake @('--build', $build, '--config', 'Release', '--target', 'EDPE_DXGI', 'edpe_debug', 'test_module_report_test', '--parallel')
@@ -543,6 +560,8 @@ function Invoke-Collect([string]$game) {
     # the present-mode regression without opening PresentMon. Needs python; skipped silently otherwise.
     $timeline = Join-Path $PSScriptRoot 'present_mode_timeline.py'
     if ((Test-Path $timeline) -and (Get-Command python -ErrorAction SilentlyContinue)) {
+        # Assign before the loop: the failure branch below writes environment.txt too.
+        $envFile = Join-Path $dest 'environment.txt'
         foreach ($cap in Get-ChildItem $dest -Filter 'edpe-capture-*' -Directory) {
             "--- present-mode timeline: $($cap.Name)"
             $tl = & python -I $timeline $cap.FullName 2>&1
@@ -556,7 +575,6 @@ function Invoke-Collect([string]$game) {
                 continue
             }
             $tl | Write-Host
-            $envFile = Join-Path $dest 'environment.txt'
             Add-Content $envFile ''
             Add-Content $envFile "present-mode timeline: $($cap.Name)"
             $tl | ForEach-Object { Add-Content $envFile $_ }
