@@ -214,7 +214,7 @@ std::filesystem::path hostDirectory() {
 
 std::filesystem::path g_edpeIniPath;  // edpe.ini beside dxgi.dll (the game folder)
 
-// [Test] Dred lives in debug_dred.cpp: EdpeDebugDredRefresh() there reads the ini once
+// [Test] Dred lives in debug_dred.cpp: refreshDredFlagOnce() there reads the ini once
 // (std::call_once) and caches it in g_edpeDredEnabled, triggered by the gated DRED wrappers on
 // first device creation — so a bridge initialized before any EdpeDebugTick, and a session without
 // edpe_debug.dll, still arm DRED from the ini. hostSetDredEnabled (the developer window's
@@ -222,7 +222,7 @@ std::filesystem::path g_edpeIniPath;  // edpe.ini beside dxgi.dll (the game fold
 
 void hostGetRenderSize(int* rw, int* rh, int* ow, int* oh);  // defined below
 
-int hostDredEnabled() { EdpeDebugDredRefresh(); return EdpeDebugDredEnabled() ? 1 : 0; }
+int hostDredEnabled() { if (g_edpeDredFns.refresh) g_edpeDredFns.refresh(); return EdpeDebugDredEnabled() ? 1 : 0; }
 
 void hostSetDredEnabled(int enabled) {
     if (g_edpeIniPath.empty()) g_edpeIniPath = hostDirectory() / L"edpe.ini";
@@ -415,7 +415,7 @@ void EdpeDebugTick(bool devMode, bool menuVisible) {
     // Refresh [Test] Dred before the module-load gate: the ini flag must be cached even when
     // edpe_debug.dll is absent, so DRED still arms from the ini (the gated wrappers in
     // debug_dred.h trigger the same call_once on first device creation).
-    EdpeDebugDredRefresh();  // exactly one GetPrivateProfileIntW per process (std::call_once)
+    if (g_edpeDredFns.refresh) g_edpeDredFns.refresh();  // exactly one GetPrivateProfileIntW per process (std::call_once), defined in debug_dred.cpp
     if (!g.tried) tryLoad();
     // No per-frame work while the module is not loaded: no consumer for tick/timeline/poll.
     if (!g.ok) return;
