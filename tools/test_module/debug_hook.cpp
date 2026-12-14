@@ -295,6 +295,11 @@ void tryLoad() {
     // MODULE_TABLE_SIZE_MIN below grew with the struct, an older module is refused by size.
     host.dredArmed = []() -> int { return EdpeDredArmed() ? 1 : 0; };
     host.dredTrackedCount = []() -> int { return static_cast<int>(EdpeDredTrackedCount()); };
+    // ABI v2.2: the module reports whether it wants a per-frame draw with the menu closed
+    // (capture banner / status overlay); UiOnPresent adds it to its early-return condition.
+    // The module's tick() writes g_cap.wantsFrame each frame; EdpeDebugTick polls it after
+    // tick() and caches it in s_wantsFrame, which this lambda reads.
+    host.wantsFrame = []() -> int { return s_wantsFrame.load(std::memory_order_relaxed) ? 1 : 0; };
 
     g.module.size = sizeof(g.module);
 
@@ -412,9 +417,12 @@ void EdpeDebugTick(bool devMode, bool menuVisible) {
     if (!g.tried) tryLoad();
     // No per-frame work while the module is not loaded: no consumer for tick/timeline/poll.
     if (!g.ok) return;
+    g.module.tick();
+    // ABI v2.2: the module's tick() publishes s_wantsFrame (defined in debug_hook.h, shared by
+    // host and module) each frame while a capture banner / self-test / status overlay is live.
+    // UiOnPresent reads it through EdpeDebugWantsFrame() below.
     logTimeline(menuVisible);
     EdpeDredPoll();
-    if (g.ok && g.module.tick) g.module.tick();
 }
 
 void EdpeDebugFrame(bool devMode, bool menuVisible) {
@@ -422,4 +430,12 @@ void EdpeDebugFrame(bool devMode, bool menuVisible) {
     if (!g.tried) tryLoad();
     if (!g.ok) return;  // unloaded module: no per-frame work at all (see EdpeDebugTick)
     g.module.frame(menuVisible ? 1 : 0);
+}
+
+bool EdpeDebugWantsFrame(bool devMode) {
+    if (!devMode) return false;
+    // Cheap flag read first: while the module never asked for a frame (the common case — no
+    // capture, no overlay), do not pay the tryLoad()/ABI handshake at all. Once the module is
+    // loaded and has an active capture or banner, s_wantsFrame stays set until frame() clears it.
+    return s_wantsFrame.load(std::memory_order_relaxed);
 }

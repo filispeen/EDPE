@@ -23,10 +23,13 @@
 //   Build=<text>     free-text build identifier copied into the report (the driver script writes branch@commit)
 #include "edpe_debug_api.h"
 
+#include "debug_hook.h"  // s_wantsFrame: the module's tick() publishes it, EdpeDebugTick polls it (host + module share this header)
+
 #include "imgui.h"
 
 #include <windows.h>
 #include <dwmapi.h>
+#include <atomic>
 #include <cstddef>
 
 #include <algorithm>
@@ -866,6 +869,13 @@ void tick() {
 
     tickRun();
     tickCapture();
+
+    // ABI v2.2: publish wantsFrame so UiOnPresent keeps the overlay alive for banner/status
+    // drawing while the menu is closed (owner #58 round 7 point 5). EdpeDebugTick polls the
+    // host's wantsFrame lambda right after tick() returns and caches it host-side.
+    const bool want = g_run.state != RunState::Idle || g_cap.active || !g_cap.banner.empty() ||
+                      !g_cap.statusText.empty();
+    s_wantsFrame.store(want, std::memory_order_relaxed);
 }
 
 // Runs only while the EDPE menu or the performance overlay is drawing: UI only.

@@ -18,7 +18,7 @@
 // Packed ABI version: (major << 16) | minor. The v1 constant EDPE_DEBUG_API_VERSION is
 // removed, not kept as an alias: both sides must agree on the pair.
 #define EDPE_DEBUG_API_MAJOR 2u
-#define EDPE_DEBUG_API_MINOR 1u
+#define EDPE_DEBUG_API_MINOR 2u
 #define EDPE_DEBUG_API_VERSION ((EDPE_DEBUG_API_MAJOR << 16) | EDPE_DEBUG_API_MINOR)
 
 #ifdef __cplusplus
@@ -119,6 +119,14 @@ struct EdpeDebugHost {
     // then falls back to dredEnabled() only.
     int (*dredArmed)(void);                         // 1 once DRED settings were forced on this session
     int (*dredTrackedCount)(void);                  // bridge devices currently tracked for removal reporting
+
+    // ABI v2.2 (appended at the end: every existing member keeps its offset; minor bump).
+    // 1 while the module wants a per-frame draw even with the EDPE menu closed — an active
+    // self-test, a capture phase banner, or the status overlay. The module's tick() publishes
+    // it (shared s_wantsFrame, debug_hook.h); the host reads it in UiOnPresent's early-return
+    // condition through EdpeDebugWantsFrame() so the banner keeps drawing with the menu shut.
+    // Optional: an older module leaves it NULL and never asks for a frame on its own.
+    int (*wantsFrame)(void);                        // 1 while capture/banner/status overlay is active
 };
 
 struct EdpeDebugModule {
