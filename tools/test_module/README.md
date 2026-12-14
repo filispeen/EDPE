@@ -32,9 +32,12 @@ Full workflow documentation: [docs/developer-test-harness.md](../../docs/develop
 - CI: standard runners have no GPU or desktop session, so they build with the option OFF and
   run only the offline tests (`test_module_report` parses a fixture report through the module's
   exported parser; no GPU, no game).
-- Test builds (`.github/workflows/test-build.yml`, test branches only): builds with
-  `-DEDPE_BUILD_TEST_MODULE=ON`; `edpe_debug.dll` ships inside the existing dxgi bundle
-  (staged by CMake), never standalone. master's workflow does not set the option.
+- Test builds (`.github/workflows/test-build.yml`, test branches only): the workflow does **not**
+  set `-DEDPE_BUILD_TEST_MODULE` in its own Configure step (it delegates to the reusable
+  `build-edpe` action, which likewise does not set it). The option defaults to `OFF`
+  (`CMakeLists.txt:53`), so a test build ships the module only when someone passes
+  `-DEDPE_BUILD_TEST_MODULE=ON` explicitly (or flips the default). When built, `edpe_debug.dll`
+  ships inside the existing dxgi bundle (staged by CMake), never standalone.
 
 ## DRED toggle
 
