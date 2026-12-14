@@ -457,6 +457,57 @@ int main() {
             return fail(61, "parseEliteAoQualityXml invalid/out-of-range != -1");
         }
     }
+
+    // 10. Startup Elite graphics config sync XML rules (Issue #59).
+    {
+        const std::string baseXml =
+            "<Graphics><SSAAMultiplier>0.500000</SSAAMultiplier>"
+            "<UpscalingQuality>2</UpscalingQuality><AAMode>4</AAMode></Graphics>";
+
+        // Bypass (backend=0) must never alter Elite's Custom.*.fxcfg.
+        std::string xmlBypass = baseXml;
+        if (Config::applyEliteGraphicsConfigSyncXml(xmlBypass, 0, 0) || xmlBypass != baseXml) {
+            return fail(62, "backend=0 must not modify Elite XML");
+        }
+
+        // Active upscaler with default/unset mode=0 must preserve user <SSAAMultiplier>
+        // while disabling Cobra's built-in FSR1 (<UpscalingQuality>) and SMAA/FXAA (<AAMode>).
+        std::string xmlDefaultMode = baseXml;
+        if (!Config::applyEliteGraphicsConfigSyncXml(xmlDefaultMode, 2, 0)) {
+            return fail(63, "backend=2 mode=0 expected XML update for UpscalingQuality/AAMode");
+        }
+        if (xmlDefaultMode.find("<SSAAMultiplier>0.500000</SSAAMultiplier>") == std::string::npos ||
+            xmlDefaultMode.find("<UpscalingQuality>0</UpscalingQuality>") == std::string::npos ||
+            xmlDefaultMode.find("<AAMode>0</AAMode>") == std::string::npos) {
+            return fail(64, "backend=2 mode=0 must preserve SSAAMultiplier and zero AA/UpscalingQuality");
+        }
+        // Idempotent on second call.
+        if (Config::applyEliteGraphicsConfigSyncXml(xmlDefaultMode, 2, 0)) {
+            return fail(65, "second sync call on already-clean XML must report unmodified");
+        }
+
+        // TAA-only backend (backend=3, mode=1) preserves <SSAAMultiplier> and disables AA/FSR1.
+        std::string xmlTaa =
+            "<Graphics><SSAAMultiplier>0.750000</SSAAMultiplier>"
+            "<UpscalingQuality>1</UpscalingQuality><AAMode>3</AAMode></Graphics>";
+        if (!Config::applyEliteGraphicsConfigSyncXml(xmlTaa, 3, 1) ||
+            xmlTaa.find("<SSAAMultiplier>0.750000</SSAAMultiplier>") == std::string::npos ||
+            xmlTaa.find("<UpscalingQuality>0</UpscalingQuality>") == std::string::npos ||
+            xmlTaa.find("<AAMode>0</AAMode>") == std::string::npos) {
+            return fail(66, "TAA backend sync must preserve SSAAMultiplier and zero AA/UpscalingQuality");
+        }
+
+        // Explicit sub-native mode (backend=2, mode=4 Performance) updates <SSAAMultiplier> to 0.500000.
+        std::string xmlPerf =
+            "<Graphics><SSAAMultiplier>1.000000</SSAAMultiplier>"
+            "<UpscalingQuality>2</UpscalingQuality><AAMode>4</AAMode></Graphics>";
+        if (!Config::applyEliteGraphicsConfigSyncXml(xmlPerf, 2, 4) ||
+            xmlPerf.find("<SSAAMultiplier>0.500000</SSAAMultiplier>") == std::string::npos ||
+            xmlPerf.find("<UpscalingQuality>0</UpscalingQuality>") == std::string::npos ||
+            xmlPerf.find("<AAMode>0</AAMode>") == std::string::npos) {
+            return fail(67, "explicit Performance mode must set SSAAMultiplier=0.500000 and zero AA/FSR1");
+        }
+    }
 #endif
 
     std::printf("atomic_file_test PASSED\n");
