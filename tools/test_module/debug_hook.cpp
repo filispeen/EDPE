@@ -291,14 +291,16 @@ void tryLoad() {
     host.dredEnabled = hostDredEnabled;
     host.setDredEnabled = hostSetDredEnabled;
     // ABI v2.1 members: live arming state from debug_dred.cpp. The host and module are built
-    // from this tree together (EDPE_BUILD_TEST_MODULE), so the host always provides them;
-    // MODULE_TABLE_SIZE_MIN below grew with the struct, an older module is refused by size.
+    // from this tree together (EDPE_BUILD_TEST_MODULE), so the host always provides them. The
+    // HOST table (EdpeDebugHost) grew with these members; the host's own size is what the
+    // module gates on (EdpeDebugInit), not MODULE_TABLE_SIZE_MIN below, which sizes the
+    // MODULE table (EdpeDebugModule) and did not change in v2.1 (owner #58 round 7 point 13).
     host.dredArmed = []() -> int { return EdpeDredArmed() ? 1 : 0; };
     host.dredTrackedCount = []() -> int { return static_cast<int>(EdpeDredTrackedCount()); };
     // ABI v2.2: the module reports whether it wants a per-frame draw with the menu closed
     // (capture banner / status overlay); UiOnPresent adds it to its early-return condition.
-    // The module's tick() writes g_cap.wantsFrame each frame; EdpeDebugTick polls it after
-    // tick() and caches it in s_wantsFrame, which this lambda reads.
+    // The module's tick() publishes s_wantsFrame (debug_hook.h) each frame; this lambda reads
+    // the cached flag so an older module that never sets it still reports 0 (owner point 5).
     host.wantsFrame = []() -> int { return s_wantsFrame.load(std::memory_order_relaxed) ? 1 : 0; };
 
     g.module.size = sizeof(g.module);
