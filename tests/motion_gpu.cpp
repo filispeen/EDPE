@@ -4343,9 +4343,9 @@ int main() {
             return 631;
         }
 
-        // (d) Corridor wall occlusion guard: skinned NPC 3.4% behind a solid wall (sceneD = 0.0025f,
-        //     NPC rawDepth = 0.0024155f) must be discarded by WeaponMotionTracker::resolve so it
-        //     never bleeds cyan onto corridor walls, while exact-depth NPC passes as kClassWeapon.
+        // (d) Corridor wall occlusion guard: skinned NPC 0.10% behind a solid wall (sceneD = 0.0025f,
+        //     NPC rawDepth = 0.0024975f) must be discarded by WeaponMotionTracker::resolve so it
+        //     never bleeds cyan onto sloped corridor walls, while exact-depth NPC passes as kClassWeapon.
         std::array<std::uint64_t, 16> wall_depths{};
         wall_depths.fill(static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(0.0025f)) |
                          (static_cast<std::uint64_t>(0x04u) << 32));
@@ -4366,8 +4366,8 @@ int main() {
                 -1.0f + xShift, -1.0f, zVal, 1.0f,
             };
         };
-        const auto occl_prev = fillQuad(0.0f, 0.0024155f);
-        const auto occl_cur  = fillQuad(0.5f, 0.0024155f); // -1 px MV, 3.4% behind wall
+        const auto occl_prev = fillQuad(0.0f, 0.0024975f);
+        const auto occl_cur  = fillQuad(0.5f, 0.0024975f); // -1 px MV, 0.10% behind wall
         npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
         uint32_t off5 = 0;
         if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off5, true)) return 633;

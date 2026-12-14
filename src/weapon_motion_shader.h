@@ -147,13 +147,18 @@ PSOut ps_main(VSOut pin) {
         float sceneD = sceneDepth.Load(int3(int2(pin.pos.xy), 0));
         float depthErr = abs(rawDepth - sceneD);
         float depthBase = max(rawDepth, sceneD);
-        float depthTol = (modeParams.x > 1.5)
-            ? max(1e-7, min(max(0.0005 * depthBase, dGrad * 0.5), 0.002 * depthBase))
-            : max(1e-7, min(max(0.01 * depthBase, dGrad * 2.0), 0.05 * depthBase));
+        float depthTol = 0.0;
+        if (modeParams.x > 1.5) {
+            depthTol = (rawDepth < sceneD)
+                ? max(1e-7, min(max(0.0001 * depthBase, dGrad * 0.2), 0.0003 * depthBase))
+                : max(1e-7, min(max(0.0005 * depthBase, dGrad * 0.5), 0.0015 * depthBase));
+        } else {
+            depthTol = max(1e-7, min(max(0.01 * depthBase, dGrad * 2.0), 0.05 * depthBase));
+        }
         if (!(sceneD > 0.0) || !isfinite(sceneD) || depthErr > depthTol) {
             discard;
         }
-        float rankDenom = (modeParams.x > 1.5) ? max(0.002 * sceneD, 1e-7) : max(0.05 * sceneD, 1e-7);
+        float rankDenom = (modeParams.x > 1.5) ? max(0.0015 * sceneD, 1e-7) : max(0.05 * sceneD, 1e-7);
         relErr = saturate(depthErr / rankDenom);
     }
     float2 mv = prevPx - curPx;
