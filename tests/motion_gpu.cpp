@@ -4342,6 +4342,101 @@ int main() {
         if (valid_fast_npc_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
             return 631;
         }
+
+        // (d) Corridor wall occlusion guard: skinned NPC 3.4% behind a solid wall (sceneD = 0.0025f,
+        //     NPC rawDepth = 0.0024155f) must be discarded by WeaponMotionTracker::resolve so it
+        //     never bleeds cyan onto corridor walls, while exact-depth NPC passes as kClassWeapon.
+        std::array<std::uint64_t, 16> wall_depths{};
+        wall_depths.fill(static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(0.0025f)) |
+                         (static_cast<std::uint64_t>(0x04u) << 32));
+        D3D11_SUBRESOURCE_DATA wall_init{wall_depths.data(), 4 * sizeof(std::uint64_t), 0};
+        ComPtr<ID3D11Texture2D> wall_tex;
+        ComPtr<ID3D11ShaderResourceView> wall_srv;
+        if (FAILED(device->CreateTexture2D(&vm_depth_desc, &wall_init, &wall_tex)) ||
+            FAILED(device->CreateShaderResourceView(wall_tex.Get(), &view_desc, &wall_srv))) {
+            return 632;
+        }
+        auto fillQuad = [](float xShift, float zVal) {
+            return std::array<float, 24>{
+                -1.0f + xShift,  1.0f, zVal, 1.0f,
+                 1.0f + xShift,  1.0f, zVal, 1.0f,
+                -1.0f + xShift, -1.0f, zVal, 1.0f,
+                 1.0f + xShift,  1.0f, zVal, 1.0f,
+                 1.0f + xShift, -1.0f, zVal, 1.0f,
+                -1.0f + xShift, -1.0f, zVal, 1.0f,
+            };
+        };
+        const auto occl_prev = fillQuad(0.0f, 0.0024155f);
+        const auto occl_cur  = fillQuad(0.5f, 0.0024155f); // -1 px MV, 3.4% behind wall
+        npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
+        uint32_t off5 = 0;
+        if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off5, true)) return 633;
+        context->UpdateSubresource(npc_tracker.currentSoBuffer(), 0, &quad_box, occl_prev.data(), 0, 0);
+        npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
+        uint32_t off6 = 0;
+        if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off6, true)) return 634;
+        context->UpdateSubresource(npc_tracker.currentSoBuffer(), 0, &quad_box, occl_cur.data(), 0, 0);
+        if (!npc_tracker.resolve(context.Get(), 0.0f, 0.0f, 0.0f, 0.0f, false, wall_srv.Get()) ||
+            !npc_tracker.weaponMotionSrv()) {
+            return 635;
+        }
+        if (!pass.render(wall_srv.Get(), walkPrev, walkPrev, 4, 4,
+                0.0f, 0.0f, 0.0f, 0.0f, false, wall_srv.Get(),
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, npc_tracker.weaponMotionSrv(), nullptr, nullptr, 0u,
+                /*clampCockpit=*/false, /*enableReactiveOutput=*/true, /*inSrv=*/false,
+                nullptr) ||
+            !pass.pixelClassTexture()) {
+            return 636;
+        }
+        context->CopyResource(cls_rb.Get(), pass.pixelClassTexture());
+        if (FAILED(context->Map(cls_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 637;
+        const std::uint8_t occl_cls = (static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch)[1];
+        context->Unmap(cls_rb.Get(), 0);
+        if (occl_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) {
+            return 638;
+        }
+
+        const auto vis_prev = fillQuad(0.0f, 0.0025f);
+        const auto vis_cur  = fillQuad(0.5f, 0.0025f); // -1 px MV at exact wall depth
+        npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
+        uint32_t off7 = 0;
+        if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off7, true)) return 639;
+        context->UpdateSubresource(npc_tracker.currentSoBuffer(), 0, &quad_box, vis_prev.data(), 0, 0);
+        npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
+        uint32_t off8 = 0;
+        if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off8, true)) return 640;
+        context->UpdateSubresource(npc_tracker.currentSoBuffer(), 0, &quad_box, vis_cur.data(), 0, 0);
+        if (!npc_tracker.resolve(context.Get(), 0.0f, 0.0f, 0.0f, 0.0f, false, wall_srv.Get()) ||
+            !npc_tracker.weaponMotionSrv()) {
+            return 641;
+        }
+        if (!pass.render(wall_srv.Get(), walkPrev, walkPrev, 4, 4,
+                0.0f, 0.0f, 0.0f, 0.0f, false, wall_srv.Get(),
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, npc_tracker.weaponMotionSrv(), nullptr, nullptr, 0u,
+                /*clampCockpit=*/false, /*enableReactiveOutput=*/true, /*inSrv=*/false,
+                nullptr) ||
+            !pass.outputTexture() || !pass.pixelClassTexture()) {
+            return 642;
+        }
+        context->CopyResource(readback.Get(), pass.outputTexture());
+        if (FAILED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 643;
+        const auto* vis_row = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch);
+        const float vis_mvx = DirectX::PackedVector::XMConvertHalfToFloat(vis_row[1 * 2 + 0]);
+        const float vis_mvy = DirectX::PackedVector::XMConvertHalfToFloat(vis_row[1 * 2 + 1]);
+        context->Unmap(readback.Get(), 0);
+        if (std::fabs(vis_mvx - (-1.0f)) > 0.05f || std::fabs(vis_mvy) > 0.05f) {
+            return 644;
+        }
+        context->CopyResource(cls_rb.Get(), pass.pixelClassTexture());
+        if (FAILED(context->Map(cls_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 645;
+        const std::uint8_t vis_cls = (static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch)[1];
+        context->Unmap(cls_rb.Get(), 0);
+        if (vis_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
+            return 646;
+        }
     }
 
     // 3) Verify MotionPass direct-write into external shared UAV outputs and clean revert to internal outputs.

@@ -129,7 +129,7 @@ PSOut ps_main(VSOut pin) {
     float2 curPx  = float2((curNdc.x  + 1.0) * 0.5 * viewport.x, (1.0 - curNdc.y)  * 0.5 * viewport.y);
     float2 prevPx = float2((prevNdc.x + 1.0) * 0.5 * viewport.x, (1.0 - prevNdc.y) * 0.5 * viewport.y);
     // Compute screen-space derivatives (including depth gradient) before any discard.
-    float rawDepth = saturate(pin.curClip.z / max(pin.curClip.w, 1e-6));
+    float rawDepth = saturate(pin.pos.z);
     float dGrad = abs(ddx(rawDepth)) + abs(ddy(rawDepth));
     float2 dPrevX = ddx(prevPx);
     float2 dPrevY = ddy(prevPx);
@@ -147,11 +147,14 @@ PSOut ps_main(VSOut pin) {
         float sceneD = sceneDepth.Load(int3(int2(pin.pos.xy), 0));
         float depthErr = abs(rawDepth - sceneD);
         float depthBase = max(rawDepth, sceneD);
-        float depthTol = max(1e-7, min(max(0.01 * depthBase, dGrad * 2.0), 0.05 * depthBase));
+        float depthTol = (modeParams.x > 1.5)
+            ? max(1e-7, min(max(0.0005 * depthBase, dGrad * 0.5), 0.002 * depthBase))
+            : max(1e-7, min(max(0.01 * depthBase, dGrad * 2.0), 0.05 * depthBase));
         if (!(sceneD > 0.0) || !isfinite(sceneD) || depthErr > depthTol) {
             discard;
         }
-        relErr = saturate(depthErr / max(depthTol, 1e-7));
+        float rankDenom = (modeParams.x > 1.5) ? max(0.002 * sceneD, 1e-7) : max(0.05 * sceneD, 1e-7);
+        relErr = saturate(depthErr / rankDenom);
     }
     float2 mv = prevPx - curPx;
     if (jitterDelta.z > 0.5) {
