@@ -75,14 +75,18 @@ public:
                    ID3D11UnorderedAccessView* backbufferUav,
                    UINT outputWidth, UINT outputHeight,
                    bool debugView = false,
-                   float sharpenStrength = 0.0f);
+                   float sharpenStrength = 0.0f,
+                   bool dither8Bit = false,
+                   uint32_t ditherFrame = 0);
     bool compositeToRtv(ID3D11DeviceContext* context,
                         ID3D11ShaderResourceView* worldReconstruction,
                         ID3D11RenderTargetView* targetRtv,
                         UINT outputWidth, UINT outputHeight,
                         bool debugView = false,
                         bool callerRestoresState = false,
-                        float sharpenStrength = 0.0f);
+                        float sharpenStrength = 0.0f,
+                        bool dither8Bit = false,
+                        uint32_t ditherFrame = 0);
 
     ID3D11Texture2D* hdrLayerTexture() const { return hdrLayerTex_.Get(); }
     ID3D11RenderTargetView* hdrLayerRtv() const { return hdrLayerRtv_.Get(); }
@@ -198,7 +202,7 @@ private:
     UINT width_ = 0;
     UINT height_ = 0;
 
-    void updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength);
+    void updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength, float ditherScale, uint32_t ditherFrame, bool ditherIsSrgb);
     UINT cbWidth_ = 0;
     UINT cbHeight_ = 0;
     bool cbHasMult_ = false;
@@ -212,6 +216,9 @@ private:
     float cbBgGamma_ = 1.0f;
     float cbBgAttenGamma_ = 1.0f;
     float cbSharpenStrength_ = 0.0f;
+    float cbDitherScale_ = 0.0f;
+    uint32_t cbDitherFrame_ = 0;
+    bool cbDitherIsSrgb_ = false;
     bool cbValid_ = false;
 };
 

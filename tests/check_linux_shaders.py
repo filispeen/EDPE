@@ -74,6 +74,8 @@ VKD3D_TARGETS: list[tuple[str, str, str, str, list[str]]] = [
     ("src/flare_stab.h", "kFlareStabilizeDepthCsHlsl", "cs_main", "cs_5_0", []),
     ("src/flare_stab.h", "kFlareColorStabCsHlsl", "cs_main", "cs_5_0", []),
     ("src/flare_stab.h", "kFlareAddCompositePsHlsl", "ps_main", "ps_5_0", []),
+    ("src/tonemap_dither.h", "kTonemapDitherResolvePsHlsl", "ps_main", "ps_5_0", []),
+    ("src/linear_blit_pass.cpp", "kLinearBlitShader", "ps_main", "ps_5_0", []),
 ]
 
 

@@ -2718,6 +2718,13 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         TextDisabledWrapped("Separates Pass 35 ship cockpit holographic HUD from the upscaled scene");
                         if (!preserve_ui) ImGui::EndDisabled();
                         ImGui::Unindent(14.0f * uiScale);
+
+                        bool bloom_dither = ContextCensusGetBloomDither();
+                        if (toggleSwitch("Smooth Bloom Gradients (Dither)", &bloom_dither, mStyle.useSwitches, mStyle, uiScale)) {
+                            ContextCensusSetBloomDither(bloom_dither);
+                            cfg.save();
+                        }
+                        TextDisabledWrapped("Applies temporal TPDF dither before 8-bit output to remove dark bloom banding");
                     }
                     endCard(mStyle, uiScale);
                 };

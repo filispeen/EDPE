@@ -1,0 +1,400 @@
+#include "tonemap_dither.h"
+#include "linear_blit_pass.h"
+#include "d3d_compile_flags.h"
+
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+inline constexpr char kFullscreenTriVsHlsl[] = R"hlsl(
+float4 vs_main(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+)hlsl";
+
+uint16_t floatToHalf(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    if (value == 0.0f) return static_cast<uint16_t>(sign);
+    int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x800000u;
+        const int shift = 14 - exp;
+        return static_cast<uint16_t>(sign | (mant >> shift));
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+bool createFp16TestTexture(ID3D11Device* dev, UINT w, UINT h, float dimValue, float alphaValue,
+                           ComPtr<ID3D11Texture2D>& outTex,
+                           ComPtr<ID3D11ShaderResourceView>& outSrv) {
+    std::vector<uint16_t> pixels(static_cast<size_t>(w) * h * 4u, 0u);
+    const uint16_t hZero = floatToHalf(0.0f);
+    const uint16_t hDim  = floatToHalf(dimValue);
+    const uint16_t hAlpha = floatToHalf(alphaValue);
+    for (UINT y = 0; y < h; ++y) {
+        const uint16_t rgb = (y < 4u) ? hZero : hDim;
+        for (UINT x = 0; x < w; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+            pixels[idx + 0u] = rgb;
+            pixels[idx + 1u] = rgb;
+            pixels[idx + 2u] = rgb;
+            pixels[idx + 3u] = hAlpha;
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA srd{pixels.data(), w * 8u, 0u};
+    if (FAILED(dev->CreateTexture2D(&td, &srd, &outTex))) return false;
+    return SUCCEEDED(dev->CreateShaderResourceView(outTex.Get(), nullptr, &outSrv));
+}
+
+bool readbackRgba8(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex,
+                   DXGI_FORMAT fmt, UINT w, UINT h, std::vector<uint32_t>& out) {
+    D3D11_TEXTURE2D_DESC sd{};
+    sd.Width = w;
+    sd.Height = h;
+    sd.MipLevels = 1;
+    sd.ArraySize = 1;
+    sd.Format = fmt;
+    sd.SampleDesc.Count = 1;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging))) return false;
+    ctx->CopyResource(staging.Get(), tex);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+    out.resize(static_cast<size_t>(w) * h);
+    const auto* base = static_cast<const uint8_t*>(mapped.pData);
+    for (UINT y = 0; y < h; ++y) {
+        std::memcpy(&out[static_cast<size_t>(y) * w],
+                    base + static_cast<size_t>(y) * mapped.RowPitch,
+                    static_cast<size_t>(w) * sizeof(uint32_t));
+    }
+    ctx->Unmap(staging.Get(), 0);
+    return true;
+}
+
+bool verifyPureBlackAndAlpha(const std::vector<uint32_t>& px, UINT w) {
+    for (UINT y = 0; y < 4u; ++y) {
+        for (UINT x = 0; x < w; ++x) {
+            const uint32_t p = px[static_cast<size_t>(y) * w + x];
+            const uint8_t r = static_cast<uint8_t>(p & 0xFFu);
+            const uint8_t g = static_cast<uint8_t>((p >> 8) & 0xFFu);
+            const uint8_t b = static_cast<uint8_t>((p >> 16) & 0xFFu);
+            const uint8_t a = static_cast<uint8_t>((p >> 24) & 0xFFu);
+            if (r != 0u || g != 0u || b != 0u) {
+                std::fprintf(stderr, "Pure black disturbed at (%u,%u): %u,%u,%u\n", x, y, r, g, b);
+                return false;
+            }
+            if (a < 127u || a > 128u) {
+                std::fprintf(stderr, "Alpha corrupted at (%u,%u): %u\n", x, y, a);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool testFormatHelpersCpu() {
+    if (!edpe::isEightBitUnormLdrFormat(DXGI_FORMAT_R8G8B8A8_UNORM) ||
+        !edpe::isEightBitUnormLdrFormat(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
+        !edpe::isEightBitUnormLdrFormat(DXGI_FORMAT_B8G8R8A8_UNORM) ||
+        !edpe::isEightBitUnormLdrFormat(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)) {
+        std::fprintf(stderr, "Expected 8-bit UNORM/SRGB formats to be accepted\n");
+        return false;
+    }
+    if (edpe::isEightBitUnormLdrFormat(DXGI_FORMAT_R10G10B10A2_UNORM) ||
+        edpe::isEightBitUnormLdrFormat(DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+        edpe::isEightBitUnormLdrFormat(DXGI_FORMAT_R11G11B10_FLOAT) ||
+        edpe::isEightBitUnormLdrFormat(DXGI_FORMAT_R8G8B8A8_TYPELESS) ||
+        edpe::isEightBitUnormLdrFormat(DXGI_FORMAT_UNKNOWN)) {
+        std::fprintf(stderr, "Non-8bit or typeless format unexpectedly accepted\n");
+        return false;
+    }
+    if (!edpe::isSrgbLdrFormat(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
+        !edpe::isSrgbLdrFormat(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ||
+        edpe::isSrgbLdrFormat(DXGI_FORMAT_R8G8B8A8_UNORM) ||
+        edpe::isSrgbLdrFormat(DXGI_FORMAT_B8G8R8A8_UNORM)) {
+        std::fprintf(stderr, "isSrgbLdrFormat classification failed\n");
+        return false;
+    }
+    return true;
+}
+
+bool testTonemapDitherResolveGpu(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    const UINT compileFlags = edpe::d3dCompileOptFlags();
+    ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
+    if (FAILED(D3DCompile(kFullscreenTriVsHlsl, sizeof(kFullscreenTriVsHlsl) - 1, nullptr, nullptr, nullptr,
+                          "vs_main", "vs_5_0", compileFlags, 0, &vsBlob, &errBlob)) || !vsBlob) {
+        std::fprintf(stderr, "Fullscreen VS compile failed\n");
+        return false;
+    }
+    errBlob.Reset();
+    if (FAILED(D3DCompile(edpe::kTonemapDitherResolvePsHlsl, sizeof(edpe::kTonemapDitherResolvePsHlsl) - 1,
+                          nullptr, nullptr, nullptr, "ps_main", "ps_5_0", compileFlags, 0, &psBlob, &errBlob)) || !psBlob) {
+        std::fprintf(stderr, "Tonemap dither PS compile failed\n");
+        return false;
+    }
+
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    if (FAILED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs)) ||
+        FAILED(dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps))) {
+        return false;
+    }
+
+    D3D11_BUFFER_DESC cbd{};
+    cbd.ByteWidth = sizeof(edpe::TonemapDitherCb);
+    cbd.Usage = D3D11_USAGE_DYNAMIC;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    ComPtr<ID3D11Buffer> cb;
+    if (FAILED(dev->CreateBuffer(&cbd, nullptr, &cb))) return false;
+
+    constexpr UINT kW = 64u;
+    constexpr UINT kH = 16u;
+
+    auto runTarget = [&](DXGI_FORMAT fmt, bool isSrgb, float inputLinear) -> bool {
+        ComPtr<ID3D11Texture2D> srcTex, dstTex;
+        ComPtr<ID3D11ShaderResourceView> srcSrv;
+        ComPtr<ID3D11RenderTargetView> dstRtv;
+        if (!createFp16TestTexture(dev, kW, kH, inputLinear, 0.5f, srcTex, srcSrv)) return false;
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = kW;
+        td.Height = kH;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = fmt;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &dstTex)) ||
+            FAILED(dev->CreateRenderTargetView(dstTex.Get(), nullptr, &dstRtv))) {
+            return false;
+        }
+
+        auto renderFrame = [&](float scale, uint32_t frameIdx, std::vector<uint32_t>& outPx) -> bool {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(ctx->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+            edpe::TonemapDitherCb c{};
+            c.ditherScale = scale;
+            c.frameIndex = frameIdx;
+            c.isSrgbRtv = isSrgb ? 1u : 0u;
+            std::memcpy(mapped.pData, &c, sizeof(c));
+            ctx->Unmap(cb.Get(), 0);
+
+            const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
+            ctx->RSSetViewports(1, &vp);
+            ctx->IASetInputLayout(nullptr);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->VSSetShader(vs.Get(), nullptr, 0);
+            ctx->PSSetShader(ps.Get(), nullptr, 0);
+            ctx->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
+            ctx->PSSetShaderResources(0, 1, srcSrv.GetAddressOf());
+            ctx->OMSetRenderTargets(1, dstRtv.GetAddressOf(), nullptr);
+            ctx->Draw(3, 0);
+            ID3D11ShaderResourceView* nullSrv = nullptr;
+            ID3D11RenderTargetView* nullRtv = nullptr;
+            ctx->PSSetShaderResources(0, 1, &nullSrv);
+            ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+            return readbackRgba8(dev, ctx, dstTex.Get(), fmt, kW, kH, outPx);
+        };
+
+        // 1) Dither disabled => flat plateau on dim band
+        std::vector<uint32_t> offPx;
+        if (!renderFrame(0.0f, 0u, offPx) || !verifyPureBlackAndAlpha(offPx, kW)) return false;
+        const uint8_t offFirst = static_cast<uint8_t>(offPx[4u * kW] & 0xFFu);
+        for (UINT y = 4u; y < 12u; ++y) {
+            for (UINT x = 0; x < kW; ++x) {
+                if (static_cast<uint8_t>(offPx[static_cast<size_t>(y) * kW + x] & 0xFFu) != offFirst) {
+                    std::fprintf(stderr, "Expected uniform un-dithered plateau when ditherScale=0\n");
+                    return false;
+                }
+            }
+        }
+
+        // 2) Dither enabled across 8 temporal frames
+        std::vector<uint32_t> frame0Px, frame1Px;
+        double sumMultiFrame = 0.0;
+        size_t countDimPixels = 0u;
+        for (uint32_t f = 0; f < 8u; ++f) {
+            std::vector<uint32_t> px;
+            if (!renderFrame(1.0f / 255.0f, f, px) || !verifyPureBlackAndAlpha(px, kW)) return false;
+            if (f == 0u) frame0Px = px;
+            if (f == 1u) frame1Px = px;
+
+            uint32_t zeroCount = 0u;
+            uint32_t nonZeroCount = 0u;
+            double frameSum = 0.0;
+            for (UINT y = 4u; y < 12u; ++y) {
+                for (UINT x = 0; x < kW; ++x) {
+                    const uint8_t r = static_cast<uint8_t>(px[static_cast<size_t>(y) * kW + x] & 0xFFu);
+                    if (r == 0u) ++zeroCount;
+                    else ++nonZeroCount;
+                    if (r > 2u) {
+                        std::fprintf(stderr, "Dim dither out of [0,2] LSB range around 0.5: %u\n", r);
+                        return false;
+                    }
+                    frameSum += static_cast<double>(r);
+                    sumMultiFrame += static_cast<double>(r);
+                    ++countDimPixels;
+                }
+            }
+            if (zeroCount == 0u || nonZeroCount == 0u) {
+                std::fprintf(stderr, "Dither failed to break plateau on frame %u (zeros=%u nonzero=%u)\n",
+                             f, zeroCount, nonZeroCount);
+                return false;
+            }
+            const double frameMean = frameSum / static_cast<double>(8u * kW);
+            if (std::fabs(frameMean - 0.5) > 0.35) {
+                std::fprintf(stderr, "Single-frame mean drifted: %.3f (expected ~0.5)\n", frameMean);
+                return false;
+            }
+        }
+
+        size_t diffs = 0u;
+        for (UINT y = 4u; y < 12u; ++y) {
+            for (UINT x = 0; x < kW; ++x) {
+                const size_t idx = static_cast<size_t>(y) * kW + x;
+                if ((frame0Px[idx] & 0xFFu) != (frame1Px[idx] & 0xFFu)) ++diffs;
+            }
+        }
+        if (diffs == 0u) {
+            std::fprintf(stderr, "Expected temporal IGN frames 0 and 1 to differ\n");
+            return false;
+        }
+
+        const double multiMean = sumMultiFrame / static_cast<double>(countDimPixels);
+        if (std::fabs(multiMean - 0.5) > 0.15) {
+            std::fprintf(stderr, "8-frame mean drifted: %.3f (expected ~0.5)\n", multiMean);
+            return false;
+        }
+        return true;
+    };
+
+    if (!runTarget(DXGI_FORMAT_R8G8B8A8_UNORM, false, 0.5f / 255.0f)) {
+        std::fprintf(stderr, "UNORM dither resolve test failed\n");
+        return false;
+    }
+    // Linear value corresponding to 0.5 / 255.0 in IEC 61966-2-1 sRGB toe (y = x * 12.92):
+    if (!runTarget(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, true, (0.5f / 255.0f) / 12.92f)) {
+        std::fprintf(stderr, "SRGB dither resolve test failed\n");
+        return false;
+    }
+    return true;
+}
+
+bool testLinearBlitPassDitherGpu(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    edpe::LinearBlitPass pass;
+    if (!pass.initialize(dev)) return false;
+
+    constexpr UINT kW = 32u;
+    constexpr UINT kH = 16u;
+    ComPtr<ID3D11Texture2D> srcTex, dstTex;
+    ComPtr<ID3D11ShaderResourceView> srcSrv;
+    ComPtr<ID3D11RenderTargetView> dstRtv;
+    if (!createFp16TestTexture(dev, kW, kH, 0.5f / 255.0f, 1.0f, srcTex, srcSrv)) return false;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = kW;
+    td.Height = kH;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &dstTex)) ||
+        FAILED(dev->CreateRenderTargetView(dstTex.Get(), nullptr, &dstRtv))) {
+        return false;
+    }
+
+    if (!pass.blit(ctx, srcSrv.Get(), dstRtv.Get(), kW, kH, false, /*dither8Bit=*/false, 0u)) return false;
+    std::vector<uint32_t> offPx;
+    if (!readbackRgba8(dev, ctx, dstTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, kW, kH, offPx)) return false;
+    const uint8_t offVal = static_cast<uint8_t>(offPx[8u * kW] & 0xFFu);
+    for (UINT y = 6u; y < 14u; ++y) {
+        for (UINT x = 0; x < kW; ++x) {
+            if (static_cast<uint8_t>(offPx[static_cast<size_t>(y) * kW + x] & 0xFFu) != offVal) {
+                std::fprintf(stderr, "LinearBlitPass un-dithered dim region not uniform\n");
+                return false;
+            }
+        }
+    }
+
+    if (!pass.blit(ctx, srcSrv.Get(), dstRtv.Get(), kW, kH, false, /*dither8Bit=*/true, 3u)) return false;
+    std::vector<uint32_t> onPx;
+    if (!readbackRgba8(dev, ctx, dstTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, kW, kH, onPx)) return false;
+    for (UINT y = 0; y < 3u; ++y) {
+        for (UINT x = 0; x < kW; ++x) {
+            if ((onPx[static_cast<size_t>(y) * kW + x] & 0x00FFFFFFu) != 0u) {
+                std::fprintf(stderr, "LinearBlitPass dither disturbed pure black at (%u,%u)\n", x, y);
+                return false;
+            }
+        }
+    }
+    uint32_t zeros = 0u, ones = 0u;
+    for (UINT y = 6u; y < 14u; ++y) {
+        for (UINT x = 0; x < kW; ++x) {
+            const uint8_t r = static_cast<uint8_t>(onPx[static_cast<size_t>(y) * kW + x] & 0xFFu);
+            if (r == 0u) ++zeros;
+            else if (r == 1u) ++ones;
+        }
+    }
+    if (zeros == 0u || ones == 0u) {
+        std::fprintf(stderr, "LinearBlitPass dither did not span 0 and 1 (z=%u o=%u)\n", zeros, ones);
+        return false;
+    }
+    pass.shutdown();
+    return true;
+}
+
+} // namespace
+
+int main() {
+    if (!testFormatHelpersCpu()) return 1;
+
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1,
+                                   D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+    if (FAILED(hr) || !dev || !ctx) {
+        std::fprintf(stderr, "WARP device unavailable: 0x%08lx\n", static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    if (!testTonemapDitherResolveGpu(dev.Get(), ctx.Get())) return 3;
+    if (!testLinearBlitPassDitherGpu(dev.Get(), ctx.Get())) return 4;
+    return 0;
+}

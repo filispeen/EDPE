@@ -2,6 +2,7 @@
 
 #include <d3d11.h>
 #include <wrl/client.h>
+#include <cstdint>
 
 namespace edpe {
 
@@ -23,13 +24,16 @@ public:
               ID3D11RenderTargetView* dstRtv,
               UINT dstWidth,
               UINT dstHeight,
-              bool callerRestoresState = true);
+              bool callerRestoresState = true,
+              bool dither8Bit = false,
+              uint32_t ditherFrame = 0);
 
 private:
     ID3D11Device* device_ = nullptr;
 
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vertexShader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixelShader_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> ditherCb_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> linearSampler_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizerState_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depthStencilState_;
