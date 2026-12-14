@@ -513,9 +513,11 @@ void tickCapture() {
         // Fix A step 5: phaseStartMs is unset while pending; never print a bogus "s left".
         std::snprintf(st, sizeof(st), "capture: confirming FG... (phase %zu/%zu)", g_cap.current + 1, g_cap.phases.size());
         g_cap.banner = st;
+        g_cap.statusText = st;  // keep statusText live through the confirm window (owner #58 round 7 point 11)
     } else if (g_cap.pendingOff) {
         std::snprintf(st, sizeof(st), "capture: FG off confirming... (phase %zu/%zu)", g_cap.current + 1, g_cap.phases.size());
         g_cap.banner = st;
+        g_cap.statusText = st;  // keep statusText live through the off-confirm window (owner #58 round 7 point 11)
     } else {
         std::snprintf(st, sizeof(st), "capture: phase %zu/%zu fg=%s (%.0f s left)", g_cap.current + 1, g_cap.phases.size(),
                       cur.name.c_str(), std::max(0.0, cur.seconds - (now - g_cap.phaseStartMs) / 1000.0));
