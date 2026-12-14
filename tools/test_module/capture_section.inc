@@ -451,8 +451,9 @@ void tickCapture() {
             g_cap.phaseStartMs = nowMs();
             g_cap.dt.clear();  // frames before confirm are neither measured nor carried over
             char d[160];
-            std::snprintf(d, sizeof(d), "phase=%zu confirm_ms=%.0f pfps=%.1f rfps=%.1f", g_cap.current,
-                          nowMs() - g_cap.pendingSinceMs, pfps, rfps);
+            std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f confirm_ms=%.0f pfps=%.1f rfps=%.1f", g_cap.current,
+                          g_cap.phases[g_cap.current].name.c_str(), g_cap.phases[g_cap.current].seconds,
+                          nowMs() - g_cap.pendingSinceMs, pfps, rfps);  // name/seconds: analyze_capture.py and present_mode_timeline.py read them (owner #58 round 7 point 7)
             capEvent("phase_start", d);
         } else if (now - g_cap.pendingSinceMs >= kFgConfirmTimeoutMs) {
             // Fix A step 4 / Fix B: FG never engaged (or FSR 4 dropped) within the timeout; fault and tear down.
