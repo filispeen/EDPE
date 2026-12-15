@@ -38,7 +38,7 @@ This file documents **verified facts only**. Unverified claims, hypotheses, or s
 | 15. NVIDIA Streamline / DLSS Frame Generation | **Verified in-game (`v0.8.2+`, capability-gated)** | `NvidiaStreamlineFgBackend` integrates official Streamline v2.14.16 (`slInit`, `Reflex`, `PCL`, `DLSS-G`) with dynamic adapter capability probing. Fixed on-foot HUD ghosting (#50) and skinned on-foot viewmodel / cockpit geometry ghosting (#51, `DilateMvec=0`, PCL marker parity); fails open cleanly on unsupported GPUs (`eErrorNoSupportedAdapterFound` on RTX 3060). |
 | 16. Intel XeSS, AMD FSR 4 & DittoSR upscaling | **Verified (except Intel Arc XMX)** | **AMD FSR 4.1.2** (`Fsr4Engine`, contributed by **DoctorEvil**) verified in-game on Radeon RX 7000/9000; **DittoSR 0.7.0** (`DittoSrPass`) implemented natively on D3D11 SM 5.0; **Intel XeSS 3.0.2** (`IntelXessEngine`, dynamic `libxess.dll` over `D3D11D3D12Bridge`, DP4a cross-vendor + XMX on Intel Arc) verified on DP4a (Intel Arc XMX awaiting hardware validation). |
 | 17. Low-Latency, Frame Pacing & Stability | **Planned / Architecture defined (`17.1`–`17.5`)** | Foundations shipped (`FrameLimiter`, Streamline `sl.reflex`/`sl.pcl` for DLSS-G, D3D12 Flip Model for FG). Planned: D3D11 Flip Model (`PRES-01`), `SetMaximumFrameLatency` (`PLAT-03`), VRR auto-cap & stand-down, F7 0.1% Low / jitter telemetry, standalone NVAPI Reflex & AMD Anti-Lag 2 DX11 (`PRES-02`), FG-coupled Anti-Lag 2 DX12, and P2 Intel XeLL D3D12 research (`docs/phase-17-low-latency-framework-research.md`). |
-| 18. NVIDIA DLSS-NR | **Planned** | Research phase for G-buffer normal/roughness extraction and NGX neural rendering integration. |
+| 18. Neural Rendering (DLSS-NR) & G-Buffer Reconstruction | **Research complete (`18.1`–`18.3` defined; `sl.dlss_nr` NDA-gated)** | Phased plan defined: `18.1` G-Buffer DXBC verification, `18.2` cross-vendor D3D11 G-Buffer reactive/specular masking & Specular AA gate, and `18.3` official NVIDIA DLSS-NR (`sl.dlss_nr`, awaiting public SDK; DLSS-RR rejected) (`docs/phase-18-nvidia-dlss-rr-research.md`). |
 | 19. Third-party mod compatibility (ReShade, EDHM, 3Dmigoto) | **Prototype (`[Proxy] ChainDxgiDll`); full compat planned** | `[Proxy] ChainDxgiDll` forwards DXGI exports to chained wrappers (e.g., ReShade / custom DXVK). Hash-resilient HUD heuristics and post-upscale ReShade pipeline ordering remain planned. |
 
 ---
@@ -72,7 +72,7 @@ The immediate next steps are:
 
 - Intel XeSS **XMX** kernel execution on physical Intel Arc GPUs (universal DP4a path is implemented and unit-tested).
 - Live NVIDIA DLSS-G Multi Frame Generation (`3x`/`4x`) on RTX 50+ Blackwell hardware (`eErrorNoSupportedAdapterFound` on RTX 3060 test GPU).
-- Phase 17 (`17.1`–`17.5`): native D3D11 Flip Model (`PRES-01`), `SetMaximumFrameLatency` (`PLAT-03`), VRR auto-cap & loading stand-down, F7 0.1% Low / jitter / queue telemetry, standalone NVAPI Reflex & AMD Anti-Lag 2 DX11 (`PRES-02`), FG-coupled Anti-Lag 2 DX12, and D3D12-only Intel XeLL; plus DLSS-NR (Phase 18) and hash-resilient EDHM/3Dmigoto HUD detection + full ReShade pipeline ordering (Phase 19).
+- Phase 17 (`17.1`–`17.5`): native D3D11 Flip Model (`PRES-01`), `SetMaximumFrameLatency` (`PLAT-03`), VRR auto-cap & loading stand-down, F7 0.1% Low / jitter / queue telemetry, standalone NVAPI Reflex & AMD Anti-Lag 2 DX11 (`PRES-02`), FG-coupled Anti-Lag 2 DX12, and D3D12-only Intel XeLL; plus Phase 18 (`18.1`–`18.2` G-Buffer DXBC audit, cross-vendor reactive/specular masking & Specular AA, and `18.3` official NVIDIA DLSS-NR `sl.dlss_nr` awaiting public SDK) and hash-resilient EDHM/3Dmigoto HUD detection + full ReShade pipeline ordering (Phase 19).
 
 ---
 
@@ -315,7 +315,7 @@ Per `docs/render-pipeline-observations.md` (2026-10-15 in-game visual analysis &
 
 1. **Phase 15–16 Hardware Validation:** Verify Intel XeSS **XMX** path on Intel Arc GPUs and live NVIDIA **Multi Frame Generation** (`3x`/`4x`) on RTX 50+ Blackwell hardware.
 2. **Phase 17 — Low-Latency, Frame Pacing & Stability (`17.1`–`17.5`):** Native D3D11 Flip Model (`PRES-01`), `SetMaximumFrameLatency` (`PLAT-03`), VRR auto-cap & loading stand-down, F7 0.1% Low / jitter telemetry, standalone & FG-coupled NVIDIA Reflex / AMD Anti-Lag 2, and P2 Intel XeLL D3D12 research (`docs/phase-17-low-latency-framework-research.md`).
-3. **Phase 18–19 — NVIDIA DLSS-NR & Third-Party Mod Compatibility:** Neural rendering research and full hash-resilient EDHM/3Dmigoto HUD detection + ReShade pipeline ordering (building on `[Proxy] ChainDxgiDll`).
+3. **Phase 18–19 — Neural Rendering (DLSS-NR) / G-Buffer Reconstruction & Third-Party Mod Compatibility:** Phase `18.1`–`18.2` G-Buffer DXBC audit, cross-vendor reactive/specular masking & Specular AA gate (plus `18.3` official `sl.dlss_nr` once public SDK ships; DLSS-RR rejected, `docs/phase-18-nvidia-dlss-rr-research.md`), and full hash-resilient EDHM/3Dmigoto HUD detection + ReShade pipeline ordering (building on `[Proxy] ChainDxgiDll`).
 4. **Game-Side Optimization Backlog (`docs/elite_dangerous_optimization_roadmap.md`):** Prioritized `PRES-*`, `VIS-*`, `GPU-*`, and `PLAT-*` items beyond `station_opt` and `tonemap_dither.h`.
 
 ---

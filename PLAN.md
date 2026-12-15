@@ -12,7 +12,7 @@ Authoritative technical roadmap for **EDPE (Elite Dangerous Performance Enhanced
 
 Add modern temporal reconstruction, Frame Generation, and low-latency pacing to Elite Dangerous without depending on native Cobra engine support:
 
-- **Temporal Upscaling & Anti-Aliasing:** NVIDIA DLAA / DLSS SR, AMD FSR 3.1.2 (D3D11), Native D3D11 TAA / TAAv2, AMD FSR 4.1.2 *(by DoctorEvil)*, DittoSR 0.7.0 *(native D3D11 SM 5.0)*, and Intel XeSS 3.0.2 *(DP4a verified; XMX on Intel Arc awaiting hardware check)* *(shipped, Phases 7–11 & 16)*; NVIDIA DLSS-NR *(Phase 18)*.
+- **Temporal Upscaling, Anti-Aliasing & G-Buffer / Neural Rendering:** NVIDIA DLAA / DLSS SR, AMD FSR 3.1.2 (D3D11), Native D3D11 TAA / TAAv2, AMD FSR 4.1.2 *(by DoctorEvil)*, DittoSR 0.7.0 *(native D3D11 SM 5.0)*, and Intel XeSS 3.0.2 *(DP4a verified; XMX on Intel Arc awaiting hardware check)* *(shipped, Phases 7–11 & 16)*; Neural Rendering (`DLSS-NR`) & G-Buffer Reconstruction *(Phase 18)*.
 - **Frame Generation (via D3D11/D3D12 interop):** AMD FSR Frame Generation *(verified)*; NVIDIA Streamline DLSS-G *(verified, capability-gated; Multi Frame Generation on Blackwell awaiting hardware check)*.
 - **Low Latency, Frame Pacing & Stability:** Native D3D11 Flip Model (`PRES-01`), `SetMaximumFrameLatency` queue control (`PLAT-03`), VRR-aware `FrameLimiter` + loading stand-down, F7 0.1% Low / jitter / queue telemetry, NVIDIA Reflex (NVAPI D3D11 + Streamline `sl.reflex`/`sl.pcl`), AMD Anti-Lag 2 (DX11/DX12), and D3D12-only Intel XeLL research *(Phase 17)*.
 - **Ecosystem & Optimization Tracks:** Proxy chaining (`[Proxy] ChainDxgiDll` prototype shipped) and ReShade / EDHM / 3Dmigoto compatibility *(Phase 19)*; internal CPU/GPU/VRAM Waves 1–4 & `station_opt` hangar culling *(shipped)*; game-side D3D11/DXGI optimization backlog (`docs/elite_dangerous_optimization_roadmap.md`).
@@ -143,12 +143,16 @@ Eliminates the 2–3 frame D3D11/driver render queue, DWM composition copies, an
 
 ---
 
-### Phase 18 — NVIDIA DLSS-NR (Neural Rendering / Ray Reconstruction)
+### Phase 18 — Neural Rendering (DLSS-NR) & G-Buffer Reconstruction
 Reference: `docs/phase-18-nvidia-dlss-rr-research.md`.
 
-- **Goal:** Prototype `NVSDK_NGX_Feature_RayReconstruction` (via NGX or D3D12/Streamline bridge) to replace handcrafted temporal/spatial denoisers for specular reflections and ambient lighting alongside SR.
-- **Required Cobra Discovery:** Isolate G-Buffer view/world surface normals, roughness/specular material targets, and noisy radiance targets (SSR / ambient lighting) during the deferred pass, paired with DSV #2 depth, motion vectors, jitter, camera matrices, and exposure.
-- **Validation & Fallback:** Verify cleaner reflections on cockpit canopies, planetary ice/water, and station interiors; fail open to standard DLSS SR / DLAA whenever G-Buffer targets or Tensor Core support are unavailable.
+- **Goal:** Leverage Cobra's verified 4-MRT G-Buffer (`RTV0..3`, `DSV #2`, `SceneCbLayout` 5360/5376B) through a vendor-neutral `GBufferFrameInputs` layer to improve specular stability and temporal reconstruction across **all GPUs** (Windows & Linux/Proton), while preparing clean 3D/G-Buffer inputs for official **NVIDIA DLSS-NR (DLSS 5 — 3D-Guided Neural Rendering, `sl.dlss_nr`)** once its public SDK ships.
+- **Explicitly Rejected (No-DXR Raster Fit):** **NVIDIA DLSS-RR (`nvngx_dlssd.dll` / `sl.dlss_d.dll`)**, **AMD FSR Ray Regeneration 1.2.1 (`amd_fidelityfx_denoiser_dx12.dll`)**, legacy `ffx_denoiser`, **NVIDIA NRD** (proprietary license, pre-lighting demodulated only), and **Intel OIDN** are rejected — ray-tracing denoisers make no sense on Cobra's purely rasterized D3D11 pipeline.
+- **Phased Execution Plan (`18.1` → `18.3`):**
+  1. **Phase 18.1 (`P0`) — Read-Only G-Buffer & DXBC Verification:** Disassemble Cobra Pass 23–24 deferred-lighting shaders to confirm exact `RTV0` albedo/metalness, `RTV1` normal unpacking, and `RTV2` roughness linearization; verify zero HUD/canopy contamination via `DEV=1` `F5 -> Debug -> Debug View`.
+  2. **Phase 18.2 (`P0`/`P1`) — Cross-Vendor Native D3D11 G-Buffer Enhancements:** Ship G-Buffer-guided reactive/specular masking (`18.2a`, `<= 0.15 ms` at 1440p, enhancing `OutReactive` for DLSS SR, FSR 3.1.2/4.1.2, XeSS 3.0.2, DittoSR, and TAAv2) and evaluate pre-lighting Geometric Specular Anti-Aliasing (`18.2b`, Tokuyoshi/Kaplanyan projected-space roughness variance filter on `RTV2`, `<= 0.20 ms` at 1440p), both `vkd3d-shader`-compliant.
+  3. **Phase 18.3 (`P2`, Blocked on Public SDK) — Official NVIDIA DLSS-NR (`sl.dlss_nr`, DLSS 5):** Re-evaluate and integrate via `D3D11D3D12Bridge` + Streamline (`sl::PreferenceFlags::eUseManualHooking`) + verified `GBufferFrameInputs` once NVIDIA publishes official `sl.dlss_nr` headers and redistribution-authorized runtime (leaked `nvngx_dlssnr.dll` strictly rejected).
+- **Acceptance & Fail-Open:** All G-Buffer hooks remain strictly vendor-neutral and fail open to existing upscalers (`DLSS SR` / `FSR` / `XeSS` / `DittoSR` / `TAAv2`) whenever G-Buffer latches or optional vendor DLLs are unavailable.
 
 ---
 
@@ -202,4 +206,4 @@ Tracks prioritized D3D11/DXGI fixes and pipeline optimizations beyond the shippe
 - `docs/shared-temporal-inputs.md`, `docs/elite-input-conventions.md`, `docs/nvidia-dlaa-input-contract.md`, `docs/amd-fsr-input-contract.md` — temporal input contracts.
 - `docs/taa-v2-architecture.md`, `docs/runtime-subsystems-and-config.md`, `docs/linux-proton-and-renderdoc-research.md` — TAAv2, runtime subsystems, `edpe.ini` reference, and Wine/Proton/RenderDoc notes.
 - `docs/v0.8.2-optimizations.md`, `docs/elite_dangerous_optimization_roadmap.md`, `docs/game_update_checklist.md` — optimization audit, game-side backlog, and Elite patch update checklist.
-- `docs/roadmap-research-overview.md` & `docs/phase-13`..`phase-19-*-research.md` — interop, FG, XeSS, low latency, DLSS-NR, and mod compatibility research.
+- `docs/roadmap-research-overview.md` & `docs/phase-13`..`phase-19-*-research.md` — interop, FG, XeSS, low latency, Phase 18 DLSS-NR / G-Buffer reconstruction, and mod compatibility research.
