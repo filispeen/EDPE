@@ -3,7 +3,7 @@
 **Updated:** 2026-12-15 (initial research: 2026-11-14)
 **Scope:** Phases 13–19 ([README.md](https://github.com/filispeen/EDPE/blob/master/README.md#roadmap), [PLAN.md](../PLAN.md))
 **Target Baseline:** EDPE `v0.9.0` / `master` (`dxgi.dll` D3D11 proxy + `[Proxy] ChainDxgiDll`, `SceneCbLayout` 5360/5376B, `TemporalFrameInputs`, `IUpscalerBackend` with DLSS SR, FSR 3.1.2/4.1.2, DittoSR 0.7.0, XeSS 3.0.2, TAA/TAAv2, Compute `MotionPass` + `ResidualFlowPass`, `UiLayer`, `D3D11D3D12Bridge`, `D3D12ProxyPresenter`, `FgRuntime`, `FrameLimiter`, `SamplerBiasManager`)
-**Status:** Phases 13–16 `VERIFIED IN-GAME` (except Intel Arc XMX & Blackwell MFG hardware checks); Phase 17 `ARCHITECTURE DEFINED (17.1–17.5)`; Phase 18 `RESEARCH COMPLETE (18.1–18.3; sl.dlss_nr NDA-gated, DLSS-RR rejected)`; Phase 19 `PARTIAL (DXGI chaining shipped; 19.1–19.4 defined)`.
+**Status:** Phases 13–16 `VERIFIED IN-GAME` (except Intel Arc XMX & Blackwell MFG hardware checks); Phase 17 `ARCHITECTURE DEFINED (17.1–17.5)`; Phase 18 `RESEARCH COMPLETE (18.1–18.3; DLSS-NR via user-staged community libs, DLSS-RR rejected)`; Phase 19 `PARTIAL (DXGI chaining shipped; 19.1–19.4 defined)`.
 
 ---
 
@@ -18,7 +18,7 @@ This document synthesizes comprehensive SDK, reverse-engineering, and open-sourc
 | **15** | NVIDIA Streamline / DLSS Frame Generation (`NvidiaStreamlineFgBackend`) | [phase-15-nvidia-streamline-dlssg-research.md](phase-15-nvidia-streamline-dlssg-research.md) | `Verified in-game (v0.8.2+, capability-gated; Blackwell MFG awaiting HW check)` |
 | **16** | Intel XeSS 3.0.2, AMD FSR 4.1.2 & DittoSR 0.7.0 | [phase-16-intel-xess-research.md](phase-16-intel-xess-research.md) | `Verified (FSR 4.1.2, DittoSR 0.7.0 & XeSS DP4a verified; Arc XMX awaiting HW check)` |
 | **17** | Low-Latency, Frame Pacing & Stability (`17.1`–`17.5`: Flip Model, queue control, VRR/stand-down, F7 telemetry, Reflex & Anti-Lag 2; `FrameLimiter` & Streamline `sl.reflex` shipped) | [phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) | `In Progress (17.1–17.5 architecture defined; FrameLimiter & sl.reflex shipped)` |
-| **18** | Neural Rendering (`DLSS-NR`) & G-Buffer Reconstruction (`18.1`–`18.3`) | [phase-18-nvidia-dlss-rr-research.md](phase-18-nvidia-dlss-rr-research.md) | `Research (18.1–18.2 actionable; 18.3 sl.dlss_nr NDA-gated; DLSS-RR rejected)` |
+| **18** | Neural Rendering (`DLSS-NR`) & G-Buffer Reconstruction (`18.1`–`18.3`) | [phase-18-nvidia-dlss-rr-research.md](phase-18-nvidia-dlss-rr-research.md) | `Research (18.1–18.2 actionable; 18.3 DLSS-NR via user-staged community libs; DLSS-RR rejected)` |
 | **19** | Third-Party Mod & Ecosystem Compatibility (`19.1`–`19.4`: `[Proxy] ChainDxgiDll` shipped; cooperative `ChainD3D11Dll`, EDHM Tier-1/`VIS-04`, `ReShadeDisableLoadingCheck`, `nvapi64.dll` isolation, FG/Phase 17 & Linux/Proton coexistence) | [phase-19-mod-compatibility-research.md](phase-19-mod-compatibility-research.md) | `Partial (DXGI chaining implemented)` |
 
 All technical assertions in these documents follow `AGENTS.md` and `PLAN.md` classification tags:
@@ -57,7 +57,7 @@ flowchart TD
     V09 --> P19["Phase 19 (19.1-19.4): Cooperative d3d11.dll, EDHM Tier-1/VIS-04 & ReShade"]
 
     P18_1 --> P18_2["Phase 18.2: Cross-Vendor Native D3D11 G-Buffer<br/>18.2a Reactive/Specular Masking + 18.2b Specular AA Gate"]
-    P18_1 -. "Blocked on Public SDK" .-> P18_3["Phase 18.3: Official NVIDIA DLSS-NR (sl.dlss_nr)<br/>D3D11D3D12Bridge + Streamline (DLSS-RR rejected)"]
+    P18_1 --> P18_3["Phase 18.3: NVIDIA DLSS-NR (sl.dlss_nr)<br/>User-Staged Community Libs / Official SDK (DLSS-RR rejected)"]
 ```
 
 ### Recommended Milestone Order (Minimal Risk, Highest Immediate User Value)
@@ -67,7 +67,7 @@ flowchart TD
 | **1** | **Phase 17A** (Standalone D3D11 Reflex + Anti-Lag 2 DX11) | Requires **zero** D3D12 interop; immediately slashes HOTAS/mouse latency in GPU-bound stations/planets and establishes `ILatencyBackend` + frame-marker hooks required *before* FG (`AGENTS.md`). Note: `Intel XeLL` (`libxell.dll`) is D3D12-only and deferred to **Phase 17B**. |
 | **2** | **Phase 19** (`19.1`–`19.4`: Proxy Chaining + Cooperative `d3d11.dll` + EDHM HUD Fallback) | Adds cooperative `ChainD3D11Dll` forwarding, hardens `UiLayer`'s 28 `(vsHash, psHash)` pairs against EDHM pixel-shader overrides, isolates `nvapi64.dll` for Phase 17.3 Reflex, and coordinates ReShade / Special K / RTSS / Linux `vkBasalt` across `No-FG` and `D3D12ProxyPresenter` FG. |
 | **3** | **Phase 13A + Phase 16** (Compute D3D11↔D3D12 Bridge + Intel XeSS) | Validates zero-copy NT Shared Handles + `ID3D11Fence`/`ID3D12Fence` synchronization **without** touching DXGI swapchain ownership yet (proven in Elite by `Siegfried-Origin/EDAA`). Delivers Intel XeSS (both native Arc `libxess_dx11.dll` and cross-vendor `libxess.dll` DP4a). |
-| **4** | **Phase 18** (`18.1`–`18.3` DLSS-NR & G-Buffer Reconstruction) | Audits Cobra `RTV0..3` DXBC (`18.1`), ships cross-vendor native D3D11 G-Buffer reactive/specular masking & evaluates pre-lighting Geometric Specular AA (`18.2`), and prepares `GBufferFrameInputs` for official NVIDIA DLSS-NR (`sl.dlss_nr`, currently NDA-gated; DLSS-RR rejected). |
+| **4** | **Phase 18** (`18.1`–`18.3` DLSS-NR & G-Buffer Reconstruction) | Audits Cobra `RTV0..3` DXBC (`18.1`), ships cross-vendor native D3D11 G-Buffer reactive/specular masking & evaluates pre-lighting Geometric Specular AA (`18.2`), and prepares `GBufferFrameInputs` for NVIDIA DLSS-NR (`sl.dlss_nr`, initially loaded from user-staged community repositories/libraries until official public SDK ships; DLSS-RR rejected). |
 | **5** | **Phase 13B** (D3D12 Flip-Model Proxy Swapchain) | Isolates and measures the hardest piece of D3D11 FG: presenting a D3D12 Flip-model swapchain for a D3D11 game (`OptiScaler` `Dx11wDx12SC` pattern), measuring copy cost, resize stability, and HDR/tearing pacing *before* loading FG DLLs. |
 | **6** | **Phase 14** (AMD FSR Frame Generation via `ffx_api`) | Prototype cross-vendor FG (works on RTX/GTX/RDNA/Arc with FSR 3.1.6 and RDNA4 ML FG with FSR 4.0) using EDPE's clean `s_clean_hdr_scene_texture`, 3-layer `UiLayer` (`packedUiColorAndAlpha` or `presentCallback`), and `ffx_antilag2_dx12.h`. |
 | **7** | **Phase 15** (NVIDIA Streamline `sl.dlss_g` + `sl.reflex`) | Integrate Streamline v2.14+ using **`sl::PreferenceFlags::eUseManualHooking`** (`slUpgradeInterface` / `slGetNativeInterface`) so EDPE's `dxgi.dll` proxy avoids fighting `sl.interposer.dll`, adding capability-driven 2x/3x/4x & Dynamic MFG. |
@@ -156,7 +156,7 @@ Per `AGENTS.md` ("Licensing: inspect the license, record provenance, do not redi
 | Reference / SDK | License | Redistribution / Integration Guidance for EDPE |
 |:---|:---|:---|
 | `NVIDIA-RTX/Streamline` headers/docs (`v2.14.16`) | MIT (integration headers/samples); **NVIDIA Proprietary** (`sl.*.dll`) | Headers (`sl.h`, `sl_dlss_g.h`, `sl_reflex.h`, `sl_dlss_d.h`) are MIT. Runtime `sl.*.dll` binaries follow NVIDIA Streamline license & must be verified via `sl::security::verifyEmbeddedSignature` or user-staged. |
-| `NVIDIA/DLSS` (`nvngx_dlss.dll`, `nvngx_dlssd.dll`) | NVIDIA RTX SDKs Proprietary | Retain EDPE's dedicated NGX Project ID `48d353f3-d07b-4048-876b-09f8622f5a27`. Never reuse EDVR's Project ID. Never bundle leaked/unofficial DLLs (e.g., unauthorized `nvngx_dlssnr.dll`). |
+| `NVIDIA/DLSS` (`nvngx_dlss.dll`) & Community NR Libs | NVIDIA RTX SDKs Proprietary / External | Retain EDPE's dedicated NGX Project ID `48d353f3-d07b-4048-876b-09f8622f5a27`. Never reuse EDVR's Project ID. Never bundle proprietary or community-sourced NR DLLs in git/releases — load only as user-staged external libraries with fail-open. |
 | `GPUOpen-LibrariesAndSDKs/FidelityFX-SDK` (`2.4.0`) | **MIT** (samples/headers); **AMD Binary-Only** (`amd_fidelityfx_*_dx12.dll`) | Headers/samples are MIT; pre-built signed ML provider DLLs (`amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_denoiser_dx12.dll`) carry an AMD binary-only, no-reverse-engineering redistribution license. Preserve AMD copyright notice. |
 | `NVIDIA-RTX/NRD` (`REBLUR`/`RELAX`/`SIGMA`) | **NVIDIA RTX SDKs Proprietary** | Proprietary SDK license (not MIT/Apache); rejected for Phase 18 due to pre-lighting demodulated signal mismatch with Cobra. |
 | `GPUOpen-LibrariesAndSDKs/AntiLag2-SDK` | **MIT** | Header-only (`ffx_antilag2_dx11.h`, `ffx_antilag2_dx12.h`), zero extra binary dependencies; talks to `atidxx64.dll` / `amdxc64.dll` in driver. |
