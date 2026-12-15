@@ -101,7 +101,7 @@ def analyse(csv_path, events_path, process):
             ts_map[i] = acc / 1000.0
             ft = f(r.get("FrameTime"))
             acc += 0.0 if ft is None else ft  # explicit None guard: truthiness would drop 0.0
-        ts = lambda r: None  # unused path below
+        # fallback timing lives in ts_map (index-based); no ts() closure on this path
 
     # Phase windows.
     phases = read_phases(events_path) if has_qpc else []
@@ -113,6 +113,8 @@ def analyse(csv_path, events_path, process):
             bounds.append(((qpc - t0) / 1000.0, label))
     if not bounds:
         bounds = [(0.0, "whole")]
+    else:
+        bounds.sort(key=lambda b: b[0])  # bucket scan assumes ascending starts; events.csv rows can arrive out of order
 
     # Per-phase present-mode + unshown.
     print(f"== {os.path.basename(os.path.dirname(csv_path)) if os.path.basename(csv_path)=='presentmon.csv' else os.path.basename(csv_path)}")
@@ -149,7 +151,6 @@ def analyse(csv_path, events_path, process):
     # Transition timeline across the whole capture (in row order = present order).
     print("  transitions (flip<->copy):")
     prev = None
-    prev_t = None
     trans = 0
     for i, r in enumerate(rows):
         cls = classify(r.get("PresentMode"))
@@ -159,7 +160,6 @@ def analyse(csv_path, events_path, process):
             print(f"    t={t if t is not None else -1.0:7.2f}s  {arrow}   [{r.get('PresentMode','?')}]")  # None = unparseable stamp, -1.0 marks it
             trans += 1
         prev = cls
-        prev_t = t
     if prev == "copy":
         print(f"    end state: COPY (stuck) — never flipped back")
     elif prev == FLIP:
