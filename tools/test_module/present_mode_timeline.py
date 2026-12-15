@@ -90,13 +90,17 @@ def analyse(csv_path, events_path, process):
     has_qpc = f(rows[0].get("CPUStartQPCTime")) is not None
     if has_qpc:
         t0 = f(rows[0]["CPUStartQPCTime"])
-        ts = lambda r: (f(r["CPUStartQPCTime"]) - t0) / 1000.0
+
+        def ts(r):
+            v = f(r.get("CPUStartQPCTime"))
+            return None if v is None else (v - t0) / 1000.0  # a row without the stamp has no time
     else:
         acc = 0.0
         ts_map = {}
         for i, r in enumerate(rows):
             ts_map[i] = acc / 1000.0
-            acc += f(r.get("FrameTime")) or 0.0
+            ft = f(r.get("FrameTime"))
+            acc += 0.0 if ft is None else ft  # explicit None guard: truthiness would drop 0.0
         ts = lambda r: None  # unused path below
 
     # Phase windows.
@@ -104,19 +108,25 @@ def analyse(csv_path, events_path, process):
     bounds = []  # (start_seconds, label)
     if phases:
         for qpc, label in phases:
+            if qpc is None:
+                continue  # defensive: read_phases parses float, so this never fires today
             bounds.append(((qpc - t0) / 1000.0, label))
-    else:
+    if not bounds:
         bounds = [(0.0, "whole")]
 
     # Per-phase present-mode + unshown.
     print(f"== {os.path.basename(os.path.dirname(csv_path)) if os.path.basename(csv_path)=='presentmon.csv' else os.path.basename(csv_path)}")
     buckets = [[] for _ in bounds]
     for i, r in enumerate(rows):
-        t = ts(r) if has_qpc else (ts_map[i] if not has_qpc else 0.0)
-        bi = 0
+        t = ts(r) if has_qpc else ts_map[i]
+        if t is None:
+            continue  # unparseable CPUStartQPCTime on this row: no time, no bucket
+        bi = None  # rows before the first phase_start belong to NO phase (read_phases comment, 68-69)
         for k, (start, _) in enumerate(bounds):
             if t >= start:
-                bi = k
+                bi = k  # bounds ascend, no break: keep the last match (the active phase)
+        if bi is None:
+            continue
         buckets[bi].append(r)
 
     for (start, label), brows in zip(bounds, buckets):
@@ -128,7 +138,7 @@ def analyse(csv_path, events_path, process):
         for r in brows:
             m = r.get("PresentMode", "?") or "?"
             modes[m] = modes.get(m, 0) + 1
-        fts = sorted(f(r["FrameTime"]) for r in brows if f(r.get("FrameTime")))
+        fts = sorted(f(r["FrameTime"]) for r in brows if f(r.get("FrameTime")) is not None)  # is not None: a real 0.0 ms frame stays
         med = fts[len(fts) // 2] if fts else 0.0
         p99 = fts[min(len(fts) - 1, int(len(fts) * 0.99))] if fts else 0.0
         top = sorted(modes.items(), key=lambda kv: -kv[1])
@@ -146,7 +156,7 @@ def analyse(csv_path, events_path, process):
         t = ts(r) if has_qpc else ts_map[i]
         if prev is not None and cls != prev:
             arrow = "FLIP->COPY (judder onset)" if prev == FLIP else "COPY->FLIP (recovered)"
-            print(f"    t={t:7.2f}s  {arrow}   [{r.get('PresentMode','?')}]")
+            print(f"    t={t if t is not None else -1.0:7.2f}s  {arrow}   [{r.get('PresentMode','?')}]")  # None = unparseable stamp, -1.0 marks it
             trans += 1
         prev = cls
         prev_t = t
