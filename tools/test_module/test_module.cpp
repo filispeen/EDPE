@@ -793,7 +793,9 @@ void drawMenu() {
         ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Frame generation is on: turn it off to run the self-test.");
     }
     if (running) {
-        ImGui::SameLine();  // Abort only when running (enabled); otherwise it sits on a fresh line, greyed with the checkbox
+        // Abort on its own line: SameLine here would land it after the orange fgOn warning, and
+        // when !running Abort is disabled anyway (nothing to abort), so pairing it there is pointless.
+        ImGui::SameLine();
         if (ImGui::Button("Abort")) {
             g_host->setState(g_run.savedBackend, g_run.savedMode, g_run.savedFsr4);
             g_run.state = RunState::Idle;

@@ -44,8 +44,10 @@ inline bool EdpeDebugDredEnabled() { return g_edpeDredEnabled.load(std::memory_o
 
 // Refreshes the cached [Test] Dred flag from edpe.ini exactly once (std::call_once); defined in
 // debug_dred.cpp so the ini path and read live in the same TU as the DRED arming they gate.
-// Reached through g_edpeDredFns.refresh (wired by the Registrar there), not a free call: that
-// keeps debug_hook.cpp from taking a direct link dependency on debug_dred.cpp's refresh symbol.
+// Reached through g_edpeDredFns.refresh (wired by the Registrar there): every in-tree caller is
+// an inline wrapper below or debug_hook.cpp, and both reach it through the fn-ptr, so no TU takes
+// a direct link dependency on debug_dred.cpp's refresh symbol. Not called during DllMain
+// (loader lock): the wrappers run at device creation, ordinary code on the render thread.
 void EdpeDebugDredRefresh();
 
 inline void EdpeDredEnableForFactory(ID3D12DeviceFactory* factory) {

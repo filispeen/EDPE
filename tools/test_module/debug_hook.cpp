@@ -436,8 +436,11 @@ void EdpeDebugFrame(bool devMode, bool menuVisible) {
 
 bool EdpeDebugWantsFrame(bool devMode) {
     if (!devMode) return false;
-    // Cheap flag read first: while the module never asked for a frame (the common case — no
-    // capture, no overlay), do not pay the tryLoad()/ABI handshake at all. Once the module is
-    // loaded and has an active capture or banner, s_wantsFrame stays set until frame() clears it.
+    // One relaxed load per frame, the same cost as the menu/overlay flags this supplements; no
+    // I/O and no handshake in the presented-frame path (owner profile: no cost when idle). The
+    // module's tick() publishes s_wantsFrame each frame while a capture banner / self-test /
+    // status overlay is live; UiOnPresent adds this to its early-return condition so the banner
+    // keeps drawing with the menu closed. The module-load handshake stays in EdpeDebugTick,
+    // which runs before UiOnPresent's early return.
     return s_wantsFrame.load(std::memory_order_relaxed);
 }
