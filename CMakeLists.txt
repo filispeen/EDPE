@@ -182,6 +182,7 @@ add_library(EDPE_CORE STATIC
     src/crash_logger.cpp
     src/d3d12_bridge.cpp
     src/d3d12_presenter.cpp
+    src/discord_rpc.cpp
     src/dittosr_pass.cpp
     src/dxbc_hash.cpp
     src/fg_backend.cpp
@@ -541,6 +542,10 @@ add_test(NAME crash_logger COMMAND crash_logger_test)
 add_executable(system_info_test tests/system_info_test.cpp)
 target_link_libraries(system_info_test PRIVATE EDPE_CORE)
 add_test(NAME system_info COMMAND system_info_test)
+
+add_executable(discord_rpc_test tests/discord_rpc.cpp)
+target_link_libraries(discord_rpc_test PRIVATE EDPE_CORE)
+add_test(NAME discord_rpc COMMAND discord_rpc_test)
 if(EDPE_ENABLE_ASAN AND MSVC)
     # crash_logger_test intentionally triggers an access violation to verify SEH crash reporting.
     set_tests_properties(crash_logger PROPERTIES ENVIRONMENT "ASAN_OPTIONS=handle_segv=0")

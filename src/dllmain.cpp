@@ -1,5 +1,6 @@
 #include "cobra_camera_inject.h"
 #include "crash_logger.h"
+#include "discord_rpc.h"
 #include "frame_limiter.h"
 #include "log.h"
 #include "station_opt.h"
@@ -17,6 +18,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved) {
         *crashPtr = 42;
 #endif
     } else if (reason == DLL_PROCESS_DETACH) {
+        edpe::DiscordRpc::instance().requestStop();
         edpe::station_opt::shutdown();
         edpe::cobra_camera::EngineHookManager::instance().shutdown();
         edpe::cobra_camera::MapFocusPoller::shutdown(lpvReserved == nullptr);

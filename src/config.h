@@ -365,6 +365,9 @@ public:
         applyBoolEnvOverride(L"EDPE_CAMERA_TRACE", cameraTraceEnabled);
         applyBoolEnvOverride(L"EDPE_CAMERA_TRACE_MV", cameraTraceMvReadback);
         applyBoolEnvOverride(L"EDPE_CAMERA_TRACE_ON_FOOT_ONLY", cameraTraceOnFootOnly);
+
+        discordRpcEnabled = GetPrivateProfileIntW(L"Discord", L"Enabled", 1, path.c_str()) != 0;
+        discordRpcShowDetails = GetPrivateProfileIntW(L"Discord", L"ShowDetails", 0, path.c_str()) != 0;
     }
 
     void save() {
@@ -580,6 +583,10 @@ public:
             appendBool("CameraTraceMvReadback", iniCameraTraceMvReadback);
             appendBool("CameraTraceOnFootOnly", iniCameraTraceOnFootOnly);
         }
+
+        appendSection("Discord");
+        appendBool("Enabled", discordRpcEnabled);
+        appendBool("ShowDetails", discordRpcShowDetails);
 
         return out;
     }
@@ -1212,6 +1219,9 @@ public:
     unsigned iniCameraTraceMaxFrames = 300;
     bool iniCameraTraceMvReadback = false;
     bool iniCameraTraceOnFootOnly = true;
+
+    bool discordRpcEnabled = true;
+    bool discordRpcShowDetails = false;
 };
 
 } // namespace edpe

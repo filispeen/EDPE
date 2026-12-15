@@ -228,6 +228,10 @@ int main() {
         saved.uiHudModGraph = 1;
         saved.uiHudModSpecs = 0;
         saved.uiHudModMeters = 1;
+        if (!saved.discordRpcEnabled) return fail(83, "discordRpcEnabled default must be true");
+        if (saved.discordRpcShowDetails) return fail(84, "discordRpcShowDetails default must be false");
+        saved.discordRpcEnabled = false;
+        saved.discordRpcShowDetails = true;
 
         if (!saved.saveTo(iniPath.wstring())) return fail(23, "Config::saveTo failed");
 
@@ -284,6 +288,11 @@ int main() {
             loaded.uiHudModSpecs != saved.uiHudModSpecs || loaded.uiHudModMeters != saved.uiHudModMeters) {
             return fail(71, "uiHud builder override mismatch");
         }
+        if (saved.serializeIni().find("[Discord]") == std::string::npos) return fail(85, "serializeIni missing [Discord]");
+        if (saved.serializeIni().find("Enabled=0") == std::string::npos) return fail(86, "serializeIni missing Enabled=0");
+        if (saved.serializeIni().find("ShowDetails=1") == std::string::npos) return fail(87, "serializeIni missing ShowDetails=1");
+        if (loaded.discordRpcEnabled != saved.discordRpcEnabled) return fail(88, "discordRpcEnabled round-trip mismatch");
+        if (loaded.discordRpcShowDetails != saved.discordRpcShowDetails) return fail(89, "discordRpcShowDetails round-trip mismatch");
 
         // Legacy INI compatibility (no [Appearance] section) + clamping out-of-range values
         const std::filesystem::path legacyIniPath = dir / L"edpe_config_legacy_test.ini";

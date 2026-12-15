@@ -9,6 +9,7 @@
 #include "ngx_context.h"
 #include "capture_format.h"
 #include "config.h"
+#include "discord_rpc.h"
 #include "station_opt.h"
 #include "perf_overlay.h"
 #include "input_hook.h"
@@ -2973,7 +2974,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if ((isDrawer || ui.active_tab == 1)) {
                 const bool showTonemapCard = matchesFilter("ingame cockpit hud tonemapping uilayer brightness contrast gamma backdrop atten");
                 const bool showDancerCard = matchesFilter("dancer gangnam loading screen hologram spin speed");
-                drawDrawerSection("HUD & VISUALS", showTonemapCard || showDancerCard);
+                const bool showDiscordCard = matchesFilter("discord rpc rich presence activity status details upscaler");
+                drawDrawerSection("HUD & VISUALS", showTonemapCard || showDancerCard || showDiscordCard);
 
                 if (showTonemapCard) {
                     if (isDrawer) ++drawerMatchedCards;
@@ -3039,6 +3041,68 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         ImGui::TextDisabled("Replaced draws: %llu (asset: %s)",
                             static_cast<unsigned long long>(dancer.replacedDrawCount()),
                             dancer.isAssetReady() ? "loaded" : "idle");
+                    }
+                    endCard(mStyle, uiScale);
+                }
+
+                if (showDiscordCard) {
+                    if (isDrawer) ++drawerMatchedCards;
+                    auto& rpc = edpe::DiscordRpc::instance();
+                    const edpe::DiscordRpcStatus rpcStatus = rpc.status();
+                    const ImVec4 rpcBadgeCol =
+                        (rpcStatus == edpe::DiscordRpcStatus::Connected) ? pal.statusGood :
+                        (rpcStatus == edpe::DiscordRpcStatus::WaitingForDiscord) ? pal.statusWarn :
+                        pal.textMuted;
+                    if (beginCard("card_discord_rpc", "Discord Rich Presence", mStyle, uiScale, rpc.statusText(), rpcBadgeCol)) {
+                        auto buildDiscordPresence = [&]() {
+                            const auto& diag = upscaler.getDiagnostics();
+                            const auto fgTel = edpe::FgRuntime::instance().telemetry();
+                            edpe::DiscordPresenceInfo info;
+                            info.enabled = cfg.discordRpcEnabled;
+                            info.showDetails = cfg.discordRpcShowDetails;
+                            info.backend = upscaler.getBackend();
+                            info.mode = upscaler.getMode();
+                            info.fsr4Active = upscaler.isFsr4Running();
+                            info.fgBackend = fgTel.active ? fgTel.activeBackend : edpe::FrameGenerationBackend::Off;
+                            info.fgMultiplier = fgTel.active ? fgTel.presentedFramesThisCycle : 1u;
+                            info.renderWidth = diag.renderWidth;
+                            info.renderHeight = diag.renderHeight;
+                            info.outputWidth = diag.outputWidth;
+                            info.outputHeight = diag.outputHeight;
+                            if ((info.outputWidth == 0 || info.outputHeight == 0) && swap_chain) {
+                                DXGI_SWAP_CHAIN_DESC scDesc{};
+                                if (SUCCEEDED(swap_chain->GetDesc(&scDesc))) {
+                                    info.outputWidth = scDesc.BufferDesc.Width;
+                                    info.outputHeight = scDesc.BufferDesc.Height;
+                                }
+                            }
+                            return info;
+                        };
+
+                        if (toggleSwitch("Enable Discord Rich Presence", &cfg.discordRpcEnabled, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                            rpc.update(buildDiscordPresence());
+                        }
+                        if (!cfg.discordRpcEnabled) ImGui::BeginDisabled();
+                        if (toggleSwitch("Show Upscaler & Resolution Details", &cfg.discordRpcShowDetails, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                            rpc.update(buildDiscordPresence());
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                            ImGui::SetTooltip("Off (default): shows EDPE version, session timer, and download links.\nOn: also shows active upscaler, Frame Generation, and resolution.");
+                        }
+                        if (!cfg.discordRpcEnabled) ImGui::EndDisabled();
+
+                        const edpe::DiscordPresenceInfo previewInfo = buildDiscordPresence();
+                        const std::string previewState = edpe::formatDiscordState(edpe::kVersion);
+                        const std::string previewDetails = edpe::formatDiscordDetails(previewInfo);
+                        std::string previewLine = "Activity: ";
+                        if (!previewDetails.empty()) {
+                            previewLine += previewDetails;
+                            previewLine += "  |  ";
+                        }
+                        previewLine += previewState;
+                        TextDisabledWrapped(previewLine.c_str());
                     }
                     endCard(mStyle, uiScale);
                 }

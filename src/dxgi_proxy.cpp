@@ -1,6 +1,7 @@
 #include "d3d11_proxy.h"
 #include "crash_logger.h"
 #include "config.h"
+#include "discord_rpc.h"
 #include "frame_limiter.h"
 #include "log.h"
 #include "renderdoc_support.h"
@@ -67,6 +68,7 @@ void syncConfigOnce() {
         resolveBackendDxgi();
         LoadSystemDll(L"d3d11.dll");
         if (edpe::isRunningInEliteProcess()) {
+            edpe::DiscordRpc::instance().start();
             edpe::installInputHooks();
             edpe::station_opt::initialize(cfg.optimizedStationsEnabled, cfg.optimizedStationSunShadowsEnabled);
         }
