@@ -26,7 +26,7 @@ std::mutex g_mutex;
 std::vector<Tracked> g_tracked;
 std::vector<bool> g_reportedFlags;  // parallel to g_tracked, guarded by g_mutex
 
-// [Test] Dred ini read, exactly once (std::call_once). The gated wrappers in debug_dred.h and
+// [Test] Dred ini read, on EVERY call (the ini path resolves exactly once, std::call_once). The gated wrappers in debug_dred.h and
 // EdpeDebugTick trigger it on first device creation / first tick: a bridge initialized before any
 // EdpeDebugTick, and a session without edpe_debug.dll loaded at all, still arm DRED from the ini.
 // Ordinary code on the render thread; never inside DllMain (loader lock). hostSetDredEnabled

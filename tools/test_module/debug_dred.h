@@ -22,9 +22,10 @@
 #include <atomic>
 
 // [Test] Dred, cached. Written by the host hook (debug_hook.cpp) at its first Present and on every
-// checkbox toggle; refreshed by the DRED wrappers below via g_edpeDredFns.refresh (call_once) so a
-// bridge created before the first tick still sees the ini value. Default 0: an off run makes no
-// DRED calls at all (the refresh itself reads the ini once; a 0 result keeps every call site gated).
+// checkbox toggle; refreshed by the DRED wrappers below through g_edpeDredFns.refresh on EVERY
+// call (only the ini path resolution inside refresh is call_once), so a bridge created before the
+// first tick still sees the ini value. Default 0: an off run makes no DRED calls at all (the
+// refresh reads the ini once per call site; a 0 result keeps every gated wrapper closed).
 inline std::atomic<bool> g_edpeDredEnabled{false};
 
 // True when [Test] Dred is on. No file access: one relaxed atomic load per call.
@@ -35,9 +36,10 @@ struct EdpeDredFns {
     void (*registerDevice)(ID3D12Device*, ID3D11Device*) = nullptr;
     void (*unregisterDevice)(ID3D12Device*) = nullptr;
     // Reads [Test] Dred from edpe.ini (the file beside dxgi.dll — the same path
-    // hostSetDredEnabled writes, resolved through edpe::edpeIniPath from config.cpp) and caches
-    // it in g_edpeDredEnabled. The host calls it once at its first Present, then every second
-    // while DRED is armed; the gated wrappers call it through this fn-ptr before reading the
+    // hostSetDredEnabled writes; resolved here with its own GetModuleHandleExW recipe,
+    // debug_dred.cpp) and caches it in g_edpeDredEnabled. EdpeDebugTick calls it every Present
+    // (unthrottled until DRED arms); EdpeDredPoll re-reads once a second while armed; the gated
+    // wrappers call it through this fn-ptr before reading the
     // flag, so first device creation arms DRED even when no EdpeDebugTick ran yet and even when
     // edpe_debug.dll is absent (the host hook only wires the flag path through this TU).
     void (*refresh)() = nullptr;
@@ -46,8 +48,9 @@ inline EdpeDredFns g_edpeDredFns;
 
 inline bool EdpeDebugDredEnabled() { return g_edpeDredEnabled.load(std::memory_order_relaxed); }
 
-// Refreshes the cached [Test] Dred flag from edpe.ini exactly once (std::call_once); defined in
-// debug_dred.cpp so the ini path and read live in the same TU as the DRED arming they gate.
+// Re-reads [Test] Dred from edpe.ini on EVERY call and caches it in g_edpeDredEnabled (only the
+// ini path resolution inside is std::call_once); defined in debug_dred.cpp so the ini path and
+// read live in the same TU as the DRED arming they gate.
 // Reached through g_edpeDredFns.refresh (wired by the Registrar there): every in-tree caller is
 // an inline wrapper below or debug_hook.cpp, and both reach it through the fn-ptr, so no TU takes
 // a direct link dependency on debug_dred.cpp's refresh symbol. Not called during DllMain
