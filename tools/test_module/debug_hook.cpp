@@ -467,14 +467,15 @@ bool EdpeDebugWantsFrame(bool devMode) {
     if (!devMode || !g.ok) return false;
     // One direct call per frame through the module table, across the DLL boundary: no I/O and
     // no handshake in the presented-frame path (owner profile: no cost when idle). The module
-    // answers with its live latch (running self-test / capture banner);
-    // UiOnPresent adds this to its early-return condition so the banner keeps drawing with the
+    // answers with its live latch (running self-test / capture banner). UiOnPresent adds this
+    // to its early-return condition so the banner keeps drawing with the
     // menu closed. The module-load handshake stays in EdpeDebugTick, which runs before
     // UiOnPresent's early return. NULL pointer = pre-v2.3 module: inert, returns false.
     // CONTRACT (owner round 9 review): wantsFrame() must be a pure flag read — no I/O, no
     // locks, no allocation. A blocking implementation defeats UiOnPresent's early return and
     // runs the full overlay path every frame, worse than before this hook existed. The host
-    // cannot enforce that across the boundary; keep it three relaxed loads plus the expired-banner
-    // clear (test_module.cpp's implWantsFrame) and audit any change there.
+    // cannot enforce that across the boundary; keep it three relaxed loads and a nowMs()/
+    // bannerUntilMs compare, plus the expired-banner clear (test_module.cpp's implWantsFrame),
+    // and audit any change there.
     return g.module.wantsFrame ? g.module.wantsFrame() != 0 : false;
 }

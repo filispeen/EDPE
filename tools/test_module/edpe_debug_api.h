@@ -145,7 +145,8 @@ struct EdpeDebugModule {
     // 1 while the module wants a per-frame draw even with the EDPE menu closed — a running
     // self-test or an active capture banner (implWantsFrame, test_module.cpp: the status text
     // is never cleared, so it is deliberately NOT a trigger — it would keep the overlay alive
-    // forever after the first run). wantsFrame flows module→host,
+    // forever after the first run; a finished capture's verdict banner is cleared at expiry by
+    // implWantsFrame itself, so the latch cannot stick). wantsFrame flows module→host,
     // so it lives on THIS table: an inline global in a shared header would give dxgi.dll and
     // edpe_debug.dll one instance each (the module would write its copy, the host read its
     // own — always 0). The host calls it through the function pointer, across the DLL

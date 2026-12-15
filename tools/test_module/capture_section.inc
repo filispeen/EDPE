@@ -423,9 +423,11 @@ void tickCapture() {
             g_cap.statusText = g_cap.failed
                 ? "capture FAILED: " + std::string(g_cap.failReason ? g_cap.failReason : "see edpe.log")
                 : "capture finished";
-            // Verdict on the banner, held for a few seconds (tickCapture stops running when the
-            // capture is inactive, so it clears on the next capture start; frame() keeps drawing
-            // while banner is non-empty).
+            // Verdict on the banner, held for a few seconds (implWantsFrame and capDrawBanner
+            // both clear it once bannerUntilMs passes — frame() keeps drawing while the banner is
+            // non-empty, and implWantsFrame keeps wantsFrame lit until then; tickCapture does NOT
+            // clear it: it stops running when the capture goes inactive, so relying on it here
+            // would latch the banner if frame() did not draw in the ending frame).
             g_cap.banner = g_cap.failed ? "CAPTURE FAILED - see edpe.log" : "CAPTURE FINISHED";
             g_cap.bannerUntilMs = nowMs() + 5000.0;
             // No completion beep: the banner verdict + reopened menu are the signal (owner decision 2026-12-11).

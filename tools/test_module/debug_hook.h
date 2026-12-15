@@ -18,8 +18,8 @@ void EdpeDebugFrame(bool devMode, bool menuVisible);
 void EdpeDebugTick(bool devMode, bool menuVisible);
 
 // True while the module wants a per-frame draw with the EDPE menu closed: devMode is on, the
-// module is loaded, and it reports an active self-test or capture banner by
-// calling EdpeDebugModule::wantsFrame (ABI v2.3: the module table, read live across the DLL
+// module is loaded, and it calls EdpeDebugModule::wantsFrame to report an active self-test or
+// capture banner (ABI v2.3: the module table, read live across the DLL
 // boundary — no shared variable). UiOnPresent adds this to its early-return condition so the
 // capture banner stays visible without opening the menu. Returns false when the module is
 // absent or predates v2.3 (the pointer is NULL there, checked before every call).
