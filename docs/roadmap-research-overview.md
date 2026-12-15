@@ -19,7 +19,7 @@ This document synthesizes comprehensive SDK, reverse-engineering, and open-sourc
 | **16** | Intel XeSS, AMD FSR 4.1.2 & DittoSR | [phase-16-intel-xess-research.md](phase-16-intel-xess-research.md) | `In Progress (FSR 4.1.2 verified by DoctorEvil; DittoSR D3D11 implemented; XeSS planned)` |
 | **17** | Low-Latency, Frame Pacing & Stability (`17.1`–`17.5`: Flip Model, queue control, VRR/stand-down, F7 telemetry, Reflex & Anti-Lag 2; `FrameLimiter` & Streamline `sl.reflex` shipped) | [phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) | `Planned (Architecture defined; FrameLimiter & sl.reflex shipped)` |
 | **18** | NVIDIA DLSS-NR (DLSS-RR / `dlssd`) | [phase-18-nvidia-dlss-rr-research.md](phase-18-nvidia-dlss-rr-research.md) | `Research` |
-| **19** | Third-Party Mod Compatibility (`[Proxy] ChainDxgiDll` shipped; EDHM hardening planned) | [phase-19-mod-compatibility-research.md](phase-19-mod-compatibility-research.md) | `Partial (DXGI chaining implemented)` |
+| **19** | Third-Party Mod & Ecosystem Compatibility (`19.1`–`19.4`: `[Proxy] ChainDxgiDll` shipped; cooperative `ChainD3D11Dll`, EDHM Tier-1/`VIS-04`, `ReShadeDisableLoadingCheck`, `nvapi64.dll` isolation, FG/Phase 17 & Linux/Proton coexistence) | [phase-19-mod-compatibility-research.md](phase-19-mod-compatibility-research.md) | `Partial (DXGI chaining implemented)` |
 
 All technical assertions in these documents follow `PLAN.md` §50 and `AGENTS.md` classification tags:
 * **`VERIFIED`**: Directly confirmed in EDPE's `v0.7.0` source code, RenderDoc captures, or in-game verification (`STATUS.md`).
@@ -43,7 +43,7 @@ EDPE already satisfies the foundational prerequisites mandated by `AGENTS.md` be
 3. **`VERIFIED` Multi-Backend Upscaler Boundary (`src/upscaler_backend.h`):**
    * `IUpscalerBackend` isolates NVIDIA NGX (`NvidiaUpscalerBackend`), AMD FSR 3.1.2 (`AmdUpscalerBackend`), and Native TAA (`TaaUpscalerBackend`) behind `UpscalerManager`, with fail-open fallback and async timestamp queries.
 4. **`VERIFIED` Hooking & Input Safety (`src/dxgi_proxy.cpp`, `src/d3d11_proxy.cpp`, `src/vtable_hook.h`, `src/system_dll.h`, `src/dxgi_observer.cpp`, `src/input_hook.cpp`):**
-   * EDPE runs as `dxgi.dll`, bypasses redirected `d3d11.dll` (e.g., EDHM/3Dmigoto) via `LoadSystemDll` (`src/system_dll.h#L6-L13`), `chooseSystemD3D11` (`src/vtable_hook.h#L45`), and `resolveRealSystemD3D11` (`src/d3d11_proxy.cpp#L129-L145`), and isolates `WndProc` and `DirectInput8` when the Dear ImGui menu (`F5`) is active.
+   * EDPE runs as `dxgi.dll`, bypasses redirected `d3d11.dll` (e.g., EDHM/3Dmigoto) via `LoadSystemDll` (`src/system_dll.h#L9-L26`), `chooseSystemD3D11` (`src/vtable_hook.h#L45-L72`), and `resolveRealSystemD3D11` (`src/d3d11_proxy.cpp#L177-L193`), and isolates `WndProc` and `DirectInput8` when the Dear ImGui menu (`F5`) is active.
 
 ---
 
@@ -76,7 +76,7 @@ flowchart TD
 | Step | Phase Scope | Rationale |
 |:---:|:---|:---|
 | **1** | **Phase 17A** (Standalone D3D11 Reflex + Anti-Lag 2 DX11) | Requires **zero** D3D12 interop; immediately slashes HOTAS/mouse latency in GPU-bound stations/planets and establishes `ILatencyBackend` + frame-marker hooks required *before* FG (`AGENTS.md`). Note: `Intel XeLL` (`libxell.dll`) is D3D12-only and deferred to **Phase 17B**. |
-| **2** | **Phase 19** (Proxy Chaining + EDHM Context-Gated HUD Fallback) | Hardens `UiLayer`'s 14 `(vsHash, psHash)` pairs against EDHM pixel-shader overrides and enables ReShade (`ReShade64.dll`) / Special K coexistence *before* adding FG swapchain wrappers that amplify overlay crashes. |
+| **2** | **Phase 19** (`19.1`–`19.4`: Proxy Chaining + Cooperative `d3d11.dll` + EDHM HUD Fallback) | Adds cooperative `ChainD3D11Dll` forwarding, hardens `UiLayer`'s 28 `(vsHash, psHash)` pairs against EDHM pixel-shader overrides, isolates `nvapi64.dll` for Phase 17.3 Reflex, and coordinates ReShade / Special K / RTSS / Linux `vkBasalt` across `No-FG` and `D3D12ProxyPresenter` FG. |
 | **3** | **Phase 13A + Phase 16** (Compute D3D11↔D3D12 Bridge + Intel XeSS) | Validates zero-copy NT Shared Handles + `ID3D11Fence`/`ID3D12Fence` synchronization **without** touching DXGI swapchain ownership yet (proven in Elite by `Siegfried-Origin/EDAA`). Delivers Intel XeSS (both native Arc `libxess_dx11.dll` and cross-vendor `libxess.dll` DP4a). |
 | **4** | **Phase 18** (DLSS-RR Feasibility Probe) | Evaluates official NGX `NVSDK_NGX_Feature_RayReconstruction` (`nvngx_dlssd.dll`, which supports both D3D11 and D3D12) against unpacked Cobra `RTV0..3` G-Buffer (`DlssRrGBufferPrepCs`) before committing to production integration. |
 | **5** | **Phase 13B** (D3D12 Flip-Model Proxy Swapchain) | Isolates and measures the hardest piece of D3D11 FG: presenting a D3D12 Flip-model swapchain for a D3D11 game (`OptiScaler` `Dx11wDx12SC` pattern), measuring copy cost, resize stability, and HDR/tearing pacing *before* loading FG DLLs. |

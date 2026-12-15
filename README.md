@@ -50,7 +50,7 @@ As of December 2026 (`v0.9.0`), the working pipeline covers:
 | 16 | Intel XeSS, AMD FSR 4 & DittoSR | Verified (Except XMX on Intel ARC) | **AMD FSR 4.1.2** verified in-game via `D3D11D3D12Bridge` ([#27](https://github.com/filispeen/EDPE/issues/27), thanks to **DoctorEvil**); **[DittoSR](https://github.com/Vancete/DittoSR)** implemented natively on D3D11 SM 5.0 (`DittoSrPass`); **Intel XeSS** (`IntelXessEngine`, dynamic `libxess.dll` over `D3D11D3D12Bridge`, XMX on Intel Arc & DP4a everywhere) implemented. |
 | 17 | Low-latency, frame pacing & stability | In Progress | Phased (`17.1`–`17.5`) D3D11 Flip Model (`PRES-01`), `SetMaximumFrameLatency` (`PLAT-03`), VRR auto-cap & loading stand-down, F7 0.1% Low / jitter telemetry, standalone & FG-coupled NVIDIA Reflex / AMD Anti-Lag 2, and D3D12-only Intel XeLL research (`FrameLimiter` and Streamline `sl.reflex`/`sl.pcl` foundations shipped). |
 | 18 | NVIDIA DLSS-NR | Research | Investigating NGX Neural Rendering for reflections and lighting. |
-| 19 | Third-party mod compatibility | Prototype | Planned proxy DLL chaining and compatibility with ReShade, EDHM, and 3Dmigoto. |
+| 19 | Third-party mod compatibility | Prototype | Phased (`19.1`–`19.4`) proxy chaining (`[Proxy] ChainDxgiDll` shipped; `ReShadeDisableLoadingCheck`, cooperative `ChainD3D11Dll`, EDHM Tier-1/`VIS-04` HUD protection, `nvapi64.dll` isolation, Phase 17/FG & Linux/Proton coexistence). |
 
 See [STATUS.md](STATUS.md) for verified test and capture logs, and [PLAN.md](PLAN.md) for the full technical roadmap.
 
