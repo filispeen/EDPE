@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-inline constexpr std::uint32_t EDPE_PLUGIN_ABI_VERSION = 1u;
+constexpr std::uint32_t EDPE_PLUGIN_ABI_VERSION = 1u;
 
 struct EdpeHostApi {
     std::uint32_t abiVersion;

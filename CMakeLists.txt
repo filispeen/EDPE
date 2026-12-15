@@ -547,6 +547,7 @@ add_test(NAME system_info COMMAND system_info_test)
 
 add_executable(discord_rpc_test tests/discord_rpc.cpp)
 add_executable(plugin_host_test tests/plugin_host_test.cpp)
+target_compile_features(plugin_host_test PRIVATE cxx_std_20)
 target_include_directories(plugin_host_test PRIVATE src)
 add_test(NAME plugin_host_abi COMMAND plugin_host_test)
 target_link_libraries(discord_rpc_test PRIVATE EDPE_CORE)

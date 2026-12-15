@@ -60,6 +60,7 @@ void PluginHost::loadAll(void* imguiContext) {
 
     const std::filesystem::path dir = GetPluginDirectory();
     std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
     if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) {
         return;
     }
