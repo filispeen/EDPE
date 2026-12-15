@@ -194,6 +194,7 @@ add_library(EDPE_CORE STATIC
     src/linear_blit_pass.cpp
     src/loading_mesh.cpp
     src/log.cpp
+    src/max_frame_latency.cpp
     src/motion_pass.cpp
     src/ngx_context.cpp
     src/nvidia_sl_fg_backend.cpp
@@ -498,6 +499,14 @@ add_test(NAME shader_cache COMMAND shader_cache_test)
 add_executable(frame_limiter_test tests/frame_limiter_test.cpp)
 target_link_libraries(frame_limiter_test PRIVATE EDPE_CORE)
 add_test(NAME frame_limiter COMMAND frame_limiter_test)
+
+add_executable(d3d11_flip_model_test tests/d3d11_flip_model_test.cpp)
+target_link_libraries(d3d11_flip_model_test PRIVATE EDPE_CORE dxgi)
+add_test(NAME d3d11_flip_model COMMAND d3d11_flip_model_test)
+
+add_executable(max_frame_latency_test tests/max_frame_latency_test.cpp)
+target_link_libraries(max_frame_latency_test PRIVATE EDPE_CORE d3d11 dxgi)
+add_test(NAME max_frame_latency COMMAND max_frame_latency_test)
 add_executable(temporal_inputs_test tests/temporal_inputs.cpp)
 target_link_libraries(temporal_inputs_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME temporal_inputs COMMAND temporal_inputs_test)

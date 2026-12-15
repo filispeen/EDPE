@@ -12,6 +12,15 @@ void ObserveDxgiSwapChain(IDXGISwapChain* swap_chain);
 void EnsureRenderDocFactoryHooked();
 void syncConfigOnce();
 
+struct ObservedSwapChainPresentInfo {
+    bool flipUpgraded = false;
+    bool tearingEnabled = false;
+    UINT bufferCount = 0;
+    bool exclusiveFullscreen = false;
+};
+ObservedSwapChainPresentInfo GetObservedSwapChainPresentInfo();
+int& edpeSwapChainFlipMutationDepth();
+
 namespace edpe {
 void installD3D11Hooks();
 bool isSmoothMotionDetected();

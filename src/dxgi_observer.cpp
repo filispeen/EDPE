@@ -1,7 +1,9 @@
 #include "d3d11_proxy.h"
+#include "d3d11_flip_model.h"
 #include "config.h"
 #include "crash_logger.h"
 #include "log.h"
+#include "max_frame_latency.h"
 #include "system_dll.h"
 #include "ui.h"
 #include "context_census.h"
@@ -26,6 +28,7 @@ namespace {
 constexpr size_t kCreateSwapChain = 10;
 constexpr size_t kCreateSwapChainForHwnd = 15;
 constexpr size_t kPresent = 8;
+constexpr size_t kPresent1 = 22;
 constexpr size_t kAddRef = 1;
 constexpr size_t kRelease = 2;
 constexpr size_t kResizeBuffers = 13;
@@ -36,9 +39,28 @@ struct HookTable {
     void* rtti[2];
     void* methods[kMaxMethods];
     bool isSwapChain = false;
+    bool flipUpgraded = false;
+    bool tearingEnabled = false;
+    UINT flipBufferCount = 0;
 };
 
 std::atomic<unsigned long long> present_count{0};
+std::atomic<bool> s_observedFlipUpgraded{false};
+std::atomic<bool> s_observedTearingEnabled{false};
+std::atomic<UINT> s_observedFlipBufferCount{0};
+std::atomic<bool> s_observedExclusiveFullscreen{false};
+
+struct ScopedFlipMutationGuard {
+    int& depth;
+    explicit ScopedFlipMutationGuard(int& d) : depth(d) { ++depth; }
+    ~ScopedFlipMutationGuard() { --depth; }
+};
+
+void updateObservedSwapChainPresentInfo(bool flipUpgraded, bool tearingEnabled, UINT bufferCount) {
+    s_observedFlipUpgraded.store(flipUpgraded, std::memory_order_release);
+    s_observedTearingEnabled.store(tearingEnabled, std::memory_order_release);
+    s_observedFlipBufferCount.store(bufferCount, std::memory_order_release);
+}
 
 HookTable* tableOf(void* object) {
     auto* methods = *reinterpret_cast<void***>(object);
@@ -76,6 +98,7 @@ using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, 
 using CreateSwapChainForHwndFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND,
     const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(IUnknown*);
 using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 
@@ -88,6 +111,10 @@ ULONG STDMETHODCALLTYPE observedRelease(IUnknown* object) {
     if (remaining) *reinterpret_cast<void***>(object) = table->methods;
     else {
         if (isSwapChain) {
+            if (ContextCensusIsObservedSwapChain(static_cast<IDXGISwapChain*>(object))) {
+                edpe::MaxFrameLatencyController::instance().detachPrimaryDevice();
+                updateObservedSwapChainPresentInfo(false, false, 0);
+            }
             UiOnRelease(object);
             edpe::FgRuntime::instance().onSwapChainRelease(object);
             ContextCensusOnSwapChainRelease(object);
@@ -99,11 +126,19 @@ ULONG STDMETHODCALLTYPE observedRelease(IUnknown* object) {
 
 HRESULT STDMETHODCALLTYPE observedResizeBuffers(IDXGISwapChain* swap_chain, UINT buffer_count,
     UINT width, UINT height, DXGI_FORMAT format, UINT flags) {
+    auto* tbl = tableOf(swap_chain);
+    const bool flipUpgraded = tbl->flipUpgraded;
+    const bool tearingEnabled = tbl->tearingEnabled;
+    const auto original = reinterpret_cast<ResizeBuffersFn>(tbl->original[kResizeBuffers]);
+    edpe::sanitizeD3d11FlipResizeParams(flipUpgraded, tearingEnabled, buffer_count, flags);
+    if (buffer_count != 0 && flipUpgraded) {
+        tbl->flipBufferCount = buffer_count;
+        s_observedFlipBufferCount.store(buffer_count, std::memory_order_release);
+    }
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
     edpe::FrameLimiter::instance().reset();
     ContextCensusOnResize(swap_chain);
-    const auto original = reinterpret_cast<ResizeBuffersFn>(tableOf(swap_chain)->original[kResizeBuffers]);
     return original(swap_chain, buffer_count, width, height, format, flags);
 }
 
@@ -120,7 +155,23 @@ bool hookObject(IUnknown* object, size_t count, size_t method, void* replacement
     return true;
 }
 
-void observeSwapChain(IDXGISwapChain* swap_chain);
+void observeSwapChain(IDXGISwapChain* swap_chain,
+                      bool flipUpgraded = false,
+                      bool tearingEnabled = false,
+                      UINT flipBufferCount = 0);
+
+edpe::D3d11FlipEnv buildFlipEnvForFactory(IUnknown* factory) {
+    const auto& cfg = edpe::Config::instance();
+    edpe::D3d11FlipEnv env{};
+    env.flipOptIn = cfg.latencyD3d11FlipModel;
+    env.bufferCount = cfg.latencyFlipBufferCount;
+    env.isWine = edpe::isRunningUnderWine();
+    env.renderDocLoaded = (GetModuleHandleW(L"renderdoc.dll") != nullptr);
+    env.tearingSupported = env.flipOptIn && !env.isWine && !env.renderDocLoaded
+        ? edpe::queryDxgiFactoryTearingSupport(factory)
+        : false;
+    return env;
+}
 
 ID3D11Device* hookDeviceIfD3D11(IUnknown* device) {
     if (!device) return nullptr;
@@ -132,18 +183,54 @@ ID3D11Device* hookDeviceIfD3D11(IUnknown* device) {
     return d3d_device;
 }
 
+void logFlipUpgradeResult(const wchar_t* tag,
+                          const edpe::D3d11FlipEnv& env,
+                          const edpe::D3d11FlipUpgradeResult& flipRes,
+                          HRESULT result) {
+    if (!flipRes.upgraded && env.flipOptIn && flipRes.skipReason) {
+        wchar_t skipMsg[224]{};
+        swprintf_s(skipMsg, L"EDPE: PRES-01 D3D11 Flip Model%ls skipped/fallback: %ls (hr=0x%08X)",
+            tag, flipRes.skipReason, static_cast<unsigned>(result));
+        EdpeLog(skipMsg);
+    } else if (flipRes.upgraded && SUCCEEDED(result)) {
+        wchar_t flipMsg[192]{};
+        swprintf_s(flipMsg, L"EDPE: PRES-01 D3D11 Flip Model%ls active (buffers=%u, tearing=%u)",
+            tag, flipRes.bufferCount, flipRes.tearingEnabled ? 1u : 0u);
+        EdpeLog(flipMsg);
+    }
+}
+
 HRESULT STDMETHODCALLTYPE observedCreateSwapChain(IDXGIFactory* factory, IUnknown* device,
     DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** swap_chain) {
+    syncConfigOnce();
     ID3D11Device* d3d_dev = hookDeviceIfD3D11(device);
     const auto original = reinterpret_cast<CreateSwapChainFn>(tableOf(factory)->original[kCreateSwapChain]);
-    const HRESULT result = original(factory, device, desc, swap_chain);
+
+    edpe::D3d11FlipUpgradeResult flipRes{};
+    HRESULT result = E_FAIL;
+    int& flipDepth = edpeSwapChainFlipMutationDepth();
+    if (flipDepth == 0) {
+        ScopedFlipMutationGuard flipGuard(flipDepth);
+        const edpe::D3d11FlipEnv env = buildFlipEnvForFactory(factory);
+        result = edpe::createSwapChainWithFlipFallback(
+            desc,
+            env,
+            [&](DXGI_SWAP_CHAIN_DESC* candidate) {
+                return original(factory, device, candidate, swap_chain);
+            },
+            &flipRes);
+        logFlipUpgradeResult(L"", env, flipRes, result);
+    } else {
+        result = original(factory, device, desc, swap_chain);
+    }
+
     if (SUCCEEDED(result) && swap_chain && *swap_chain) {
         wchar_t scMsg[192];
         swprintf_s(scMsg, L"EDPE: swapchain created swapchain=%p device=%p",
             static_cast<void*>(*swap_chain),
             d3d_dev ? static_cast<void*>(d3d_dev) : static_cast<void*>(device));
         EdpeLog(scMsg);
-        observeSwapChain(*swap_chain);
+        observeSwapChain(*swap_chain, flipRes.upgraded, flipRes.tearingEnabled, flipRes.bufferCount);
     }
     return result;
 }
@@ -151,16 +238,36 @@ HRESULT STDMETHODCALLTYPE observedCreateSwapChain(IDXGIFactory* factory, IUnknow
 HRESULT STDMETHODCALLTYPE observedCreateSwapChainForHwnd(IDXGIFactory2* factory, IUnknown* device, HWND hwnd,
     const DXGI_SWAP_CHAIN_DESC1* desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen_desc,
     IDXGIOutput* restrict_to_output, IDXGISwapChain1** swap_chain) {
+    syncConfigOnce();
     ID3D11Device* d3d_dev = hookDeviceIfD3D11(device);
     const auto original = reinterpret_cast<CreateSwapChainForHwndFn>(tableOf(factory)->original[kCreateSwapChainForHwnd]);
-    const HRESULT result = original(factory, device, hwnd, desc, fullscreen_desc, restrict_to_output, swap_chain);
+
+    edpe::D3d11FlipUpgradeResult flipRes{};
+    HRESULT result = E_FAIL;
+    int& flipDepth = edpeSwapChainFlipMutationDepth();
+    if (flipDepth == 0) {
+        ScopedFlipMutationGuard flipGuard(flipDepth);
+        const edpe::D3d11FlipEnv env = buildFlipEnvForFactory(factory);
+        result = edpe::createSwapChainWithFlipFallback(
+            desc,
+            fullscreen_desc,
+            env,
+            [&](const DXGI_SWAP_CHAIN_DESC1* candidate) {
+                return original(factory, device, hwnd, candidate, fullscreen_desc, restrict_to_output, swap_chain);
+            },
+            &flipRes);
+        logFlipUpgradeResult(L" (Hwnd)", env, flipRes, result);
+    } else {
+        result = original(factory, device, hwnd, desc, fullscreen_desc, restrict_to_output, swap_chain);
+    }
+
     if (SUCCEEDED(result) && swap_chain && *swap_chain) {
         wchar_t scMsg[192];
         swprintf_s(scMsg, L"EDPE: swapchain created swapchain=%p device=%p",
             static_cast<void*>(*swap_chain),
             d3d_dev ? static_cast<void*>(d3d_dev) : static_cast<void*>(device));
         EdpeLog(scMsg);
-        observeSwapChain(*swap_chain);
+        observeSwapChain(*swap_chain, flipRes.upgraded, flipRes.tearingEnabled, flipRes.bufferCount);
     }
     return result;
 }
@@ -234,7 +341,8 @@ void logContextDispatch(IDXGISwapChain* swap_chain, unsigned long long frame) {
     device->Release();
 }
 
-HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags) {
+HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags,
+    const DXGI_PRESENT_PARAMETERS* present_params, bool is_present1) {
     static IDXGISwapChain* s_logged_swapchains[8]{};
     static std::atomic<size_t> s_logged_swapchain_count{0};
     bool already_logged_sc = false;
@@ -258,14 +366,39 @@ HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_
             logFirstPresent(swap_chain);
         }
     }
-    const auto original = reinterpret_cast<PresentFn>(tableOf(swap_chain)->original[kPresent]);
+    auto* tbl = tableOf(swap_chain);
+    const auto origPresent = reinterpret_cast<PresentFn>(tbl->original[kPresent]);
+    const auto origPresent1 = is_present1 ? reinterpret_cast<Present1Fn>(tbl->original[kPresent1]) : nullptr;
+    const bool tearingEnabled = tbl->tearingEnabled;
+    const bool flipUpgraded = tbl->flipUpgraded;
+    const UINT flipBuffers = tbl->flipBufferCount;
+
+    auto callOriginalPresent = [&](UINT presentFlags) -> HRESULT {
+        if (is_present1 && origPresent1) {
+            return origPresent1(static_cast<IDXGISwapChain1*>(swap_chain), sync_interval, presentFlags, present_params);
+        }
+        return origPresent(swap_chain, sync_interval, presentFlags);
+    };
+
+    auto resolvePresentFlags = [&](UINT inFlags, bool* outExclusiveFs) -> UINT {
+        bool exclusiveFs = false;
+        if (tearingEnabled && sync_interval == 0 && !(inFlags & DXGI_PRESENT_TEST)) {
+            BOOL isFs = TRUE;
+            const HRESULT fsHr = swap_chain->GetFullscreenState(&isFs, nullptr);
+            exclusiveFs = FAILED(fsHr) || (isFs != FALSE);
+        }
+        if (outExclusiveFs) *outExclusiveFs = exclusiveFs;
+        return edpe::sanitizeD3d11FlipPresentFlags(tearingEnabled, sync_interval, inFlags, exclusiveFs);
+    };
+
     if (!ContextCensusSelectSwapChain(swap_chain, flags)) {
-        const HRESULT result = original(swap_chain, sync_interval, flags);
+        const HRESULT result = callOriginalPresent(resolvePresentFlags(flags, nullptr));
         edpe::setLastD3D11HResult(result);
         return result;
     }
+    updateObservedSwapChainPresentInfo(flipUpgraded, tearingEnabled, flipBuffers);
     if ((flags & DXGI_PRESENT_TEST) && edpe::isRunningInEliteProcess()) {
-        const HRESULT result = original(swap_chain, sync_interval, flags);
+        const HRESULT result = callOriginalPresent(resolvePresentFlags(flags, nullptr));
         edpe::setLastD3D11HResult(result);
         return result;
     }
@@ -307,7 +440,15 @@ HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_
     HRESULT fgPresentHr = S_OK;
     edpe::FgRuntime::instance().setFrameLimitFps(edpe::FrameLimiter::instance().targetFps());
     edpe::FgRuntime::instance().onPresent(swap_chain, sync_interval, flags, &presentedViaFgProxy, UiMenuVisible(), &fgPresentHr);
-    const HRESULT result = presentedViaFgProxy ? fgPresentHr : original(swap_chain, sync_interval, flags);
+    HRESULT result = S_OK;
+    if (presentedViaFgProxy) {
+        result = fgPresentHr;
+    } else {
+        bool exclusiveFs = false;
+        const UINT presentFlags = resolvePresentFlags(flags, &exclusiveFs);
+        s_observedExclusiveFullscreen.store(exclusiveFs, std::memory_order_release);
+        result = callOriginalPresent(presentFlags);
+    }
     edpe::setLastD3D11HResult(result);
     ContextCensusAfterPresent(swap_chain, flags);
     if (!(presentedViaFgProxy && edpe::FgRuntime::instance().isReflexFrameLimiterActive())) {
@@ -317,25 +458,66 @@ HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_
     return result;
 }
 
-void observeSwapChain(IDXGISwapChain* swap_chain) {
+HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags) {
+    return observedPresentCommon(swap_chain, sync_interval, flags, nullptr, false);
+}
+
+HRESULT STDMETHODCALLTYPE observedPresent1(IDXGISwapChain1* swap_chain, UINT sync_interval, UINT flags,
+    const DXGI_PRESENT_PARAMETERS* present_params) {
+    return observedPresentCommon(swap_chain, sync_interval, flags, present_params, true);
+}
+
+void observeSwapChain(IDXGISwapChain* swap_chain,
+                      bool flipUpgraded,
+                      bool tearingEnabled,
+                      UINT flipBufferCount) {
     if (!swap_chain) return;
     void** current_vtable = *reinterpret_cast<void***>(swap_chain);
     if (current_vtable && current_vtable[kPresent] == reinterpret_cast<void*>(&observedPresent)) {
+        if (flipUpgraded) {
+            auto* tbl = tableOf(swap_chain);
+            tbl->flipUpgraded = flipUpgraded;
+            tbl->tearingEnabled = tearingEnabled;
+            tbl->flipBufferCount = flipBufferCount;
+            updateObservedSwapChainPresentInfo(flipUpgraded, tearingEnabled, flipBufferCount);
+        }
         return;
     }
-    if (!hookObject(swap_chain, swapChainMethods(swap_chain), kPresent,
+    const size_t methodCount = swapChainMethods(swap_chain);
+    if (!hookObject(swap_chain, methodCount, kPresent,
             reinterpret_cast<void*>(&observedPresent))) {
         OutputDebugStringW(L"EDPE: swapchain observation disabled (allocation failed)\n");
     } else {
         auto* tbl = tableOf(swap_chain);
         tbl->isSwapChain = true;
+        tbl->flipUpgraded = flipUpgraded;
+        tbl->tearingEnabled = tearingEnabled;
+        tbl->flipBufferCount = flipBufferCount;
         tbl->methods[kResizeBuffers] = reinterpret_cast<void*>(&observedResizeBuffers);
+        if (methodCount > kPresent1) {
+            tbl->methods[kPresent1] = reinterpret_cast<void*>(&observedPresent1);
+        }
+        updateObservedSwapChainPresentInfo(flipUpgraded, tearingEnabled, flipBufferCount);
     }
 }
 } // namespace
 
 void ObserveDxgiSwapChain(IDXGISwapChain* swap_chain) {
-    observeSwapChain(swap_chain);
+    observeSwapChain(swap_chain, false, false, 0);
+}
+
+ObservedSwapChainPresentInfo GetObservedSwapChainPresentInfo() {
+    ObservedSwapChainPresentInfo info{};
+    info.flipUpgraded = s_observedFlipUpgraded.load(std::memory_order_acquire);
+    info.tearingEnabled = s_observedTearingEnabled.load(std::memory_order_acquire);
+    info.bufferCount = s_observedFlipBufferCount.load(std::memory_order_acquire);
+    info.exclusiveFullscreen = s_observedExclusiveFullscreen.load(std::memory_order_acquire);
+    return info;
+}
+
+int& edpeSwapChainFlipMutationDepth() {
+    static thread_local int t_depth = 0;
+    return t_depth;
 }
 
 namespace {

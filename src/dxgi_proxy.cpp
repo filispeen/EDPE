@@ -4,6 +4,7 @@
 #include "discord_rpc.h"
 #include "frame_limiter.h"
 #include "log.h"
+#include "max_frame_latency.h"
 #include "renderdoc_support.h"
 #include "system_dll.h"
 #include "input_hook.h"
@@ -63,6 +64,7 @@ void syncConfigOnce() {
         auto& cfg = edpe::Config::instance();
         cfg.load();
         edpe::FrameLimiter::instance().configure(cfg.gameFpsLimit);
+        edpe::MaxFrameLatencyController::instance().setConfiguredLatency(cfg.latencyMaxFrameLatency);
         edpe::RenderDocBridge::instance().refresh();
         // Preload backend/system DLLs before patching IATs so RenderDoc's LoadLibrary hook
         // does not immediately overwrite EDPE's D3D11 IAT entries.

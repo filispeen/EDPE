@@ -164,6 +164,12 @@ public:
             gameFpsLimit = std::clamp(gameFpsLimit, 10.0f, 500.0f);
         }
 
+        latencyD3d11FlipModel = GetPrivateProfileIntW(L"Latency", L"D3D11FlipModel", 0, path.c_str()) != 0;
+        const int flipBufVal = static_cast<int>(GetPrivateProfileIntW(L"Latency", L"FlipBufferCount", 2, path.c_str()));
+        latencyFlipBufferCount = static_cast<unsigned>(std::clamp(flipBufVal, 2, 3));
+        const int maxLatVal = static_cast<int>(GetPrivateProfileIntW(L"Latency", L"MaxFrameLatency", 0, path.c_str()));
+        latencyMaxFrameLatency = static_cast<unsigned>(std::clamp(maxLatVal, 0, 3));
+
         jitterEnabled = GetPrivateProfileIntW(L"Jitter", L"Enabled", 1, path.c_str()) != 0;
         jitterInvertX = GetPrivateProfileIntW(L"Jitter", L"InvertX", 0, path.c_str()) != 0;
         jitterInvertY = GetPrivateProfileIntW(L"Jitter", L"InvertY", 0, path.c_str()) != 0;
@@ -470,6 +476,11 @@ public:
 
         appendSection("FrameLimiter");
         appendFloat("GameFpsLimit", "%.1f", gameFpsLimit);
+
+        appendSection("Latency");
+        appendBool("D3D11FlipModel", latencyD3d11FlipModel);
+        appendUInt("FlipBufferCount", latencyFlipBufferCount);
+        appendUInt("MaxFrameLatency", latencyMaxFrameLatency);
 
         appendSection("Jitter");
         appendBool("Enabled", jitterEnabled);
@@ -1082,6 +1093,10 @@ public:
     int frameGenDlssgPreset = 3; // 1=Preset A (Standard), 2=Preset B (UI Recomposition), 3=Preset C (FG Lite - Default)
 
     float gameFpsLimit = 0.0f;
+
+    bool latencyD3d11FlipModel = false;
+    unsigned latencyFlipBufferCount = 2;
+    unsigned latencyMaxFrameLatency = 0;
 
     static int parseJitterModeString(const wchar_t* s) {
         if (!s || !s[0]) return 0;
