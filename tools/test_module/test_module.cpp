@@ -793,7 +793,6 @@ void drawMenu() {
     if (running) {
         // Abort on its own line: SameLine here would land it after the orange fgOn warning, and
         // when !running Abort is disabled anyway (nothing to abort), so pairing it there is pointless.
-        ImGui::SameLine();
         if (ImGui::Button("Abort")) {
             g_host->setState(g_run.savedBackend, g_run.savedMode, g_run.savedFsr4);
             g_run.state = RunState::Idle;
@@ -819,18 +818,28 @@ void drawMenu() {
     ImGui::Separator();
     // Estimated length from the host's dynamic provider list: steady options are the available,
     // non-refused entries actually measured — same filter as buildPhases (376-387). The FSR
-    // backend id==2 counts as two only when both provider versions are selectable (FSR 4
-    // available); with FSR 4 down it collapses to the single FSR 3.1.2 option, so the estimate
-    // never over-counts a phase that will not run (owner #58 round 7 point 12).
+    // backend id==2 covers TWO sub-provider options (FSR 3.1.2 and FSR 4.1.2): refusals are
+    // stored under the SUB-provider ids (buildPhases maps stress to FSR31, ~439; refusals
+    // recorded under selectId, ~455), never under base FSRCORE — so both sub-ids are checked
+    // INDEPENDENTLY here, no cascade: r31 refused alone keeps FSR 4 selectable and vice versa
+    // (owner #58 round 8 point 6). FSR 4 counts only when available; with FSR 4 down the
+    // backend collapses to the single FSR 3.1.2 option, so the estimate never over-counts a
+    // phase that will not run (owner #58 round 7 point 12).
     const bool fsr4Ok = g_host->isFsr4Available && g_host->isFsr4Available();
     int steadyOptions = 0;
     const int pcount = g_host->providerCount ? g_host->providerCount() : 0;
     for (int i = 0; i < pcount; ++i) {
         int id = 0, avail = 0;
-        if (!g_host->providerInfo(i, &id, nullptr, 0, &avail, nullptr, 0) || !avail) continue;
+        if (!g_host->providerInfo(i, &id, nullptr, 0, &avail, nullptr, 0) || !avail) continue;  // providerInfo failed or backend unavailable -> +0
         if (id == EDPE_DEBUG_PROVIDER_TAA && !g_cfg.includeTaa) continue;
-        if (optionRefused(id)) continue;  // refused switches produce no measured phase
-        steadyOptions += (id == 2) ? (fsr4Ok ? 2 : 1) : 1;
+        if (id == EDPE_DEBUG_PROVIDER_FSRCORE) {
+            const bool r31 = optionRefused(EDPE_DEBUG_PROVIDER_FSR31);
+            const bool r4 = optionRefused(EDPE_DEBUG_PROVIDER_FSR4);
+            steadyOptions += (!r31 ? 1 : 0) + ((fsr4Ok && !r4) ? 1 : 0);
+            continue;
+        }
+        if (optionRefused(id)) continue;  // refused non-FSR switches produce no measured phase
+        steadyOptions += 1;
     }
     const int frames = g_cfg.rounds * steadyOptions * (g_cfg.warmFrames + g_cfg.holdFrames) +
                        (g_cfg.runStress ? 2 * g_cfg.warmFrames + g_cfg.stressFrames + g_cfg.holdFrames : 0);
