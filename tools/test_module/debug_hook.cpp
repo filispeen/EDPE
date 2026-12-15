@@ -216,13 +216,21 @@ std::filesystem::path hostDirectory() {
     return std::filesystem::path(path).parent_path();
 }
 
-std::filesystem::path g_edpeIniPath;  // edpe.ini beside dxgi.dll (the game folder)
+// edpe.ini beside dxgi.dll (the game folder): the single source of truth for the ini path on
+// this side. EdpeDebugDredRefresh (debug_dred.cpp) reads the same path: it resolves its own
+// module directory with the identical GetModuleHandleExW recipe, and debug_dred.cpp is linked
+// into EDPE_DXGI together with this file (CMakeLists.txt), so both resolve to dxgi.dll's
+// directory. Config::getIniPath() (config.h) deliberately uses the GAME .exe directory for its
+// own Graphics/Options edits — a different file by design; do not route the [Test] Dred key
+// through it (owner #58 round 9 point 2).
+std::filesystem::path g_edpeIniPath;
 
-// [Test] Dred lives in debug_dred.cpp: refreshDredFlagOnce() there reads the ini once
-// (std::call_once) and caches it in g_edpeDredEnabled, triggered by the gated DRED wrappers on
-// first device creation — so a bridge initialized before any EdpeDebugTick, and a session without
-// edpe_debug.dll, still arm DRED from the ini. hostSetDredEnabled (the developer window's
-// checkbox) writes the key and updates the cache directly, so a toggle applies immediately.
+// [Test] Dred lives in debug_dred.cpp: EdpeDebugDredRefresh there re-reads the ini on every
+// call and caches it in g_edpeDredEnabled, triggered by the gated DRED wrappers on first device
+// creation and by EdpeDebugTick — so a bridge initialized before any EdpeDebugTick, and a
+// session without edpe_debug.dll, still arm DRED from the ini. hostSetDredEnabled (the developer
+// window's checkbox) writes the key and updates the cache directly, so a toggle applies
+// immediately.
 
 int hostDredEnabled() { if (g_edpeDredFns.refresh) g_edpeDredFns.refresh(); return EdpeDebugDredEnabled() ? 1 : 0; }
 
@@ -426,17 +434,19 @@ void logTimeline(bool menuVisible) {
 } // namespace
 
 void EdpeDebugTick(bool devMode, bool menuVisible) {
-    // Poll FIRST, before every gate: ini-armed DRED must keep polling breadcrumbs and page
-    // faults even with DEV=0 or without edpe_debug.dll (owner #58 round 8 point 3). Poll is
-    // self-gated on EdpeDebugDredEnabled() — one relaxed atomic load per frame when [Test]
-    // Dred is off, zero DRED calls; it touches no EdpeDebugModule state (its own state lives
-    // in debug_dred.cpp), so running before tryLoad()
-    // is safe (the same independence EdpeDebugFrame relies on below).
+    // Refresh FIRST, before every gate: ini-armed DRED must arm and keep polling breadcrumbs and
+    // page faults even with DEV=0 or without edpe_debug.dll (owner #58 round 8/9 point 3).
+    // One GetPrivateProfileIntW per call against the file beside dxgi.dll — the same path
+    // hostSetDredEnabled writes (debug_dred.cpp resolves its own module directory with the
+    // identical recipe; both files link into EDPE_DXGI). While DRED stays armed the refresh is
+    // throttled to once a second inside EdpeDredPoll, so the ini read is not per-frame.
+    if (g_edpeDredFns.refresh) g_edpeDredFns.refresh();
+    // Poll after the refresh: EdpeDredPoll is self-gated on EdpeDebugDredEnabled() — one
+    // relaxed atomic load per frame when [Test] Dred is off, zero DRED calls; it touches no
+    // EdpeDebugModule state (its own state lives in debug_dred.cpp), so running before
+    // tryLoad() is safe (the same independence EdpeDebugFrame relies on below).
     EdpeDredPoll();
     if (!devMode) return;
-    // Cache [Test] Dred here so the tick path does not depend on a wrapper firing first; the
-    // gated wrappers in debug_dred.h self-arm DRED at device creation even without this call.
-    if (g_edpeDredFns.refresh) g_edpeDredFns.refresh();  // exactly one GetPrivateProfileIntW per process (std::call_once), defined in debug_dred.cpp
     if (!g.tried) tryLoad();
     // No per-frame module work while the module is not loaded: no consumer for tick/timeline.
     if (!g.ok) return;

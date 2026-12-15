@@ -10,10 +10,11 @@
 void EdpeDebugFrame(bool devMode, bool menuVisible);
 
 // Call once per presented frame before the UI early-return, so the module keeps running with
-// the menu closed: polls DRED (self-gated on [Test] Dred, runs before every other gate), loads
-// the DLL on first call, ticks the module, logs timeline markers. menuVisible is the caller's
-// UI state (cfg.devMode's companion), read once per frame so the marker line and the module
-// agree on one value.
+// the menu closed: refreshes [Test] Dred from edpe.ini (throttled to once a second inside
+// EdpeDredPoll while armed), polls DRED (self-gated on [Test] Dred, runs before every other
+// gate, even with DEV=0 or without edpe_debug.dll), loads the DLL on first call, ticks the
+// module, logs timeline markers. menuVisible is the caller's UI state (cfg.devMode's companion),
+// read once per frame so the marker line and the module agree on one value.
 void EdpeDebugTick(bool devMode, bool menuVisible);
 
 // True while the module wants a per-frame draw with the EDPE menu closed: devMode is on, the

@@ -224,7 +224,9 @@ void EdpeDebugDredRefresh() {
         // edpe.ini beside dxgi.dll — the same file hostSetDredEnabled() writes (debug_hook.cpp).
         // GetModuleFileNameW(nullptr, ...) would read beside the game .exe and diverge whenever
         // dxgi.dll lives elsewhere (owner #58 round 8 point 3). hostDirectory() is file-static in
-        // debug_hook.cpp and stays there: keep this copy in sync with it.
+        // debug_hook.cpp and stays there: this resolves the identical recipe on a function in
+        // THIS TU, and debug_dred.cpp links into EDPE_DXGI with debug_hook.cpp (CMakeLists.txt),
+        // so both land on dxgi.dll's directory — one path, two resolvers (owner round 9 point 2).
         HMODULE self = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            reinterpret_cast<LPCWSTR>(&EdpeDebugDredRefresh), &self);
@@ -246,6 +248,17 @@ void EdpeDredPoll() {
     // Gated here as well as at the bridge call sites: EdpeDebugTick calls this every frame and
     // must make no DRED calls (no GetDeviceRemovedReason on any device) when [Test] Dred is off.
     if (!EdpeDebugDredEnabled()) return;
+    // Re-read [Test] Dred at most once a second while armed (owner #58 round 9 point 3): this is
+    // the only refresh on the DEV=0 / no-edpe_debug.dll path, so an ini edit picked up here is
+    // what keeps polling alive. EdpeDebugTick calls refresh() before this, so the first armed
+    // frame is never skipped. GetTickCount64: no init, monotonic.
+    static ULONGLONG s_lastRefresh = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - s_lastRefresh >= 1000) {
+        s_lastRefresh = now;
+        EdpeDebugDredRefresh();
+        if (!EdpeDebugDredEnabled()) return;  // the re-read turned it off: no DRED calls this frame
+    }
     // Snapshot raw pointers + reported flags under the lock, then run every COM query and the
     // report OUTSIDE it: GetDeviceRemovedReason, QueryInterface and EdpeLogFlush must not run
     // under g_mutex (owner #58 round 8 point 3). Raw pointers are safe only while the bridge

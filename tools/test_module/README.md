@@ -41,7 +41,9 @@ Full workflow documentation: [docs/developer-test-harness.md](../../docs/develop
 
 ## DRED toggle
 
-`[Test] Dred` in `edpe.ini` (default `0`). The host hook reads it once per process (std::call_once, first tick or first DRED-enabled call); the developer
+`[Test] Dred` in `edpe.ini` (default `0`). The host hook refreshes it from the file beside
+`dxgi.dll` (the same path the checkbox writes): once at its first Present, then about once a
+second while DRED is armed (throttled inside `EdpeDredPoll`); the developer
 test window's checkbox writes the same key. When off, no DRED API is touched at all (no
 FORCED_ON, no `GetDeviceRemovedReason`). When on, devices created after the switch carry DRED
 — it must be armed before device creation, so a bridge restart re-arms existing devices. The
