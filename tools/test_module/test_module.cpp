@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <string>
 #include <vector>
 
@@ -577,24 +578,29 @@ void writeReport() {
         j << "  \"summary\": [\n";
         for (size_t i = 0; i < summary.size(); ++i) {
             const auto& s = summary[i];
-            char b[300];
-            std::snprintf(b, sizeof(b),
-                          "    {\"option\": \"%s\", \"blocks\": %d, \"meanMedianMs\": %.3f, \"minMedianMs\": %.3f, "
-                          "\"maxMedianMs\": %.3f, \"meanP99Ms\": %.3f, \"meanGpuMs\": %.3f}%s\n",
-                          jsonEscape(s.label).c_str(), s.blocks, s.meanMedian, s.minMedian, s.maxMedian, s.meanP99, s.meanGpu,
-                          i + 1 < summary.size() ? "," : "");
-            j << b;
+            // Stream fields straight to the file (owner #58 round 8 minor M7): a fixed
+            // char b[300] truncated a long option label mid-object and produced invalid JSON.
+            j << "    {\"option\": \"" << jsonEscape(s.label) << "\", \"blocks\": " << s.blocks
+              << ", \"meanMedianMs\": " << std::fixed << std::setprecision(3) << s.meanMedian
+              << ", \"minMedianMs\": " << s.minMedian
+              << ", \"maxMedianMs\": " << s.maxMedian
+              << ", \"meanP99Ms\": " << s.meanP99
+              << ", \"meanGpuMs\": " << s.meanGpu << "}"
+              << (i + 1 < summary.size() ? "," : "") << "\n";
         }
         j << "  ],\n  \"phases\": [\n";
         for (size_t i = 0; i < g_run.phases.size(); ++i) {
             const auto& p = g_run.phases[i];
-            char b[512];
-            std::snprintf(b, sizeof(b),
-                          "    {\"name\": \"%s\", \"outcome\": \"%s\", \"frames\": %d, \"medianMs\": %.3f, \"p99Ms\": %.3f, "
-                          "\"maxMs\": %.3f, \"gpuMedianMs\": %.3f, \"switches\": %d}%s\n",
-                          jsonEscape(p.name).c_str(), outcomeName(p.outcome), p.samples, p.medianMs, p.p99Ms, p.maxMs, p.gpuMedianMs,
-                          p.switches, i + 1 < g_run.phases.size() ? "," : "");
-            j << b;
+            // Same for the old char b[512]: long names (unavailable reasons with escaped
+            // characters) must never cut the object mid-field.
+            j << "    {\"name\": \"" << jsonEscape(p.name) << "\", \"outcome\": \""
+              << outcomeName(p.outcome) << "\", \"frames\": " << p.samples
+              << ", \"medianMs\": " << std::fixed << std::setprecision(3) << p.medianMs
+              << ", \"p99Ms\": " << p.p99Ms
+              << ", \"maxMs\": " << p.maxMs
+              << ", \"gpuMedianMs\": " << p.gpuMedianMs
+              << ", \"switches\": " << p.switches << "}"
+              << (i + 1 < g_run.phases.size() ? "," : "") << "\n";
         }
         j << "  ]\n}\n";
     }
@@ -934,14 +940,13 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
 
 extern "C" __declspec(dllexport) int EdpeDebugInit(const EdpeDebugHost* host, EdpeDebugModule* out) {
     if (!host || !out) return 0;
-    // Announce our ABI version first, before any guard: on a refusal the host has already read
-    // out->version, so its mismatch log names both sides truthfully instead of showing 0 for a
-    // module that simply declined. {version,size} are covered by the host's size-before-version
-    // check, so writing them unconditionally is safe. The full table (frame/tick/shutdown) is
-    // written only after every guard passes: the host calls g.ok = true only when init returns
-    // 1, so a refused init must leave the function pointers NULL (debug_hook.cpp re-checks
-    // them after init and refuses a half-filled table).
-    out->version = EDPE_DEBUG_API_VERSION;
+    // Version and the full table (frame/tick/shutdown/wantsFrame) are written ONLY after every
+    // guard passes, matching out->size (owner #58 round 8 minor M13). On a refusal out stays as
+    // the host zero-filled it: the host's mismatch log names its own version/size plus whatever
+    // it could read, and logs "module 0" for a module that declined before answering — accepted
+    // (user decision 2026-12-15). The host calls g.ok = true only when init returns 1, so a
+    // refused init leaves the function pointers NULL (debug_hook.cpp re-checks them after init
+    // and refuses a half-filled table).
     // Size before version: an undersized host table makes the version read unsafe. The threshold
     // is the offset of the first optional member (dredArmed, ABI v2.1): every member this module
     // calls *unconditionally* must be covered, but dredArmed/dredTrackedCount/wantsFrame are
@@ -958,6 +963,7 @@ extern "C" __declspec(dllexport) int EdpeDebugInit(const EdpeDebugHost* host, Ed
     g_host = &g_hostCopy;
     ImGui::SetAllocatorFunctions(host->imguiAlloc, host->imguiFree, host->imguiAllocUser);
     loadSettings();
+    out->version = EDPE_DEBUG_API_VERSION;  // after validation, matching out->size (owner M13)
     out->size = sizeof(EdpeDebugModule);
     out->frame = frame;
     out->tick = tick;
@@ -997,13 +1003,13 @@ extern "C" __declspec(dllexport) int EdpeDebugParseReport(const char* reportText
         const char* rest = fe + 1;
         double gpuMs = -1.0;
         if (sscanf_s(rest, "frames=%llu median=%lf ms p99=%lf ms max=%lf ms gpu=%lf ms switches=%u",
-                     &frames, &median, &p99, &maxv, &gpuMs, &switches) == 6) {
-            // full line
-        } else if (sscanf_s(rest, "frames=%llu median=%lf ms p99=%lf ms max=%lf ms switches=%u",
-                             &frames, &median, &p99, &maxv, &switches) == 5) {
-            gpuMs = -1.0;  // SKIP lines carry no gpu= field
-        } else {
-            continue;
+                     &frames, &median, &p99, &maxv, &gpuMs, &switches) != 6) {
+            gpuMs = -1.0;  // reset: the failed attempt above may have written a partial value
+            if (sscanf_s(rest, "frames=%llu median=%lf ms p99=%lf ms max=%lf ms switches=%u",
+                         &frames, &median, &p99, &maxv, &switches) != 5) {
+                continue;  // neither the gpu= format (PASS/FAIL) nor the no-gpu SKIP format
+            }
+            // 5-field match: SKIP lines carry no gpu= field, gpuMs stays -1 (api.h contract).
         }
         char name[128]{};
         strncpy_s(name, label + 4, _TRUNCATE);  // strip the "PASS"/"FAIL"/"SKIP" prefix

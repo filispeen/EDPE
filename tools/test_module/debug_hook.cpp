@@ -302,12 +302,12 @@ void tryLoad() {
 
     g.module.size = sizeof(g.module);
 
-    // Call init BEFORE checking the returned table. EdpeDebugInit announces its own ABI
-    // version as its first action (test_module.cpp), so after the call the mismatch log can
-    // name both sides truthfully. Checking before the call meant every refused init logged
-    // "module 0" - the refusal told you nothing about what the module actually speaks.
-    // The guards below stay: an ABI-incompatible or half-filled table is still refused,
-    // now with accurate numbers in the log.
+    // Call init, then validate the returned table. The module writes version/size only after
+    // its own guards pass (owner #58 round 8 minor M13): a module that declines an undersized
+    // or wrong-major host table answers 0 and leaves the zero-filled {version,size} alone, so
+    // the refusal logs below show "module 0" - accepted (user decision 2026-12-15), the host's
+    // own numbers name the mismatch. The guards stay: an ABI-incompatible or half-filled table
+    // is still refused.
     const int initOk = init(&host, &g.module);
 
     // Size before version: an undersized table makes the version read itself unsafe. The host

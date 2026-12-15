@@ -38,9 +38,9 @@ def main():
     folder = Path(args[0])
     show_timeline = "--timeline" in sys.argv
 
-    with open(folder / "events.csv", encoding="utf-8-sig") as fh:
+    with open(folder / "events.csv", newline="", encoding="utf-8-sig") as fh:
         events = list(csv.DictReader(fh))
-    with open(folder / "presentmon.csv", encoding="utf-8-sig") as fh:
+    with open(folder / "presentmon.csv", newline="", encoding="utf-8-sig") as fh:
         pm_rows = list(csv.DictReader(fh))
     if not pm_rows:
         sys.exit("presentmon.csv has no rows")
@@ -80,7 +80,7 @@ def main():
         if not rs:
             print("%-3d %-9s %5.0f (no PresentMon rows in this phase)" % (idx, name, secs))
             continue
-        ft = [num(r["FrameTime"]) for r in rs if num(r["FrameTime"])]
+        ft = [num(r["FrameTime"]) for r in rs if num(r["FrameTime"]) is not None]  # is not None: a real 0.0 ms frame stays (owner M12); DisplayedTime/DisplayLatency truthiness left as-is: "NA" rows parse to None anyway, M12 names FrameTime only
         dt = [num(r["DisplayedTime"]) for r in rs if num(r["DisplayedTime"])]
         unshown = sum(1 for r in rs if num(r["DisplayedTime"]) is None) / len(rs)  # frames DWM never put on screen
         lat = [num(r["DisplayLatency"]) for r in rs if num(r["DisplayLatency"])]
