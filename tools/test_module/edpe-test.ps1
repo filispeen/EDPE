@@ -260,6 +260,7 @@ function Invoke-Build([string]$repo, [string]$sha) {
         # rev-parse accepts tags and branch names; compare full shas or every named -Ref would
         # take the archive path and fail on a nonexistent src-<tag> directory.
         $headSha = ((& git -C $repo rev-parse HEAD 2>$null) -join '').Trim()
+        if ($LASTEXITCODE -ne 0) { throw "cannot resolve HEAD in $repo (git rev-parse HEAD failed with exit code $LASTEXITCODE)" }  # a git failure must not silently build the working checkout
         $shaFull = ((& git -C $repo rev-parse "$sha^{commit}" 2>$null) -join '').Trim()
         if ($LASTEXITCODE -ne 0) { throw "cannot resolve $sha to a commit in $repo" }
         if ($headSha -ne $shaFull) {
@@ -272,10 +273,15 @@ function Invoke-Build([string]$repo, [string]$sha) {
             New-Item -ItemType Directory -Force $src | Out-Null
             # Expand-Archive takes a file path, not piped zip bytes: write the archive first (-o).
             $zip = Join-Path $work "src-$sha.zip"
-            & git -C $repo archive --format=zip -o $zip $sha
-            if ($LASTEXITCODE -ne 0) { throw "git archive $sha failed with exit code $LASTEXITCODE" }
-            Expand-Archive -Path $zip -DestinationPath $src -Force
-            if ($LASTEXITCODE -ne 0) { throw "Expand-Archive of $zip failed with exit code $LASTEXITCODE" }
+            try {
+                & git -C $repo archive --format=zip -o $zip $sha
+                if ($LASTEXITCODE -ne 0) { throw "git archive $sha failed with exit code $LASTEXITCODE" }
+                Expand-Archive -Path $zip -DestinationPath $src -Force
+                if ($LASTEXITCODE -ne 0) { throw "Expand-Archive of $zip failed with exit code $LASTEXITCODE" }
+            } finally {
+                # The temp zip is spent once extracted: deleted on success AND on every throw.
+                Remove-Item $zip -Force -ErrorAction SilentlyContinue
+            }
             if (-not (Test-Path (Join-Path $src 'CMakeLists.txt'))) { throw "git archive of $sha produced no CMakeLists.txt in $src" }
             # external\ (SDKs, imgui) is not tracked: the export has none. Junction the checkout's
             # copy so cmake finds it, mirroring the worktree path below.
@@ -308,8 +314,11 @@ function Invoke-Build([string]$repo, [string]$sha) {
             New-Item -ItemType Directory -Force (Join-Path $archive 'D3D12') | Out-Null
             Copy-Item (Join-Path $out 'D3D12\D3D12Core.dll') (Join-Path $archive 'D3D12') -Force
         }
-        if (Test-Path (Join-Path $repo 'edpe.ini')) { Copy-Item (Join-Path $repo 'edpe.ini') (Join-Path $archive 'edpe.ini.default') -Force }
+        # edpe.ini.default must match the BUILT binaries: take it from $src (the exported tree),
+        # not $repo (a working checkout that may sit on a different commit; owner round 8 minor).
+        if (Test-Path (Join-Path $src 'edpe.ini')) { Copy-Item (Join-Path $src 'edpe.ini') (Join-Path $archive 'edpe.ini.default') -Force }
         $branch = (& git -C $repo name-rev --name-only --no-undefined $sha 2>$null)
+        if ($LASTEXITCODE -ne 0) { $branch = '' }  # tolerated: build.txt name= is intentional-empty, not error text
         Set-Content (Join-Path $archive 'build.txt') @("commit=$sha", "name=$branch", 'hook=tracked-probes', "built=$(Get-Date -Format s)") -Encoding ascii
         # Offline only: the GPU tests (fg/presenter/fsr_fg, upscaler_dejitter) can reset the
         # adapter mid-suite; this harness must not be a way to hang a box. test_module_report is
@@ -449,7 +458,10 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
         Set-IniValue $ini 'Upscaler' 'Sharpness' $Sharpness.ToString('0.00', $inv)
         Set-IniValue $ini 'Overlay' 'EnableProfiler' $(if ($EdpeProfiler) { 1 } else { 0 })
     }
-    if ($NoDev) { Set-IniValue $ini 'Overlay' 'DEV' 0 } else { Set-IniValue $ini 'Overlay' 'DEV' 1 }    # dev mode: the hook loads edpe_debug.dll when DEV=1 ([Overlay] first, [General] fallback per config.h)
+    # -ModuleOnly must not modify edpe.ini (owner #58 round 8 minor M8, contradicts
+    # docs/developer-test-harness.md "leaves edpe.ini alone"). A missing edpe.ini is still
+    # seeded from edpe.ini.default above: creating a missing file is not modifying one.
+    if ($NoDev) { Set-IniValue $ini 'Overlay' 'DEV' 0 } elseif (-not $ModuleOnly) { Set-IniValue $ini 'Overlay' 'DEV' 1 }    # dev mode: the hook loads edpe_debug.dll when DEV=1 ([Overlay] first, [General] fallback per config.h)
 
     $name = (Get-Content (Join-Path $archive 'build.txt') | Where-Object { $_ -like 'name=*' } | Select-Object -First 1) -replace '^name=', ''
     $build = if ($name -and $name -ne 'undefined') { "$name@$sha" } else { $sha }
@@ -463,8 +475,9 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
             $debugIni += "CaptureProvider=$(if ($CaptureProvider -eq 'FSR31') { 256 } else { 257 })"  # EDPE_DEBUG_PROVIDER_FSR31=0x100 FSR4=0x101
         }
         # [Test] Dred lives in edpe.ini (read by the host hook); capture runs force it on so a
-        # device removal during an FG capture leaves breadcrumbs in edpe.log.
-        if ($Capture) { Set-IniValue $ini 'Test' 'Dred' 1 } else { Set-IniValue $ini 'Test' 'Dred' 0 }
+        # device removal during an FG capture leaves breadcrumbs in edpe.log. -ModuleOnly does not
+        # touch it (owner round 8 minor M8): the existing value stays, capture-deploys force 1.
+        if ($ModuleOnly) { $dredWritten = 'unchanged' } elseif ($Capture) { Set-IniValue $ini 'Test' 'Dred' 1 } else { Set-IniValue $ini 'Test' 'Dred' 0 }
         if ($CaptureSequence) { $debugIni += "CaptureSequence=$CaptureSequence" }
         if ($PresentMonPath) { $debugIni += "PresentMonPath=$PresentMonPath" }
         $debugIni += $DebugKey
@@ -474,9 +487,11 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
         Remove-Item (Join-Path $game 'edpe_debug.dll'), (Join-Path $game 'edpe_debug.ini') -Force -ErrorAction SilentlyContinue
     }
 
-    "Deployed $build to $game$(if ($NoDev) { ' (clean release: no debug module, DEV=0)' })"
+    $devWritten = if ($NoDev) { 0 } elseif ($ModuleOnly) { 'unchanged' } else { 1 }
+    $dredWritten = if ($ModuleOnly) { 'unchanged' } elseif ($Capture) { 1 } else { 0 }  # NoDev never reaches here: -NoDev rejects -ModuleOnly/-Capture up front; writes live in the -not $NoDev block above
+    "Deployed $build to $game$(if ($ModuleOnly) { ' (module only: edpe.ini untouched)' })$(if ($NoDev) { ' (clean release: no debug module, DEV=0)' })"
     if (-not $NoDev) {
-        "Backend=$Backend Mode=$Mode Sharpness=$($Sharpness.ToString('0.00', $inv)) AutoRun=$([int]$AutoRun.IsPresent) AutoExit=$([int]$AutoExit.IsPresent)"
+        "DEV=$devWritten Dred=$dredWritten Backend=$Backend Mode=$Mode Sharpness=$($Sharpness.ToString('0.00', $inv)) AutoRun=$([int]$AutoRun.IsPresent) AutoExit=$([int]$AutoExit.IsPresent)"
         'Start the game and load a static scene. Menu: F5, then "EDPE Developer Tests". Then run: edpe-test.ps1 Collect'
     } else {
         'Start the game normally. No test module is deployed.'
