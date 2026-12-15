@@ -264,6 +264,10 @@ function Invoke-Build([string]$repo, [string]$sha) {
         if ($LASTEXITCODE -ne 0) { throw "cannot resolve $sha to a commit in $repo" }
         if ($headSha -ne $shaFull) {
             $src = Join-Path $work "src-$sha"
+            # Unlink the external junction BEFORE Remove-Item -Recurse: Windows PowerShell 5.1 can
+            # follow the junction and wipe $ext in the main repo (owner #58 round 8 blocker 2).
+            $extLink = Join-Path $src 'external'
+            if (Test-Path $extLink) { (Get-Item $extLink -Force).Delete() }
             if (Test-Path $src) { Remove-Item $src -Recurse -Force }
             New-Item -ItemType Directory -Force $src | Out-Null
             # Expand-Archive takes a file path, not piped zip bytes: write the archive first (-o).
@@ -271,6 +275,7 @@ function Invoke-Build([string]$repo, [string]$sha) {
             & git -C $repo archive --format=zip -o $zip $sha
             if ($LASTEXITCODE -ne 0) { throw "git archive $sha failed with exit code $LASTEXITCODE" }
             Expand-Archive -Path $zip -DestinationPath $src -Force
+            if ($LASTEXITCODE -ne 0) { throw "Expand-Archive of $zip failed with exit code $LASTEXITCODE" }
             if (-not (Test-Path (Join-Path $src 'CMakeLists.txt'))) { throw "git archive of $sha produced no CMakeLists.txt in $src" }
             # external\ (SDKs, imgui) is not tracked: the export has none. Junction the checkout's
             # copy so cmake finds it, mirroring the worktree path below.
@@ -282,7 +287,10 @@ function Invoke-Build([string]$repo, [string]$sha) {
                     if (Test-Path (Join-Path $main 'external')) { $ext = Join-Path $main 'external' }
                 }
             }
-            if (Test-Path $ext) { New-Item -ItemType Junction -Path (Join-Path $src 'external') -Target $ext | Out-Null }
+            # git archive can leave an empty external\ folder for the submodule; New-Item -ItemType
+            # Junction refuses an existing path, so drop the empty dir first (owner round 8 point 2).
+            if ((Test-Path $extLink) -and -not (Get-ChildItem $extLink -Force)) { Remove-Item $extLink -Force }
+            if (Test-Path $ext) { New-Item -ItemType Junction -Path $extLink -Target $ext | Out-Null }
             else { throw "external folder not found: $ext. Run 'git submodule update --init --recursive' and fetch the SDKs as BUILD.md describes, or pass -ExternalDir." }
             # One build dir per source tree: a cache configured for $repo refuses -S src-$sha.
             $build = Join-Path $work "build-test-$sha"
