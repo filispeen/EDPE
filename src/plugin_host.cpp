@@ -2,7 +2,6 @@
 
 #ifdef _WIN32
 #include "log.h"
-#include <imgui.h>
 #include <windows.h>
 #endif
 
@@ -118,35 +117,6 @@ void PluginHost::loadAll(void* imguiContext) {
     }
 #else
     (void)imguiContext;
-#endif
-}
-
-void PluginHost::renderImGuiTabs() {
-#ifdef _WIN32
-    bool anyTab = false;
-    for (const auto& p : plugins_) {
-        if (p.onImGuiTab) {
-            anyTab = true;
-            break;
-        }
-    }
-    if (!anyTab) {
-        return;
-    }
-
-    ImGui::Separator();
-    if (ImGui::CollapsingHeader("Plugins")) {
-        for (const auto& p : plugins_) {
-            if (!p.onImGuiTab) {
-                continue;
-            }
-            const std::string label = p.name + " v" + p.version;
-            if (ImGui::TreeNode(label.c_str())) {
-                p.onImGuiTab();
-                ImGui::TreePop();
-            }
-        }
-    }
 #endif
 }
 

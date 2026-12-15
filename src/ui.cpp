@@ -4182,7 +4182,29 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 }
             }
 
-            edpe::PluginHost::instance().renderImGuiTabs();
+            {
+                const auto& loadedPlugins = edpe::PluginHost::instance().plugins();
+                bool anyPluginTab = false;
+                for (const auto& p : loadedPlugins) {
+                    if (p.onImGuiTab) {
+                        anyPluginTab = true;
+                        break;
+                    }
+                }
+                if (anyPluginTab) {
+                    ImGui::Separator();
+                    if (ImGui::CollapsingHeader("Plugins")) {
+                        for (const auto& p : loadedPlugins) {
+                            if (!p.onImGuiTab) continue;
+                            const std::string label = p.name + " v" + p.version;
+                            if (ImGui::TreeNode(label.c_str())) {
+                                p.onImGuiTab();
+                                ImGui::TreePop();
+                            }
+                        }
+                    }
+                }
+            }
 
             // Draw window backdrop, optional frosted blur, scanlines, and chamfered/rounded chrome behind content
             winDl->ChannelsSetCurrent(0);
