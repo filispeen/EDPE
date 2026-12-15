@@ -220,8 +220,6 @@ std::filesystem::path g_edpeIniPath;  // edpe.ini beside dxgi.dll (the game fold
 // edpe_debug.dll, still arm DRED from the ini. hostSetDredEnabled (the developer window's
 // checkbox) writes the key and updates the cache directly, so a toggle applies immediately.
 
-void hostGetRenderSize(int* rw, int* rh, int* ow, int* oh);  // defined below
-
 int hostDredEnabled() { if (g_edpeDredFns.refresh) g_edpeDredFns.refresh(); return EdpeDebugDredEnabled() ? 1 : 0; }
 
 void hostSetDredEnabled(int enabled) {

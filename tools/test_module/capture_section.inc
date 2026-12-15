@@ -439,7 +439,7 @@ void tickCapture() {
     int cfg = 0, act = 0, pau = 0;
     float rfps = 0, pfps = 0;
     g_host->getFrameGenState(&cfg, &act, &pau, &rfps, &pfps);
-    (void)cfg; (void)act;  // cfg/act are unread here; pau, rfps and pfps feed the pending gates and the Fix D pause window below
+    (void)cfg;  // cfg unread here; act, pau, rfps and pfps feed the pending gates and the Fix D pause window below (act at engaged=)
 
     if (g_cap.pendingConfirm) {
         // Fix A/B/P-A: the FG-on phase does not measure until FG engagement is proven.

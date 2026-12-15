@@ -26,31 +26,13 @@ std::mutex g_mutex;
 std::vector<Tracked> g_tracked;
 std::vector<bool> g_reportedFlags;  // parallel to g_tracked, guarded by g_mutex
 
-// [Test] Dred ini read, exactly once (std::call_once). Lives here — not in debug_hook.cpp — so the
-// gated wrappers in debug_dred.h trigger it on first device creation: a bridge initialized before any
+// [Test] Dred ini read, exactly once (std::call_once). The gated wrappers in debug_dred.h and
+// EdpeDebugTick trigger it on first device creation / first tick: a bridge initialized before any
 // EdpeDebugTick, and a session without edpe_debug.dll loaded at all, still arm DRED from the ini.
 // Ordinary code on the render thread; never inside DllMain (loader lock). hostSetDredEnabled
 // (debug_hook.cpp, the developer window's checkbox) writes the ini key and updates the cache
-// directly, so a toggle applies immediately without re-reading.
-void EdpeDebugDredRefresh() {
-    static std::once_flag s_once;
-    std::call_once(s_once, [] {
-        // edpe.ini beside dxgi.dll — the same file hostSetDredEnabled() writes (debug_hook.cpp).
-        // GetModuleFileNameW(nullptr, ...) would read beside the game .exe and diverge whenever
-        // dxgi.dll lives elsewhere (owner #58 round 8 point 3). hostDirectory() is file-static in
-        // debug_hook.cpp and stays there: keep this copy in sync with it.
-        HMODULE self = nullptr;
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(&EdpeDebugDredRefresh), &self);
-        wchar_t path[MAX_PATH]{};
-        GetModuleFileNameW(self, path, MAX_PATH);
-        std::filesystem::path dir(path);
-        if (!dir.empty()) dir.remove_filename();
-        const std::filesystem::path ini = dir / L"edpe.ini";
-        const bool on = GetPrivateProfileIntW(L"Test", L"Dred", 0, ini.c_str()) != 0;
-        g_edpeDredEnabled.store(on, std::memory_order_relaxed);
-    });
-}
+// directly, so a toggle applies immediately without re-reading. The definition lives at global
+// scope after the namespace: debug_dred.h declares it there (owner #58 round 8 minor).
 
 // Arming provenance: set once when applySettings succeeds on the system runtime or a device
 // factory (DRED settings apply to devices created after this point). Read by the developer
@@ -212,11 +194,34 @@ struct Registrar {
         g_edpeDredFns.enableSystem = enableSystem;
         g_edpeDredFns.registerDevice = registerDevice;
         g_edpeDredFns.unregisterDevice = unregisterDevice;
-        g_edpeDredFns.refresh = EdpeDebugDredRefresh;
+        g_edpeDredFns.refresh = EdpeDebugDredRefresh;  // defined at global scope below
     }
 } g_registrar;
 
 } // namespace
+
+// Global scope: debug_dred.h declares this at global scope, so it must NOT be defined in the
+// anonymous namespace above — that would be a different symbol (owner #58 round 8 minor). The
+// Registrar keeps the fn-ptr; anon-namespace names stay visible to the end of this TU.
+void EdpeDebugDredRefresh() {
+    static std::once_flag s_once;
+    std::call_once(s_once, [] {
+        // edpe.ini beside dxgi.dll — the same file hostSetDredEnabled() writes (debug_hook.cpp).
+        // GetModuleFileNameW(nullptr, ...) would read beside the game .exe and diverge whenever
+        // dxgi.dll lives elsewhere (owner #58 round 8 point 3). hostDirectory() is file-static in
+        // debug_hook.cpp and stays there: keep this copy in sync with it.
+        HMODULE self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&EdpeDebugDredRefresh), &self);
+        wchar_t path[MAX_PATH]{};
+        GetModuleFileNameW(self, path, MAX_PATH);
+        std::filesystem::path dir(path);
+        if (!dir.empty()) dir.remove_filename();
+        const std::filesystem::path ini = dir / L"edpe.ini";
+        const bool on = GetPrivateProfileIntW(L"Test", L"Dred", 0, ini.c_str()) != 0;
+        g_edpeDredEnabled.store(on, std::memory_order_relaxed);
+    });
+}
 
 void EdpeDredPoll() {
     // Gated here as well as at the bridge call sites: EdpeDebugTick calls this every frame and
