@@ -385,10 +385,22 @@ int main() {
         Config cfgLegacy{};
         cfgLegacy.loadFrom(tmpIni.wstring());
         if (cfgLegacy.latencyMode != 0 || !cfgLegacy.frameGenReflexBoost ||
-            cfgLegacy.latencyD3d11FlipModel || cfgLegacy.latencyFlipBufferCount != 2 ||
+            cfgLegacy.latencyD3d11FlipModel != Config::defaultD3d11FlipModelEnabled() ||
+            cfgLegacy.latencyFlipBufferCount != 2 ||
             cfgLegacy.latencyMaxFrameLatency != 0 || cfgLegacy.latencyFlashIndicator ||
             cfgLegacy.frameLimiterVrrAutoCap || !cfgLegacy.frameLimiterStandDownOnLoading) {
             return fail(40, "legacy config defaults or ReflexBoost preservation failed");
+        }
+
+        // 4a-optout. Explicit D3D11FlipModel=0 must disable Flip Model even on supported Windows 10/11.
+        {
+            std::ofstream out(tmpIni, std::ios::binary | std::ios::trunc);
+            out << "[Latency]\r\nD3D11FlipModel=0\r\n";
+        }
+        Config cfgOptOut{};
+        cfgOptOut.loadFrom(tmpIni.wstring());
+        if (cfgOptOut.latencyD3d11FlipModel) {
+            return fail(43, "explicit D3D11FlipModel=0 opt-out failed");
         }
 
         // 4b. Mode=2 synchronizes ReflexBoost=1, and out-of-range values clamp cleanly.

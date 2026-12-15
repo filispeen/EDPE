@@ -8,6 +8,58 @@
 
 namespace edpe {
 
+inline constexpr uint32_t kMinD3d11FlipWindowsBuild = 14393u; // Windows 10 1607 (DXGI 1.5 FLIP_DISCARD + ALLOW_TEARING)
+
+inline bool isWindowsVersionD3d11FlipSupported(uint32_t major,
+                                              uint32_t minor,
+                                              uint32_t build,
+                                              bool isWine,
+                                              bool renderDocLoaded) {
+    (void)minor;
+    if (isWine || renderDocLoaded) {
+        return false;
+    }
+    return (major > 10u) || (major == 10u && build >= kMinD3d11FlipWindowsBuild);
+}
+
+inline bool queryWindowsOsVersion(uint32_t& outMajor, uint32_t& outMinor, uint32_t& outBuild) {
+    outMajor = 0;
+    outMinor = 0;
+    outBuild = 0;
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    if (!hNtdll) {
+        return false;
+    }
+    using PFN_RtlGetVersion = LONG(NTAPI*)(OSVERSIONINFOW*);
+    auto pfnRtlGetVersion = reinterpret_cast<PFN_RtlGetVersion>(GetProcAddress(hNtdll, "RtlGetVersion"));
+    if (!pfnRtlGetVersion) {
+        return false;
+    }
+    OSVERSIONINFOW vi{};
+    vi.dwOSVersionInfoSize = sizeof(vi);
+    if (pfnRtlGetVersion(&vi) != 0) {
+        return false;
+    }
+    outMajor = vi.dwMajorVersion;
+    outMinor = vi.dwMinorVersion;
+    outBuild = vi.dwBuildNumber;
+    return true;
+}
+
+inline bool isCurrentSystemD3d11FlipSupported(bool isWine, bool renderDocLoaded) {
+    if (isWine || renderDocLoaded) {
+        return false;
+    }
+    static const bool s_osBuildSupported = []() {
+        uint32_t major = 0, minor = 0, build = 0;
+        if (!queryWindowsOsVersion(major, minor, build)) {
+            return false;
+        }
+        return isWindowsVersionD3d11FlipSupported(major, minor, build, false, false);
+    }();
+    return s_osBuildSupported;
+}
+
 inline bool isD3d11FlipCompatibleFormat(DXGI_FORMAT fmt) {
     switch (fmt) {
     case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -26,6 +78,7 @@ struct D3d11FlipEnv {
     bool isWine = false;
     bool renderDocLoaded = false;
     bool tearingSupported = false;
+    bool osSupported = true;
 };
 
 struct D3d11FlipUpgradeResult {
@@ -52,6 +105,10 @@ inline D3d11FlipUpgradeResult tryBuildD3d11FlipDesc(const DXGI_SWAP_CHAIN_DESC& 
     }
     if (env.renderDocLoaded) {
         res.skipReason = L"bypassed under RenderDoc";
+        return res;
+    }
+    if (!env.osSupported) {
+        res.skipReason = L"unsupported Windows version (requires Windows 10 1607+)";
         return res;
     }
     if (!orig.Windowed) {
@@ -101,6 +158,10 @@ inline D3d11FlipUpgradeResult tryBuildD3d11FlipDesc1(const DXGI_SWAP_CHAIN_DESC1
     }
     if (env.renderDocLoaded) {
         res.skipReason = L"bypassed under RenderDoc";
+        return res;
+    }
+    if (!env.osSupported) {
+        res.skipReason = L"unsupported Windows version (requires Windows 10 1607+)";
         return res;
     }
     const bool windowed = (!fsDesc || fsDesc->Windowed != FALSE);

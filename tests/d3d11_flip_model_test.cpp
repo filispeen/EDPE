@@ -117,6 +117,35 @@ int main() {
         if (tryBuildD3d11FlipDesc(good, rdoc, out).upgraded) {
             return fail(15, "RenderDoc must bypass D3D11 Flip Model");
         }
+
+        D3d11FlipEnv oldWin{true, 2, false, false, true, false};
+        if (tryBuildD3d11FlipDesc(good, oldWin, out).upgraded) {
+            return fail(16, "Unsupported OS must bypass D3D11 Flip Model");
+        }
+        DXGI_SWAP_CHAIN_DESC1 orig1 = makeValidDesc1();
+        DXGI_SWAP_CHAIN_DESC1 out1{};
+        if (tryBuildD3d11FlipDesc1(orig1, nullptr, oldWin, out1).upgraded) {
+            return fail(17, "Unsupported OS must bypass D3D11 Flip Model (DESC1)");
+        }
+    }
+
+    // 2b. Windows version support rules (requires native Windows >= 10.0.14393).
+    {
+        if (isWindowsVersionD3d11FlipSupported(6, 1, 7601, false, false) ||
+            isWindowsVersionD3d11FlipSupported(6, 3, 9600, false, false) ||
+            isWindowsVersionD3d11FlipSupported(10, 0, 10240, false, false) ||
+            isWindowsVersionD3d11FlipSupported(10, 0, 10586, false, false) ||
+            isWindowsVersionD3d11FlipSupported(10, 0, 26100, true, false) ||
+            isWindowsVersionD3d11FlipSupported(10, 0, 26100, false, true)) {
+            return fail(18, "Pre-1607 Windows, Wine, or RenderDoc must not advertise Flip Model support");
+        }
+        if (!isWindowsVersionD3d11FlipSupported(10, 0, 14393, false, false) ||
+            !isWindowsVersionD3d11FlipSupported(10, 0, 19045, false, false) ||
+            !isWindowsVersionD3d11FlipSupported(10, 0, 22000, false, false) ||
+            !isWindowsVersionD3d11FlipSupported(10, 0, 26100, false, false) ||
+            !isWindowsVersionD3d11FlipSupported(11, 0, 1000, false, false)) {
+            return fail(19, "Supported Windows 10 1607+/11 must advertise Flip Model support");
+        }
     }
 
     // 3. DESC1 + FULLSCREEN_DESC checks.

@@ -170,7 +170,8 @@ edpe::D3d11FlipEnv buildFlipEnvForFactory(IUnknown* factory) {
     env.bufferCount = cfg.latencyFlipBufferCount;
     env.isWine = edpe::isRunningUnderWine();
     env.renderDocLoaded = (GetModuleHandleW(L"renderdoc.dll") != nullptr);
-    env.tearingSupported = env.flipOptIn && !env.isWine && !env.renderDocLoaded
+    env.osSupported = edpe::isCurrentSystemD3d11FlipSupported(env.isWine, env.renderDocLoaded);
+    env.tearingSupported = env.flipOptIn && env.osSupported && !env.isWine && !env.renderDocLoaded
         ? edpe::queryDxgiFactoryTearingSupport(factory)
         : false;
     return env;

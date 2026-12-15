@@ -16,6 +16,7 @@
 #include <windows.h>
 #include "profiler.h"
 #include "atomic_file.h"
+#include "d3d11_flip_model.h"
 #include "renderdoc_support.h"
 
 namespace edpe {
@@ -167,7 +168,8 @@ public:
         frameLimiterStandDownOnLoading = GetPrivateProfileIntW(L"FrameLimiter", L"StandDownOnLoading", 1, path.c_str()) != 0;
 
         latencyMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Latency", L"Mode", 0, path.c_str())), 0, 2);
-        latencyD3d11FlipModel = GetPrivateProfileIntW(L"Latency", L"D3D11FlipModel", 0, path.c_str()) != 0;
+        latencyD3d11FlipModel = GetPrivateProfileIntW(
+            L"Latency", L"D3D11FlipModel", defaultD3d11FlipModelEnabled() ? 1 : 0, path.c_str()) != 0;
         const int flipBufVal = static_cast<int>(GetPrivateProfileIntW(L"Latency", L"FlipBufferCount", 2, path.c_str()));
         latencyFlipBufferCount = static_cast<unsigned>(std::clamp(flipBufVal, 2, 3));
         const int maxLatVal = static_cast<int>(GetPrivateProfileIntW(L"Latency", L"MaxFrameLatency", 0, path.c_str()));
@@ -1110,8 +1112,13 @@ public:
     bool frameLimiterVrrAutoCap = false;
     bool frameLimiterStandDownOnLoading = true;
 
+    static bool defaultD3d11FlipModelEnabled() {
+        return isCurrentSystemD3d11FlipSupported(
+            isRunningUnderWine(), GetModuleHandleW(L"renderdoc.dll") != nullptr);
+    }
+
     int latencyMode = 0; // 0=Off, 1=On, 2=On+Boost
-    bool latencyD3d11FlipModel = false;
+    bool latencyD3d11FlipModel = defaultD3d11FlipModelEnabled();
     unsigned latencyFlipBufferCount = 2;
     unsigned latencyMaxFrameLatency = 0;
     bool latencyFlashIndicator = false;

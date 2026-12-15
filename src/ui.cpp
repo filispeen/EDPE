@@ -3,6 +3,7 @@
 #include "context_census.h"
 #include "ui_layer.h"
 #include "upscaler_backend.h"
+#include "d3d11_flip_model.h"
 #include "d3d11_proxy.h"
 #include "fg_integration.h"
 #include "frame_limiter.h"
@@ -3084,12 +3085,15 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
 
                         // --- Windows-Only D3D11 Flip Model & Max Frame Latency ---
-                        const bool winOnlyBlocked = edpe::isRunningUnderWine() || (GetModuleHandleW(L"renderdoc.dll") != nullptr);
-                        if (winOnlyBlocked) ImGui::BeginDisabled();
+                        const bool isWineRuntime = edpe::isRunningUnderWine();
+                        const bool rdocLoaded = (GetModuleHandleW(L"renderdoc.dll") != nullptr);
+                        const bool winOnlyBlocked = isWineRuntime || rdocLoaded;
+                        const bool flipSystemSupported = edpe::isCurrentSystemD3d11FlipSupported(isWineRuntime, rdocLoaded);
+                        if (!flipSystemSupported) ImGui::BeginDisabled();
                         if (toggleSwitch("D3D11 Flip Model (Borderless) [Windows-Only]", &cfg.latencyD3d11FlipModel, mStyle.useSwitches, mStyle, uiScale)) {
                             cfg.save();
                         }
-                        if (cfg.latencyD3d11FlipModel) {
+                        if (cfg.latencyD3d11FlipModel && flipSystemSupported) {
                             const char* bufItems[] = { "2 Buffers (Lowest Latency)", "3 Buffers (Smoother)" };
                             int bufIdx = (cfg.latencyFlipBufferCount >= 3u) ? 1 : 0;
                             if (ImGui::Combo("Flip Buffers", &bufIdx, bufItems, IM_ARRAYSIZE(bufItems))) {
@@ -3098,6 +3102,13 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                             ImGui::TextDisabled("Restart required for D3D11 Flip Model swapchain changes.");
                         }
+                        if (!flipSystemSupported) {
+                            ImGui::EndDisabled();
+                            TextDisabledWrapped(winOnlyBlocked
+                                ? "D3D11 Flip Model bypassed under Wine/Proton or RenderDoc."
+                                : "D3D11 Flip Model requires Windows 10 1607 (build 14393) or newer.");
+                        }
+                        if (winOnlyBlocked) ImGui::BeginDisabled();
                         const char* maxLatItems[] = { "Game Default", "1 (Min Queue)", "2", "3" };
                         int maxLatIdx = static_cast<int>(std::clamp(cfg.latencyMaxFrameLatency, 0u, 3u));
                         if (ImGui::Combo("Max Frame Latency [Windows-Only]", &maxLatIdx, maxLatItems, IM_ARRAYSIZE(maxLatItems))) {
@@ -3108,7 +3119,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
                         if (winOnlyBlocked) {
                             ImGui::EndDisabled();
-                            TextDisabledWrapped("D3D11 Flip Model & Max Frame Latency bypassed under Wine/Proton or RenderDoc.");
+                            TextDisabledWrapped("Max Frame Latency bypassed under Wine/Proton or RenderDoc.");
                         }
                     }
                     endCard(mStyle, uiScale);
