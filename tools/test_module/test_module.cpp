@@ -828,8 +828,7 @@ void drawMenu() {
     // Estimated length from the host's dynamic provider list: steady options are the available,
     // non-refused entries actually measured — same filter as buildPhases' steady loop (375-387;
     // the stress phase it appends at 403 is covered by the stress term below, not counted here).
-    // The FSR
-    // backend id==2 covers TWO sub-provider options (FSR 3.1.2 and FSR 4.1.2): refusals are
+    // The FSR backend id==2 covers TWO sub-provider options (FSR 3.1.2 and FSR 4.1.2): refusals are
     // stored under the SUB-provider ids (buildPhases maps stress to FSR31, ~440; refusals
     // recorded under selectId, ~448), never under base FSRCORE — so both sub-ids are checked
     // INDEPENDENTLY here, no cascade: r31 refused alone keeps FSR 4 selectable and vice versa
