@@ -310,7 +310,10 @@ function Invoke-Build([string]$repo, [string]$sha) {
             }
             if (-not (Test-Path (Join-Path $src 'CMakeLists.txt'))) { throw "git archive of $sha produced no CMakeLists.txt in $src" }
             # external\ (SDKs, imgui) is not tracked: the export has none. Junction the checkout's
-            # copy so cmake finds it, mirroring the worktree path below.
+            # copy so cmake finds it, mirroring the worktree path below. git archive may materialize
+            # submodule paths (external\imgui) as non-empty plain stub folders carrying .gitfiles
+            # from $sha's tree, so the junction target below is created with -Force: New-Item
+            # without it throws on an existing path (owner round 8 blocker 2).
             $ext = if ($ExternalDir) { $ExternalDir } else { Join-Path $repo 'external' }
             if (-not (Test-Path $ext) -and -not $ExternalDir) {
                 $common = (& git -C $repo rev-parse --git-common-dir 2>$null)
@@ -321,12 +324,14 @@ function Invoke-Build([string]$repo, [string]$sha) {
             }
             # git archive materializes the submodule path as a plain folder in the export (gitlink
             # stub). The pre-delete block above already unlinked any junction and Remove-Item
-            # deleted $src, so the only thing that can exist here is the stub Expand-Archive
-            # re-materialized — its content comes from $sha's tree, so clearing it is correct and
-            # cannot reach $ext. Re-check the reparse attribute anyway: a junction here means a
+            # deleted $src, so what exists here is the stub Expand-Archive re-materialized — its
+            # content comes from $sha's tree, so clearing it is correct and cannot reach $ext.
+            # The stub can be NON-empty (git archive carries the submodule's .gitfile from the
+            # tree), so the children must be cleared before New-Item -ItemType Junction (5.1
+            # fails on an existing non-empty path, and without this the build configures against a
+            # stub with no imgui). Re-check the reparse attribute anyway: a junction here means a
             # foreign harness, so unlink it with Delete() instead of Remove-Item -Recurse (5.1
-            # would follow it into $ext). Then drop the empty folder so New-Item -ItemType
-            # Junction cannot fail on the existing path (owner round 8 blocker 2).
+            # would follow it into $ext) (owner round 8 blocker 2).
             if (Test-Path $extLink) {
                 $extItem = Get-Item $extLink -Force
                 if ($extItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { $extItem.Delete() }
