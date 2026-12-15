@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -103,6 +104,27 @@ int main() {
             std::fabs(s.p99FrametimeMs - 12.0f) > 0.01f) {
             std::fprintf(stderr, "wrap jit=%.3f p99=%.2f\n", s.jitterMs, s.p99FrametimeMs);
             return fail(50, "wraparound MAD jitter mismatch");
+        }
+    }
+
+    // 7. Fixed-width formatting keeps strlen invariant across single/double/triple-digit swings.
+    {
+        char latA[64]{}, latB[64]{}, latC[64]{};
+        formatDriverLatencyLine(latA, sizeof(latA), 3.4f, 8.2f, 7.3f);
+        formatDriverLatencyLine(latB, sizeof(latB), 4.0f, 10.2f, 7.8f);
+        formatDriverLatencyLine(latC, sizeof(latC), 12.3f, 99.9f, 15.0f);
+        if (std::strlen(latA) != std::strlen(latB) || std::strlen(latB) != std::strlen(latC)) {
+            std::fprintf(stderr, "latA='%s' latB='%s' latC='%s'\n", latA, latB, latC);
+            return fail(60, "driver latency formatted width changed across digits");
+        }
+
+        char pacA[64]{}, pacB[64]{}, pacC[64]{};
+        formatPacingDetailLine(pacA, sizeof(pacA), 67.1f, 8.8f, 0.25f);
+        formatPacingDetailLine(pacB, sizeof(pacB), 106.7f, 12.3f, 2.34f);
+        formatPacingDetailLine(pacC, sizeof(pacC), 240.5f, 100.2f, 12.34f);
+        if (std::strlen(pacA) != std::strlen(pacB) || std::strlen(pacB) != std::strlen(pacC)) {
+            std::fprintf(stderr, "pacA='%s' pacB='%s' pacC='%s'\n", pacA, pacB, pacC);
+            return fail(61, "pacing detail formatted width changed across digits");
         }
     }
 

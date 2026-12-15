@@ -289,8 +289,8 @@ void PerfTracker::updateCachedStats() {
     cachedStats_.jitterMs = pm.jitterMs;
     cachedStats_.hasPacingMetrics = pm.valid;
     if (pm.valid) {
-        snprintf(cachedStats_.pacingDetailLine, sizeof(cachedStats_.pacingDetailLine),
-            "0.1%% %5.1f | p99 %4.1f | Jit %4.2fms",
+        formatPacingDetailLine(
+            cachedStats_.pacingDetailLine, sizeof(cachedStats_.pacingDetailLine),
             pm.zeroPointOnePercentLowFps, pm.p99FrametimeMs, pm.jitterMs);
     } else {
         cachedStats_.pacingDetailLine[0] = '\0';
@@ -354,7 +354,7 @@ void PerfTracker::updateCachedStats() {
             snprintf(cachedStats_.fgInfoLine, sizeof(cachedStats_.fgInfoLine), "%s (Paused/Menu)", fgName);
         } else {
             snprintf(cachedStats_.fgInfoLine, sizeof(cachedStats_.fgInfoLine),
-                interpOnly ? "%s (x%u interp | Copy %.2f ms)" : "%s (x%u | Copy %.2f ms)",
+                interpOnly ? "%s (x%u interp | Copy %4.2f ms)" : "%s (x%u | Copy %4.2f ms)",
                 fgName, presentedMult, fgTel.d3d12CopyMs);
         }
     } else {
@@ -425,8 +425,8 @@ void PerfTracker::updateCachedStats() {
 
     if (latTel.hasDriverTimingBreakdown) {
         cachedStats_.hasDriverLatencyLine = true;
-        snprintf(cachedStats_.driverLatencyLine, sizeof(cachedStats_.driverLatencyLine),
-            "Sim %.1f | Q %.1f | GPU %.1f ms",
+        formatDriverLatencyLine(
+            cachedStats_.driverLatencyLine, sizeof(cachedStats_.driverLatencyLine),
             latTel.simulationMs, latTel.driverQueueMs, latTel.gpuRenderMs);
     } else {
         cachedStats_.hasDriverLatencyLine = false;
@@ -1260,6 +1260,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             maxRowW = (std::max)(maxRowW, measureSpecRow("RAM", "99.9 / 99.9 GB (100%)"));
             if (cachedStats_.fgActive) {
                 maxRowW = (std::max)(maxRowW, measureSpecRow("Frame Gen", cachedStats_.fgInfoLine));
+                maxRowW = (std::max)(maxRowW, measureSpecRow("Frame Gen", "NVIDIA DLSS-G [M] (x4 | Copy 9.99 ms)"));
             }
             if (cachedStats_.fpsLimitActive && !override) {
                 maxRowW = (std::max)(maxRowW, measureSpecRow("Limit", limStr));
@@ -1267,9 +1268,11 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             }
             if (cachedStats_.hasLatencyChip && !override) {
                 maxRowW = (std::max)(maxRowW, measureSpecRow("Pacing", cachedStats_.latencyChipLine));
+                maxRowW = (std::max)(maxRowW, measureSpecRow("Pacing", "Flip/MPO | Reflex | Stand-Down"));
             }
             if (cachedStats_.hasDriverLatencyLine && !override) {
                 maxRowW = (std::max)(maxRowW, measureSpecRow("Latency", cachedStats_.driverLatencyLine));
+                maxRowW = (std::max)(maxRowW, measureSpecRow("Latency", "Sim 99.9 | Q 99.9 | GPU 99.9 ms"));
             }
             return maxRowW + 4.0f * scale;
         };
@@ -1284,6 +1287,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             c0 = (std::max)(c0, measureSpecRow("RAM", "99.9 / 99.9 GB (100%)"));
             if (cachedStats_.hasLatencyChip && !override) {
                 c0 = (std::max)(c0, measureSpecRow("Pacing", cachedStats_.latencyChipLine));
+                c0 = (std::max)(c0, measureSpecRow("Pacing", "Flip/MPO | Reflex | Stand-Down"));
             }
             outCol0W = c0 + 4.0f * scale;
 
@@ -1292,6 +1296,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             c1 = (std::max)(c1, measureSpecRow("CPU", "100%"));
             if (cachedStats_.fgActive) {
                 c1 = (std::max)(c1, measureSpecRow("FG", cachedStats_.fgInfoLine));
+                c1 = (std::max)(c1, measureSpecRow("FG", "NVIDIA DLSS-G [M] (x4 | Copy 9.99 ms)"));
             } else {
                 c1 = (std::max)(c1, measureSpecRow("Limit", limStr));
                 if (cachedStats_.fpsLimitActive && !override) {
@@ -1300,6 +1305,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             }
             if (cachedStats_.hasDriverLatencyLine && !override) {
                 c1 = (std::max)(c1, measureSpecRow("Latency", cachedStats_.driverLatencyLine));
+                c1 = (std::max)(c1, measureSpecRow("Latency", "Sim 99.9 | Q 99.9 | GPU 99.9 ms"));
             }
             outCol1W = c1 + 4.0f * scale;
         };
@@ -1425,13 +1431,15 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                       + 10.0f * scale
                       + measureMonoText("999.9 FPS").x;
         if (!style.modHeader) {
-            kpiMinW += ImGui::CalcTextSize(pillTxt).x + 26.0f * scale;
+            kpiMinW += (std::max)(ImGui::CalcTextSize(pillTxt).x, ImGui::CalcTextSize("Stutter").x) + 26.0f * scale;
         }
         if (!override && cachedStats_.fgActive && cachedStats_.fgPresentedFpsLine[0]) {
             kpiMinW = (std::max)(kpiMinW, measureMonoText(cachedStats_.fgPresentedFpsLine).x);
+            kpiMinW = (std::max)(kpiMinW, measureMonoText("Presented FPS (+FG): 999.9 (x4)").x);
         }
         if (!override && cachedStats_.hasPacingMetrics && cachedStats_.pacingDetailLine[0]) {
             kpiMinW = (std::max)(kpiMinW, measureMonoText(cachedStats_.pacingDetailLine).x);
+            kpiMinW = (std::max)(kpiMinW, measureMonoText("0.1% 999.9 | p99 999.9 | Jit 99.99ms").x);
         }
 
         const ui_theme::HudLayout layout = style.hudLayout;
@@ -1483,8 +1491,19 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                     float c1Compact = 130.0f * scale;
                     c1Compact = (std::max)(c1Compact, measureSpecRow("GPU", compactGpuBuf));
                     c1Compact = (std::max)(c1Compact, measureSpecRow("CPU", "100%"));
-                    if (cachedStats_.fgActive) c1Compact = (std::max)(c1Compact, measureSpecRow("FG", cachedStats_.fgInfoLine));
-                    else c1Compact = (std::max)(c1Compact, measureSpecRow("Limit", limStr));
+                    if (cachedStats_.fgActive) {
+                        c1Compact = (std::max)(c1Compact, measureSpecRow("FG", cachedStats_.fgInfoLine));
+                        c1Compact = (std::max)(c1Compact, measureSpecRow("FG", "NVIDIA DLSS-G [M] (x4 | Copy 9.99 ms)"));
+                    } else {
+                        c1Compact = (std::max)(c1Compact, measureSpecRow("Limit", limStr));
+                        if (cachedStats_.fpsLimitActive && !override) {
+                            c1Compact = (std::max)(c1Compact, measureSpecRow("Limit", "60 FPS (Async | Wait 99.99 ms)"));
+                        }
+                    }
+                    if (cachedStats_.hasDriverLatencyLine && !override) {
+                        c1Compact = (std::max)(c1Compact, measureSpecRow("Latency", cachedStats_.driverLatencyLine));
+                        c1Compact = (std::max)(c1Compact, measureSpecRow("Latency", "Sim 99.9 | Q 99.9 | GPU 99.9 ms"));
+                    }
                     specCol1W = (std::min)(specCol1W, c1Compact + 4.0f * scale);
                 }
             }
@@ -1514,7 +1533,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
 
             ImGui::SetCursorScreenPos(ImVec2(curX, rowStartPos.y + kpiOffsetY));
             renderKpiBlock(true);
-            curX = ImGui::GetItemRectMax().x + 14.0f * scale;
+            curX = (std::max)(ImGui::GetItemRectMax().x, rowStartPos.x + kpiMinW) + 14.0f * scale;
             leftBlocksMaxY = (std::max)(leftBlocksMaxY, ImGui::GetItemRectMax().y);
 
             if (style.modFt) {

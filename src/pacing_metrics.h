@@ -4,9 +4,28 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <functional>
 
 namespace edpe {
+
+// Fixed-width telemetry string formatters so numeric value changes (e.g. 8.2 <-> 10.2)
+// never alter Performance HUD column widths or trigger horizontal jitter.
+inline void formatPacingDetailLine(char* buf, size_t bufSize, float low01Fps, float p99Ms, float jitterMs) {
+    if (!buf || bufSize == 0) return;
+    std::snprintf(buf, bufSize, "0.1%% %5.1f | p99 %5.1f | Jit %5.2fms",
+        (std::max)(0.0f, low01Fps),
+        (std::max)(0.0f, p99Ms),
+        (std::max)(0.0f, jitterMs));
+}
+
+inline void formatDriverLatencyLine(char* buf, size_t bufSize, float simMs, float queueMs, float gpuMs) {
+    if (!buf || bufSize == 0) return;
+    std::snprintf(buf, bufSize, "Sim %4.1f | Q %4.1f | GPU %4.1f ms",
+        (std::max)(0.0f, simMs),
+        (std::max)(0.0f, queueMs),
+        (std::max)(0.0f, gpuMs));
+}
 
 struct PacingMetricsSummary {
     float zeroPointOnePercentLowFps = 0.0f;

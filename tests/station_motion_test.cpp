@@ -1000,6 +1000,63 @@ int main() {
         }
     }
 
+    // 17. StationMotionTemporalGate tolerates 2.2x single-frame dt jitter + StationMotionCoastState
+    //     coasts up to kMaxStationCoastFrames only after kMinStationSteadyLockFrames.
+    {
+        auto makeSolFull = [](double ax, double ay, double az, double deg) -> StationMotionSolution {
+            StationMotionSolution s{};
+            s.valid = true;
+            s.inlierCount = 120u;
+            s.rotationDeg = deg;
+            const Quat4 q = axisAngleQuat(ax, ay, az, deg);
+            quatToMat3(q, s.deltaR);
+            s.deltaT[0] = 0.0;
+            s.deltaT[1] = 0.0;
+            s.deltaT[2] = 0.0;
+            s.bboxMin[0] = -400.0f; s.bboxMin[1] = -400.0f; s.bboxMin[2] = 400.0f;
+            s.bboxMax[0] = 400.0f;  s.bboxMax[1] = 400.0f;  s.bboxMax[2] = 1200.0f;
+            return s;
+        };
+
+        const StationMotionSolution nominal = makeSolFull(0.0, 0.0, 1.0, 0.031);
+        const StationMotionSolution spikeDt = makeSolFull(0.0, 0.0, 1.0, 0.068);
+        StationMotionTemporalGate dtGate{};
+        for (int f = 1; f <= 8; ++f) dtGate.update(nominal, true);
+        if (!dtGate.update(spikeDt, true) || !dtGate.update(nominal, true)) {
+            std::printf("FAIL: gate reset on 2.2x single-frame dt jitter\n");
+            return 39;
+        }
+
+        const CameraProjection camNow = makeIdentityCamera(0.0, 0.0, 0.0);
+        const CameraProjection camPrev = makeIdentityCamera(0.5, 0.0, 0.0);
+        StationMotionCoastState coast{};
+        CelestialRecord rec{};
+
+        // Before steady lock (< kMinStationSteadyLockFrames): coasting must be refused.
+        for (uint32_t i = 0; i < kMinStationSteadyLockFrames - 1u; ++i) {
+            coast.onLockedSolution(nominal);
+        }
+        if (coast.tryCoast(camNow, camPrev, 2560, 1440, &rec)) {
+            std::printf("FAIL: coast armed before kMinStationSteadyLockFrames\n");
+            return 40;
+        }
+
+        // After steady lock: coast succeeds for kMaxStationCoastFrames, then stops.
+        for (uint32_t i = 0; i < kMinStationSteadyLockFrames; ++i) {
+            coast.onLockedSolution(nominal);
+        }
+        for (uint32_t c = 0; c < kMaxStationCoastFrames; ++c) {
+            if (!coast.tryCoast(camNow, camPrev, 2560, 1440, &rec)) {
+                std::printf("FAIL: coast failed prematurely at step %u\n", c);
+                return 41;
+            }
+        }
+        if (coast.tryCoast(camNow, camPrev, 2560, 1440, &rec)) {
+            std::printf("FAIL: coast exceeded kMaxStationCoastFrames\n");
+            return 42;
+        }
+    }
+
     std::printf("PASS: station_motion_test\n");
     return 0;
 }
