@@ -23,8 +23,6 @@
 //   Build=<text>     free-text build identifier copied into the report (the driver script writes branch@commit)
 #include "edpe_debug_api.h"
 
-#include "debug_hook.h"  // s_wantsFrame: the module's tick() publishes it, EdpeDebugTick polls it (host + module share this header)
-
 #include "imgui.h"
 
 #include <windows.h>
@@ -880,13 +878,16 @@ void tick() {
 
     tickRun();
     tickCapture();
+}
 
-    // ABI v2.2: publish wantsFrame so UiOnPresent keeps the overlay alive for banner/status
-    // drawing while the menu is closed (owner #58 round 7 point 5). EdpeDebugTick polls the
-    // host's wantsFrame lambda right after tick() returns and caches it host-side.
-    const bool want = g_run.state != RunState::Idle || g_cap.active || !g_cap.banner.empty() ||
-                      !g_cap.statusText.empty();
-    s_wantsFrame.store(want, std::memory_order_relaxed);
+// ABI v2.3: wantsFrame lives on EdpeDebugModule — the host calls this across the DLL boundary
+// through the table pointer (no shared inline global: that gives dxgi.dll and edpe_debug.dll
+// one instance each, so the host would always read 0). UiOnPresent keeps the overlay alive for
+// banner/status drawing while the menu is closed (owner #58 round 7 point 5, moved table-side
+// per owner round 8 point 1). The latch is narrowed: RunState::Done must NOT keep it lit (it
+// sticks after the first self-test), and statusText is never cleared, so neither belongs here.
+int implWantsFrame() {
+    return (g_run.state == RunState::Running || g_cap.active || !g_cap.banner.empty()) ? 1 : 0;
 }
 
 // Runs only while the EDPE menu or the performance overlay is drawing: UI only.
@@ -952,6 +953,7 @@ extern "C" __declspec(dllexport) int EdpeDebugInit(const EdpeDebugHost* host, Ed
     out->frame = frame;
     out->tick = tick;
     out->shutdown = shutdown;
+    out->wantsFrame = implWantsFrame;  // ABI v2.3: module→host, read live through the table
     return 1;
 }
 

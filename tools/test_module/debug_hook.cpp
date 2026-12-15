@@ -255,7 +255,7 @@ void tryLoad() {
 
     // Byte-size thresholds for the module table, pinned with the ABI (edpe_debug_api.h):
     // MODULE_SIZE_MIN_VERSION covers {version,size} so .version is safe to read;
-    // MODULE_TABLE_SIZE_MIN covers every member the host calls (frame/shutdown/tick).
+    // MODULE_TABLE_SIZE_MIN covers every member the host calls (frame/shutdown/tick/wantsFrame).
     // sizeof is compile-time: a drift between the two sides fails here, at build time.
     constexpr uint32_t MODULE_SIZE_MIN_VERSION = static_cast<uint32_t>(offsetof(EdpeDebugModule, frame));
     constexpr uint32_t MODULE_TABLE_SIZE_MIN = static_cast<uint32_t>(sizeof(EdpeDebugModule));
@@ -297,11 +297,10 @@ void tryLoad() {
     // MODULE table (EdpeDebugModule) and did not change in v2.1 (owner #58 round 7 point 13).
     host.dredArmed = []() -> int { return EdpeDredArmed() ? 1 : 0; };
     host.dredTrackedCount = []() -> int { return static_cast<int>(EdpeDredTrackedCount()); };
-    // ABI v2.2: the module reports whether it wants a per-frame draw with the menu closed
-    // (capture banner / status overlay); UiOnPresent adds it to its early-return condition.
-    // The module's tick() publishes s_wantsFrame (debug_hook.h) each frame; this lambda reads
-    // the cached flag so an older module that never sets it still reports 0 (owner point 5).
-    host.wantsFrame = []() -> int { return s_wantsFrame.load(std::memory_order_relaxed) ? 1 : 0; };
+    // ABI v2.3: the v2.2 host.wantsFrame lambda is gone with the host-table member it served
+    // (removed while unreleased, same PR). wantsFrame flows module→host, so it lives on
+    // g.module (EdpeDebugModule::wantsFrame) and EdpeDebugWantsFrame() calls it across the
+    // DLL boundary. No cached flag: an inline global here would be one instance per binary.
 
     g.module.size = sizeof(g.module);
 
@@ -350,7 +349,9 @@ void tryLoad() {
         return;
     }
     // Re-check the returned table after init: a module that shrinks its own size or drops an
-    // entry point is unusable, and the log must say which.
+    // entry point is unusable, and the log must say which. wantsFrame (ABI v2.3) is NOT in
+    // this check: it is optional by contract (api.h), the handshake zero-fills g.module
+    // before init(), and EdpeDebugWantsFrame null-checks it, so a pre-v2.3 module stays inert.
     if (g.module.size < MODULE_TABLE_SIZE_MIN || !g.module.frame || !g.module.tick) {
         wchar_t msg[160];
         swprintf_s(msg, L"EDPE debug: module table invalid after init (size %u frame=%p tick=%p)",
@@ -419,9 +420,8 @@ void EdpeDebugTick(bool devMode, bool menuVisible) {
     // No per-frame work while the module is not loaded: no consumer for tick/timeline/poll.
     if (!g.ok) return;
     g.module.tick();
-    // ABI v2.2: the module's tick() publishes s_wantsFrame (defined in debug_hook.h, shared by
-    // host and module) each frame while a capture banner / self-test / status overlay is live.
-    // UiOnPresent reads it through EdpeDebugWantsFrame() below.
+    // ABI v2.3: the module reports wantsFrame live through EdpeDebugModule::wantsFrame;
+    // UiOnPresent reads it through EdpeDebugWantsFrame() below, which calls across the DLL.
     logTimeline(menuVisible);
     EdpeDredPoll();
 }
@@ -434,12 +434,12 @@ void EdpeDebugFrame(bool devMode, bool menuVisible) {
 }
 
 bool EdpeDebugWantsFrame(bool devMode) {
-    if (!devMode) return false;
-    // One relaxed load per frame, the same cost as the menu/overlay flags this supplements; no
-    // I/O and no handshake in the presented-frame path (owner profile: no cost when idle). The
-    // module's tick() publishes s_wantsFrame each frame while a capture banner / self-test /
-    // status overlay is live; UiOnPresent adds this to its early-return condition so the banner
-    // keeps drawing with the menu closed. The module-load handshake stays in EdpeDebugTick,
-    // which runs before UiOnPresent's early return.
-    return s_wantsFrame.load(std::memory_order_relaxed);
+    if (!devMode || !g.ok) return false;
+    // One direct call per frame through the module table, across the DLL boundary: no I/O and
+    // no handshake in the presented-frame path (owner profile: no cost when idle). The module
+    // answers with its live latch (running self-test / capture banner / status overlay);
+    // UiOnPresent adds this to its early-return condition so the banner keeps drawing with the
+    // menu closed. The module-load handshake stays in EdpeDebugTick, which runs before
+    // UiOnPresent's early return. NULL pointer = pre-v2.3 module: inert, returns false.
+    return g.module.wantsFrame ? g.module.wantsFrame() != 0 : false;
 }

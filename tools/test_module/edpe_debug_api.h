@@ -1,4 +1,4 @@
-// EDPE developer test module ABI (version 2). Shared by the host hook (tools/test_module/
+// EDPE developer test module ABI (version 2.3). Shared by the host hook (tools/test_module/
 // debug_hook.cpp, compiled into EDPE_DXGI with EDPE_BUILD_TEST_MODULE=ON) and the module
 // (edpe_debug.dll). Plain C types only, so the two sides need no common runtime. The host
 // passes the table; the module returns its own table. Both carry a version and a size.
@@ -18,7 +18,7 @@
 // Packed ABI version: (major << 16) | minor. The v1 constant EDPE_DEBUG_API_VERSION is
 // removed, not kept as an alias: both sides must agree on the pair.
 #define EDPE_DEBUG_API_MAJOR 2u
-#define EDPE_DEBUG_API_MINOR 2u
+#define EDPE_DEBUG_API_MINOR 3u
 #define EDPE_DEBUG_API_VERSION ((EDPE_DEBUG_API_MAJOR << 16) | EDPE_DEBUG_API_MINOR)
 
 #ifdef __cplusplus
@@ -120,13 +120,10 @@ struct EdpeDebugHost {
     int (*dredArmed)(void);                         // 1 once DRED settings were forced on this session
     int (*dredTrackedCount)(void);                  // bridge devices currently tracked for removal reporting
 
-    // ABI v2.2 (appended at the end: every existing member keeps its offset; minor bump).
-    // 1 while the module wants a per-frame draw even with the EDPE menu closed — an active
-    // self-test, a capture phase banner, or the status overlay. The module's tick() publishes
-    // it (shared s_wantsFrame, debug_hook.h); the host reads it in UiOnPresent's early-return
-    // condition through EdpeDebugWantsFrame() so the banner keeps drawing with the menu shut.
-    // Optional: an older module leaves it NULL and never asks for a frame on its own.
-    int (*wantsFrame)(void);                        // 1 while capture/banner/status overlay is active
+    // ABI v2.3: the v2.2 wantsFrame member was REMOVED from this host table while still
+    // unreleased (same PR, never shipped — no host/module pair in the field depends on it).
+    // It asked the host whether the module wants a frame: the answer lives in the module, so
+    // asking through a host callback was a detour. It now lives on EdpeDebugModule below.
 };
 
 struct EdpeDebugModule {
@@ -137,6 +134,17 @@ struct EdpeDebugModule {
     void (*shutdown)(void);
     // Called once per presented frame whether or not any EDPE UI is showing. Drives the self-test and captures.
     void (*tick)(void);
+
+    // ABI v2.3 (appended at the end: every existing member keeps its offset; minor bump).
+    // 1 while the module wants a per-frame draw even with the EDPE menu closed — an active
+    // self-test, a capture phase banner, or the status overlay. wantsFrame flows module→host,
+    // so it lives on THIS table: an inline global in a shared header would give dxgi.dll and
+    // edpe_debug.dll one instance each (the module would write its copy, the host read its
+    // own — always 0). The host calls it through the function pointer, across the DLL
+    // boundary. Contract: the host zero-fills this table before init() and null-checks the
+    // pointer at every call site, so a pre-v2.3 module leaves it NULL and never asks for a
+    // frame on its own. No size-gate constants: the null-check is the single compat contract.
+    int (*wantsFrame)(void);                        // 1 while capture/banner/status overlay is active
 };
 
 // Exported by edpe_debug.dll. Returns nonzero on success.
