@@ -84,6 +84,11 @@ PerfTracker that logs and recovers from corrupt state). The script lives in the 
 (tools/apply_hook.py), not in this branch; -Forensics needs -ExternalDir-free legacy builds and fails if the
 script is absent. Off by default, because it can hide the bug it is meant to find.
 
+.PARAMETER Force
+Allow Build to wipe a non-empty plain (non-junction) external\ folder inside the harness's own
+src-<sha> export directory. Without it the harness refuses and names the path: a junction there
+is unlinked safely either way, so this only ever concerns foreign content (owner #58 round 9).
+
 .EXAMPLE
 .\edpe-test.ps1 Status
 
@@ -132,6 +137,10 @@ param(
     [switch]$NoDev,
     [switch]$ModuleOnly,
     [switch]$Forensics,
+    # Wipe a non-empty plain (non-junction) external\ left inside the harness's own src-<sha>
+    # export dir instead of refusing. Harness-created exports only ever hold a junction or the
+    # empty git-archive submodule stub, so this fires only on foreign content (owner #58 round 9).
+    [switch]$Force,
     [string]$Scene = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -268,12 +277,21 @@ function Invoke-Build([string]$repo, [string]$sha) {
             # external\ under $src is either a junction from a previous run or a plain directory
             # git archive materialized for the submodule. Handle both BEFORE Remove-Item -Recurse:
             # PowerShell 5.1 can follow the junction and wipe $ext in the main repo (owner #58
-            # round 8 blocker 2). (Get-Item -Force).Delete() unlinks a reparse point without
-            # touching its target but refuses a plain non-empty directory — so check LinkType.
+            # round 8 blocker 2). Check the ReparsePoint attribute, not LinkType: Windows
+            # PowerShell 5.1 has no LinkType property (added in 6.0), so a LinkType check is
+            # silently $null there and the junction would survive into Remove-Item.
+            # Delete() unlinks a reparse point without touching its target; the empty-directory
+            # Remove-Item (no -Recurse) then drops a plain empty git-archive stub. A non-empty
+            # plain directory stays: harness-created $src is only ever a junction or the empty
+            # git-archive submodule stub, so anything else is foreign content — Remove-Item $src
+            # -Recurse below would delete it anyway, so name it and require -Force (owner #58
+            # round 9 blocker 2).
             $extLink = Join-Path $src 'external'
             if (Test-Path $extLink) {
                 $extItem = Get-Item $extLink -Force
-                if ($extItem.LinkType) { $extItem.Delete() }
+                if ($extItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { $extItem.Delete() }
+                elseif (-not (Get-ChildItem $extLink -Force)) { Remove-Item $extLink -Force }
+                elseif (-not $Force) { throw "refusing to delete non-empty $extLink (not a junction): pass -Force to wipe it" }
             }
             if (Test-Path $src) { Remove-Item $src -Recurse -Force }
             New-Item -ItemType Directory -Force $src | Out-Null
@@ -301,13 +319,22 @@ function Invoke-Build([string]$repo, [string]$sha) {
                     if (Test-Path (Join-Path $main 'external')) { $ext = Join-Path $main 'external' }
                 }
             }
-            # git archive materializes the submodule path as a plain folder in the export. The
-            # junction target check below runs BEFORE any junction exists at $extLink, so no child
-            # of it can be a harness-made junction; if a stale junction ever survives here, the
-            # New-Item fails and its error names $extLink — loud, never a silent wipe (owner
-            # round 8 blocker 2). Clear contents, then drop the empty folder.
-            if (Test-Path $extLink) { Get-ChildItem $extLink -Force | Remove-Item -Recurse -Force }
-            if ((Test-Path $extLink) -and -not (Get-ChildItem $extLink -Force)) { Remove-Item $extLink -Force }
+            # git archive materializes the submodule path as a plain folder in the export (gitlink
+            # stub). The pre-delete block above already unlinked any junction and Remove-Item
+            # deleted $src, so the only thing that can exist here is the stub Expand-Archive
+            # re-materialized — its content comes from $sha's tree, so clearing it is correct and
+            # cannot reach $ext. Re-check the reparse attribute anyway: a junction here means a
+            # foreign harness, so unlink it with Delete() instead of Remove-Item -Recurse (5.1
+            # would follow it into $ext). Then drop the empty folder so New-Item -ItemType
+            # Junction cannot fail on the existing path (owner round 8 blocker 2).
+            if (Test-Path $extLink) {
+                $extItem = Get-Item $extLink -Force
+                if ($extItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { $extItem.Delete() }
+                else {
+                    Get-ChildItem $extLink -Force | Remove-Item -Recurse -Force
+                    if (-not (Get-ChildItem $extLink -Force)) { Remove-Item $extLink -Force }
+                }
+            }
             if (Test-Path $ext) { New-Item -ItemType Junction -Path $extLink -Target $ext | Out-Null }
             else { throw "external folder not found: $ext. Run 'git submodule update --init --recursive' and fetch the SDKs as BUILD.md describes, or pass -ExternalDir." }
             # One build dir per source tree: a cache configured for $repo refuses -S src-$sha.
