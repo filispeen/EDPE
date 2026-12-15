@@ -248,10 +248,10 @@ void EdpeDredPoll() {
     // Gated here as well as at the bridge call sites: EdpeDebugTick calls this every frame and
     // must make no DRED calls (no GetDeviceRemovedReason on any device) when [Test] Dred is off.
     if (!EdpeDebugDredEnabled()) return;
-    // Re-read [Test] Dred at most once a second while armed (owner #58 round 9 point 3): this is
-    // the only refresh on the DEV=0 / no-edpe_debug.dll path, so an ini edit picked up here is
-    // what keeps polling alive. EdpeDebugTick calls refresh() before this, so the first armed
-    // frame is never skipped. GetTickCount64: no init, monotonic.
+    // Re-read [Test] Dred at most once a second while armed (owner #58 round 9 point 3): the
+    // only throttled refresh on the DEV=0 / no-edpe_debug.dll path — EdpeDebugTick's own
+    // refresh() at its top covers every frame there too. EdpeDebugTick calls refresh() before
+    // this, so the first armed frame is never skipped. GetTickCount64: no init, monotonic.
     static ULONGLONG s_lastRefresh = 0;
     const ULONGLONG now = GetTickCount64();
     if (now - s_lastRefresh >= 1000) {

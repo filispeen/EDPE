@@ -436,12 +436,12 @@ void logTimeline(bool menuVisible) {
 void EdpeDebugTick(bool devMode, bool menuVisible) {
     // Refresh FIRST, before every gate: ini-armed DRED must arm and keep polling breadcrumbs and
     // page faults even with DEV=0 or without edpe_debug.dll (owner #58 round 8/9 point 3).
-    // One GetPrivateProfileIntW per call — an uncached file read every Present until DRED arms
-    // (accepted: DEV builds only, one small ini; EdpeDredPoll's once-a-second throttle needs
-    // DRED on already, so it cannot cover the unarmed wait). The same file hostSetDredEnabled
-    // writes (debug_dred.cpp resolves its own module directory with the
-    // identical recipe; both files link into EDPE_DXGI). While DRED stays armed the refresh is
-    // throttled to once a second inside EdpeDredPoll, so the ini read is not per-frame.
+    // One GetPrivateProfileIntW per call — an uncached file read every Present in test-module
+    // builds (DEV=0 included; EdpeDebugTick is called unconditionally from UiOnPresent) until
+    // DRED arms; accepted cost: DEV builds only, one small ini. The same file
+    // hostSetDredEnabled writes (debug_dred.cpp resolves its own module directory with the
+    // identical recipe; both files link into EDPE_DXGI). EdpeDredPoll adds a once-a-second
+    // re-read while armed; this call's own read stays per-frame.
     if (g_edpeDredFns.refresh) g_edpeDredFns.refresh();
     // Poll after the refresh: EdpeDredPoll is self-gated on EdpeDebugDredEnabled() — one
     // relaxed atomic load per frame when [Test] Dred is off, zero DRED calls; it touches no
