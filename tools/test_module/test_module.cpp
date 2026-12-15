@@ -911,7 +911,17 @@ void tick() {
 // (EdpeDebugWantsFrame, debug_hook.cpp). Keep it a pure flag read — no I/O, no locks, no
 // allocation. A blocking implementation defeats UiOnPresent's early return and runs the full
 // overlay path every frame.
+// Banner expiry is cleared HERE, not only in capDrawBanner(): the verdict banner is set when
+// tickCapture() ends the capture (capture_section.inc), and capDrawBanner() runs only from
+// frame(), which stops running once wantsFrame goes false with the menu closed. If expiry were
+// checked only there, a capture ending in a frame where frame() did not draw would latch the
+// banner non-empty forever and keep wantsFrame lit — the exact stall this hook removes. The
+// clear is a free operation on the hot path (empty check + two double reads; the erase runs
+// once, at expiry). Same condition and clock as capDrawBanner.
 int implWantsFrame() {
+    if (!g_cap.banner.empty() && !g_cap.active && nowMs() > g_cap.bannerUntilMs) {
+        g_cap.banner.clear();  // expired verdict: same rule as capDrawBanner's clear
+    }
     return (g_run.state == RunState::Running || g_cap.active || !g_cap.banner.empty()) ? 1 : 0;
 }
 

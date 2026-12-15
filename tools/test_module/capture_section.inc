@@ -53,7 +53,8 @@ struct Capture {
 // active or its verdict is still on screen. NoInputs: it must never steal game input (owner rule).
 void capDrawBanner() {
     if (!g_cap.banner.empty() && !g_cap.active && nowMs() > g_cap.bannerUntilMs) {
-        g_cap.banner.clear();  // verdict shown long enough
+        g_cap.banner.clear();  // verdict shown long enough (implWantsFrame clears the same way:
+                               // it is the other reader that must not latch on an expired banner)
         return;
     }
     if (g_cap.banner.empty()) return;
