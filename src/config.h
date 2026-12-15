@@ -66,6 +66,7 @@ public:
         autoSyncEliteConfig = GetPrivateProfileIntW(L"Upscaler", L"AutoSyncEliteConfig", 1, path.c_str()) != 0;
         preserveNativeUi = GetPrivateProfileIntW(L"Upscaler", L"PreserveNativeUi", 1, path.c_str()) != 0;
         preserveCockpitHud = GetPrivateProfileIntW(L"Upscaler", L"PreserveCockpitHud", 1, path.c_str()) != 0;
+        bloomDither = GetPrivateProfileIntW(L"Upscaler", L"BloomDither", 1, path.c_str()) != 0;
         hdrInput = GetPrivateProfileIntW(L"Upscaler", L"HdrInput", 0, path.c_str()) != 0;
 
         wchar_t sharpnessBuf[64]{};
@@ -422,6 +423,7 @@ public:
         appendBool("AutoSyncEliteConfig", autoSyncEliteConfig);
         appendBool("PreserveNativeUi", preserveNativeUi);
         appendBool("PreserveCockpitHud", preserveCockpitHud);
+        appendBool("BloomDither", bloomDither);
         appendBool("HdrInput", hdrInput);
         appendFloat("Sharpness", "%.2f", sharpness);
         appendFloat("FsrVelocityFactor", "%.2f", fsrVelocityFactor);
@@ -1047,6 +1049,7 @@ public:
     bool autoSyncEliteConfig = true;
     bool preserveNativeUi = true;
     bool preserveCockpitHud = true;
+    bool bloomDither = true;
     bool hdrInput = false;
 
     int frameGenBackend = 0; // 0=Off, 1=AMD FSR FG, 2=NVIDIA DLSS-G

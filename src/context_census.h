@@ -107,6 +107,8 @@ void ContextCensusSetPreserveNativeUi(bool preserve);
 bool ContextCensusGetPreserveNativeUi();
 void ContextCensusSetPreserveCockpitHud(bool preserve);
 bool ContextCensusGetPreserveCockpitHud();
+void ContextCensusSetBloomDither(bool enable);
+bool ContextCensusGetBloomDither();
 void ContextCensusSetSharpness(float sharpness);
 float ContextCensusGetSharpness();
 void ContextCensusRefreshMipLodBias();

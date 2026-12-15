@@ -4,6 +4,8 @@
 #include "camera_delta.h"
 #include "camera_trace.h"
 #include "dxbc_fanout.h"
+#include "flare_stab.h"
+#include "tonemap_dither.h"
 #include "elite_camera.h"
 #include "cobra_camera_inject.h"
 #include "log.h"
@@ -791,10 +793,18 @@ static std::atomic<float> s_cb0_deferred_vp_jitter_px{0.0f};
 static std::atomic<float> s_cb0_deferred_vp_jitter_py{0.0f};
 static std::atomic<unsigned long long> s_jitter_standdown_until{0};
 
+static edpe::CleanCb0Cache s_clean_cb0_cache;
+static std::mutex s_clean_cb0_mutex;
+static Microsoft::WRL::ComPtr<ID3D11Buffer> s_flare_clean_cb0;
+static UINT s_flare_clean_cb0_bytes = 0;
+static std::atomic<unsigned long long> s_flare_cb0_needed_until_frame{0};
+
 inline void clearCb0JitterBufferIfMatch(ID3D11Resource* res) {
     if (!res) return;
     ID3D11Resource* expected = res;
     s_jittered_cb0_buffer.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    std::lock_guard<std::mutex> lock(s_clean_cb0_mutex);
+    s_clean_cb0_cache.invalidate(reinterpret_cast<uintptr_t>(res));
 }
 
 inline bool isCb0DeferredVpBuffer(ID3D11Resource* res) {
@@ -888,6 +898,8 @@ inline void resetAllCb0JitterState() {
     s_jittered_cb0_buffer.store(nullptr, std::memory_order_relaxed);
     clearAllCb0DeferredVpBuffers();
     s_cb0_deferred_vp_jitter_frame.store(~0ull, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(s_clean_cb0_mutex);
+    s_clean_cb0_cache.reset();
 }
 static unsigned long long s_jitter_standdown_len = 60;
 static edpe::ProjectionJitter s_last_rendered_jitter{};
@@ -1780,19 +1792,70 @@ Microsoft::WRL::ComPtr<ID3D11PixelShader> s_flare_add_ps;
 Microsoft::WRL::ComPtr<ID3D11Texture2D> s_flare_curr_tex;
 Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_flare_curr_rtv;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_flare_curr_srv;
-Microsoft::WRL::ComPtr<ID3D11Texture2D> s_flare_hist_tex[2];
-Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_flare_hist_srv[2];
-Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> s_flare_hist_uav[2];
-UINT s_flare_color_width = 0;
-UINT s_flare_color_height = 0;
-int s_flare_color_idx = 0;
-bool s_flare_color_has_history = false;
-unsigned long long s_flare_color_last_frame = ~0ull;
-unsigned long long s_flare_color_captured_frame = ~0ull;
-float s_flare_color_last_cam_block[16]{};
-bool s_flare_color_has_last_cam = false;
-edpe::CameraProjection s_flare_color_prev_cam{};
-bool s_flare_color_has_prev_cam = false;
+Microsoft::WRL::ComPtr<ID3D11Texture2D> s_tonemap_fp16_tex;
+Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_tonemap_fp16_rtv;
+Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_tonemap_fp16_srv;
+UINT s_tonemap_fp16_w = 0;
+UINT s_tonemap_fp16_h = 0;
+Microsoft::WRL::ComPtr<ID3D11PixelShader> s_tonemap_dither_ps;
+Microsoft::WRL::ComPtr<ID3D11Buffer> s_tonemap_dither_cb;
+struct FlareColorHistorySlot {
+    std::uint64_t vs_hash = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> hist_tex[2];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> hist_srv[2];
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> hist_uav[2];
+    UINT width = 0;
+    UINT height = 0;
+    int idx = 0;
+    bool has_history = false;
+    unsigned long long last_frame = ~0ull;
+    unsigned long long captured_frame = ~0ull;
+    float last_cam_block[16]{};
+    bool has_last_cam = false;
+    edpe::CameraProjection prev_cam{};
+    bool has_prev_cam = false;
+
+    void reset() {
+        vs_hash = 0;
+        for (int i = 0; i < 2; ++i) {
+            hist_tex[i].Reset();
+            hist_srv[i].Reset();
+            hist_uav[i].Reset();
+        }
+        width = 0;
+        height = 0;
+        idx = 0;
+        has_history = false;
+        last_frame = ~0ull;
+        captured_frame = ~0ull;
+        std::memset(last_cam_block, 0, sizeof(last_cam_block));
+        has_last_cam = false;
+        prev_cam = {};
+        has_prev_cam = false;
+    }
+};
+FlareColorHistorySlot s_flare_color_slots[2]{};
+
+inline FlareColorHistorySlot& selectFlareColorSlot(std::uint64_t vsHash) {
+    for (auto& slot : s_flare_color_slots) {
+        if (slot.vs_hash == vsHash) return slot;
+    }
+    for (auto& slot : s_flare_color_slots) {
+        if (slot.vs_hash == 0) {
+            slot.vs_hash = vsHash;
+            return slot;
+        }
+    }
+    FlareColorHistorySlot& oldest =
+        (s_flare_color_slots[0].last_frame == ~0ull ||
+         (s_flare_color_slots[1].last_frame != ~0ull &&
+          s_flare_color_slots[0].last_frame <= s_flare_color_slots[1].last_frame))
+            ? s_flare_color_slots[0]
+            : s_flare_color_slots[1];
+    oldest.reset();
+    oldest.vs_hash = vsHash;
+    return oldest;
+}
 Microsoft::WRL::ComPtr<ID3D11ComputeShader> s_bloom_stab_cs;
 Microsoft::WRL::ComPtr<ID3D11Buffer> s_bloom_stab_cb;
 Microsoft::WRL::ComPtr<ID3D11Texture2D> s_bloom_stab_ring_tex;
@@ -2176,6 +2239,7 @@ static inline void recordPhaseAuditLocked(const float* jitteredProj16, const edp
 }
 std::atomic<bool> s_preserve_native_ui{true};
 std::atomic<bool> s_preserve_cockpit_hud{true};
+std::atomic<bool> s_bloom_dither{true};
 static inline bool isCockpitHudPreservationActive() {
     return s_preserve_native_ui.load(std::memory_order_relaxed) &&
            s_preserve_cockpit_hud.load(std::memory_order_relaxed);
@@ -2291,6 +2355,8 @@ struct CachedShaderHashEntry {
     bool proj_known = false;
     bool frosted_backdrop = false;
     bool frosted_known = false;
+    bool flare_depth_t0 = false;
+    bool flare_depth_t0_known = false;
 };
 static constexpr size_t kShaderHashCacheSets = 256;
 static constexpr size_t kShaderHashCacheWays = 2;
@@ -2347,6 +2413,8 @@ static inline std::uint64_t lookupOrFetchShaderHash(ID3D11DeviceChild* shader,
         set.ways[targetSlot].proj_cb = edpe::VsProjectionCb::Unknown;
         set.ways[targetSlot].frosted_known = false;
         set.ways[targetSlot].frosted_backdrop = false;
+        set.ways[targetSlot].flare_depth_t0_known = false;
+        set.ways[targetSlot].flare_depth_t0 = false;
     }
     set.ways[targetSlot].hash = ok ? hash : 0;
     set.ways[targetSlot].known = true;
@@ -2393,6 +2461,8 @@ static inline edpe::VsProjectionCb lookupOrFetchVsProjCb(ID3D11VertexShader* vs)
         set.ways[targetSlot].known = false;
         set.ways[targetSlot].frosted_known = false;
         set.ways[targetSlot].frosted_backdrop = false;
+        set.ways[targetSlot].flare_depth_t0_known = false;
+        set.ways[targetSlot].flare_depth_t0 = false;
     }
     set.ways[targetSlot].proj_cb = projCb;
     set.ways[targetSlot].proj_known = true;
@@ -2412,6 +2482,71 @@ static inline edpe::VsProjectionCb getFastBoundVsProjCb(ID3D11DeviceContext* con
     const edpe::VsProjectionCb projCb = lookupOrFetchVsProjCb(vs);
     if (vs) vs->Release();
     return projCb;
+}
+
+static inline bool lookupOrFetchVsReadsDepthT0(ID3D11VertexShader* vs) {
+    if (!vs) return false;
+    syncVsHashCacheEpoch();
+    const uintptr_t p = reinterpret_cast<uintptr_t>(vs);
+    const size_t setIdx = ((p >> 4) ^ (p >> 13)) & (kShaderHashCacheSets - 1);
+    CachedShaderHashSet& set = s_vs_hash_cache[setIdx];
+    for (size_t w = 0; w < kShaderHashCacheWays; ++w) {
+        if (set.ways[w].shader == vs && set.ways[w].flare_depth_t0_known) {
+            return set.ways[w].flare_depth_t0;
+        }
+    }
+    bool readsDepthT0 = false;
+    uint8_t flag = 0;
+    UINT sz = sizeof(flag);
+    if (SUCCEEDED(vs->GetPrivateData(kEdpeVsReadsDepthT0Guid, &sz, &flag)) && sz == sizeof(flag)) {
+        readsDepthT0 = (flag != 0);
+    } else {
+        UINT bcSize = 0;
+        if (SUCCEEDED(vs->GetPrivateData(kEdpeVertexBytecodeGuid, &bcSize, nullptr)) &&
+            bcSize >= 32u && bcSize <= 1024u * 1024u) {
+            std::vector<BYTE> bc(bcSize);
+            if (SUCCEEDED(vs->GetPrivateData(kEdpeVertexBytecodeGuid, &bcSize, bc.data()))) {
+                readsDepthT0 = edpe::isDepthOcclusionFlareVertexShader(bc.data(), bcSize);
+            }
+        }
+    }
+    size_t targetSlot = set.next_victim & 1u;
+    bool matchedExisting = false;
+    for (size_t w = 0; w < kShaderHashCacheWays; ++w) {
+        if (set.ways[w].shader == vs) {
+            targetSlot = w;
+            matchedExisting = true;
+            break;
+        }
+    }
+    if (!matchedExisting) {
+        set.next_victim = static_cast<uint8_t>(targetSlot ^ 1u);
+        set.ways[targetSlot].shader = vs;
+        set.ways[targetSlot].hash = 0;
+        set.ways[targetSlot].known = false;
+        set.ways[targetSlot].proj_known = false;
+        set.ways[targetSlot].proj_cb = edpe::VsProjectionCb::Unknown;
+        set.ways[targetSlot].frosted_known = false;
+        set.ways[targetSlot].frosted_backdrop = false;
+    }
+    set.ways[targetSlot].flare_depth_t0 = readsDepthT0;
+    set.ways[targetSlot].flare_depth_t0_known = true;
+    return readsDepthT0;
+}
+
+static inline bool getFastBoundVsReadsDepthT0(ID3D11DeviceContext* context) {
+    if (!context) return false;
+    if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        syncPrimaryShadowEpoch();
+        if (s_primary_shadow_state.vsValid) {
+            return lookupOrFetchVsReadsDepthT0(s_primary_shadow_state.vs);
+        }
+    }
+    ID3D11VertexShader* vs = nullptr;
+    context->VSGetShader(&vs, nullptr, nullptr);
+    const bool readsDepthT0 = lookupOrFetchVsReadsDepthT0(vs);
+    if (vs) vs->Release();
+    return readsDepthT0;
 }
 
 static inline bool lookupOrFetchPsFrostedBackdrop(ID3D11PixelShader* ps) {
@@ -2455,6 +2590,8 @@ static inline bool lookupOrFetchPsFrostedBackdrop(ID3D11PixelShader* ps) {
         set.ways[targetSlot].known = false;
         set.ways[targetSlot].proj_known = false;
         set.ways[targetSlot].proj_cb = edpe::VsProjectionCb::Unknown;
+        set.ways[targetSlot].flare_depth_t0_known = false;
+        set.ways[targetSlot].flare_depth_t0 = false;
     }
     set.ways[targetSlot].frosted_backdrop = frosted;
     set.ways[targetSlot].frosted_known = true;
@@ -3056,20 +3193,19 @@ static void resetHudMaskResources(ID3D11Device* newDevice = nullptr) {
     s_flare_curr_tex.Reset();
     s_flare_curr_rtv.Reset();
     s_flare_curr_srv.Reset();
-    for (int i = 0; i < 2; ++i) {
-        s_flare_hist_tex[i].Reset();
-        s_flare_hist_srv[i].Reset();
-        s_flare_hist_uav[i].Reset();
+    s_tonemap_fp16_tex.Reset();
+    s_tonemap_fp16_rtv.Reset();
+    s_tonemap_fp16_srv.Reset();
+    s_tonemap_fp16_w = 0;
+    s_tonemap_fp16_h = 0;
+    s_tonemap_dither_ps.Reset();
+    s_tonemap_dither_cb.Reset();
+    for (auto& slot : s_flare_color_slots) {
+        slot.reset();
     }
-    s_flare_color_width = 0;
-    s_flare_color_height = 0;
-    s_flare_color_idx = 0;
-    s_flare_color_has_history = false;
-    s_flare_color_last_frame = ~0ull;
-    s_flare_color_captured_frame = ~0ull;
-    s_flare_color_has_last_cam = false;
-    s_flare_color_prev_cam = {};
-    s_flare_color_has_prev_cam = false;
+    s_flare_clean_cb0.Reset();
+    s_flare_clean_cb0_bytes = 0;
+    s_flare_cb0_needed_until_frame.store(0, std::memory_order_relaxed);
     s_bloom_stab_cs.Reset();
     s_bloom_stab_cb.Reset();
     s_bloom_stab_ring_tex.Reset();
@@ -4767,99 +4903,6 @@ void mergeHudIntoSceneHdr(ID3D11DeviceContext* context) {
     s_hud_merged_into_main_hdr_frame = last_present_frame.load(std::memory_order_relaxed);
 }
 
-inline constexpr char kFlareStabilizeDepthCsHlsl[] = R"hlsl(
-Texture2D<float>   tCurrDepth : register(t0);
-Texture2D<float>   tPrevDepth : register(t1);
-RWTexture2D<float> uOutDepth  : register(u0);
-SamplerState       sLinear    : register(s0);
-
-cbuffer FlareDepthParams : register(b0) {
-    uint2  texSize;
-    float2 jitterPx;
-    uint   hasHistory;
-    float  historyWeight;
-    uint   useReproj;
-    float  camMoveDist;
-    float4 rel0;
-    float4 rel1;
-    float4 rel2;
-    float4 scales; // invNowX, invNowY, prevX, prevY
-};
-
-float loadDepth(Texture2D<float> tex, int2 p) {
-    p = clamp(p, int2(0, 0), int2(texSize) - 1);
-    return tex.Load(int3(p, 0));
-}
-
-[numthreads(16, 16, 1)]
-void cs_main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= texSize.x || id.y >= texSize.y) return;
-    int2 p = int2(id.xy);
-    float2 q = clamp(float2(p) + jitterPx, float2(0.0, 0.0), float2(texSize) - 1.0);
-    int2 i00 = int2(floor(q));
-    int2 i11 = min(i00 + 1, int2(texSize) - 1);
-    float2 f = frac(q);
-
-    float d00 = loadDepth(tCurrDepth, int2(i00.x, i00.y));
-    float d10 = loadDepth(tCurrDepth, int2(i11.x, i00.y));
-    float d01 = loadDepth(tCurrDepth, int2(i00.x, i11.y));
-    float d11 = loadDepth(tCurrDepth, int2(i11.x, i11.y));
-
-    float dMin4 = min(min(d00, d10), min(d01, d11));
-    float dMax4 = max(max(d00, d10), max(d01, d11));
-    int2 pNear = clamp(int2(round(q)), int2(0, 0), int2(texSize) - 1);
-    float dCurr = (dMax4 - dMin4 <= 0.15 * max(dMin4, 1e-4))
-        ? lerp(lerp(d00, d10, f.x), lerp(d01, d11, f.x), f.y)
-        : loadDepth(tCurrDepth, pNear);
-
-    if (hasHistory == 0 || historyWeight <= 0.001) {
-        uOutDepth[p] = dCurr;
-        return;
-    }
-
-    if (useReproj == 0) {
-        float dPrev = loadDepth(tPrevDepth, p);
-        if (abs(dPrev - dCurr) > 0.12 * max(dCurr, 0.1)) {
-            uOutDepth[p] = dCurr;
-            return;
-        }
-        uOutDepth[p] = lerp(dCurr, dPrev, historyWeight);
-        return;
-    }
-
-    if (camMoveDist >= 0.04 && dCurr > 0.0 && dCurr < 3.5) {
-        uOutDepth[p] = dCurr;
-        return;
-    }
-
-    float2 uv = (float2(p) + 0.5) / float2(texSize);
-    float2 ndc = float2(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y);
-    bool finiteZ = (dCurr > 0.0 && dCurr <= 20000.0);
-    float zScale = finiteZ ? dCurr : 1.0;
-    float4 v4 = float4(ndc.x * zScale * scales.x, ndc.y * zScale * scales.y, zScale, finiteZ ? 1.0 : 0.0);
-    float3 priorPos = float3(dot(rel0, v4), dot(rel1, v4), dot(rel2, v4));
-    if (priorPos.z <= 0.001) {
-        uOutDepth[p] = dCurr;
-        return;
-    }
-    float2 priorNdc = float2(priorPos.x * scales.z, priorPos.y * scales.w) / priorPos.z;
-    float2 priorUv = float2(0.5 * priorNdc.x + 0.5, 0.5 - 0.5 * priorNdc.y);
-    if (any(priorUv < 0.0) || any(priorUv > 1.0)) {
-        uOutDepth[p] = dCurr;
-        return;
-    }
-
-    float dPrev = tPrevDepth.SampleLevel(sLinear, priorUv, 0);
-    float expectedZ = finiteZ ? priorPos.z : dCurr;
-    if (abs(dPrev - expectedZ) > 0.12 * max(expectedZ, 0.1)) {
-        uOutDepth[p] = dCurr;
-        return;
-    }
-    float dPrevCurrSpace = finiteZ ? max(dPrev + (dCurr - expectedZ), 0.0) : dCurr;
-    uOutDepth[p] = lerp(dCurr, dPrevCurrSpace, historyWeight);
-}
-)hlsl";
-
 struct TemporalMotionMetrics {
     bool consecutive = false;
     bool hasReproj = false;
@@ -5119,8 +5162,8 @@ ID3D11ShaderResourceView* stabilizeFlareDepthForDraw(ID3D11DeviceContext* contex
     context->GetDevice(&device);
     if (!device) return nullptr;
     ensureHudSharedUtilityStates(device.Get());
-    if (!ensureComputeShaderAndCb(device.Get(), kFlareStabilizeDepthCsHlsl,
-            sizeof(kFlareStabilizeDepthCsHlsl) - 1, 96, L"flare depth",
+    if (!ensureComputeShaderAndCb(device.Get(), edpe::kFlareStabilizeDepthCsHlsl,
+            sizeof(edpe::kFlareStabilizeDepthCsHlsl) - 1, 96, L"flare depth",
             s_flare_depth_cs, s_flare_depth_cb) ||
         !ensurePingPongTexturePair(device.Get(), td.Width, td.Height, DXGI_FORMAT_R32_FLOAT,
             s_flare_depth_tex, s_flare_depth_srv, s_flare_depth_uav,
@@ -5177,118 +5220,9 @@ ID3D11ShaderResourceView* stabilizeFlareDepthForDraw(ID3D11DeviceContext* contex
     return s_flare_depth_srv[curIdx].Get();
 }
 
-constexpr char kFlareColorStabCsHlsl[] = R"hlsl(
-Texture2D<float4>   tCurrFlare : register(t0);
-Texture2D<float4>   tPrevFlare : register(t1);
-Texture2D<float>    tCurrDepth : register(t2);
-Texture2D<float>    tPrevDepth : register(t3);
-RWTexture2D<float4> uOutFlare  : register(u0);
-SamplerState        sLinear    : register(s0);
-
-cbuffer FlareColorStabParams : register(b0) {
-    uint2  texSize;
-    uint   hasHistory;
-    float  blendAlpha;
-    uint   useReproj;
-    float  camMoveDist;
-    float2 _pad;
-    float4 rel0;
-    float4 rel1;
-    float4 rel2;
-    float4 scales; // invNowX, invNowY, prevX, prevY
-};
-
-[numthreads(16, 16, 1)]
-void cs_main(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= texSize.x || tid.y >= texSize.y) return;
-    int2 p = int2(tid.xy);
-    int2 maxP = max(int2(texSize) - 1, int2(0, 0));
-    float3 curr = max(tCurrFlare.Load(int3(p, 0)).rgb, 0.0.xxx);
-    if (hasHistory == 0 || blendAlpha >= 0.999) {
-        uOutFlare[p] = float4(curr, 1.0);
-        return;
-    }
-
-    float3 cMin = curr;
-    float3 cMax = curr;
-    [unroll]
-    for (int dy = -1; dy <= 1; ++dy) {
-        [unroll]
-        for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) continue;
-            int2 np = clamp(p + int2(dx, dy), int2(0, 0), maxP);
-            float3 nc = max(tCurrFlare.Load(int3(np, 0)).rgb, 0.0.xxx);
-            cMin = min(cMin, nc);
-            cMax = max(cMax, nc);
-        }
-    }
-    float3 margin = 0.15 * (cMax - cMin);
-    float3 clampLo = max(cMin - margin, 0.0.xxx);
-    float3 clampHi = cMax + margin;
-
-    if (useReproj == 0) {
-        float3 prev = max(tPrevFlare.Load(int3(p, 0)).rgb, 0.0.xxx);
-        float  dCurr = tCurrDepth.Load(int3(p, 0));
-        float  dPrev = tPrevDepth.Load(int3(p, 0));
-        if (abs(dPrev - dCurr) > 0.12 * max(dCurr, 0.1)) {
-            uOutFlare[p] = float4(curr, 1.0);
-            return;
-        }
-        prev = clamp(prev, clampLo, clampHi);
-        uOutFlare[p] = float4(lerp(prev, curr, blendAlpha), 1.0);
-        return;
-    }
-
-    float dCurr = tCurrDepth.Load(int3(p, 0));
-    if (camMoveDist >= 0.04 && dCurr > 0.0 && dCurr < 3.5) {
-        uOutFlare[p] = float4(curr, 1.0);
-        return;
-    }
-
-    float2 uv = (float2(p) + 0.5) / float2(texSize);
-    float2 ndc = float2(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y);
-    bool finiteZ = (dCurr > 0.0 && dCurr <= 20000.0);
-    float zScale = finiteZ ? dCurr : 1.0;
-    float4 v4 = float4(ndc.x * zScale * scales.x, ndc.y * zScale * scales.y, zScale, finiteZ ? 1.0 : 0.0);
-    float3 priorPos = float3(dot(rel0, v4), dot(rel1, v4), dot(rel2, v4));
-    if (priorPos.z <= 0.001) {
-        uOutFlare[p] = float4(curr, 1.0);
-        return;
-    }
-    float2 priorNdc = float2(priorPos.x * scales.z, priorPos.y * scales.w) / priorPos.z;
-    float2 priorUv = float2(0.5 * priorNdc.x + 0.5, 0.5 - 0.5 * priorNdc.y);
-    if (any(priorUv < 0.0) || any(priorUv > 1.0)) {
-        uOutFlare[p] = float4(curr, 1.0);
-        return;
-    }
-
-    float dPrev = tPrevDepth.SampleLevel(sLinear, priorUv, 0);
-    float expectedZ = finiteZ ? priorPos.z : dCurr;
-    if (abs(dPrev - expectedZ) > 0.15 * max(expectedZ, 0.1)) {
-        uOutFlare[p] = float4(curr, 1.0);
-        return;
-    }
-
-    float3 prev = max(tPrevFlare.SampleLevel(sLinear, priorUv, 0).rgb, 0.0.xxx);
-    prev = clamp(prev, clampLo, clampHi);
-    uOutFlare[p] = float4(lerp(prev, curr, blendAlpha), 1.0);
-}
-)hlsl";
-
-constexpr char kFlareAddCompositePsHlsl[] = R"hlsl(
-Texture2D<float4> tFlare : register(t0);
-struct VSOut {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
-};
-float4 ps_main(VSOut pin) : SV_Target {
-    int2 p = int2(pin.pos.xy);
-    return float4(max(tFlare.Load(int3(p, 0)).rgb, 0.0.xxx), 0.0);
-}
-)hlsl";
-
 template <typename DrawFn>
 bool issueAndStabilizeAdditiveFlareDraw(ID3D11DeviceContext* context,
+                                        FlareColorHistorySlot& slot,
                                         unsigned long long current_frame,
                                         DrawFn&& issueDraw) {
     const auto set_targets = original.load(std::memory_order_acquire);
@@ -5339,7 +5273,8 @@ bool issueAndStabilizeAdditiveFlareDraw(ID3D11DeviceContext* context,
     }
     if (!s_flare_add_ps) {
         Microsoft::WRL::ComPtr<ID3DBlob> psBlob, errBlob;
-        if (FAILED(edpe::compileShaderCached(kFlareAddCompositePsHlsl, sizeof(kFlareAddCompositePsHlsl) - 1,
+        if (FAILED(edpe::compileShaderCached(edpe::kFlareAddCompositePsHlsl,
+                sizeof(edpe::kFlareAddCompositePsHlsl) - 1,
                 nullptr, nullptr, nullptr, "ps_main", "ps_5_0", 0, 0, &psBlob, &errBlob)) ||
             !psBlob ||
             FAILED(device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(),
@@ -5347,12 +5282,12 @@ bool issueAndStabilizeAdditiveFlareDraw(ID3D11DeviceContext* context,
             return false;
         }
     }
-    if (!ensureComputeShaderAndCb(device.Get(), kFlareColorStabCsHlsl,
-            sizeof(kFlareColorStabCsHlsl) - 1, 96, L"flare color",
+    if (!ensureComputeShaderAndCb(device.Get(), edpe::kFlareColorStabCsHlsl,
+            sizeof(edpe::kFlareColorStabCsHlsl) - 1, 96, L"flare color",
             s_flare_color_cs, s_flare_color_cb) ||
         !ensurePingPongTexturePair(device.Get(), sceneW, sceneH, DXGI_FORMAT_R16G16B16A16_FLOAT,
-            s_flare_hist_tex, s_flare_hist_srv, s_flare_hist_uav,
-            s_flare_color_width, s_flare_color_height, s_flare_color_idx, s_flare_color_has_history)) {
+            slot.hist_tex, slot.hist_srv, slot.hist_uav,
+            slot.width, slot.height, slot.idx, slot.has_history)) {
         return false;
     }
     if (!s_flare_curr_tex || s_flare_curr_rtv == nullptr) {
@@ -5395,9 +5330,9 @@ bool issueAndStabilizeAdditiveFlareDraw(ID3D11DeviceContext* context,
     set_targets(context, 0, nullptr, nullptr);
 
     const TemporalMotionMetrics tm = evaluateTemporalCameraMotion(
-        current_frame, s_flare_color_last_frame, s_flare_color_has_history,
-        s_flare_color_last_cam_block, s_flare_color_has_last_cam,
-        s_flare_color_prev_cam, s_flare_color_has_prev_cam);
+        current_frame, slot.last_frame, slot.has_history,
+        slot.last_cam_block, slot.has_last_cam,
+        slot.prev_cam, slot.has_prev_cam);
 
     const bool cut = (!tm.consecutive || tm.projDelta >= 0.01f || tm.camRotDeg >= 15.0f || tm.camMoveDist >= 10.0f);
     const bool moving = (tm.rotPx >= 0.08f || tm.camMoveDist >= 0.005f);
@@ -5405,11 +5340,11 @@ bool issueAndStabilizeAdditiveFlareDraw(ID3D11DeviceContext* context,
     ID3D11ShaderResourceView* prevDepthSrv = s_flare_depth_srv[s_flare_depth_idx ^ 1].Get();
     const bool useReproj = false;
     const bool useHistory = (!cut && !moving && currDepthSrv != nullptr && prevDepthSrv != nullptr);
-    const float blendAlpha = useHistory ? 0.25f : 1.0f;
+    const float blendAlpha = useHistory ? 0.20f : 1.0f;
 
-    const int prevIdx = s_flare_color_idx;
+    const int prevIdx = slot.idx;
     const int curIdx = prevIdx ^ 1;
-    s_flare_color_idx = curIdx;
+    slot.idx = curIdx;
 
     struct FlareColorStabParamsCpu {
         UINT texSize[2];
@@ -5436,13 +5371,13 @@ bool issueAndStabilizeAdditiveFlareDraw(ID3D11DeviceContext* context,
     }
     ID3D11ShaderResourceView* srvs[4] = {
         s_flare_curr_srv.Get(),
-        s_flare_hist_srv[prevIdx].Get(),
+        slot.hist_srv[prevIdx].Get(),
         currDepthSrv,
         prevDepthSrv
     };
     dispatchTemporalCs(context, s_flare_color_cs.Get(), s_flare_color_cb.Get(), &params,
                        srvs, 4, s_hud_hdr_merge_sampler.Get(),
-                       s_flare_hist_uav[curIdx].Get(), sceneW, sceneH);
+                       slot.hist_uav[curIdx].Get(), sceneW, sceneH);
 
     // Composite stabilized flares additively back into the game's scene_hdr RTV.
     Microsoft::WRL::ComPtr<ID3D11VertexShader> prevVs;
@@ -5473,7 +5408,7 @@ bool issueAndStabilizeAdditiveFlareDraw(ID3D11DeviceContext* context,
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->VSSetShader(s_hud_hdr_merge_vs.Get(), nullptr, 0);
     context->PSSetShader(s_flare_add_ps.Get(), nullptr, 0);
-    ID3D11ShaderResourceView* stableFlareSrv = s_flare_hist_srv[curIdx].Get();
+    ID3D11ShaderResourceView* stableFlareSrv = slot.hist_srv[curIdx].Get();
     context->PSSetShaderResources(0, 1, &stableFlareSrv);
     context->OMSetDepthStencilState(s_hud_mask_ds_state_no_depth.Get(), 0);
     const FLOAT oneFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -5492,9 +5427,9 @@ bool issueAndStabilizeAdditiveFlareDraw(ID3D11DeviceContext* context,
     context->VSSetShader(prevVs.Get(), nullptr, 0);
     context->PSSetShader(prevPs.Get(), nullptr, 0);
 
-    s_flare_color_has_history = true;
-    s_flare_color_last_frame = current_frame;
-    s_flare_color_captured_frame = current_frame;
+    slot.has_history = true;
+    slot.last_frame = current_frame;
+    slot.captured_frame = current_frame;
     return true;
 }
 
@@ -5722,6 +5657,210 @@ ID3D11ShaderResourceView* stabilizeBloomForTonemap(ID3D11DeviceContext* context,
     s_bloom_stab_valid_frame = current_frame;
     s_bloom_stab_last_raw = rawBloomSrv;
     return s_bloom_stab_srv.Get();
+}
+
+template <typename DrawFn>
+static bool issueDitheredTonemapDrawIfEnabled(ID3D11DeviceContext* context,
+                                             ID3D11RenderTargetView* curRtv,
+                                             UINT sceneW,
+                                             UINT sceneH,
+                                             unsigned long long current_frame,
+                                             DrawFn&& issueDraw) {
+    if (!s_bloom_dither.load(std::memory_order_relaxed) ||
+        !context || !curRtv || sceneW == 0 || sceneH == 0) {
+        return false;
+    }
+    const auto set_targets = original.load(std::memory_order_acquire);
+    const auto raw_draw = resolveOriginalDraw(context);
+    if (!set_targets || !raw_draw) {
+        return false;
+    }
+
+    D3D11_RENDER_TARGET_VIEW_DESC rtvViewDesc{};
+    curRtv->GetDesc(&rtvViewDesc);
+    const uint32_t rtvFmt = static_cast<uint32_t>(rtvViewDesc.Format);
+    if (!edpe::isEightBitUnormLdrFormat(rtvFmt)) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11BlendState> origBlend;
+    FLOAT origBlendFactor[4]{};
+    UINT origSampleMask = 0xFFFFFFFF;
+    context->OMGetBlendState(origBlend.GetAddressOf(), origBlendFactor, &origSampleMask);
+    if (origBlend) {
+        D3D11_BLEND_DESC bsDesc{};
+        origBlend->GetDesc(&bsDesc);
+        if (bsDesc.RenderTarget[0].BlendEnable) {
+            return false;
+        }
+    }
+
+    D3D11_VIEWPORT prevVps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    UINT prevVpCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    context->RSGetViewports(&prevVpCount, prevVps);
+    if (prevVpCount == 0 ||
+        prevVps[0].TopLeftX != 0.0f ||
+        prevVps[0].TopLeftY != 0.0f ||
+        prevVps[0].Width != static_cast<float>(sceneW) ||
+        prevVps[0].Height != static_cast<float>(sceneH)) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> prevRs;
+    context->RSGetState(prevRs.GetAddressOf());
+    if (prevRs) {
+        D3D11_RASTERIZER_DESC rsDesc{};
+        prevRs->GetDesc(&rsDesc);
+        if (rsDesc.ScissorEnable) {
+            D3D11_RECT rects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+            UINT rectCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            context->RSGetScissorRects(&rectCount, rects);
+            if (rectCount == 0 ||
+                rects[0].left > 0 || rects[0].top > 0 ||
+                rects[0].right < static_cast<LONG>(sceneW) ||
+                rects[0].bottom < static_cast<LONG>(sceneH)) {
+                return false;
+            }
+        }
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    if (!device) return false;
+    ensureHudSharedUtilityStates(device.Get());
+    if (!s_hud_hdr_merge_vs || !s_hud_mask_ds_state_no_depth) {
+        return false;
+    }
+    if (!s_tonemap_dither_ps) {
+        Microsoft::WRL::ComPtr<ID3DBlob> psBlob, errBlob;
+        const UINT compileFlags = edpe::d3dCompileOptFlags();
+        if (FAILED(edpe::compileShaderCached(
+                edpe::kTonemapDitherResolvePsHlsl,
+                sizeof(edpe::kTonemapDitherResolvePsHlsl) - 1,
+                nullptr, nullptr, nullptr, "ps_main", "ps_5_0",
+                compileFlags, 0, &psBlob, &errBlob)) ||
+            !psBlob ||
+            FAILED(device->CreatePixelShader(
+                psBlob->GetBufferPointer(), psBlob->GetBufferSize(),
+                nullptr, &s_tonemap_dither_ps))) {
+            return false;
+        }
+    }
+    if (!s_tonemap_dither_cb) {
+        D3D11_BUFFER_DESC cbd{};
+        cbd.ByteWidth = sizeof(edpe::TonemapDitherCb);
+        cbd.Usage = D3D11_USAGE_DYNAMIC;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(device->CreateBuffer(&cbd, nullptr, &s_tonemap_dither_cb))) {
+            return false;
+        }
+    }
+    if (!s_tonemap_fp16_tex || !s_tonemap_fp16_rtv || !s_tonemap_fp16_srv ||
+        s_tonemap_fp16_w != sceneW || s_tonemap_fp16_h != sceneH) {
+        s_tonemap_fp16_tex.Reset();
+        s_tonemap_fp16_rtv.Reset();
+        s_tonemap_fp16_srv.Reset();
+        s_tonemap_fp16_w = 0;
+        s_tonemap_fp16_h = 0;
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = sceneW;
+        td.Height = sceneH;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &s_tonemap_fp16_tex)) ||
+            FAILED(device->CreateRenderTargetView(s_tonemap_fp16_tex.Get(), nullptr, &s_tonemap_fp16_rtv)) ||
+            FAILED(device->CreateShaderResourceView(s_tonemap_fp16_tex.Get(), nullptr, &s_tonemap_fp16_srv))) {
+            s_tonemap_fp16_tex.Reset();
+            s_tonemap_fp16_rtv.Reset();
+            s_tonemap_fp16_srv.Reset();
+            return false;
+        }
+        s_tonemap_fp16_w = sceneW;
+        s_tonemap_fp16_h = sceneH;
+    }
+
+    ID3D11RenderTargetView* fp16Rtv = s_tonemap_fp16_rtv.Get();
+    set_targets(context, 1, &fp16Rtv, nullptr);
+    issueDraw();
+
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> prevVs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> prevPs;
+    Microsoft::WRL::ComPtr<ID3D11GeometryShader> prevGs;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> prevPsT0;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> prevPsB0;
+    Microsoft::WRL::ComPtr<ID3D11InputLayout> prevLayout;
+    D3D11_PRIMITIVE_TOPOLOGY prevTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> prevDs;
+    UINT prevStencilRef = 0;
+
+    context->VSGetShader(prevVs.GetAddressOf(), nullptr, nullptr);
+    context->PSGetShader(prevPs.GetAddressOf(), nullptr, nullptr);
+    context->GSGetShader(prevGs.GetAddressOf(), nullptr, nullptr);
+    context->PSGetShaderResources(0, 1, prevPsT0.GetAddressOf());
+    context->PSGetConstantBuffers(0, 1, prevPsB0.GetAddressOf());
+    context->IAGetInputLayout(prevLayout.GetAddressOf());
+    context->IAGetPrimitiveTopology(&prevTopo);
+    context->OMGetDepthStencilState(prevDs.GetAddressOf(), &prevStencilRef);
+
+    // Unbind FP16 scratch RTV and rebind the game's 8-bit target before binding FP16 SRV.
+    set_targets(context, 1, &curRtv, nullptr);
+
+    const bool isSrgb = edpe::isSrgbLdrFormat(rtvFmt);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(context->Map(s_tonemap_dither_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        edpe::TonemapDitherCb cb{};
+        cb.ditherScale = 1.0f / 255.0f;
+        cb.frameIndex = static_cast<uint32_t>(current_frame & 63ull);
+        cb.isSrgbRtv = isSrgb ? 1u : 0u;
+        cb.pad = 0.0f;
+        std::memcpy(mapped.pData, &cb, sizeof(cb));
+        context->Unmap(s_tonemap_dither_cb.Get(), 0);
+    }
+
+    const D3D11_VIEWPORT fullVp{0.0f, 0.0f, static_cast<float>(sceneW), static_cast<float>(sceneH), 0.0f, 1.0f};
+    context->RSSetState(nullptr);
+    context->RSSetViewports(1, &fullVp);
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(s_hud_hdr_merge_vs.Get(), nullptr, 0);
+    context->PSSetShader(s_tonemap_dither_ps.Get(), nullptr, 0);
+    context->GSSetShader(nullptr, nullptr, 0);
+    ID3D11ShaderResourceView* fp16Srv = s_tonemap_fp16_srv.Get();
+    ID3D11Buffer* cb0 = s_tonemap_dither_cb.Get();
+    context->PSSetShaderResources(0, 1, &fp16Srv);
+    context->PSSetConstantBuffers(0, 1, &cb0);
+    context->OMSetDepthStencilState(s_hud_mask_ds_state_no_depth.Get(), 0);
+    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    raw_draw(context, 3, 0);
+
+    ID3D11ShaderResourceView* restorePsT0 = prevPsT0.Get();
+    ID3D11Buffer* restorePsB0 = prevPsB0.Get();
+    context->PSSetShaderResources(0, 1, &restorePsT0);
+    context->PSSetConstantBuffers(0, 1, &restorePsB0);
+    context->OMSetDepthStencilState(prevDs.Get(), prevStencilRef);
+    context->OMSetBlendState(origBlend.Get(), origBlendFactor, origSampleMask);
+    context->RSSetState(prevRs.Get());
+    context->RSSetViewports(prevVpCount, prevVps);
+    context->IASetInputLayout(prevLayout.Get());
+    context->IASetPrimitiveTopology(prevTopo);
+    context->VSSetShader(prevVs.Get(), nullptr, 0);
+    context->PSSetShader(prevPs.Get(), nullptr, 0);
+    context->GSSetShader(prevGs.Get(), nullptr, 0);
+
+    static std::atomic<bool> s_logged_tonemap_dither{false};
+    if (!s_logged_tonemap_dither.exchange(true, std::memory_order_relaxed)) {
+        wchar_t msg[160];
+        swprintf_s(msg, L"EDPE: Pass 52 tonemap FP16->8-bit TPDF dither active (%ux%u fmt=%u srgb=%u)",
+                   sceneW, sceneH, rtvFmt, isSrgb ? 1u : 0u);
+        EdpeLog(msg);
+    }
+    return true;
 }
 
 bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT count,
@@ -6002,9 +6141,9 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
 
     bool isLdrTonemapDraw = false;
     bool isHalfSceneHdrDraw = false;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> curRtv;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> rtvTex;
     {
-        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> curRtv;
         Microsoft::WRL::ComPtr<ID3D11DepthStencilView> curDsv;
         context->OMGetRenderTargets(1, curRtv.GetAddressOf(), curDsv.GetAddressOf());
         if (!curRtv || curDsv != nullptr) {
@@ -6206,11 +6345,17 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
     const bool hasDivertedHud = (s_hud_draws_replayed_frame > 0);
     const bool hasDivertedVisor = (s_visor_diverted_frame == current_frame && s_visor_hdr_srv != nullptr);
     if (!hasDivertedHud && !hasDivertedVisor) {
-        if (stableBloomSrv) {
-            issueDraw();
+        const bool didDither = issueDitheredTonemapDrawIfEnabled(
+            context, curRtv.Get(), sceneW, sceneH, current_frame, issueDraw);
+        if (didDither || stableBloomSrv) {
+            if (!didDither) {
+                issueDraw();
+            }
             rearmHudDrawProbe(context);
-            ID3D11ShaderResourceView* origBloomSrv = psSrvs[bloomSlot];
-            context->PSSetShaderResources(static_cast<UINT>(bloomSlot), 1, &origBloomSrv);
+            if (stableBloomSrv) {
+                ID3D11ShaderResourceView* origBloomSrv = psSrvs[bloomSlot];
+                context->PSSetShaderResources(static_cast<UINT>(bloomSlot), 1, &origBloomSrv);
+            }
             for (int i = 0; i < 8; ++i) {
                 if (psSrvs[i]) psSrvs[i]->Release();
             }
@@ -6233,7 +6378,10 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
     s_holo_motion_mask_pass = false;
 
     // 1. Execute the game's Pass 52 Tonemap draw for the HUD-free 3D scene + HUD-inclusive Bloom halo
-    issueDraw();
+    if (!issueDitheredTonemapDrawIfEnabled(
+            context, curRtv.Get(), sceneW, sceneH, current_frame, issueDraw)) {
+        issueDraw();
+    }
     rearmHudDrawProbe(context);
 
     // 2. Tonemap Re-issue: save game shader resources, re-issue tonemap with HdrLayer on slot t1
@@ -7300,10 +7448,16 @@ static inline bool isHudDrawInterceptWindowActive() {
     if (g_is_evaluating_upscaler.load(std::memory_order_relaxed)) return false;
     if (motion_pair_active || draw_probe_active.load(std::memory_order_relaxed)) return true;
     if (!hud_draw_probe_active.load(std::memory_order_relaxed) || s_upscale_evaluated_this_frame) return false;
+    const auto cur = last_present_frame.load(std::memory_order_relaxed);
     if (!edpe::UpscalerManager::instance().isReconstructionActive() &&
         !s_jitter_debug_view.load(std::memory_order_relaxed) &&
-        !s_hud_debug_view.load(std::memory_order_relaxed)) return false;
-    const auto cur = last_present_frame.load(std::memory_order_relaxed);
+        !s_hud_debug_view.load(std::memory_order_relaxed)) {
+        if (!s_bloom_dither.load(std::memory_order_relaxed) ||
+            !s_ldr_tonemap_candidate_bound ||
+            s_verified_ldr_tonemap_frame == cur) {
+            return false;
+        }
+    }
     if (s_hdr_slot0_seen_frame != cur) return false;
     return true;
 }
@@ -7926,6 +8080,65 @@ static bool tryBlockBuiltinAntiAliasingDraw(ID3D11DeviceContext* context,
     return true;
 }
 
+static bool isSceneLinearDepthSrv(ID3D11ShaderResourceView* srv) {
+    if (!srv) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    srv->GetDesc(&sd);
+    if (sd.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) return false;
+    const UINT sceneW = s_observed_scene_width.load(std::memory_order_relaxed);
+    const UINT sceneH = s_observed_scene_height.load(std::memory_order_relaxed);
+    if (sceneW == 0 || sceneH == 0) return false;
+    Microsoft::WRL::ComPtr<ID3D11Resource> res;
+    srv->GetResource(&res);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+    if (!res || FAILED(res.As(&tex)) || !tex) return false;
+    D3D11_TEXTURE2D_DESC td{};
+    tex->GetDesc(&td);
+    const bool isR32 =
+        (sd.Format == DXGI_FORMAT_R32_FLOAT ||
+         td.Format == DXGI_FORMAT_R32_TYPELESS ||
+         td.Format == DXGI_FORMAT_R32_FLOAT);
+    return isR32 && td.Width == sceneW && td.Height == sceneH && td.SampleDesc.Count == 1;
+}
+
+static bool hasFlareArtSheetsBound(ID3D11DeviceContext* context) {
+    if (!context) return false;
+    ID3D11ShaderResourceView* srvs[2]{};
+    context->PSGetShaderResources(0, 2, srvs);
+    bool match = (srvs[0] != nullptr && srvs[1] != nullptr);
+    for (int i = 0; i < 2; ++i) {
+        if (match) {
+            Microsoft::WRL::ComPtr<ID3D11Resource> res;
+            srvs[i]->GetResource(&res);
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+            if (!res || FAILED(res.As(&tex)) || !tex) {
+                match = false;
+            } else {
+                D3D11_TEXTURE2D_DESC td{};
+                tex->GetDesc(&td);
+                if (!edpe::isFlareArtSheetDesc(td.Width, td.Height, static_cast<uint32_t>(td.Format))) {
+                    match = false;
+                }
+            }
+        }
+        if (srvs[i]) srvs[i]->Release();
+    }
+    return match;
+}
+
+static bool isAdditiveBlendBound(ID3D11DeviceContext* context) {
+    if (!context) return false;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> blend;
+    FLOAT factor[4]{};
+    UINT sampleMask = 0xFFFFFFFFu;
+    context->OMGetBlendState(blend.GetAddressOf(), factor, &sampleMask);
+    if (!blend) return false;
+    D3D11_BLEND_DESC desc{};
+    blend->GetDesc(&desc);
+    const auto& rt0 = desc.RenderTarget[0];
+    return rt0.BlendEnable && rt0.BlendOp == D3D11_BLEND_OP_ADD && rt0.DestBlend == D3D11_BLEND_ONE;
+}
+
 void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
     UINT vertex_count, UINT instance_count, UINT start_vertex, UINT start_instance) {
     const auto forward = resolveOriginalDrawInstanced(context);
@@ -7989,39 +8202,51 @@ void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
         if (motion_color_bound && s_visor_diverted_frame == motion_color_frame) {
             s_visor_hdr_dirtied_after_draw = true;
         }
-        // World light-flare / bloom sprite (EID 4273: VS EA9C5A11 / PS C514FE6E):
-        // Stabilize & unjitter VS depth buffer t0 so the 9-tap occlusion test never strobes
-        // against jittered geometry edges, while preserving jitter cancellation for any 192/208 CB0.
+        // World light-flare / glare / bloom sprite draws:
+        // Stabilize & unjitter VS depth buffer t0 and bind unjittered CB0/CB1 projection matrices
+        // so depth-occlusion tests never strobe against jittered geometry edges, then temporally
+        // damp additive flare color output across stationary frames.
         bool flareUnjittered = false;
         bool isFlareShader = false;
+        std::uint64_t fvs = 0;
+        std::uint64_t fps = 0;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> flareOrigVsT0;
         ID3D11ShaderResourceView* flareStableVsT0 = nullptr;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> flareOrigCb0;
+        bool flareCb0Sub = false;
         Microsoft::WRL::ComPtr<ID3D11Buffer> flareOrigCb1;
         bool flareCb1Sub = false;
         D3D11_VIEWPORT flareOrigVps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
         UINT flareVpCount = 0;
         bool flareVpModified = false;
-        if (motion_color_bound && (vertex_count == 6 || (vertex_count == 4 && instance_count > 1)) &&
+        if (motion_color_bound && edpe::isFlareDrawShape(vertex_count, instance_count) &&
             ContextCensusIsJitterActive()) {
-            const std::uint64_t fvs = drawVsHash ? drawVsHash : getFastBoundVsHash(context);
-            isFlareShader = (fvs == 0xEA9C5A11E64E94F0ull);
+            fvs = drawVsHash ? drawVsHash : getFastBoundVsHash(context);
+            isFlareShader = edpe::isKnownFlareVsHash(fvs);
+            if (!isFlareShader) {
+                fps = drawPsHash ? drawPsHash : getFastBoundPsHash(context);
+                isFlareShader = edpe::isKnownFlarePsHash(fps);
+            }
+            if (!isFlareShader && getFastBoundVsReadsDepthT0(context)) {
+                if (hasFlareArtSheetsBound(context)) {
+                    isFlareShader = true;
+                } else {
+                    context->VSGetShaderResources(0, 1, flareOrigVsT0.GetAddressOf());
+                    if (isSceneLinearDepthSrv(flareOrigVsT0.Get()) && isAdditiveBlendBound(context)) {
+                        isFlareShader = true;
+                    }
+                }
+            }
             if (isFlareShader) {
                 flareUnjittered = true;
-                context->VSGetShaderResources(0, 1, flareOrigVsT0.GetAddressOf());
+                s_flare_cb0_needed_until_frame.store(motion_color_frame + 120ull, std::memory_order_relaxed);
+                if (!flareOrigVsT0) {
+                    context->VSGetShaderResources(0, 1, flareOrigVsT0.GetAddressOf());
+                }
                 if (flareOrigVsT0) {
                     flareStableVsT0 = stabilizeFlareDepthForDraw(context, flareOrigVsT0.Get(), motion_color_frame);
                     if (flareStableVsT0) {
                         context->VSSetShaderResources(0, 1, &flareStableVsT0);
-                        static std::atomic<bool> s_logged_flare_depth_stab{false};
-                        if (!s_logged_flare_depth_stab.exchange(true, std::memory_order_relaxed)) {
-                            const std::uint64_t fps = drawPsHash ? drawPsHash : getFastBoundPsHash(context);
-                            wchar_t msg[192];
-                            swprintf_s(msg, L"EDPE: flare depth t0 stabilized VS=0x%016llX PS=0x%016llX inst=%u",
-                                static_cast<unsigned long long>(fvs),
-                                static_cast<unsigned long long>(fps),
-                                instance_count);
-                            EdpeLog(msg);
-                        }
                     }
                 }
                 const edpe::VsProjectionCb flareVsProj = getFastBoundVsProjCb(context);
@@ -8060,20 +8285,64 @@ void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
                         flareCb1Sub = true;
                     }
                 }
-                Microsoft::WRL::ComPtr<ID3D11Buffer> flareOrigCb0;
                 bool flareCb0Jit = false;
-                ID3D11Resource* jitCb0Res = s_jittered_cb0_buffer.load(std::memory_order_acquire);
-                if (jitCb0Res &&
-                    s_cb0_jittered_frame.load(std::memory_order_acquire) == motion_color_frame &&
-                    (flareUsesCb0Proj || (flareVsProj == edpe::VsProjectionCb::Unknown && !flareCb1Sub))) {
+                if (flareUsesCb0Proj || (flareVsProj == edpe::VsProjectionCb::Unknown && !flareCb1Sub)) {
                     context->VSGetConstantBuffers(0, 1, flareOrigCb0.GetAddressOf());
-                    if (flareOrigCb0 && flareOrigCb0.Get() == jitCb0Res) {
-                        D3D11_BUFFER_DESC d0{};
-                        flareOrigCb0->GetDesc(&d0);
-                        flareCb0Jit = (d0.ByteWidth == 192 || d0.ByteWidth == 208);
+                    edpe::CleanCb0Entry cleanCb0Copy{};
+                    bool hasCleanCb0Entry = false;
+                    if (flareOrigCb0) {
+                        std::lock_guard<std::mutex> cb0Lock(s_clean_cb0_mutex);
+                        if (const edpe::CleanCb0Entry* found = s_clean_cb0_cache.find(
+                                reinterpret_cast<uintptr_t>(flareOrigCb0.Get()), motion_color_frame)) {
+                            cleanCb0Copy = *found;
+                            hasCleanCb0Entry = true;
+                        }
+                    }
+                    if (hasCleanCb0Entry && cleanCb0Copy.hasFullBytes &&
+                        (cleanCb0Copy.byteWidth == 192u || cleanCb0Copy.byteWidth == 208u)) {
+                        if (!s_flare_clean_cb0 || s_flare_clean_cb0_bytes != cleanCb0Copy.byteWidth) {
+                            s_flare_clean_cb0.Reset();
+                            s_flare_clean_cb0_bytes = 0;
+                            Microsoft::WRL::ComPtr<ID3D11Device> dev;
+                            context->GetDevice(&dev);
+                            if (dev) {
+                                D3D11_BUFFER_DESC cbd{};
+                                cbd.ByteWidth = cleanCb0Copy.byteWidth;
+                                cbd.Usage = D3D11_USAGE_DYNAMIC;
+                                cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                                cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                                if (SUCCEEDED(dev->CreateBuffer(&cbd, nullptr, &s_flare_clean_cb0))) {
+                                    s_flare_clean_cb0_bytes = cleanCb0Copy.byteWidth;
+                                }
+                            }
+                        }
+                        if (s_flare_clean_cb0) {
+                            const auto map_fn = resolveOriginalMap(context);
+                            const auto unmap_fn = resolveOriginalUnmap(context);
+                            if (map_fn && unmap_fn) {
+                                D3D11_MAPPED_SUBRESOURCE mapped{};
+                                if (SUCCEEDED(map_fn(context, s_flare_clean_cb0.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                                    std::memcpy(mapped.pData, cleanCb0Copy.cleanBytes, cleanCb0Copy.byteWidth);
+                                    unmap_fn(context, s_flare_clean_cb0.Get(), 0);
+                                    ID3D11Buffer* cleanBuf0 = s_flare_clean_cb0.Get();
+                                    context->VSSetConstantBuffers(0, 1, &cleanBuf0);
+                                    flareCb0Sub = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!flareCb0Sub && flareOrigCb0) {
+                        ID3D11Resource* jitCb0Res = s_jittered_cb0_buffer.load(std::memory_order_acquire);
+                        if (hasCleanCb0Entry ||
+                            (jitCb0Res && flareOrigCb0.Get() == jitCb0Res &&
+                             s_cb0_jittered_frame.load(std::memory_order_acquire) == motion_color_frame)) {
+                            D3D11_BUFFER_DESC d0{};
+                            flareOrigCb0->GetDesc(&d0);
+                            flareCb0Jit = (d0.ByteWidth == 192 || d0.ByteWidth == 208);
+                        }
                     }
                 }
-                if (flareCb0Jit || (flareCb1Jit && !flareCb1Sub)) {
+                if ((flareCb0Jit && !flareCb0Sub) || (flareCb1Jit && !flareCb1Sub)) {
                     flareVpCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
                     context->RSGetViewports(&flareVpCount, flareOrigVps);
                     if (flareVpCount > 0) {
@@ -8087,21 +8356,50 @@ void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
                         flareVpModified = true;
                     }
                 }
+                if (!fps) {
+                    fps = drawPsHash ? drawPsHash : getFastBoundPsHash(context);
+                }
+                struct LoggedFlarePair { std::uint64_t vs; std::uint64_t ps; };
+                static LoggedFlarePair s_logged_flare_pairs[8]{};
+                static size_t s_logged_flare_pair_count = 0;
+                bool alreadyLogged = false;
+                for (size_t li = 0; li < s_logged_flare_pair_count; ++li) {
+                    if (s_logged_flare_pairs[li].vs == fvs && s_logged_flare_pairs[li].ps == fps) {
+                        alreadyLogged = true;
+                        break;
+                    }
+                }
+                if (!alreadyLogged && s_logged_flare_pair_count < 8u) {
+                    s_logged_flare_pairs[s_logged_flare_pair_count++] = {fvs, fps};
+                    wchar_t msg[224];
+                    swprintf_s(msg,
+                        L"EDPE: flare draw stabilized VS=0x%016llX PS=0x%016llX inst=%u depthT0=%d cb0Sub=%d cb1Sub=%d vpMod=%d",
+                        static_cast<unsigned long long>(fvs),
+                        static_cast<unsigned long long>(fps),
+                        instance_count,
+                        flareStableVsT0 ? 1 : 0,
+                        flareCb0Sub ? 1 : 0,
+                        flareCb1Sub ? 1 : 0,
+                        flareVpModified ? 1 : 0);
+                    EdpeLog(msg);
+                }
             }
         }
         bool flareColorHandled = false;
-        if (isFlareShader && flareStableVsT0 && vertex_count == 6 && instance_count > 1 &&
-            s_flare_color_captured_frame != motion_color_frame) {
-            flareColorHandled = issueAndStabilizeAdditiveFlareDraw(
-                context, motion_color_frame, [&]() {
-                    if (forward) {
-                        forward(context, vertex_count, instance_count, start_vertex, start_instance);
+        if (isFlareShader && flareStableVsT0 && edpe::isFlareDrawShape(vertex_count, instance_count)) {
+            FlareColorHistorySlot& colorSlot = selectFlareColorSlot(fvs);
+            if (colorSlot.captured_frame != motion_color_frame) {
+                flareColorHandled = issueAndStabilizeAdditiveFlareDraw(
+                    context, colorSlot, motion_color_frame, [&]() {
+                        if (forward) {
+                            forward(context, vertex_count, instance_count, start_vertex, start_instance);
+                        }
+                    });
+                if (flareColorHandled) {
+                    static std::atomic<bool> s_logged_flare_color{false};
+                    if (!s_logged_flare_color.exchange(true, std::memory_order_relaxed)) {
+                        EdpeLog(L"EDPE: flare color output temporally stabilized (additive flare path)");
                     }
-                });
-            if (flareColorHandled) {
-                static std::atomic<bool> s_logged_flare_color{false};
-                if (!s_logged_flare_color.exchange(true, std::memory_order_relaxed)) {
-                    EdpeLog(L"EDPE: flare color output temporally stabilized (EID 4273 additive path)");
                 }
             }
         }
@@ -8130,6 +8428,10 @@ void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
             }
             if (flareVpModified) {
                 context->RSSetViewports(flareVpCount, flareOrigVps);
+            }
+            if (flareCb0Sub) {
+                ID3D11Buffer* restoreCb0 = flareOrigCb0.Get();
+                context->VSSetConstantBuffers(0, 1, &restoreCb0);
             }
             if (flareCb1Sub) {
                 ID3D11Buffer* restoreCb1 = flareOrigCb1.Get();
@@ -9270,6 +9572,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 static bool s_dot208_deferred_vp = false;
                 alignas(16) static float s_dot208_in[16]{};
                 alignas(16) static float s_dot208_out[16]{};
+                alignas(16) static float s_dot208_clean[16]{};
                 auto applyMatrixJitterTracking = [&]() {
                     clearCb0DeferredVpIfMatch(resource);
                     s_jittered_cb0_buffer.store(resource, std::memory_order_release);
@@ -9279,6 +9582,19 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                     s_jitter_injected_frame = cur_frame;
                     s_cb0_jittered_frame.store(cur_frame, std::memory_order_release);
                     jittered_writes_count.fetch_add(1, std::memory_order_relaxed);
+                    if (cur_frame <= s_flare_cb0_needed_until_frame.load(std::memory_order_relaxed) &&
+                        (mapped_byte_width == 192u || mapped_byte_width == 208u)) {
+                        alignas(16) float fullClean[52]{};
+                        std::memcpy(fullClean, mutable_unmap_words, mapped_byte_width);
+                        std::memcpy(&fullClean[16], s_dot208_clean, sizeof(s_dot208_clean));
+                        std::lock_guard<std::mutex> cb0Lock(s_clean_cb0_mutex);
+                        s_clean_cb0_cache.record(
+                            reinterpret_cast<uintptr_t>(resource), cur_frame, mapped_byte_width, fullClean);
+                    } else {
+                        std::lock_guard<std::mutex> cb0Lock(s_clean_cb0_mutex);
+                        s_clean_cb0_cache.record(
+                            reinterpret_cast<uintptr_t>(resource), cur_frame, mapped_byte_width, nullptr);
+                    }
                 };
                 auto applyDeferredVpTracking = [&]() {
                     clearCb0JitterBufferIfMatch(resource);
@@ -9383,6 +9699,10 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                                 std::fabs(existing_ndc_offset.y - curDotJit.ndcY) <= 5e-5f) {
                                 dot_already_upstream = true;
                                 s_dot208_jit_ok = true;
+                                const edpe::ProjectionJitter stripDot{0.0f, 0.0f, -curDotJit.ndcX, -curDotJit.ndcY};
+                                if (!edpe::jitterEliteDotProjectionBlock(local_dot16, s_dot208_clean, stripDot)) {
+                                    std::memcpy(s_dot208_clean, local_dot16, sizeof(s_dot208_clean));
+                                }
                                 applyMatrixJitterTracking();
                             } else if (has_existing_dot_ndc) {
                                 float unjittered_block[16]{};
@@ -9394,6 +9714,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                             }
                             if (winJitActive && !dot_already_upstream) {
                                 float jittered_block[16]{};
+                                std::memcpy(s_dot208_clean, local_dot16, sizeof(s_dot208_clean));
                                 if (edpe::jitterEliteDotProjectionBlock(local_dot16, jittered_block, curDotJit)) {
                                     std::memcpy(local_dot16, jittered_block, sizeof(jittered_block));
                                     dot_modified = true;
@@ -10528,11 +10849,14 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                     }
                 }
                 const edpe::ProjectionJitter jitter = getOrUpdateSceneProjectionJitter();
+                const bool needCleanCb1 =
+                    s_preserve_native_ui.load(std::memory_order_relaxed) ||
+                    (cur_frame <= s_flare_cb0_needed_until_frame.load(std::memory_order_relaxed));
                 if (upstream_cb1_active && upstream_cb1_had_jitter) {
                     // Upstream route: do NOT double-jitter CB1. Strip known NDC phase into
                     // s_last_clean_cb1_data for native HUD preservation and update reference blocks
                     // so repairAuxiliarySceneConstantBuffer stays active for Deferred CB2.
-                    if (!is_subpass_camera && s_preserve_native_ui.load(std::memory_order_relaxed) &&
+                    if (!is_subpass_camera && needCleanCb1 &&
                         (s_clean_camera_frame != cur_frame ||
                          (in_main_scene && s_clean_camera_in_scene_frame != cur_frame))) {
                         std::memcpy(s_last_clean_cb1_data, mutable_words, mapped_byte_width);
@@ -10609,7 +10933,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                     const bool jitOk = forwardCached ||
                         edpe::jitterEliteProjectionBlock(local_proj1080, jittered_block, jitter);
                     if (jitOk) {
-                        if (!is_subpass_camera && s_preserve_native_ui.load(std::memory_order_relaxed) &&
+                        if (!is_subpass_camera && needCleanCb1 &&
                             (s_clean_camera_frame != cur_frame ||
                              (in_main_scene && s_clean_camera_in_scene_frame != cur_frame))) {
                             std::memcpy(s_last_clean_cb1_data, mutable_words, mapped_byte_width);
@@ -14183,6 +14507,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             {
                 edpe::ScopedRenderDocEvent rdocUiEvent(context, L"EDPE: UiComposite");
                 s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::UiComposite);
+            const bool bloomDither = s_bloom_dither.load(std::memory_order_relaxed);
+            const uint32_t ditherFrame = static_cast<uint32_t>(rendered & 63ull);
             auto deliverWorldToBackbuffer = [&]() {
                 if (!allowBackbufferWrite) return;
                 if (needsPresentBlit) {
@@ -14199,11 +14525,13 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                             /*callerRestoresState=*/true)) {
                         s_linear_blit_pass->blit(
                             context, s_recon_composite_srv.Get(), s_backbuffer_rtv.Get(),
-                            backbufferDesc.Width, backbufferDesc.Height, /*callerRestoresState=*/true);
+                            backbufferDesc.Width, backbufferDesc.Height, /*callerRestoresState=*/true,
+                            bloomDither, ditherFrame);
                     } else if (resolvedWorldSrv) {
                         s_linear_blit_pass->blit(
                             context, resolvedWorldSrv, s_backbuffer_rtv.Get(),
-                            backbufferDesc.Width, backbufferDesc.Height, /*callerRestoresState=*/true);
+                            backbufferDesc.Width, backbufferDesc.Height, /*callerRestoresState=*/true,
+                            bloomDither, ditherFrame);
                     }
                     return;
                 }
@@ -14239,7 +14567,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         if (s_linear_blit_pass && s_linear_blit_pass->device() == device.Get()) {
                             s_linear_blit_pass->blit(
                                 context, resolvedWorldSrv, s_backbuffer_rtv.Get(),
-                                backbufferDesc.Width, backbufferDesc.Height, /*callerRestoresState=*/true);
+                                backbufferDesc.Width, backbufferDesc.Height, /*callerRestoresState=*/true,
+                                bloomDither, ditherFrame);
                         } else {
                             context->CopyResource(backbuffer, resolvedWorldTex);
                         }
@@ -14275,10 +14604,13 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                             outH,
                             s_hud_debug_view.load(std::memory_order_relaxed),
                             /*callerRestoresState=*/true,
-                            deferredSharpen)) {
+                            deferredSharpen,
+                            bloomDither,
+                            ditherFrame)) {
                         compOk = s_linear_blit_pass->blit(
                             context, s_recon_composite_srv.Get(), s_backbuffer_rtv.Get(),
-                            backbufferDesc.Width, backbufferDesc.Height, /*callerRestoresState=*/true);
+                            backbufferDesc.Width, backbufferDesc.Height, /*callerRestoresState=*/true,
+                            bloomDither, ditherFrame);
                     }
                 } else if (allowBackbufferWrite && s_backbuffer_rtv) {
                     compOk = edpe::UiLayer::instance().compositeToRtv(
@@ -14289,7 +14621,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         backbufferDesc.Height,
                         s_hud_debug_view.load(std::memory_order_relaxed),
                         /*callerRestoresState=*/true,
-                        deferredSharpen);
+                        deferredSharpen,
+                        bloomDither,
+                        ditherFrame);
                 } else {
                     ID3D11UnorderedAccessView* targetUav =
                         (s_backbuffer_uav && allowBackbufferWrite) ? s_backbuffer_uav.Get() : s_comp_final_uav.Get();
@@ -14301,7 +14635,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                             backbufferDesc.Width,
                             backbufferDesc.Height,
                             s_hud_debug_view.load(std::memory_order_relaxed),
-                            deferredSharpen);
+                            deferredSharpen,
+                            bloomDither,
+                            ditherFrame);
                         if (compOk && targetUav == s_comp_final_uav.Get() && s_comp_final_tex && allowBackbufferWrite) {
                             context->CopyResource(backbuffer, s_comp_final_tex.Get());
                         }
@@ -15312,7 +15648,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                             auto ensureTonemapProbeArmed = [&]() {
                                 if (s_hdr_slot0_seen_frame != current_frame) {
                                     s_hdr_slot0_seen_frame = current_frame;
-                                    if (reconstruction_active) {
+                                    if (reconstruction_active || s_bloom_dither.load(std::memory_order_relaxed)) {
                                         if (!hud_draw_hook_mask) {
                                             beginHudDrawProbe();
                                         } else {
@@ -16577,6 +16913,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         s_jitter_mode.store(cfg.jitterMode, std::memory_order_relaxed);
         s_preserve_native_ui.store(cfg.preserveNativeUi, std::memory_order_relaxed);
         s_preserve_cockpit_hud.store(cfg.preserveCockpitHud, std::memory_order_relaxed);
+        s_bloom_dither.store(cfg.bloomDither, std::memory_order_relaxed);
         s_sharpness.store(cfg.sharpness, std::memory_order_relaxed);
         s_jitter_debug_view.store(false, std::memory_order_relaxed);
         s_jitter_debug_sensitivity.store(cfg.jitterDebugSensitivity, std::memory_order_relaxed);
@@ -18284,6 +18621,13 @@ void ContextCensusSetPreserveCockpitHud(bool preserve) {
 }
 bool ContextCensusGetPreserveCockpitHud() {
     return s_preserve_cockpit_hud.load(std::memory_order_relaxed);
+}
+void ContextCensusSetBloomDither(bool enable) {
+    s_bloom_dither.store(enable, std::memory_order_relaxed);
+    edpe::Config::instance().bloomDither = enable;
+}
+bool ContextCensusGetBloomDither() {
+    return s_bloom_dither.load(std::memory_order_relaxed);
 }
 
 void ContextCensusSetSharpness(float sharpness) {

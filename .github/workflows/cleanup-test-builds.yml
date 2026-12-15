@@ -7,10 +7,11 @@ on:
 permissions:
   contents: write
   issues: write
+  pull-requests: read
 
 jobs:
   cleanup:
-    name: Remove Closed Issue Test Archive
+    name: Remove Closed Issue Test Archive & Branches
     runs-on: ubuntu-latest
     steps:
       - name: Delete issue test archive from test-builds
@@ -33,3 +34,269 @@ jobs:
             gh issue comment "$ISSUE_NUM" --repo "$REPO" \
               --body "The isolated test build for #${ISSUE_NUM} has been removed from \`test-builds\`. The fix will be included in the next RC/release."
           fi
+
+      - name: Delete merged linked branches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUM: ${{ github.event.issue.number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'master' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.parse
+
+          PROTECTED_NAMES = {"master", "main"}
+          BRANCH_ISSUE_PATTERNS = (
+              re.compile(r"^#?(\d+)(?:[-_/]|$)"),
+              re.compile(r"^(?:issue|fix|bug|feat|hotfix)[-_ /]#?(\d+)(?:[-_/]|$)", re.IGNORECASE),
+          )
+
+          ISSUE_LINKED_BRANCHES_QUERY = """
+          query($owner: String!, $name: String!, $number: Int!) {
+            repository(owner: $owner, name: $name) {
+              issue(number: $number) {
+                linkedBranches(first: 20) {
+                  nodes {
+                    ref {
+                      name
+                    }
+                  }
+                }
+              }
+            }
+          }
+          """
+
+          OPEN_ISSUES_LINKED_BRANCHES_QUERY = """
+          query($owner: String!, $name: String!, $cursor: String) {
+            repository(owner: $owner, name: $name) {
+              issues(first: 100, states: OPEN, after: $cursor) {
+                pageInfo {
+                  hasNextPage
+                  endCursor
+                }
+                nodes {
+                  number
+                  linkedBranches(first: 20) {
+                    nodes {
+                      ref {
+                        name
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          """
+
+
+          def gh_api(endpoint: str, *, method: str = "GET", paginate: bool = False) -> subprocess.CompletedProcess[str]:
+              cmd = ["gh", "api"]
+              if method != "GET":
+                  cmd.extend(["-X", method])
+              if paginate:
+                  cmd.extend(["--paginate", "--slurp"])
+              cmd.append(endpoint)
+              return subprocess.run(cmd, capture_output=True, text=True)
+
+
+          def gh_graphql(query: str, variables: dict[str, object]) -> dict:
+              cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+              for key, val in variables.items():
+                  if val is None:
+                      continue
+                  if isinstance(val, int):
+                      cmd.extend(["-F", f"{key}={val}"])
+                  else:
+                      cmd.extend(["-f", f"{key}={val}"])
+              proc = subprocess.run(cmd, capture_output=True, text=True)
+              if proc.returncode != 0:
+                  raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
+              data = json.loads(proc.stdout)
+              if data.get("errors"):
+                  raise RuntimeError(json.dumps(data["errors"]))
+              return data.get("data", {})
+
+
+          def matches_issue_number(branch_name: str, issue_num: int) -> bool:
+              for pattern in BRANCH_ISSUE_PATTERNS:
+                  match = pattern.match(branch_name)
+                  if match and int(match.group(1)) == issue_num:
+                      return True
+              return False
+
+
+          def get_open_issue_branch_links(owner: str, name: str, closed_issue: int) -> dict[str, list[int]]:
+              links: dict[str, list[int]] = {}
+              cursor = None
+              while True:
+                  data = gh_graphql(
+                      OPEN_ISSUES_LINKED_BRANCHES_QUERY,
+                      {"owner": owner, "name": name, "cursor": cursor},
+                  )
+                  issues_conn = (data.get("repository") or {}).get("issues") or {}
+                  for node in issues_conn.get("nodes") or []:
+                      num = node.get("number")
+                      if not num or num == closed_issue:
+                          continue
+                      for lb in (node.get("linkedBranches") or {}).get("nodes") or []:
+                          ref = (lb or {}).get("ref") or {}
+                          bname = ref.get("name")
+                          if bname:
+                              links.setdefault(bname, []).append(num)
+                  page_info = issues_conn.get("pageInfo") or {}
+                  if not page_info.get("hasNextPage"):
+                      break
+                  cursor = page_info.get("endCursor")
+              return links
+
+
+          def main() -> int:
+              repo = os.environ["REPO"]
+              owner, name = repo.split("/", 1)
+              issue_num = int(os.environ["ISSUE_NUM"])
+              default_branch = os.environ.get("DEFAULT_BRANCH", "master").strip() or "master"
+
+              branches_proc = gh_api(f"repos/{repo}/branches?per_page=100", paginate=True)
+              if branches_proc.returncode != 0:
+                  print(f"::error::Failed to list branches: {branches_proc.stderr.strip()}", file=sys.stderr)
+                  return 1
+
+              pages = json.loads(branches_proc.stdout) if branches_proc.stdout.strip() else []
+              all_branches: dict[str, dict] = {
+                  b["name"]: b for page in pages for b in page if isinstance(b, dict) and b.get("name")
+              }
+
+              candidates: set[str] = set()
+              try:
+                  issue_data = gh_graphql(
+                      ISSUE_LINKED_BRANCHES_QUERY,
+                      {"owner": owner, "name": name, "number": issue_num},
+                  )
+                  issue_node = (issue_data.get("repository") or {}).get("issue") or {}
+                  for lb in (issue_node.get("linkedBranches") or {}).get("nodes") or []:
+                      ref = (lb or {}).get("ref") or {}
+                      bname = ref.get("name")
+                      if bname:
+                          candidates.add(bname)
+              except Exception as exc:
+                  print(f"::warning::Could not query linkedBranches for #{issue_num}: {exc}")
+
+              for bname in all_branches:
+                  if matches_issue_number(bname, issue_num):
+                      candidates.add(bname)
+
+              if not candidates:
+                  print(f"No linked branches found for issue #{issue_num}.")
+                  return 0
+
+              try:
+                  open_issue_links = get_open_issue_branch_links(owner, name, issue_num)
+              except Exception as exc:
+                  print(f"::error::Could not verify open issue branch links: {exc}", file=sys.stderr)
+                  return 1
+
+              deleted: list[str] = []
+              skipped: list[str] = []
+              failed: list[str] = []
+
+              for branch in sorted(candidates):
+                  if branch == default_branch or branch in PROTECTED_NAMES or branch.startswith("release/"):
+                      reason = "protected/default branch name"
+                      print(f"Skipping '{branch}': {reason}")
+                      skipped.append(f"`{branch}` ({reason})")
+                      continue
+
+                  branch_meta = all_branches.get(branch)
+                  if branch_meta is None:
+                      reason = "branch no longer exists"
+                      print(f"Skipping '{branch}': {reason}")
+                      skipped.append(f"`{branch}` ({reason})")
+                      continue
+
+                  if branch_meta.get("protected"):
+                      reason = "branch protection enabled"
+                      print(f"Skipping '{branch}': {reason}")
+                      skipped.append(f"`{branch}` ({reason})")
+                      continue
+
+                  other_open = open_issue_links.get(branch)
+                  if other_open:
+                      refs = ", ".join(f"#{n}" for n in other_open)
+                      reason = f"still linked to open issue(s) {refs}"
+                      print(f"Skipping '{branch}': {reason}")
+                      skipped.append(f"`{branch}` ({reason})")
+                      continue
+
+                  pr_head = urllib.parse.quote(f"{owner}:{branch}", safe="")
+                  pr_proc = gh_api(f"repos/{repo}/pulls?state=open&head={pr_head}")
+                  if pr_proc.returncode != 0:
+                      print(f"::error::Failed to check open PRs for '{branch}': {pr_proc.stderr.strip()}", file=sys.stderr)
+                      failed.append(branch)
+                      continue
+                  open_prs = json.loads(pr_proc.stdout) if pr_proc.stdout.strip() else []
+                  if open_prs:
+                      reason = f"has {len(open_prs)} open PR(s)"
+                      print(f"Skipping '{branch}': {reason}")
+                      skipped.append(f"`{branch}` ({reason})")
+                      continue
+
+                  base_enc = urllib.parse.quote(default_branch, safe="")
+                  head_enc = urllib.parse.quote(branch, safe="")
+                  cmp_proc = gh_api(f"repos/{repo}/compare/{base_enc}...{head_enc}")
+                  if cmp_proc.returncode != 0:
+                      reason = f"unable to compare against '{default_branch}'"
+                      print(f"Skipping '{branch}': {reason} ({cmp_proc.stderr.strip()})")
+                      skipped.append(f"`{branch}` ({reason})")
+                      continue
+
+                  cmp_data = json.loads(cmp_proc.stdout)
+                  ahead_by = cmp_data.get("ahead_by")
+                  status = cmp_data.get("status")
+                  if ahead_by != 0 or status not in {"identical", "behind"}:
+                      reason = f"{ahead_by} unmerged commit(s) ahead of `{default_branch}` (status: {status})"
+                      print(f"Skipping '{branch}': {reason}")
+                      skipped.append(f"`{branch}` ({reason})")
+                      continue
+
+                  ref_enc = urllib.parse.quote(branch, safe="/")
+                  print(f"Deleting merged linked branch: {branch}")
+                  del_proc = gh_api(f"repos/{repo}/git/refs/heads/{ref_enc}", method="DELETE")
+                  if del_proc.returncode == 0:
+                      deleted.append(f"`{branch}`")
+                  else:
+                      print(f"::error::Failed to delete branch '{branch}': {del_proc.stderr.strip()}", file=sys.stderr)
+                      failed.append(branch)
+
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  lines = [
+                      f"### Linked Branch Cleanup (Issue #{issue_num})",
+                      f"- **Deleted:** {len(deleted)} | **Skipped:** {len(skipped)} | **Failed:** {len(failed)}",
+                  ]
+                  if deleted:
+                      lines.append("")
+                      lines.append("**Deleted branches:**")
+                      lines.extend(f"- {item}" for item in deleted)
+                  if skipped:
+                      lines.append("")
+                      lines.append("**Skipped branches:**")
+                      lines.extend(f"- {item}" for item in skipped)
+                  if failed:
+                      lines.append("")
+                      lines.append("**Failed deletions:**")
+                      lines.extend(f"- `{item}`" for item in failed)
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write("\n".join(lines) + "\n")
+
+              return 1 if failed else 0
+
+
+          sys.exit(main())
+          PY

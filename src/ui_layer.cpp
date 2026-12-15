@@ -3,6 +3,7 @@
 #include "dxbc_fanout.h"
 #include "renderdoc_support.h"
 #include "shader_probe.h"
+#include "tonemap_dither.h"
 
 #include <algorithm>
 #include <cmath>
@@ -38,7 +39,44 @@ cbuffer CompositeParams : register(b0) {
     float  bgAttenGamma;
     float  sharpenStrength;
     uint   skipBlackFloor;
+    float  ditherScale;
+    uint   ditherFrame;
+    uint   ditherIsSrgb;
+    float  _ditherPad;
 };
+
+float3 ditherLinearToSrgb(float3 c) {
+    float3 x = saturate(c);
+    float3 lo = x * 12.92;
+    float3 hi = 1.055 * pow(max(x, 1e-12), 1.0 / 2.4) - 0.055;
+    return (x <= 0.0031308) ? lo : hi;
+}
+
+float3 ditherSrgbToLinear(float3 c) {
+    float3 x = saturate(c);
+    float3 lo = x / 12.92;
+    float3 hi = pow(max((x + 0.055) / 1.055, 0.0), 2.4);
+    return (x <= 0.04045) ? lo : hi;
+}
+
+float3 applyOutputDither(float3 rgb, float2 pos) {
+    float3 saturated = saturate(rgb);
+    if (ditherScale <= 0.0) {
+        return saturated;
+    }
+    float2 dp = pos + 5.588238 * float(ditherFrame & 63u);
+    float u = frac(52.9829189 * frac(dot(dp, float2(0.06711056, 0.00583715))));
+    float tpdf = (u < 0.5)
+        ? (sqrt(max(2.0 * u, 0.0)) - 1.0)
+        : (1.0 - sqrt(max(2.0 * (1.0 - u), 0.0)));
+    if (ditherIsSrgb != 0u) {
+        float3 encoded = ditherLinearToSrgb(saturated);
+        float3 mask = step(1e-6, encoded);
+        return ditherSrgbToLinear(saturate(encoded + tpdf * ditherScale * mask));
+    }
+    float3 mask = step(1e-6, saturated);
+    return saturate(saturated + tpdf * ditherScale * mask);
+}
 
 bool checkBlackFloorCorner(int2 coord, inout float3 blackFloor) {
     int3 cp = int3(coord, 0);
@@ -154,7 +192,7 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
         if (hasVisorDelta != 0) {
             worldOnly.rgb = saturate(worldOnly.rgb + visorDelta);
         }
-        uOut[id.xy] = worldOnly;
+        uOut[id.xy] = float4(applyOutputDither(worldOnly.rgb, float2(id.xy) + 0.5), worldOnly.a);
         return;
     }
 
@@ -229,7 +267,7 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     }
     float3 finalSrgb = pow(max(sumLin, 0.0), 1.0 / 2.2);
     float3 finalRgb = finalSrgb + visorDelta * atten;
-    uOut[id.xy] = float4(saturate(finalRgb), world.a);
+    uOut[id.xy] = float4(applyOutputDither(finalRgb, float2(id.xy) + 0.5), world.a);
 }
 )hlsl";
 
@@ -254,7 +292,44 @@ cbuffer CompositeParams : register(b0) {
     float  bgAttenGamma;
     float  sharpenStrength;
     uint   skipBlackFloor;
+    float  ditherScale;
+    uint   ditherFrame;
+    uint   ditherIsSrgb;
+    float  _ditherPad;
 };
+
+float3 ditherLinearToSrgb(float3 c) {
+    float3 x = saturate(c);
+    float3 lo = x * 12.92;
+    float3 hi = 1.055 * pow(max(x, 1e-12), 1.0 / 2.4) - 0.055;
+    return (x <= 0.0031308) ? lo : hi;
+}
+
+float3 ditherSrgbToLinear(float3 c) {
+    float3 x = saturate(c);
+    float3 lo = x / 12.92;
+    float3 hi = pow(max((x + 0.055) / 1.055, 0.0), 2.4);
+    return (x <= 0.04045) ? lo : hi;
+}
+
+float3 applyOutputDither(float3 rgb, float2 pos) {
+    float3 saturated = saturate(rgb);
+    if (ditherScale <= 0.0) {
+        return saturated;
+    }
+    float2 dp = pos + 5.588238 * float(ditherFrame & 63u);
+    float u = frac(52.9829189 * frac(dot(dp, float2(0.06711056, 0.00583715))));
+    float tpdf = (u < 0.5)
+        ? (sqrt(max(2.0 * u, 0.0)) - 1.0)
+        : (1.0 - sqrt(max(2.0 * (1.0 - u), 0.0)));
+    if (ditherIsSrgb != 0u) {
+        float3 encoded = ditherLinearToSrgb(saturated);
+        float3 mask = step(1e-6, encoded);
+        return ditherSrgbToLinear(saturate(encoded + tpdf * ditherScale * mask));
+    }
+    float3 mask = step(1e-6, saturated);
+    return saturate(saturated + tpdf * ditherScale * mask);
+}
 
 bool checkBlackFloorCorner(int2 coord, inout float3 blackFloor) {
     int3 cp = int3(coord, 0);
@@ -338,7 +413,7 @@ float4 ps_main(VSOut pin) : SV_Target {
         if (hasVisorDelta != 0) {
             worldOnly.rgb = saturate(worldOnly.rgb + visorDelta);
         }
-        return worldOnly;
+        return float4(applyOutputDither(worldOnly.rgb, pin.pos.xy), worldOnly.a);
     }
 
     float4 ui = tUi.Load(p);
@@ -410,7 +485,7 @@ float4 ps_main(VSOut pin) : SV_Target {
     }
     float3 finalSrgb = pow(max(sumLin, 0.0), 1.0 / 2.2);
     float3 finalRgb = finalSrgb + visorDelta * atten;
-    return float4(saturate(finalRgb), world.a);
+    return float4(applyOutputDither(finalRgb, pin.pos.xy), world.a);
 }
 )hlsl";
 
@@ -583,7 +658,7 @@ bool UiLayer::initialize(ID3D11Device* device) {
         }
     }
     D3D11_BUFFER_DESC cbd{};
-    cbd.ByteWidth = sizeof(uint32_t) * 12;
+    cbd.ByteWidth = sizeof(uint32_t) * 16;
     cbd.Usage = D3D11_USAGE_DYNAMIC;
     cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -1336,17 +1411,22 @@ bool matchesDevice(ID3D11DeviceChild* child, ID3D11Device* expectedDevice) {
 
 } // namespace
 
-void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength) {
+void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength, float ditherScale, uint32_t ditherFrame, bool ditherIsSrgb) {
     const bool hasVisorDelta = (visorLdrSrv_ != nullptr && cleanLdrSrv_ != nullptr);
     const TonemapTuning t = tonemapTuning_;
     const float clampedSharpen = std::clamp(sharpenStrength, 0.0f, 1.0f);
+    const uint32_t effDitherFrame = (ditherScale > 0.0f) ? (ditherFrame & 63u) : 0u;
+    const bool effDitherSrgb = (ditherScale > 0.0f) && ditherIsSrgb;
     if (cbValid_ && cbWidth_ == outputWidth && cbHeight_ == outputHeight &&
         cbHasMult_ == hasMultiplyDraws_ && cbDebugView_ == debugView &&
         cbHasVisorDelta_ == hasVisorDelta && cbHasHdrDraws_ == hasHdrDraws_ &&
         cbUiBrightness_ == t.uiBrightness && cbUiGamma_ == t.uiGamma &&
         cbBgBrightness_ == t.bgBrightness && cbBgGamma_ == t.bgGamma &&
         cbBgAttenGamma_ == t.bgAttenGamma &&
-        cbSharpenStrength_ == clampedSharpen) {
+        cbSharpenStrength_ == clampedSharpen &&
+        cbDitherScale_ == ditherScale &&
+        cbDitherFrame_ == effDitherFrame &&
+        cbDitherIsSrgb_ == effDitherSrgb) {
         return;
     }
     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -1365,6 +1445,10 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
         fdata[9] = t.bgAttenGamma;
         fdata[10] = clampedSharpen;
         data[11] = hasHdrDraws_ ? 0u : 1u;
+        fdata[12] = ditherScale;
+        data[13] = effDitherFrame;
+        data[14] = effDitherSrgb ? 1u : 0u;
+        fdata[15] = 0.0f;
         context->Unmap(constantBuffer_.Get(), 0);
         cbWidth_ = outputWidth;
         cbHeight_ = outputHeight;
@@ -1378,6 +1462,9 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
         cbBgGamma_ = t.bgGamma;
         cbBgAttenGamma_ = t.bgAttenGamma;
         cbSharpenStrength_ = clampedSharpen;
+        cbDitherScale_ = ditherScale;
+        cbDitherFrame_ = effDitherFrame;
+        cbDitherIsSrgb_ = effDitherSrgb;
         cbValid_ = true;
     }
 }
@@ -1387,7 +1474,9 @@ bool UiLayer::composite(ID3D11DeviceContext* context,
                         ID3D11UnorderedAccessView* backbufferUav,
                         UINT outputWidth, UINT outputHeight,
                         bool debugView,
-                        float sharpenStrength) {
+                        float sharpenStrength,
+                        bool dither8Bit,
+                        uint32_t ditherFrame) {
     if (!context || !worldReconstruction || !backbufferUav || !compositeCs_ ||
         !hdrLayerSrv_ || !device_) return false;
     if (!matchesDevice(context, device_.Get()) ||
@@ -1396,6 +1485,15 @@ bool UiLayer::composite(ID3D11DeviceContext* context,
         return false;
     }
     EvaluatingUpscalerGuard guard;
+
+    float ditherScale = 0.0f;
+    if (dither8Bit && !debugView) {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+        backbufferUav->GetDesc(&uavDesc);
+        if (isEightBitUnormLdrFormat(static_cast<uint32_t>(uavDesc.Format))) {
+            ditherScale = 1.0f / 255.0f;
+        }
+    }
 
     // Усуваємо D3D11 RTV/UAV hazard: якщо цільова текстура прив'язана як OM RTV,
     // тимчасово відв'язуємо RTV перед прив'язкою CS UAV.
@@ -1408,7 +1506,7 @@ bool UiLayer::composite(ID3D11DeviceContext* context,
     }
 
     // Оновлюємо константи композитингу
-    updateCompositeConstants(context, outputWidth, outputHeight, debugView, sharpenStrength);
+    updateCompositeConstants(context, outputWidth, outputHeight, debugView, sharpenStrength, ditherScale, ditherFrame, false);
 
     // Біндимо ресурси (t0 = world, t1 = ldrUi, t2 = mult, t3 = hdrUi, t4 = visorLdr, t5 = cleanLdr)
     ID3D11ShaderResourceView* srvs[6] = {
@@ -1451,7 +1549,9 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
                              UINT outputWidth, UINT outputHeight,
                              bool debugView,
                              bool callerRestoresState,
-                             float sharpenStrength) {
+                             float sharpenStrength,
+                             bool dither8Bit,
+                             uint32_t ditherFrame) {
     if (!context || !worldReconstruction || !targetRtv ||
         !coverageVs_ || !compositePs_ || !hdrLayerSrv_ || !device_) {
         return false;
@@ -1463,7 +1563,29 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
     }
     EvaluatingUpscalerGuard guard;
 
-    updateCompositeConstants(context, outputWidth, outputHeight, debugView, sharpenStrength);
+    float ditherScale = 0.0f;
+    bool ditherIsSrgb = false;
+    if (dither8Bit && !debugView) {
+        D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+        targetRtv->GetDesc(&rtvDesc);
+        uint32_t fmt = static_cast<uint32_t>(rtvDesc.Format);
+        if (fmt == 0u) {
+            Microsoft::WRL::ComPtr<ID3D11Resource> res;
+            targetRtv->GetResource(&res);
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+            if (res && SUCCEEDED(res.As(&tex)) && tex) {
+                D3D11_TEXTURE2D_DESC td{};
+                tex->GetDesc(&td);
+                fmt = static_cast<uint32_t>(td.Format);
+            }
+        }
+        if (isEightBitUnormLdrFormat(fmt)) {
+            ditherScale = 1.0f / 255.0f;
+            ditherIsSrgb = isSrgbLdrFormat(fmt);
+        }
+    }
+
+    updateCompositeConstants(context, outputWidth, outputHeight, debugView, sharpenStrength, ditherScale, ditherFrame, ditherIsSrgb);
 
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> origRtv;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> origDsv;

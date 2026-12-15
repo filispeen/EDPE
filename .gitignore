@@ -17,3 +17,4 @@ tag-msg.md
 *.obj
 src/assets/loading_dancer.bin
 __pycache__
+*.pyc

@@ -71,6 +71,11 @@ VKD3D_TARGETS: list[tuple[str, str, str, str, list[str]]] = [
     ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1", "FUSED_MOTION=1"]),
     ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1", "FUSED_MOTION=1", "ANTI_SHIMMER=1"]),
     ("src/dittosr_shader.h", "kDittoSrSharpenHlsl", "main", "cs_5_0", []),
+    ("src/flare_stab.h", "kFlareStabilizeDepthCsHlsl", "cs_main", "cs_5_0", []),
+    ("src/flare_stab.h", "kFlareColorStabCsHlsl", "cs_main", "cs_5_0", []),
+    ("src/flare_stab.h", "kFlareAddCompositePsHlsl", "ps_main", "ps_5_0", []),
+    ("src/tonemap_dither.h", "kTonemapDitherResolvePsHlsl", "ps_main", "ps_5_0", []),
+    ("src/linear_blit_pass.cpp", "kLinearBlitShader", "ps_main", "ps_5_0", []),
 ]
 
 
