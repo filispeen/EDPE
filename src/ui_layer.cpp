@@ -1,6 +1,7 @@
 #include "ui_layer.h"
 #include "context_census.h"
 #include "dxbc_fanout.h"
+#include "log.h"
 #include "renderdoc_support.h"
 #include "shader_probe.h"
 
@@ -887,6 +888,10 @@ bool UiLayer::shouldInterceptDraw(uint64_t vsHash, uint64_t psHash, bool isHdrTa
         vsHash == 0xDF3503CD07F9B10Cull ||
         vsHash == 0x5453D19B6D362364ull ||
         vsHash == 0x44DDCDEBAEA137D8ull ||
+        // MUST stay in sync with isConfirmedShipCockpitHudPair's vs-only list and
+        // isCandidateHudGlassOrStencilVs (context_census.cpp): the same 4.5+ hash additions
+        // belong to all three — a new build bump must update every copy together, and the
+        // census candidate switch is the superset (owner review round 8).
         vsHash == 0xA2C2D5510BF1926Dull ||
         vsHash == 0x9B34C331902DC1EDull ||
         vsHash == 0x9611A454527F7FEBull ||
@@ -1123,6 +1128,10 @@ bool UiLayer::beginHoloRemap(ID3D11DeviceContext* context, uint64_t psHash,
                 if (patchHoloPixelShader(srcBytes.data(), bytes, psHash, patchedBytes, reason)) {
                     device_->CreatePixelShader(
                         patchedBytes.data(), patchedBytes.size(), nullptr, &holoPatchedPs_[slot]);
+                } else if (!reason.empty()) {
+                    wchar_t wmsg[256]{};  // ASCII-only reason from patchHoloPixelShader
+                    MultiByteToWideChar(CP_UTF8, 0, reason.c_str(), -1, wmsg, 256);
+                    EdpeLog(wmsg);  // loud once per slot: a refused patch shows in edpe.log (owner review round 8)
                 }
             }
         }

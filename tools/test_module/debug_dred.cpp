@@ -83,7 +83,20 @@ void enableSystem(HMODULE d3d12) {
 
 void registerDevice(ID3D12Device* device12, ID3D11Device* device11) {
     if (!device12) return;
+    Microsoft::WRL::ComPtr<ID3D11Device> stale;  // released at scope end, OUTSIDE the lock
     std::lock_guard lock(g_mutex);
+    // Same address re-registered: the bridge recreates a device at an address a freed earlier
+    // one occupied (initialize() calls shutdown() first, d3d12_bridge.cpp:72). Drop the stale
+    // entry — its weak device12 and its device11 ref would otherwise dangle and poll freed
+    // memory (owner review round 8 follow-up).
+    for (size_t i = 0; i < g_tracked.size(); ++i) {
+        if (g_tracked[i].device12 == device12) {
+            stale = std::move(g_tracked[i].device11);
+            g_tracked.erase(g_tracked.begin() + i);
+            g_reportedFlags.erase(g_reportedFlags.begin() + i);
+            break;
+        }
+    }
     Tracked t;
     t.device12 = device12;
     t.device11 = device11;
@@ -204,8 +217,10 @@ struct Registrar {
 // anonymous namespace above — that would be a different symbol (owner #58 round 8 minor). The
 // Registrar keeps the fn-ptr; anon-namespace names stay visible to the end of this TU.
 void EdpeDebugDredRefresh() {
-    static std::once_flag s_once;
-    std::call_once(s_once, [] {
+    // ini path resolved once (call_once): the module directory never changes for a loaded DLL.
+    static std::filesystem::path s_ini;
+    static std::once_flag s_pathOnce;
+    std::call_once(s_pathOnce, [] {
         // edpe.ini beside dxgi.dll — the same file hostSetDredEnabled() writes (debug_hook.cpp).
         // GetModuleFileNameW(nullptr, ...) would read beside the game .exe and diverge whenever
         // dxgi.dll lives elsewhere (owner #58 round 8 point 3). hostDirectory() is file-static in
@@ -217,10 +232,14 @@ void EdpeDebugDredRefresh() {
         GetModuleFileNameW(self, path, MAX_PATH);
         std::filesystem::path dir(path);
         if (!dir.empty()) dir.remove_filename();
-        const std::filesystem::path ini = dir / L"edpe.ini";
-        const bool on = GetPrivateProfileIntW(L"Test", L"Dred", 0, ini.c_str()) != 0;
-        g_edpeDredEnabled.store(on, std::memory_order_relaxed);
+        s_ini = dir / L"edpe.ini";
     });
+    // The flag itself is read on EVERY call, not once: hostSetDredEnabled() (the checkbox) writes
+    // the ini key AND updates the cache directly, so a second toggle must not be undone by a
+    // stale once-cached read racing the write (owner review round 8 follow-up). The cache stays
+    // authoritative between calls — this refresh only re-reads the file the checkbox just wrote.
+    const bool on = GetPrivateProfileIntW(L"Test", L"Dred", 0, s_ini.c_str()) != 0;
+    g_edpeDredEnabled.store(on, std::memory_order_relaxed);
 }
 
 void EdpeDredPoll() {

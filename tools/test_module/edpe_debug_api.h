@@ -96,10 +96,11 @@ struct EdpeDebugHost {
 
     // ABI v2 (appended at the end: every v1 member keeps its offset). Dynamic provider list —
     // the module must not hardcode which upscalers exist. Indices are stable within a session:
-    // 0 = bypass (EDPE_DEBUG_PROVIDER_BYPASS, always "available"), then every EDPE upscaler
-    // backend in UpscalerBackend enum order (1 NVIDIA DLSS, 2 AMD FSR, 3 TAA, 4 basic TAA).
-    // A future XeSS backend appears here with its own id and reason, no module change (owner
-    // decision 2026-12-09: XeSS is a separate feature like DLSS/FSR).
+    // 0 = bypass (EDPE_DEBUG_PROVIDER_BYPASS, always "available"), then every upscaler backend
+    // the host exposes, in UpscalerBackend enum order. The host's kHostProviders table
+    // (debug_hook.cpp) is the single source of truth for that list: a backend added to EDPE's
+    // enum appears here with its own id and reason, no module change (owner decision 2026-12-09:
+    // XeSS is a separate feature like DLSS/FSR).
     int (*providerCount)(void);                        // number of entries; >= 1
     // Fills one entry. idx in [0, providerCount()). name/reason are UTF-8, NUL kept; a NULL
     // buffer or cap 0 skips that field. available is 0/1; reason holds the unavailable

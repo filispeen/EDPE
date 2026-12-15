@@ -16413,7 +16413,9 @@ extern "C" int WINAPI EdpeSceneDepthCandidate() {
 extern "C" __declspec(dllexport) BOOL WINAPI EdpeBeginDrawHooksForTest() {
     std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
     beginHudDrawProbe();
-    hud_draw_probe_active.store(true, std::memory_order_relaxed);
+    // Only active when the probe actually installed hooks: a forced true with mask 0 would make
+    // hookbench's liveness gate pass while no observer runs (owner review round 8 follow-up).
+    hud_draw_probe_active.store(hud_draw_hook_mask != 0, std::memory_order_release);
     return hud_draw_hook_mask != 0 ? TRUE : FALSE;
 }
 
@@ -17209,6 +17211,11 @@ unsigned ContextCensusGetHudDrawsReplayed() {
 #ifdef EDPE_TEST_EXPORTS
 void EdpeDebugBounceSummary(wchar_t* out, size_t count) {
     if (!out || count == 0) return;
+    // Same lock as the census teardown (ContextCensusOnPresent calls endHudDrawProbe under
+    // g_scene_ctx_mutex, recursive): the counters are read together with mode/autoState/trip
+    // state, so a torn mix of pre- and post-teardown values would misreport the marker line
+    // (owner review round 8 follow-up).
+    std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
     swprintf_s(out, count, L"bounce(mode=%d auto=%d tripped=%d reason=%d bounced=%llu flushed=%llu open=%zu)",
                static_cast<int>(s_cb_map_bounce.mode()), static_cast<int>(s_cb_map_bounce.autoState()),
                s_cb_map_bounce.isTripped() ? 1 : 0, static_cast<int>(s_cb_map_bounce.lastTripReason()),

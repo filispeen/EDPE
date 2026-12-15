@@ -123,6 +123,11 @@ static std::vector<BYTE> patch(const std::vector<BYTE>& in){
 }
 
 enum class HoloRemapKind : uint8_t { kHologramDepth = 0, kFrostedBase = 1 };
+// bytes is the DXBC container size of `ps` (the <=4.4 shader). The 4.5+ variant `ps45` is
+// accepted only at the SAME byte count: the patch operates on token patterns, so a same-size
+// container means the same program body — if a future build ships ps45 at a different size,
+// patchHoloPixelShader refuses it with "unsupported hologram pixel shader" (loud, no silent
+// mis-patch). Sizes verified against the 4.5 build 337337 captures (owner review round 8).
 struct HoloProgram { uint64_t ps; uint64_t ps45; uint32_t bytes; HoloRemapKind kind; };
 inline constexpr HoloProgram kHoloPrograms[] = {
     {0xEA02FAC2BD6C643Cull, 0xF98A4172A82672DDull, 7092,  HoloRemapKind::kHologramDepth},
@@ -652,7 +657,14 @@ inline bool patchHoloPixelShader(const void* data, size_t bytes, uint64_t psHash
     reason.clear();
     const int slot = findHoloProgramSlot(psHash);
     if (slot < 0 || !data || bytes != dxbc_fanout_detail::kHoloPrograms[slot].bytes) {
-        reason = "unsupported hologram pixel shader";
+        // Loud refusal: a 4.5+ variant whose container size differs from the pinned <=4.4 size
+        // never gets patched (no silent mis-patch). The caller logs `reason`, so a future build
+        // bump shows up in edpe.log, not as unexplained flicker (owner review round 8).
+        char msg[160];
+        snprintf(msg, sizeof(msg), "unsupported hologram pixel shader 0x%016llX (size %zu, pinned %u)",
+                 static_cast<unsigned long long>(psHash), bytes,
+                 slot >= 0 ? dxbc_fanout_detail::kHoloPrograms[slot].bytes : 0u);
+        reason = msg;
         return false;
     }
     try {

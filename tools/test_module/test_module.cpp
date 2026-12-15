@@ -187,6 +187,9 @@ const char* optionName(int id) {
 
 // Backend enum value (EDPE UpscalerBackend) the option should leave active. Ids below 0x100 ARE
 // backend enum values; the AMD split (FSR31/FSR4) runs under the AMD FSR backend (2).
+// The host's selectProvider routes the same ids to UpscalerBackend::AmdFsr (debug_hook.cpp
+// hostSelectProvider) — both sides hardcode 2 because the ABI is plain C and cannot name the
+// enum; a mismatch here breaks finishSteady's readback, so change both together.
 int expectedBackend(int id) {
     switch (id) {
     case EDPE_DEBUG_PROVIDER_BYPASS: return 0;

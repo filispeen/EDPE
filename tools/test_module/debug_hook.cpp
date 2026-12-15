@@ -143,13 +143,17 @@ void hostFlushLog() { EdpeLogFlush(); }
 // UpscalerBackend enum order (kHostProviders below). A backend added to the enum must be
 // added here and handled in hostProviderInfo; reason carries getBackendUnavailableReason
 // so the module can report XeSS-unavailable-with-reason on Intel hosts without new code.
+// The host table's providerCount/providerInfo contract (api.h) documents the same order;
+// kHostProviders is the single source of truth — api.h describes it, never lists ids.
 struct ProviderEntry {
     int id;
     const wchar_t* label;
 };
-// Backend enum values only; the AMD FSR split (FSR 3.1/4) is selected through selectProvider
-// with the disjoint 0x100-range ids, never as a backend enum value here.
-const ProviderEntry kHostProviders[] = {
+    // Backend enum values only; the AMD FSR split (FSR 3.1/4) is selected through selectProvider
+    // with the disjoint 0x100-range ids, never as a backend enum value here.
+    // EDPE_DEBUG_PROVIDER_BYPASS (0) is NOT an entry: hostProviderInfo synthesizes index 0 as
+    // bypass, so this table holds exactly the non-bypass backends (single source of truth).
+    const ProviderEntry kHostProviders[] = {
     // The list mirrors UpscalerBackend enum order (temporal_inputs.h); a backend added to the
     // enum must be added here with its enum value and handled in hostProviderInfo below.
     { static_cast<int>(edpe::UpscalerBackend::NvidiaDlss), L"NVIDIA DLSS" },
@@ -225,6 +229,9 @@ int hostDredEnabled() { if (g_edpeDredFns.refresh) g_edpeDredFns.refresh(); retu
 void hostSetDredEnabled(int enabled) {
     if (g_edpeIniPath.empty()) g_edpeIniPath = hostDirectory() / L"edpe.ini";
     WritePrivateProfileStringW(L"Test", L"Dred", enabled ? L"1" : L"0", g_edpeIniPath.c_str());
+    // Store AFTER the write: EdpeDebugDredRefresh re-reads the file on every gated call
+    // (debug_dred.cpp), so a refresh that starts before this write must not overwrite the
+    // checkbox's new value with the old file contents (owner review round 8 follow-up).
     g_edpeDredEnabled.store(enabled != 0, std::memory_order_relaxed);
 }
 

@@ -111,8 +111,8 @@ param(
     [string]$WorkDir,
     [string]$OutDir,
     [string]$ExternalDir,
-    [ValidateSet('NativeAA', 'Quality', 'Performance')][string]$Mode = 'Performance',
-    [ValidateSet('Bypass', 'DLSS', 'FSR3', 'TAA')][string]$Backend = 'FSR3',
+    [ValidateSet('NativeAA', 'Quality', 'Balanced', 'Performance', 'UltraPerformance')][string]$Mode = 'Performance',
+    [ValidateSet('Bypass', 'DLSS', 'FSR3', 'TAA', 'BasicTaa')][string]$Backend = 'FSR3',
     [ValidateRange(0.0, 1.0)][double]$Sharpness = 0.0,
     [switch]$EdpeProfiler,
     [switch]$AutoRun,
@@ -140,8 +140,8 @@ $inv = [System.Globalization.CultureInfo]::InvariantCulture
 # Files this script may replace in the game folder. Everything else is left alone.
 $managedFiles = @('dxgi.dll', 'edpe.ini', 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_upscaler_dx12.dll',
     'amd_fidelityfx_framegeneration_dx12.dll', 'nvngx_dlss.dll', 'edpe_debug.dll', 'edpe_debug.ini')
-$backendIds = @{ Bypass = 0; DLSS = 1; FSR3 = 2; TAA = 3 }  # UpscalerBackend (src/temporal_inputs.h): 0..4. FSR4 is not an ini backend id - it is selected by the AMD provider at runtime (EDPE_DEBUG_PROVIDER_FSR4 in edpe_debug.ini), never as Backend=5.
-$modeIds = @{ NativeAA = 1; Quality = 2; Performance = 4 }
+$backendIds = @{ Bypass = 0; DLSS = 1; FSR3 = 2; TAA = 3; BasicTaa = 4 }  # UpscalerBackend (src/temporal_inputs.h): 0..4. FSR4 is not an ini backend id - it is selected by the AMD provider at runtime (EDPE_DEBUG_PROVIDER_FSR4 in edpe_debug.ini), never as Backend=5. BasicTaa runs at native resolution only (mode 1): the self-test refuses it at a reduced scale, so pair it with -Mode NativeAA.
+$modeIds = @{ NativeAA = 1; Quality = 2; Balanced = 3; Performance = 4; UltraPerformance = 5 }  # UpscaleMode (src/temporal_inputs.h): 0..5; Native(0) is the bypass presentation, not a reconstruction mode - Backend=Bypass covers it.
 
 # ---------------------------------------------------------------- helpers
 

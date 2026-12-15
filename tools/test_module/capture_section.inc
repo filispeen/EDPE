@@ -300,6 +300,7 @@ void startCapture(int provider) {
     // top banner is the only thing the player sees while walking the sequence. No audio: system sounds
     // can be off or swallowed by exclusive fullscreen (owner decision 2026-12-11: drop sounds).
     // capApplyPhase() sets the banner for phase 0 below; no placeholder text here.
+    g_cap.statusText.clear();  // a stale failure from a previous attempt must not shadow this run (owner review round 8)
 
     g_host->selectProvider(provider);
     if (g_host->setFrameGenBackend(0) != 1) {  // Fix C: log only; a capture that never started cannot fault
