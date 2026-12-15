@@ -908,6 +908,10 @@ void tick() {
 // banner/status drawing while the menu is closed (owner #58 round 7 point 5, moved table-side
 // per owner round 8 point 1). The latch is narrowed: RunState::Done must NOT keep it lit (it
 // sticks after the first self-test), and statusText is never cleared, so neither belongs here.
+// HOT-PATH RULE (owner #58 round 9 review): the host calls this once per presented frame
+// (EdpeDebugWantsFrame, debug_hook.cpp). Keep it a pure flag read — no I/O, no locks, no
+// allocation. A blocking implementation defeats UiOnPresent's early return and runs the full
+// overlay path every frame.
 int implWantsFrame() {
     return (g_run.state == RunState::Running || g_cap.active || !g_cap.banner.empty()) ? 1 : 0;
 }

@@ -309,6 +309,12 @@ void tryLoad() {
     // g.module (EdpeDebugModule::wantsFrame) and EdpeDebugWantsFrame() calls it across the
     // DLL boundary. No cached flag: an inline global here would be one instance per binary.
 
+    // Explicit zero-fill: the api.h contract says "the host zero-fills this table before
+    // init()" so a pre-v2.3 module leaves wantsFrame NULL and the null-check is the single
+    // compat contract. Until now that relied on g being a static (zero-initialized by the
+    // loader) — an implementation detail of this one binary, not a stated guarantee. Spell it
+    // out (owner round 9 review): if g ever moves off static storage, the contract holds.
+    ZeroMemory(&g.module, sizeof(g.module));
     g.module.size = sizeof(g.module);
 
     // Call init, then validate the returned table. The module writes version/size only after
@@ -358,7 +364,8 @@ void tryLoad() {
     // Re-check the returned table after init: a module that shrinks its own size or drops an
     // entry point is unusable, and the log must say which. wantsFrame (ABI v2.3) is NOT in
     // this check: it is optional by contract (api.h), the handshake zero-fills g.module
-    // before init(), and EdpeDebugWantsFrame null-checks it, so a pre-v2.3 module stays inert.
+    // explicitly above before init(), and EdpeDebugWantsFrame null-checks it, so a pre-v2.3
+    // module stays inert.
     if (g.module.size < MODULE_TABLE_SIZE_MIN || !g.module.frame || !g.module.tick) {
         wchar_t msg[160];
         swprintf_s(msg, L"EDPE debug: module table invalid after init (size %u frame=%p tick=%p)",
@@ -454,5 +461,10 @@ bool EdpeDebugWantsFrame(bool devMode) {
     // UiOnPresent adds this to its early-return condition so the banner keeps drawing with the
     // menu closed. The module-load handshake stays in EdpeDebugTick, which runs before
     // UiOnPresent's early return. NULL pointer = pre-v2.3 module: inert, returns false.
+    // CONTRACT (owner round 9 review): wantsFrame() must be a pure flag read — no I/O, no
+    // locks, no allocation. A blocking implementation defeats UiOnPresent's early return and
+    // runs the full overlay path every frame, worse than before this hook existed. The host
+    // cannot enforce that across the boundary; keep it three relaxed loads (test_module.cpp's
+    // implWantsFrame) and audit any change there.
     return g.module.wantsFrame ? g.module.wantsFrame() != 0 : false;
 }
