@@ -114,7 +114,7 @@ struct UiState {
     ImFont* font_proggy_forever = nullptr;
     edpe::ui_theme::FontSet fonts{};
     edpe::UiBlurPass blur_pass{};
-    int active_tab = 0; // 0=Upscaling & FPS, 1=HUD & Visuals, 2=Appearance, 3=Tuning (DEV), 4=Debug
+    int active_tab = 0; // 0=Upscaling & FPS, 1=HUD & Visuals, 2=Appearance, 3=Tuning (DEV), 4=Debug, 5=Plugins
     char drawer_filter[128]{};
     int builder_scope = 0; // 0=Both, 1=Menu, 2=HUD
     std::vector<TextureCaptureRequest> pending_captures;
@@ -2016,16 +2016,17 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
             // Tab definitions (Tuning strictly omitted when !cfg.devMode)
             struct TabItem { int id; const char* label; };
-            static constexpr TabItem kTabsAll[5] = {
+            static constexpr TabItem kTabsAll[6] = {
                 { 0, "Upscaling & FPS" },
                 { 1, "HUD & Visuals" },
                 { 2, "Appearance" },
                 { 3, "Tuning" },
                 { 4, "Debug" },
+                { 5, "Plugins" },
             };
-            TabItem visibleTabs[5]{};
+            TabItem visibleTabs[6]{};
             int tabCount = 0;
-            for (int i = 0; i < 5; ++i) {
+            for (int i = 0; i < 6; ++i) {
                 if (kTabsAll[i].id == 3 && !cfg.devMode) continue;
                 visibleTabs[tabCount++] = kTabsAll[i];
             }
@@ -4065,6 +4066,28 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 }
             }
 
+            if ((!isDrawer && ui.active_tab == 5) || (isDrawer && ui.drawer_filter[0] == '\0')) {
+                const auto& loadedPlugins = edpe::PluginHost::instance().plugins();
+                ImGui::TextColored(pal.textSecondary, "Loaded plugins: %zu", loadedPlugins.size());
+                ImGui::Spacing();
+                if (loadedPlugins.empty()) {
+                    ImGui::TextWrapped("No EDPE plugins loaded. Place compatible plugin DLLs in the edpe_plugins\\ folder next to dxgi.dll and restart the game.");
+                } else {
+                    for (const auto& p : loadedPlugins) {
+                        const std::string header = p.name + " v" + p.version + "##plugin_" + p.name;
+                        if (ImGui::CollapsingHeader(header.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+                            ImGui::Indent(8.0f * uiScale);
+                            ImGui::TextColored(pal.textMuted, "Status: Active (EDPE Plugin ABI v%u)", EDPE_PLUGIN_ABI_VERSION);
+                            if (p.onImGuiTab) {
+                                p.onImGuiTab();
+                            }
+                            ImGui::Unindent(8.0f * uiScale);
+                            ImGui::Spacing();
+                        }
+                    }
+                }
+            }
+
             if (isDrawer && ui.drawer_filter[0] != '\0' && drawerMatchedCards == 0) {
                 ImGui::Spacing();
                 ImGui::TextColored(pal.textSecondary, "No settings match \"%s\".", ui.drawer_filter);
@@ -4179,30 +4202,6 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         cfg.save();
                     }
                     s_is_interacting_menu = false;
-                }
-            }
-
-            {
-                const auto& loadedPlugins = edpe::PluginHost::instance().plugins();
-                bool anyPluginTab = false;
-                for (const auto& p : loadedPlugins) {
-                    if (p.onImGuiTab) {
-                        anyPluginTab = true;
-                        break;
-                    }
-                }
-                if (anyPluginTab) {
-                    ImGui::Separator();
-                    if (ImGui::CollapsingHeader("Plugins")) {
-                        for (const auto& p : loadedPlugins) {
-                            if (!p.onImGuiTab) continue;
-                            const std::string label = p.name + " v" + p.version;
-                            if (ImGui::TreeNode(label.c_str())) {
-                                p.onImGuiTab();
-                                ImGui::TreePop();
-                            }
-                        }
-                    }
                 }
             }
 
