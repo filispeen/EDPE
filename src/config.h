@@ -152,6 +152,8 @@ public:
         if (frameGenDynamicTargetFps < 0.0f || frameGenDynamicTargetFps > 1000.0f) frameGenDynamicTargetFps = 0.0f;
         frameGenReflexBoost = GetPrivateProfileIntW(L"FrameGeneration", L"ReflexBoost", 0, path.c_str()) != 0;
         frameGenDilateMvec = GetPrivateProfileIntW(L"FrameGeneration", L"DilateMvec", 0, path.c_str()) != 0;
+        frameGenDlssgPreset = GetPrivateProfileIntW(L"FrameGeneration", L"DlssgPreset", 3, path.c_str());
+        if (frameGenDlssgPreset < 1 || frameGenDlssgPreset > 3) frameGenDlssgPreset = 3;
 
         wchar_t fpsLimitBuf[64]{};
         GetPrivateProfileStringW(L"FrameLimiter", L"GameFpsLimit", L"0.0", fpsLimitBuf, 64, path.c_str());
@@ -464,6 +466,7 @@ public:
         appendFloat("DynamicTargetFps", "%.1f", frameGenDynamicTargetFps);
         appendBool("ReflexBoost", frameGenReflexBoost);
         appendBool("DilateMvec", frameGenDilateMvec);
+        appendInt("DlssgPreset", frameGenDlssgPreset);
 
         appendSection("FrameLimiter");
         appendFloat("GameFpsLimit", "%.1f", gameFpsLimit);
@@ -1076,6 +1079,7 @@ public:
     float frameGenDynamicTargetFps = 0.0f;
     bool frameGenReflexBoost = false;
     bool frameGenDilateMvec = false;
+    int frameGenDlssgPreset = 3; // 1=Preset A (Standard), 2=Preset B (UI Recomposition), 3=Preset C (FG Lite - Default)
 
     float gameFpsLimit = 0.0f;
 

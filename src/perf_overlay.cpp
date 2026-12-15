@@ -323,9 +323,16 @@ void PerfTracker::updateCachedStats() {
                            : "Presented FPS (+FG): %5.1f (x%u)",
                 presented, presentedMult);
         }
-        const char* fgName = (fgTel.activeBackend == FrameGenerationBackend::NvidiaDlssG)
-                                 ? "NVIDIA DLSS-G"
-                                 : (fgTel.activeBackend == FrameGenerationBackend::AmdFsrFg ? "AMD FSR FG" : "Off");
+        char fgNameBuf[32]{};
+        if (fgTel.activeBackend == FrameGenerationBackend::NvidiaDlssG) {
+            snprintf(fgNameBuf, sizeof(fgNameBuf), "NVIDIA DLSS-G [%s]",
+                     dlssgPresetLetter(sanitizeDlssgPreset(static_cast<int>(fgTel.dlssgPreset))));
+        } else if (fgTel.activeBackend == FrameGenerationBackend::AmdFsrFg) {
+            snprintf(fgNameBuf, sizeof(fgNameBuf), "AMD FSR FG");
+        } else {
+            snprintf(fgNameBuf, sizeof(fgNameBuf), "Off");
+        }
+        const char* fgName = fgNameBuf;
         if (fgTel.pausedForMenu) {
             snprintf(cachedStats_.fgInfoLine, sizeof(cachedStats_.fgInfoLine), "%s (Paused/Menu)", fgName);
         } else {

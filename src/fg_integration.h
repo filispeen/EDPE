@@ -58,6 +58,9 @@ struct FgRuntimeTelemetry {
     bool initFailed = false;
     uint32_t maxFramesToGenerate = 0;
     bool dynamicMfgSupported = false;
+    uint32_t dlssgPreset = 3;
+    bool dlssgPresetHookInstalled = false;
+    bool dlssgPresetApplied = false;
     uint32_t generatedFramesThisCycle = 0;
     uint32_t presentedFramesThisCycle = 1;
     uint64_t totalGeneratedFrames = 0;
@@ -85,7 +88,8 @@ public:
                      int multiplier,
                      bool dynamicMfg,
                      float dynamicTargetFps,
-                     bool reflexBoost);
+                     bool reflexBoost,
+                     int dlssgPreset = 3);
 
     // True when ContextCensus must generate depth + camera motion vectors even if SR is Bypass.
     bool isMotionNeeded() const;
@@ -188,6 +192,7 @@ private:
     bool dynamicMfg_ = false;
     float dynamicTargetFps_ = 0.0f;
     bool reflexBoost_ = false;
+    DlssgPreset dlssgPreset_ = kDefaultDlssgPreset;
     bool fgDebugView_ = false;
 
     IDXGISwapChain* trackedSwapChain_ = nullptr;

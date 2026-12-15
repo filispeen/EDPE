@@ -1,5 +1,6 @@
 #include "nvidia_sl_fg_backend.h"
 
+#include "code_hook.h"
 #include "guarded_call.h"
 #include "log.h"
 #include "renderdoc_support.h"
@@ -8,6 +9,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+#if defined(EDPE_ENABLE_NGX) && EDPE_ENABLE_NGX
+#include <nvsdk_ngx_defs.h>
+#include <nvsdk_ngx_defs_dlssg.h>
+#include <nvsdk_ngx_params.h>
+#endif
 
 #if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
 #include <sl.h>
@@ -91,6 +98,168 @@ std::wstring findInterposerPath(std::wstring* outPluginDir) {
 }
 
 #if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
+
+std::atomic<uint32_t> g_dlssgRequestedPreset{static_cast<uint32_t>(kDefaultDlssgPreset)};
+std::atomic<bool> g_dlssgNgxHookInstalled{false};
+std::atomic<bool> g_dlssgNgxPresetApplied{false};
+std::atomic<uint32_t> g_dlssgLastHookedUiRecomp{0u};
+std::atomic<uint32_t> g_dlssgLastHookedLiteBlend{0u};
+
+#if defined(EDPE_ENABLE_NGX) && EDPE_ENABLE_NGX
+using PfnNgxD3D12CreateFeature = NVSDK_NGX_Result(NVSDK_CONV*)(
+    ID3D12GraphicsCommandList*,
+    NVSDK_NGX_Feature,
+    NVSDK_NGX_Parameter*,
+    NVSDK_NGX_Handle**);
+
+std::atomic<PfnNgxD3D12CreateFeature> g_origNgxD3D12CreateFeature{nullptr};
+
+NVSDK_NGX_Result NVSDK_CONV hookedNgxD3D12CreateFeature(
+    ID3D12GraphicsCommandList* cmdList,
+    NVSDK_NGX_Feature featureId,
+    NVSDK_NGX_Parameter* params,
+    NVSDK_NGX_Handle** outHandle) {
+    const PfnNgxD3D12CreateFeature orig =
+        g_origNgxD3D12CreateFeature.load(std::memory_order_acquire);
+    if (featureId == NVSDK_NGX_Feature_FrameGeneration && params != nullptr) {
+        const DlssgPreset preset = sanitizeDlssgPreset(
+            static_cast<int>(g_dlssgRequestedPreset.load(std::memory_order_acquire)));
+        const unsigned int liteBlend = shouldEnableNgxLiteCandidateBlending(preset) ? 1u : 0u;
+        params->Set(NVSDK_NGX_DLSSG_Parameter_LiteCandidateBlendingEnabled, liteBlend);
+        if (preset != DlssgPreset::PresetB) {
+            params->Set(NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled, 0u);
+        }
+        unsigned int uiRecomp = 0u;
+        params->Get(NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled, &uiRecomp);
+        g_dlssgLastHookedUiRecomp.store(uiRecomp, std::memory_order_relaxed);
+        g_dlssgLastHookedLiteBlend.store(liteBlend, std::memory_order_relaxed);
+        g_dlssgNgxPresetApplied.store(true, std::memory_order_release);
+
+        wchar_t msg[192]{};
+        std::swprintf(
+            msg,
+            192,
+            L"[EDPE][SL] NVSDK_NGX_D3D12_CreateFeature(DLSS-G): preset=%ls (uiRecomp=%u, liteBlend=%u)",
+            dlssgPresetLetterW(preset),
+            uiRecomp,
+            liteBlend);
+        EdpeLog(msg);
+    }
+    return orig ? orig(cmdList, featureId, params, outHandle) : NVSDK_NGX_Result_Fail;
+}
+
+class NgxDlssgPresetHook {
+public:
+    static NgxDlssgPresetHook& instance() {
+        static NgxDlssgPresetHook s_hook;
+        return s_hook;
+    }
+
+    bool ensureInstalled() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (g_dlssgNgxHookInstalled.load(std::memory_order_acquire)) {
+            return true;
+        }
+        HMODULE ngxMod = GetModuleHandleW(L"_nvngx.dll");
+        if (!ngxMod) {
+            ngxMod = GetModuleHandleW(L"nvngx.dll");
+        }
+        if (!ngxMod) {
+            return false;
+        }
+
+        void* target = reinterpret_cast<void*>(GetProcAddress(ngxMod, "NVSDK_NGX_D3D12_CreateFeature"));
+        if (!target) {
+            if (!loggedFailure_) {
+                loggedFailure_ = true;
+                EdpeLog(L"[EDPE][SL] Failed to locate NVSDK_NGX_D3D12_CreateFeature export for DLSS-G preset selection; failing open.");
+            }
+            return false;
+        }
+
+        constexpr size_t kRelaySize = 64u;
+        auto* relay = static_cast<uint8_t*>(CodeHook::allocateNear(target, kRelaySize));
+        if (!relay) {
+            if (!loggedFailure_) {
+                loggedFailure_ = true;
+                EdpeLog(L"[EDPE][SL] Failed to install NVSDK_NGX_D3D12_CreateFeature hook for DLSS-G preset selection; failing open.");
+            }
+            return false;
+        }
+
+        const intptr_t delta =
+            reinterpret_cast<intptr_t>(relay) - (reinterpret_cast<intptr_t>(target) + 5);
+        constexpr intptr_t kMaxDelta = static_cast<intptr_t>(INT32_MAX) - 0x10000;
+        if (delta < -kMaxDelta || delta > kMaxDelta) {
+            VirtualFree(relay, 0, MEM_RELEASE);
+            if (!loggedFailure_) {
+                loggedFailure_ = true;
+                EdpeLog(L"[EDPE][SL] Failed to install NVSDK_NGX_D3D12_CreateFeature hook for DLSS-G preset selection; failing open.");
+            }
+            return false;
+        }
+
+        const uintptr_t absDetour = reinterpret_cast<uintptr_t>(&hookedNgxD3D12CreateFeature);
+        relay[0] = 0xFF;
+        relay[1] = 0x25;
+        relay[2] = 0x00;
+        relay[3] = 0x00;
+        relay[4] = 0x00;
+        relay[5] = 0x00;
+        std::memcpy(relay + 6, &absDetour, sizeof(absDetour));
+        DWORD oldProt = 0;
+        VirtualProtect(relay, kRelaySize, PAGE_EXECUTE_READ, &oldProt);
+        FlushInstructionCache(GetCurrentProcess(), relay, kRelaySize);
+
+        hook_.setHoldOpen(true);
+        void* origPtr = nullptr;
+        if (!hook_.prepareTrampoline(target, &origPtr) || !origPtr) {
+            hook_.discardPrepared();
+            VirtualFree(relay, 0, MEM_RELEASE);
+            if (!loggedFailure_) {
+                loggedFailure_ = true;
+                EdpeLog(L"[EDPE][SL] Failed to install NVSDK_NGX_D3D12_CreateFeature hook for DLSS-G preset selection; failing open.");
+            }
+            return false;
+        }
+
+        g_origNgxD3D12CreateFeature.store(
+            reinterpret_cast<PfnNgxD3D12CreateFeature>(origPtr), std::memory_order_release);
+
+        if (!hook_.commitPatch(relay)) {
+            g_origNgxD3D12CreateFeature.store(nullptr, std::memory_order_release);
+            VirtualFree(relay, 0, MEM_RELEASE);
+            if (!loggedFailure_) {
+                loggedFailure_ = true;
+                EdpeLog(L"[EDPE][SL] Failed to install NVSDK_NGX_D3D12_CreateFeature hook for DLSS-G preset selection; failing open.");
+            }
+            return false;
+        }
+
+        relayPage_ = relay;
+        g_dlssgNgxHookInstalled.store(true, std::memory_order_release);
+        EdpeLog(L"[EDPE][SL] Installed NVSDK_NGX_D3D12_CreateFeature hook for DLSS-G presets (default=Preset C).");
+        return true;
+    }
+
+private:
+    NgxDlssgPresetHook() = default;
+
+    std::mutex mutex_;
+    CodeHook hook_;
+    uint8_t* relayPage_ = nullptr;
+    bool loggedFailure_ = false;
+};
+#else
+class NgxDlssgPresetHook {
+public:
+    static NgxDlssgPresetHook& instance() {
+        static NgxDlssgPresetHook s_hook;
+        return s_hook;
+    }
+    bool ensureInstalled() { return false; }
+};
+#endif
 
 const char* slResultToString(sl::Result r) {
     switch (r) {
@@ -545,6 +714,8 @@ struct NvidiaStreamlineFgBackend::Impl {
     bool lowLatencyBoost = false;
     bool dynamicMfg = false;
     float dynamicTargetFps = 0.0f;
+    DlssgPreset dlssgPreset = kDefaultDlssgPreset;
+    bool presetRecreatePending = false;
     bool debugView = false;
     bool forceResetNext = true;
     bool activeInLastEvaluate = false;
@@ -735,11 +906,17 @@ struct NvidiaStreamlineFgBackend::Impl {
             return false;
         }
 
+        NgxDlssgPresetHook::instance().ensureInstalled();
+
         if (sl.slIsFeatureLoaded && sl.slSetFeatureLoaded) {
             bool isLoaded = false;
             if (sl.slIsFeatureLoaded(sl::kFeatureDLSS_G, isLoaded) == sl::Result::eOk && !isLoaded) {
                 (void)sl.slSetFeatureLoaded(sl::kFeatureDLSS_G, true);
             }
+        }
+
+        if (!g_dlssgNgxHookInstalled.load(std::memory_order_acquire)) {
+            NgxDlssgPresetHook::instance().ensureInstalled();
         }
 
         queryAdapterCapabilitiesWithApi(sl, d3d12Device->GetAdapterLuid(), snapshot);
@@ -1043,6 +1220,13 @@ bool NvidiaStreamlineFgBackend::initialize(D3D12ProxyPresenter* presenter) {
     impl_->swapChainWrapped = true;
     impl_->initialized = true;
     impl_->forceResetNext = true;
+    impl_->presetRecreatePending = false;
+    g_dlssgRequestedPreset.store(static_cast<uint32_t>(impl_->dlssgPreset), std::memory_order_release);
+    impl_->snapshot.requestedPreset = impl_->dlssgPreset;
+    impl_->snapshot.ngxPresetHookInstalled = g_dlssgNgxHookInstalled.load(std::memory_order_acquire);
+    impl_->snapshot.ngxPresetApplied = g_dlssgNgxPresetApplied.load(std::memory_order_acquire);
+    impl_->snapshot.lastHookedUiRecomposition = g_dlssgLastHookedUiRecomp.load(std::memory_order_relaxed);
+    impl_->snapshot.lastHookedLiteCandidateBlending = g_dlssgLastHookedLiteBlend.load(std::memory_order_relaxed);
     impl_->snapshot.unavailableReason[0] = L'\0';
     return true;
 #else
@@ -1155,6 +1339,7 @@ void NvidiaStreamlineFgBackend::shutdown() {
     impl_->presenter = nullptr;
     impl_->initialized = false;
     impl_->activeInLastEvaluate = false;
+    impl_->presetRecreatePending = false;
 #endif
 }
 
@@ -1407,6 +1592,37 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
         return failEvaluate(tagRc);
     }
 
+    if (effectiveEnable && !g_dlssgNgxHookInstalled.load(std::memory_order_acquire)) {
+        NgxDlssgPresetHook::instance().ensureInstalled();
+    }
+
+    if (impl_->presetRecreatePending) {
+        sl::DLSSGOptions offOpts{};
+        offOpts.mode = sl::DLSSGMode::eOff;
+        offOpts.flags = sl::DLSSGFlags{};
+        offOpts.enableUserInterfaceRecomposition = sl::Boolean::eFalse;
+        offOpts.onErrorCallback = &slApiErrorCallback;
+
+        const sl::Result optRc = callSlGuarded(L"slDLSSGSetOptions(preset recreate)", &impl_->faulted, [&] {
+            return impl_->sl.slDLSSGSetOptions(impl_->viewport, offOpts);
+        });
+        impl_->snapshot.lastSlResult = static_cast<int32_t>(optRc);
+        {
+            wchar_t msg[192]{};
+            std::swprintf(msg, 192, L"[EDPE][SL] Releasing DLSS-G feature to apply Preset %ls (rc=%S)",
+                          dlssgPresetLetterW(impl_->dlssgPreset), slResultToString(optRc));
+            EdpeLog(msg);
+        }
+        impl_->presetRecreatePending = false;
+        impl_->hasCachedDlssgOpts = false;
+        impl_->activeInLastEvaluate = false;
+        if (optRc != sl::Result::eOk) {
+            return failEvaluate(optRc);
+        }
+        if (outGeneratedFrames) *outGeneratedFrames = 0;
+        return true;
+    }
+
     sl::DLSSGOptions opts{};
     if (!effectiveEnable) {
         opts.mode = sl::DLSSGMode::eOff;
@@ -1428,7 +1644,8 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     }
     const bool keepOverlayVisible = impl_->debugView && inputs.overlayMenuVisible;
     opts.enableUserInterfaceRecomposition =
-        (effectiveEnable && !keepOverlayVisible && attachHudless && inputs.packedUiColorAndAlpha)
+        shouldEnableSlUiRecomposition(impl_->dlssgPreset, effectiveEnable, keepOverlayVisible,
+                                      attachHudless, inputs.packedUiColorAndAlpha != nullptr)
             ? sl::Boolean::eTrue
             : sl::Boolean::eFalse;
     opts.onErrorCallback = &slApiErrorCallback;
@@ -1463,11 +1680,12 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
         if (shouldLogOpt) {
             wchar_t optMsg[224]{};
             std::swprintf(optMsg, 224,
-                          L"[EDPE][SL] slDLSSGSetOptions #%llu mode=%d gen=%u flags=0x%X uiRecomp=%d rc=%S",
+                          L"[EDPE][SL] slDLSSGSetOptions #%llu mode=%d gen=%u flags=0x%X preset=%ls uiRecomp=%d rc=%S",
                           static_cast<unsigned long long>(impl_->setOptionsCount),
                           static_cast<int>(opts.mode),
                           opts.numFramesToGenerate,
                           static_cast<unsigned>(opts.flags),
+                          dlssgPresetLetterW(impl_->dlssgPreset),
                           opts.enableUserInterfaceRecomposition == sl::Boolean::eTrue ? 1 : 0,
                           slResultToString(optRc));
             EdpeLog(optMsg);
@@ -1542,6 +1760,28 @@ void NvidiaStreamlineFgBackend::setDynamicMfgMode(bool enableDynamic, float targ
 bool NvidiaStreamlineFgBackend::isDynamicMfgEnabled() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->dynamicMfg;
+}
+
+void NvidiaStreamlineFgBackend::setDlssgPreset(DlssgPreset preset) {
+    const DlssgPreset clean = sanitizeDlssgPreset(static_cast<int>(preset));
+#if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
+    g_dlssgRequestedPreset.store(static_cast<uint32_t>(clean), std::memory_order_release);
+#endif
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (clean != impl_->dlssgPreset) {
+        impl_->dlssgPreset = clean;
+        impl_->snapshot.requestedPreset = clean;
+        if (impl_->initialized) {
+            impl_->presetRecreatePending = true;
+            impl_->hasCachedDlssgOpts = false;
+            impl_->forceResetNext = true;
+        }
+    }
+}
+
+DlssgPreset NvidiaStreamlineFgBackend::dlssgPreset() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->dlssgPreset;
 }
 
 void NvidiaStreamlineFgBackend::setDebugView(bool enabled) {
@@ -1619,7 +1859,15 @@ void NvidiaStreamlineFgBackend::markRenderSubmitStart() {
 
 StreamlineStatusSnapshot NvidiaStreamlineFgBackend::statusSnapshot() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->snapshot;
+    StreamlineStatusSnapshot snap = impl_->snapshot;
+    snap.requestedPreset = impl_->dlssgPreset;
+#if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
+    snap.ngxPresetHookInstalled = g_dlssgNgxHookInstalled.load(std::memory_order_acquire);
+    snap.ngxPresetApplied = g_dlssgNgxPresetApplied.load(std::memory_order_acquire);
+    snap.lastHookedUiRecomposition = g_dlssgLastHookedUiRecomp.load(std::memory_order_relaxed);
+    snap.lastHookedLiteCandidateBlending = g_dlssgLastHookedLiteBlend.load(std::memory_order_relaxed);
+#endif
+    return snap;
 }
 
 bool NvidiaStreamlineFgBackend::probeCapabilities(ID3D12Device* d3d12Device,

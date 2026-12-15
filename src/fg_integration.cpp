@@ -201,7 +201,8 @@ void FgRuntime::applyConfig(int backendInt,
                             int multiplier,
                             bool dynamicMfg,
                             float dynamicTargetFps,
-                            bool reflexBoost) {
+                            bool reflexBoost,
+                            int dlssgPreset) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     const FrameGenerationBackend nextBackend = intToFgBackend(backendInt);
     if (nextBackend != configuredBackend_) {
@@ -215,13 +216,16 @@ void FgRuntime::applyConfig(int backendInt,
     dynamicMfg_ = dynamicMfg;
     dynamicTargetFps_ = dynamicTargetFps;
     reflexBoost_ = reflexBoost;
+    dlssgPreset_ = sanitizeDlssgPreset(dlssgPreset);
     telemetry_.configuredBackend = configuredBackend_;
+    telemetry_.dlssgPreset = static_cast<uint32_t>(dlssgPreset_);
     updateMotionNeededLocked();
 
     if (auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
         auto* sl = static_cast<NvidiaStreamlineFgBackend*>(b);
         sl->setLowLatencyBoost(reflexBoost_);
         sl->setDynamicMfgMode(dynamicMfg_, dynamicTargetFps_);
+        sl->setDlssgPreset(dlssgPreset_);
         b->setDebugView(fgDebugView_);
     }
     if (auto* b = manager_.getBackend(FrameGenerationBackend::AmdFsrFg)) {
@@ -1100,6 +1104,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
             sl->setLowLatencyBoost(reflexBoost_);
             sl->setDynamicMfgMode(dynamicMfg_, dynamicTargetFps_);
             sl->setFrameLimitFps(frameLimitFps_.load(std::memory_order_relaxed));
+            sl->setDlssgPreset(dlssgPreset_);
             b->setDebugView(fgDebugView_);
         }
         if (auto* b = manager_.getBackend(FrameGenerationBackend::AmdFsrFg)) {
@@ -1429,6 +1434,16 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         telemetry_.maxFramesToGenerate = 0;
         telemetry_.dynamicMfgSupported = false;
     }
+    if (const auto* nvB = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
+        const auto snap = static_cast<const NvidiaStreamlineFgBackend*>(nvB)->statusSnapshot();
+        telemetry_.dlssgPreset = static_cast<uint32_t>(snap.requestedPreset);
+        telemetry_.dlssgPresetHookInstalled = snap.ngxPresetHookInstalled;
+        telemetry_.dlssgPresetApplied = snap.ngxPresetApplied;
+    } else {
+        telemetry_.dlssgPreset = static_cast<uint32_t>(dlssgPreset_);
+        telemetry_.dlssgPresetHookInstalled = false;
+        telemetry_.dlssgPresetApplied = false;
+    }
     copyWideTrunc(telemetry_.statusMessage, mgrDiag.statusMessage);
 
     // After the status copy above, so the failure message is not overwritten. This frame was presented already.
@@ -1490,7 +1505,15 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
 
 FgRuntimeTelemetry FgRuntime::telemetry() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    return telemetry_;
+    FgRuntimeTelemetry tel = telemetry_;
+    tel.dlssgPreset = static_cast<uint32_t>(dlssgPreset_);
+    if (const auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
+        const auto snap = static_cast<const NvidiaStreamlineFgBackend*>(b)->statusSnapshot();
+        tel.dlssgPreset = static_cast<uint32_t>(snap.requestedPreset);
+        tel.dlssgPresetHookInstalled = snap.ngxPresetHookInstalled;
+        tel.dlssgPresetApplied = snap.ngxPresetApplied;
+    }
+    return tel;
 }
 
 bool FgRuntime::isBackendAvailable(FrameGenerationBackend backend) const {

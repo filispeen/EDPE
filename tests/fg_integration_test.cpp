@@ -244,7 +244,15 @@ int main() {
                 nvAvail ? 1 : 0, fg.backendUnavailableReason(edpe::FrameGenerationBackend::NvidiaDlssG));
 
     // Off mode must bypass proxy presentation cleanly.
+    REQUIRE(fg.telemetry().dlssgPreset == 3u);
+    fg.applyConfig(0, 2, false, 0.0f, false, 1);
+    REQUIRE(fg.telemetry().dlssgPreset == 1u);
+    fg.applyConfig(0, 2, false, 0.0f, false, 2);
+    REQUIRE(fg.telemetry().dlssgPreset == 2u);
+    fg.applyConfig(0, 2, false, 0.0f, false, 99);
+    REQUIRE(fg.telemetry().dlssgPreset == 3u);
     fg.applyConfig(0, 2, false, 0.0f, false);
+    REQUIRE(fg.telemetry().dlssgPreset == 3u);
     REQUIRE(!fg.isMotionNeeded());
     bool presentedViaProxy = true;
     fg.onPresent(sc1.Get(), 0, 0, &presentedViaProxy);

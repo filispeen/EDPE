@@ -194,6 +194,8 @@ int main() {
         saved.wrapDirectInputKeyboard = true;
         if (saved.frameGenDilateMvec) return fail(78, "frameGenDilateMvec default must be false");
         saved.frameGenDilateMvec = true;
+        if (saved.frameGenDlssgPreset != 3) return fail(90, "frameGenDlssgPreset default must be 3 (Preset C)");
+        saved.frameGenDlssgPreset = 2;
         saved.gameFpsLimit = 120.0f;
         saved.uiPreset = 3;
         saved.uiColorTheme = 2;
@@ -259,6 +261,8 @@ int main() {
         if (loaded.wrapDirectInputKeyboard != saved.wrapDirectInputKeyboard) return fail(37, "wrapDirectInputKeyboard mismatch");
         if (loaded.frameGenDilateMvec != saved.frameGenDilateMvec) return fail(79, "frameGenDilateMvec round-trip mismatch");
         if (saved.serializeIni().find("DilateMvec=1") == std::string::npos) return fail(82, "serializeIni missing DilateMvec=1");
+        if (loaded.frameGenDlssgPreset != saved.frameGenDlssgPreset) return fail(91, "frameGenDlssgPreset round-trip mismatch");
+        if (saved.serializeIni().find("DlssgPreset=2") == std::string::npos) return fail(92, "serializeIni missing DlssgPreset=2");
         if (std::fabs(loaded.gameFpsLimit - saved.gameFpsLimit) > 0.1f) return fail(47, "gameFpsLimit mismatch");
         if (loaded.uiPreset != saved.uiPreset) return fail(58, "uiPreset mismatch");
         if (loaded.uiColorTheme != saved.uiColorTheme) return fail(59, "uiColorTheme mismatch");
@@ -307,7 +311,8 @@ int main() {
             return fail(73, "legacy [Overlay] corner/showPerfOverlay failed");
         }
         if (legacyLoaded.uiPreset != 0 || legacyLoaded.uiColorTheme != 1 || !legacyLoaded.uiFrostEnabled ||
-            legacyLoaded.uiMenuLayout != -1 || legacyLoaded.uiHudLayout != -1 || legacyLoaded.frameGenDilateMvec) {
+            legacyLoaded.uiMenuLayout != -1 || legacyLoaded.uiHudLayout != -1 || legacyLoaded.frameGenDilateMvec ||
+            legacyLoaded.frameGenDlssgPreset != 3) {
             return fail(74, "legacy INI missing [Appearance]/[FrameGeneration] must fall back to defaults");
         }
 
@@ -315,7 +320,8 @@ int main() {
         std::filesystem::remove(clampIniPath, ec);
         if (!writeFileAtomic(clampIniPath,
                 "[Appearance]\r\nPreset=99\r\nColorTheme=42\r\nMenuAlpha=1\r\nHudAlpha=999\r\n"
-                "FrostBlurRadius=100\r\nMenuAccentRgb=#38BDF8\r\nMenuRadius=50\r\nHudLayout=99\r\n")) {
+                "FrostBlurRadius=100\r\nMenuAccentRgb=#38BDF8\r\nMenuRadius=50\r\nHudLayout=99\r\n"
+                "[FrameGeneration]\r\nDlssgPreset=99\r\n")) {
             return fail(75, "write clamp ini failed");
         }
         Config clampLoaded{};
@@ -324,7 +330,8 @@ int main() {
         if (clampLoaded.uiPreset != 4 || clampLoaded.uiColorTheme != 2 ||
             clampLoaded.uiMenuAlpha != 10 || clampLoaded.uiHudAlpha != 100 ||
             clampLoaded.uiFrostBlurRadius != 28 || clampLoaded.uiMenuAccentRgb != 0x38BDF8u ||
-            clampLoaded.uiMenuRadius != 20 || clampLoaded.uiHudLayout != 4) {
+            clampLoaded.uiMenuRadius != 20 || clampLoaded.uiHudLayout != 4 ||
+            clampLoaded.frameGenDlssgPreset != 3) {
             return fail(76, "Appearance clamping/hex parse failed");
         }
 

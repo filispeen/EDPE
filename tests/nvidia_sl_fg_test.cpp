@@ -99,6 +99,50 @@ int runUnitChecks() {
     REQUIRE(!backend.isDebugViewEnabled());
     REQUIRE(backend.presentsRealFrame());
 
+    // DLSS-G preset contract (default Preset C, sanitize, UI Recomposition / Lite Candidate Blending).
+    REQUIRE(edpe::kDefaultDlssgPreset == edpe::DlssgPreset::PresetC);
+    REQUIRE(edpe::sanitizeDlssgPreset(1) == edpe::DlssgPreset::PresetA);
+    REQUIRE(edpe::sanitizeDlssgPreset(2) == edpe::DlssgPreset::PresetB);
+    REQUIRE(edpe::sanitizeDlssgPreset(3) == edpe::DlssgPreset::PresetC);
+    REQUIRE(edpe::sanitizeDlssgPreset(0) == edpe::DlssgPreset::PresetC);
+    REQUIRE(edpe::sanitizeDlssgPreset(-1) == edpe::DlssgPreset::PresetC);
+    REQUIRE(edpe::sanitizeDlssgPreset(4) == edpe::DlssgPreset::PresetC);
+    REQUIRE(edpe::sanitizeDlssgPreset(99) == edpe::DlssgPreset::PresetC);
+
+    REQUIRE(std::strcmp(edpe::dlssgPresetLetter(edpe::DlssgPreset::PresetA), "A") == 0);
+    REQUIRE(std::strcmp(edpe::dlssgPresetLetter(edpe::DlssgPreset::PresetB), "B") == 0);
+    REQUIRE(std::strcmp(edpe::dlssgPresetLetter(edpe::DlssgPreset::PresetC), "C") == 0);
+    REQUIRE(std::wcscmp(edpe::dlssgPresetLetterW(edpe::DlssgPreset::PresetA), L"A") == 0);
+    REQUIRE(std::wcscmp(edpe::dlssgPresetLetterW(edpe::DlssgPreset::PresetB), L"B") == 0);
+    REQUIRE(std::wcscmp(edpe::dlssgPresetLetterW(edpe::DlssgPreset::PresetC), L"C") == 0);
+    REQUIRE(std::strcmp(edpe::dlssgPresetLabel(edpe::DlssgPreset::PresetA), "Preset A (Standard)") == 0);
+    REQUIRE(std::strcmp(edpe::dlssgPresetLabel(edpe::DlssgPreset::PresetB), "Preset B (UI Recomposition)") == 0);
+    REQUIRE(std::strcmp(edpe::dlssgPresetLabel(edpe::DlssgPreset::PresetC), "Preset C (FG Lite - Default)") == 0);
+
+    REQUIRE(!edpe::shouldEnableSlUiRecomposition(edpe::DlssgPreset::PresetA, true, false, true, true));
+    REQUIRE(edpe::shouldEnableSlUiRecomposition(edpe::DlssgPreset::PresetB, true, false, true, true));
+    REQUIRE(!edpe::shouldEnableSlUiRecomposition(edpe::DlssgPreset::PresetB, false, false, true, true));
+    REQUIRE(!edpe::shouldEnableSlUiRecomposition(edpe::DlssgPreset::PresetB, true, true, true, true));
+    REQUIRE(!edpe::shouldEnableSlUiRecomposition(edpe::DlssgPreset::PresetB, true, false, false, true));
+    REQUIRE(!edpe::shouldEnableSlUiRecomposition(edpe::DlssgPreset::PresetB, true, false, true, false));
+    REQUIRE(!edpe::shouldEnableSlUiRecomposition(edpe::DlssgPreset::PresetC, true, false, true, true));
+
+    REQUIRE(!edpe::shouldEnableNgxLiteCandidateBlending(edpe::DlssgPreset::PresetA));
+    REQUIRE(!edpe::shouldEnableNgxLiteCandidateBlending(edpe::DlssgPreset::PresetB));
+    REQUIRE(edpe::shouldEnableNgxLiteCandidateBlending(edpe::DlssgPreset::PresetC));
+
+    REQUIRE(backend.dlssgPreset() == edpe::DlssgPreset::PresetC);
+    REQUIRE(backend.statusSnapshot().requestedPreset == edpe::DlssgPreset::PresetC);
+    backend.setDlssgPreset(edpe::DlssgPreset::PresetA);
+    REQUIRE(backend.dlssgPreset() == edpe::DlssgPreset::PresetA);
+    REQUIRE(backend.statusSnapshot().requestedPreset == edpe::DlssgPreset::PresetA);
+    backend.setDlssgPreset(edpe::DlssgPreset::PresetB);
+    REQUIRE(backend.dlssgPreset() == edpe::DlssgPreset::PresetB);
+    REQUIRE(backend.statusSnapshot().requestedPreset == edpe::DlssgPreset::PresetB);
+    backend.setDlssgPreset(edpe::DlssgPreset::PresetC);
+    REQUIRE(backend.dlssgPreset() == edpe::DlssgPreset::PresetC);
+    REQUIRE(backend.statusSnapshot().requestedPreset == edpe::DlssgPreset::PresetC);
+
     // Task 3: Streamline SDK contract helpers (renderingGameFrames + reprojection transpose).
     REQUIRE(edpe::shouldSetSlRenderingGameFrames(false));
     REQUIRE(!edpe::shouldSetSlRenderingGameFrames(true));

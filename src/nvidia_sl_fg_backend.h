@@ -8,6 +8,63 @@
 
 namespace edpe {
 
+enum class DlssgPreset : uint32_t {
+    PresetA = 1,
+    PresetB = 2,
+    PresetC = 3
+};
+
+inline constexpr DlssgPreset kDefaultDlssgPreset = DlssgPreset::PresetC;
+
+constexpr DlssgPreset sanitizeDlssgPreset(int raw) noexcept {
+    switch (raw) {
+    case 1: return DlssgPreset::PresetA;
+    case 2: return DlssgPreset::PresetB;
+    case 3: return DlssgPreset::PresetC;
+    default: return kDefaultDlssgPreset;
+    }
+}
+
+constexpr const char* dlssgPresetLetter(DlssgPreset p) noexcept {
+    switch (p) {
+    case DlssgPreset::PresetA: return "A";
+    case DlssgPreset::PresetB: return "B";
+    case DlssgPreset::PresetC:
+    default: return "C";
+    }
+}
+
+constexpr const wchar_t* dlssgPresetLetterW(DlssgPreset p) noexcept {
+    switch (p) {
+    case DlssgPreset::PresetA: return L"A";
+    case DlssgPreset::PresetB: return L"B";
+    case DlssgPreset::PresetC:
+    default: return L"C";
+    }
+}
+
+constexpr const char* dlssgPresetLabel(DlssgPreset p) noexcept {
+    switch (p) {
+    case DlssgPreset::PresetA: return "Preset A (Standard)";
+    case DlssgPreset::PresetB: return "Preset B (UI Recomposition)";
+    case DlssgPreset::PresetC:
+    default: return "Preset C (FG Lite - Default)";
+    }
+}
+
+constexpr bool shouldEnableSlUiRecomposition(DlssgPreset preset,
+                                             bool effectiveEnable,
+                                             bool keepOverlayVisible,
+                                             bool hasHudless,
+                                             bool hasPackedUi) noexcept {
+    return preset == DlssgPreset::PresetB && effectiveEnable && !keepOverlayVisible && hasHudless &&
+           hasPackedUi;
+}
+
+constexpr bool shouldEnableNgxLiteCandidateBlending(DlssgPreset preset) noexcept {
+    return preset == DlssgPreset::PresetC;
+}
+
 inline bool shouldMarkSlMotionVectorsDilated(const FrameGenerationInputs& inputs) noexcept {
     return inputs.motionVectorsDilated;
 }
@@ -51,6 +108,11 @@ struct StreamlineStatusSnapshot {
     int32_t lastSlResult = 0;
     uint64_t estimatedVramBytes = 0;
     bool hasInputsCompletionFence = false;
+    DlssgPreset requestedPreset = kDefaultDlssgPreset;
+    bool ngxPresetHookInstalled = false;
+    bool ngxPresetApplied = false;
+    uint32_t lastHookedUiRecomposition = 0;
+    uint32_t lastHookedLiteCandidateBlending = 0;
     char slVersion[32]{};
     char dlssgVersion[32]{};
     char reflexVersion[32]{};
@@ -95,6 +157,9 @@ public:
 
     void setDynamicMfgMode(bool enableDynamic, float targetFps = 0.0f);
     bool isDynamicMfgEnabled() const;
+
+    void setDlssgPreset(DlssgPreset preset);
+    DlssgPreset dlssgPreset() const;
 
     void setDebugView(bool enabled) override;
     bool isDebugViewEnabled() const override;

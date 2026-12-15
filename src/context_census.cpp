@@ -16966,7 +16966,8 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             cfg.frameGenMultiplier,
             cfg.frameGenDynamicMfg,
             cfg.frameGenDynamicTargetFps,
-            cfg.frameGenReflexBoost);
+            cfg.frameGenReflexBoost,
+            cfg.frameGenDlssgPreset);
         s_fg_dilate_mvec.store(cfg.frameGenDilateMvec, std::memory_order_relaxed);
         edpe::FrameLimiter::instance().configure(cfg.gameFpsLimit);
         auto& dancer = edpe::LoadingMeshReplacer::instance();

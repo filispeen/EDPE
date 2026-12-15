@@ -2806,7 +2806,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             cfg.frameGenBackend = fgIdx;
                             fgRt.applyConfig(cfg.frameGenBackend, cfg.frameGenMultiplier,
                                              cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
-                                             cfg.frameGenReflexBoost);
+                                             cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
                             cfg.save();
                             edpe::PerfTracker::instance().updateCachedStats();
                         }
@@ -2821,13 +2821,44 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
 
                         if (cfg.frameGenBackend == 2) {
+                            const char* dlssgPresetItems[] = {
+                                "Preset A (Standard)",
+                                "Preset B (UI Recomposition)",
+                                "Preset C (FG Lite - Default)"
+                            };
+                            int dlssgPresetIdx = static_cast<int>(edpe::sanitizeDlssgPreset(cfg.frameGenDlssgPreset)) - 1;
+                            if (ImGui::Combo("DLSS-G Preset", &dlssgPresetIdx, dlssgPresetItems, IM_ARRAYSIZE(dlssgPresetItems))) {
+                                cfg.frameGenDlssgPreset = dlssgPresetIdx + 1;
+                                fgRt.applyConfig(cfg.frameGenBackend, cfg.frameGenMultiplier,
+                                                 cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
+                                                 cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
+                                cfg.save();
+                                edpe::PerfTracker::instance().updateCachedStats();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Preset C (FG Lite - Default): Uses lighter candidate blending for faster Frame Generation and lower latency (disables UI Recomposition).\n"
+                                "Preset B (UI Recomposition): Interpolates HUD and 3D scene separately for cleaner UI edges.\n"
+                                "Preset A (Standard): Standard DLSS-G model without UI Recomposition or FG Lite.\n"
+                                "Note: An explicit NVIDIA App Frame Generation Model Preset override takes priority over EDPE.");
+
+                            const edpe::DlssgPreset activeDlssgPreset =
+                                edpe::sanitizeDlssgPreset(static_cast<int>(fgTel.dlssgPreset));
+                            if (fgTel.active && cfg.frameGenDlssgPreset == 3 && !fgTel.dlssgPresetHookInstalled) {
+                                ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
+                                ImGui::TextWrapped("Preset C hook unavailable; running Preset A / driver default.");
+                                ImGui::PopStyleColor();
+                            } else {
+                                ImGui::TextDisabled("Active DLSS-G Preset: Preset %s",
+                                    edpe::dlssgPresetLetter(activeDlssgPreset));
+                            }
+
                             const uint32_t maxExtra = fgTel.maxFramesToGenerate > 0 ? fgTel.maxFramesToGenerate : 1u;
                             if (maxExtra > 1) {
                                 int maxMult = static_cast<int>((std::min)(4u, 1u + maxExtra));
                                 if (sliderInt("Frame Multiplier", &cfg.frameGenMultiplier, 2, maxMult, "%dx", mStyle, uiScale)) {
                                     fgRt.applyConfig(cfg.frameGenBackend, cfg.frameGenMultiplier,
                                                      cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
-                                                     cfg.frameGenReflexBoost);
+                                                     cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
                                     cfg.save();
                                 }
                             } else {
@@ -2841,7 +2872,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             if (toggleSwitch("Dynamic MFG", &cfg.frameGenDynamicMfg, mStyle.useSwitches, mStyle, uiScale)) {
                                 fgRt.applyConfig(cfg.frameGenBackend, cfg.frameGenMultiplier,
                                                  cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
-                                                 cfg.frameGenReflexBoost);
+                                                 cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
                                 cfg.save();
                             }
                             if (cfg.frameGenDynamicMfg && fgTel.dynamicMfgSupported) {
@@ -2849,7 +2880,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     if (cfg.frameGenDynamicTargetFps < 0.0f) cfg.frameGenDynamicTargetFps = 0.0f;
                                     fgRt.applyConfig(cfg.frameGenBackend, cfg.frameGenMultiplier,
                                                      cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
-                                                     cfg.frameGenReflexBoost);
+                                                     cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
                                     cfg.save();
                                 }
                             }
@@ -2858,7 +2889,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             if (toggleSwitch("NVIDIA Reflex + Boost (Streamline)", &cfg.frameGenReflexBoost, mStyle.useSwitches, mStyle, uiScale)) {
                                 fgRt.applyConfig(cfg.frameGenBackend, cfg.frameGenMultiplier,
                                                  cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
-                                                 cfg.frameGenReflexBoost);
+                                                 cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
                                 cfg.save();
                             }
                         }
