@@ -265,10 +265,16 @@ function Invoke-Build([string]$repo, [string]$sha) {
         if ($LASTEXITCODE -ne 0) { throw "cannot resolve $sha to a commit in $repo" }
         if ($headSha -ne $shaFull) {
             $src = Join-Path $work "src-$sha"
-            # Unlink the external junction BEFORE Remove-Item -Recurse: Windows PowerShell 5.1 can
-            # follow the junction and wipe $ext in the main repo (owner #58 round 8 blocker 2).
+            # external\ under $src is either a junction from a previous run or a plain directory
+            # git archive materialized for the submodule. Handle both BEFORE Remove-Item -Recurse:
+            # PowerShell 5.1 can follow the junction and wipe $ext in the main repo (owner #58
+            # round 8 blocker 2). (Get-Item -Force).Delete() unlinks a reparse point without
+            # touching its target but refuses a plain non-empty directory — so check LinkType.
             $extLink = Join-Path $src 'external'
-            if (Test-Path $extLink) { (Get-Item $extLink -Force).Delete() }
+            if (Test-Path $extLink) {
+                $extItem = Get-Item $extLink -Force
+                if ($extItem.LinkType) { $extItem.Delete() }
+            }
             if (Test-Path $src) { Remove-Item $src -Recurse -Force }
             New-Item -ItemType Directory -Force $src | Out-Null
             # Expand-Archive takes a file path, not piped zip bytes: write the archive first (-o).
@@ -293,8 +299,10 @@ function Invoke-Build([string]$repo, [string]$sha) {
                     if (Test-Path (Join-Path $main 'external')) { $ext = Join-Path $main 'external' }
                 }
             }
-            # git archive can leave an empty external\ folder for the submodule; New-Item -ItemType
-            # Junction refuses an existing path, so drop the empty dir first (owner round 8 point 2).
+            # git archive can leave an empty external\ folder for the submodule; junction refuses a
+            # non-empty path and (Get-Item).Delete() refuses a non-empty reparse point, so clear the
+            # contents first (they came from the export, never $ext), then drop the empty folder.
+            if (Test-Path $extLink) { Get-ChildItem $extLink -Force | Remove-Item -Recurse -Force }
             if ((Test-Path $extLink) -and -not (Get-ChildItem $extLink -Force)) { Remove-Item $extLink -Force }
             if (Test-Path $ext) { New-Item -ItemType Junction -Path $extLink -Target $ext | Out-Null }
             else { throw "external folder not found: $ext. Run 'git submodule update --init --recursive' and fetch the SDKs as BUILD.md describes, or pass -ExternalDir." }
