@@ -1,15 +1,20 @@
 #include "fg_integration.h"
 
 #include "amd_fsr_fg_backend.h"
+#include "amd_fsr_fg_logic.h"
 #include "context_census.h"
 #include "log.h"
+#include "motion_pass.h"
 #include "nvidia_sl_fg_backend.h"
 #include "renderdoc_support.h"
+#include "upscaler_backend.h"
 
 #include "d3d_compile_flags.h"
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -21,6 +26,17 @@ namespace {
 constexpr UINT kWmEdpeFgCreateChild = WM_APP + 0x4E1;
 constexpr UINT kWmEdpeFgResizeChild = WM_APP + 0x4E2;
 constexpr UINT kWmEdpeFgDestroyChild = WM_APP + 0x4E3;
+
+// KNOWN ISSUE (RX 7900 XTX, FSR 4): toggling frame generation can leave the game window in a state with a
+// persistent metronome judder below the display rate. Evidence (2026-11-30, same machine and scene): the judder
+// appears in some sessions and not others, and clears sometimes via minimize, sometimes via an upscaler toggle,
+// sometimes by itself. Submission-side metrics are identical between clean and juddering sessions, so the
+// divergence is downstream of Present, in DWM's composition state. Newest capture evidence clock-aligns the judder
+// to the FG-enable transient: the first ~175 ms of the flip chain after enable, with no protection marker firing
+// and steady-state clean. Read: a suspected race inside the FG arm/teardown lifecycle latches a bad presentation
+// state; unproven, no deterministic fix known. A candidate fix is forcing an FSR 4 reinitialization whenever FG is
+// disabled; that needs its own design and test cycle and is deliberately not shipped here. Rare path: users set
+// FG once and play.
 
 struct CreateChildParams {
     HWND parent = nullptr;
@@ -82,6 +98,53 @@ DXGI_FORMAT canonicalNonSrgbFormat(DXGI_FORMAT fmt) {
     }
 }
 
+bool isRunningUnderWine() {
+    static const bool s_wine = []() {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll && (GetProcAddress(ntdll, "wine_get_version") != nullptr);
+    }();
+    return s_wine;
+}
+
+template <size_t N>
+void copyWideTrunc(wchar_t (&dst)[N], const wchar_t* src) {
+    if (!src) {
+        dst[0] = L'\0';
+        return;
+    }
+    std::wcsncpy(dst, src, N - 1);
+    dst[N - 1] = L'\0';
+}
+
+void resolveOverlayClientSize(HWND parentHwnd,
+                              uint32_t fallbackW,
+                              uint32_t fallbackH,
+                              uint32_t& outW,
+                              uint32_t& outH) {
+    outW = fallbackW;
+    outH = fallbackH;
+    if (!parentHwnd || !IsWindow(parentHwnd)) return;
+    RECT rc{};
+    if (GetClientRect(parentHwnd, &rc)) {
+        const long w = rc.right - rc.left;
+        const long h = rc.bottom - rc.top;
+        if (w > 0 && h > 0) {
+            outW = static_cast<uint32_t>(w);
+            outH = static_cast<uint32_t>(h);
+        }
+    }
+}
+
+DXGI_COLOR_SPACE_TYPE desiredSwapChainColorSpace(DXGI_FORMAT cleanFmt, bool isHdr) {
+    if (cleanFmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        return DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    }
+    if (cleanFmt == DXGI_FORMAT_R10G10B10A2_UNORM && isHdr) {
+        return DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    }
+    return DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+}
+
 bool areCopyCompatible(DXGI_FORMAT a, DXGI_FORMAT b) {
     return canonicalNonSrgbFormat(a) == canonicalNonSrgbFormat(b);
 }
@@ -111,16 +174,17 @@ FgRuntime::FgRuntime() {
     auto amd = std::make_unique<AmdFsrFgBackend>();
     amdDllAvailable_ = amd->isAvailable();
     if (!amdDllAvailable_) {
-        std::wcsncpy(amdUnavailableReason_, amd->unavailableReason(), 255);
+        copyWideTrunc(amdUnavailableReason_, amd->unavailableReason());
     }
     manager_.registerBackend(std::move(amd));
 
     auto sl = std::make_unique<NvidiaStreamlineFgBackend>();
     dlssgCapAvailable_ = sl->isAvailable();
     if (!dlssgCapAvailable_) {
-        std::wcsncpy(dlssgUnavailableReason_, sl->unavailableReason(), 255);
+        copyWideTrunc(dlssgUnavailableReason_, sl->unavailableReason());
     }
     manager_.registerBackend(std::move(sl));
+    telemetry_.renderDocBlocked = D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc();
 }
 
 FgRuntime::~FgRuntime() {
@@ -144,6 +208,7 @@ void FgRuntime::applyConfig(int backendInt,
         // Clear prior init-failure latch when user switches backend selection.
         failedBackend_ = FrameGenerationBackend::Off;
         telemetry_.initFailed = false;
+        evalFailureGate_.reset();
     }
     configuredBackend_ = nextBackend;
     requestedMultiplier_ = static_cast<uint32_t>((std::max)(2, (std::min)(multiplier, 4)));
@@ -161,6 +226,15 @@ void FgRuntime::applyConfig(int backendInt,
     }
     if (auto* b = manager_.getBackend(FrameGenerationBackend::AmdFsrFg)) {
         b->setDebugView(fgDebugView_);
+    }
+
+    if (configuredBackend_ == FrameGenerationBackend::Off && !presenter_.isInitialized()) {
+        telemetry_.exclusiveFullscreenBlocked = false;
+        telemetry_.renderDocBlocked = D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc();
+        wcscpy_s(telemetry_.statusMessage, L"Off");
+        fastOffReady_.store(true, std::memory_order_release);
+    } else {
+        fastOffReady_.store(false, std::memory_order_release);
     }
 }
 
@@ -181,9 +255,13 @@ bool FgRuntime::fgDebugView() const {
 }
 
 void FgRuntime::updateMotionNeededLocked() {
+    const bool failed = (configuredBackend_ != FrameGenerationBackend::Off &&
+                         configuredBackend_ == failedBackend_);
+    configuredBackendAtomic_.store(configuredBackend_, std::memory_order_relaxed);
+    initFailedAtomic_.store(failed, std::memory_order_relaxed);
     const bool needed =
         configuredBackend_ != FrameGenerationBackend::Off &&
-        configuredBackend_ != failedBackend_ &&
+        !failed &&
         !D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc();
     motionNeeded_.store(needed, std::memory_order_relaxed);
 }
@@ -269,8 +347,12 @@ bool FgRuntime::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
 
 bool FgRuntime::ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t height) {
     if (!parentHwnd || !IsWindow(parentHwnd) || width == 0 || height == 0) return false;
+    uint32_t clientW = width;
+    uint32_t clientH = height;
+    resolveOverlayClientSize(parentHwnd, width, height, clientW, clientH);
+
     if (overlayHwnd_ && IsWindow(overlayHwnd_) && gameHwnd_ == parentHwnd) {
-        syncOverlayWindowSize(width, height);
+        syncOverlayWindowSize(clientW, clientH);
         return true;
     }
     destroyOverlayWindow();
@@ -292,8 +374,8 @@ bool FgRuntime::ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t he
 
     CreateChildParams params{};
     params.parent = parentHwnd;
-    params.width = width;
-    params.height = height;
+    params.width = clientW;
+    params.height = clientH;
     params.hInstance = hInst;
     params.className = kOverlayClass;
 
@@ -313,7 +395,7 @@ bool FgRuntime::ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t he
                 kOverlayClass,
                 L"EDPE_FgOverlay",
                 WS_CHILD | WS_VISIBLE | WS_DISABLED,
-                0, 0, static_cast<int>(width), static_cast<int>(height),
+                0, 0, static_cast<int>(clientW), static_cast<int>(clientH),
                 parentHwnd, nullptr, hInst, nullptr);
         }
     }
@@ -323,8 +405,13 @@ bool FgRuntime::ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t he
     return overlayHwnd_ != nullptr;
 }
 
-void FgRuntime::syncOverlayWindowSize(uint32_t width, uint32_t height) {
+void FgRuntime::syncOverlayWindowSize(uint32_t fallbackWidth, uint32_t fallbackHeight) {
     if (!overlayHwnd_ || !IsWindow(overlayHwnd_) || !gameHwnd_) return;
+    uint32_t width = fallbackWidth;
+    uint32_t height = fallbackHeight;
+    resolveOverlayClientSize(gameHwnd_, fallbackWidth, fallbackHeight, width, height);
+    if (width == 0 || height == 0) return;
+
     RECT rc{};
     if (GetClientRect(overlayHwnd_, &rc)) {
         const uint32_t curW = static_cast<uint32_t>((std::max)(0L, rc.right - rc.left));
@@ -346,6 +433,14 @@ void FgRuntime::syncOverlayWindowSize(uint32_t width, uint32_t height) {
     }
 }
 
+// Formats the destroy-child failure line for destroyOverlayWindow(). Declared in fg_integration.h so the unit
+// test calls this real formatter; the wording is a pinned contract with that test.
+int formatDestroyChildFailure(wchar_t (&out)[224], bool sent, DWORD err, DWORD_PTR res) {
+    return swprintf_s(out, L"EDPE FG: destroy-child send %ls (error %lu, res=%llu); child stays until its thread exits",
+                      sent ? L"not acted on" : L"failed", static_cast<unsigned long>(err),
+                      static_cast<unsigned long long>(res));
+}
+
 void FgRuntime::destroyOverlayWindow() {
     if (!overlayHwnd_) return;
     HWND child = overlayHwnd_;
@@ -357,9 +452,27 @@ void FgRuntime::destroyOverlayWindow() {
             DestroyWindow(child);
         } else if (parent && IsWindow(parent)) {
             DWORD_PTR res = 0;
-            SendMessageTimeoutW(parent, kWmEdpeFgDestroyChild, 0,
-                                reinterpret_cast<LPARAM>(child),
-                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
+            const BOOL sent = SendMessageTimeoutW(parent, kWmEdpeFgDestroyChild, 0,
+                                                  reinterpret_cast<LPARAM>(child),
+                                                  SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
+            if (!sent || res != 1) {
+                // One send, one bound (500 ms), one log; no retry. A !sent failure is either a hang
+                // (SMTO_ABORTIFHUNG, error 1460) or a race where the window died in between
+                // (ERROR_INVALID_WINDOW_HANDLE, 1400). A sent send with res != 1 means the parent's WndProc did
+                // not act on the destroy - an unhooked parent answers via DefWindowProcW with 0 - so the child
+                // stays alive without acting. Either way the child stays until its owning thread exits; log so
+                // the leak is visible.
+                const DWORD err = sent ? 0 : GetLastError();
+                wchar_t message[224];
+                formatDestroyChildFailure(message, sent, err, res);
+                EdpeLog(message);
+            }
+        } else {
+            // Cross-thread destroy needs a live parent to send the destroy message to. With no live parent there
+            // is nothing this thread may do: the child belongs to another thread, so DestroyWindow here is not
+            // allowed. The child handle is released by the OS when its owning thread exits; reaping it from
+            // here would need a cross-thread DestroyWindow, which is what the message path above exists to do.
+            EdpeLog(kFgDestroyChildNoParentMessage);
         }
     }
 }
@@ -369,7 +482,7 @@ bool FgRuntime::ensureDepthExtractCs(ID3D11Device* dev11) {
     if (!dev11) return false;
     Microsoft::WRL::ComPtr<ID3DBlob> csBlob;
     Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
-    if (FAILED(D3DCompile(
+    if (FAILED(edpe::compileShaderCached(
             kDepthExtractCsHlsl, sizeof(kDepthExtractCsHlsl) - 1,
             "FgDepthExtract.hlsl", nullptr, nullptr, "main", "cs_5_0",
             d3dCompileOptFlags(), 0, &csBlob, &errBlob))) {
@@ -379,104 +492,207 @@ bool FgRuntime::ensureDepthExtractCs(ID3D11Device* dev11) {
         csBlob->GetBufferPointer(), csBlob->GetBufferSize(), nullptr, &depthExtractCs_));
 }
 
-bool FgRuntime::ensureBridgeResources(ID3D11Device* dev11,
-                                      ID3D11DeviceContext* ctx11,
-                                      uint32_t renderW,
-                                      uint32_t renderH,
-                                      uint32_t outW,
-                                      uint32_t outH,
-                                      DXGI_FORMAT bbFormat) {
-    if (!dev11 || !ctx11 || !presenter_.isInitialized() || !renderW || !renderH || !outW || !outH) {
+bool FgRuntime::ensureSharedHudlessSlot(uint32_t slot,
+                                          uint32_t outW,
+                                          uint32_t outH,
+                                          DXGI_FORMAT cleanFmt) {
+    if (slot >= kSharedSlotCount || !presenter_.isInitialized() || !outW || !outH) return false;
+    auto& bridge = presenter_.bridge();
+    const DXGI_FORMAT cleanOutFmt = canonicalNonSrgbFormat(cleanFmt);
+
+    bool anySizeMismatch = false;
+    for (const auto& s : sharedHudless_) {
+        if (s.isValid() && (s.width != outW || s.height != outH || s.format != cleanOutFmt)) {
+            anySizeMismatch = true;
+            break;
+        }
+    }
+    if (anySizeMismatch) {
+        presenter_.waitAllGpuIdle();
+        for (auto& s : sharedHudless_) {
+            s.reset();
+        }
+    }
+    if (sharedHudless_[slot].isValid()) return true;
+
+    if (!bridge.createSharedTexture(
+            outW, outH, cleanOutFmt,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+            sharedHudless_[slot])) {
         return false;
     }
-    auto& bridge = presenter_.bridge();
-    const DXGI_FORMAT cleanOutFmt = canonicalNonSrgbFormat(bbFormat);
+    char n11[64]{};
+    char n12[64]{};
+    std::snprintf(n11, sizeof(n11), "EDPE_FgSharedHudless_%u_D3D11", slot);
+    std::snprintf(n12, sizeof(n12), "EDPE_FgSharedHudless_%u_D3D12", slot);
+    SetD3D11DebugName(sharedHudless_[slot].d3d11.Get(), n11);
+    SetD3D12DebugName(sharedHudless_[slot].d3d12.Get(), n12);
+    return true;
+}
 
-    for (uint32_t i = 0; i < kSharedSlotCount; ++i) {
-        if (!sharedHudless_[i].isValid() || sharedHudless_[i].width != outW ||
-            sharedHudless_[i].height != outH || sharedHudless_[i].format != cleanOutFmt) {
-            sharedHudless_[i].reset();
-            if (!bridge.createSharedTexture(
-                    outW, outH, cleanOutFmt,
-                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
-                    sharedHudless_[i])) {
-                return false;
-            }
-            char n11[64]{};
-            char n12[64]{};
-            std::snprintf(n11, sizeof(n11), "EDPE_FgSharedHudless_%u_D3D11", i);
-            std::snprintf(n12, sizeof(n12), "EDPE_FgSharedHudless_%u_D3D12", i);
-            SetD3D11DebugName(sharedHudless_[i].d3d11.Get(), n11);
-            SetD3D12DebugName(sharedHudless_[i].d3d12.Get(), n12);
-        }
-
-        if (!sharedUi_[i].isValid() || sharedUi_[i].width != outW || sharedUi_[i].height != outH) {
-            sharedUiUav_[i].Reset();
-            sharedUi_[i].reset();
-            if (!bridge.createSharedTexture(
-                    outW, outH, DXGI_FORMAT_R8G8B8A8_UNORM,
-                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
-                    sharedUi_[i])) {
-                return false;
-            }
-            D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-            uavDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-            if (FAILED(dev11->CreateUnorderedAccessView(sharedUi_[i].d3d11.Get(), &uavDesc, &sharedUiUav_[i]))) {
-                return false;
-            }
-            char n11[64]{};
-            char n12[64]{};
-            std::snprintf(n11, sizeof(n11), "EDPE_FgSharedUi_%u_D3D11", i);
-            std::snprintf(n12, sizeof(n12), "EDPE_FgSharedUi_%u_D3D12", i);
-            SetD3D11DebugName(sharedUi_[i].d3d11.Get(), n11);
-            SetD3D12DebugName(sharedUi_[i].d3d12.Get(), n12);
-        }
-
-        if (!sharedDepth_[i].isValid() || sharedDepth_[i].width != renderW || sharedDepth_[i].height != renderH) {
-            sharedDepthUav_[i].Reset();
-            sharedDepth_[i].reset();
-            if (!bridge.createSharedTexture(
-                    renderW, renderH, DXGI_FORMAT_R32_FLOAT,
-                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
-                    sharedDepth_[i])) {
-                return false;
-            }
-            D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-            uavDesc.Format = DXGI_FORMAT_R32_FLOAT;
-            uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-            if (FAILED(dev11->CreateUnorderedAccessView(sharedDepth_[i].d3d11.Get(), &uavDesc, &sharedDepthUav_[i]))) {
-                return false;
-            }
-            char n11[64]{};
-            char n12[64]{};
-            std::snprintf(n11, sizeof(n11), "EDPE_FgSharedDepth_%u_D3D11", i);
-            std::snprintf(n12, sizeof(n12), "EDPE_FgSharedDepth_%u_D3D12", i);
-            SetD3D11DebugName(sharedDepth_[i].d3d11.Get(), n11);
-            SetD3D12DebugName(sharedDepth_[i].d3d12.Get(), n12);
-        }
-
-        if (!sharedMvec_[i].isValid() || sharedMvec_[i].width != renderW || sharedMvec_[i].height != renderH) {
-            sharedMvec_[i].reset();
-            if (!bridge.createSharedTexture(
-                    renderW, renderH, DXGI_FORMAT_R16G16_FLOAT,
-                    D3D11_BIND_SHADER_RESOURCE,
-                    sharedMvec_[i])) {
-                return false;
-            }
-            char n11[64]{};
-            char n12[64]{};
-            std::snprintf(n11, sizeof(n11), "EDPE_FgSharedMvec_%u_D3D11", i);
-            std::snprintf(n12, sizeof(n12), "EDPE_FgSharedMvec_%u_D3D12", i);
-            SetD3D11DebugName(sharedMvec_[i].d3d11.Get(), n11);
-            SetD3D12DebugName(sharedMvec_[i].d3d12.Get(), n12);
+bool FgRuntime::ensureSharedDepthSlot(ID3D11Device* dev11,
+                                        uint32_t slot,
+                                        uint32_t renderW,
+                                        uint32_t renderH) {
+    if (!dev11 || slot >= kSharedSlotCount || !presenter_.isInitialized() || !renderW || !renderH) {
+        return false;
+    }
+    bool anySizeMismatch = false;
+    for (const auto& s : sharedDepth_) {
+        if (s.isValid() && (s.width != renderW || s.height != renderH)) {
+            anySizeMismatch = true;
+            break;
         }
     }
+    if (anySizeMismatch) {
+        presenter_.waitAllGpuIdle();
+        for (uint32_t i = 0; i < kSharedSlotCount; ++i) {
+            sharedDepthUav_[i].Reset();
+            sharedDepthSrv_[i].Reset();
+            sharedDepth_[i].reset();
+        }
+    }
+    if (sharedDepth_[slot].isValid() && sharedDepthUav_[slot] && sharedDepthSrv_[slot]) {
+        return true;
+    }
+    sharedDepthUav_[slot].Reset();
+    sharedDepthSrv_[slot].Reset();
+    sharedDepth_[slot].reset();
 
+    if (!presenter_.bridge().createSharedTexture(
+            renderW, renderH, DXGI_FORMAT_R32_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+            sharedDepth_[slot])) {
+        return false;
+    }
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+    uavDesc.Format = DXGI_FORMAT_R32_FLOAT;
+    uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    if (FAILED(dev11->CreateUnorderedAccessView(sharedDepth_[slot].d3d11.Get(), &uavDesc, &sharedDepthUav_[slot])) ||
+        FAILED(dev11->CreateShaderResourceView(sharedDepth_[slot].d3d11.Get(), nullptr, &sharedDepthSrv_[slot]))) {
+        sharedDepthUav_[slot].Reset();
+        sharedDepthSrv_[slot].Reset();
+        sharedDepth_[slot].reset();
+        return false;
+    }
+    char n11[64]{};
+    char n12[64]{};
+    std::snprintf(n11, sizeof(n11), "EDPE_FgSharedDepth_%u_D3D11", slot);
+    std::snprintf(n12, sizeof(n12), "EDPE_FgSharedDepth_%u_D3D12", slot);
+    SetD3D11DebugName(sharedDepth_[slot].d3d11.Get(), n11);
+    SetD3D12DebugName(sharedDepth_[slot].d3d12.Get(), n12);
+    return true;
+}
+
+bool FgRuntime::ensureSharedMvecSlot(ID3D11Device* dev11,
+                                       uint32_t slot,
+                                       uint32_t renderW,
+                                       uint32_t renderH) {
+    if (!dev11 || slot >= kSharedSlotCount || !presenter_.isInitialized() || !renderW || !renderH) {
+        return false;
+    }
+    bool anySizeMismatch = false;
+    for (const auto& s : sharedMvec_) {
+        if (s.isValid() && (s.width != renderW || s.height != renderH)) {
+            anySizeMismatch = true;
+            break;
+        }
+    }
+    if (anySizeMismatch) {
+        presenter_.waitAllGpuIdle();
+        for (uint32_t i = 0; i < kSharedSlotCount; ++i) {
+            sharedMvecUav_[i].Reset();
+            sharedMvecSrv_[i].Reset();
+            sharedMvec_[i].reset();
+        }
+    }
+    if (sharedMvec_[slot].isValid() && sharedMvecSrv_[slot]) {
+        return true;
+    }
+    sharedMvecUav_[slot].Reset();
+    sharedMvecSrv_[slot].Reset();
+    sharedMvec_[slot].reset();
+
+    auto& bridge = presenter_.bridge();
+    const bool motionHasUav = bridge.createSharedTexture(
+        renderW, renderH, DXGI_FORMAT_R16G16_FLOAT,
+        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+        sharedMvec_[slot]);
+    if (!motionHasUav &&
+        !bridge.createSharedTexture(
+            renderW, renderH, DXGI_FORMAT_R16G16_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE,
+            sharedMvec_[slot])) {
+        return false;
+    }
+    if (motionHasUav) {
+        dev11->CreateUnorderedAccessView(sharedMvec_[slot].d3d11.Get(), nullptr, &sharedMvecUav_[slot]);
+    }
+    if (FAILED(dev11->CreateShaderResourceView(sharedMvec_[slot].d3d11.Get(), nullptr, &sharedMvecSrv_[slot]))) {
+        sharedMvecUav_[slot].Reset();
+        sharedMvecSrv_[slot].Reset();
+        sharedMvec_[slot].reset();
+        return false;
+    }
+    char n11[64]{};
+    char n12[64]{};
+    std::snprintf(n11, sizeof(n11), "EDPE_FgSharedMvec_%u_D3D11", slot);
+    std::snprintf(n12, sizeof(n12), "EDPE_FgSharedMvec_%u_D3D12", slot);
+    SetD3D11DebugName(sharedMvec_[slot].d3d11.Get(), n11);
+    SetD3D12DebugName(sharedMvec_[slot].d3d12.Get(), n12);
+    return true;
+}
+
+bool FgRuntime::ensureSharedUiSlot(ID3D11Device* dev11,
+                                     ID3D11DeviceContext* ctx11,
+                                     uint32_t slot,
+                                     uint32_t outW,
+                                     uint32_t outH) {
+    if (!dev11 || !ctx11 || slot >= kSharedSlotCount || !outW || !outH || !presenter_.isInitialized()) {
+        return false;
+    }
     if (!uiPackPassInitialized_) {
         uiPackPassInitialized_ = uiPackPass_.initialize(dev11, ctx11);
+        if (!uiPackPassInitialized_) return false;
     }
-    return ensureDepthExtractCs(dev11) && uiPackPassInitialized_;
+    bool anySizeMismatch = false;
+    for (const auto& s : sharedUi_) {
+        if (s.isValid() && (s.width != outW || s.height != outH)) {
+            anySizeMismatch = true;
+            break;
+        }
+    }
+    if (anySizeMismatch) {
+        presenter_.waitAllGpuIdle();
+        for (uint32_t i = 0; i < kSharedSlotCount; ++i) {
+            sharedUiUav_[i].Reset();
+            sharedUi_[i].reset();
+        }
+    }
+    if (!sharedUi_[slot].isValid()) {
+        sharedUiUav_[slot].Reset();
+        sharedUi_[slot].reset();
+        if (!presenter_.bridge().createSharedTexture(
+                outW, outH, DXGI_FORMAT_R8G8B8A8_UNORM,
+                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+                sharedUi_[slot])) {
+            return false;
+        }
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+        uavDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        if (FAILED(dev11->CreateUnorderedAccessView(sharedUi_[slot].d3d11.Get(), &uavDesc, &sharedUiUav_[slot]))) {
+            sharedUi_[slot].reset();
+            return false;
+        }
+        char n11[64]{};
+        char n12[64]{};
+        std::snprintf(n11, sizeof(n11), "EDPE_FgSharedUi_%u_D3D11", slot);
+        std::snprintf(n12, sizeof(n12), "EDPE_FgSharedUi_%u_D3D12", slot);
+        SetD3D11DebugName(sharedUi_[slot].d3d11.Get(), n11);
+        SetD3D12DebugName(sharedUi_[slot].d3d12.Get(), n12);
+    }
+    return sharedUi_[slot].isValid() && sharedUiUav_[slot] != nullptr;
 }
 
 bool FgRuntime::extractDepthToShared(ID3D11DeviceContext* ctx,
@@ -487,24 +703,41 @@ bool FgRuntime::extractDepthToShared(ID3D11DeviceContext* ctx,
     if (!ctx || !depthSrv || !depthExtractCs_ || slot >= kSharedSlotCount || !sharedDepthUav_[slot]) {
         return false;
     }
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> prevCs;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> prevSrv;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> prevUav;
+    ctx->CSGetShader(&prevCs, nullptr, nullptr);
+    ctx->CSGetShaderResources(0, 1, &prevSrv);
+    ctx->CSGetUnorderedAccessViews(0, 1, &prevUav);
+
     ctx->CSSetShader(depthExtractCs_.Get(), nullptr, 0);
     ID3D11ShaderResourceView* srvs[1] = {depthSrv};
     ID3D11UnorderedAccessView* uavs[1] = {sharedDepthUav_[slot].Get()};
+    const UINT initial = 0;
     ctx->CSSetShaderResources(0, 1, srvs);
-    ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+    ctx->CSSetUnorderedAccessViews(0, 1, uavs, &initial);
     ctx->Dispatch((renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
 
     ID3D11ShaderResourceView* nullSrvs[1] = {nullptr};
     ID3D11UnorderedAccessView* nullUavs[1] = {nullptr};
+    ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, &initial);
     ctx->CSSetShaderResources(0, 1, nullSrvs);
-    ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
-    ctx->CSSetShader(nullptr, nullptr, 0);
+
+    const UINT restoreInitial = static_cast<UINT>(-1);
+    ID3D11ShaderResourceView* restoreSrv = prevSrv.Get();
+    ID3D11UnorderedAccessView* restoreUav = prevUav.Get();
+    ctx->CSSetShader(prevCs.Get(), nullptr, 0);
+    ctx->CSSetShaderResources(0, 1, &restoreSrv);
+    ctx->CSSetUnorderedAccessViews(0, 1, &restoreUav, &restoreInitial);
     return true;
 }
 
 void FgRuntime::releaseBridgeResources() {
     for (auto& u : sharedUiUav_) u.Reset();
     for (auto& u : sharedDepthUav_) u.Reset();
+    for (auto& s : sharedDepthSrv_) s.Reset();
+    for (auto& u : sharedMvecUav_) u.Reset();
+    for (auto& s : sharedMvecSrv_) s.Reset();
     for (auto& s : sharedHudless_) s.reset();
     for (auto& s : sharedUi_) s.reset();
     for (auto& s : sharedDepth_) s.reset();
@@ -514,12 +747,21 @@ void FgRuntime::releaseBridgeResources() {
     uiPackPassInitialized_ = false;
 }
 
-void FgRuntime::shutdownLocked(bool keepBridge) {
+void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
+    if (presenter_.isInitialized() && reason && reason[0]) {
+        wchar_t msg[256]{};
+        std::swprintf(msg, 256,
+                      L"EDPE FG: tearing down proxy presenter (keepBridge=%d, reason=%ls)",
+                      keepBridge ? 1 : 0, reason);
+        EdpeLog(msg);
+    }
+    evalFailureGate_.reset();
     nvidiaFgActive_.store(false, std::memory_order_relaxed);
     reflexLimiterActive_.store(false, std::memory_order_relaxed);
     presenter_.setPrePresentCallback(nullptr, nullptr);
     if (presenter_.isInitialized()) {
-        presenter_.bridge().waitGpuIdle();
+        presenter_.setSuppressPlainSwapChainRestore(true);
+        presenter_.waitAllGpuIdle();
     }
     manager_.shutdown();
     releaseBridgeResources();
@@ -532,11 +774,17 @@ void FgRuntime::shutdownLocked(bool keepBridge) {
     cachedCtx4_.Reset();
     cachedScHwnd_ = nullptr;
     monotonicFrameIndex_ = 0;
+    waitedSlotForFrame_ = UINT32_MAX;
+    lastAppliedColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     lastValidRenderW_ = 0;
     lastValidRenderH_ = 0;
     missedSnapLogCount_ = 0;
+    hasLoggedDlssgInputs_ = false;
+    lastLoggedDlssgDilated_ = false;
+    lastLoggedViewmodelNearScale_ = 1.0f;
 
     telemetry_.active = false;
+    telemetry_.inGameVsyncActive = false;
     telemetry_.activeBackend = FrameGenerationBackend::Off;
     telemetry_.generatedFramesThisCycle = 0;
     telemetry_.presentedFramesThisCycle = 1;
@@ -548,7 +796,52 @@ void FgRuntime::shutdownLocked(bool keepBridge) {
 void FgRuntime::shutdown() {
     joinProbeThread();
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    shutdownLocked(false);
+    shutdownLocked(false, L"shutdown");
+}
+
+void FgRuntime::restartForUpscalerChange() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!presenter_.isInitialized()) return;
+    EdpeLog(L"EDPE FG: frame generation off for the upscaler change; it starts again on the next frame");
+    shutdownLocked(true, L"upscaler change");
+}
+
+// When the frame generation D3D12 device is removed (GPU hang or reset), turn frame generation off and keep it off
+// until it is selected again. Without this, every frame reopened shared textures on the dead device and the game
+// eventually stopped responding.
+bool FgRuntime::handleDeviceLostLocked() {
+    if (!presenter_.isInitialized()) return false;
+    ID3D12Device* device = presenter_.bridge().d3d12Device();
+    const HRESULT reason = device ? device->GetDeviceRemovedReason() : S_OK;
+    if (SUCCEEDED(reason)) return false;
+    wchar_t message[256];
+    swprintf_s(message,
+        L"EDPE FG: frame generation D3D12 device lost (reason 0x%08X); frame generation is off until it is selected again",
+        static_cast<unsigned>(reason));
+    EdpeLog(message);
+    // Latch the failure after the teardown, so nothing that the teardown resets can clear it.
+    shutdownLocked(false, L"D3D12 device lost");
+    failedBackend_ = configuredBackend_;
+    updateMotionNeededLocked();
+    telemetry_.initFailed = true;
+    copyWideTrunc(telemetry_.statusMessage,
+                  L"Off: the frame generation GPU device was lost. Select frame generation again to retry.");
+    return true;
+}
+
+// A provider call that threw without a device loss leaves the backend refusing every frame. Turn frame generation off
+// the same way as for a lost device, so the wrapped swap chain goes away and the UI says why.
+bool FgRuntime::handleBackendFaultLocked() {
+    const IFrameGenerationBackend* backend = manager_.activeBackend();
+    if (!backend || !backend->isFaulted()) return false;
+    EdpeLog(L"EDPE FG: the frame generation provider failed; frame generation is off until it is selected again");
+    shutdownLocked(false, L"backend fault");
+    failedBackend_ = configuredBackend_;
+    updateMotionNeededLocked();
+    telemetry_.initFailed = true;
+    copyWideTrunc(telemetry_.statusMessage,
+                  L"Off: the frame generation provider failed. Select frame generation again to retry.");
+    return true;
 }
 
 void FgRuntime::onResize(IDXGISwapChain* gameSwapChain) {
@@ -556,14 +849,14 @@ void FgRuntime::onResize(IDXGISwapChain* gameSwapChain) {
     if (!trackedSwapChain_ || trackedSwapChain_ == gameSwapChain) {
         // Turn off & release FG + proxy swapchain before DXGI ResizeBuffers per SL/FSR docs.
         // Keep the D3D12 bridge device alive so Streamline never sees a second slSetD3DDevice().
-        shutdownLocked(true);
+        shutdownLocked(true, L"swapchain resize");
     }
 }
 
 void FgRuntime::onSwapChainRelease(IUnknown* object) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (trackedSwapChain_ && static_cast<IUnknown*>(trackedSwapChain_) == object) {
-        shutdownLocked(false);
+        shutdownLocked(false, L"swapchain released");
     }
 }
 
@@ -670,11 +963,20 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
                           UINT syncInterval,
                           UINT flags,
                           bool* outPresentedViaProxy,
-                          bool overlayMenuVisible) {
+                          bool overlayMenuVisible,
+                          HRESULT* outProxyPresentHr) {
     if (outPresentedViaProxy) *outPresentedViaProxy = false;
+    if (outProxyPresentHr) *outProxyPresentHr = S_OK;
     if (!gameSwapChain || (flags & DXGI_PRESENT_TEST)) return;
+    if (fastOffReady_.load(std::memory_order_acquire)) {
+        return;
+    }
 
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    struct ResetWaitedSlotGuard {
+        uint32_t& slot;
+        ~ResetWaitedSlotGuard() { slot = UINT32_MAX; }
+    } resetWaitedGuard{waitedSlotForFrame_};
 
     telemetry_.configuredBackend = configuredBackend_;
     telemetry_.renderDocBlocked = D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc();
@@ -682,13 +984,16 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
 
     if (configuredBackend_ == FrameGenerationBackend::Off || telemetry_.renderDocBlocked) {
         if (presenter_.isInitialized()) {
-            shutdownLocked(true);
+            shutdownLocked(true, telemetry_.renderDocBlocked ? L"RenderDoc active" : L"FG turned off");
         }
         if (telemetry_.renderDocBlocked && configuredBackend_ != FrameGenerationBackend::Off) {
-            std::wcsncpy(telemetry_.statusMessage,
-                         L"Disabled (Windows renderdoc.dll in-process)", 255);
+            wcscpy_s(telemetry_.statusMessage, L"Disabled (Windows renderdoc.dll in-process)");
+            fastOffReady_.store(false, std::memory_order_release);
         } else {
-            std::wcsncpy(telemetry_.statusMessage, L"Off", 255);
+            wcscpy_s(telemetry_.statusMessage, L"Off");
+            if (configuredBackend_ == FrameGenerationBackend::Off && !presenter_.isInitialized()) {
+                fastOffReady_.store(true, std::memory_order_release);
+            }
         }
         return;
     }
@@ -699,19 +1004,18 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
 
     if (configuredBackend_ == FrameGenerationBackend::NvidiaDlssG &&
         probeInProgress_.load(std::memory_order_acquire)) {
-        std::wcsncpy(telemetry_.statusMessage, L"Probing NVIDIA DLSS-G capabilities...", 255);
+        copyWideTrunc(telemetry_.statusMessage, L"Probing NVIDIA DLSS-G capabilities...");
         return;
     }
 
     BOOL isFullscreen = FALSE;
     if (SUCCEEDED(gameSwapChain->GetFullscreenState(&isFullscreen, nullptr)) && isFullscreen) {
         if (presenter_.isInitialized()) {
-            shutdownLocked(true);
+            shutdownLocked(true, L"exclusive fullscreen");
         }
         telemetry_.exclusiveFullscreenBlocked = true;
-        std::wcsncpy(telemetry_.statusMessage,
-                     L"Paused: requires Borderless / Windowed (Exclusive Fullscreen active)",
-                     255);
+        copyWideTrunc(telemetry_.statusMessage,
+                      L"Paused: requires Borderless / Windowed (Exclusive Fullscreen active)");
         return;
     }
 
@@ -734,6 +1038,15 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         }
     }
 
+    if (IsIconic(scHwnd)) {
+        if (presenter_.isInitialized()) {
+            if (outPresentedViaProxy) *outPresentedViaProxy = true;
+            if (outProxyPresentHr) *outProxyPresentHr = DXGI_STATUS_OCCLUDED;
+            telemetry_.pausedForMenu = true;
+        }
+        return;
+    }
+
     Microsoft::WRL::ComPtr<ID3D11Texture2D> gameBackbuffer;
     if (FAILED(gameSwapChain->GetBuffer(0, IID_PPV_ARGS(&gameBackbuffer))) || !gameBackbuffer) {
         return;
@@ -742,13 +1055,17 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     gameBackbuffer->GetDesc(&bbDesc);
     const DXGI_FORMAT cleanFormat = canonicalNonSrgbFormat(bbDesc.Format);
 
+    if (handleDeviceLostLocked()) {
+        return;
+    }
+
     if (presenter_.isInitialized() &&
         (trackedSwapChain_ != gameSwapChain ||
          gameHwnd_ != scHwnd ||
          presenter_.width() != bbDesc.Width ||
          presenter_.height() != bbDesc.Height ||
          presenter_.format() != cleanFormat)) {
-        shutdownLocked(true);
+        shutdownLocked(true, L"swapchain or backbuffer changed");
     }
 
     if (!presenter_.isInitialized()) {
@@ -756,19 +1073,20 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
             failedBackend_ = configuredBackend_;
             updateMotionNeededLocked();
             telemetry_.initFailed = true;
-            std::wcsncpy(telemetry_.statusMessage, L"Failed to create child overlay HWND", 255);
+            copyWideTrunc(telemetry_.statusMessage, L"Failed to create child overlay HWND");
             return;
         }
         if (!presenter_.initialize(dev11.Get(), overlayHwnd_, bbDesc.Width, bbDesc.Height,
-                                   cleanFormat, 3, 0)) {
+                                   cleanFormat, 3, 0, /*createSwapChain=*/false)) {
             destroyOverlayWindow();
             failedBackend_ = configuredBackend_;
             updateMotionNeededLocked();
             telemetry_.initFailed = true;
-            std::wcsncpy(telemetry_.statusMessage, L"D3D12ProxyPresenter init failed", 255);
+            copyWideTrunc(telemetry_.statusMessage, L"D3D12ProxyPresenter init failed");
             return;
         }
         trackedSwapChain_ = gameSwapChain;
+        lastAppliedColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     }
 
     cachedDev11_ = dev11;
@@ -791,17 +1109,17 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
             const wchar_t* reason = backendUnavailableReasonLocked(configuredBackend_);
             if (configuredBackend_ == FrameGenerationBackend::AmdFsrFg) {
                 amdDllAvailable_ = false;
-                if (reason && reason[0]) std::wcsncpy(amdUnavailableReason_, reason, 255);
+                if (reason && reason[0]) copyWideTrunc(amdUnavailableReason_, reason);
             } else if (configuredBackend_ == FrameGenerationBackend::NvidiaDlssG) {
                 dlssgCapAvailable_ = false;
-                if (reason && reason[0]) std::wcsncpy(dlssgUnavailableReason_, reason, 255);
+                if (reason && reason[0]) copyWideTrunc(dlssgUnavailableReason_, reason);
             }
             failedBackend_ = configuredBackend_;
             updateMotionNeededLocked();
             telemetry_.initFailed = true;
-            std::wcsncpy(telemetry_.statusMessage,
-                         (reason && reason[0]) ? reason : L"FG backend init failed", 255);
-            shutdownLocked(true);
+            copyWideTrunc(telemetry_.statusMessage,
+                          (reason && reason[0]) ? reason : L"FG backend init failed");
+            shutdownLocked(true, L"backend init failed");
             return;
         }
     }
@@ -836,10 +1154,6 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
                                  ? snap.renderHeight
                                  : (hasCachedRender ? lastValidRenderH_ : bbDesc.Height);
 
-    if (!ensureBridgeResources(dev11.Get(), ctx11.Get(), renderW, renderH, bbDesc.Width, bbDesc.Height, cleanFormat)) {
-        return;
-    }
-
     ++monotonicFrameIndex_;
     EvalHookCtx evalCtx{};
     evalCtx.manager = &manager_;
@@ -859,44 +1173,115 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     in.isHdr = hasSnap ? snap.colorIsHdr : false;
     in.isPauseOrMenu = !canGenerateThisFrame;
 
+    const DXGI_COLOR_SPACE_TYPE desiredCs = desiredSwapChainColorSpace(cleanFormat, in.isHdr);
+    if (desiredCs != lastAppliedColorSpace_) {
+        if (presenter_.setColorSpace(desiredCs)) {
+            lastAppliedColorSpace_ = desiredCs;
+        }
+    }
+
     const uint32_t slot = presenter_.nextSharedSlot();
+    BridgeFrameOutputs upscalerOut{};
+    const bool hasUpscalerBridge =
+        canGenerateThisFrame && UpscalerManager::instance().getLatestBridgeFrameOutputs(&upscalerOut);
+    const bool wineRuntime = isRunningUnderWine();
+    const bool sameD3D12Device =
+        !wineRuntime &&
+        hasUpscalerBridge &&
+        upscalerOut.d3d12Device != nullptr &&
+        upscalerOut.d3d12Device == presenter_.bridge().d3d12Device();
+    if (wineRuntime && hasUpscalerBridge && upscalerOut.d3d12Device != nullptr &&
+        upscalerOut.d3d12Device == presenter_.bridge().d3d12Device()) {
+        static bool s_loggedWineBypass = false;
+        if (!s_loggedWineBypass) {
+            s_loggedWineBypass = true;
+            EdpeLog(L"EDPE FgRuntime: Wine/Proton detected; bypassing zero-copy D3D12 handoff to isolate DXVK/vkd3d-proton queues");
+        }
+    }
+    bool borrowedUpscalerSlot = false;
+    bool slotAlreadyWaited = (waitedSlotForFrame_ == slot);
+
     if (canGenerateThisFrame) {
         // Ensure D3D12 (PrepareV2 + FG Present) from the previous use of this ring slot
         // has finished reading shared bridge textures before D3D11 overwrites them.
-        presenter_.waitForSharedSlotOnD3D11(ctx4.Get(), slot);
+        if (!slotAlreadyWaited) {
+            presenter_.waitForSharedSlotOnD3D11(ctx4.Get(), slot);
+            slotAlreadyWaited = true;
+        }
 
-        D3D11_TEXTURE2D_DESC mvDesc{};
-        snap.motionVectorsTex->GetDesc(&mvDesc);
-        if (mvDesc.Width == renderW && mvDesc.Height == renderH &&
-            mvDesc.Format == DXGI_FORMAT_R16G16_FLOAT) {
-            ctx11->CopyResource(sharedMvec_[slot].d3d11.Get(), snap.motionVectorsTex);
+        if (sharedMvec_[slot].isValid() && snap.motionVectorsTex == sharedMvec_[slot].d3d11.Get() &&
+            sharedMvec_[slot].width == renderW && sharedMvec_[slot].height == renderH) {
             in.motionVectors = sharedMvec_[slot].d3d12.Get();
+        } else {
+            D3D11_TEXTURE2D_DESC mvDesc{};
+            snap.motionVectorsTex->GetDesc(&mvDesc);
+            if (mvDesc.Width == renderW && mvDesc.Height == renderH &&
+                mvDesc.Format == DXGI_FORMAT_R16G16_FLOAT) {
+                if (sameD3D12Device && snap.motionVectorsTex == upscalerOut.motionD3D11 &&
+                    upscalerOut.motionD3D12) {
+                    in.motionVectors = upscalerOut.motionD3D12;
+                    borrowedUpscalerSlot = true;
+                } else if (ensureSharedMvecSlot(dev11.Get(), slot, renderW, renderH)) {
+                    ctx11->CopyResource(sharedMvec_[slot].d3d11.Get(), snap.motionVectorsTex);
+                    in.motionVectors = sharedMvec_[slot].d3d12.Get();
+                }
+            }
         }
         bool depthCopied = false;
-        if (snap.depthTex) {
+        if (snap.depthTex && sharedDepth_[slot].isValid() &&
+            snap.depthTex == sharedDepth_[slot].d3d11.Get() &&
+            sharedDepth_[slot].width == renderW && sharedDepth_[slot].height == renderH) {
+            in.depth = sharedDepth_[slot].d3d12.Get();
+            depthCopied = true;
+        } else if (snap.depthTex) {
             D3D11_TEXTURE2D_DESC dDesc{};
             snap.depthTex->GetDesc(&dDesc);
             if (dDesc.Width == renderW && dDesc.Height == renderH &&
                 dDesc.MipLevels == 1 && dDesc.ArraySize == 1 &&
-                dDesc.SampleDesc.Count == 1 &&
-                (dDesc.Format == DXGI_FORMAT_R32_FLOAT ||
-                 dDesc.Format == DXGI_FORMAT_R32_TYPELESS ||
-                 dDesc.Format == DXGI_FORMAT_D32_FLOAT)) {
-                ctx11->CopyResource(sharedDepth_[slot].d3d11.Get(), snap.depthTex);
-                in.depth = sharedDepth_[slot].d3d12.Get();
-                depthCopied = true;
+                dDesc.SampleDesc.Count == 1) {
+                if (sameD3D12Device && snap.depthTex == upscalerOut.depthD3D11 &&
+                    upscalerOut.depthD3D12 && dDesc.Format == DXGI_FORMAT_R32_FLOAT) {
+                    in.depth = upscalerOut.depthD3D12;
+                    depthCopied = true;
+                    borrowedUpscalerSlot = true;
+                } else if ((dDesc.Format == DXGI_FORMAT_R32_FLOAT ||
+                            dDesc.Format == DXGI_FORMAT_R32_TYPELESS ||
+                            dDesc.Format == DXGI_FORMAT_D32_FLOAT) &&
+                           ensureSharedDepthSlot(dev11.Get(), slot, renderW, renderH)) {
+                    ctx11->CopyResource(sharedDepth_[slot].d3d11.Get(), snap.depthTex);
+                    in.depth = sharedDepth_[slot].d3d12.Get();
+                    depthCopied = true;
+                }
             }
         }
-        if (!depthCopied && extractDepthToShared(ctx11.Get(), snap.depthSrv, renderW, renderH, slot)) {
+        if (!depthCopied &&
+            ensureSharedDepthSlot(dev11.Get(), slot, renderW, renderH) &&
+            ensureDepthExtractCs(dev11.Get()) &&
+            extractDepthToShared(ctx11.Get(), snap.depthSrv, renderW, renderH, slot)) {
             in.depth = sharedDepth_[slot].d3d12.Get();
         }
+        DXGI_FORMAT hudlessRawFmt = DXGI_FORMAT_UNKNOWN;
         if (snap.hudlessColorTex) {
             D3D11_TEXTURE2D_DESC hlDesc{};
             snap.hudlessColorTex->GetDesc(&hlDesc);
+            hudlessRawFmt = hlDesc.Format;
             if (hlDesc.Width == bbDesc.Width && hlDesc.Height == bbDesc.Height &&
                 areCopyCompatible(hlDesc.Format, cleanFormat)) {
-                ctx11->CopyResource(sharedHudless_[slot].d3d11.Get(), snap.hudlessColorTex);
-                in.hudlessColor = sharedHudless_[slot].d3d12.Get();
+                if (sameD3D12Device && snap.hudlessColorTex == upscalerOut.outputD3D11 &&
+                    upscalerOut.outputD3D12 && hlDesc.Format == cleanFormat) {
+                    in.hudlessColor = upscalerOut.outputD3D12;
+                    borrowedUpscalerSlot = true;
+                } else if (ensureSharedHudlessSlot(slot, bbDesc.Width, bbDesc.Height, cleanFormat)) {
+                    ctx11->CopyResource(sharedHudless_[slot].d3d11.Get(), snap.hudlessColorTex);
+                    in.hudlessColor = sharedHudless_[slot].d3d12.Get();
+                }
+            }
+        }
+        if (borrowedUpscalerSlot) {
+            static bool s_loggedD3D12Handoff = false;
+            if (!s_loggedD3D12Handoff) {
+                s_loggedD3D12Handoff = true;
+                EdpeLog(L"EDPE FgRuntime: zero-copy D3D12 handoff active on shared ID3D12Device");
             }
         }
         // When hudlessColor is available, let both AMD FSR FG and NVIDIA DLSS-G derive
@@ -906,14 +1291,15 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         // kBufferTypeUIColorAndAlpha with UI recomposition causes DLSS-G to treat
         // Pass 54 on-foot HUD pixels as non-UI and ghost/warp them.
         if (!in.hudlessColor && (snap.uiHdrSrv || snap.uiLdrSrv || snap.uiMultSrv)) {
-            if (uiPackPass_.pack(snap.uiHdrSrv,
-                                  snap.uiLdrSrv,
-                                  snap.uiMultSrv,
-                                  snap.uiMultSrv != nullptr,
-                                  bbDesc.Width,
-                                  bbDesc.Height,
-                                  sharedUi_[slot].d3d11.Get(),
-                                  sharedUiUav_[slot].Get())) {
+            if (ensureSharedUiSlot(dev11.Get(), ctx11.Get(), slot, bbDesc.Width, bbDesc.Height) &&
+                uiPackPass_.pack(snap.uiHdrSrv,
+                                 snap.uiLdrSrv,
+                                 snap.uiMultSrv,
+                                 snap.uiMultSrv != nullptr,
+                                 bbDesc.Width,
+                                 bbDesc.Height,
+                                 sharedUi_[slot].d3d11.Get(),
+                                 sharedUiUav_[slot].Get())) {
                 in.packedUiColorAndAlpha = sharedUi_[slot].d3d12.Get();
             }
         }
@@ -924,8 +1310,47 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         in.motionScaleY = snap.motionScaleY;
         in.cameraNow = snap.cameraNow;
         in.cameraPrevious = snap.cameraPrevious;
+        in.motionVectorsDilated = snap.motionVectorsDilated;
         in.isPauseOrMenu = !(in.depth != nullptr && in.motionVectors != nullptr);
         evalCtx.enabled = true;
+        if (manager_.selectedBackend() == FrameGenerationBackend::NvidiaDlssG) {
+            if (!hasLoggedDlssgInputs_ ||
+                snap.motionVectorsDilated != lastLoggedDlssgDilated_ ||
+                std::fabs(snap.viewmodelNearScale - lastLoggedViewmodelNearScale_) > 1e-3f ||
+                hudlessRawFmt != lastLoggedHudlessFmt_ ||
+                bbDesc.Format != lastLoggedBbRawFmt_ ||
+                cleanFormat != lastLoggedBbCleanFmt_ ||
+                renderW != lastLoggedDlssgRenderW_ ||
+                renderH != lastLoggedDlssgRenderH_ ||
+                bbDesc.Width != lastLoggedDlssgOutW_ ||
+                bbDesc.Height != lastLoggedDlssgOutH_ ||
+                in.isHdr != lastLoggedDlssgHdr_) {
+                hasLoggedDlssgInputs_ = true;
+                lastLoggedDlssgDilated_ = snap.motionVectorsDilated;
+                lastLoggedViewmodelNearScale_ = snap.viewmodelNearScale;
+                lastLoggedHudlessFmt_ = hudlessRawFmt;
+                lastLoggedBbRawFmt_ = bbDesc.Format;
+                lastLoggedBbCleanFmt_ = cleanFormat;
+                lastLoggedDlssgRenderW_ = renderW;
+                lastLoggedDlssgRenderH_ = renderH;
+                lastLoggedDlssgOutW_ = bbDesc.Width;
+                lastLoggedDlssgOutH_ = bbDesc.Height;
+                lastLoggedDlssgHdr_ = in.isHdr;
+                wchar_t dlssgMsg[256]{};
+                std::swprintf(
+                    dlssgMsg, 256,
+                    L"EDPE FgRuntime: DLSS-G inputs dilated=%d viewmodelNearScale=%.4f hudlessFmt=%u bbRawFmt=%u bbCleanFmt=%u render=%ux%u out=%ux%u hdr=%d",
+                    snap.motionVectorsDilated ? 1 : 0,
+                    snap.viewmodelNearScale,
+                    static_cast<unsigned>(hudlessRawFmt),
+                    static_cast<unsigned>(bbDesc.Format),
+                    static_cast<unsigned>(cleanFormat),
+                    renderW, renderH,
+                    bbDesc.Width, bbDesc.Height,
+                    in.isHdr ? 1 : 0);
+                EdpeLog(dlssgMsg);
+            }
+        }
     } else {
         in.cameraNow.worldFromView[0] = 1.0f;
         in.cameraNow.worldFromView[5] = 1.0f;
@@ -944,12 +1369,32 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
             : (requestedMultiplier_ > 1 ? requestedMultiplier_ - 1u : 1u);
     manager_.setRequestedExtraFrames(requestedExtra);
 
+    if (borrowedUpscalerSlot && upscalerOut.doneFence && upscalerOut.doneFenceValue > 0) {
+        if (ID3D12CommandQueue* pq = presenter_.bridge().commandQueue()) {
+            pq->Wait(upscalerOut.doneFence, upscalerOut.doneFenceValue);
+        }
+    }
+
     presenter_.setPrePresentCallback(&prePresentFgCallback, &evalCtx);
     HRESULT presentHr = E_FAIL;
     double copyMs = 0.0;
+    double prepareMs = 0.0;
     const bool presentedOk = presenter_.presentFromD3D11Texture(
-        ctx4.Get(), gameBackbuffer.Get(), syncInterval, flags, &presentHr, &copyMs, canGenerateThisFrame);
+        ctx4.Get(), gameBackbuffer.Get(), syncInterval, flags, &presentHr, &copyMs, slotAlreadyWaited, &prepareMs);
     presenter_.setPrePresentCallback(nullptr, nullptr);
+
+    if (borrowedUpscalerSlot) {
+        auto& um = UpscalerManager::instance();
+        if (const uint64_t doneFence = presenter_.lastPresentDoneFence(); doneFence != 0) {
+            um.recordBridgeSlotExternalFence(
+                upscalerOut.slot, presenter_.bridge().d12ToD11Fence12(), doneFence);
+        }
+        ID3D12Fence* extFence = nullptr;
+        uint64_t extVal = 0;
+        if (presenter_.lastPresentedExternalFence(&extFence, &extVal)) {
+            um.recordBridgeSlotExternalFence(upscalerOut.slot, extFence, extVal);
+        }
+    }
 
     const bool isNv = (manager_.selectedBackend() == FrameGenerationBackend::NvidiaDlssG);
     nvidiaFgActive_.store(presentedOk && isNv, std::memory_order_relaxed);
@@ -962,11 +1407,13 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     reflexLimiterActive_.store(rlActive, std::memory_order_relaxed);
 
     lastCopyMs_ = copyMs;
+    lastPrepareMs_ = prepareMs;
 
     const auto& mgrDiag = manager_.diagnostics();
     telemetry_.active = presentedOk;
     telemetry_.activeBackend = manager_.selectedBackend();
     telemetry_.pausedForMenu = in.isPauseOrMenu;
+    telemetry_.inGameVsyncActive = (presentedOk && syncInterval > 0);
     telemetry_.generatedFramesThisCycle = mgrDiag.generatedFramesThisCycle;
     telemetry_.presentedFramesThisCycle = mgrDiag.presentedFramesThisCycle;
     telemetry_.totalGeneratedFrames = mgrDiag.totalGeneratedFrames;
@@ -974,6 +1421,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     telemetry_.presentedFps = mgrDiag.presentedFps;
     telemetry_.fgGpuTimeMs = mgrDiag.fgGpuTimeMs;
     telemetry_.d3d12CopyMs = lastCopyMs_;
+    telemetry_.d3d12PrepareMs = lastPrepareMs_;
     if (const auto* activeB = manager_.activeBackend()) {
         telemetry_.maxFramesToGenerate = activeB->maxFramesToGenerate();
         telemetry_.dynamicMfgSupported = activeB->isDynamicMfgSupported();
@@ -981,15 +1429,61 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         telemetry_.maxFramesToGenerate = 0;
         telemetry_.dynamicMfgSupported = false;
     }
-    std::wcsncpy(telemetry_.statusMessage, mgrDiag.statusMessage, 255);
+    copyWideTrunc(telemetry_.statusMessage, mgrDiag.statusMessage);
 
-    if (presentedOk && SUCCEEDED(presentHr)) {
+    // After the status copy above, so the failure message is not overwritten. This frame was presented already.
+    const bool backendFaulted = handleBackendFaultLocked();
+
+    bool latchedEvalFailure = false;
+    if (!backendFaulted && presentedOk && SUCCEEDED(presentHr)) {
+        if (!evalCtx.enabled || in.isPauseOrMenu || evalCtx.evalOk) {
+            evalFailureGate_.reset();
+        } else if (evalFailureGate_.onFailure()) {
+            wchar_t reasonBuf[256]{};
+            const wchar_t* reason = backendUnavailableReasonLocked(configuredBackend_);
+            if (reason && reason[0]) {
+                std::wcsncpy(reasonBuf, reason, 255);
+            }
+            wchar_t msg[384]{};
+            if (reasonBuf[0]) {
+                std::swprintf(msg, 384,
+                              L"EDPE FG: backend evaluate failed %u times in a row (%ls); turning frame generation off until reselected",
+                              fg_logic::kMaxConsecutiveEvalFailures, reasonBuf);
+            } else {
+                std::swprintf(msg, 384,
+                              L"EDPE FG: backend evaluate failed %u times in a row; turning frame generation off until reselected",
+                              fg_logic::kMaxConsecutiveEvalFailures);
+            }
+            EdpeLog(msg);
+
+            const FrameGenerationBackend failing = configuredBackend_;
+            shutdownLocked(false, L"persistent evaluate failure");
+            failedBackend_ = failing;
+            updateMotionNeededLocked();
+            telemetry_.initFailed = true;
+            if (reasonBuf[0]) {
+                std::swprintf(telemetry_.statusMessage, 256,
+                              L"Off: %.180ls. Select frame generation again to retry.", reasonBuf);
+            } else {
+                std::wcsncpy(telemetry_.statusMessage,
+                             L"Off: the frame generation provider failed. Select frame generation again to retry.", 255);
+            }
+            latchedEvalFailure = true;
+        }
+    }
+
+    if (backendFaulted || latchedEvalFailure) {
+        const bool ok = presentedOk && SUCCEEDED(presentHr);
+        if (outPresentedViaProxy) *outPresentedViaProxy = ok;
+        if (ok && outProxyPresentHr) *outProxyPresentHr = presentHr;
+    } else if (presentedOk && SUCCEEDED(presentHr)) {
         if (outPresentedViaProxy) *outPresentedViaProxy = true;
+        if (outProxyPresentHr) *outProxyPresentHr = presentHr;
     } else {
         // Fail open back to native D3D11 swapchain if proxy presentation ever fails.
         std::wstring msg = L"[EDPE][FG] Proxy present failed; falling back to native Present.";
         EdpeLog(msg.c_str());
-        shutdownLocked();
+        shutdownLocked(false, L"proxy present failed");
         if (outPresentedViaProxy) *outPresentedViaProxy = false;
     }
 }
@@ -1031,6 +1525,38 @@ const wchar_t* FgRuntime::backendUnavailableReasonLocked(FrameGenerationBackend 
         if (dlssgUnavailableReason_[0]) return dlssgUnavailableReason_;
     }
     return L"";
+}
+
+bool FgRuntime::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+                                             uint32_t renderW,
+                                             uint32_t renderH,
+                                             MotionPassExternalOutputs* out) {
+    if (!ctx4 || !out || !renderW || !renderH) return false;
+    if (!motionNeeded_.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (configuredBackend_ == FrameGenerationBackend::Off ||
+        !motionNeeded_.load(std::memory_order_relaxed) ||
+        !presenter_.isInitialized() || !cachedDev11_) {
+        return false;
+    }
+    const uint32_t slot = presenter_.nextSharedSlot();
+    if (!ensureSharedDepthSlot(cachedDev11_.Get(), slot, renderW, renderH) ||
+        !ensureSharedMvecSlot(cachedDev11_.Get(), slot, renderW, renderH)) {
+        return false;
+    }
+    if (!sharedMvecUav_[slot] || !sharedMvecSrv_[slot] ||
+        !sharedDepthUav_[slot] || !sharedDepthSrv_[slot]) {
+        return false;
+    }
+    presenter_.waitForSharedSlotOnD3D11(ctx4, slot);
+    waitedSlotForFrame_ = slot;
+    out->motionTex = sharedMvec_[slot].d3d11.Get();
+    out->motionUav = sharedMvecUav_[slot].Get();
+    out->motionSrv = sharedMvecSrv_[slot].Get();
+    out->depthTex = sharedDepth_[slot].d3d11.Get();
+    out->depthUav = sharedDepthUav_[slot].Get();
+    out->depthSrv = sharedDepthSrv_[slot].Get();
+    return true;
 }
 
 } // namespace edpe

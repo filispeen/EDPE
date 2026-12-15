@@ -12,7 +12,7 @@ Authoritative technical roadmap for **EDPE (Elite Dangerous Performance Enhanced
 
 Add modern temporal reconstruction, Frame Generation, and low-latency pacing to Elite Dangerous without depending on native Cobra engine support:
 
-- **Temporal Upscaling & Anti-Aliasing:** NVIDIA DLAA / DLSS SR, AMD FSR 3.1.2 (D3D11), Native D3D11 TAA *(shipped)*; Intel XeSS (XMX/DP4a), AMD FSR 4 (4.1.2), DittoSR *(Phase 16)*; NVIDIA DLSS-NR *(Phase 18)*.
+- **Temporal Upscaling & Anti-Aliasing:** NVIDIA DLAA / DLSS SR, AMD FSR 3.1.2 (D3D11), Native D3D11 TAA / TAAv2 *(shipped)*; AMD FSR 4.1.2 *(verified, by DoctorEvil)*, DittoSR *(implemented natively on D3D11 SM 5.0)*, Intel XeSS (XMX/DP4a) *(Phase 16)*; NVIDIA DLSS-NR *(Phase 18)*.
 - **Frame Generation (via D3D11/D3D12 interop):** AMD FSR Frame Generation *(verified)*; NVIDIA Streamline DLSS-G / MFG *(capability-gated, awaiting Ada/Blackwell validation)*.
 - **Low Latency:** NVIDIA Reflex (On / On+Boost) and AMD Anti-Lag / Anti-Lag 2 — standalone and coupled with FG *(Phase 17)*.
 - **Ecosystem Compatibility:** Transparent proxy chaining and co-existence with ReShade, EDHM / 3Dmigoto, RTSS, and Special K *(Phase 19)*.
@@ -42,11 +42,12 @@ flowchart TD
         DLSS["NVIDIA DLAA / DLSS SR"]
         FSR["AMD FSR 3.1.2 (D3D11)"]
         TAA["Native D3D11 TAA"]
-        DX12SR["D3D12 Bridge SR<br/>(XeSS / FSR 4 / DittoSR)"]
+        Ditto["DittoSR 0.7.0 (Native D3D11)"]
+        DX12SR["D3D12 Bridge SR<br/>(FSR 4.1.2 / XeSS)"]
     end
 
-    Inputs --> DLSS & FSR & TAA & DX12SR
-    DLSS & FSR & TAA & DX12SR --> World["Native-Res HUD-Less World"]
+    Inputs --> DLSS & FSR & TAA & Ditto & DX12SR
+    DLSS & FSR & TAA & Ditto & DX12SR --> World["Native-Res HUD-Less World"]
 
     World --> UIComp["UiLayer / UiCompositePass"]
     World --> Bridge["D3D11D3D12Bridge<br/>(NT Handles + Shared Fences)"]
@@ -59,7 +60,7 @@ flowchart TD
 ```
 
 ### Key Vendor-Neutral Contracts
-- **Upscaling (`src/temporal_inputs.h`, `src/upscaler_backend.h`):** `TemporalFrameInputs`, `UpscalerBackend` (`None`, `NvidiaDlss`, `AmdFsr`, `Taa`; Phase 16 adds `IntelXess`, `AmdFsr4`, `DittoSr`), `UpscaleMode` (`Native`, `NativeAA`, `Quality`, `Balanced`, `Performance`, `UltraPerformance`), `IUpscalerBackend`, `UpscalerManager`.
+- **Upscaling (`src/temporal_inputs.h`, `src/upscaler_backend.h`):** `TemporalFrameInputs`, `UpscalerBackend` (`None`, `NvidiaDlss`, `AmdFsr` [3.1.2 / 4.1.2 provider], `Taa`, `BasicTaa`, `DittoSr`; Phase 16A will add `IntelXess`), `UpscaleMode` (`Native`, `NativeAA`, `Quality`, `Balanced`, `Performance`, `UltraPerformance`), `IUpscalerBackend`, `UpscalerManager`.
 - **Frame Generation (`src/fg_backend.h`):** Strictly decoupled from `UpscalerBackend` so cross-vendor SR + FG (e.g. DLSS SR + AMD FSR FG) works whenever vendor capabilities allow. Core types: `FrameGenerationBackend` (`Off`, `AmdFsrFg`, `NvidiaDlssG`), `FrameGenerationInputs` (bridged D3D12 `hudlessColor`, `packedUiColorAndAlpha` / 3-layer UI, `depth`, `motionVectors`, camera matrices, monotonic `frameIndex`, `isPauseOrMenu`), `IFrameGenerationBackend`, `FrameGenerationManager`.
 - **Low Latency (Phase 17):** `ILatencyBackend` decoupling NVIDIA Reflex (NvAPI / Streamline) and AMD Anti-Lag / Anti-Lag 2 from hooks.
 - **Control Surface (`src/ui.cpp`, `src/perf_overlay.cpp`):** Dear ImGui (`F5` settings panel, `F7` real-time telemetry HUD). Unsupported options are capability-gated and greyed out with explanations.
@@ -112,18 +113,12 @@ Reference: `docs/phase-16-intel-xess-research.md`. All three run behind `IUpscal
 - **Conventions & Modes:** Map Halton (2,3) jitter, exposure scale, and history reset. Support `Native AA` (1.0x), `Ultra Quality Plus` (1.3x), `Ultra Quality` (1.4x/1.5x), `Quality` (1.7x), `Balanced` (2.0x), `Performance` (2.3x), `Ultra Performance` (3.0x).
 - **Diagnostics:** Query `xessGetProperties` to report active hardware model (**XMX** on Intel Arc vs universal **DP4a** on NVIDIA/AMD/older Intel) in ImGui and `edpe.log`.
 
-#### 16B. AMD FSR 4 (4.1.2, Issue [#27](https://github.com/filispeen/EDPE/issues/27))
-- **Motivation:** AMD's driver-level FSR 3.1 → FSR 4 override only covers D3D12 apps; Elite (D3D11) needs an in-process bridge for Radeon RX 7000 / 9000 GPUs.
-- **Execution:** Share color, depth, and motion vectors over `D3D11D3D12Bridge`, dispatch FSR 4 on D3D12 via AMD's signed loader/upscaler DLLs, synchronize back to D3D11 via shared fence.
-- **Runtime & Packaging:**
-  - Support optional Agility SDK `D3D12Core.dll` beside `dxgi.dll`, falling back cleanly to the system D3D12 runtime when absent.
-  - Keep AMD's signed DLLs out of git (fetch at build time like `external/ffx-sdk`); verify FidelityFX SDK license terms before release packaging.
-  - Select the highest `4.x` provider exposed by AMD's runtime and refuse to run a `3.x` provider under the `AMD FSR 4.1.2` label.
+#### 16B. AMD FSR 4 (4.1.2, Issue [#27](https://github.com/filispeen/EDPE/issues/27)) — Verified In-Game (by DoctorEvil)
+- **Implemented & Verified:** `Fsr4Engine` (`src/amd_fsr4_engine.cpp/.h`), `fsr4_logic.h`, `guarded_call.h`, and `tools/fetch_fsr4_runtime.py` share color, depth, and motion vectors over `D3D11D3D12Bridge`, dispatch AMD's signed `amd_fidelityfx_loader_dx12.dll` / `amd_fidelityfx_upscaler_dx12.dll` (FidelityFX SDK v2.4.0) with optional Agility SDK `D3D12/D3D12Core.dll`, select the highest `4.x` provider (never labeling `3.x` as FSR 4.1.2), release FSR 4 resources when inactive to optimize VRAM, and fall back seamlessly to D3D11 FSR 3.1.2 on HDR input or errors.
 
-#### 16C. DittoSR (Evaluated Against FSR 3.1.2)
-- **Motivation:** Integrate [DittoSR](https://github.com/Vancete/DittoSR) (MIT-licensed lightweight temporal upscaler derived from Qualcomm Snapdragon GSR 2, shipped as a DX12 FidelityFX API provider) and benchmark image quality and GPU cost against EDPE's existing FSR 3.1.2 backend.
-- **Execution:** Dispatch over `D3D11D3D12Bridge` via its DX12 FidelityFX API provider, or evaluate a native D3D11 port of its four HLSL compute passes if interop cost outweighs its lighter shader budget.
-- **Validation:** Benchmark GPU frame time and visual stability (shimmering, fine geometry, high upscale ratios) against FSR 3.1.2 using EDPE's multi-backend comparison capture workflow.
+#### 16C. DittoSR (Native D3D11 SM 5.0) — Implemented
+- **Implemented:** Integrated [DittoSR 0.7.0](https://github.com/Vancete/DittoSR) (MIT-licensed, derived from Qualcomm Snapdragon GSR 2 under BSD 3-Clause) **natively on D3D11 SM 5.0** (`src/dittosr_pass.cpp/.h`, `src/dittosr_shader.h`, `DittoSrUpscalerBackend`, `Backend=6`) — running its 4 compute passes (`convert`, `motion` [fused at 1x], `upscale`, `sharpen`) directly on Cobra's D3D11 device with zero D3D12 bridge copy overhead and zero external DLLs.
+- **Validation Remaining:** Benchmark in-game GPU frame time and visual stability (shimmering, fine geometry, high upscale ratios) against FSR 3.1.2 using EDPE's multi-backend comparison capture workflow.
 
 ---
 

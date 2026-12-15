@@ -97,11 +97,20 @@ void SamplerBiasManager::registerSampler(
     count_.store(n + 1, std::memory_order_release);
 }
 
+void SamplerBiasManager::refreshActiveVariantKey() noexcept {
+    const uint64_t key = makeVariantKey(
+        targetBiasQ_.load(std::memory_order_relaxed),
+        forceAniso16x_.load(std::memory_order_relaxed),
+        nativeTaaBiasGuard_.load(std::memory_order_relaxed));
+    activeVariantKey_.store(key, std::memory_order_release);
+}
+
 void SamplerBiasManager::setTargetBias(float bias) {
     const float clean = std::isfinite(bias) ? std::clamp(bias, -3.0f, 2.0f) : 0.0f;
     const int q = quantizeBias(clean);
     targetBiasFloat_.store(static_cast<float>(q) * 0.01f, std::memory_order_relaxed);
     targetBiasQ_.store(q, std::memory_order_release);
+    refreshActiveVariantKey();
 }
 
 float SamplerBiasManager::getTargetBias() const {
@@ -114,6 +123,7 @@ int SamplerBiasManager::getTargetBiasQ() const {
 
 void SamplerBiasManager::setForceAniso16x(bool enable) {
     forceAniso16x_.store(enable, std::memory_order_release);
+    refreshActiveVariantKey();
 }
 
 bool SamplerBiasManager::getForceAniso16x() const {
@@ -122,6 +132,7 @@ bool SamplerBiasManager::getForceAniso16x() const {
 
 void SamplerBiasManager::setNativeTaaBiasGuard(bool enable) {
     nativeTaaBiasGuard_.store(enable, std::memory_order_release);
+    refreshActiveVariantKey();
 }
 
 bool SamplerBiasManager::getNativeTaaBiasGuard() const {
@@ -194,10 +205,7 @@ ID3D11SamplerState* SamplerBiasManager::getOrCreateVariantLocked(
 
 bool SamplerBiasManager::remapSamplers(
     UINT numSamplers, ID3D11SamplerState* const* inSamplers, ID3D11SamplerState** outSamplers) {
-    const int q = targetBiasQ_.load(std::memory_order_acquire);
-    const bool forceAniso = forceAniso16x_.load(std::memory_order_acquire);
-    const bool nativeGuard = nativeTaaBiasGuard_.load(std::memory_order_acquire);
-    const uint64_t key = makeVariantKey(q, forceAniso, nativeGuard);
+    const uint64_t key = activeVariantKey_.load(std::memory_order_acquire);
     if (key == 0ull || !inSamplers || !outSamplers || numSamplers == 0) {
         return false;
     }
@@ -225,7 +233,11 @@ bool SamplerBiasManager::remapSamplers(
                         biased = entry.activeSampler.load(std::memory_order_acquire);
                     }
                     if (!biased) {
-                        biased = getOrCreateVariantLocked(j, q, forceAniso, nativeGuard);
+                        biased = getOrCreateVariantLocked(
+                            j,
+                            targetBiasQ_.load(std::memory_order_acquire),
+                            forceAniso16x_.load(std::memory_order_acquire),
+                            nativeTaaBiasGuard_.load(std::memory_order_acquire));
                     }
                     if (biased && biased != s) {
                         outSamplers[i] = biased;
@@ -272,6 +284,7 @@ void SamplerBiasManager::resetForTests() {
     targetBiasFloat_.store(0.0f, std::memory_order_relaxed);
     forceAniso16x_.store(false, std::memory_order_release);
     nativeTaaBiasGuard_.store(false, std::memory_order_release);
+    activeVariantKey_.store(0ull, std::memory_order_release);
     remappedCallCount_.store(0, std::memory_order_relaxed);
     origCreateSampler_.store(nullptr, std::memory_order_release);
 }

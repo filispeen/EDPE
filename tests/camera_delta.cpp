@@ -1,4 +1,5 @@
 #include "camera_delta.h"
+#include "weapon_motion.h"
 
 #include <cmath>
 
@@ -699,6 +700,128 @@ int main() {
         if (hold.rejectionStreak != 0) return 143;
         hold.onCommit(false);
         if (hold.consecutiveHoldFrames != 0) return 144;
+    }
+
+    // 39. Issue #30: isOnFootViewmodelSubpass recognizes both hip-fire (depthB=0.0675 > 0.025)
+    // and ADS zoomed-FOV cb1 sub-passes (depthB=0.025 == worldNear, scaleX=3.19 vs 1.26), while
+    // rejecting world-FOV passes and non-cb1 same-depthB passes.
+    {
+        if (!edpe::isOnFootViewmodelSubpass(0.0675f, 1.2935f, 0.025f, 1.0525f, true)) return 145;
+        if (!edpe::isOnFootViewmodelSubpass(0.0675f, 1.2935f, 0.025f, 1.0525f, false)) return 146;
+        // ADS viewmodel sub-pass: depthB == worldNearRef (0.025), zoomed scaleX (3.1901 vs 1.2634).
+        if (!edpe::isOnFootViewmodelSubpass(0.025f, 3.1901f, 0.025f, 1.2634f, true)) return 147;
+        // Without cb1 sub-pass confirmation, same-depthB zoomed probe is rejected.
+        if (edpe::isOnFootViewmodelSubpass(0.025f, 3.1901f, 0.025f, 1.2634f, false)) return 148;
+        // Same depthB and same FOV (within 2%) is the world pass, not a viewmodel sub-pass.
+        if (edpe::isOnFootViewmodelSubpass(0.025f, 1.27f, 0.025f, 1.2634f, true)) return 149;
+        // Invalid / out-of-range near planes are rejected.
+        if (edpe::isOnFootViewmodelSubpass(0.25f, 3.1901f, 0.025f, 1.2634f, true)) return 150;
+        if (edpe::isOnFootViewmodelSubpass(0.005f, 3.1901f, 0.025f, 1.2634f, true)) return 151;
+    }
+
+    // 40. Issue #30: makeWeaponResolveJitter keeps unjittered ADS viewmodel MVs at (0,0)
+    // while world NPC pairs strip world jitter independently.
+    {
+        const auto vmUnjit = edpe::makeWeaponResolveJitter(0.25f, -0.33f, -0.25f, 0.16f, false, false);
+        if (vmUnjit.apply || vmUnjit.nowX != 0.0f || vmUnjit.prevX != 0.0f) return 152;
+        float mvX = 0.0f, mvY = 0.0f;
+        edpe::unjitterWeaponMotion(mvX, mvY, vmUnjit.nowX, vmUnjit.nowY, vmUnjit.prevX, vmUnjit.prevY, vmUnjit.apply);
+        if (std::fabs(mvX) > 1e-6f || std::fabs(mvY) > 1e-6f) return 153;
+
+        const auto worldJit = edpe::makeWeaponResolveJitter(0.25f, -0.33f, -0.25f, 0.16f, true, true);
+        if (!worldJit.apply || std::fabs(worldJit.nowX - 0.25f) > 1e-6f || std::fabs(worldJit.prevY - 0.16f) > 1e-6f) return 154;
+        // Stationary jittered draw has raw clip-space delta -(jitterNow - jitterPrev);
+        // unjitterWeaponMotion adds +(jitterNow - jitterPrev) to cancel it back to (0,0).
+        float wMvX = -(0.25f - (-0.25f));
+        float wMvY = -(-0.33f - 0.16f);
+        edpe::unjitterWeaponMotion(wMvX, wMvY, worldJit.nowX, worldJit.nowY, worldJit.prevX, worldJit.prevY, worldJit.apply);
+        if (std::fabs(wMvX) > 1e-6f || std::fabs(wMvY) > 1e-6f) return 155;
+
+        // Transition frame (prev unjittered -> cur jittered) strips only current jitter.
+        const auto transJit = edpe::makeWeaponResolveJitter(0.25f, -0.33f, -0.25f, 0.16f, true, false);
+        if (!transJit.apply || std::fabs(transJit.nowX - 0.25f) > 1e-6f || transJit.prevX != 0.0f) return 156;
+    }
+
+    // 41. Pure vertical thruster lift (+0.1364m Up, 0 Fwd, 0 Right) must NOT be misclassified
+    // as a cockpit head probe, while straight and 20-deg yaw/pitch head probes (+10.98cm Up, +8.09cm Fwd)
+    // continue to be caught.
+    {
+        auto verticalLift = identity();
+        verticalLift.worldFromView[7] = 0.1364f;
+        if (edpe::isStereoEyeOrIpdProbe(verticalLift, identity())) return 157;
+        if (edpe::isReflectionOrAuxiliaryCamera(verticalLift, identity())) return 158;
+
+        auto straightHeadProbe = identity();
+        straightHeadProbe.worldFromView[7] = 0.1098f;
+        straightHeadProbe.worldFromView[11] = 0.0809f;
+        if (!edpe::isStereoEyeOrIpdProbe(straightHeadProbe, identity())) return 159;
+        if (!edpe::isReflectionOrAuxiliaryCamera(straightHeadProbe, identity())) return 160;
+    }
+
+    // 42. Longitudinal speed variation / dt jitter during fast diagonal ship flight
+    // (speed ~ 5.8 m/frame, residual collinear with last_velocity at |res| == 0.1364m)
+    // must NOT be misclassified as an orthogonal stereo/cockpit head probe, whereas an actual
+    // cockpit head probe (+10.98cm Up, +8.09cm Fwd) during straight forward flight (5.0 m/frame)
+    // continues to be caught.
+    {
+        const edpe::Vec3 diagShipVel{0.5f, -5.2f, 2.5f};
+        const float diagSpeed = edpe::length(diagShipVel);
+        const float resScale = 0.1364f / diagSpeed;
+        auto decelFlight = identity();
+        decelFlight.worldFromView[3] = diagShipVel.x * (1.0f - resScale);
+        decelFlight.worldFromView[7] = diagShipVel.y * (1.0f - resScale);
+        decelFlight.worldFromView[11] = diagShipVel.z * (1.0f - resScale);
+        if (edpe::isStereoEyeOrIpdProbe(decelFlight, identity(), diagShipVel)) return 161;
+        if (edpe::isReflectionOrAuxiliaryCamera(decelFlight, identity(), diagShipVel)) return 162;
+
+        const edpe::Vec3 fwdFlightVel{0.0f, 0.0f, 5.0f};
+        auto fwdWithHeadProbe = identity();
+        fwdWithHeadProbe.worldFromView[7] = 0.1098f;
+        fwdWithHeadProbe.worldFromView[11] = 5.0f + 0.0809f;
+        if (!edpe::isStereoEyeOrIpdProbe(fwdWithHeadProbe, identity(), fwdFlightVel)) return 163;
+        if (!edpe::isReflectionOrAuxiliaryCamera(fwdWithHeadProbe, identity(), fwdFlightVel)) return 164;
+    }
+
+    // 43. Moderate lateral strafe (0.30 m/frame >= 0.25 m/frame) with collinear IPD-sized
+    // longitudinal speed jitter (0.0682 m or 0.1364 m) must NOT be flagged as an IPD probe.
+    {
+        const edpe::Vec3 lateralVel{0.30f, 0.0f, 0.0f};
+        for (float jitterStep : {0.0682f, 0.1364f}) {
+            auto strafeAccel = identity();
+            strafeAccel.worldFromView[3] = 0.30f + jitterStep;
+            if (edpe::isStereoEyeOrIpdProbe(strafeAccel, identity(), lateralVel)) return 165;
+            if (edpe::isReflectionOrAuxiliaryCamera(strafeAccel, identity(), lateralVel)) return 166;
+        }
+    }
+
+    // 44. decideHudFinalizeActions (Issue #59): decouple HUD-mask cleanup from
+    // CB0/CB1 jitter-state reset so 0-draw frames before main camera commit keep
+    // CB0 jitter tracking intact while never recording a 0-draw HUD mask as valid.
+    {
+        // Case 1: HUD mask not cleared -> clear both HUD state and jitter tracking; never record valid.
+        const auto a1 = edpe::decideHudFinalizeActions(false, 0, false);
+        if (!a1.clearHudState || !a1.clearJitterTracking || a1.recordValidHudMask) return 167;
+        const auto a1b = edpe::decideHudFinalizeActions(false, 5, false);
+        if (!a1b.clearHudState || !a1b.clearJitterTracking || a1b.recordValidHudMask) return 168;
+        const auto a1c = edpe::decideHudFinalizeActions(false, 0, true);
+        if (!a1c.clearHudState || !a1c.clearJitterTracking || a1c.recordValidHudMask) return 169;
+        const auto a1d = edpe::decideHudFinalizeActions(false, 5, true);
+        if (!a1d.clearHudState || !a1d.clearJitterTracking || a1d.recordValidHudMask) return 170;
+
+        // Case 2: Key Issue #59 case — HUD mask cleared, 0 draws, main camera not committed this frame.
+        // Must clear HUD state, MUST NOT clear CB0/CB1 jitter tracking, MUST NOT record valid HUD mask.
+        const auto a2 = edpe::decideHudFinalizeActions(true, 0, false);
+        if (!a2.clearHudState || a2.clearJitterTracking || a2.recordValidHudMask) return 171;
+
+        // Case 3: HUD mask cleared, 0 draws, main camera committed this frame -> clear both, never record valid.
+        const auto a3 = edpe::decideHudFinalizeActions(true, 0, true);
+        if (!a3.clearHudState || !a3.clearJitterTracking || a3.recordValidHudMask) return 172;
+
+        // Case 4: HUD mask cleared, draws > 0 -> record valid HUD mask regardless of mainCameraCommitted.
+        const auto a4a = edpe::decideHudFinalizeActions(true, 12, false);
+        if (a4a.clearHudState || a4a.clearJitterTracking || !a4a.recordValidHudMask) return 173;
+        const auto a4b = edpe::decideHudFinalizeActions(true, 12, true);
+        if (a4b.clearHudState || a4b.clearJitterTracking || !a4b.recordValidHudMask) return 174;
     }
 
     return 0;

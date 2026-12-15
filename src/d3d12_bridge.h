@@ -7,8 +7,26 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <string>
 
 namespace edpe {
+
+struct SharedD3D12Device;
+
+// Zero-copy D3D11/D3D12 resource handles from the most recent upscaler evaluation on a slot.
+struct BridgeFrameOutputs {
+    ID3D12Device* d3d12Device = nullptr;
+    uint32_t slot = 0;
+    ID3D12Fence* doneFence = nullptr;
+    uint64_t doneFenceValue = 0;
+    ID3D11Texture2D* motionD3D11 = nullptr;
+    ID3D12Resource* motionD3D12 = nullptr;
+    ID3D11Texture2D* depthD3D11 = nullptr;
+    ID3D12Resource* depthD3D12 = nullptr;
+    ID3D11Texture2D* outputD3D11 = nullptr;
+    ID3D12Resource* outputD3D12 = nullptr;
+};
 
 // Shared cross-API texture owned by D3D11 and opened on D3D12 via NT handle.
 struct SharedBridgeTexture {
@@ -41,9 +59,20 @@ public:
     D3D11D3D12Bridge(const D3D11D3D12Bridge&) = delete;
     D3D11D3D12Bridge& operator=(const D3D11D3D12Bridge&) = delete;
 
-    // Initializes secondary D3D12 device, high-priority queue, command allocators, and shared fence
-    // on the exact DXGI adapter backing d3d11Device.
-    bool initialize(ID3D11Device* d3d11Device);
+    // Initializes secondary D3D12 device, direct command queue, command allocators, and shared fence
+    // on the exact DXGI adapter backing d3d11Device (reusing an existing shared ID3D12Device for the
+    // same d3d11Device + adapter when compatible).
+    // When agilitySdkDir is non-null and holds D3D12Core.dll, the device is created through
+    // ID3D12DeviceFactory from that Agility SDK runtime (some system runtimes, such as the Windows 10 inbox
+    // one, may not offer FSR 4.1.2); if that fails the bridge falls back to the system D3D12 runtime.
+    bool initialize(ID3D11Device* d3d11Device, const wchar_t* agilitySdkDir = nullptr);
+
+    // Returns "<moduleDir>\\D3D12\\" if D3D12Core.dll is staged beside this module, or an empty string.
+    static std::wstring stagedAgilitySdkDir();
+
+    // True when the D3D12 device was created through ID3D12DeviceFactory for the requested Agility SDK version:
+    // from the side-loaded D3D12Core.dll, or from a system runtime that already provides that version.
+    bool usingAgilitySdk() const { return usingAgilitySdk_; }
 
     // Drains pending GPU work and releases all D3D12/shared resources.
     void shutdown();
@@ -84,6 +113,20 @@ public:
     // Enqueues a pure GPU-side wait on D3D11 for a prior D3D12 submission fence value.
     bool waitOnD3D11(ID3D11DeviceContext4* ctx4, uint64_t d12DoneFence) const;
 
+    // Enqueues a pure GPU-side wait on D3D11 for the given allocator ring slot's last D3D12 work
+    // (plus any external fences attached via recordSlotExternalFence).
+    bool waitSlotOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot);
+
+    // Records an external D3D12 fence (e.g. from another bridge or DLSS-G async optical flow)
+    // that must complete before `slot` is overwritten on D3D11 or D3D12.
+    void recordSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value);
+
+    // Queues GPU waits for any pending external fences recorded on `slot` onto D3D11 (no-op if none).
+    bool waitSlotExternalWaitsOnD3D11(ID3D11DeviceContext4* ctx4, uint32_t slot);
+
+    // Returns true if an external D3D12 fence is recorded on `slot` (populates first active fence).
+    bool getSlotExternalFence(uint32_t slot, ID3D12Fence** outFence, uint64_t* outValue) const;
+
     // Blocks CPU until all previously submitted D3D12 work completes (used on resize/shutdown).
     void waitGpuIdle();
 
@@ -107,6 +150,7 @@ public:
     ID3D11Fence* d11ToD12Fence11() const { return d11ToD12Fence11_.Get(); }
     ID3D12Fence* d12ToD11Fence12() const { return d12ToD11Fence12_.Get(); }
     ID3D11Fence* d12ToD11Fence11() const { return d12ToD11Fence11_.Get(); }
+    uint64_t sharedDeviceId() const { return sharedDeviceId_; }
     uint64_t timestampFrequency() const { return timestampFrequency_; }
 
     // Helper to dynamically serialize a D3D12 root signature without hard-linking d3d12.dll.
@@ -120,10 +164,18 @@ private:
         return overrideQueue_ ? overrideQueue_.Get() : queue_.Get();
     }
 
+    struct SlotExternalWait {
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        uint64_t value = 0;
+    };
+
     bool initialized_ = false;
     HMODULE d3d12Module_ = nullptr;
     ID3D11Device* device11_ = nullptr; // Non-owning
     Microsoft::WRL::ComPtr<ID3D11Device5> device11_5_;
+    std::shared_ptr<SharedD3D12Device> sharedDevice_; // keeps shared ID3D12Device + Agility runtime alive
+    uint64_t sharedDeviceId_ = 0;
+    bool usingAgilitySdk_ = false;
     Microsoft::WRL::ComPtr<ID3D12Device> device12_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> overrideQueue_;
@@ -141,6 +193,7 @@ private:
     uint64_t d12ToD11Value_ = 0;
     uint64_t cpuWaitCount_ = 0;
     std::array<uint64_t, kAllocatorCount> allocatorFence_{};
+    std::array<std::array<SlotExternalWait, 2>, kAllocatorCount> slotExternalWaits_{};
     uint32_t frameCounter_ = 0;
     uint64_t timestampFrequency_ = 0;
 };

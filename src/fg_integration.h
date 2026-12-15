@@ -1,7 +1,9 @@
 #pragma once
 
+#include "amd_fsr_fg_logic.h"
 #include "fg_backend.h"
 #include "fg_ui_pack_pass.h"
+#include "nvidia_sl_fg_backend.h"
 #include "temporal_math.h"
 
 #include <d3d11_4.h>
@@ -13,6 +15,8 @@
 #include <thread>
 
 namespace edpe {
+
+struct MotionPassExternalOutputs;
 
 // Frame snapshot exported from ContextCensus to FgRuntime on Present().
 struct FgSceneSnapshot {
@@ -39,6 +43,8 @@ struct FgSceneSnapshot {
     bool isPauseOrMenu = false;
     CameraProjection cameraNow{};
     CameraProjection cameraPrevious{};
+    bool motionVectorsDilated = false;
+    float viewmodelNearScale = 1.0f;
 };
 
 struct FgRuntimeTelemetry {
@@ -46,6 +52,7 @@ struct FgRuntimeTelemetry {
     FrameGenerationBackend activeBackend = FrameGenerationBackend::Off;
     bool active = false;
     bool pausedForMenu = false;
+    bool inGameVsyncActive = false;
     bool exclusiveFullscreenBlocked = false;
     bool renderDocBlocked = false;
     bool initFailed = false;
@@ -58,6 +65,7 @@ struct FgRuntimeTelemetry {
     float presentedFps = 0.0f;
     float fgGpuTimeMs = 0.0f;
     double d3d12CopyMs = 0.0;
+    double d3d12PrepareMs = 0.0;
     wchar_t statusMessage[256] = L"Off";
 };
 
@@ -81,14 +89,22 @@ public:
 
     // True when ContextCensus must generate depth + camera motion vectors even if SR is Bypass.
     bool isMotionNeeded() const;
+    FrameGenerationBackend configuredBackend() const noexcept {
+        return configuredBackendAtomic_.load(std::memory_order_relaxed);
+    }
+    bool isInitFailed() const noexcept {
+        return initFailedAtomic_.load(std::memory_order_relaxed);
+    }
 
     // Called from observedPresent after UiOnPresent(). If *outPresentedViaProxy is true,
-    // observedPresent must skip original(gameSwapChain->Present) for this frame.
+    // observedPresent must skip original(gameSwapChain->Present) for this frame and return
+    // *outProxyPresentHr (if provided) as the Present HRESULT.
     void onPresent(IDXGISwapChain* gameSwapChain,
                    UINT syncInterval,
                    UINT flags,
                    bool* outPresentedViaProxy,
-                   bool overlayMenuVisible = false);
+                   bool overlayMenuVisible = false,
+                   HRESULT* outProxyPresentHr = nullptr);
 
     // Called from observedResizeBuffers before native ResizeBuffers executes.
     void onResize(IDXGISwapChain* gameSwapChain);
@@ -97,6 +113,11 @@ public:
     void onSwapChainRelease(IUnknown* object);
 
     void shutdown();
+
+    // Turns frame generation off (waiting for its GPU work) so it starts again on the next frame. Called before an
+    // upscaler backend change, which can change the render size: frame generation must not have GPU work in flight
+    // that still reads the shared textures sized for the old render size.
+    void restartForUpscalerChange();
 
     // Runs lightweight once-per-process capability detection (e.g. DLSS-G adapter check on NVIDIA)
     // without disrupting the active swapchain.
@@ -117,6 +138,11 @@ public:
     bool isReflexFrameLimiterActive() const;
     void onMainSceneRenderStart();
 
+    bool acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+                                      uint32_t renderW,
+                                      uint32_t renderH,
+                                      MotionPassExternalOutputs* out);
+
     // Custom window message dispatcher invoked from edpeWndProc on gameHwnd's UI thread
     // so the WS_CHILD overlay HWND is created/resized/destroyed on the owning thread.
     static bool handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT* outResult);
@@ -127,23 +153,26 @@ private:
 
     bool ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t height);
     void destroyOverlayWindow();
-    void syncOverlayWindowSize(uint32_t width, uint32_t height);
+    void syncOverlayWindowSize(uint32_t fallbackWidth, uint32_t fallbackHeight);
 
-    bool ensureBridgeResources(ID3D11Device* dev11,
-                               ID3D11DeviceContext* ctx11,
-                               uint32_t renderW,
-                               uint32_t renderH,
-                               uint32_t outW,
-                               uint32_t outH,
-                               DXGI_FORMAT bbFormat);
+    bool ensureSharedHudlessSlot(uint32_t slot, uint32_t outW, uint32_t outH, DXGI_FORMAT cleanFmt);
+    bool ensureSharedDepthSlot(ID3D11Device* dev11, uint32_t slot, uint32_t renderW, uint32_t renderH);
+    bool ensureSharedMvecSlot(ID3D11Device* dev11, uint32_t slot, uint32_t renderW, uint32_t renderH);
     bool ensureDepthExtractCs(ID3D11Device* dev11);
     bool extractDepthToShared(ID3D11DeviceContext* ctx,
                               ID3D11ShaderResourceView* depthSrv,
                               uint32_t renderW,
                               uint32_t renderH,
                               uint32_t slot);
+    bool ensureSharedUiSlot(ID3D11Device* dev11,
+                            ID3D11DeviceContext* ctx11,
+                            uint32_t slot,
+                            uint32_t outW,
+                            uint32_t outH);
     void releaseBridgeResources();
-    void shutdownLocked(bool keepBridge = false);
+    void shutdownLocked(bool keepBridge = false, const wchar_t* reason = nullptr);
+    bool handleDeviceLostLocked();
+    bool handleBackendFaultLocked();
     void joinProbeThread();
     void updateMotionNeededLocked();
     const wchar_t* backendUnavailableReasonLocked(FrameGenerationBackend backend) const;
@@ -182,18 +211,38 @@ private:
     std::array<SharedBridgeTexture, kSharedSlotCount> sharedMvec_{};
     std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, kSharedSlotCount> sharedUiUav_{};
     std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, kSharedSlotCount> sharedDepthUav_{};
+    std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, kSharedSlotCount> sharedDepthSrv_{};
+    std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, kSharedSlotCount> sharedMvecUav_{};
+    std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, kSharedSlotCount> sharedMvecSrv_{};
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> depthExtractCs_;
 
     std::atomic<bool> motionNeeded_{false};
+    std::atomic<FrameGenerationBackend> configuredBackendAtomic_{FrameGenerationBackend::Off};
+    std::atomic<bool> initFailedAtomic_{false};
+    std::atomic<bool> fastOffReady_{true};
     std::atomic<bool> nvidiaFgActive_{false};
     std::atomic<bool> reflexLimiterActive_{false};
     std::atomic<float> frameLimitFps_{0.0f};
 
     uint64_t monotonicFrameIndex_ = 0;
+    uint32_t waitedSlotForFrame_ = UINT32_MAX;
+    DXGI_COLOR_SPACE_TYPE lastAppliedColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     uint32_t lastValidRenderW_ = 0;
     uint32_t lastValidRenderH_ = 0;
     uint64_t missedSnapLogCount_ = 0;
     double lastCopyMs_ = 0.0;
+    double lastPrepareMs_ = 0.0;
+    bool hasLoggedDlssgInputs_ = false;
+    bool lastLoggedDlssgDilated_ = false;
+    float lastLoggedViewmodelNearScale_ = 1.0f;
+    DXGI_FORMAT lastLoggedHudlessFmt_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT lastLoggedBbRawFmt_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT lastLoggedBbCleanFmt_ = DXGI_FORMAT_UNKNOWN;
+    uint32_t lastLoggedDlssgRenderW_ = 0;
+    uint32_t lastLoggedDlssgRenderH_ = 0;
+    uint32_t lastLoggedDlssgOutW_ = 0;
+    uint32_t lastLoggedDlssgOutH_ = 0;
+    bool lastLoggedDlssgHdr_ = false;
     bool capabilitiesProbed_ = false;
     bool uiPackPassInitialized_ = false;
     bool amdDllAvailable_ = false;
@@ -201,7 +250,17 @@ private:
     wchar_t amdUnavailableReason_[256]{};
     wchar_t dlssgUnavailableReason_[256]{};
 
+    fg_logic::PersistentEvalFailureGate evalFailureGate_{};
     FgRuntimeTelemetry telemetry_{};
 };
+
+// Formats the destroy-child failure line for destroyOverlayWindow(). Exposed so the unit test asserts against
+// this exact formatter; a change to the wording here must be matched in the test's REQUIREs.
+int formatDestroyChildFailure(wchar_t (&out)[224], bool sent, DWORD err, DWORD_PTR res);
+
+// The gone-parent line destroyOverlayWindow() logs when no live parent can receive the destroy message.
+// Named here so the unit test pins this exact text instead of a copy that can drift.
+inline constexpr wchar_t kFgDestroyChildNoParentMessage[] =
+    L"EDPE FG: overlay child left unreaped; no live game window to send the destroy message to";
 
 } // namespace edpe

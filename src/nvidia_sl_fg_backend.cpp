@@ -1,5 +1,6 @@
 #include "nvidia_sl_fg_backend.h"
 
+#include "guarded_call.h"
 #include "log.h"
 #include "renderdoc_support.h"
 
@@ -29,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace edpe {
@@ -38,9 +40,22 @@ namespace {
 // EDPE-owned Project ID (also used for NGX DLSS SR; never reused from EDVR).
 constexpr const char* kEdpeProjectId = "48d353f3-d07b-4048-876b-09f8622f5a27";
 
+template <size_t N>
+void copyWideTrunc(wchar_t (&dst)[N], const wchar_t* src) {
+    if (!src) {
+        dst[0] = L'\0';
+        return;
+    }
+    std::wcsncpy(dst, src, N - 1);
+    dst[N - 1] = L'\0';
+}
+
 bool isRunningUnderWine() {
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    return ntdll && (GetProcAddress(ntdll, "wine_get_version") != nullptr);
+    static const bool s_underWine = []() {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll && (GetProcAddress(ntdll, "wine_get_version") != nullptr);
+    }();
+    return s_underWine;
 }
 
 std::wstring directoryOfModule(HMODULE mod) {
@@ -119,6 +134,20 @@ const char* slResultToString(sl::Result r) {
     case sl::Result::eWarnOutOfVRAM: return "eWarnOutOfVRAM";
     default: return "eUnknownError";
     }
+}
+
+template <typename Call>
+sl::Result callSlGuarded(const wchar_t* stage, std::atomic<bool>* threw, Call&& call) {
+    return callGuarded<sl::Result>(
+        sl::Result::eErrorInvalidState, threw, std::forward<Call>(call), [&](const char* what) {
+            wchar_t buf[384]{};
+            if (what && what[0]) {
+                std::swprintf(buf, 384, L"[EDPE][SL] %ls threw an exception: %.200hs", stage, what);
+            } else {
+                std::swprintf(buf, 384, L"[EDPE][SL] %ls threw an exception", stage);
+            }
+            EdpeLog(buf);
+        });
 }
 
 void slApiErrorCallback(const sl::APIError& err) {
@@ -373,7 +402,7 @@ struct SlPersistentCore {
         return s_core;
     }
 
-    bool ensureInitialized(StreamlineStatusSnapshot& outSnap, SlApiTable& outApi) {
+    bool ensureInitialized(StreamlineStatusSnapshot& outSnap, SlApiTable& outApi, std::atomic<bool>* faultFlag = nullptr) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!slInitialized) {
             std::wstring pluginDir;
@@ -394,7 +423,8 @@ struct SlPersistentCore {
                 pluginPaths, pluginDir.empty() ? 0u : 1u,
                 features, static_cast<uint32_t>(std::size(features)));
 
-            const sl::Result res = sl.slInit(pref, sl::kSDKVersion);
+            const sl::Result res = callSlGuarded(
+                L"slInit", faultFlag, [&] { return sl.slInit(pref, sl::kSDKVersion); });
             lastSlResult = static_cast<int32_t>(res);
             outSnap.lastSlResult = lastSlResult;
             if (res != sl::Result::eOk) {
@@ -418,16 +448,20 @@ struct SlPersistentCore {
         return true;
     }
 
-    bool ensureDeviceBound(ID3D12Device* d3d12Device, StreamlineStatusSnapshot& outSnap) {
+    bool ensureDeviceBound(ID3D12Device* d3d12Device,
+                           uint64_t deviceId,
+                           StreamlineStatusSnapshot& outSnap,
+                           std::atomic<bool>* faultFlag = nullptr) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!slInitialized || !sl.slSetD3DDevice || !d3d12Device) {
             return false;
         }
-        if (boundDevice == d3d12Device) {
+        if (boundDevice == d3d12Device && boundDeviceId == deviceId && deviceId != 0) {
             outSnap.lastSlResult = static_cast<int32_t>(sl::Result::eOk);
             return true;
         }
-        const sl::Result res = sl.slSetD3DDevice(d3d12Device);
+        const sl::Result res = callSlGuarded(
+            L"slSetD3DDevice", faultFlag, [&] { return sl.slSetD3DDevice(d3d12Device); });
         lastSlResult = static_cast<int32_t>(res);
         outSnap.lastSlResult = lastSlResult;
         if (res != sl::Result::eOk) {
@@ -436,6 +470,7 @@ struct SlPersistentCore {
             return false;
         }
         boundDevice = d3d12Device;
+        boundDeviceId = deviceId;
         return true;
     }
 
@@ -494,6 +529,7 @@ struct SlPersistentCore {
     bool interposerFound = false;
     bool signatureVerified = false;
     ID3D12Device* boundDevice = nullptr;
+    uint64_t boundDeviceId = 0;
     char slVersion[32]{};
     int32_t lastSlResult = 0;
 };
@@ -512,12 +548,14 @@ struct NvidiaStreamlineFgBackend::Impl {
     bool debugView = false;
     bool forceResetNext = true;
     bool activeInLastEvaluate = false;
+    bool renderSubmitActive = false;
     bool probeAttempted = false;
     uint32_t lastAppliedReflexMode = 0;
     float frameLimitFps = 0.0f;
     uint32_t lastAppliedFrameLimitUs = 0;
     std::atomic<bool> reflexFrameLimiterActive{false};
     std::atomic<bool> renderSubmitStartedThisFrame{false};
+    std::atomic<bool> faulted{false};
 
     StreamlineStatusSnapshot snapshot{};
 
@@ -534,6 +572,8 @@ struct NvidiaStreamlineFgBackend::Impl {
     sl::DLSSGOptions cachedDlssgOpts{};
     uint64_t setOptionsCount = 0;
     uint64_t setOptionsErrorCount = 0;
+    uint64_t setConstantsErrorCount = 0;
+    uint64_t setTagErrorCount = 0;
     bool lastLoggedDebugFlag = false;
     Microsoft::WRL::ComPtr<ID3D12Device> slProxyDevice;
     Microsoft::WRL::ComPtr<IDXGIFactory4> slProxyFactory;
@@ -544,9 +584,48 @@ struct NvidiaStreamlineFgBackend::Impl {
         auto* self = static_cast<Impl*>(userCtx);
         if (!self) return;
         std::lock_guard<std::mutex> lock(self->mutex);
-        if (!self->initialized || !self->currentToken) return;
+        if (!self->initialized || self->faulted.load(std::memory_order_acquire) || !self->currentToken) return;
         if (self->sl.slPCLSetMarker && self->snapshot.pclSupported) {
-            self->sl.slPCLSetMarker(sl::PCLMarker::ePresentStart, *self->currentToken);
+            if (self->renderSubmitActive) {
+                callSlGuarded(L"slPCLSetMarker(eRenderSubmitEnd)", &self->faulted, [&] {
+                    return self->sl.slPCLSetMarker(sl::PCLMarker::eRenderSubmitEnd, *self->currentToken);
+                });
+                self->renderSubmitActive = false;
+            }
+            if (!self->faulted.load(std::memory_order_acquire)) {
+                callSlGuarded(L"slPCLSetMarker(ePresentStart)", &self->faulted, [&] {
+                    return self->sl.slPCLSetMarker(sl::PCLMarker::ePresentStart, *self->currentToken);
+                });
+            }
+        }
+    }
+
+    static void onSubmitAborted(void* userData) {
+        auto* self = static_cast<Impl*>(userData);
+        if (!self) return;
+        std::lock_guard<std::mutex> lk(self->mutex);
+        if (!self->initialized) return;
+        if (self->currentToken && self->renderSubmitActive) {
+            // presentFromD3D11Texture failed after prePresentCb_, before prePresentMarkerCb_ (e.g. submitAfterD3D11Signal == 0).
+            if (self->sl.slPCLSetMarker && self->snapshot.pclSupported) {
+                self->sl.slPCLSetMarker(sl::PCLMarker::eRenderSubmitEnd, *self->currentToken);
+            }
+            self->renderSubmitActive = false;
+            self->activeInLastEvaluate = false;
+            self->currentToken = nullptr;
+            self->hasCurrentFrameIdx = false;
+        } else if (self->hasPendingNextToken && self->pendingNextToken) {
+            // presentFromD3D11Texture failed before prePresentCb_ (with or without markRenderSubmitStart()).
+            const bool hadEarlySubmit =
+                self->renderSubmitStartedThisFrame.exchange(false, std::memory_order_acq_rel);
+            if (self->sl.slPCLSetMarker && self->snapshot.pclSupported) {
+                self->sl.slPCLSetMarker(
+                    hadEarlySubmit ? sl::PCLMarker::eRenderSubmitEnd
+                                   : sl::PCLMarker::eSimulationEnd,
+                    *self->pendingNextToken);
+            }
+            self->hasPendingNextToken = false;
+            self->pendingNextToken = nullptr;
         }
     }
 
@@ -554,13 +633,19 @@ struct NvidiaStreamlineFgBackend::Impl {
         auto* self = static_cast<Impl*>(userCtx);
         if (!self) return;
         std::lock_guard<std::mutex> lock(self->mutex);
-        if (!self->initialized) return;
+        if (!self->initialized || self->faulted.load(std::memory_order_acquire)) return;
         if (self->currentToken && self->sl.slPCLSetMarker && self->snapshot.pclSupported) {
-            self->sl.slPCLSetMarker(sl::PCLMarker::ePresentEnd, *self->currentToken);
+            callSlGuarded(L"slPCLSetMarker(ePresentEnd)", &self->faulted, [&] {
+                return self->sl.slPCLSetMarker(sl::PCLMarker::ePresentEnd, *self->currentToken);
+            });
         }
-        if (self->sl.slDLSSGGetState && self->snapshot.dlssgSupported) {
+        if (!self->faulted.load(std::memory_order_acquire) &&
+            self->sl.slDLSSGGetState && self->snapshot.dlssgSupported) {
             sl::DLSSGState state{};
-            if (self->sl.slDLSSGGetState(self->viewport, state, nullptr) == sl::Result::eOk) {
+            const sl::Result stateRc = callSlGuarded(L"slDLSSGGetState", &self->faulted, [&] {
+                return self->sl.slDLSSGGetState(self->viewport, state, nullptr);
+            });
+            if (stateRc == sl::Result::eOk) {
                 self->snapshot.lastPresentedFrames = state.numFramesActuallyPresented;
                 self->snapshot.dlssgStatusFlags = static_cast<uint32_t>(state.status);
                 self->snapshot.maxFramesToGenerate =
@@ -570,27 +655,31 @@ struct NvidiaStreamlineFgBackend::Impl {
                 self->snapshot.vsyncSupported =
                     (state.bIsVsyncSupportAvailable == sl::Boolean::eTrue);
 
+                self->snapshot.hasInputsCompletionFence =
+                    (state.inputsProcessingCompletionFence != nullptr);
+
                 if (state.inputsProcessingCompletionFence &&
                     state.lastPresentInputsProcessingCompletionFenceValue > 0 &&
                     self->presenter) {
-                    if (auto* q = self->presenter->bridge().commandQueue()) {
-                        q->Wait(static_cast<ID3D12Fence*>(state.inputsProcessingCompletionFence),
-                                state.lastPresentInputsProcessingCompletionFenceValue);
-                    }
+                    self->presenter->recordCurrentSlotExternalFence(
+                        static_cast<ID3D12Fence*>(state.inputsProcessingCompletionFence),
+                        state.lastPresentInputsProcessingCompletionFenceValue);
                 }
 
+                const uint32_t statusMask = static_cast<uint32_t>(state.status);
                 if (state.status != sl::DLSSGStatus::eOk && self->activeInLastEvaluate) {
                     wchar_t logBuf[256]{};
                     std::swprintf(logBuf, 255,
                                   L"[EDPE][Streamline] DLSS-G status error (%S); failing open to Off.",
-                                  NvidiaStreamlineFgBackend::dlssgStatusToString(
-                                      static_cast<uint32_t>(state.status)));
+                                  NvidiaStreamlineFgBackend::dlssgStatusToString(statusMask));
                     EdpeLog(logBuf);
                     if (self->sl.slDLSSGSetOptions) {
                         sl::DLSSGOptions offOpts{};
                         offOpts.mode = sl::DLSSGMode::eOff;
                         offOpts.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-                        self->sl.slDLSSGSetOptions(self->viewport, offOpts);
+                        callSlGuarded(L"slDLSSGSetOptions(Off on error)", &self->faulted, [&] {
+                            return self->sl.slDLSSGSetOptions(self->viewport, offOpts);
+                        });
                     }
                     self->hasCachedDlssgOpts = false;
                     self->activeInLastEvaluate = false;
@@ -598,41 +687,50 @@ struct NvidiaStreamlineFgBackend::Impl {
             }
         }
         self->renderSubmitStartedThisFrame.store(false, std::memory_order_relaxed);
-        if (self->hasCurrentFrameIdx && self->sl.slGetNewFrameToken) {
+        if (!self->faulted.load(std::memory_order_acquire) &&
+            self->hasCurrentFrameIdx && self->sl.slGetNewFrameToken) {
             const uint32_t nextIdx = self->currentFrameIdx + 1u;
             sl::FrameToken* nextTok = nullptr;
-            if (self->sl.slGetNewFrameToken(nextTok, &nextIdx) == sl::Result::eOk && nextTok) {
+            if (callSlGuarded(L"slGetNewFrameToken(postPresent)", &self->faulted, [&] {
+                    return self->sl.slGetNewFrameToken(nextTok, &nextIdx);
+                }) == sl::Result::eOk && nextTok) {
                 if (self->sl.slReflexSleep && self->snapshot.reflexSupported) {
-                    self->sl.slReflexSleep(*nextTok);
+                    callSlGuarded(L"slReflexSleep(postPresent)", &self->faulted, [&] {
+                        return self->sl.slReflexSleep(*nextTok);
+                    });
                 }
-                if (self->sl.slPCLSetMarker && self->snapshot.pclSupported) {
-                    self->sl.slPCLSetMarker(sl::PCLMarker::eSimulationStart, *nextTok);
+                if (!self->faulted.load(std::memory_order_acquire) &&
+                    self->sl.slPCLSetMarker && self->snapshot.pclSupported) {
+                    callSlGuarded(L"slPCLSetMarker(eSimulationStart)", &self->faulted, [&] {
+                        return self->sl.slPCLSetMarker(sl::PCLMarker::eSimulationStart, *nextTok);
+                    });
                 }
-                self->pendingNextToken = nextTok;
-                self->pendingNextFrameIdx = nextIdx;
-                self->hasPendingNextToken = true;
+                if (!self->faulted.load(std::memory_order_acquire)) {
+                    self->pendingNextToken = nextTok;
+                    self->pendingNextFrameIdx = nextIdx;
+                    self->hasPendingNextToken = true;
+                }
             }
         }
         self->currentToken = nullptr;
     }
 
-    bool initAndProbe(ID3D12Device* d3d12Device) {
+    bool initAndProbe(ID3D12Device* d3d12Device, uint64_t d3d12DeviceId) {
         if (!d3d12Device) {
-            std::wcsncpy(snapshot.unavailableReason, L"Null ID3D12Device.", 255);
+            copyWideTrunc(snapshot.unavailableReason, L"Null ID3D12Device.");
             return false;
         }
         if (D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc()) {
-            std::wcsncpy(snapshot.unavailableReason,
-                         L"Blocked: Windows renderdoc.dll in-process.",
-                         255);
+            copyWideTrunc(snapshot.unavailableReason,
+                          L"Blocked: Windows renderdoc.dll in-process.");
             return false;
         }
 
-        if (!SlPersistentCore::instance().ensureInitialized(snapshot, sl)) {
+        if (!SlPersistentCore::instance().ensureInitialized(snapshot, sl, &faulted)) {
             return false;
         }
 
-        if (!SlPersistentCore::instance().ensureDeviceBound(d3d12Device, snapshot)) {
+        if (!SlPersistentCore::instance().ensureDeviceBound(d3d12Device, d3d12DeviceId, snapshot, &faulted)) {
             sl.resetNonOwning();
             return false;
         }
@@ -695,7 +793,9 @@ struct NvidiaStreamlineFgBackend::Impl {
         sl::ReflexOptions ro{};
         ro.mode = mode;
         ro.frameLimitUs = desiredLimitUs;
-        const sl::Result r = sl.slReflexSetOptions(ro);
+        const sl::Result r = callSlGuarded(L"slReflexSetOptions", &faulted, [&] {
+            return sl.slReflexSetOptions(ro);
+        });
         if (r == sl::Result::eOk) {
             lastAppliedReflexMode = static_cast<uint32_t>(mode);
             lastAppliedFrameLimitUs = desiredLimitUs;
@@ -705,7 +805,9 @@ struct NvidiaStreamlineFgBackend::Impl {
             if (sl.slPCLSetOptions && snapshot.pclSupported) {
                 sl::PCLOptions po{};
                 po.virtualKey = sl::PCLHotKey::eUsePingMessage;
-                sl.slPCLSetOptions(po);
+                callSlGuarded(L"slPCLSetOptions", &faulted, [&] {
+                    return sl.slPCLSetOptions(po);
+                });
             }
             return true;
         }
@@ -751,34 +853,43 @@ bool NvidiaStreamlineFgBackend::isAvailable() const {
 }
 
 const wchar_t* NvidiaStreamlineFgBackend::unavailableReason() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->snapshot.unavailableReason;
 }
 
 uint32_t NvidiaStreamlineFgBackend::maxFramesToGenerate() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->snapshot.maxFramesToGenerate;
 }
 
 bool NvidiaStreamlineFgBackend::isDynamicMfgSupported() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->snapshot.dynamicMfgSupported;
+}
+
+bool NvidiaStreamlineFgBackend::isFaulted() const {
+    return impl_->faulted.load(std::memory_order_acquire);
 }
 
 bool NvidiaStreamlineFgBackend::initialize(D3D12ProxyPresenter* presenter) {
 #if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->initialized) return true;
+    impl_->faulted.store(false, std::memory_order_release);
     if (!presenter || !presenter->isInitialized() || !presenter->bridge().d3d12Device() ||
         !presenter->dxgiFactory() || !presenter->bridge().commandQueue() ||
         !presenter->targetHwnd()) {
-        std::wcsncpy(impl_->snapshot.unavailableReason,
-                     L"Presenter not initialized for Streamline DLSS-G.",
-                     255);
+        copyWideTrunc(impl_->snapshot.unavailableReason,
+                      L"Presenter not initialized for Streamline DLSS-G.");
         return false;
     }
 
     impl_->probeAttempted = true;
-    if (!impl_->initAndProbe(presenter->bridge().d3d12Device())) {
+    if (!impl_->initAndProbe(presenter->bridge().d3d12Device(), presenter->bridge().sharedDeviceId())) {
         return false;
     }
+
+    const bool hadPlainSc = (presenter->swapChain() != nullptr);
 
     auto cleanupInitFailure = [&](bool restorePlainSwapChain) {
         if (restorePlainSwapChain) {
@@ -789,11 +900,13 @@ bool NvidiaStreamlineFgBackend::initialize(D3D12ProxyPresenter* presenter) {
         impl_->slProxyQueue.Reset();
         impl_->slProxyDevice.Reset();
         impl_->slProxyFactory.Reset();
-        if (impl_->sl.slSetFeatureLoaded) {
-            (void)impl_->sl.slSetFeatureLoaded(sl::kFeatureDLSS_G, false);
+        if (impl_->sl.slSetFeatureLoaded && !impl_->faulted.load(std::memory_order_acquire)) {
+            callSlGuarded(L"slSetFeatureLoaded(false)", &impl_->faulted, [&] {
+                return impl_->sl.slSetFeatureLoaded(sl::kFeatureDLSS_G, false);
+            });
         }
         impl_->sl.resetNonOwning();
-        if (restorePlainSwapChain) {
+        if (restorePlainSwapChain && hadPlainSc && !presenter->suppressPlainSwapChainRestore()) {
             presenter->recreatePlainSwapChain();
         }
     };
@@ -802,7 +915,9 @@ bool NvidiaStreamlineFgBackend::initialize(D3D12ProxyPresenter* presenter) {
     // wrapped ID3D12CommandQueue via slProxyDevice->CreateCommandQueue (slUpgradeInterface
     // does not accept ID3D12CommandQueue directly) before creating the SL proxy swapchain.
     void* devicePtr = presenter->bridge().d3d12Device();
-    sl::Result upDevRc = impl_->sl.slUpgradeInterface(&devicePtr);
+    sl::Result upDevRc = callSlGuarded(L"slUpgradeInterface(ID3D12Device)", &impl_->faulted, [&] {
+        return impl_->sl.slUpgradeInterface(&devicePtr);
+    });
     if (upDevRc != sl::Result::eOk || !devicePtr) {
         std::swprintf(impl_->snapshot.unavailableReason, 255,
                       L"slUpgradeInterface(ID3D12Device) failed: %S",
@@ -813,7 +928,9 @@ bool NvidiaStreamlineFgBackend::initialize(D3D12ProxyPresenter* presenter) {
     impl_->slProxyDevice.Attach(static_cast<ID3D12Device*>(devicePtr));
 
     void* factoryPtr = presenter->dxgiFactory();
-    sl::Result upFactoryRc = impl_->sl.slUpgradeInterface(&factoryPtr);
+    sl::Result upFactoryRc = callSlGuarded(L"slUpgradeInterface(IDXGIFactory)", &impl_->faulted, [&] {
+        return impl_->sl.slUpgradeInterface(&factoryPtr);
+    });
     if (upFactoryRc != sl::Result::eOk || !factoryPtr) {
         std::swprintf(impl_->snapshot.unavailableReason, 255,
                       L"slUpgradeInterface(IDXGIFactory) failed: %S",
@@ -841,9 +958,11 @@ bool NvidiaStreamlineFgBackend::initialize(D3D12ProxyPresenter* presenter) {
         return false;
     }
 
-    // Detach plain swapchain before installing the SL proxy queue and creating SL's proxy swapchain.
-    IDXGISwapChain4* rawSc = presenter->detachSwapChainForWrap();
-    if (rawSc) rawSc->Release();
+    // Detach plain swapchain (if present) before installing the SL proxy queue and creating SL's proxy swapchain.
+    if (hadPlainSc) {
+        IDXGISwapChain4* rawSc = presenter->detachSwapChainForWrap();
+        if (rawSc) rawSc->Release();
+    }
     presenter->bridge().setOverrideCommandQueue(impl_->slProxyQueue.Get());
 
     // Do not request FRAME_LATENCY_WAITABLE_OBJECT per SL DLSS-G docs §12.1 (let SL pacer own it).
@@ -881,9 +1000,13 @@ bool NvidiaStreamlineFgBackend::initialize(D3D12ProxyPresenter* presenter) {
     impl_->lastAppliedFrameLimitUs = 0;
     impl_->reflexFrameLimiterActive.store(false, std::memory_order_relaxed);
     impl_->renderSubmitStartedThisFrame.store(false, std::memory_order_relaxed);
+    impl_->renderSubmitActive = false;
     impl_->hasCachedDlssgOpts = false;
     impl_->cachedDlssgOpts = {};
     impl_->setOptionsErrorCount = 0;
+    impl_->setConstantsErrorCount = 0;
+    impl_->setTagErrorCount = 0;
+    impl_->snapshot.hasInputsCompletionFence = false;
     impl_->lastLoggedDebugFlag = false;
     impl_->applyReflexOptions(impl_->lowLatencyBoost
                                   ? sl::ReflexMode::eLowLatencyWithBoost
@@ -899,7 +1022,17 @@ bool NvidiaStreamlineFgBackend::initialize(D3D12ProxyPresenter* presenter) {
         impl_->snapshot.maxFramesToGenerate = 1;
     }
 
-    presenter->setPresentMarkerHooks(&Impl::onPrePresent, &Impl::onPostPresent, impl_.get());
+    static std::atomic<bool> s_loggedRenderingGameFramesField{false};
+    if (!s_loggedRenderingGameFramesField.exchange(true, std::memory_order_relaxed)) {
+        wchar_t capMsg[160]{};
+        std::swprintf(capMsg, 160,
+                      L"[EDPE][SL] sl::Constants::renderingGameFrames field=%d",
+                      hasSlRenderingGameFramesField<sl::Constants>() ? 1 : 0);
+        EdpeLog(capMsg);
+    }
+
+    presenter->setPresentMarkerHooks(&Impl::onPrePresent, &Impl::onPostPresent, impl_.get(),
+                                     &Impl::onSubmitAborted);
     impl_->currentToken = nullptr;
     impl_->currentFrameIdx = 0;
     impl_->hasCurrentFrameIdx = false;
@@ -924,25 +1057,58 @@ void NvidiaStreamlineFgBackend::shutdown() {
     if (!impl_->initialized) return;
 
     if (impl_->presenter) {
-        impl_->presenter->setPresentMarkerHooks(nullptr, nullptr, nullptr);
-        impl_->presenter->bridge().waitGpuIdle();
+        impl_->presenter->setPresentMarkerHooks(nullptr, nullptr, nullptr, nullptr);
+        impl_->presenter->waitAllGpuIdle();
     }
 
-    if (impl_->sl.slDLSSGSetOptions) {
+    const bool alreadyFaulted = impl_->faulted.load(std::memory_order_acquire);
+    if (!alreadyFaulted && impl_->sl.slPCLSetMarker && impl_->snapshot.pclSupported) {
+        if (impl_->currentToken) {
+            callSlGuarded(L"slPCLSetMarker(shutdown current)", &impl_->faulted, [&] {
+                return impl_->sl.slPCLSetMarker(
+                    impl_->renderSubmitActive ? sl::PCLMarker::eRenderSubmitEnd
+                                              : sl::PCLMarker::eSimulationEnd,
+                    *impl_->currentToken);
+            });
+        }
+        if (!impl_->faulted.load(std::memory_order_acquire) &&
+            impl_->hasPendingNextToken && impl_->pendingNextToken) {
+            const bool hadEarlySubmit =
+                impl_->renderSubmitStartedThisFrame.exchange(false, std::memory_order_acq_rel);
+            callSlGuarded(L"slPCLSetMarker(shutdown pending)", &impl_->faulted, [&] {
+                return impl_->sl.slPCLSetMarker(
+                    hadEarlySubmit ? sl::PCLMarker::eRenderSubmitEnd
+                                   : sl::PCLMarker::eSimulationEnd,
+                    *impl_->pendingNextToken);
+            });
+        }
+    }
+    impl_->renderSubmitActive = false;
+    impl_->currentToken = nullptr;
+    impl_->hasCurrentFrameIdx = false;
+    impl_->pendingNextToken = nullptr;
+    impl_->hasPendingNextToken = false;
+
+    if (!impl_->faulted.load(std::memory_order_acquire) && impl_->sl.slDLSSGSetOptions) {
         sl::DLSSGOptions offOpts{};
         offOpts.mode = sl::DLSSGMode::eOff;
-        impl_->sl.slDLSSGSetOptions(impl_->viewport, offOpts);
+        callSlGuarded(L"slDLSSGSetOptions(shutdown)", &impl_->faulted, [&] {
+            return impl_->sl.slDLSSGSetOptions(impl_->viewport, offOpts);
+        });
     }
-    if (impl_->sl.slReflexSetOptions && impl_->snapshot.reflexSupported) {
+    if (!impl_->faulted.load(std::memory_order_acquire) &&
+        impl_->sl.slReflexSetOptions && impl_->snapshot.reflexSupported) {
         sl::ReflexOptions offReflex{};
         offReflex.mode = sl::ReflexMode::eOff;
-        impl_->sl.slReflexSetOptions(offReflex);
+        callSlGuarded(L"slReflexSetOptions(shutdown)", &impl_->faulted, [&] {
+            return impl_->sl.slReflexSetOptions(offReflex);
+        });
     }
 
     // Strict Streamline ManualHooking teardown (DLSS-G Programming Guide §18.0):
     // 1) Release SL proxy swapchain BEFORE slSetFeatureLoaded(false) so eIDXGISwapChain_Destroyed runs while SL is live.
     // 2) Clear bridge override queue, then release slProxyQueue before slProxyDevice/slProxyFactory.
-    // 3) Unload only kFeatureDLSS_G (never slShutdown()/FreeLibrary), then recreate plain swapchain.
+    // 3) Unload only kFeatureDLSS_G (never slShutdown()/FreeLibrary), then recreate plain swapchain if needed.
     const bool needRestorePlainSwapChain =
         impl_->swapChainWrapped && impl_->presenter && impl_->presenter->isInitialized();
     if (needRestorePlainSwapChain) {
@@ -956,12 +1122,14 @@ void NvidiaStreamlineFgBackend::shutdown() {
     impl_->slProxyQueue.Reset();
     impl_->slProxyDevice.Reset();
     impl_->slProxyFactory.Reset();
-    if (impl_->sl.slSetFeatureLoaded) {
-        (void)impl_->sl.slSetFeatureLoaded(sl::kFeatureDLSS_G, false);
+    if (!impl_->faulted.load(std::memory_order_acquire) && impl_->sl.slSetFeatureLoaded) {
+        callSlGuarded(L"slSetFeatureLoaded(shutdown)", &impl_->faulted, [&] {
+            return impl_->sl.slSetFeatureLoaded(sl::kFeatureDLSS_G, false);
+        });
     }
     impl_->sl.resetNonOwning();
 
-    if (needRestorePlainSwapChain) {
+    if (needRestorePlainSwapChain && !impl_->presenter->suppressPlainSwapChainRestore()) {
         impl_->presenter->recreatePlainSwapChain();
     }
 
@@ -974,11 +1142,15 @@ void NvidiaStreamlineFgBackend::shutdown() {
     impl_->hasCachedDlssgOpts = false;
     impl_->cachedDlssgOpts = {};
     impl_->setOptionsErrorCount = 0;
+    impl_->setConstantsErrorCount = 0;
+    impl_->setTagErrorCount = 0;
+    impl_->snapshot.hasInputsCompletionFence = false;
     impl_->lastLoggedDebugFlag = false;
     impl_->lastAppliedReflexMode = 0;
     impl_->lastAppliedFrameLimitUs = 0;
     impl_->reflexFrameLimiterActive.store(false, std::memory_order_relaxed);
     impl_->renderSubmitStartedThisFrame.store(false, std::memory_order_relaxed);
+    impl_->renderSubmitActive = false;
     impl_->swapChainWrapped = false;
     impl_->presenter = nullptr;
     impl_->initialized = false;
@@ -994,9 +1166,14 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     if (outGeneratedFrames) *outGeneratedFrames = 0;
 #if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (!impl_->initialized || !impl_->presenter || !cmdList) return false;
+    if (!impl_->initialized || !impl_->presenter || !cmdList ||
+        impl_->faulted.load(std::memory_order_acquire)) {
+        return false;
+    }
 
     const uint32_t frameIdx32 = static_cast<uint32_t>(inputs.frameIndex & 0xFFFFFFFFu);
+    const bool hadEarlyRenderSubmit =
+        impl_->renderSubmitStartedThisFrame.exchange(false, std::memory_order_acq_rel);
     bool usedPendingToken = false;
     sl::FrameToken* token = nullptr;
     if (impl_->hasPendingNextToken && impl_->pendingNextToken &&
@@ -1006,29 +1183,55 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
         impl_->hasPendingNextToken = false;
         usedPendingToken = true;
     } else {
-        impl_->pendingNextToken = nullptr;
+        if (impl_->hasPendingNextToken && impl_->pendingNextToken &&
+            impl_->sl.slPCLSetMarker && impl_->snapshot.pclSupported) {
+            callSlGuarded(L"slPCLSetMarker(discard pending)", &impl_->faulted, [&] {
+                return impl_->sl.slPCLSetMarker(
+                    hadEarlyRenderSubmit ? sl::PCLMarker::eRenderSubmitEnd
+                                         : sl::PCLMarker::eSimulationEnd,
+                    *impl_->pendingNextToken);
+            });
+        }
         impl_->hasPendingNextToken = false;
-        if (impl_->sl.slGetNewFrameToken(token, &frameIdx32) != sl::Result::eOk || !token) {
-            impl_->renderSubmitStartedThisFrame.store(false, std::memory_order_relaxed);
+        impl_->pendingNextToken = nullptr;
+        if (impl_->faulted.load(std::memory_order_acquire) ||
+            callSlGuarded(L"slGetNewFrameToken(evaluate)", &impl_->faulted, [&] {
+                return impl_->sl.slGetNewFrameToken(token, &frameIdx32);
+            }) != sl::Result::eOk || !token) {
+            impl_->activeInLastEvaluate = false;
+            impl_->renderSubmitActive = false;
+            impl_->currentToken = nullptr;
+            impl_->hasCurrentFrameIdx = false;
             return false;
         }
         if (impl_->sl.slReflexSleep && impl_->snapshot.reflexSupported) {
-            impl_->sl.slReflexSleep(*token);
+            callSlGuarded(L"slReflexSleep(evaluate)", &impl_->faulted, [&] {
+                return impl_->sl.slReflexSleep(*token);
+            });
         }
-        if (impl_->sl.slPCLSetMarker && impl_->snapshot.pclSupported) {
-            impl_->sl.slPCLSetMarker(sl::PCLMarker::eSimulationStart, *token);
+        if (!impl_->faulted.load(std::memory_order_acquire) &&
+            impl_->sl.slPCLSetMarker && impl_->snapshot.pclSupported) {
+            callSlGuarded(L"slPCLSetMarker(eSimulationStart)", &impl_->faulted, [&] {
+                return impl_->sl.slPCLSetMarker(sl::PCLMarker::eSimulationStart, *token);
+            });
         }
+    }
+    if (impl_->faulted.load(std::memory_order_acquire)) {
+        return false;
     }
     impl_->currentToken = token;
     impl_->currentFrameIdx = frameIdx32;
     impl_->hasCurrentFrameIdx = true;
 
-    const bool earlyRenderSubmit =
-        impl_->renderSubmitStartedThisFrame.exchange(false, std::memory_order_acq_rel) && usedPendingToken;
+    const bool earlyRenderSubmit = hadEarlyRenderSubmit && usedPendingToken;
     if (!earlyRenderSubmit && impl_->sl.slPCLSetMarker && impl_->snapshot.pclSupported) {
-        impl_->sl.slPCLSetMarker(sl::PCLMarker::eSimulationEnd, *token);
-        impl_->sl.slPCLSetMarker(sl::PCLMarker::eRenderSubmitStart, *token);
+        callSlGuarded(L"slPCLSetMarker(renderSubmitStart)", &impl_->faulted, [&] {
+            const sl::Result r1 = impl_->sl.slPCLSetMarker(sl::PCLMarker::eSimulationEnd, *token);
+            if (r1 != sl::Result::eOk) return r1;
+            return impl_->sl.slPCLSetMarker(sl::PCLMarker::eRenderSubmitStart, *token);
+        });
     }
+    impl_->renderSubmitActive = (impl_->sl.slPCLSetMarker && impl_->snapshot.pclSupported);
 
     const sl::ReflexMode desiredReflex = impl_->lowLatencyBoost
                                              ? sl::ReflexMode::eLowLatencyWithBoost
@@ -1037,18 +1240,58 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
 
     const bool effectiveEnable = enabled && !inputs.isPauseOrMenu;
 
+    auto failEvaluate = [&](std::optional<sl::Result> rc) -> bool {
+        if (rc.has_value()) {
+            impl_->snapshot.lastSlResult = static_cast<int32_t>(*rc);
+        }
+        if (!impl_->faulted.load(std::memory_order_acquire) &&
+            impl_->currentToken && impl_->sl.slPCLSetMarker && impl_->snapshot.pclSupported) {
+            callSlGuarded(L"slPCLSetMarker(failEvaluate)", &impl_->faulted, [&] {
+                return impl_->sl.slPCLSetMarker(
+                    impl_->renderSubmitActive ? sl::PCLMarker::eRenderSubmitEnd
+                                              : sl::PCLMarker::eSimulationEnd,
+                    *impl_->currentToken);
+            });
+        }
+        impl_->renderSubmitActive = false;
+        impl_->activeInLastEvaluate = false;
+        impl_->currentToken = nullptr;
+        impl_->hasCurrentFrameIdx = false;
+        return false;
+    };
+
+    if (impl_->faulted.load(std::memory_order_acquire)) {
+        return failEvaluate(std::nullopt);
+    }
+
     FgCameraMatrices camMats{};
     if (!computeFgCameraMatrices(inputs.cameraNow, inputs.cameraPrevious, &camMats)) {
-        if (impl_->sl.slDLSSGSetOptions) {
-            sl::DLSSGOptions offOpts{};
-            offOpts.mode = sl::DLSSGMode::eOff;
-            offOpts.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-            impl_->sl.slDLSSGSetOptions(impl_->viewport, offOpts);
+        if (!effectiveEnable) {
+            CameraProjection idCam{};
+            idCam.worldFromView[0] = 1.0f;
+            idCam.worldFromView[5] = 1.0f;
+            idCam.worldFromView[10] = 1.0f;
+            idCam.scaleX = 1.0f;
+            idCam.scaleY = (inputs.outputHeight > 0)
+                               ? static_cast<float>(inputs.outputWidth) / static_cast<float>(inputs.outputHeight)
+                               : 1.0f;
+            idCam.depthB = 0.025f;
+            computeFgCameraMatrices(idCam, idCam, &camMats);
+        } else {
+            if (impl_->sl.slDLSSGSetOptions) {
+                sl::DLSSGOptions offOpts{};
+                offOpts.mode = sl::DLSSGMode::eOff;
+                offOpts.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+                callSlGuarded(L"slDLSSGSetOptions(invalid cam)", &impl_->faulted, [&] {
+                    return impl_->sl.slDLSSGSetOptions(impl_->viewport, offOpts);
+                });
+            }
+            impl_->hasCachedDlssgOpts = false;
+            return failEvaluate(std::nullopt);
         }
-        impl_->hasCachedDlssgOpts = false;
-        impl_->activeInLastEvaluate = false;
-        return false;
     }
+
+    const bool mvecDilated = shouldMarkSlMotionVectorsDilated(inputs);
 
     sl::Constants consts{};
     consts.cameraViewToClip = toSlMatrix(camMats.viewToClip);
@@ -1064,7 +1307,7 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     consts.cameraRight = sl::float3(camMats.right.x, camMats.right.y, camMats.right.z);
     consts.cameraFwd = sl::float3(camMats.forward.x, camMats.forward.y, camMats.forward.z);
     consts.cameraNear = camMats.nearPlane;
-    consts.cameraFar = 1.0e6f; // Infinite reversed-Z
+    consts.cameraFar = 1.0e6f;
     consts.cameraFOV = camMats.verticalFovRad;
     consts.cameraAspectRatio = camMats.aspectRatio;
     consts.depthInverted = sl::Boolean::eTrue;
@@ -1072,11 +1315,26 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     consts.motionVectors3D = sl::Boolean::eFalse;
     consts.reset = (inputs.reset || impl_->forceResetNext) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     consts.orthographicProjection = sl::Boolean::eFalse;
-    consts.motionVectorsDilated = sl::Boolean::eFalse;
+    consts.motionVectorsDilated = mvecDilated ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     consts.motionVectorsJittered = sl::Boolean::eFalse;
+    consts.minRelativeLinearDepthObjectSeparation = 40.0f;
+    // consts.motionVectorsInvalidValue intentionally left as INVALID_FLOAT (all pixels have valid MVs).
+    assignSlRenderingGameFrames(consts, shouldSetSlRenderingGameFrames(inputs.isPauseOrMenu));
 
-    if (impl_->sl.slSetConstants(consts, *token, impl_->viewport) != sl::Result::eOk) {
-        return false;
+    const sl::Result constsRc = callSlGuarded(L"slSetConstants", &impl_->faulted, [&] {
+        return impl_->sl.slSetConstants(consts, *token, impl_->viewport);
+    });
+    if (constsRc != sl::Result::eOk) {
+        ++impl_->setConstantsErrorCount;
+        if (impl_->setConstantsErrorCount <= 8 || (impl_->setConstantsErrorCount % 120) == 0) {
+            wchar_t errMsg[224]{};
+            std::swprintf(errMsg, 224,
+                          L"[EDPE][SL] slSetConstants failed #%llu rc=%S",
+                          static_cast<unsigned long long>(impl_->setConstantsErrorCount),
+                          slResultToString(constsRc));
+            EdpeLog(errMsg);
+        }
+        return failEvaluate(constsRc);
     }
 
     // Tag depth, motion vectors, HUD-less, and premultiplied UI color/alpha.
@@ -1084,52 +1342,69 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     // Per SL DLSS-G §5.2, clear tags to null when paused/menus/disabled so stale buffers are ignored.
     const sl::Extent renderExtent{0u, 0u, inputs.renderWidth, inputs.renderHeight};
     const sl::Extent outExtent{0u, 0u, inputs.outputWidth, inputs.outputHeight};
+    const bool attachDepth = effectiveEnable && (inputs.depth != nullptr);
+    const bool attachMvec = effectiveEnable && (inputs.motionVectors != nullptr);
+    const bool attachHudless = effectiveEnable && (inputs.hudlessColor != nullptr);
+    const bool attachUi = effectiveEnable && (inputs.packedUiColorAndAlpha != nullptr);
 
     sl::Resource depthRes{sl::ResourceType::eTex2d,
-                          effectiveEnable ? inputs.depth : nullptr,
-                          D3D12_RESOURCE_STATE_COMMON};
+                          attachDepth ? inputs.depth : nullptr,
+                          static_cast<uint32_t>(D3D12_RESOURCE_STATE_COMMON)};
     depthRes.width = inputs.renderWidth;
     depthRes.height = inputs.renderHeight;
     depthRes.nativeFormat = DXGI_FORMAT_R32_FLOAT;
 
     sl::Resource mvecRes{sl::ResourceType::eTex2d,
-                         effectiveEnable ? inputs.motionVectors : nullptr,
-                         D3D12_RESOURCE_STATE_COMMON};
+                         attachMvec ? inputs.motionVectors : nullptr,
+                         static_cast<uint32_t>(D3D12_RESOURCE_STATE_COMMON)};
     mvecRes.width = inputs.renderWidth;
     mvecRes.height = inputs.renderHeight;
     mvecRes.nativeFormat = DXGI_FORMAT_R16G16_FLOAT;
 
     sl::Resource hudlessRes{sl::ResourceType::eTex2d,
-                            effectiveEnable ? inputs.hudlessColor : nullptr,
-                            D3D12_RESOURCE_STATE_COMMON};
+                            attachHudless ? inputs.hudlessColor : nullptr,
+                            static_cast<uint32_t>(D3D12_RESOURCE_STATE_COMMON)};
     hudlessRes.width = inputs.outputWidth;
     hudlessRes.height = inputs.outputHeight;
-    hudlessRes.nativeFormat = impl_->presenter->format();
+    hudlessRes.nativeFormat =
+        inputs.hudlessColor ? inputs.hudlessColor->GetDesc().Format : impl_->presenter->format();
 
     sl::Resource uiRes{sl::ResourceType::eTex2d,
-                       effectiveEnable ? inputs.packedUiColorAndAlpha : nullptr,
-                       D3D12_RESOURCE_STATE_COMMON};
+                       attachUi ? inputs.packedUiColorAndAlpha : nullptr,
+                       static_cast<uint32_t>(D3D12_RESOURCE_STATE_COMMON)};
     uiRes.width = inputs.outputWidth;
     uiRes.height = inputs.outputHeight;
     uiRes.nativeFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
     const sl::ResourceTag tags[] = {
-        sl::ResourceTag{(effectiveEnable && inputs.depth) ? &depthRes : nullptr,
+        sl::ResourceTag{attachDepth ? &depthRes : nullptr,
                         sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent,
-                        (effectiveEnable && inputs.depth) ? &renderExtent : nullptr},
-        sl::ResourceTag{(effectiveEnable && inputs.motionVectors) ? &mvecRes : nullptr,
+                        attachDepth ? &renderExtent : nullptr},
+        sl::ResourceTag{attachMvec ? &mvecRes : nullptr,
                         sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent,
-                        (effectiveEnable && inputs.motionVectors) ? &renderExtent : nullptr},
-        sl::ResourceTag{(effectiveEnable && inputs.hudlessColor) ? &hudlessRes : nullptr,
+                        attachMvec ? &renderExtent : nullptr},
+        sl::ResourceTag{attachHudless ? &hudlessRes : nullptr,
                         sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent,
-                        (effectiveEnable && inputs.hudlessColor) ? &outExtent : nullptr},
-        sl::ResourceTag{(effectiveEnable && inputs.packedUiColorAndAlpha) ? &uiRes : nullptr,
+                        attachHudless ? &outExtent : nullptr},
+        sl::ResourceTag{attachUi ? &uiRes : nullptr,
                         sl::kBufferTypeUIColorAndAlpha, sl::ResourceLifecycle::eValidUntilPresent,
-                        (effectiveEnable && inputs.packedUiColorAndAlpha) ? &outExtent : nullptr},
+                        attachUi ? &outExtent : nullptr},
     };
-    if (impl_->sl.slSetTagForFrame(*token, impl_->viewport, tags,
-                                   static_cast<uint32_t>(std::size(tags)), cmdList) != sl::Result::eOk) {
-        return false;
+    const sl::Result tagRc = callSlGuarded(L"slSetTagForFrame", &impl_->faulted, [&] {
+        return impl_->sl.slSetTagForFrame(
+            *token, impl_->viewport, tags, static_cast<uint32_t>(std::size(tags)), cmdList);
+    });
+    if (tagRc != sl::Result::eOk) {
+        ++impl_->setTagErrorCount;
+        if (impl_->setTagErrorCount <= 8 || (impl_->setTagErrorCount % 120) == 0) {
+            wchar_t errMsg[224]{};
+            std::swprintf(errMsg, 224,
+                          L"[EDPE][SL] slSetTagForFrame failed #%llu rc=%S",
+                          static_cast<unsigned long long>(impl_->setTagErrorCount),
+                          slResultToString(tagRc));
+            EdpeLog(errMsg);
+        }
+        return failEvaluate(tagRc);
     }
 
     sl::DLSSGOptions opts{};
@@ -1153,7 +1428,7 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     }
     const bool keepOverlayVisible = impl_->debugView && inputs.overlayMenuVisible;
     opts.enableUserInterfaceRecomposition =
-        (effectiveEnable && !keepOverlayVisible && inputs.hudlessColor && inputs.packedUiColorAndAlpha)
+        (effectiveEnable && !keepOverlayVisible && attachHudless && inputs.packedUiColorAndAlpha)
             ? sl::Boolean::eTrue
             : sl::Boolean::eFalse;
     opts.onErrorCallback = &slApiErrorCallback;
@@ -1168,7 +1443,9 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
 
     sl::Result optRc = sl::Result::eOk;
     if (!sameDlssgOpts) {
-        optRc = impl_->sl.slDLSSGSetOptions(impl_->viewport, opts);
+        optRc = callSlGuarded(L"slDLSSGSetOptions", &impl_->faulted, [&] {
+            return impl_->sl.slDLSSGSetOptions(impl_->viewport, opts);
+        });
         impl_->snapshot.lastSlResult = static_cast<int32_t>(optRc);
         const bool debugFlag =
             (static_cast<uint32_t>(opts.flags) &
@@ -1206,13 +1483,8 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
         }
     }
 
-    if (impl_->sl.slPCLSetMarker && impl_->snapshot.pclSupported) {
-        impl_->sl.slPCLSetMarker(sl::PCLMarker::eRenderSubmitEnd, *token);
-    }
-
     if (optRc != sl::Result::eOk) {
-        impl_->activeInLastEvaluate = false;
-        return false;
+        return failEvaluate(optRc);
     }
 
     impl_->forceResetNext = false;
@@ -1328,15 +1600,19 @@ bool NvidiaStreamlineFgBackend::isReflexFrameLimiterActive() const {
 void NvidiaStreamlineFgBackend::markRenderSubmitStart() {
 #if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (!impl_->initialized || !impl_->snapshot.pclSupported || !impl_->sl.slPCLSetMarker) {
+    if (!impl_->initialized || impl_->faulted.load(std::memory_order_acquire) ||
+        !impl_->snapshot.pclSupported || !impl_->sl.slPCLSetMarker) {
         return;
     }
     if (!impl_->hasPendingNextToken || !impl_->pendingNextToken) {
         return;
     }
     if (!impl_->renderSubmitStartedThisFrame.exchange(true, std::memory_order_acq_rel)) {
-        impl_->sl.slPCLSetMarker(sl::PCLMarker::eSimulationEnd, *impl_->pendingNextToken);
-        impl_->sl.slPCLSetMarker(sl::PCLMarker::eRenderSubmitStart, *impl_->pendingNextToken);
+        callSlGuarded(L"slPCLSetMarker(markRenderSubmitStart)", &impl_->faulted, [&] {
+            const sl::Result r1 = impl_->sl.slPCLSetMarker(sl::PCLMarker::eSimulationEnd, *impl_->pendingNextToken);
+            if (r1 != sl::Result::eOk) return r1;
+            return impl_->sl.slPCLSetMarker(sl::PCLMarker::eRenderSubmitStart, *impl_->pendingNextToken);
+        });
     }
 #endif
 }

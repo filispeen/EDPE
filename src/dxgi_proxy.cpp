@@ -6,6 +6,7 @@
 #include "renderdoc_support.h"
 #include "system_dll.h"
 #include "input_hook.h"
+#include "station_opt.h"
 
 #include <dxgi1_3.h>
 #include <intrin.h>
@@ -67,12 +68,20 @@ void syncConfigOnce() {
         LoadSystemDll(L"d3d11.dll");
         if (edpe::isRunningInEliteProcess()) {
             edpe::installInputHooks();
+            edpe::station_opt::initialize(cfg.optimizedStationsEnabled, cfg.optimizedStationSunShadowsEnabled);
         }
         edpe::installD3D11Hooks();
         if (cfg.syncEliteGraphicsConfig()) {
-            wchar_t msg[160]{};
-            swprintf_s(msg, L"EDPE: synced Elite graphics config (SSAAMultiplier=%.6f)",
-                edpe::Config::getTargetSsaaMultiplier(cfg.upscalerBackend, cfg.upscaleMode));
+            wchar_t msg[200]{};
+            const float targetSsaa = edpe::Config::getTargetSsaaMultiplier(cfg.upscalerBackend, cfg.upscaleMode);
+            if (targetSsaa < 1.0f) {
+                swprintf_s(msg,
+                    L"EDPE: synced Elite graphics config (SSAAMultiplier=%.6f, UpscalingQuality=0, AAMode=0)",
+                    targetSsaa);
+            } else {
+                swprintf_s(msg,
+                    L"EDPE: synced Elite graphics config (preserved SSAAMultiplier, UpscalingQuality=0, AAMode=0)");
+            }
             EdpeLog(msg);
         }
     });

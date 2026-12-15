@@ -142,7 +142,8 @@ inline bool matchesIpdOrCockpitProbeDisplacement(
     // Обмежуємо перевірку лише гармонікою 136.4 мм, щоб звичайний рух по схилах/сходах (~68.2 мм/кадр)
     // або вертикальний тяг/джетпак (~272.8 мм/кадр) не класифікувались як зонд.
     const bool isCockpitHeadProbe =
-        (std::fabs(dist - 0.1364f) < 0.012f) && (dUp >= 0.40f * dist);
+        (std::fabs(dist - 0.1364f) < 0.012f) && (dUp >= 0.40f * dist) &&
+        (dFwd >= 0.20f * dist) && (dRight <= 0.45f * dist);
 
     return isLateralIpd || isCockpitHeadProbe;
 }
@@ -195,6 +196,13 @@ inline bool isStereoEyeOrIpdProbe(
     const Vec3 predictedPos = prevPos + (last_velocity * clampedDtRatio);
     const Vec3 residual = candPos - predictedPos;
     const float resDist = length(residual);
+    const float speed = length(last_velocity);
+    // Longitudinal speed variation / dt jitter during fast ship flight (>= 0.25 m/frame)
+    // is never an orthogonal stereo eye or cockpit head probe.
+    if (speed >= 0.25f && resDist > 1e-5f &&
+        std::fabs(dot(residual, last_velocity)) >= 0.85f * resDist * speed) {
+        return false;
+    }
 
     return matchesIpdOrCockpitProbeDisplacement(residual, resDist, right, up, fwd);
 }
@@ -334,6 +342,34 @@ struct TeleportHoldState {
         lastRejectionFrame = ~0ull;
     }
 };
+
+// True when an on-foot sub-pass belongs to the first-person viewmodel:
+// - Hip-fire viewmodel sub-pass: near plane in [0.04, 0.15] m and > worldNearRef + 1e-3
+//   (e.g. weaponNear = 0.0675 m vs worldNear = 0.025 m).
+// - ADS viewmodel sub-pass: cb1[35..38]-confirmed sub-pass whose near plane equals
+//   worldNearRef (depthB in [0.01, 0.15] m, e.g. 0.025 m) while its projection FOV scale
+//   differs from worldScaleXRef by > 2% (e.g. ADS scaleX = 3.19 vs world scaleX = 1.26).
+inline bool isOnFootViewmodelSubpass(
+    float depthB,
+    float scaleX,
+    float worldNearRef,
+    float worldScaleXRef,
+    bool isCb1Subpass) noexcept
+{
+    if (!std::isfinite(depthB) || !std::isfinite(worldNearRef) || worldNearRef <= 1e-4f) {
+        return false;
+    }
+    if (depthB >= 0.04f && depthB <= 0.15f && depthB > worldNearRef + 1e-3f) {
+        return true;
+    }
+    if (isCb1Subpass &&
+        depthB >= 0.01f && depthB <= 0.15f &&
+        std::isfinite(scaleX) && std::isfinite(worldScaleXRef) && worldScaleXRef > 1e-4f &&
+        std::fabs(scaleX - worldScaleXRef) > 0.02f * worldScaleXRef) {
+        return true;
+    }
+    return false;
+}
 
 // True when a seated ship/SRV camera enters or sustains high-speed normal-space
 // flight (e.g. Orbital Glide at 2,500 m/s -> 15..150 m/frame) inside the main
@@ -686,6 +722,29 @@ inline bool isSmoothWorldFovTransitionCandidate(
     const float rawDist = length(candPos - prevPos);
     const float predDist = length(candPos - (prevPos + last_velocity * clampedDtRatio));
     return std::min(rawDist, predDist) <= maxPosDist;
+}
+
+// Decides independent HUD-mask and CB0/CB1 jitter-tracking actions for
+// finalizeHudMaskForFrame(). Separating these prevents premature CB0/CB1
+// jitter-state resets when no HUD draws were replayed before the main camera
+// has been committed for the frame (Issue #59), while never marking a 0-draw
+// frame as a valid HUD mask.
+struct HudFinalizeActions {
+    bool clearHudState = false;
+    bool clearJitterTracking = false;
+    bool recordValidHudMask = false;
+};
+
+inline constexpr HudFinalizeActions decideHudFinalizeActions(
+    bool hudMaskCleared,
+    unsigned hudDrawsReplayed,
+    bool mainCameraCommittedThisFrame) noexcept
+{
+    if (!hudMaskCleared || hudDrawsReplayed == 0) {
+        const bool clearJitter = !hudMaskCleared || mainCameraCommittedThisFrame;
+        return {true, clearJitter, false};
+    }
+    return {false, false, true};
 }
 
 } // namespace edpe

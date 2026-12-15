@@ -75,14 +75,18 @@ public:
                    ID3D11UnorderedAccessView* backbufferUav,
                    UINT outputWidth, UINT outputHeight,
                    bool debugView = false,
-                   float sharpenStrength = 0.0f);
+                   float sharpenStrength = 0.0f,
+                   bool dither8Bit = false,
+                   uint32_t ditherFrame = 0);
     bool compositeToRtv(ID3D11DeviceContext* context,
                         ID3D11ShaderResourceView* worldReconstruction,
                         ID3D11RenderTargetView* targetRtv,
                         UINT outputWidth, UINT outputHeight,
                         bool debugView = false,
                         bool callerRestoresState = false,
-                        float sharpenStrength = 0.0f);
+                        float sharpenStrength = 0.0f,
+                        bool dither8Bit = false,
+                        uint32_t ditherFrame = 0);
 
     ID3D11Texture2D* hdrLayerTexture() const { return hdrLayerTex_.Get(); }
     ID3D11RenderTargetView* hdrLayerRtv() const { return hdrLayerRtv_.Get(); }
@@ -105,12 +109,8 @@ public:
 private:
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> compositeCs_;
-    Microsoft::WRL::ComPtr<ID3D11ComputeShader> blackFloorCs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> compositePs_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constantBuffer_;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> blackFloorTex_;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> blackFloorSrv_;
-    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> blackFloorUav_;
 
     Microsoft::WRL::ComPtr<ID3D11VertexShader> coverageVs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> coveragePs_;
@@ -139,6 +139,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> savedHoloPs_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> savedHoloCb13_;
     bool isHoloRemapped_ = false;
+    float lastHoloRemapWords_[8]{};
+    bool hasHoloRemapCbData_ = false;
 
     // Ресурси Geometry Shader для смуг суперкруїзу:
     Microsoft::WRL::ComPtr<ID3D11GeometryShader> supercruiseBarsGs_;
@@ -149,6 +151,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> savedBarsGsCb0_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> savedBarsRs_;
     bool isBarsActive_ = false;
+    float lastBarsStripParams_[4]{};
+    bool hasBarsCbData_ = false;
 
     // Позаекранні текстури інтерфейсу на нативній роздільності екрана D:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> hdrLayerTex_;       // R16G16B16A16_FLOAT
@@ -192,18 +196,19 @@ private:
 
     bool isIntercepting_ = false;
     bool isTonemapReissuing_ = false;
+    bool hasHdrDraws_ = false;
     bool hasMultiplyDraws_ = false;
     bool multLayerCleared_ = false;
     UINT width_ = 0;
     UINT height_ = 0;
 
-    void updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength);
-    void updateBlackFloor(ID3D11DeviceContext* context, bool preserveCallerCsState);
+    void updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength, float ditherScale, uint32_t ditherFrame, bool ditherIsSrgb);
     UINT cbWidth_ = 0;
     UINT cbHeight_ = 0;
     bool cbHasMult_ = false;
     bool cbDebugView_ = false;
     bool cbHasVisorDelta_ = false;
+    bool cbHasHdrDraws_ = false;
     TonemapTuning tonemapTuning_{};
     float cbUiBrightness_ = 1.0f;
     float cbUiGamma_ = 1.0f;
@@ -211,6 +216,9 @@ private:
     float cbBgGamma_ = 1.0f;
     float cbBgAttenGamma_ = 1.0f;
     float cbSharpenStrength_ = 0.0f;
+    float cbDitherScale_ = 0.0f;
+    uint32_t cbDitherFrame_ = 0;
+    bool cbDitherIsSrgb_ = false;
     bool cbValid_ = false;
 };
 

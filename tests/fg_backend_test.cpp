@@ -38,6 +38,8 @@ public:
                   uint32_t requestedExtraFrames,
                   uint32_t* outGeneratedFrames) override {
         lastReset = inputs.reset;
+        lastEnabled = enabled;
+        ++evaluateCalls;
         if (shouldFail) {
             if (outGeneratedFrames) *outGeneratedFrames = 0;
             return false;
@@ -55,6 +57,8 @@ public:
     bool shouldFail = false;
     bool debugView = false;
     bool lastReset = false;
+    bool lastEnabled = false;
+    uint32_t evaluateCalls = 0;
     bool shutdownCalled = false;
     uint32_t maxGen = 1;
 };
@@ -105,6 +109,54 @@ int testCameraMatricesAgainstMotion() {
                      matMx, matMy, refMx, refMy);
         return fail("clipToPrevClip reprojection mismatch");
     }
+
+    // Large-coordinate (~5000 m) precision test: clipToPrevClip must match MotionPass + mvecScale (< 1e-5 UV).
+    edpe::CameraProjection farPrev = prev;
+    farPrev.worldFromView[3] = 5123.45f;
+    farPrev.worldFromView[7] = -4987.62f;
+    farPrev.worldFromView[11] = 5341.28f;
+    edpe::CameraProjection farNow = farPrev;
+    // Small yaw rotation (0.015 rad) + 0.35 m step at ~5000 m from origin.
+    const float ang = 0.015f;
+    const float ca = std::cos(ang), sa = std::sin(ang);
+    for (int row = 0; row < 3; ++row) {
+        const float rx = farPrev.worldFromView[row * 4 + 0];
+        const float rz = farPrev.worldFromView[row * 4 + 2];
+        farNow.worldFromView[row * 4 + 0] = rx * ca + rz * sa;
+        farNow.worldFromView[row * 4 + 2] = -rx * sa + rz * ca;
+    }
+    farNow.worldFromView[3] += 0.25f;
+    farNow.worldFromView[7] -= 0.15f;
+    farNow.worldFromView[11] += 0.20f;
+
+    edpe::FgCameraMatrices farMats{};
+    if (!edpe::computeFgCameraMatrices(farNow, farPrev, &farMats)) {
+        return fail("computeFgCameraMatrices failed at ~5000m");
+    }
+    float farRefMx = 0.0f, farRefMy = 0.0f;
+    if (!edpe::cameraDepthMotion(farNow, farPrev, W, H, px, py, rawDepth, &farRefMx, &farRefMy)) {
+        return fail("cameraDepthMotion failed at ~5000m");
+    }
+    const float* fm = farMats.clipToPrevClip;
+    const double fcx = ndcX * fm[0] + ndcY * fm[4] + rawDepth * fm[8] + fm[12];
+    const double fcy = ndcX * fm[1] + ndcY * fm[5] + rawDepth * fm[9] + fm[13];
+    const double fcw = ndcX * fm[3] + ndcY * fm[7] + rawDepth * fm[11] + fm[15];
+    if (fcw <= 0.0) return fail("clipToPrevClip produced non-positive W at ~5000m");
+
+    const double curUvX = (px + 0.5) / static_cast<double>(W);
+    const double curUvY = (py + 0.5) / static_cast<double>(H);
+    const double mvecScaleX = 1.0 / static_cast<double>(W);
+    const double mvecScaleY = 1.0 / static_cast<double>(H);
+    const double prevUvFromMotionX = curUvX + static_cast<double>(farRefMx) * mvecScaleX;
+    const double prevUvFromMotionY = curUvY + static_cast<double>(farRefMy) * mvecScaleY;
+    const double prevUvFromMatX = ((fcx / fcw) + 1.0) * 0.5;
+    const double prevUvFromMatY = (1.0 - (fcy / fcw)) * 0.5;
+    if (std::fabs(prevUvFromMatX - prevUvFromMotionX) >= 1e-5 ||
+        std::fabs(prevUvFromMatY - prevUvFromMotionY) >= 1e-5) {
+        std::fprintf(stderr, "~5000m UV mismatch: mat=(%.8f,%.8f) motion=(%.8f,%.8f)\n",
+                     prevUvFromMatX, prevUvFromMatY, prevUvFromMotionX, prevUvFromMotionY);
+        return fail("clipToPrevClip vs MotionPass+mvecScale mismatch at ~5000m");
+    }
     return 0;
 }
 
@@ -137,7 +189,7 @@ int testManagerContracts() {
         return fail("selectBackend with mock backend failed");
     }
 
-    // Invalid inputs (null resources) fail open.
+    // Invalid inputs (null resources) fail open and stand down the active backend when cmdList is non-null.
     edpe::FrameGenerationInputs inputs{};
     inputs.renderWidth = 1706;
     inputs.renderHeight = 960;
@@ -147,15 +199,26 @@ int testManagerContracts() {
     inputs.frameIndex = 1;
     inputs.cameraNow = {{1,0,0,0, 0,1,0,0, 0,0,1,0}, 1.0f, 1.0f, 0.025f};
     inputs.cameraPrevious = inputs.cameraNow;
-    if (mgr.evaluate(nullptr, inputs, true)) {
+    auto* fakeCmdList = reinterpret_cast<ID3D12GraphicsCommandList*>(0x2000);
+    mockPtr->evaluateCalls = 0;
+    mockPtr->lastEnabled = true;
+    if (mgr.evaluate(fakeCmdList, inputs, true)) {
         return fail("evaluate with null D3D12 resources must fail-open");
     }
+    if (mockPtr->evaluateCalls != 1 || mockPtr->lastEnabled) {
+        return fail("evaluate with invalid inputs must stand down active backend");
+    }
 
-    // Non-null sentinel pointers validate monotonic frameIndex + Rendered vs Presented FPS.
+    // packedUiColorAndAlpha alone (without hudlessColor) must satisfy isValid().
     auto* fakeRes = reinterpret_cast<ID3D12Resource*>(0x1000);
-    inputs.hudlessColor = fakeRes;
     inputs.depth = fakeRes;
     inputs.motionVectors = fakeRes;
+    inputs.packedUiColorAndAlpha = fakeRes;
+    if (!inputs.isValid()) {
+        return fail("FrameGenerationInputs::isValid must accept packedUiColorAndAlpha without hudlessColor");
+    }
+    inputs.packedUiColorAndAlpha = nullptr;
+    inputs.hudlessColor = fakeRes;
 
     // Frame 1 -> forces reset=true on first frame.
     if (!mgr.evaluate(nullptr, inputs, true) || !mockPtr->lastReset) {

@@ -55,6 +55,14 @@ inline void cameraSetPosition(CameraProjection& c, const Vec3& p) {
     c.worldFromView[11] = p.z;
 }
 
+inline bool isCameraOriginNearZero(const CameraProjection& cam) {
+    if (!(cam.scaleX > 0.0f)) return false;
+    const float* m = cam.worldFromView;
+    return std::fabs(m[3]) < 1e-3f &&
+           std::fabs(m[7]) < 1e-3f &&
+           std::fabs(m[11]) < 1e-3f;
+}
+
 // Current-to-previous motion in render-resolution pixels, with +Y downward.
 // Pixel coordinates name pixel centres by integer index; jitter is excluded.
 inline bool cameraDepthMotion(const CameraProjection& now, const CameraProjection& previous,
@@ -242,6 +250,26 @@ struct NdcOffset {
     float x, y;
 };
 
+// True when an estimated projection-block NDC offset is a non-zero subpixel jitter offset
+// (at most 0.75 px = 1.5 / renderDim in NDC) rather than a legitimate multi-pixel oblique or
+// off-center projection shift (such as Cobra's planet atmosphere / sky 192/208-byte CB0
+// passes whose off-center NDC offset can be ~0.015..0.045, i.e. ~20-32 px at 2560x1080).
+// Halton (2, 3) subpixel jitter is bounded by [-0.5, +0.5] px => |ndc| <= 1.0 / renderDim;
+// using 1.5 / renderDim (0.75 px) leaves ample float headroom while rejecting multi-pixel shifts.
+inline bool isSubpixelNdcOffset(const NdcOffset& offset,
+                                unsigned renderW,
+                                unsigned renderH) noexcept {
+    if (!std::isfinite(offset.x) || !std::isfinite(offset.y)) return false;
+    const float ax = std::fabs(offset.x);
+    const float ay = std::fabs(offset.y);
+    if (ax <= 1e-6f && ay <= 1e-6f) return false;
+    const unsigned effW = (renderW > 0u) ? renderW : 320u;
+    const unsigned effH = (renderH > 0u) ? renderH : 200u;
+    const float maxNdcX = 1.5f / static_cast<float>(effW);
+    const float maxNdcY = 1.5f / static_cast<float>(effH);
+    return ax <= maxNdcX && ay <= maxNdcY;
+}
+
 // Observation only: inverse of jitterEliteProjectionBlock. Rows 0..2 of the
 // 4x4 block are view-space inputs, columns are clip X, Y, Z, W; column W is
 // the view Z axis. For a rigid camera columns X and Y are orthogonal to column
@@ -353,6 +381,8 @@ private:
 
 
 struct EliteStatusFlags {
+    uint32_t flags = 0u;      // Raw Status.json "Flags" bitmask
+    uint32_t flags2 = 0u;     // Raw Status.json "Flags2" bitmask
     bool mapGuiFocus = false; // GuiFocus 6..9 (Galaxy Map, System Map, Orrery, FSS)
     bool onFoot = false;      // Flags2 bits: OnFoot / Hangar / Station / Planet / Social / Exterior
     bool inSrv = false;       // Flags bit 26 (1u << 26 = 0x04000000): InSRV
@@ -361,7 +391,9 @@ struct EliteStatusFlags {
     bool supercruise = false; // Flags bit 4  (1u << 4  = 0x00000010): Supercruise
     bool inMainShip = false;  // Flags bit 24 (1u << 24 = 0x01000000): InMainShip
     bool inFighter = false;   // Flags bit 25 (1u << 25 = 0x02000000): InFighter
+    bool aboard = false;      // Seated in ship/fighter/SRV (Flags 24..26) or taxi/multicrew (Flags2 1..2)
     bool valid = false;       // True when "Flags" field was parsed from Status.json
+    bool known = false;       // True when "Flags" was parsed and non-zero (in-game, not main menu)
 };
 
 inline EliteStatusFlags parseEliteStatusJsonFlags(const char* buf) {
@@ -374,30 +406,41 @@ inline EliteStatusFlags parseEliteStatusJsonFlags(const char* buf) {
         out.mapGuiFocus = (guiFocus >= 6 && guiFocus <= 9);
     }
     unsigned long flags1 = 0;
+    unsigned long flags2 = 0;
     if (const char* f1 = std::strstr(buf, "\"Flags\"")) {
         f1 += 7;
         while (*f1 == ' ' || *f1 == '\t' || *f1 == ':') ++f1;
-        flags1 = std::strtoul(f1, nullptr, 10);
-        out.valid = true;
-        out.docked = (flags1 & (1ul << 0)) != 0ul;
-        out.landed = (flags1 & (1ul << 1)) != 0ul;
-        out.supercruise = (flags1 & (1ul << 4)) != 0ul;
-        out.inMainShip = (flags1 & (1ul << 24)) != 0ul;
-        out.inFighter = (flags1 & (1ul << 25)) != 0ul;
-        // Flags bit 26 (0x04000000): InSRV
-        out.inSrv = (flags1 & (1ul << 26)) != 0ul;
+        char* end1 = nullptr;
+        flags1 = std::strtoul(f1, &end1, 10);
+        if (end1 != f1) {
+            out.flags = static_cast<uint32_t>(flags1);
+            out.valid = true;
+            out.known = (out.flags != 0u);
+            out.docked = (flags1 & (1ul << 0)) != 0ul;
+            out.landed = (flags1 & (1ul << 1)) != 0ul;
+            out.supercruise = (flags1 & (1ul << 4)) != 0ul;
+            out.inMainShip = (flags1 & (1ul << 24)) != 0ul;
+            out.inFighter = (flags1 & (1ul << 25)) != 0ul;
+            // Flags bit 26 (0x04000000): InSRV
+            out.inSrv = (flags1 & (1ul << 26)) != 0ul;
+        }
     }
     if (const char* f2 = std::strstr(buf, "\"Flags2\"")) {
         f2 += 8;
         while (*f2 == ' ' || *f2 == '\t' || *f2 == ':') ++f2;
-        const unsigned long flags2 = std::strtoul(f2, nullptr, 10);
-        // Flags bits 24-26 (0x07000000): InMainShip, InFighter, InSRV.
-        // Flags2 bits 1-2 (0x0006): InTaxi, InMulticrew.
-        // Flags2 on-foot bits (0x3039): OnFoot, OnFootInHangar, OnFootInStation,
-        // OnFootOnPlanet, OnFootSocialSpace, OnFootExterior.
-        const bool seated = ((flags1 & 0x07000000ul) != 0ul) || ((flags2 & 0x0006ul) != 0ul);
-        out.onFoot = !seated && ((flags2 & 0x3039ul) != 0ul);
+        char* end2 = nullptr;
+        flags2 = std::strtoul(f2, &end2, 10);
+        if (end2 != f2) {
+            out.flags2 = static_cast<uint32_t>(flags2);
+        }
     }
+    // Flags bits 24-26 (0x07000000): InMainShip, InFighter, InSRV.
+    // Flags2 bits 1-2 (0x0006): InTaxi, InMulticrew.
+    // Flags2 on-foot bits (0x3039): OnFoot, OnFootInHangar, OnFootInStation,
+    // OnFootOnPlanet, OnFootSocialSpace, OnFootExterior.
+    const bool seated = ((out.flags & 0x07000000u) != 0u) || ((out.flags2 & 0x0006u) != 0u);
+    out.aboard = out.known && seated;
+    out.onFoot = !seated && ((out.flags2 & 0x3039u) != 0u);
     return out;
 }
 

@@ -262,7 +262,7 @@ HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_
         edpe::setLastD3D11HResult(result);
         return result;
     }
-    if (edpe::isRunningInEliteProcess() && (flags & DXGI_PRESENT_TEST)) {
+    if ((flags & DXGI_PRESENT_TEST) && edpe::isRunningInEliteProcess()) {
         const HRESULT result = original(swap_chain, sync_interval, flags);
         edpe::setLastD3D11HResult(result);
         return result;
@@ -276,9 +276,10 @@ HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_
     UiOnPresent(swap_chain, flags);
     ContextCensusAfterOverlay(swap_chain, flags);
     bool presentedViaFgProxy = false;
+    HRESULT fgPresentHr = S_OK;
     edpe::FgRuntime::instance().setFrameLimitFps(edpe::FrameLimiter::instance().targetFps());
-    edpe::FgRuntime::instance().onPresent(swap_chain, sync_interval, flags, &presentedViaFgProxy, UiMenuVisible());
-    const HRESULT result = presentedViaFgProxy ? S_OK : original(swap_chain, sync_interval, flags);
+    edpe::FgRuntime::instance().onPresent(swap_chain, sync_interval, flags, &presentedViaFgProxy, UiMenuVisible(), &fgPresentHr);
+    const HRESULT result = presentedViaFgProxy ? fgPresentHr : original(swap_chain, sync_interval, flags);
     edpe::setLastD3D11HResult(result);
     ContextCensusAfterPresent(swap_chain, flags);
     if (!(presentedViaFgProxy && edpe::FgRuntime::instance().isReflexFrameLimiterActive())) {

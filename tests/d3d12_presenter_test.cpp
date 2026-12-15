@@ -59,6 +59,56 @@ int runUnitTests() {
         return fail("isCrossApiPresentBlockedByRenderDoc mismatch");
     }
 
+    // 4. submitAborted marker hook fires on early presentFromD3D11Texture failure (no GPU required).
+    {
+        edpe::D3D12ProxyPresenter presenter;
+        int abortCount = 0;
+        presenter.setPresentMarkerHooks(
+            nullptr,
+            nullptr,
+            &abortCount,
+            [](void* ctx) {
+                if (ctx) ++(*static_cast<int*>(ctx));
+            });
+
+        HRESULT hr = S_OK;
+        if (presenter.presentFromD3D11Texture(nullptr, nullptr, 0, 0, &hr)) {
+            return fail("presentFromD3D11Texture(nullptr, nullptr) must fail");
+        }
+        if (abortCount != 1) {
+            return fail("submitAborted hook must fire once on early present failure");
+        }
+
+        presenter.setPresentMarkerHooks(nullptr, nullptr, nullptr);
+        if (presenter.presentFromD3D11Texture(nullptr, nullptr, 0, 0, &hr)) {
+            return fail("presentFromD3D11Texture(nullptr, nullptr) must fail after clearing hooks");
+        }
+        if (abortCount != 1) {
+            return fail("submitAborted hook must not fire after clearing hooks");
+        }
+    }
+
+    {
+        edpe::D3D12ProxyPresenter presenter;
+        int abortCount = 0;
+        presenter.setPresentMarkerHooks(
+            nullptr,
+            nullptr,
+            &abortCount,
+            [](void* ctx) {
+                if (ctx) ++(*static_cast<int*>(ctx));
+            });
+        presenter.shutdown();
+
+        HRESULT hr = S_OK;
+        if (presenter.presentFromD3D11Texture(nullptr, nullptr, 0, 0, &hr)) {
+            return fail("presentFromD3D11Texture(nullptr, nullptr) must fail after shutdown");
+        }
+        if (abortCount != 0) {
+            return fail("submitAborted hook must not fire after shutdown");
+        }
+    }
+
     return 0;
 }
 
@@ -424,6 +474,48 @@ int runPresenterIntegrationAndBenchmark() {
             return fail("Parent D3D11 swapchain failed Present after child teardown");
         }
         std::printf("WS_CHILD runtime-toggle overlay test PASSED on %ls.\n", adapterName.c_str());
+
+        // 5. Deferred swapchain creation (createSwapChain=false) & suppressPlainSwapChainRestore toggle.
+        HWND deferredHwnd = CreateWindowExW(
+            WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY | WS_EX_NOACTIVATE,
+            wc.lpszClassName,
+            L"EDPE_DeferredChildOverlay",
+            WS_CHILD | WS_VISIBLE | WS_DISABLED,
+            0, 0, static_cast<int>(W), static_cast<int>(H),
+            targetHwnd, nullptr, wc.hInstance, nullptr);
+        if (!deferredHwnd) {
+            DestroyWindow(targetHwnd);
+            return fail("CreateWindowExW(deferred child) failed");
+        }
+        edpe::D3D12ProxyPresenter deferredPresenter;
+        if (!deferredPresenter.initialize(
+                d3d11Dev.Get(), deferredHwnd, W, H,
+                DXGI_FORMAT_R8G8B8A8_UNORM, 3, 0, /*createSwapChain=*/false)) {
+            DestroyWindow(deferredHwnd);
+            DestroyWindow(targetHwnd);
+            return fail("D3D12ProxyPresenter::initialize(createSwapChain=false) failed");
+        }
+        if (!deferredPresenter.isInitialized() || deferredPresenter.swapChain() != nullptr) {
+            deferredPresenter.shutdown();
+            DestroyWindow(deferredHwnd);
+            DestroyWindow(targetHwnd);
+            return fail("Deferred presenter must be initialized with null swapChain");
+        }
+        deferredPresenter.setSuppressPlainSwapChainRestore(true);
+        if (!deferredPresenter.suppressPlainSwapChainRestore()) {
+            deferredPresenter.shutdown();
+            DestroyWindow(deferredHwnd);
+            DestroyWindow(targetHwnd);
+            return fail("suppressPlainSwapChainRestore getter mismatch");
+        }
+        if (!deferredPresenter.recreatePlainSwapChain() || deferredPresenter.swapChain() == nullptr) {
+            deferredPresenter.shutdown();
+            DestroyWindow(deferredHwnd);
+            DestroyWindow(targetHwnd);
+            return fail("recreatePlainSwapChain failed after createSwapChain=false");
+        }
+        deferredPresenter.shutdown();
+        DestroyWindow(deferredHwnd);
     }
 
     DestroyWindow(targetHwnd);

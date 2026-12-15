@@ -28,17 +28,45 @@
 #include <intrin.h>
 
 namespace {
+using CreateBufferFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_BUFFER_DESC*,
+    const D3D11_SUBRESOURCE_DATA*, ID3D11Buffer**);
+using CreateTexture2DFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_TEXTURE2D_DESC*,
+    const D3D11_SUBRESOURCE_DATA*, ID3D11Texture2D**);
 using CreateVertexShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*,
     SIZE_T, ID3D11ClassLinkage*, ID3D11VertexShader**);
 using CreatePixelShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*,
     SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
 using CreateSamplerStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
     const D3D11_SAMPLER_DESC*, ID3D11SamplerState**);
+std::atomic<CreateBufferFn> original_create_buffer{nullptr};
+std::atomic<CreateTexture2DFn> original_create_texture2d{nullptr};
 std::atomic<CreateVertexShaderFn> original_create_vertex_shader{nullptr};
 std::atomic<CreatePixelShaderFn> original_create_pixel_shader{nullptr};
 using CreateDeferredContextFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, UINT, ID3D11DeviceContext**);
 std::atomic<CreateSamplerStateFn> original_create_sampler_state{nullptr};
 std::atomic<CreateDeferredContextFn> original_create_deferred_context{nullptr};
+
+HRESULT STDMETHODCALLTYPE observedCreateBuffer(ID3D11Device* device,
+    const D3D11_BUFFER_DESC* desc, const D3D11_SUBRESOURCE_DATA* initialData,
+    ID3D11Buffer** buffer) {
+    const auto forward = original_create_buffer.load(std::memory_order_acquire);
+    const HRESULT result = forward ? forward(device, desc, initialData, buffer) : E_FAIL;
+    if (SUCCEEDED(result) && buffer && *buffer) {
+        ContextCensusOnResourceCreated(*buffer);
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE observedCreateTexture2D(ID3D11Device* device,
+    const D3D11_TEXTURE2D_DESC* desc, const D3D11_SUBRESOURCE_DATA* initialData,
+    ID3D11Texture2D** texture) {
+    const auto forward = original_create_texture2d.load(std::memory_order_acquire);
+    const HRESULT result = forward ? forward(device, desc, initialData, texture) : E_FAIL;
+    if (SUCCEEDED(result) && texture && *texture) {
+        ContextCensusOnResourceCreated(*texture);
+    }
+    return result;
+}
 std::atomic<void**> hooked_device_table{nullptr};
 std::atomic<bool> retain_vertex_bytecode{false};
 std::atomic<bool> s_smooth_motion_detected{false};
@@ -49,9 +77,12 @@ HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
     const HRESULT result = original_create_vertex_shader.load(std::memory_order_acquire)(
         device, bytecode, size, linkage, shader);
     if (SUCCEEDED(result) && shader && *shader && bytecode && size) {
-        if (EdpeMatchesDxbcHash(bytecode, size, 0x85c510eeu, 0xeee8af00u, 0x72ea964bu, 0x915a7889u)) {
-            const uint8_t tag = 1u;
-            (*shader)->SetPrivateData(kEdpeLoadingHoloVsGuid, sizeof(tag), &tag);
+        if (size >= 20 && std::memcmp(bytecode, "DXBC", 4) == 0) {
+            (*shader)->SetPrivateData(
+                kEdpeDxbcDigestGuid, 16u, static_cast<const uint8_t*>(bytecode) + 4);
+        }
+        if (const uint8_t holoVsTag = EdpeClassifyLoadingHoloVs(bytecode, size); holoVsTag != 0u) {
+            (*shader)->SetPrivateData(kEdpeLoadingHoloVsGuid, sizeof(holoVsTag), &holoVsTag);
         }
         if (size <= 65536) {
             // Always retain VS bytecode (<= 64 KiB, same as PS) so WeaponMotionTracker can
@@ -61,7 +92,10 @@ HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
             (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
             const auto projCb = edpe::classifyVsProjectionCb(bytecode, size);
             (*shader)->SetPrivateData(kEdpeVsProjCbGuid, sizeof(projCb), &projCb);
+            const uint8_t readsDepthT0 = edpe::isDepthOcclusionFlareVertexShader(bytecode, size) ? 1u : 0u;
+            (*shader)->SetPrivateData(kEdpeVsReadsDepthT0Guid, sizeof(readsDepthT0), &readsDepthT0);
         }
+        ContextCensusOnVertexShaderCreated();
     }
     return result;
 }
@@ -72,7 +106,11 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
     const HRESULT result = original_create_pixel_shader.load(std::memory_order_acquire)(
         device, bytecode, size, linkage, shader);
     if (SUCCEEDED(result) && shader && *shader && bytecode && size) {
-        if (EdpeMatchesDxbcHash(bytecode, size, 0xcdb8de4cu, 0x3ba248aau, 0xbf32bb26u, 0x864a5b22u)) {
+        if (size >= 20 && std::memcmp(bytecode, "DXBC", 4) == 0) {
+            (*shader)->SetPrivateData(
+                kEdpeDxbcDigestGuid, 16u, static_cast<const uint8_t*>(bytecode) + 4);
+        }
+        if (EdpeIsLoadingHoloPs(bytecode, size)) {
             const uint8_t tag = 1u;
             (*shader)->SetPrivateData(kEdpeLoadingHoloPsGuid, sizeof(tag), &tag);
         }
@@ -130,8 +168,8 @@ HRESULT STDMETHODCALLTYPE observedCreateDeferredContext(ID3D11Device* device,
 
 std::mutex s_device_track_mutex;
 // Non-owning identity pointers (never AddRef/Release during DLL_PROCESS_DETACH).
-ID3D11Device* s_primary_device = nullptr;
-ID3D11DeviceContext* s_primary_context = nullptr;
+std::atomic<ID3D11Device*> s_primary_device{nullptr};
+std::atomic<ID3D11DeviceContext*> s_primary_context{nullptr};
 LUID s_primary_luid{};
 bool s_has_primary_device = false;
 std::atomic<unsigned> s_device_create_call_count{0};
@@ -210,12 +248,15 @@ bool armShaderProbe() {
 }
 
 ID3D11Device* GetPrimaryD3D11Device() {
-    std::lock_guard lock(s_device_track_mutex);
-    return s_primary_device;
+    return s_primary_device.load(std::memory_order_acquire);
 }
 
 void SetPrimaryD3D11Device(ID3D11Device* device, ID3D11DeviceContext* context) {
     if (!device) return;
+    if (device == s_primary_device.load(std::memory_order_acquire) &&
+        (!context || context == s_primary_context.load(std::memory_order_acquire))) {
+        return;
+    }
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> immContext;
     if (context) {
         immContext = context;
@@ -223,17 +264,17 @@ void SetPrimaryD3D11Device(ID3D11Device* device, ID3D11DeviceContext* context) {
         device->GetImmediateContext(&immContext);
     }
     std::lock_guard lock(s_device_track_mutex);
-    s_primary_device = device;
+    s_primary_device.store(device, std::memory_order_release);
     if (immContext) {
-        s_primary_context = immContext.Get();
+        s_primary_context.store(immContext.Get(), std::memory_order_release);
     }
     s_has_primary_device = true;
 }
 
 void ResetPrimaryD3D11Device() {
     std::lock_guard lock(s_device_track_mutex);
-    s_primary_device = nullptr;
-    s_primary_context = nullptr;
+    s_primary_device.store(nullptr, std::memory_order_release);
+    s_primary_context.store(nullptr, std::memory_order_release);
     s_primary_luid = {};
     s_has_primary_device = false;
 }
@@ -331,6 +372,40 @@ void hookShaderCreation(ID3D11Device* device) {
         EdpeLog(pixel_hooked
             ? L"EDPE: vertex/pixel shader signatures available"
             : L"EDPE: vertex shader signatures available; pixel shader hook unavailable");
+        constexpr size_t buffer_slot = 3;
+        constexpr size_t tex2d_slot = 5;
+        bool buffer_hooked = false;
+        bool tex2d_hooked = false;
+        auto buffer_forward = reinterpret_cast<CreateBufferFn>(table[buffer_slot]);
+        if (buffer_forward && buffer_forward != &observedCreateBuffer) {
+            original_create_buffer.store(buffer_forward, std::memory_order_release);
+            if (VirtualProtect(table + buffer_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
+                replaced = InterlockedCompareExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(table + buffer_slot),
+                    reinterpret_cast<void*>(&observedCreateBuffer),
+                    reinterpret_cast<void*>(buffer_forward));
+                VirtualProtect(table + buffer_slot, sizeof(void*), old_protection, &ignored);
+                buffer_hooked = (replaced == reinterpret_cast<void*>(buffer_forward));
+            }
+        } else if (buffer_forward == &observedCreateBuffer) {
+            buffer_hooked = true;
+        }
+        auto tex2d_forward = reinterpret_cast<CreateTexture2DFn>(table[tex2d_slot]);
+        if (tex2d_forward && tex2d_forward != &observedCreateTexture2D) {
+            original_create_texture2d.store(tex2d_forward, std::memory_order_release);
+            if (VirtualProtect(table + tex2d_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
+                replaced = InterlockedCompareExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(table + tex2d_slot),
+                    reinterpret_cast<void*>(&observedCreateTexture2D),
+                    reinterpret_cast<void*>(tex2d_forward));
+                VirtualProtect(table + tex2d_slot, sizeof(void*), old_protection, &ignored);
+                tex2d_hooked = (replaced == reinterpret_cast<void*>(tex2d_forward));
+            }
+        } else if (tex2d_forward == &observedCreateTexture2D) {
+            tex2d_hooked = true;
+        }
+        ContextCensusSetResourceCreateHooksActive(buffer_hooked && tex2d_hooked);
+
         EdpeLog(sampler_hooked
             ? L"EDPE: sampler state hook available"
             : L"EDPE: sampler state hook unavailable");
@@ -360,13 +435,13 @@ void processDeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, UI
     {
         std::lock_guard lock(s_device_track_mutex);
         if (!s_has_primary_device) {
-            s_primary_device = device;
-            s_primary_context = immContext.Get();
+            s_primary_device.store(device, std::memory_order_release);
+            s_primary_context.store(immContext.Get(), std::memory_order_release);
             s_has_primary_device = true;
             isPrimary = true;
             primaryPtr = device;
         } else {
-            primaryPtr = s_primary_device;
+            primaryPtr = s_primary_device.load(std::memory_order_acquire);
             isPrimary = (device == primaryPtr);
         }
     }
@@ -464,8 +539,8 @@ void processDeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, UI
 
 namespace edpe {
 bool isSmoothMotionDetected() {
-    return s_smooth_motion_detected.load(std::memory_order_relaxed) ||
-           GetModuleHandleW(L"NvPresent64.dll") != nullptr;
+    static const bool s_nvPresent = (GetModuleHandleW(L"NvPresent64.dll") != nullptr);
+    return s_smooth_motion_detected.load(std::memory_order_relaxed) || s_nvPresent;
 }
 void installD3D11Hooks() {
     if (!edpe::isRunningInEliteProcess()) return;

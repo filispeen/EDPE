@@ -38,9 +38,15 @@ ALLOWED_O3_FILES = {
 # (relative_path, symbol_name, entry_point, profile, extra_defines)
 VKD3D_TARGETS: list[tuple[str, str, str, str, list[str]]] = [
     ("src/motion_shader.h", "kMotionShader", "cs", "cs_5_0",
-     ["EDPE_MOTION_HAS_WEAPON=0", "EDPE_MOTION_HAS_CELESTIAL=0", "EDPE_MOTION_GPU_CAMERAS=0"]),
+     ["EDPE_MOTION_HAS_WEAPON=0", "EDPE_MOTION_HAS_CELESTIAL=0", "EDPE_MOTION_GPU_CAMERAS=0", "EDPE_NO_GATHER=1"]),
     ("src/motion_shader.h", "kMotionShader", "cs", "cs_5_0",
-     ["EDPE_MOTION_HAS_WEAPON=1", "EDPE_MOTION_HAS_CELESTIAL=1", "EDPE_MOTION_GPU_CAMERAS=0"]),
+     ["EDPE_MOTION_HAS_WEAPON=1", "EDPE_MOTION_HAS_CELESTIAL=1", "EDPE_MOTION_GPU_CAMERAS=0", "EDPE_NO_GATHER=1"]),
+    ("src/motion_shader.h", "kMotionShader", "cs_cockpit_tiles", "cs_5_0",
+     ["EDPE_COCKPIT_TILE_PASS=1", "EDPE_NO_LDS=1"]),
+    ("src/motion_shader.h", "kMotionShader", "cs_fg_dilate_mvec", "cs_5_0",
+     ["EDPE_FG_DILATE_PASS=1"]),
+    ("src/motion_shader.h", "kMotionShader", "cs_diag", "cs_5_0",
+     ["EDPE_MOTION_DIAG_PASS=1"]),
     ("src/residual_flow_shader.h", "kRFlowPyr0Shader", "cs_rflow_pyr0", "cs_5_0", []),
     ("src/residual_flow_shader.h", "kRFlowPyr1Shader", "cs_rflow_pyr1", "cs_5_0", []),
     ("src/residual_flow_shader.h", "kRFlowCoarseShader", "cs_rflow_coarse", "cs_5_0", []),
@@ -53,11 +59,23 @@ VKD3D_TARGETS: list[tuple[str, str, str, str, list[str]]] = [
     ("src/taa_shader.h", "kTaaBlitShader", "ps_taa_blit", "ps_5_0", []),
     ("src/taa_shader.h", "kBasicTaaResolveShader", "cs_basic_taa_resolve", "cs_5_0", []),
     ("src/ui_layer.cpp", "kUiLayerCompositeCsHlsl", "cs_main", "cs_5_0", ["EDPE_NO_LDS=1"]),
-    ("src/ui_layer.cpp", "kUiLayerBlackFloorCsHlsl", "cs_black_floor", "cs_5_0", []),
     ("src/ui_layer.cpp", "kUiLayerCompositePsHlsl", "ps_main", "ps_5_0", []),
     ("src/ui_blur_pass.cpp", "kUiBlurVsHlsl", "vs_main", "vs_4_0", []),
     ("src/ui_blur_pass.cpp", "kUiBlurPsHlsl", "ps_main", "ps_4_0", []),
+    ("src/weapon_motion_shader.h", "kWeaponMotionRasterShader", "vs_main", "vs_5_0", []),
     ("src/weapon_motion_shader.h", "kWeaponMotionRasterShader", "ps_main", "ps_5_0", []),
+    ("src/dittosr_shader.h", "kDittoSrConvertHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1"]),
+    ("src/dittosr_shader.h", "kDittoSrMotionHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1"]),
+    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1"]),
+    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1", "ANTI_SHIMMER=1"]),
+    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1", "FUSED_MOTION=1"]),
+    ("src/dittosr_shader.h", "kDittoSrUpscaleHlsl", "main", "cs_5_0", ["EDPE_NO_LDS=1", "FUSED_MOTION=1", "ANTI_SHIMMER=1"]),
+    ("src/dittosr_shader.h", "kDittoSrSharpenHlsl", "main", "cs_5_0", []),
+    ("src/flare_stab.h", "kFlareStabilizeDepthCsHlsl", "cs_main", "cs_5_0", []),
+    ("src/flare_stab.h", "kFlareColorStabCsHlsl", "cs_main", "cs_5_0", []),
+    ("src/flare_stab.h", "kFlareAddCompositePsHlsl", "ps_main", "ps_5_0", []),
+    ("src/tonemap_dither.h", "kTonemapDitherResolvePsHlsl", "ps_main", "ps_5_0", []),
+    ("src/linear_blit_pass.cpp", "kLinearBlitShader", "ps_main", "ps_5_0", []),
 ]
 
 
@@ -207,6 +225,9 @@ def check_vkd3d_compile(timeout_sec: int, require_vkd3d: bool, vkd3d_bin: str | 
             if not hlsl:
                 errors.append(f"{rel}: shader symbol '{sym}' not found for vkd3d-compiler test")
                 continue
+            if rel == "src/dittosr_shader.h" and sym != "kDittoSrCommonHlsl":
+                common_hlsl = cache[rel].get("kDittoSrCommonHlsl", "")
+                hlsl = common_hlsl + "\n" + hlsl
 
             prefix = "".join(f"#define {d.replace('=', ' ')}\n" for d in defines)
             in_path = Path(tmp) / f"{sym}_{entry}.hlsl"

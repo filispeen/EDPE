@@ -438,5 +438,79 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
         return 28;
     }
 
+    // Verify depth-occlusion flare vertex shader classification (Issue #32).
+    const char* flare_cb0_vs_src = R"hlsl(
+cbuffer cb0 : register(b0) { float4 c0[8]; };
+Texture2D<float> t0 : register(t0);
+SamplerState s0 : register(s0);
+float4 main(float3 p : POSITION) : SV_Position {
+    float4 clip = float4(
+        dot(c0[4], float4(p, 1.0f)),
+        dot(c0[5], float4(p, 1.0f)),
+        dot(c0[6], float4(p, 1.0f)),
+        dot(c0[7], float4(p, 1.0f)));
+    float dep = t0.SampleLevel(s0, clip.xy * 0.5f + 0.5f, 0.0f);
+    return (dep > clip.w) ? clip : float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+)hlsl";
+    const char* flare_cb1_vs_src = R"hlsl(
+cbuffer cb1 : register(b1) { float4 c1[274]; };
+Texture2D<float> t0 : register(t0);
+float4 main(float3 p : POSITION) : SV_Position {
+    float4 clip = p.x * c1[270] + p.y * c1[271] + p.z * c1[272] + c1[273];
+    float dep = t0.Load(int3(0, 0, 0));
+    return (dep > 0.0f) ? clip : float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+)hlsl";
+    const char* flare_t1_vs_src = R"hlsl(
+cbuffer cb0 : register(b0) { float4 c0[8]; };
+Texture2D<float> t1 : register(t1);
+SamplerState s0 : register(s0);
+float4 main(float3 p : POSITION) : SV_Position {
+    float4 clip = float4(
+        dot(c0[4], float4(p, 1.0f)),
+        dot(c0[5], float4(p, 1.0f)),
+        dot(c0[6], float4(p, 1.0f)),
+        dot(c0[7], float4(p, 1.0f)));
+    float dep = t1.SampleLevel(s0, clip.xy * 0.5f + 0.5f, 0.0f);
+    return (dep > clip.w) ? clip : float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+)hlsl";
+    const char* flare_noproj_vs_src = R"hlsl(
+Texture2D<float> t0 : register(t0);
+SamplerState s0 : register(s0);
+float4 main(float4 p : POSITION) : SV_Position {
+    float dep = t0.SampleLevel(s0, p.xy, 0.0f);
+    return float4(p.xy, dep, 1.0f);
+}
+)hlsl";
+    ComPtr<ID3DBlob> bFlareCb0, bFlareCb1, bFlareT1, bFlareNoProj, bFlareErr;
+    if (FAILED(D3DCompile(flare_cb0_vs_src, std::strlen(flare_cb0_vs_src), nullptr, nullptr,
+            nullptr, "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bFlareCb0, &bFlareErr)) ||
+        FAILED(D3DCompile(flare_cb1_vs_src, std::strlen(flare_cb1_vs_src), nullptr, nullptr,
+            nullptr, "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bFlareCb1, &bFlareErr)) ||
+        FAILED(D3DCompile(flare_t1_vs_src, std::strlen(flare_t1_vs_src), nullptr, nullptr,
+            nullptr, "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bFlareT1, &bFlareErr)) ||
+        FAILED(D3DCompile(flare_noproj_vs_src, std::strlen(flare_noproj_vs_src), nullptr, nullptr,
+            nullptr, "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bFlareNoProj, &bFlareErr))) {
+        std::fprintf(stderr, "flare VS classifier test compile failed: %s\n",
+            bFlareErr ? static_cast<const char*>(bFlareErr->GetBufferPointer()) : "");
+        return 29;
+    }
+    if (!edpe::isDepthOcclusionFlareVertexShader(bFlareCb0->GetBufferPointer(), bFlareCb0->GetBufferSize()) ||
+        !edpe::isDepthOcclusionFlareVertexShader(bFlareCb1->GetBufferPointer(), bFlareCb1->GetBufferSize())) {
+        std::fprintf(stderr, "depth-occlusion flare VS should match isDepthOcclusionFlareVertexShader\n");
+        return 30;
+    }
+    if (edpe::isDepthOcclusionFlareVertexShader(bCb0Proj->GetBufferPointer(), bCb0Proj->GetBufferSize()) ||
+        edpe::isDepthOcclusionFlareVertexShader(bFlareT1->GetBufferPointer(), bFlareT1->GetBufferSize()) ||
+        edpe::isDepthOcclusionFlareVertexShader(bFlareNoProj->GetBufferPointer(), bFlareNoProj->GetBufferSize()) ||
+        edpe::isDepthOcclusionFlareVertexShader(bFrosted->GetBufferPointer(), bFrosted->GetBufferSize()) ||
+        edpe::isDepthOcclusionFlareVertexShader(nullptr, 0) ||
+        edpe::isDepthOcclusionFlareVertexShader(bFlareCb0->GetBufferPointer(), 16)) {
+        std::fprintf(stderr, "non-flare shaders must not match isDepthOcclusionFlareVertexShader\n");
+        return 31;
+    }
+
     return 0;
 }

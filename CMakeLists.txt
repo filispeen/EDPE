@@ -42,6 +42,7 @@ if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 option(EDPE_ENABLE_ASAN "Enable MSVC AddressSanitizer (/fsanitize=address)" OFF)
+option(EDPE_ENABLE_LTCG "Enable MSVC Whole Program Optimization (/GL + /LTCG) for EDPE_DXGI" ON)
 if(EDPE_ENABLE_ASAN AND MSVC)
     add_compile_options(/fsanitize=address)
     # Prebuilt SDK static libraries (FidelityFX DX11) are compiled without ASan STL annotations.
@@ -83,11 +84,66 @@ else()
     set(EDPE_HAVE_FFX_FG FALSE)
 endif()
 
+# FSR 4 (ML upscaler) through the D3D11/D3D12 bridge: needs the FidelityFX SDK headers and the signed
+# amd_fidelityfx_upscaler_dx12.dll. Optional D3D12 Agility SDK runtime (D3D12Core.dll) in external/agility
+# is staged under D3D12/ and used when present.
+set(EDPE_AGILITY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/agility")
+option(EDPE_REQUIRE_FSR4 "Fail the configure step when the FSR 4 inputs are missing instead of building the stub" OFF)
+set(EDPE_FSR4_INPUTS
+    "${FFX_FG_SDK_DIR}/framegeneration/include/ffx_framegeneration.h"
+    "${FFX_FG_SDK_DIR}/upscalers/include/ffx_upscale.h"
+    "${FFX_FG_SDK_DIR}/signedbin/amd_fidelityfx_upscaler_dx12.dll")
+set(EDPE_HAVE_FFX_FSR4 TRUE)
+set(EDPE_FSR4_MISSING "")
+foreach(input IN LISTS EDPE_FSR4_INPUTS)
+    if(NOT EXISTS "${input}")
+        set(EDPE_HAVE_FFX_FSR4 FALSE)
+        string(APPEND EDPE_FSR4_MISSING "\n  ${input}")
+    endif()
+endforeach()
+if(EDPE_HAVE_FFX_FSR4)
+    message(STATUS "FSR 4: enabled (FidelityFX upscaler headers and signed upscaler DLL found)")
+elseif(EDPE_REQUIRE_FSR4)
+    message(FATAL_ERROR "EDPE_REQUIRE_FSR4 is ON but the FSR 4 inputs are missing (run tools/fetch_fsr4_runtime.py):${EDPE_FSR4_MISSING}")
+else()
+    message(STATUS "FSR 4: disabled, building the stub (missing:${EDPE_FSR4_MISSING})")
+endif()
+
 set(STREAMLINE_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/streamline")
 if(EXISTS "${STREAMLINE_SDK_DIR}/include/sl_dlss_g.h")
     set(EDPE_HAVE_STREAMLINE TRUE)
 else()
     set(EDPE_HAVE_STREAMLINE FALSE)
+endif()
+
+# Intel XeSS runtime (external/xess/libxess.dll): loaded dynamically at runtime through the D3D11/D3D12 bridge.
+# When EDPE_AUTO_FETCH_XESS is ON (default) and libxess.dll is missing, CMake fetches the official Intel XeSS SDK
+# redistributable automatically via tools/fetch_xess_runtime.py.
+set(XESS_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/xess")
+option(EDPE_AUTO_FETCH_XESS "Automatically download official Intel XeSS runtime (libxess.dll) when missing" ON)
+option(EDPE_REQUIRE_XESS "Fail the configure step when Intel XeSS runtime (libxess.dll) is missing" OFF)
+if(EDPE_AUTO_FETCH_XESS AND NOT EXISTS "${XESS_SDK_DIR}/libxess.dll")
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        message(STATUS "Fetching Intel XeSS runtime (libxess.dll)...")
+        execute_process(
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/fetch_xess_runtime.py"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            RESULT_VARIABLE XESS_FETCH_RES
+        )
+        if(NOT XESS_FETCH_RES EQUAL 0)
+            message(WARNING "tools/fetch_xess_runtime.py exited with code ${XESS_FETCH_RES}; Intel XeSS runtime will not be staged")
+        endif()
+    endif()
+endif()
+if(EXISTS "${XESS_SDK_DIR}/libxess.dll")
+    set(EDPE_HAVE_XESS TRUE)
+    message(STATUS "Intel XeSS runtime: found (${XESS_SDK_DIR}/libxess.dll)")
+elseif(EDPE_REQUIRE_XESS)
+    message(FATAL_ERROR "EDPE_REQUIRE_XESS is ON but ${XESS_SDK_DIR}/libxess.dll is missing (run tools/fetch_xess_runtime.py)")
+else()
+    set(EDPE_HAVE_XESS FALSE)
+    message(STATUS "Intel XeSS runtime: not found (build succeeds; place libxess.dll next to dxgi.dll or run tools/fetch_xess_runtime.py)")
 endif()
 
 set(LOADING_CHAR_FBX "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/loading_character.fbx")
@@ -121,16 +177,19 @@ endif()
 
 # Shared core modules compiled once and linked by EDPE_DXGI and unit/integration tests.
 add_library(EDPE_CORE STATIC
+    src/amd_fsr4_engine.cpp
     src/amd_fsr_fg_backend.cpp
     src/crash_logger.cpp
     src/d3d12_bridge.cpp
     src/d3d12_presenter.cpp
+    src/dittosr_pass.cpp
     src/dxbc_hash.cpp
     src/fg_backend.cpp
     src/fg_integration.cpp
     src/fg_ui_pack_pass.cpp
     src/frame_limiter.cpp
     src/hud_debug_pass.cpp
+    src/intel_xess_engine.cpp
     src/linear_blit_pass.cpp
     src/loading_mesh.cpp
     src/log.cpp
@@ -140,7 +199,10 @@ add_library(EDPE_CORE STATIC
     src/renderdoc_support.cpp
     src/residual_flow_pass.cpp
     src/sampler_bias_manager.cpp
+    src/shader_cache.cpp
     src/sharpen_pass.cpp
+    src/station_opt.cpp
+    src/station_opt_hooks.cpp
     src/system_info.cpp
     src/taa_pass.cpp
     src/ui_composite_pass.cpp
@@ -166,6 +228,62 @@ set_source_files_properties(src/version.cpp PROPERTIES
     COMPILE_DEFINITIONS "${_edpe_version_defs}")
 target_link_libraries(EDPE_CORE PUBLIC d3dcompiler dbghelp)
 
+option(EDPE_PRECOMPILE_MOTION_SHADERS "Precompile MotionPass HLSL shaders with fxc.exe at build time" ON)
+if(EDPE_PRECOMPILE_MOTION_SHADERS)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(_edpe_fxc_hints "")
+    if(DEFINED ENV{WindowsSdkDir} AND DEFINED ENV{WindowsSDKVersion})
+        string(REGEX REPLACE "[/\\\\]+$" "" _edpe_sdk_dir "$ENV{WindowsSdkDir}")
+        string(REGEX REPLACE "[/\\\\]+$" "" _edpe_sdk_ver "$ENV{WindowsSDKVersion}")
+        list(APPEND _edpe_fxc_hints "${_edpe_sdk_dir}/bin/${_edpe_sdk_ver}/x64")
+    endif()
+    set(_edpe_winkits_globs "C:/Program Files (x86)/Windows Kits/10/bin/*/x64")
+    set(_edpe_pf86_var "ProgramFiles(x86)")
+    if(DEFINED ENV{${_edpe_pf86_var}})
+        list(APPEND _edpe_winkits_globs "$ENV{${_edpe_pf86_var}}/Windows Kits/10/bin/*/x64")
+    endif()
+    if(DEFINED ENV{ProgramFiles})
+        list(APPEND _edpe_winkits_globs "$ENV{ProgramFiles}/Windows Kits/10/bin/*/x64")
+    endif()
+    file(GLOB _edpe_winkits_x64 LIST_DIRECTORIES true ${_edpe_winkits_globs})
+    if(_edpe_winkits_x64)
+        list(SORT _edpe_winkits_x64 COMPARE NATURAL ORDER DESCENDING)
+        list(APPEND _edpe_fxc_hints ${_edpe_winkits_x64})
+    endif()
+    find_program(EDPE_FXC_EXECUTABLE
+        NAMES fxc fxc.exe
+        HINTS ${_edpe_fxc_hints})
+    if(NOT EDPE_FXC_EXECUTABLE)
+        message(FATAL_ERROR
+            "EDPE_PRECOMPILE_MOTION_SHADERS is ON, but fxc.exe was not found in PATH or Windows Kits/10/bin/*/x64. "
+            "Install the Windows 10/11 SDK or configure with -DEDPE_PRECOMPILE_MOTION_SHADERS=OFF for local non-FXC builds.")
+    endif()
+    message(STATUS "MotionPass FXC precompilation: enabled (${EDPE_FXC_EXECUTABLE})")
+
+    set(EDPE_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    set(EDPE_MOTION_SHADERS_DXBC_HEADER "${EDPE_GENERATED_DIR}/motion_shaders_dxbc.h")
+    add_custom_command(
+        OUTPUT "${EDPE_MOTION_SHADERS_DXBC_HEADER}"
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_motion_shaders.py"
+            --input "${CMAKE_CURRENT_SOURCE_DIR}/src/motion_shader.h"
+            --output "${EDPE_MOTION_SHADERS_DXBC_HEADER}"
+            --fxc "${EDPE_FXC_EXECUTABLE}"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/motion_shader.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_motion_shaders.py"
+        COMMENT "Precompiling MotionPass HLSL shaders with fxc.exe"
+        VERBATIM
+    )
+    add_custom_target(edpe_motion_shaders_dxbc DEPENDS "${EDPE_MOTION_SHADERS_DXBC_HEADER}")
+    add_dependencies(EDPE_CORE edpe_motion_shaders_dxbc)
+    target_include_directories(EDPE_CORE PRIVATE "${EDPE_GENERATED_DIR}")
+    target_compile_definitions(EDPE_CORE PRIVATE EDPE_HAS_PRECOMPILED_MOTION_SHADERS=1)
+else()
+    message(STATUS "MotionPass FXC precompilation: disabled (using runtime D3DCompile)")
+    target_compile_definitions(EDPE_CORE PRIVATE EDPE_HAS_PRECOMPILED_MOTION_SHADERS=0)
+endif()
+
 if(EDPE_HAVE_NGX)
     target_include_directories(EDPE_CORE PUBLIC "${NGX_SDK_DIR}/include")
     target_compile_definitions(EDPE_CORE PUBLIC EDPE_ENABLE_NGX=1)
@@ -187,6 +305,13 @@ if(EDPE_HAVE_FFX_FG)
         "${FFX_FG_SDK_DIR}/api/include"
         "${FFX_FG_SDK_DIR}/framegeneration/include")
     target_compile_definitions(EDPE_CORE PUBLIC EDPE_ENABLE_FFX_FG=1)
+endif()
+
+if(EDPE_HAVE_FFX_FSR4)
+    target_include_directories(EDPE_CORE PUBLIC
+        "${FFX_FG_SDK_DIR}/api/include"
+        "${FFX_FG_SDK_DIR}/upscalers/include")
+    target_compile_definitions(EDPE_CORE PUBLIC EDPE_ENABLE_FFX_FSR4=1)
 endif()
 
 if(EDPE_HAVE_STREAMLINE)
@@ -213,6 +338,19 @@ if(EDPE_HAVE_FFX_FG AND EXISTS "${FFX_FG_SDK_DIR}/signedbin/amd_fidelityfx_loade
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${FFX_FG_SDK_DIR}/signedbin/amd_fidelityfx_framegeneration_dx12.dll" "${_edpe_bin_dir}/")
 endif()
+if(EDPE_HAVE_FFX_FSR4)
+    list(APPEND _edpe_runtime_dll_cmds
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FFX_FG_SDK_DIR}/signedbin/amd_fidelityfx_loader_dx12.dll" "${_edpe_bin_dir}/"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FFX_FG_SDK_DIR}/signedbin/amd_fidelityfx_upscaler_dx12.dll" "${_edpe_bin_dir}/")
+    if(EXISTS "${EDPE_AGILITY_DIR}/D3D12Core.dll")
+        list(APPEND _edpe_runtime_dll_cmds
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${_edpe_bin_dir}/D3D12"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${EDPE_AGILITY_DIR}/D3D12Core.dll" "${_edpe_bin_dir}/D3D12/")
+    endif()
+endif()
 if(EDPE_HAVE_STREAMLINE AND EXISTS "${STREAMLINE_SDK_DIR}/bin/x64/sl.interposer.dll")
     foreach(_sl_dll
             sl.interposer.dll
@@ -228,6 +366,11 @@ if(EDPE_HAVE_STREAMLINE AND EXISTS "${STREAMLINE_SDK_DIR}/bin/x64/sl.interposer.
                     "${STREAMLINE_SDK_DIR}/bin/x64/${_sl_dll}" "${_edpe_bin_dir}/")
         endif()
     endforeach()
+endif()
+if(EDPE_HAVE_XESS AND EXISTS "${XESS_SDK_DIR}/libxess.dll")
+    list(APPEND _edpe_runtime_dll_cmds
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${XESS_SDK_DIR}/libxess.dll" "${_edpe_bin_dir}/")
 endif()
 add_custom_target(edpe_runtime_dlls ${_edpe_runtime_dll_cmds})
 
@@ -261,8 +404,13 @@ endif()
 set_source_files_properties(src/shaders/ui_layer_composite_cs.hlsl PROPERTIES HEADER_FILE_ONLY TRUE)
 set_target_properties(EDPE_DXGI PROPERTIES OUTPUT_NAME dxgi)
 if(MSVC AND NOT EDPE_ENABLE_ASAN)
-    target_compile_options(EDPE_DXGI PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Oi;/Ot;/Gw;/GL>)
-    target_link_options(EDPE_DXGI PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/LTCG;/OPT:REF;/OPT:ICF>)
+    if(EDPE_ENABLE_LTCG)
+        target_compile_options(EDPE_DXGI PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Oi;/Ot;/Gw;/GL>)
+        target_link_options(EDPE_DXGI PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/LTCG;/OPT:REF;/OPT:ICF>)
+    else()
+        target_compile_options(EDPE_DXGI PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Oi;/Ot;/Gw>)
+        target_link_options(EDPE_DXGI PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/OPT:REF;/OPT:ICF>)
+    endif()
 endif()
 add_library(EDPE ALIAS EDPE_DXGI)
 
@@ -295,6 +443,12 @@ add_executable(camera_delta_test tests/camera_delta.cpp)
 target_compile_features(camera_delta_test PRIVATE cxx_std_20)
 target_include_directories(camera_delta_test PRIVATE src)
 add_test(NAME camera_delta COMMAND camera_delta_test)
+add_executable(camera_trace_test tests/camera_trace_test.cpp)
+target_compile_features(camera_trace_test PRIVATE cxx_std_20)
+target_compile_definitions(camera_trace_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(camera_trace_test PRIVATE src)
+target_link_libraries(camera_trace_test PRIVATE EDPE_CORE)
+add_test(NAME camera_trace COMMAND camera_trace_test)
 add_executable(motion_stage2_test tests/motion_stage2.cpp)
 target_compile_features(motion_stage2_test PRIVATE cxx_std_20)
 target_compile_definitions(motion_stage2_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -305,6 +459,9 @@ target_compile_features(station_motion_test PRIVATE cxx_std_20)
 target_compile_definitions(station_motion_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(station_motion_test PRIVATE src)
 add_test(NAME station_motion COMMAND station_motion_test)
+add_executable(station_opt_test tests/station_opt_test.cpp)
+target_link_libraries(station_opt_test PRIVATE EDPE_CORE d3d11)
+add_test(NAME station_opt COMMAND station_opt_test)
 add_executable(capture_format_test tests/capture_format.cpp)
 target_compile_features(capture_format_test PRIVATE cxx_std_20)
 target_include_directories(capture_format_test PRIVATE src)
@@ -322,12 +479,20 @@ add_executable(clip_cursor_state_test tests/clip_cursor_state_test.cpp)
 target_compile_features(clip_cursor_state_test PRIVATE cxx_std_20)
 target_include_directories(clip_cursor_state_test PRIVATE src)
 add_test(NAME clip_cursor_state COMMAND clip_cursor_state_test)
+add_executable(context_state_shadow_test tests/context_state_shadow_test.cpp)
+target_compile_features(context_state_shadow_test PRIVATE cxx_std_20)
+target_compile_definitions(context_state_shadow_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(context_state_shadow_test PRIVATE src)
+add_test(NAME context_state_shadow COMMAND context_state_shadow_test)
 add_executable(sampler_bias_test tests/sampler_bias_test.cpp)
 target_link_libraries(sampler_bias_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME sampler_bias COMMAND sampler_bias_test)
 add_executable(atomic_file_test tests/atomic_file_test.cpp)
 target_link_libraries(atomic_file_test PRIVATE EDPE_CORE d3d11 dxgi)
 add_test(NAME atomic_file COMMAND atomic_file_test)
+add_executable(shader_cache_test tests/shader_cache_test.cpp)
+target_link_libraries(shader_cache_test PRIVATE EDPE_CORE)
+add_test(NAME shader_cache COMMAND shader_cache_test)
 add_executable(frame_limiter_test tests/frame_limiter_test.cpp)
 target_link_libraries(frame_limiter_test PRIVATE EDPE_CORE)
 add_test(NAME frame_limiter COMMAND frame_limiter_test)
@@ -359,6 +524,12 @@ add_test(NAME sharpen_pass COMMAND sharpen_pass_test)
 add_executable(dxbc_fanout_test tests/dxbc_fanout.cpp)
 target_link_libraries(dxbc_fanout_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME dxbc_fanout COMMAND dxbc_fanout_test)
+add_executable(flare_stab_test tests/flare_stab_test.cpp)
+target_link_libraries(flare_stab_test PRIVATE EDPE_CORE d3d11 d3dcompiler)
+add_test(NAME flare_stab COMMAND flare_stab_test)
+add_executable(tonemap_dither_test tests/tonemap_dither_test.cpp)
+target_link_libraries(tonemap_dither_test PRIVATE EDPE_CORE d3d11 d3dcompiler)
+add_test(NAME tonemap_dither COMMAND tonemap_dither_test)
 add_executable(jitter_view_report_test tests/jitter_view_report_test.cpp)
 target_compile_features(jitter_view_report_test PRIVATE cxx_std_20)
 target_include_directories(jitter_view_report_test PRIVATE src)
@@ -412,6 +583,42 @@ add_executable(amd_fsr_fg_test tests/amd_fsr_fg_test.cpp)
 target_link_libraries(amd_fsr_fg_test PRIVATE EDPE_CORE d3d11 dxgi)
 add_dependencies(amd_fsr_fg_test edpe_runtime_dlls)
 add_test(NAME amd_fsr_fg COMMAND amd_fsr_fg_test)
+
+# AMD FSR FG pure version-negotiation & persistent-failure logic: CPU only, no GPU or SDK needed.
+add_executable(amd_fsr_fg_logic_test tests/amd_fsr_fg_logic_test.cpp)
+target_compile_features(amd_fsr_fg_logic_test PRIVATE cxx_std_20)
+target_include_directories(amd_fsr_fg_logic_test PRIVATE src)
+add_test(NAME amd_fsr_fg_logic COMMAND amd_fsr_fg_logic_test)
+
+# FSR 4 pure logic (failure gate, provider selection, input mapping): CPU only, no GPU or SDK needed.
+add_executable(fsr4_logic_test tests/fsr4_logic_test.cpp)
+target_compile_features(fsr4_logic_test PRIVATE cxx_std_20)
+target_compile_definitions(fsr4_logic_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(fsr4_logic_test PRIVATE src)
+target_link_libraries(fsr4_logic_test PRIVATE d3d11 dxgi)
+add_test(NAME fsr4_logic COMMAND fsr4_logic_test)
+
+# Guard that turns a throwing provider call into an error value: CPU only, no GPU or SDK needed.
+add_executable(guarded_call_test tests/guarded_call_test.cpp)
+target_compile_features(guarded_call_test PRIVATE cxx_std_20)
+target_include_directories(guarded_call_test PRIVATE src)
+add_test(NAME guarded_call COMMAND guarded_call_test)
+
+# FSR 4 engine smoke test (skips cleanly when the signed DLLs are not staged or the GPU does not offer FSR 4).
+add_executable(amd_fsr4_engine_test tests/amd_fsr4_engine_test.cpp)
+target_link_libraries(amd_fsr4_engine_test PRIVATE EDPE_CORE d3d11 dxgi dxguid)
+add_dependencies(amd_fsr4_engine_test edpe_runtime_dlls)
+add_test(NAME amd_fsr4_engine COMMAND amd_fsr4_engine_test)
+
+# DittoSR native D3D11 pass unit + WARP GPU smoke test.
+add_executable(dittosr_pass_test tests/dittosr_pass_test.cpp)
+target_link_libraries(dittosr_pass_test PRIVATE EDPE_CORE d3d11 dxgi)
+add_test(NAME dittosr_pass COMMAND dittosr_pass_test)
+
+# Intel XeSS logic & fail-open lifecycle unit test (no libxess.dll required).
+add_executable(xess_logic_test tests/xess_logic_test.cpp)
+target_link_libraries(xess_logic_test PRIVATE EDPE_CORE d3d11 dxgi)
+add_test(NAME xess_logic COMMAND xess_logic_test)
 
 add_executable(nvidia_sl_fg_test tests/nvidia_sl_fg_test.cpp)
 target_link_libraries(nvidia_sl_fg_test PRIVATE EDPE_CORE d3d11 dxgi)
@@ -469,6 +676,19 @@ if(EDPE_HAVE_FFX_FG AND EXISTS "${FFX_FG_SDK_DIR}/signedbin/amd_fidelityfx_loade
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${FFX_FG_SDK_DIR}/signedbin/amd_fidelityfx_framegeneration_dx12.dll" "${EDPE_STAGE}/amd_fidelityfx_framegeneration_dx12.dll")
 endif()
+if(EDPE_HAVE_FFX_FSR4)
+    add_custom_command(TARGET proxy_stage POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FFX_FG_SDK_DIR}/signedbin/amd_fidelityfx_loader_dx12.dll" "${EDPE_STAGE}/amd_fidelityfx_loader_dx12.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FFX_FG_SDK_DIR}/signedbin/amd_fidelityfx_upscaler_dx12.dll" "${EDPE_STAGE}/amd_fidelityfx_upscaler_dx12.dll")
+    if(EXISTS "${EDPE_AGILITY_DIR}/D3D12Core.dll")
+        add_custom_command(TARGET proxy_stage POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${EDPE_STAGE}/D3D12"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${EDPE_AGILITY_DIR}/D3D12Core.dll" "${EDPE_STAGE}/D3D12/D3D12Core.dll")
+    endif()
+endif()
 if(EDPE_HAVE_STREAMLINE AND EXISTS "${STREAMLINE_SDK_DIR}/bin/x64/sl.interposer.dll")
     foreach(_sl_dll
             sl.interposer.dll
@@ -483,6 +703,11 @@ if(EDPE_HAVE_STREAMLINE AND EXISTS "${STREAMLINE_SDK_DIR}/bin/x64/sl.interposer.
                     "${STREAMLINE_SDK_DIR}/bin/x64/${_sl_dll}" "${EDPE_STAGE}/${_sl_dll}")
         endif()
     endforeach()
+endif()
+if(EDPE_HAVE_XESS AND EXISTS "${XESS_SDK_DIR}/libxess.dll")
+    add_custom_command(TARGET proxy_stage POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${XESS_SDK_DIR}/libxess.dll" "${EDPE_STAGE}/libxess.dll")
 endif()
 add_test(NAME proxy_alias_smoke COMMAND "${EDPE_STAGE}/proxy_smoke.exe"
     "${EDPE_STAGE}/dxgi.dll" "${EDPE_STAGE}/edpe.log")

@@ -1,8 +1,11 @@
 #include "linear_blit_pass.h"
 #include "d3d_compile_flags.h"
 #include "log.h"
+#include "tonemap_dither.h"
 
+#include <cstring>
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 
 namespace edpe {
 
@@ -11,6 +14,13 @@ namespace {
 inline constexpr char kLinearBlitShader[] = R"(
 Texture2D<float4> tSrc : register(t0);
 SamplerState      sLinear : register(s0);
+
+cbuffer BlitDitherParams : register(b0) {
+    float ditherScale;
+    uint  ditherFrame;
+    uint  isSrgbRtv;
+    float _ditherPad;
+};
 
 struct VSOutput {
     float4 pos : SV_Position;
@@ -25,8 +35,38 @@ VSOutput vs_main(uint id : SV_VertexID) {
     return o;
 }
 
+float3 blitLinearToSrgb(float3 c) {
+    float3 x = saturate(c);
+    float3 lo = x * 12.92;
+    float3 hi = 1.055 * pow(max(x, 1e-12), 1.0 / 2.4) - 0.055;
+    return (x <= 0.0031308) ? lo : hi;
+}
+
+float3 blitSrgbToLinear(float3 c) {
+    float3 x = saturate(c);
+    float3 lo = x / 12.92;
+    float3 hi = pow(max((x + 0.055) / 1.055, 0.0), 2.4);
+    return (x <= 0.04045) ? lo : hi;
+}
+
 float4 ps_main(VSOutput pin) : SV_Target {
-    return tSrc.Sample(sLinear, pin.uv);
+    float4 raw = tSrc.Sample(sLinear, pin.uv);
+    if (ditherScale <= 0.0) {
+        return raw;
+    }
+    float2 dp = pin.pos.xy + 5.588238 * float(ditherFrame & 63u);
+    float u = frac(52.9829189 * frac(dot(dp, float2(0.06711056, 0.00583715))));
+    float tpdf = (u < 0.5)
+        ? (sqrt(max(2.0 * u, 0.0)) - 1.0)
+        : (1.0 - sqrt(max(2.0 * (1.0 - u), 0.0)));
+    if (isSrgbRtv != 0u) {
+        float3 encoded = blitLinearToSrgb(raw.rgb);
+        float3 mask = step(1e-6, encoded);
+        return float4(blitSrgbToLinear(saturate(encoded + tpdf * ditherScale * mask)), raw.a);
+    }
+    float3 encoded = saturate(raw.rgb);
+    float3 mask = step(1e-6, encoded);
+    return float4(saturate(encoded + tpdf * ditherScale * mask), raw.a);
 }
 )";
 
@@ -40,13 +80,13 @@ bool LinearBlitPass::initialize(ID3D11Device* device) {
 
     Microsoft::WRL::ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
     const UINT compileFlags = d3dCompileOptFlags();
-    if (FAILED(D3DCompile(kLinearBlitShader, sizeof(kLinearBlitShader) - 1, nullptr, nullptr,
+    if (FAILED(edpe::compileShaderCached(kLinearBlitShader, sizeof(kLinearBlitShader) - 1, nullptr, nullptr,
             nullptr, "vs_main", "vs_5_0", compileFlags, 0, &vsBlob, &errBlob))) {
         EdpeLog(L"EDPE: linear blit vertex shader compile failed");
         return false;
     }
     errBlob.Reset();
-    if (FAILED(D3DCompile(kLinearBlitShader, sizeof(kLinearBlitShader) - 1, nullptr, nullptr,
+    if (FAILED(edpe::compileShaderCached(kLinearBlitShader, sizeof(kLinearBlitShader) - 1, nullptr, nullptr,
             nullptr, "ps_main", "ps_5_0", compileFlags, 0, &psBlob, &errBlob))) {
         EdpeLog(L"EDPE: linear blit pixel shader compile failed");
         return false;
@@ -98,6 +138,16 @@ bool LinearBlitPass::initialize(ID3D11Device* device) {
         return false;
     }
 
+    D3D11_BUFFER_DESC cbd{};
+    cbd.ByteWidth = sizeof(TonemapDitherCb);
+    cbd.Usage = D3D11_USAGE_DYNAMIC;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(device->CreateBuffer(&cbd, nullptr, &ditherCb_))) {
+        shutdown();
+        return false;
+    }
+
     device_ = device;
     return true;
 }
@@ -107,6 +157,7 @@ void LinearBlitPass::shutdown() {
     depthStencilState_.Reset();
     rasterizerState_.Reset();
     linearSampler_.Reset();
+    ditherCb_.Reset();
     pixelShader_.Reset();
     vertexShader_.Reset();
     device_ = nullptr;
@@ -117,9 +168,40 @@ bool LinearBlitPass::blit(ID3D11DeviceContext* context,
                           ID3D11RenderTargetView* dstRtv,
                           UINT dstWidth,
                           UINT dstHeight,
-                          bool callerRestoresState) {
-    if (!device_ || !context || !srcSrv || !dstRtv || dstWidth == 0 || dstHeight == 0) {
+                          bool callerRestoresState,
+                          bool dither8Bit,
+                          uint32_t ditherFrame) {
+    if (!device_ || !context || !srcSrv || !dstRtv || !ditherCb_ || dstWidth == 0 || dstHeight == 0) {
         return false;
+    }
+
+    TonemapDitherCb ditherParams{};
+    if (dither8Bit) {
+        D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+        dstRtv->GetDesc(&rtvDesc);
+        uint32_t fmt = static_cast<uint32_t>(rtvDesc.Format);
+        if (fmt == 0u) {
+            Microsoft::WRL::ComPtr<ID3D11Resource> res;
+            dstRtv->GetResource(&res);
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+            if (res && SUCCEEDED(res.As(&tex)) && tex) {
+                D3D11_TEXTURE2D_DESC td{};
+                tex->GetDesc(&td);
+                fmt = static_cast<uint32_t>(td.Format);
+            }
+        }
+        if (isEightBitUnormLdrFormat(fmt)) {
+            ditherParams.ditherScale = 1.0f / 255.0f;
+            ditherParams.frameIndex = ditherFrame & 63u;
+            ditherParams.isSrgbRtv = isSrgbLdrFormat(fmt) ? 1u : 0u;
+        }
+    }
+    {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context->Map(ditherCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            std::memcpy(mapped.pData, &ditherParams, sizeof(ditherParams));
+            context->Unmap(ditherCb_.Get(), 0);
+        }
     }
 
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> origRtv;
@@ -139,6 +221,7 @@ bool LinearBlitPass::blit(ID3D11DeviceContext* context,
     UINT origVpCount = 1;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> origSrv0;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> origSampler0;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> origPsCb0;
 
     if (!callerRestoresState) {
         context->OMGetRenderTargets(1, origRtv.GetAddressOf(), origDsv.GetAddressOf());
@@ -153,6 +236,7 @@ bool LinearBlitPass::blit(ID3D11DeviceContext* context,
         context->RSGetViewports(&origVpCount, &origVp);
         context->PSGetShaderResources(0, 1, origSrv0.GetAddressOf());
         context->PSGetSamplers(0, 1, origSampler0.GetAddressOf());
+        context->PSGetConstantBuffers(0, 1, origPsCb0.GetAddressOf());
     }
 
     const D3D11_VIEWPORT vp{
@@ -170,8 +254,10 @@ bool LinearBlitPass::blit(ID3D11DeviceContext* context,
 
     ID3D11ShaderResourceView* srvs[1] = {srcSrv};
     ID3D11SamplerState* samplers[1] = {linearSampler_.Get()};
+    ID3D11Buffer* cbs[1] = {ditherCb_.Get()};
     context->PSSetShaderResources(0, 1, srvs);
     context->PSSetSamplers(0, 1, samplers);
+    context->PSSetConstantBuffers(0, 1, cbs);
     context->Draw(3, 0);
 
     ID3D11ShaderResourceView* nullSrv[1] = {nullptr};
@@ -197,6 +283,8 @@ bool LinearBlitPass::blit(ID3D11DeviceContext* context,
         context->PSSetShaderResources(0, 1, &restoreSrv);
         ID3D11SamplerState* restoreSmp = origSampler0.Get();
         context->PSSetSamplers(0, 1, &restoreSmp);
+        ID3D11Buffer* restoreCb0 = origPsCb0.Get();
+        context->PSSetConstantBuffers(0, 1, &restoreCb0);
     }
 
     return true;
