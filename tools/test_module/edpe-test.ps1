@@ -309,11 +309,10 @@ function Invoke-Build([string]$repo, [string]$sha) {
                 Remove-Item $zip -Force -ErrorAction SilentlyContinue
             }
             if (-not (Test-Path (Join-Path $src 'CMakeLists.txt'))) { throw "git archive of $sha produced no CMakeLists.txt in $src" }
-            # external\ (SDKs, imgui) is not tracked: the export has none. Junction the checkout's
-            # copy so cmake finds it, mirroring the worktree path below. git archive may materialize
-            # submodule paths (external\imgui) as non-empty plain stub folders carrying .gitfiles
-            # from $sha's tree, so the junction target below is created with -Force: New-Item
-            # without it throws on an existing path (owner round 8 blocker 2).
+            # external\ (SDKs, imgui) is not tracked: the export carries no content there — git
+            # archive materializes submodule paths (external\imgui) as plain stub folders, often
+            # non-empty (.gitfile from $sha's tree), never the SDKs themselves. Junction the
+            # checkout's copy so cmake finds it, mirroring the worktree path below.
             $ext = if ($ExternalDir) { $ExternalDir } else { Join-Path $repo 'external' }
             if (-not (Test-Path $ext) -and -not $ExternalDir) {
                 $common = (& git -C $repo rev-parse --git-common-dir 2>$null)
@@ -326,10 +325,10 @@ function Invoke-Build([string]$repo, [string]$sha) {
             # stub). The pre-delete block above already unlinked any junction and Remove-Item
             # deleted $src, so what exists here is the stub Expand-Archive re-materialized — its
             # content comes from $sha's tree, so clearing it is correct and cannot reach $ext.
-            # The stub can be NON-empty (git archive carries the submodule's .gitfile from the
-            # tree), so the children must be cleared before New-Item -ItemType Junction (5.1
-            # fails on an existing non-empty path, and without this the build configures against a
-            # stub with no imgui). Re-check the reparse attribute anyway: a junction here means a
+            # The stub can be NON-EMPTY (git archive carries the submodule's .gitfile from the
+            # tree), so clear its children, then drop the folder: New-Item -ItemType Junction
+            # fails on an existing path, and without this the build would configure against a
+            # stub with no imgui. Re-check the reparse attribute anyway: a junction here means a
             # foreign harness, so unlink it with Delete() instead of Remove-Item -Recurse (5.1
             # would follow it into $ext) (owner round 8 blocker 2).
             if (Test-Path $extLink) {
