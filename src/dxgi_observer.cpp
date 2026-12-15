@@ -10,6 +10,7 @@
 #include "discord_rpc.h"
 #include "fg_integration.h"
 #include "frame_limiter.h"
+#include "latency_manager.h"
 #include "perf_overlay.h"
 #include "upscaler_backend.h"
 #include "vtable_hook.h"
@@ -137,7 +138,8 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers(IDXGISwapChain* swap_chain, UINT
     }
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
-    edpe::FrameLimiter::instance().reset();
+    edpe::FrameLimiter::instance().invalidateDisplayRefresh();
+    edpe::LatencyManager::instance().onResizeOrFgTransition();
     ContextCensusOnResize(swap_chain);
     return original(swap_chain, buffer_count, width, height, format, flags);
 }
@@ -436,10 +438,42 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     }
     UiOnPresent(swap_chain, flags);
     ContextCensusAfterOverlay(swap_chain, flags);
+
+    const auto& cfg = edpe::Config::instance();
+    auto& limiter = edpe::FrameLimiter::instance();
+    if (limiter.isRefreshDirty()) {
+        limiter.refreshDisplayRefreshHz(swap_chain);
+    }
+    const float refreshHz = limiter.cachedRefreshHz();
+    const bool isElite = edpe::isRunningInEliteProcess();
+    const auto censusPacing = ContextCensusGetPacingState();
+    const bool loadingPreStandDown = ((flags & DXGI_PRESENT_TEST) != 0) ||
+        (cfg.frameLimiterStandDownOnLoading && isElite &&
+            (!censusPacing.hasPrimarySceneDepth || censusPacing.isPauseOrModalMenu || censusPacing.isLoadingHologram)) ||
+        edpe::LatencyManager::instance().isWatchdogTriggered();
+
+    auto& fgRt = edpe::FgRuntime::instance();
+    const bool fgConfigured = (fgRt.configuredBackend() != edpe::FrameGenerationBackend::Off);
+    const edpe::FgRuntimeTelemetry fgTelPre = fgConfigured ? fgRt.telemetry() : edpe::FgRuntimeTelemetry{};
+    const uint32_t fgMultPre = (fgTelPre.presentedFramesThisCycle > 0)
+        ? fgTelPre.presentedFramesThisCycle
+        : 1u;
+    const auto preCap = edpe::FrameLimiter::computeEffectiveCap(
+        cfg.gameFpsLimit,
+        cfg.frameLimiterVrrAutoCap,
+        refreshHz,
+        fgTelPre.active,
+        fgMultPre,
+        cfg.frameGenDynamicMfg);
+
     bool presentedViaFgProxy = false;
     HRESULT fgPresentHr = S_OK;
-    edpe::FgRuntime::instance().setFrameLimitFps(edpe::FrameLimiter::instance().targetFps());
-    edpe::FgRuntime::instance().onPresent(swap_chain, sync_interval, flags, &presentedViaFgProxy, UiMenuVisible(), &fgPresentHr);
+    if (fgConfigured) {
+        fgRt.setFrameLimitFps(loadingPreStandDown ? 0.0f : preCap.effectiveGameFps);
+        fgRt.setDynamicTargetFpsOverride(
+            (cfg.frameGenDynamicMfg && preCap.vrrCapActive) ? preCap.dynamicMfgTargetFps : 0.0f);
+    }
+    fgRt.onPresent(swap_chain, sync_interval, flags, &presentedViaFgProxy, UiMenuVisible(), &fgPresentHr);
     HRESULT result = S_OK;
     if (presentedViaFgProxy) {
         result = fgPresentHr;
@@ -451,9 +485,49 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     }
     edpe::setLastD3D11HResult(result);
     ContextCensusAfterPresent(swap_chain, flags);
-    if (!(presentedViaFgProxy && edpe::FgRuntime::instance().isReflexFrameLimiterActive())) {
-        edpe::FrameLimiter::instance().waitForNextFrame();
+
+    static bool s_lastFgPresented = false;
+    if (presentedViaFgProxy != s_lastFgPresented) {
+        s_lastFgPresented = presentedViaFgProxy;
+        edpe::LatencyManager::instance().onResizeOrFgTransition();
     }
+
+    static LARGE_INTEGER s_qpcFreq = []() {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    static LARGE_INTEGER s_lastPacingQpc{};
+    LARGE_INTEGER nowQpc{};
+    QueryPerformanceCounter(&nowQpc);
+    float frameDeltaMs = 0.0f;
+    if (s_lastPacingQpc.QuadPart > 0 && s_qpcFreq.QuadPart > 0) {
+        frameDeltaMs = static_cast<float>(
+            static_cast<double>(nowQpc.QuadPart - s_lastPacingQpc.QuadPart) * 1000.0 /
+            static_cast<double>(s_qpcFreq.QuadPart));
+    }
+    s_lastPacingQpc = nowQpc;
+
+    const edpe::FgRuntimeTelemetry fgTelNow = (fgConfigured || presentedViaFgProxy)
+        ? fgRt.telemetry()
+        : edpe::FgRuntimeTelemetry{};
+    edpe::PacingFrameContext pCtx{};
+    pCtx.isPresentTest = (flags & DXGI_PRESENT_TEST) != 0;
+    pCtx.isOccluded = (result == DXGI_STATUS_OCCLUDED);
+    pCtx.standDownOnLoading = cfg.frameLimiterStandDownOnLoading;
+    pCtx.isEliteProcess = isElite;
+    pCtx.hasPrimarySceneDepth = censusPacing.hasPrimarySceneDepth;
+    pCtx.isPauseOrModalMenu = censusPacing.isPauseOrModalMenu;
+    pCtx.isLoadingHologram = censusPacing.isLoadingHologram;
+    pCtx.presentedViaFgProxy = presentedViaFgProxy;
+    pCtx.activeFgBackend = fgTelNow.activeBackend;
+    pCtx.fgMultiplier = (fgTelNow.presentedFramesThisCycle > 0) ? fgTelNow.presentedFramesThisCycle : 1u;
+    pCtx.dynamicMfg = cfg.frameGenDynamicMfg;
+    pCtx.manualGameFpsLimit = cfg.gameFpsLimit;
+    pCtx.vrrAutoCap = cfg.frameLimiterVrrAutoCap;
+    pCtx.displayRefreshHz = refreshHz;
+    edpe::LatencyManager::instance().onPostPresent(pCtx, frameDeltaMs);
+
     edpe::PerfTracker::instance().onPresentEnd();
     return result;
 }

@@ -191,6 +191,7 @@ add_library(EDPE_CORE STATIC
     src/frame_limiter.cpp
     src/hud_debug_pass.cpp
     src/intel_xess_engine.cpp
+    src/latency_manager.cpp
     src/linear_blit_pass.cpp
     src/loading_mesh.cpp
     src/log.cpp
@@ -499,6 +500,14 @@ add_test(NAME shader_cache COMMAND shader_cache_test)
 add_executable(frame_limiter_test tests/frame_limiter_test.cpp)
 target_link_libraries(frame_limiter_test PRIVATE EDPE_CORE)
 add_test(NAME frame_limiter COMMAND frame_limiter_test)
+
+add_executable(pacing_arbitration_test tests/pacing_arbitration_test.cpp)
+target_link_libraries(pacing_arbitration_test PRIVATE EDPE_CORE)
+add_test(NAME pacing_arbitration COMMAND pacing_arbitration_test)
+
+add_executable(perf_overlay_metrics_test tests/perf_overlay_metrics_test.cpp)
+target_link_libraries(perf_overlay_metrics_test PRIVATE EDPE_CORE)
+add_test(NAME perf_overlay_metrics COMMAND perf_overlay_metrics_test)
 
 add_executable(d3d11_flip_model_test tests/d3d11_flip_model_test.cpp)
 target_link_libraries(d3d11_flip_model_test PRIVATE EDPE_CORE dxgi)

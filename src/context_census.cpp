@@ -1909,6 +1909,8 @@ static bool isPauseOrModalMenuActive(unsigned long long frame) {
     return s_pause_menu_seen_frame != ~0ull && frame <= s_pause_menu_seen_frame + 1;
 }
 static std::atomic<unsigned long long> s_last_offscreen_upscale_frame{~0ull};
+static std::atomic<unsigned long long> s_main_scene_seen_frame{~0ull};
+static std::atomic<uint32_t> s_pacing_state_bits{0};
 
 static bool sameD3D11Device(ID3D11DeviceChild* child, ID3D11Device* expectedDevice) {
     if (!child || !expectedDevice) return false;
@@ -15849,6 +15851,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
             }
             if (sceneDevice) sceneDevice->Release();
             s_inside_main_scene.store(true, std::memory_order_release);
+            s_main_scene_seen_frame.store(current_frame, std::memory_order_release);
             static unsigned long long s_last_main_scene_marker_frame = ~0ull;
             if (s_last_main_scene_marker_frame != current_frame) {
                 s_last_main_scene_marker_frame = current_frame;
@@ -17026,6 +17029,16 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
     const auto rendered_frame = last_present_frame.load(std::memory_order_relaxed);
     if (!(flags & DXGI_PRESENT_TEST) && observed_swap_chain == swap_chain) {
         s_last_completed_rendered_frame = rendered_frame;
+        const unsigned long long mainSceneFrame = s_main_scene_seen_frame.load(std::memory_order_acquire);
+        const bool hasPrimaryDepth = (mainSceneFrame != ~0ull) &&
+            (rendered_frame <= mainSceneFrame + 1ull);
+        const bool isPauseMenu = isPauseOrModalMenuActive(rendered_frame);
+        const bool isLoadingHolo = (s_loading_hologram_frame.load(std::memory_order_acquire) == rendered_frame);
+        const uint32_t bits =
+            (hasPrimaryDepth ? 1u : 0u) |
+            (isPauseMenu ? 2u : 0u) |
+            (isLoadingHolo ? 4u : 0u);
+        s_pacing_state_bits.store(bits, std::memory_order_release);
         last_present_frame.store(frame, std::memory_order_relaxed);
         edpe::setCrashFrameNumber(frame);
     }
@@ -19257,6 +19270,15 @@ bool ContextCensusGetFgSnapshot(edpe::FgSceneSnapshot* outSnapshot) {
     outSnapshot->motionVectorsDilated = s_last_fg_motion_dilated;
     outSnapshot->viewmodelNearScale = s_last_viewmodel_near_scale;
     return true;
+}
+
+ContextCensusPacingState ContextCensusGetPacingState() {
+    const uint32_t bits = s_pacing_state_bits.load(std::memory_order_acquire);
+    ContextCensusPacingState st{};
+    st.hasPrimarySceneDepth = (bits & 1u) != 0;
+    st.isPauseOrModalMenu = (bits & 2u) != 0;
+    st.isLoadingHologram = (bits & 4u) != 0;
+    return st;
 }
 
 void ContextCensusOnResourceCreated(ID3D11Resource* resource) {

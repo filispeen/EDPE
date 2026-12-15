@@ -139,6 +139,13 @@ struct FgSceneSnapshot;
 }
 bool ContextCensusGetFgSnapshot(edpe::FgSceneSnapshot* outSnapshot);
 
+struct ContextCensusPacingState {
+    bool hasPrimarySceneDepth = false;
+    bool isPauseOrModalMenu = false;
+    bool isLoadingHologram = false;
+};
+ContextCensusPacingState ContextCensusGetPacingState();
+
 // Cockpit HUD & UI Mask Debug View (Full-screen grayscale game scene + amber HUD & cyan UI mask pixels)
 void ContextCensusSetHudDebugView(bool enable);
 bool ContextCensusGetHudDebugView();

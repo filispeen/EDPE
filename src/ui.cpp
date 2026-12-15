@@ -299,6 +299,9 @@ bool UiProcessInput(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
 
 namespace {
 LRESULT CALLBACK edpeWndProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_DISPLAYCHANGE) {
+        edpe::FrameLimiter::instance().invalidateDisplayRefresh();
+    }
     LRESULT fgResult = 0;
     if (edpe::FgRuntime::handleWindowMessage(window, message, wparam, lparam, &fgResult)) {
         return fgResult;

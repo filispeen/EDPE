@@ -1,7 +1,10 @@
 #include "perf_overlay.h"
 #include "upscaler_backend.h"
+#include "d3d11_proxy.h"
 #include "fg_integration.h"
 #include "frame_limiter.h"
+#include "latency_manager.h"
+#include "max_frame_latency.h"
 #include "context_census.h"
 #include "ngx_context.h"
 #include "config.h"
@@ -112,6 +115,7 @@ void PerfTracker::onPresentStart(IDXGISwapChain* swapChain) {
             lastPresentStart_ = now;
             if (deltaMs < 1000.0) {
                 telemetry_.totalFrametimeMs = static_cast<float>(deltaMs);
+                pacingRing_.push(telemetry_.totalFrametimeMs);
                 smoothedFrametimeMs_ = (smoothedFrametimeMs_ > 0.0f)
                     ? (smoothedFrametimeMs_ * 0.90f + telemetry_.totalFrametimeMs * 0.10f)
                     : telemetry_.totalFrametimeMs;
@@ -279,6 +283,19 @@ void PerfTracker::updateCachedStats() {
     snprintf(cachedStats_.fpsNumLine, sizeof(cachedStats_.fpsNumLine), "%5.1f", cachedStats_.fps);
     snprintf(cachedStats_.lowFpsLine, sizeof(cachedStats_.lowFpsLine), "%5.1f FPS", cachedStats_.onePercentLowFps);
 
+    const auto pm = pacingRing_.compute(cachedStats_.fps);
+    cachedStats_.zeroPointOnePercentLowFps = pm.zeroPointOnePercentLowFps;
+    cachedStats_.p99FrametimeMs = pm.p99FrametimeMs;
+    cachedStats_.jitterMs = pm.jitterMs;
+    cachedStats_.hasPacingMetrics = pm.valid;
+    if (pm.valid) {
+        snprintf(cachedStats_.pacingDetailLine, sizeof(cachedStats_.pacingDetailLine),
+            "0.1%% %5.1f | p99 %4.1f | Jit %4.2fms",
+            pm.zeroPointOnePercentLowFps, pm.p99FrametimeMs, pm.jitterMs);
+    } else {
+        cachedStats_.pacingDetailLine[0] = '\0';
+    }
+
     const auto flStats = FrameLimiter::instance().getStats();
     cachedStats_.fpsLimitActive = flStats.enabled;
     const float refTarget = (flStats.enabled && flStats.targetFps > 0.0f)
@@ -367,6 +384,29 @@ void PerfTracker::updateCachedStats() {
     } else {
         cachedStats_.fpsLimitInfoLine[0] = '\0';
     }
+
+    const auto scInfo = GetObservedSwapChainPresentInfo();
+    const auto plat03 = MaxFrameLatencyController::instance().diagnostics();
+    const auto pDec = LatencyManager::instance().lastDecision();
+    const char* presentChip = (fgTel.active && !fgTel.pausedForMenu)
+        ? "D3D12 Flip"
+        : (scInfo.flipUpgraded ? "Flip/MPO" : "BitBlt");
+    char chipBuf[96]{};
+    int pos = snprintf(chipBuf, sizeof(chipBuf), "%s", presentChip);
+    if (pos > 0 && static_cast<size_t>(pos) < sizeof(chipBuf) && plat03.active) {
+        pos += snprintf(chipBuf + pos, sizeof(chipBuf) - static_cast<size_t>(pos),
+            " | MaxLat=%u", plat03.appliedLatency);
+    }
+    if (pos > 0 && static_cast<size_t>(pos) < sizeof(chipBuf)) {
+        if (pDec.standDown) {
+            snprintf(chipBuf + pos, sizeof(chipBuf) - static_cast<size_t>(pos), " | Stand-Down");
+        } else if (pDec.vrrCapActive) {
+            snprintf(chipBuf + pos, sizeof(chipBuf) - static_cast<size_t>(pos),
+                " | VRR %.0f", pDec.vrrPresentedCap);
+        }
+    }
+    snprintf(cachedStats_.latencyChipLine, sizeof(cachedStats_.latencyChipLine), "%s", chipBuf);
+    cachedStats_.hasLatencyChip = (cachedStats_.latencyChipLine[0] != '\0');
 
     snprintf(cachedStats_.gameFtLine, sizeof(cachedStats_.gameFtLine),
         "%6.2f ms", cachedStats_.gameFrametimeMs);
@@ -920,6 +960,8 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
     hashCombine(curHudSig, static_cast<uint64_t>(curBackend));
     hashCombine(curHudSig, cachedStats_.fgActive ? 1ull : 0ull);
     hashCombine(curHudSig, cachedStats_.fpsLimitActive ? 1ull : 0ull);
+    hashCombine(curHudSig, cachedStats_.hasPacingMetrics ? 1ull : 0ull);
+    hashCombine(curHudSig, cachedStats_.hasLatencyChip ? 1ull : 0ull);
     hashCombine(curHudSig, static_cast<uint64_t>(std::lround(scale * 100.0f)));
     hashCombine(curHudSig, static_cast<uint64_t>(std::lround(cfg.uiScale * 100.0f)));
 
@@ -1122,6 +1164,11 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                 drawShadowedColored(fgTextCol, cachedStats_.fgPresentedFpsLine);
                 if (monoFont) ImGui::PopFont();
             }
+            if (!override && cachedStats_.hasPacingMetrics && cachedStats_.pacingDetailLine[0]) {
+                if (monoFont) ImGui::PushFont(monoFont, 0.0f);
+                drawShadowedColored(pal.textSecondary, cachedStats_.pacingDetailLine);
+                if (monoFont) ImGui::PopFont();
+            }
             ImGui::EndGroup();
         };
 
@@ -1192,6 +1239,9 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                 maxRowW = (std::max)(maxRowW, measureSpecRow("Limit", limStr));
                 maxRowW = (std::max)(maxRowW, measureSpecRow("Limit", "60 FPS (Async | Wait 99.99 ms)"));
             }
+            if (cachedStats_.hasLatencyChip && !override) {
+                maxRowW = (std::max)(maxRowW, measureSpecRow("Pacing", cachedStats_.latencyChipLine));
+            }
             return maxRowW + 4.0f * scale;
         };
 
@@ -1203,6 +1253,9 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             c0 = (std::max)(c0, measureSpecRow("VRAM", "99.99 / 99.99 GB (100%)"));
             c0 = (std::max)(c0, measureSpecRow("RAM", cachedStats_.ramLine));
             c0 = (std::max)(c0, measureSpecRow("RAM", "99.9 / 99.9 GB (100%)"));
+            if (cachedStats_.hasLatencyChip && !override) {
+                c0 = (std::max)(c0, measureSpecRow("Pacing", cachedStats_.latencyChipLine));
+            }
             outCol0W = c0 + 4.0f * scale;
 
             float c1 = minColW;
@@ -1290,6 +1343,12 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                     } else {
                         renderSpecRowWithBar("Limit", limStr, pal.textPrimary, false, 0.0f, pal.accentPrimary, col1W);
                     }
+                    if (cachedStats_.hasLatencyChip && !override) {
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        renderSpecRowWithBar("Pacing", cachedStats_.latencyChipLine, pal.textSecondary, false, 0.0f, pal.accentPrimary, col0W);
+                        ImGui::TableSetColumnIndex(1);
+                    }
                     ImGui::EndTable();
                 }
                 ImGui::PopStyleVar();
@@ -1314,6 +1373,9 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                 if (cachedStats_.fpsLimitActive && !override) {
                     renderSpecRowWithBar("Limit", limStr, pal.textPrimary, false, 0.0f, pal.accentPrimary, col0W);
                 }
+                if (cachedStats_.hasLatencyChip && !override) {
+                    renderSpecRowWithBar("Pacing", cachedStats_.latencyChipLine, pal.textSecondary, false, 0.0f, pal.accentPrimary, col0W);
+                }
                 ImGui::EndGroup();
             }
         };
@@ -1330,6 +1392,9 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
         if (!override && cachedStats_.fgActive && cachedStats_.fgPresentedFpsLine[0]) {
             kpiMinW = (std::max)(kpiMinW, measureMonoText(cachedStats_.fgPresentedFpsLine).x);
         }
+        if (!override && cachedStats_.hasPacingMetrics && cachedStats_.pacingDetailLine[0]) {
+            kpiMinW = (std::max)(kpiMinW, measureMonoText(cachedStats_.pacingDetailLine).x);
+        }
 
         const ui_theme::HudLayout layout = style.hudLayout;
         if (layout == ui_theme::HudLayout::Pill || layout == ui_theme::HudLayout::BarBottom) {
@@ -1340,10 +1405,12 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             const float itemSpY = ImGui::GetStyle().ItemSpacing.y;
             const float barH = (std::max)(2.5f, 3.0f * scale);
             const float kpiEstH = (std::max)(baseFontSize * style.hudFpsScale, 2.0f * lineH + itemSpY)
-                                + ((!override && cachedStats_.fgActive && cachedStats_.fgPresentedFpsLine[0]) ? (lineH + itemSpY) : 0.0f);
+                                + ((!override && cachedStats_.fgActive && cachedStats_.fgPresentedFpsLine[0]) ? (lineH + itemSpY) : 0.0f)
+                                + ((!override && cachedStats_.hasPacingMetrics && cachedStats_.pacingDetailLine[0]) ? (lineH + itemSpY) : 0.0f);
             const float ftEstH = style.modFt ? (3.0f * lineH + 2.0f * itemSpY) : 0.0f;
+            const float specRows = (cachedStats_.hasLatencyChip && !override) ? 4.0f : 3.0f;
             const float specsEstH = style.modSpecs
-                ? (isBarBottom ? (3.0f * (lineH + (style.modMeters ? (1.0f * scale + barH) : 0.0f) + 2.0f * specsCellPadY)) : 0.0f)
+                ? (isBarBottom ? (specRows * (lineH + (style.modMeters ? (1.0f * scale + barH) : 0.0f) + 2.0f * specsCellPadY)) : 0.0f)
                 : 0.0f;
             const float barTargetH = (std::max)({ (style.modGraph || style.modSpecs) ? 48.0f * scale : 0.0f, kpiEstH, ftEstH, specsEstH });
             const float graphH = isBarBottom ? barTargetH : 42.0f * scale;

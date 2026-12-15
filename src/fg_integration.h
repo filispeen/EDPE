@@ -139,6 +139,7 @@ public:
 
     void setTelemetryTimingEnabled(bool enabled);
     void setFrameLimitFps(float maxFps);
+    void setDynamicTargetFpsOverride(float targetFps);
     bool isReflexFrameLimiterActive() const;
     void onMainSceneRenderStart();
 
@@ -228,6 +229,7 @@ private:
     std::atomic<bool> nvidiaFgActive_{false};
     std::atomic<bool> reflexLimiterActive_{false};
     std::atomic<float> frameLimitFps_{0.0f};
+    std::atomic<float> dynamicTargetFpsOverride_{0.0f};
 
     uint64_t monotonicFrameIndex_ = 0;
     uint32_t waitedSlotForFrame_ = UINT32_MAX;

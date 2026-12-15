@@ -224,7 +224,9 @@ void FgRuntime::applyConfig(int backendInt,
     if (auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
         auto* sl = static_cast<NvidiaStreamlineFgBackend*>(b);
         sl->setLowLatencyBoost(reflexBoost_);
-        sl->setDynamicMfgMode(dynamicMfg_, dynamicTargetFps_);
+        const float overrideTarget = dynamicTargetFpsOverride_.load(std::memory_order_relaxed);
+        const float effectiveDynTarget = (dynamicTargetFps_ > 0.0f) ? dynamicTargetFps_ : overrideTarget;
+        sl->setDynamicMfgMode(dynamicMfg_, effectiveDynTarget);
         sl->setDlssgPreset(dlssgPreset_);
         b->setDebugView(fgDebugView_);
     }
@@ -290,6 +292,18 @@ void FgRuntime::setFrameLimitFps(float maxFps) {
             manager_.selectedBackend() == FrameGenerationBackend::NvidiaDlssG &&
                 sl->isReflexFrameLimiterActive(),
             std::memory_order_relaxed);
+    }
+}
+
+void FgRuntime::setDynamicTargetFpsOverride(float targetFps) {
+    const float clamped = (targetFps > 0.0f) ? targetFps : 0.0f;
+    if (dynamicTargetFpsOverride_.load(std::memory_order_relaxed) == clamped) return;
+    dynamicTargetFpsOverride_.store(clamped, std::memory_order_relaxed);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
+        auto* sl = static_cast<NvidiaStreamlineFgBackend*>(const_cast<IFrameGenerationBackend*>(b));
+        const float effectiveDynTarget = (dynamicTargetFps_ > 0.0f) ? dynamicTargetFps_ : clamped;
+        sl->setDynamicMfgMode(dynamicMfg_, effectiveDynTarget);
     }
 }
 
@@ -1102,7 +1116,9 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         if (auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
             auto* sl = static_cast<NvidiaStreamlineFgBackend*>(b);
             sl->setLowLatencyBoost(reflexBoost_);
-            sl->setDynamicMfgMode(dynamicMfg_, dynamicTargetFps_);
+            const float overrideTarget = dynamicTargetFpsOverride_.load(std::memory_order_relaxed);
+            const float effectiveDynTarget = (dynamicTargetFps_ > 0.0f) ? dynamicTargetFps_ : overrideTarget;
+            sl->setDynamicMfgMode(dynamicMfg_, effectiveDynTarget);
             sl->setFrameLimitFps(frameLimitFps_.load(std::memory_order_relaxed));
             sl->setDlssgPreset(dlssgPreset_);
             b->setDebugView(fgDebugView_);

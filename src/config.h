@@ -163,6 +163,8 @@ public:
         } else {
             gameFpsLimit = std::clamp(gameFpsLimit, 10.0f, 500.0f);
         }
+        frameLimiterVrrAutoCap = GetPrivateProfileIntW(L"FrameLimiter", L"VrrAutoCap", 0, path.c_str()) != 0;
+        frameLimiterStandDownOnLoading = GetPrivateProfileIntW(L"FrameLimiter", L"StandDownOnLoading", 1, path.c_str()) != 0;
 
         latencyD3d11FlipModel = GetPrivateProfileIntW(L"Latency", L"D3D11FlipModel", 0, path.c_str()) != 0;
         const int flipBufVal = static_cast<int>(GetPrivateProfileIntW(L"Latency", L"FlipBufferCount", 2, path.c_str()));
@@ -476,6 +478,8 @@ public:
 
         appendSection("FrameLimiter");
         appendFloat("GameFpsLimit", "%.1f", gameFpsLimit);
+        appendBool("VrrAutoCap", frameLimiterVrrAutoCap);
+        appendBool("StandDownOnLoading", frameLimiterStandDownOnLoading);
 
         appendSection("Latency");
         appendBool("D3D11FlipModel", latencyD3d11FlipModel);
@@ -1093,6 +1097,8 @@ public:
     int frameGenDlssgPreset = 3; // 1=Preset A (Standard), 2=Preset B (UI Recomposition), 3=Preset C (FG Lite - Default)
 
     float gameFpsLimit = 0.0f;
+    bool frameLimiterVrrAutoCap = false;
+    bool frameLimiterStandDownOnLoading = true;
 
     bool latencyD3d11FlipModel = false;
     unsigned latencyFlipBufferCount = 2;
