@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <windows.h>
 
 namespace edpe {
@@ -41,6 +42,7 @@ public:
     void sleep(uint64_t nextFrameId) override;
     void setMarker(LatencyMarker marker, uint64_t frameId) override;
     LatencyTelemetry queryTelemetry() const override;
+    void abandonForProcessExit() override;
 
 private:
     void failOpen(const wchar_t* reason, int nvStatus);
@@ -64,8 +66,9 @@ private:
     bool hasAppliedConfig_ = false;
     bool lastLowLatency_ = false;
     bool lastBoost_ = false;
-    uint32_t lastMinIntervalUs_ = 0;
+    std::atomic<uint32_t> lastMinIntervalUs_{0u};
 
+    mutable std::mutex telemetryMutex_;
     mutable std::unique_ptr<struct NvLatencyResultStorage> resultStorage_;
     wchar_t unavailableReason_[128] = L"Not initialized";
 };

@@ -87,7 +87,20 @@ void AmdAntiLag2D3D11Backend::shutdown() {
     available_.store(false, std::memory_order_release);
     active_.store(false, std::memory_order_release);
     configuredMode_.store(LatencyMode::Off, std::memory_order_release);
-    maxFps_ = 0u;
+    maxFps_.store(0u, std::memory_order_release);
+}
+
+void AmdAntiLag2D3D11Backend::abandonForProcessExit() {
+    available_.store(false, std::memory_order_release);
+    active_.store(false, std::memory_order_release);
+    configuredMode_.store(LatencyMode::Off, std::memory_order_release);
+    maxFps_.store(0u, std::memory_order_release);
+    initializedCtx_ = false;
+    if (storage_) {
+        storage_->ctx.m_pAntiLagAPI = nullptr;
+        storage_->ctx.m_enabled = false;
+        storage_->ctx.m_maxFPS = 0u;
+    }
 }
 
 void AmdAntiLag2D3D11Backend::configure(LatencyMode mode, float maxFpsCap, bool fgActive) {
@@ -104,7 +117,7 @@ void AmdAntiLag2D3D11Backend::configure(LatencyMode mode, float maxFpsCap, bool 
 
     const bool prevActive = active_.load(std::memory_order_acquire);
 
-    maxFps_ = capFps;
+    maxFps_.store(capFps, std::memory_order_release);
     active_.store(enable, std::memory_order_release);
     // AMD Anti-Lag 2 DX11 maps OnBoost -> On.
     configuredMode_.store(enable ? LatencyMode::On : LatencyMode::Off, std::memory_order_release);
@@ -125,10 +138,11 @@ void AmdAntiLag2D3D11Backend::sleep(uint64_t /*nextFrameId*/) {
         return;
     }
     HRESULT hr = S_OK;
+    const unsigned int capFps = maxFps_.load(std::memory_order_acquire);
     if (useCustomOps_) {
-        hr = customOps_.update ? customOps_.update(customOps_.ctx, true, maxFps_) : E_NOINTERFACE;
+        hr = customOps_.update ? customOps_.update(customOps_.ctx, true, capFps) : E_NOINTERFACE;
     } else if (storage_) {
-        hr = AMD::AntiLag2DX11::Update(&storage_->ctx, true, maxFps_);
+        hr = AMD::AntiLag2DX11::Update(&storage_->ctx, true, capFps);
     }
     if (FAILED(hr)) {
         if (useCustomOps_) {
@@ -154,7 +168,7 @@ LatencyTelemetry AmdAntiLag2D3D11Backend::queryTelemetry() const {
     tel.available = available_.load(std::memory_order_acquire);
     tel.active = active_.load(std::memory_order_acquire);
     tel.activeMode = tel.active ? configuredMode_.load(std::memory_order_acquire) : LatencyMode::Off;
-    tel.ownsFrameCap = tel.active && (maxFps_ > 0u);
+    tel.ownsFrameCap = tel.active && (maxFps_.load(std::memory_order_acquire) > 0u);
     tel.flashIndicatorSupported = false;
     tel.hasDriverTimingBreakdown = false;
 

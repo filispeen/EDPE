@@ -61,6 +61,7 @@ public:
     virtual void sleep(uint64_t nextFrameId) = 0;
     virtual void setMarker(LatencyMarker marker, uint64_t frameId) = 0;
     virtual LatencyTelemetry queryTelemetry() const = 0;
+    virtual void abandonForProcessExit() {}
 };
 
 } // namespace edpe

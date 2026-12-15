@@ -715,6 +715,15 @@ extern "C" HRESULT WINAPI EdpeD3D11CreateDeviceAndSwapChain(
     logDeviceCreationCall(L"D3D11CreateDeviceAndSwapChain", pAdapter, DriverType, Flags,
         pFeatureLevels, FeatureLevels, SDKVersion);
 
+    if (pAdapter != nullptr && pSwapChainDesc != nullptr) {
+        IDXGIFactory* parentFactory = nullptr;
+        if (SUCCEEDED(pAdapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&parentFactory))) &&
+            parentFactory) {
+            ObserveDxgiFactory(__uuidof(IDXGIFactory), parentFactory);
+            parentFactory->Release();
+        }
+    }
+
     ScopedD3D11Depth guard(t_d3d11CreateDepth);
     const HRESULT result = create_device_and_swap_chain(pAdapter, DriverType, Software, Flags,
         pFeatureLevels, FeatureLevels, SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);

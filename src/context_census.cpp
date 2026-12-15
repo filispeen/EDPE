@@ -3070,6 +3070,8 @@ static void resetHudMaskResources(ID3D11Device* newDevice = nullptr) {
     s_hud_tonemapped_alpha_dirty = true;
     s_hdr_blurred_in_place_frame = ~0ull;
     s_pause_menu_seen_frame = ~0ull;
+    s_main_scene_seen_frame.store(~0ull, std::memory_order_release);
+    s_pacing_state_bits.store(0u, std::memory_order_release);
     s_ldr_tonemap_candidate_bound = false;
     s_post_ldr_backbuffer_bound = false;
     s_post_ldr_backbuffer_no_dsv = false;

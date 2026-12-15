@@ -33,6 +33,7 @@ constexpr size_t kPresent1 = 22;
 constexpr size_t kAddRef = 1;
 constexpr size_t kRelease = 2;
 constexpr size_t kResizeBuffers = 13;
+constexpr size_t kResizeBuffers1 = 39;
 constexpr size_t kMaxMethods = 41;
 
 struct HookTable {
@@ -41,15 +42,19 @@ struct HookTable {
     void* methods[kMaxMethods];
     bool isSwapChain = false;
     bool flipUpgraded = false;
+    bool nativeFlipModel = false;
     bool tearingEnabled = false;
+    bool presentTearingBlocked = false;
     UINT flipBufferCount = 0;
 };
 
 std::atomic<unsigned long long> present_count{0};
 std::atomic<bool> s_observedFlipUpgraded{false};
+std::atomic<bool> s_observedNativeFlipModel{false};
 std::atomic<bool> s_observedTearingEnabled{false};
 std::atomic<UINT> s_observedFlipBufferCount{0};
 std::atomic<bool> s_observedExclusiveFullscreen{false};
+std::atomic<bool> s_resetPacingQpc{true};
 
 struct ScopedFlipMutationGuard {
     int& depth;
@@ -57,8 +62,12 @@ struct ScopedFlipMutationGuard {
     ~ScopedFlipMutationGuard() { --depth; }
 };
 
-void updateObservedSwapChainPresentInfo(bool flipUpgraded, bool tearingEnabled, UINT bufferCount) {
+void updateObservedSwapChainPresentInfo(bool flipUpgraded,
+                                        bool tearingEnabled,
+                                        UINT bufferCount,
+                                        bool nativeFlipModel = false) {
     s_observedFlipUpgraded.store(flipUpgraded, std::memory_order_release);
+    s_observedNativeFlipModel.store(nativeFlipModel, std::memory_order_release);
     s_observedTearingEnabled.store(tearingEnabled, std::memory_order_release);
     s_observedFlipBufferCount.store(bufferCount, std::memory_order_release);
 }
@@ -102,6 +111,7 @@ using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(IUnknown*);
 using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using ResizeBuffers1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*, IUnknown* const*);
 
 ULONG STDMETHODCALLTYPE observedRelease(IUnknown* object) {
     auto* table = tableOf(object);
@@ -115,7 +125,8 @@ ULONG STDMETHODCALLTYPE observedRelease(IUnknown* object) {
             if (ContextCensusIsObservedSwapChain(static_cast<IDXGISwapChain*>(object))) {
                 edpe::LatencyManager::instance().shutdown();
                 edpe::MaxFrameLatencyController::instance().detachPrimaryDevice();
-                updateObservedSwapChainPresentInfo(false, false, 0);
+                updateObservedSwapChainPresentInfo(false, false, 0, false);
+                s_resetPacingQpc.store(true, std::memory_order_release);
             }
             UiOnRelease(object);
             edpe::FgRuntime::instance().onSwapChainRelease(object);
@@ -133,16 +144,41 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers(IDXGISwapChain* swap_chain, UINT
     const bool tearingEnabled = tbl->tearingEnabled;
     const auto original = reinterpret_cast<ResizeBuffersFn>(tbl->original[kResizeBuffers]);
     edpe::sanitizeD3d11FlipResizeParams(flipUpgraded, tearingEnabled, buffer_count, flags);
-    if (buffer_count != 0 && flipUpgraded) {
-        tbl->flipBufferCount = buffer_count;
-        s_observedFlipBufferCount.store(buffer_count, std::memory_order_release);
-    }
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
     edpe::FrameLimiter::instance().invalidateDisplayRefresh();
     edpe::LatencyManager::instance().onResizeOrFgTransition();
+    s_resetPacingQpc.store(true, std::memory_order_release);
     ContextCensusOnResize(swap_chain);
-    return original(swap_chain, buffer_count, width, height, format, flags);
+    const HRESULT hr = original(swap_chain, buffer_count, width, height, format, flags);
+    if (SUCCEEDED(hr) && buffer_count != 0 && flipUpgraded) {
+        tbl->flipBufferCount = buffer_count;
+        s_observedFlipBufferCount.store(buffer_count, std::memory_order_release);
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE observedResizeBuffers1(IDXGISwapChain3* swap_chain, UINT buffer_count,
+    UINT width, UINT height, DXGI_FORMAT format, UINT flags,
+    const UINT* creation_node_mask, IUnknown* const* present_queue) {
+    auto* tbl = tableOf(swap_chain);
+    const bool flipUpgraded = tbl->flipUpgraded;
+    const bool tearingEnabled = tbl->tearingEnabled;
+    const auto original = reinterpret_cast<ResizeBuffers1Fn>(tbl->original[kResizeBuffers1]);
+    edpe::sanitizeD3d11FlipResizeParams(flipUpgraded, tearingEnabled, buffer_count, flags);
+    UiOnResize(swap_chain);
+    edpe::FgRuntime::instance().onResize(swap_chain);
+    edpe::FrameLimiter::instance().invalidateDisplayRefresh();
+    edpe::LatencyManager::instance().onResizeOrFgTransition();
+    s_resetPacingQpc.store(true, std::memory_order_release);
+    ContextCensusOnResize(swap_chain);
+    const HRESULT hr = original(swap_chain, buffer_count, width, height, format, flags,
+        creation_node_mask, present_queue);
+    if (SUCCEEDED(hr) && buffer_count != 0 && flipUpgraded) {
+        tbl->flipBufferCount = buffer_count;
+        s_observedFlipBufferCount.store(buffer_count, std::memory_order_release);
+    }
+    return hr;
 }
 
 bool hookObject(IUnknown* object, size_t count, size_t method, void* replacement) {
@@ -375,6 +411,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     const auto origPresent1 = is_present1 ? reinterpret_cast<Present1Fn>(tbl->original[kPresent1]) : nullptr;
     const bool tearingEnabled = tbl->tearingEnabled;
     const bool flipUpgraded = tbl->flipUpgraded;
+    const bool nativeFlipModel = tbl->nativeFlipModel;
     const UINT flipBuffers = tbl->flipBufferCount;
 
     auto callOriginalPresent = [&](UINT presentFlags) -> HRESULT {
@@ -386,13 +423,14 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
 
     auto resolvePresentFlags = [&](UINT inFlags, bool* outExclusiveFs) -> UINT {
         bool exclusiveFs = false;
-        if (tearingEnabled && sync_interval == 0 && !(inFlags & DXGI_PRESENT_TEST)) {
+        if ((tearingEnabled || flipUpgraded || nativeFlipModel) && !(inFlags & DXGI_PRESENT_TEST)) {
             BOOL isFs = TRUE;
             const HRESULT fsHr = swap_chain->GetFullscreenState(&isFs, nullptr);
             exclusiveFs = FAILED(fsHr) || (isFs != FALSE);
         }
         if (outExclusiveFs) *outExclusiveFs = exclusiveFs;
-        return edpe::sanitizeD3d11FlipPresentFlags(tearingEnabled, sync_interval, inFlags, exclusiveFs);
+        return edpe::sanitizeD3d11FlipPresentFlags(
+            tearingEnabled, sync_interval, inFlags, exclusiveFs, tbl->presentTearingBlocked);
     };
 
     if (!ContextCensusSelectSwapChain(swap_chain, flags)) {
@@ -400,11 +438,20 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         edpe::setLastD3D11HResult(result);
         return result;
     }
-    updateObservedSwapChainPresentInfo(flipUpgraded, tearingEnabled, flipBuffers);
-    if (!edpe::LatencyManager::instance().isInitialized()) {
+    updateObservedSwapChainPresentInfo(flipUpgraded, tearingEnabled, flipBuffers, nativeFlipModel);
+    const auto platDiagPre = edpe::MaxFrameLatencyController::instance().diagnostics();
+    if (!edpe::LatencyManager::instance().isInitialized() || (!platDiagPre.attached && !platDiagPre.bypassedByEnv)) {
         ID3D11Device* latDev = nullptr;
         if (SUCCEEDED(swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&latDev))) && latDev) {
-            edpe::LatencyManager::instance().initialize(latDev);
+            if (!edpe::LatencyManager::instance().isInitialized()) {
+                edpe::LatencyManager::instance().initialize(latDev);
+            }
+            if (!platDiagPre.attached && !platDiagPre.bypassedByEnv) {
+                edpe::MaxFrameLatencyController::instance().attachPrimaryDevice(
+                    latDev,
+                    edpe::isRunningUnderWine(),
+                    GetModuleHandleW(L"renderdoc.dll") != nullptr);
+            }
             latDev->Release();
         }
     }
@@ -464,14 +511,17 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     auto& fgRt = edpe::FgRuntime::instance();
     const bool fgConfigured = (fgRt.configuredBackend() != edpe::FrameGenerationBackend::Off);
     const edpe::FgRuntimeTelemetry fgTelPre = fgConfigured ? fgRt.telemetry() : edpe::FgRuntimeTelemetry{};
-    const uint32_t fgMultPre = (fgTelPre.presentedFramesThisCycle > 0)
+    const uint32_t fgMultPre = (fgTelPre.presentedFramesThisCycle >= 2u)
         ? fgTelPre.presentedFramesThisCycle
-        : 1u;
+        : static_cast<uint32_t>(std::clamp(cfg.frameGenMultiplier, 2, 4));
+    const bool fgWillScale = fgTelPre.active
+        ? !fgTelPre.pausedForMenu
+        : (fgConfigured && !loadingPreStandDown);
     const auto preCap = edpe::FrameLimiter::computeEffectiveCap(
         cfg.gameFpsLimit,
         cfg.frameLimiterVrrAutoCap,
         refreshHz,
-        fgTelPre.active,
+        fgWillScale,
         fgMultPre,
         cfg.frameGenDynamicMfg);
 
@@ -492,6 +542,14 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         s_observedExclusiveFullscreen.store(exclusiveFs, std::memory_order_release);
         edpe::LatencyManager::instance().onPrePresent(false, (flags & DXGI_PRESENT_TEST) != 0);
         result = callOriginalPresent(presentFlags);
+        if (result == DXGI_ERROR_INVALID_CALL &&
+            presentFlags != flags &&
+            (presentFlags & DXGI_PRESENT_ALLOW_TEARING) != 0 &&
+            (flags & DXGI_PRESENT_ALLOW_TEARING) == 0) {
+            tbl->presentTearingBlocked = true;
+            EdpeLog(L"EDPE: PRES-01 DXGI_PRESENT_ALLOW_TEARING rejected (DXGI_ERROR_INVALID_CALL); disabling tearing flag and retrying Present");
+            result = callOriginalPresent(flags);
+        }
     }
     edpe::setLastD3D11HResult(result);
     ContextCensusAfterPresent(swap_chain, flags);
@@ -500,6 +558,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     if (presentedViaFgProxy != s_lastFgPresented) {
         s_lastFgPresented = presentedViaFgProxy;
         edpe::LatencyManager::instance().onResizeOrFgTransition();
+        s_resetPacingQpc.store(true, std::memory_order_release);
     }
 
     static LARGE_INTEGER s_qpcFreq = []() {
@@ -511,12 +570,17 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     LARGE_INTEGER nowQpc{};
     QueryPerformanceCounter(&nowQpc);
     float frameDeltaMs = 0.0f;
-    if (s_lastPacingQpc.QuadPart > 0 && s_qpcFreq.QuadPart > 0) {
+    if (s_resetPacingQpc.exchange(false, std::memory_order_acq_rel)) {
+        frameDeltaMs = 0.0f;
+    } else if (s_lastPacingQpc.QuadPart > 0 && s_qpcFreq.QuadPart > 0) {
         frameDeltaMs = static_cast<float>(
             static_cast<double>(nowQpc.QuadPart - s_lastPacingQpc.QuadPart) * 1000.0 /
             static_cast<double>(s_qpcFreq.QuadPart));
     }
     s_lastPacingQpc = nowQpc;
+    if (result == DXGI_STATUS_OCCLUDED) {
+        s_resetPacingQpc.store(true, std::memory_order_release);
+    }
 
     const edpe::FgRuntimeTelemetry fgTelNow = (fgConfigured || presentedViaFgProxy)
         ? fgRt.telemetry()
@@ -558,14 +622,27 @@ void observeSwapChain(IDXGISwapChain* swap_chain,
                       bool tearingEnabled,
                       UINT flipBufferCount) {
     if (!swap_chain) return;
+    bool nativeFlip = false;
+    UINT resolvedBuffers = flipBufferCount;
+    if (!flipUpgraded) {
+        DXGI_SWAP_CHAIN_DESC scDesc{};
+        if (SUCCEEDED(swap_chain->GetDesc(&scDesc))) {
+            nativeFlip = edpe::isFlipSwapEffect(scDesc.SwapEffect);
+            if (resolvedBuffers == 0) {
+                resolvedBuffers = scDesc.BufferCount;
+            }
+        }
+    }
     void** current_vtable = *reinterpret_cast<void***>(swap_chain);
     if (current_vtable && current_vtable[kPresent] == reinterpret_cast<void*>(&observedPresent)) {
         if (flipUpgraded) {
             auto* tbl = tableOf(swap_chain);
             tbl->flipUpgraded = flipUpgraded;
+            tbl->nativeFlipModel = false;
             tbl->tearingEnabled = tearingEnabled;
-            tbl->flipBufferCount = flipBufferCount;
-            updateObservedSwapChainPresentInfo(flipUpgraded, tearingEnabled, flipBufferCount);
+            tbl->presentTearingBlocked = false;
+            tbl->flipBufferCount = resolvedBuffers;
+            updateObservedSwapChainPresentInfo(flipUpgraded, tearingEnabled, resolvedBuffers, false);
         }
         return;
     }
@@ -577,13 +654,18 @@ void observeSwapChain(IDXGISwapChain* swap_chain,
         auto* tbl = tableOf(swap_chain);
         tbl->isSwapChain = true;
         tbl->flipUpgraded = flipUpgraded;
+        tbl->nativeFlipModel = nativeFlip;
         tbl->tearingEnabled = tearingEnabled;
-        tbl->flipBufferCount = flipBufferCount;
+        tbl->presentTearingBlocked = false;
+        tbl->flipBufferCount = resolvedBuffers;
         tbl->methods[kResizeBuffers] = reinterpret_cast<void*>(&observedResizeBuffers);
         if (methodCount > kPresent1) {
             tbl->methods[kPresent1] = reinterpret_cast<void*>(&observedPresent1);
         }
-        updateObservedSwapChainPresentInfo(flipUpgraded, tearingEnabled, flipBufferCount);
+        if (methodCount > kResizeBuffers1) {
+            tbl->methods[kResizeBuffers1] = reinterpret_cast<void*>(&observedResizeBuffers1);
+        }
+        updateObservedSwapChainPresentInfo(flipUpgraded, tearingEnabled, resolvedBuffers, nativeFlip);
     }
 }
 } // namespace
@@ -595,6 +677,7 @@ void ObserveDxgiSwapChain(IDXGISwapChain* swap_chain) {
 ObservedSwapChainPresentInfo GetObservedSwapChainPresentInfo() {
     ObservedSwapChainPresentInfo info{};
     info.flipUpgraded = s_observedFlipUpgraded.load(std::memory_order_acquire);
+    info.nativeFlipModel = s_observedNativeFlipModel.load(std::memory_order_acquire);
     info.tearingEnabled = s_observedTearingEnabled.load(std::memory_order_acquire);
     info.bufferCount = s_observedFlipBufferCount.load(std::memory_order_acquire);
     info.exclusiveFullscreen = s_observedExclusiveFullscreen.load(std::memory_order_acquire);

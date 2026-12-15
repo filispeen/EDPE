@@ -60,6 +60,11 @@ inline bool isCurrentSystemD3d11FlipSupported(bool isWine, bool renderDocLoaded)
     return s_osBuildSupported;
 }
 
+inline bool isFlipSwapEffect(DXGI_SWAP_EFFECT effect) {
+    return effect == DXGI_SWAP_EFFECT_FLIP_DISCARD ||
+           effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+}
+
 inline bool isD3d11FlipCompatibleFormat(DXGI_FORMAT fmt) {
     switch (fmt) {
     case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -215,11 +220,13 @@ inline void sanitizeD3d11FlipResizeParams(bool flipUpgraded,
 inline UINT sanitizeD3d11FlipPresentFlags(bool tearingEnabled,
                                           UINT syncInterval,
                                           UINT flags,
-                                          bool isExclusiveFullscreen) {
-    if (tearingEnabled && syncInterval == 0 && !(flags & DXGI_PRESENT_TEST) && !isExclusiveFullscreen) {
+                                          bool isExclusiveFullscreen,
+                                          bool presentTearingBlocked = false) {
+    if (tearingEnabled && !presentTearingBlocked &&
+        syncInterval == 0 && !(flags & DXGI_PRESENT_TEST) && !isExclusiveFullscreen) {
         return flags | static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING);
     }
-    if (!tearingEnabled || syncInterval > 0 || (flags & DXGI_PRESENT_TEST) || isExclusiveFullscreen) {
+    if (!tearingEnabled || presentTearingBlocked || syncInterval > 0 || (flags & DXGI_PRESENT_TEST) || isExclusiveFullscreen) {
         return flags & ~static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING);
     }
     return flags;

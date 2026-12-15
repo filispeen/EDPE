@@ -432,6 +432,60 @@ int main() {
         std::filesystem::remove(tmpIni, ec);
     }
 
+    // 5. Paired RenderSubmit markers when onPrePresent() runs without onRenderSubmitStart(),
+    //    no redundant SetSleepMode(Off) on Mode=0 / DLSS-G Frame 1, and onProcessExit() safety.
+    {
+        MockNvState st{};
+        {
+            LatencyManager mgr;
+            auto backend = std::make_unique<NvidiaReflexD3D11Backend>(makeNvOps(&st));
+            if (!mgr.initializeWithBackendForTest(std::move(backend), stubDev.asDevice())) {
+                return fail(50, "Step 5 mock NVAPI initialize failed");
+            }
+
+            // Mode=0 on Frame 1 must not emit a redundant SetSleepMode(Off) beyond the initial probe.
+            PacingFrameContext offCtx{};
+            offCtx.isEliteProcess = true;
+            offCtx.hasPrimarySceneDepth = true;
+            offCtx.requestedLatencyMode = 0;
+            offCtx.vendorBackendAvailable = true;
+            mgr.onPostPresent(offCtx, 16.0f);
+            if (st.setSleepModeCalls != 1) {
+                return fail(51, "Mode=0 after initialize emitted redundant SetSleepMode(Off)");
+            }
+
+            // Enable On mode, skip onRenderSubmitStart(), and call onPrePresent().
+            PacingFrameContext onCtx = offCtx;
+            onCtx.requestedLatencyMode = 1;
+            mgr.onPostPresent(onCtx, 16.0f);
+            mgr.onPrePresent(false, false);
+            mgr.onPostPresent(onCtx, 16.0f);
+
+            const std::vector<std::string> expectedPaired = {
+                "SetSleepMode(Off)",
+                "SetSleepMode(On)",
+                "Sleep",
+                "Marker(0,2)",
+                "Marker(1,2)",
+                "Marker(2,2)",
+                "Marker(3,2)",
+                "Marker(4,2)",
+                "Marker(5,2)",
+                "Sleep",
+                "Marker(0,3)"
+            };
+            if (st.events != expectedPaired) {
+                return fail(52, "onPrePresent() without onRenderSubmitStart() did not emit paired markers");
+            }
+
+            // Simulate DLL_PROCESS_DETACH with lpvReserved != nullptr: destructor must skip unload/setSleepMode.
+            mgr.onProcessExit();
+        }
+        if (st.unloadCalls != 0 || st.setSleepModeCalls != 2) {
+            return fail(53, "onProcessExit() did not suppress unload/SetSleepMode on destruction");
+        }
+    }
+
     std::printf("latency_backend_test PASSED\n");
     return 0;
 }

@@ -4,6 +4,7 @@
 #include "frame_limiter.h"
 #include "latency_backend.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -16,21 +17,29 @@ namespace edpe {
 // Free helper safe to call from DirectInput / Win32 input hooks without vendor headers.
 void NotifyLatencyInputSample();
 
-// Triggers when frame deltas stay below 15 FPS (> 66.67 ms) continuously for >= 1000 ms.
+// Triggers when frame deltas stay below 15 FPS (> 66.67 ms) continuously for >= 1000 ms
+// across at least 3 consecutive frames.
 class LatencyWatchdog {
 public:
     static constexpr float kLowFpsThresholdMs = 1000.0f / 15.0f;
     static constexpr float kSustainedWindowMs = 1000.0f;
     static constexpr float kMaxReasonableDeltaMs = 10000.0f;
+    static constexpr uint32_t kMinConsecutiveLowFrames = 3u;
 
-    bool updateLowFps(float frameDeltaMs) {
-        if (frameDeltaMs > kLowFpsThresholdMs && frameDeltaMs < kMaxReasonableDeltaMs) {
+    bool updateLowFps(float frameDeltaMs, float activeCapFps = 0.0f) {
+        float thresholdMs = kLowFpsThresholdMs;
+        if (activeCapFps >= FrameLimiter::kMinTargetFps && activeCapFps < 15.0f) {
+            thresholdMs = (std::max)(kLowFpsThresholdMs, (1000.0f / activeCapFps) * 1.25f);
+        }
+        if (frameDeltaMs > thresholdMs && frameDeltaMs < kMaxReasonableDeltaMs) {
+            ++consecutiveLowFrames_;
             lowFpsAccumMs_ += frameDeltaMs;
-            if (lowFpsAccumMs_ >= kSustainedWindowMs) {
+            if (consecutiveLowFrames_ >= kMinConsecutiveLowFrames && lowFpsAccumMs_ >= kSustainedWindowMs) {
                 triggered_ = true;
             }
-        } else if (frameDeltaMs > 0.0f && frameDeltaMs <= kLowFpsThresholdMs) {
+        } else if (frameDeltaMs > 0.0f && frameDeltaMs <= thresholdMs) {
             lowFpsAccumMs_ = 0.0f;
+            consecutiveLowFrames_ = 0;
             triggered_ = false;
         }
         return triggered_;
@@ -38,6 +47,7 @@ public:
 
     void reset() {
         lowFpsAccumMs_ = 0.0f;
+        consecutiveLowFrames_ = 0;
         triggered_ = false;
     }
 
@@ -46,6 +56,7 @@ public:
 
 private:
     float lowFpsAccumMs_ = 0.0f;
+    uint32_t consecutiveLowFrames_ = 0;
     bool triggered_ = false;
 };
 
@@ -124,6 +135,7 @@ public:
     // Initializes vendor backend (NVIDIA Reflex D3D11 or AMD Anti-Lag 2 DX11) for primary D3D11 device.
     bool initialize(ID3D11Device* d3d11Dev);
     void shutdown();
+    void onProcessExit();
 
     // Test hook: injects a custom mock ILatencyBackend and initializes it on d3d11Dev.
     bool initializeWithBackendForTest(std::unique_ptr<ILatencyBackend> backend, ID3D11Device* d3d11Dev);
@@ -154,11 +166,12 @@ private:
     void waitDrainInFlightMarkers();
 
     mutable std::mutex lifecycleMutex_;
-    ID3D11Device* initializedDevice_ = nullptr;
+    std::atomic<ID3D11Device*> initializedDevice_{nullptr};
     std::unique_ptr<ILatencyBackend> backend_;
     std::atomic<ILatencyBackend*> activeBackendPtr_{nullptr};
     std::atomic<bool> initialized_{false};
     std::atomic<bool> shuttingDown_{false};
+    std::atomic<bool> processExiting_{false};
     mutable std::atomic<uint32_t> inFlightInputMarkers_{0};
     std::atomic<LatencyBackendKind> detectedKind_{LatencyBackendKind::None};
 

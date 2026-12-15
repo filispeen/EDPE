@@ -142,6 +142,10 @@ void NvidiaReflexD3D11Backend::failOpen(const wchar_t* reason, int nvStatus) {
     available_.store(false, std::memory_order_release);
     active_.store(false, std::memory_order_release);
     configuredMode_.store(LatencyMode::Off, std::memory_order_release);
+    hasAppliedConfig_ = false;
+    lastLowLatency_ = false;
+    lastBoost_ = false;
+    lastMinIntervalUs_.store(0u, std::memory_order_release);
     wchar_t msg[256]{};
     swprintf_s(msg, L"EDPE: NVIDIA Reflex D3D11 disabled (%ls, status=%d)", unavailableReason_, nvStatus);
     EdpeLog(msg);
@@ -182,6 +186,10 @@ bool NvidiaReflexD3D11Backend::initialize(ID3D11Device* d3d11Dev, ID3D12Device* 
             shutdown();
             return false;
         }
+        hasAppliedConfig_ = true;
+        lastLowLatency_ = false;
+        lastBoost_ = false;
+        lastMinIntervalUs_.store(0u, std::memory_order_release);
         available_.store(true, std::memory_order_release);
         wcsncpy_s(unavailableReason_, L"OK", _TRUNCATE);
         return true;
@@ -236,6 +244,10 @@ bool NvidiaReflexD3D11Backend::initialize(ID3D11Device* d3d11Dev, ID3D12Device* 
         return false;
     }
 
+    hasAppliedConfig_ = true;
+    lastLowLatency_ = false;
+    lastBoost_ = false;
+    lastMinIntervalUs_.store(0u, std::memory_order_release);
     available_.store(true, std::memory_order_release);
     wcsncpy_s(unavailableReason_, L"OK", _TRUNCATE);
     EdpeLog(L"EDPE: NVIDIA Reflex D3D11 (NVAPI) initialized");
@@ -261,7 +273,7 @@ void NvidiaReflexD3D11Backend::shutdown() {
     hasAppliedConfig_ = false;
     lastLowLatency_ = false;
     lastBoost_ = false;
-    lastMinIntervalUs_ = 0u;
+    lastMinIntervalUs_.store(0u, std::memory_order_release);
 
     if (d3d11Dev_) {
         d3d11Dev_->Release();
@@ -286,6 +298,24 @@ void NvidiaReflexD3D11Backend::shutdown() {
     }
 }
 
+void NvidiaReflexD3D11Backend::abandonForProcessExit() {
+    available_.store(false, std::memory_order_release);
+    active_.store(false, std::memory_order_release);
+    configuredMode_.store(LatencyMode::Off, std::memory_order_release);
+    lastMinIntervalUs_.store(0u, std::memory_order_release);
+    hasAppliedConfig_ = false;
+    lastLowLatency_ = false;
+    lastBoost_ = false;
+    d3d11Dev_ = nullptr;
+    nvapiInitialized_ = false;
+    pfnUnload_ = nullptr;
+    pfnSetSleepMode_ = nullptr;
+    pfnSleep_ = nullptr;
+    pfnSetLatencyMarker_ = nullptr;
+    pfnGetLatency_ = nullptr;
+    nvapiModule_ = nullptr;
+}
+
 void NvidiaReflexD3D11Backend::configure(LatencyMode mode, float maxFpsCap, bool fgActive) {
     if (!available_.load(std::memory_order_acquire) || !d3d11Dev_) {
         active_.store(false, std::memory_order_release);
@@ -300,7 +330,7 @@ void NvidiaReflexD3D11Backend::configure(LatencyMode mode, float maxFpsCap, bool
     if (hasAppliedConfig_ &&
         lastLowLatency_ == enable &&
         lastBoost_ == boost &&
-        lastMinIntervalUs_ == minIntervalUs) {
+        lastMinIntervalUs_.load(std::memory_order_acquire) == minIntervalUs) {
         return;
     }
 
@@ -335,7 +365,7 @@ void NvidiaReflexD3D11Backend::configure(LatencyMode mode, float maxFpsCap, bool
     hasAppliedConfig_ = true;
     lastLowLatency_ = enable;
     lastBoost_ = boost;
-    lastMinIntervalUs_ = minIntervalUs;
+    lastMinIntervalUs_.store(minIntervalUs, std::memory_order_release);
     active_.store(enable, std::memory_order_release);
     configuredMode_.store(enable ? mode : LatencyMode::Off, std::memory_order_release);
 }
@@ -391,7 +421,7 @@ LatencyTelemetry NvidiaReflexD3D11Backend::queryTelemetry() const {
     tel.available = available_.load(std::memory_order_acquire);
     tel.active = active_.load(std::memory_order_acquire);
     tel.activeMode = tel.active ? configuredMode_.load(std::memory_order_acquire) : LatencyMode::Off;
-    tel.ownsFrameCap = tel.active && (lastMinIntervalUs_ > 0u);
+    tel.ownsFrameCap = tel.active && (lastMinIntervalUs_.load(std::memory_order_acquire) > 0u);
     tel.flashIndicatorSupported = tel.available;
 
     if (!tel.available) {
@@ -425,6 +455,7 @@ LatencyTelemetry NvidiaReflexD3D11Backend::queryTelemetry() const {
         return tel;
     }
 
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
     std::memset(&resultStorage_->params, 0, sizeof(resultStorage_->params));
     resultStorage_->params.version = makeNvApiVersion<NvLatencyResultParamsV1>(1);
     const NvStatus st = reinterpret_cast<NvGetLatencyFn>(pfnGetLatency_)(d3d11Dev_, &resultStorage_->params);
@@ -438,7 +469,7 @@ LatencyTelemetry NvidiaReflexD3D11Backend::queryTelemetry() const {
         tel.simulationMs = deltaUsToMs(r.simEndTime, r.simStartTime);
         tel.renderSubmitMs = deltaUsToMs(r.renderSubmitEndTime, r.renderSubmitStartTime);
         tel.driverQueueMs = deltaUsToMs(r.osRenderQueueEndTime, r.osRenderQueueStartTime);
-        tel.gpuRenderMs = (r.gpuActiveRenderTimeUs > 0)
+        tel.gpuRenderMs = (r.gpuActiveRenderTimeUs > 0u && r.gpuActiveRenderTimeUs <= 1'000'000u)
             ? static_cast<float>(r.gpuActiveRenderTimeUs) / 1000.0f
             : deltaUsToMs(r.gpuRenderEndTime, r.gpuRenderStartTime);
         const uint64_t baseStart = (r.inputSampleTime > 0 && r.inputSampleTime <= r.gpuRenderEndTime)

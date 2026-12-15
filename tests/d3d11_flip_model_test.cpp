@@ -222,6 +222,23 @@ int main() {
         if ((f4 & DXGI_PRESENT_ALLOW_TEARING) != 0) {
             return fail(43, "Must strip DXGI_PRESENT_ALLOW_TEARING in Exclusive Fullscreen");
         }
+
+        // presentTearingBlocked=true -> strips DXGI_PRESENT_ALLOW_TEARING on Present while ResizeBuffers still preserves it.
+        const UINT f5 = sanitizeD3d11FlipPresentFlags(true, 0, DXGI_PRESENT_ALLOW_TEARING, false, true);
+        if ((f5 & DXGI_PRESENT_ALLOW_TEARING) != 0) {
+            return fail(44, "Must strip DXGI_PRESENT_ALLOW_TEARING when presentTearingBlocked=true");
+        }
+        UINT resBuf = 2;
+        UINT resFlags = 0;
+        sanitizeD3d11FlipResizeParams(true, true, resBuf, resFlags);
+        if ((resFlags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0) {
+            return fail(45, "ResizeBuffers must preserve DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING");
+        }
+        if (!isFlipSwapEffect(DXGI_SWAP_EFFECT_FLIP_DISCARD) ||
+            !isFlipSwapEffect(DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL) ||
+            isFlipSwapEffect(DXGI_SWAP_EFFECT_DISCARD)) {
+            return fail(46, "isFlipSwapEffect mismatch");
+        }
     }
 
     // 6. Fail-open retry when Flip swapchain creation fails.

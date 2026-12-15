@@ -1,5 +1,6 @@
 #include "latency_manager.h"
 #include "max_frame_latency.h"
+#include "nvapi_reflex_backend.h"
 
 #include <atomic>
 #include <cstdio>
@@ -210,6 +211,20 @@ int main() {
         if (wd.updateLowFps(16.67f) || wd.isTriggered()) {
             return fail(42, "watchdog did not recover on normal frame");
         }
+
+        // Single 1500 ms hitch must NOT trigger watchdog (< 3 consecutive slow frames).
+        wd.reset();
+        if (wd.updateLowFps(1500.0f) || wd.isTriggered()) {
+            return fail(43, "single 1500 ms hitch must not trigger watchdog");
+        }
+
+        // Intentional user cap of 12 FPS (83.3 ms deltas) must NOT trigger watchdog.
+        wd.reset();
+        for (int i = 0; i < 20; ++i) {
+            if (wd.updateLowFps(83.3f, 12.0f)) {
+                return fail(44, "intentional 12 FPS user cap triggered watchdog");
+            }
+        }
     }
 
     // 6. Live transitions No-FG <-> FSR-FG <-> DLSS-G coordinate PLAT-03 suppression/restoration.
@@ -261,6 +276,70 @@ int main() {
 
         plat.setConfiguredLatency(0);
         plat.unhookForTest();
+    }
+
+    // 7. FrameLimiter::isEnabled() clears when StreamlineReflex or VendorD3D11Backend owns pacing.
+    {
+        auto& lm = LatencyManager::instance();
+        PacingFrameContext cpuCtx{};
+        cpuCtx.isEliteProcess = true;
+        cpuCtx.hasPrimarySceneDepth = true;
+        cpuCtx.manualGameFpsLimit = 100.0f;
+        lm.onPostPresent(cpuCtx, 10.0f);
+        if (!FrameLimiter::instance().isEnabled()) {
+            return fail(60, "CpuFrameLimiter branch should enable FrameLimiter");
+        }
+
+        // Switching to StreamlineReflex must clear FrameLimiter::isEnabled().
+        PacingFrameContext slCtx = cpuCtx;
+        slCtx.presentedViaFgProxy = true;
+        slCtx.activeFgBackend = FrameGenerationBackend::NvidiaDlssG;
+        lm.onPostPresent(slCtx, 10.0f);
+        if (FrameLimiter::instance().isEnabled()) {
+            return fail(61, "StreamlineReflex must disable CPU FrameLimiter::isEnabled()");
+        }
+
+        // Switching back to CpuFrameLimiter enables it again.
+        lm.onPostPresent(cpuCtx, 10.0f);
+        if (!FrameLimiter::instance().isEnabled()) {
+            return fail(62, "CpuFrameLimiter did not re-enable FrameLimiter");
+        }
+
+        // Switching to VendorD3D11Backend must clear FrameLimiter::isEnabled().
+        struct StubDev {
+            void** vt;
+            static HRESULT STDMETHODCALLTYPE qi(IUnknown*, REFIID, void** p) { if (p) *p = nullptr; return E_NOINTERFACE; }
+            static ULONG STDMETHODCALLTYPE addRef(IUnknown*) { return 2; }
+            static ULONG STDMETHODCALLTYPE rel(IUnknown*) { return 1; }
+        };
+        void* stubVt[4]{
+            reinterpret_cast<void*>(&StubDev::qi),
+            reinterpret_cast<void*>(&StubDev::addRef),
+            reinterpret_cast<void*>(&StubDev::rel),
+            nullptr
+        };
+        StubDev sDev{stubVt};
+        NvapiReflexOps ops{};
+        ops.initialize = [](void*) -> int { return 0; };
+        ops.unload = [](void*) -> int { return 0; };
+        ops.setSleepMode = [](void*, ID3D11Device*, bool, bool, uint32_t) -> int { return 0; };
+        ops.sleep = [](void*, ID3D11Device*) -> int { return 0; };
+        ops.setLatencyMarker = [](void*, ID3D11Device*, uint64_t, uint32_t) -> int { return 0; };
+
+        if (!lm.initializeWithBackendForTest(
+                std::make_unique<NvidiaReflexD3D11Backend>(ops),
+                reinterpret_cast<ID3D11Device*>(&sDev))) {
+            return fail(63, "mock vendor backend init failed");
+        }
+        PacingFrameContext vCtx = cpuCtx;
+        vCtx.requestedLatencyMode = 1;
+        vCtx.vendorBackendAvailable = true;
+        lm.onPostPresent(vCtx, 10.0f);
+        if (FrameLimiter::instance().isEnabled()) {
+            return fail(64, "VendorD3D11Backend must disable CPU FrameLimiter::isEnabled()");
+        }
+        lm.shutdown();
+        FrameLimiter::instance().configure(0.0f);
     }
 
     std::printf("pacing_arbitration_test PASSED\n");

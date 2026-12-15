@@ -37,6 +37,7 @@ public:
     void sleep(uint64_t nextFrameId) override;
     void setMarker(LatencyMarker marker, uint64_t frameId) override;
     LatencyTelemetry queryTelemetry() const override;
+    void abandonForProcessExit() override;
 
 private:
     bool useCustomOps_ = false;
@@ -46,7 +47,7 @@ private:
     std::atomic<bool> available_{false};
     std::atomic<bool> active_{false};
     std::atomic<LatencyMode> configuredMode_{LatencyMode::Off};
-    unsigned int maxFps_ = 0u;
+    std::atomic<unsigned int> maxFps_{0u};
     bool initializedCtx_ = false;
     wchar_t unavailableReason_[128] = L"Not initialized";
 };

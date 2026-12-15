@@ -24,12 +24,16 @@ LatencyManager& LatencyManager::instance() {
 }
 
 LatencyManager::~LatencyManager() {
+    if (processExiting_.load(std::memory_order_acquire)) {
+        return;
+    }
     shutdown();
 }
 
 bool LatencyManager::initialize(ID3D11Device* d3d11Dev) {
     if (!d3d11Dev) return false;
-    if (initialized_.load(std::memory_order_acquire) && initializedDevice_ == d3d11Dev) {
+    if (initialized_.load(std::memory_order_acquire) &&
+        initializedDevice_.load(std::memory_order_acquire) == d3d11Dev) {
         return isBackendAvailable();
     }
 
@@ -63,8 +67,9 @@ bool LatencyManager::initializeWithBackendForTest(std::unique_ptr<ILatencyBacken
     shutdown();
 
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    processExiting_.store(false, std::memory_order_release);
     shuttingDown_.store(false, std::memory_order_seq_cst);
-    initializedDevice_ = d3d11Dev;
+    initializedDevice_.store(d3d11Dev, std::memory_order_release);
     frameCounter_ = 0;
     activeFrameId_ = 0;
     renderSubmitStarted_ = false;
@@ -111,12 +116,28 @@ void LatencyManager::shutdown() {
     }
 
     initialized_.store(false, std::memory_order_release);
-    initializedDevice_ = nullptr;
+    initializedDevice_.store(nullptr, std::memory_order_release);
     detectedKind_.store(LatencyBackendKind::None, std::memory_order_release);
     activeFrameId_ = 0;
     renderSubmitStarted_ = false;
     presentStartEmitted_ = false;
     flashBoxPending_.store(false, std::memory_order_release);
+}
+
+void LatencyManager::onProcessExit() {
+    processExiting_.store(true, std::memory_order_seq_cst);
+    shuttingDown_.store(true, std::memory_order_seq_cst);
+    publishedFrameId_.store(0, std::memory_order_release);
+    activeBackendPtr_.store(nullptr, std::memory_order_seq_cst);
+    initialized_.store(false, std::memory_order_release);
+    initializedDevice_.store(nullptr, std::memory_order_release);
+    detectedKind_.store(LatencyBackendKind::None, std::memory_order_release);
+    flashBoxPending_.store(false, std::memory_order_release);
+
+    std::unique_lock<std::mutex> lock(lifecycleMutex_, std::try_to_lock);
+    if (backend_) {
+        backend_->abandonForProcessExit();
+    }
 }
 
 bool LatencyManager::isBackendAvailable() const {
@@ -278,6 +299,11 @@ void LatencyManager::onPrePresent(bool presentedViaFgProxy, bool isPresentTest) 
     if (!backend || fid == 0 || presentStartEmitted_ || !backend->isAvailable()) {
         return;
     }
+    if (!renderSubmitStarted_) {
+        renderSubmitStarted_ = true;
+        backend->setMarker(LatencyMarker::SimulationEnd, fid);
+        backend->setMarker(LatencyMarker::RenderSubmitStart, fid);
+    }
     presentStartEmitted_ = true;
     backend->setMarker(LatencyMarker::RenderSubmitEnd, fid);
     backend->setMarker(LatencyMarker::PresentStart, fid);
@@ -299,8 +325,20 @@ PacingDecision LatencyManager::onPostPresent(const PacingFrameContext& ctx, floa
     renderSubmitStarted_ = false;
 
     PacingFrameContext effectiveCtx = ctx;
-    if (!ctx.isOccluded) {
-        const bool triggered = watchdog_.updateLowFps(frameDeltaMs);
+    const bool loadingOrMenuPre = ctx.standDownOnLoading && ctx.isEliteProcess &&
+        (!ctx.hasPrimarySceneDepth || ctx.isPauseOrModalMenu || ctx.isLoadingHologram);
+    const VrrCapResolution preCap = FrameLimiter::computeEffectiveCap(
+        ctx.manualGameFpsLimit,
+        ctx.vrrAutoCap,
+        ctx.displayRefreshHz,
+        ctx.presentedViaFgProxy,
+        ctx.fgMultiplier,
+        ctx.dynamicMfg);
+    if (ctx.isOccluded || loadingOrMenuPre) {
+        watchdog_.reset();
+        watchdogTriggered_.store(false, std::memory_order_release);
+    } else {
+        const bool triggered = watchdog_.updateLowFps(frameDeltaMs, preCap.effectiveGameFps);
         watchdogTriggered_.store(triggered, std::memory_order_release);
         effectiveCtx.lowFpsWatchdogTriggered = ctx.lowFpsWatchdogTriggered || triggered;
     }
@@ -340,6 +378,9 @@ PacingDecision LatencyManager::onPostPresent(const PacingFrameContext& ctx, floa
         activeFrameId_ = 0;
         if (backend && backend->isAvailable() && dec.suppressStandaloneVendor) {
             backend->configure(LatencyMode::Off, 0.0f, effectiveCtx.presentedViaFgProxy);
+            if (!backend->isAvailable()) {
+                activeBackendPtr_.store(nullptr, std::memory_order_release);
+            }
         }
     }
 
@@ -355,8 +396,8 @@ PacingDecision LatencyManager::onPostPresent(const PacingFrameContext& ctx, floa
     auto& limiter = FrameLimiter::instance();
     limiter.setStandDown(dec.standDown);
     limiter.setVrrAutoCapActive(dec.vrrCapActive);
-    if (!dec.standDown && !vendorPacedThisFrame) {
-        limiter.configure(dec.effectiveGameFpsCap);
+    if (!dec.standDown) {
+        limiter.configure((dec.runCpuFrameLimiter && !vendorPacedThisFrame) ? dec.effectiveGameFpsCap : 0.0f);
     }
 
     if (dec.runCpuFrameLimiter && !vendorPacedThisFrame) {

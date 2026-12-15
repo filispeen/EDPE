@@ -1,5 +1,6 @@
 #include "frame_limiter.h"
 #include "log.h"
+#include "system_dll.h"
 
 #include <dxgi.h>
 #include <dwmapi.h>
@@ -159,7 +160,7 @@ float FrameLimiter::refreshDisplayRefreshHz(IDXGISwapChain* swapChain) {
 
     if (hz <= 0.0f) {
         HMODULE dwm = GetModuleHandleW(L"dwmapi.dll");
-        if (!dwm) dwm = LoadLibraryW(L"dwmapi.dll");
+        if (!dwm) dwm = LoadSystemDll(L"dwmapi.dll");
         if (dwm) {
             using DwmTimingFn = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
             auto fn = reinterpret_cast<DwmTimingFn>(GetProcAddress(dwm, "DwmGetCompositionTimingInfo"));

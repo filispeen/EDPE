@@ -296,10 +296,18 @@ void PerfTracker::updateCachedStats() {
         cachedStats_.pacingDetailLine[0] = '\0';
     }
 
+    const auto scInfo = GetObservedSwapChainPresentInfo();
+    const auto plat03 = MaxFrameLatencyController::instance().diagnostics();
+    const auto pDec = LatencyManager::instance().lastDecision();
+    const auto latTel = LatencyManager::instance().queryTelemetry();
+
     const auto flStats = FrameLimiter::instance().getStats();
-    cachedStats_.fpsLimitActive = flStats.enabled;
-    const float refTarget = (flStats.enabled && flStats.targetFps > 0.0f)
-        ? (std::min)(60.0f, flStats.targetFps)
+    const float effectiveCapFps = (!pDec.standDown && pDec.effectiveGameFpsCap >= FrameLimiter::kMinTargetFps)
+        ? pDec.effectiveGameFpsCap
+        : ((flStats.enabled && !flStats.standDown) ? flStats.targetFps : 0.0f);
+    cachedStats_.fpsLimitActive = (effectiveCapFps >= FrameLimiter::kMinTargetFps);
+    const float refTarget = (effectiveCapFps > 0.0f)
+        ? (std::min)(60.0f, effectiveCapFps)
         : 60.0f;
 
     const float avgFrameMs = (cachedStats_.fps > 0.1f) ? (1000.0f / cachedStats_.fps) : 0.0f;
@@ -362,7 +370,7 @@ void PerfTracker::updateCachedStats() {
         snprintf(cachedStats_.fgInfoLine, sizeof(cachedStats_.fgInfoLine), "Off");
     }
 
-    if (flStats.enabled) {
+    if (flStats.enabled && !flStats.standDown) {
         const bool isInteger = std::fabs(flStats.targetFps - std::round(flStats.targetFps)) < 0.05f;
         if (flStats.lastFrameOverrun) {
             if (isInteger) {
@@ -381,17 +389,28 @@ void PerfTracker::updateCachedStats() {
                     "%.1f FPS (Async | Wait %5.2f ms)", flStats.targetFps, flStats.lastWaitMs);
             }
         }
+    } else if (effectiveCapFps >= FrameLimiter::kMinTargetFps) {
+        const bool isInteger = std::fabs(effectiveCapFps - std::round(effectiveCapFps)) < 0.05f;
+        const char* ownerTag = (pDec.owner == PacingOwner::VendorD3D11Backend &&
+                                latTel.activeBackend == LatencyBackendKind::AmdAntiLag2D3D11)
+            ? "Anti-Lag 2"
+            : "Reflex";
+        if (isInteger) {
+            snprintf(cachedStats_.fpsLimitInfoLine, sizeof(cachedStats_.fpsLimitInfoLine),
+                "%.0f FPS (%s)", effectiveCapFps, ownerTag);
+        } else {
+            snprintf(cachedStats_.fpsLimitInfoLine, sizeof(cachedStats_.fpsLimitInfoLine),
+                "%.1f FPS (%s)", effectiveCapFps, ownerTag);
+        }
     } else {
         cachedStats_.fpsLimitInfoLine[0] = '\0';
     }
 
-    const auto scInfo = GetObservedSwapChainPresentInfo();
-    const auto plat03 = MaxFrameLatencyController::instance().diagnostics();
-    const auto pDec = LatencyManager::instance().lastDecision();
-    const auto latTel = LatencyManager::instance().queryTelemetry();
     const char* presentChip = (fgTel.active && !fgTel.pausedForMenu)
         ? "D3D12 Flip"
-        : (scInfo.flipUpgraded ? "Flip/MPO" : "BitBlt");
+        : ((scInfo.flipUpgraded || scInfo.nativeFlipModel)
+            ? (scInfo.exclusiveFullscreen ? "Flip (FS)" : "Flip/MPO")
+            : "BitBlt");
     char chipBuf[96]{};
     int pos = snprintf(chipBuf, sizeof(chipBuf), "%s", presentChip);
     if (pos > 0 && static_cast<size_t>(pos) < sizeof(chipBuf)) {
@@ -1268,7 +1287,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             }
             if (cachedStats_.hasLatencyChip && !override) {
                 maxRowW = (std::max)(maxRowW, measureSpecRow("Pacing", cachedStats_.latencyChipLine));
-                maxRowW = (std::max)(maxRowW, measureSpecRow("Pacing", "Flip/MPO | Reflex | Stand-Down"));
+                maxRowW = (std::max)(maxRowW, measureSpecRow("Pacing", "D3D12 Flip | Reflex+Boost | Stand-Down"));
             }
             if (cachedStats_.hasDriverLatencyLine && !override) {
                 maxRowW = (std::max)(maxRowW, measureSpecRow("Latency", cachedStats_.driverLatencyLine));
@@ -1287,7 +1306,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             c0 = (std::max)(c0, measureSpecRow("RAM", "99.9 / 99.9 GB (100%)"));
             if (cachedStats_.hasLatencyChip && !override) {
                 c0 = (std::max)(c0, measureSpecRow("Pacing", cachedStats_.latencyChipLine));
-                c0 = (std::max)(c0, measureSpecRow("Pacing", "Flip/MPO | Reflex | Stand-Down"));
+                c0 = (std::max)(c0, measureSpecRow("Pacing", "D3D12 Flip | Reflex+Boost | Stand-Down"));
             }
             outCol0W = c0 + 4.0f * scale;
 
