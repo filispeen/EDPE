@@ -17,7 +17,7 @@ This document synthesizes comprehensive SDK, reverse-engineering, and open-sourc
 | **14** | AMD FSR Frame Generation (`AmdFsrFgBackend` + `FgUiPackPass` + `FgRuntime`) | [phase-14-amd-fsr-frame-generation-research.md](phase-14-amd-fsr-frame-generation-research.md) | `Verified in-game (v0.8.0)` |
 | **15** | NVIDIA Streamline / DLSS Frame Generation (`NvidiaStreamlineFgBackend`) | [phase-15-nvidia-streamline-dlssg-research.md](phase-15-nvidia-streamline-dlssg-research.md) | `Capability-gated prototype (awaiting RTX 40+/50+)` |
 | **16** | Intel XeSS, AMD FSR 4.1.2 & DittoSR | [phase-16-intel-xess-research.md](phase-16-intel-xess-research.md) | `In Progress (FSR 4.1.2 verified by DoctorEvil; DittoSR D3D11 implemented; XeSS planned)` |
-| **17** | Low-Latency Integration (Reflex & Anti-Lag 2; `FrameLimiter` shipped) | [phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) | `Planned (FrameLimiter implemented)` |
+| **17** | Low-Latency, Frame Pacing & Stability (`17.1`–`17.5`: Flip Model, queue control, VRR/stand-down, F7 telemetry, Reflex & Anti-Lag 2; `FrameLimiter` & Streamline `sl.reflex` shipped) | [phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) | `Planned (Architecture defined; FrameLimiter & sl.reflex shipped)` |
 | **18** | NVIDIA DLSS-NR (DLSS-RR / `dlssd`) | [phase-18-nvidia-dlss-rr-research.md](phase-18-nvidia-dlss-rr-research.md) | `Research` |
 | **19** | Third-Party Mod Compatibility (`[Proxy] ChainDxgiDll` shipped; EDHM hardening planned) | [phase-19-mod-compatibility-research.md](phase-19-mod-compatibility-research.md) | `Partial (DXGI chaining implemented)` |
 
@@ -140,18 +140,20 @@ struct FrameGenerationInputs {
     float viewSpaceToMeters = 1.0f;
 };
 
-// Independent Low-Latency contract (Phase 17, PLAN.md §44)
-enum class LatencyBackendType : uint32_t {
-    Off = 0,
-    NvidiaReflex = 1,       // NVAPI (Phase 17A D3D11) or sl.reflex (Phase 17B DLSS-G)
-    AmdAntiLag2 = 2,        // ffx_antilag2_dx11.h (Phase 17A) / ffx_antilag2_dx12.h (Phase 17B)
-    IntelXeLL = 3           // Strictly Phase 17B / D3D12-only via libxell.dll (unavailable in pure D3D11)
+// Independent Low-Latency contract (Phase 17.1-17.5; authoritative spec in docs/phase-17-low-latency-framework-research.md)
+enum class LatencyBackendKind : uint32_t {
+    None = 0,
+    NvidiaReflexD3D11 = 1,      // Phase 17.3 (nvapi64.dll)
+    NvidiaStreamlineReflex = 2, // Phase 17.4 (delegated to NvidiaStreamlineFgBackend)
+    AmdAntiLag2D3D11 = 3,       // Phase 17.3 (ffx_antilag2_dx11.h -> atidxx64.dll)
+    AmdAntiLag2D3D12 = 4,       // Phase 17.4 (ffx_antilag2_dx12.h -> amdxc64.dll)
+    IntelXeLLD3D12 = 5          // Phase 17.5 / P2 Research (libxell.dll, D3D12-only)
 };
 
 enum class LatencyMode : uint32_t {
     Off = 0,
-    LowLatency = 1,
-    LowLatencyBoost = 2
+    On = 1,
+    OnBoost = 2
 };
 ```
 
