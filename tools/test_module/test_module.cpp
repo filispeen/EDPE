@@ -1017,9 +1017,11 @@ extern "C" __declspec(dllexport) int EdpeDebugParseReport(const char* reportText
             gpuMs = -1.0;  // reset: the failed attempt above may have written a partial value
             if (sscanf_s(rest, "frames=%llu median=%lf ms p99=%lf ms max=%lf ms switches=%u",
                          &frames, &median, &p99, &maxv, &switches) != 5) {
-                continue;  // neither the gpu= format (PASS/FAIL) nor the no-gpu SKIP format
+                continue;  // neither the 6-field gpu= format nor the 5-field no-gpu fallback
             }
-            // 5-field match: SKIP lines carry no gpu= field, gpuMs stays -1 (api.h contract).
+            // 5-field match: legacy/hand-edited reports without a gpu= field (the current
+            // writeReport() always emits gpu=, so this is back-compat only); gpuMs stays -1
+            // (api.h contract for "no GPU time reported").
         }
         char name[128]{};
         strncpy_s(name, label + 4, _TRUNCATE);  // strip the "PASS"/"FAIL"/"SKIP" prefix
