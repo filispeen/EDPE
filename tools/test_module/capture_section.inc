@@ -64,8 +64,14 @@ void capDrawBanner() {
     // its text and the x offset centers it.
     const ImVec2 io_size = ImGui::GetIO().DisplaySize;
     ImFont* font = ImGui::GetFont();
-    const float scale = 2.0f;
-    ImGui::PushFont(font, scale);
+    // PushFont's second parameter is a PIXEL font size (font_size_base_unscaled), not a scale
+    // multiplier: passing 2.0f rendered 2 px text (owner #58 round 8 point 4). Verified against
+    // external/imgui/imgui.h (1.92): lines 519-522 mark PushFont(NULL, GetFontSize()*2.0f)
+    // INCORRECT — GetFontSize() already includes the global scale (style.FontScaleMain, set at
+    // src/ui.cpp:1409), re-passing it double-applies the scale. The correct 2x form is
+    // style.FontSizeBase * 2.0f, the unscaled base times two. Both pushes below use this value.
+    const float fontSize = ImGui::GetStyle().FontSizeBase * 2.0f;
+    ImGui::PushFont(font, fontSize);
     const ImVec2 sz = ImGui::CalcTextSize(g_cap.banner.c_str());
     ImGui::PopFont();
     const float x = std::max(0.0f, (io_size.x - sz.x) * 0.5f);
@@ -75,7 +81,7 @@ void capDrawBanner() {
                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBringToFrontOnFocus |
                     ImGuiWindowFlags_NoInputs)) {
-        ImGui::PushFont(font, scale);
+        ImGui::PushFont(font, fontSize);  // same value as the measurement push above
         const bool bad = g_cap.banner.rfind("FAILED", 0) == 0 || g_cap.banner.find(" FAILED") != std::string::npos;
         ImGui::TextColored(bad ? ImVec4(1.0f, 0.35f, 0.3f, 1.0f) : ImVec4(0.3f, 1.0f, 0.4f, 1.0f), "%s", g_cap.banner.c_str());
         ImGui::PopFont();
