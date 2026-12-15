@@ -1,5 +1,6 @@
 #include "ui.h"
 #include "log.h"
+#include "plugin_host.h"
 #include "context_census.h"
 #include "ui_layer.h"
 #include "upscaler_backend.h"
@@ -1570,6 +1571,7 @@ bool initializeUi(IDXGISwapChain* swap_chain) {
     if (context1) context1->Release();
     if (device1) device1->Release();
     edpe::UpscalerManager::instance().initialize(ui.device, ui.context);
+    edpe::PluginHost::instance().loadAll(ui.imgui);
     if (edpe::isRunningInEliteProcess()) {
         edpe::installInputHooks();
     }
@@ -4179,6 +4181,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     s_is_interacting_menu = false;
                 }
             }
+
+            edpe::PluginHost::instance().renderImGuiTabs();
 
             // Draw window backdrop, optional frosted blur, scanlines, and chamfered/rounded chrome behind content
             winDl->ChannelsSetCurrent(0);
