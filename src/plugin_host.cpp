@@ -85,6 +85,8 @@ void PluginHost::loadAll(void* imguiContext) {
             ::GetProcAddress(mod, "EdpePlugin_Init"));
         auto onImGui = reinterpret_cast<PFN_EdpePlugin_OnImGui>(
             ::GetProcAddress(mod, "EdpePlugin_OnImGuiTab"));
+        auto onImGuiEx = reinterpret_cast<PFN_EdpePlugin_OnImGuiEx>(
+            ::GetProcAddress(mod, "EdpePlugin_OnImGuiTabEx"));
         auto shutdownFn = reinterpret_cast<PFN_EdpePlugin_Shutdown>(
             ::GetProcAddress(mod, "EdpePlugin_Shutdown"));
 
@@ -110,6 +112,7 @@ void PluginHost::loadAll(void* imguiContext) {
         loaded.name = info.name;
         loaded.version = info.version;
         loaded.onImGuiTab = onImGui;
+        loaded.onImGuiTabEx = onImGuiEx;
         loaded.shutdownFn = shutdownFn;
         plugins_.push_back(std::move(loaded));
 

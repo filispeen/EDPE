@@ -14,6 +14,7 @@ public:
         std::string name;
         std::string version;
         PFN_EdpePlugin_OnImGui onImGuiTab = nullptr;
+        PFN_EdpePlugin_OnImGuiEx onImGuiTabEx = nullptr;
         PFN_EdpePlugin_Shutdown shutdownFn = nullptr;
     };
 

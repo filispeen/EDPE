@@ -11,6 +11,18 @@
         }                                                                                        \
     } while (false)
 
+namespace {
+
+void DummyText(const char*) {}
+void DummySep() {}
+void DummySameLine() {}
+bool DummyButton(const char*) { return false; }
+bool DummyCheckbox(const char*, bool*) { return false; }
+bool DummySliderFloat(const char*, float*, float, float, const char*) { return false; }
+bool DummyCombo(const char*, int*, const char* const*, int) { return false; }
+
+}  // namespace
+
 int main() {
     EdpePluginInfo valid{EDPE_PLUGIN_ABI_VERSION, "EDMP", "0.1.0"};
     EDPE_CHECK(edpe::ValidatePluginInfo(valid));
@@ -24,6 +36,21 @@ int main() {
     EdpePluginInfo emptyVer{EDPE_PLUGIN_ABI_VERSION, "EDMP", ""};
     EDPE_CHECK(!edpe::ValidatePluginInfo(emptyVer));
 
-    std::cout << "[PASS] EDPE PluginHost ABI validation test\n";
+    EdpeUiApi validUi{
+        EDPE_UI_API_VERSION, &DummyText, &DummyText, &DummySep, &DummySameLine,
+        &DummyButton, &DummyCheckbox, &DummySliderFloat, &DummyCombo,
+    };
+    EDPE_CHECK(edpe::ValidateUiApi(&validUi));
+    EDPE_CHECK(!edpe::ValidateUiApi(nullptr));
+
+    EdpeUiApi badVersionUi = validUi;
+    badVersionUi.uiAbiVersion = EDPE_UI_API_VERSION + 1u;
+    EDPE_CHECK(!edpe::ValidateUiApi(&badVersionUi));
+
+    EdpeUiApi nullFnUi = validUi;
+    nullFnUi.checkbox = nullptr;
+    EDPE_CHECK(!edpe::ValidateUiApi(&nullFnUi));
+
+    std::cout << "[PASS] EDPE PluginHost ABI + UiApi validation test\n";
     return 0;
 }

@@ -4078,7 +4078,34 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         if (ImGui::CollapsingHeader(header.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
                             ImGui::Indent(8.0f * uiScale);
                             ImGui::TextColored(pal.textMuted, "Status: Active (EDPE Plugin ABI v%u)", EDPE_PLUGIN_ABI_VERSION);
-                            if (p.onImGuiTab) {
+                            if (p.onImGuiTabEx) {
+                                static const EdpeUiApi kPluginUiApi{
+                                    EDPE_UI_API_VERSION,
+                                    [](const char* text) {
+                                        if (text) ImGui::TextUnformatted(text);
+                                    },
+                                    [](const char* text) {
+                                        if (text) ImGui::TextDisabled("%s", text);
+                                    },
+                                    []() { ImGui::Separator(); },
+                                    []() { ImGui::SameLine(); },
+                                    [](const char* label) {
+                                        return label ? ImGui::Button(label) : false;
+                                    },
+                                    [](const char* label, bool* value) {
+                                        return (label && value) ? ImGui::Checkbox(label, value) : false;
+                                    },
+                                    [](const char* label, float* value, float minVal, float maxVal, const char* fmt) {
+                                        return (label && value) ? ImGui::SliderFloat(label, value, minVal, maxVal, fmt ? fmt : "%.2f") : false;
+                                    },
+                                    [](const char* label, int* currentItem, const char* const* items, int itemsCount) {
+                                        return (label && currentItem && items && itemsCount > 0)
+                                                   ? ImGui::Combo(label, currentItem, items, itemsCount)
+                                                   : false;
+                                    },
+                                };
+                                p.onImGuiTabEx(&kPluginUiApi);
+                            } else if (p.onImGuiTab) {
                                 p.onImGuiTab();
                             }
                             ImGui::Unindent(8.0f * uiScale);
