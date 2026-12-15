@@ -5,6 +5,7 @@
 #include "log.h"
 #include "station_opt.h"
 #include "system_info.h"
+#include "update_checker.h"
 #include <windows.h>
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved) {
@@ -19,6 +20,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved) {
 #endif
     } else if (reason == DLL_PROCESS_DETACH) {
         edpe::DiscordRpc::instance().requestStop();
+        edpe::UpdateChecker::instance().requestStop();
         edpe::station_opt::shutdown();
         edpe::cobra_camera::EngineHookManager::instance().shutdown();
         edpe::cobra_camera::MapFocusPoller::shutdown(lpvReserved == nullptr);

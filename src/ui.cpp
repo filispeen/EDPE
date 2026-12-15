@@ -10,6 +10,7 @@
 #include "capture_format.h"
 #include "config.h"
 #include "discord_rpc.h"
+#include "update_checker.h"
 #include "station_opt.h"
 #include "perf_overlay.h"
 #include "input_hook.h"
@@ -180,6 +181,7 @@ std::vector<InputMessage> render_input;
 ImGuiStyle s_base_imgui_style;
 bool s_base_style_initialized = false;
 static bool s_reset_menu_layout = false;
+std::atomic<bool> s_swallow_f1_keyup{false};
 
 void TextDisabledWrapped(const char* text) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
@@ -232,6 +234,19 @@ bool UiProcessInput(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
         return true;
     }
     if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == VK_F7) return true;
+
+    if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) &&
+        wparam == VK_F1 && !(lparam & (1LL << 30))) {
+        if (edpe::UpdateChecker::instance().handleF1KeyDown()) {
+            s_swallow_f1_keyup.store(true, std::memory_order_release);
+            return true;
+        }
+    }
+    if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == VK_F1) {
+        if (s_swallow_f1_keyup.exchange(false, std::memory_order_acq_rel)) {
+            return true;
+        }
+    }
 
     if (cfg.devMode) {
         // F8 debug views removed.
@@ -1730,6 +1745,12 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
         }
     }
 
+    std::string pendingUpdateUrl;
+    if (edpe::UpdateChecker::instance().consumePendingOpenUrl(pendingUpdateUrl)) {
+        EdpeLog(L"EDPE: F1 pressed on update notification - opening download page");
+        ShellExecuteA(nullptr, "open", pendingUpdateUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+
     auto& cfg = edpe::Config::instance();
     const bool comparison_pending = ContextCensusIsComparisonCapturePending();
     const bool show_menu = menu_visible.load();
@@ -1737,7 +1758,12 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool show_perf = cfg.showPerfOverlay || overlay_capture_pending;
     const bool show_debug_view = false;
 
-    if (!show_menu && !show_perf && !show_debug_view) {
+    auto& updateChecker = edpe::UpdateChecker::instance();
+    const bool depthFound = updateChecker.needsDepthCheck() && (ContextCensusSceneDepthCandidate() >= 0);
+    updateChecker.tickOnPresent(depthFound);
+    const bool show_update_popup = updateChecker.isPopupVisible() && !overlay_capture_pending;
+
+    if (!show_menu && !show_perf && !show_update_popup && !show_debug_view) {
         ui.blur_pass.releaseTargets();
         std::lock_guard lock(input_mutex);
         pending_input.clear();
@@ -1798,12 +1824,14 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             blurDirtyRect.bottom = (std::max)(blurDirtyRect.bottom, b);
         }
     };
-    const bool wantMenuBlur = draw_menu && app.menu.frostEnabled && app.menu.frostRadius > 0;
-    const bool wantHudBlur  = show_perf && !overlay_capture_pending && app.hud.frostEnabled && app.hud.frostRadius > 0;
-    if (wantMenuBlur || wantHudBlur) {
-        blurRadius = static_cast<float>((std::max)(
-            wantMenuBlur ? app.menu.frostRadius : 0,
-            wantHudBlur  ? app.hud.frostRadius  : 0));
+    const bool wantMenuBlur  = draw_menu && app.menu.frostEnabled && app.menu.frostRadius > 0;
+    const bool wantHudBlur   = show_perf && !overlay_capture_pending && app.hud.frostEnabled && app.hud.frostRadius > 0;
+    const bool wantPopupBlur = show_update_popup && app.menu.frostEnabled && app.menu.frostRadius > 0;
+    if (wantMenuBlur || wantHudBlur || wantPopupBlur) {
+        blurRadius = static_cast<float>((std::max)({
+            wantMenuBlur  ? app.menu.frostRadius : 0,
+            wantHudBlur   ? app.hud.frostRadius  : 0,
+            wantPopupBlur ? app.menu.frostRadius : 0}));
         if (SUCCEEDED(swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D),
                                             reinterpret_cast<void**>(blurBackbuffer.GetAddressOf()))) && blurBackbuffer) {
             if (auto* blurredSrv = ui.blur_pass.prepare(ui.device, blurBackbuffer.Get(), blurRadius)) {
@@ -2975,7 +3003,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 const bool showTonemapCard = matchesFilter("ingame cockpit hud tonemapping uilayer brightness contrast gamma backdrop atten");
                 const bool showDancerCard = matchesFilter("dancer gangnam loading screen hologram spin speed");
                 const bool showDiscordCard = matchesFilter("discord rpc rich presence activity status details upscaler");
-                drawDrawerSection("HUD & VISUALS", showTonemapCard || showDancerCard || showDiscordCard);
+                const bool showUpdateCard = matchesFilter("update notification version github nexus download f1 check");
+                drawDrawerSection("HUD & VISUALS", showTonemapCard || showDancerCard || showDiscordCard || showUpdateCard);
 
                 if (showTonemapCard) {
                     if (isDrawer) ++drawerMatchedCards;
@@ -3103,6 +3132,48 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
                         previewLine += previewState;
                         TextDisabledWrapped(previewLine.c_str());
+                    }
+                    endCard(mStyle, uiScale);
+                }
+
+                if (showUpdateCard) {
+                    if (isDrawer) ++drawerMatchedCards;
+                    auto& upd = edpe::UpdateChecker::instance();
+                    const auto updStatus = upd.status();
+                    const ImVec4 updBadgeCol =
+                        (updStatus == edpe::UpdateCheckStatus::UpdateAvailable) ? pal.statusWarn :
+                        (updStatus == edpe::UpdateCheckStatus::UpToDate) ? pal.statusGood :
+                        (updStatus == edpe::UpdateCheckStatus::Failed) ? pal.statusCrit :
+                        pal.textMuted;
+                    if (beginCard("card_updates", "Updates", mStyle, uiScale, upd.statusText(), updBadgeCol)) {
+                        if (toggleSwitch("Check for Updates on Startup", &cfg.checkForUpdates, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                        }
+                        const auto distSource = cfg.distributionNexus
+                            ? edpe::DistributionSource::NexusMods
+                            : edpe::DistributionSource::GitHub;
+                        const std::string latestVer = upd.latestVersion();
+                        if (!latestVer.empty()) {
+                            ImGui::TextColored(pal.textSecondary, "Current: %s  |  Latest: %s (%s)",
+                                edpe::kVersion, latestVer.c_str(), edpe::distributionSourceLabel(distSource));
+                        } else {
+                            ImGui::TextColored(pal.textSecondary, "Current: %s  |  Channel: %s",
+                                edpe::kVersion, edpe::distributionSourceLabel(distSource));
+                        }
+                        if (updStatus == edpe::UpdateCheckStatus::UpdateAvailable) {
+                            const std::string dlUrl = upd.downloadUrl();
+                            char btnLabel[128]{};
+                            std::snprintf(btnLabel, sizeof(btnLabel), "Download %s (%s)",
+                                latestVer.c_str(), edpe::distributionSourceLabel(distSource));
+                            if (ImGui::Button(btnLabel)) {
+                                ShellExecuteA(nullptr, "open", dlUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                            }
+                        }
+                        if (cfg.devMode) {
+                            if (ImGui::Button("Preview Update Popup (7s)")) {
+                                upd.triggerPreviewPopup(distSource);
+                            }
+                        }
                     }
                     endCard(mStyle, uiScale);
                 }
@@ -4007,24 +4078,45 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 ImGui::TextColored(pal.textMuted, "F5: menu  |  F7: HUD  |  Auto-saved");
                 ImGui::SameLine();
 
+                const char* donateLabel = "Donate";
+                const char* donateUrl = "https://donatr.ee/filispeen";
                 const char* authorLabel = "by FILISPEEN";
                 const char* authorUrl = "https://github.com/filispeen/EDPE";
+                const float donateWidth = ImGui::CalcTextSize(donateLabel).x;
                 const float authorWidth = ImGui::CalcTextSize(authorLabel).x;
-                if (ImGui::GetContentRegionAvail().x > authorWidth + 8.0f) {
-                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - authorWidth);
+                const float dotR = 1.6f * uiScale;
+                const float sepPad = 6.0f * uiScale;
+                const float dotSpan = sepPad * 2.0f + dotR * 2.0f;
+                const float rightBlockWidth = donateWidth + dotSpan + authorWidth;
+                if (ImGui::GetContentRegionAvail().x > rightBlockWidth + 8.0f) {
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - rightBlockWidth);
                 }
-                ImGui::TextColored(pal.accentPrimary, "%s", authorLabel);
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    const ImVec2 pMin = ImGui::GetItemRectMin();
-                    const ImVec2 pMax = ImGui::GetItemRectMax();
-                    winDl->AddLine(ImVec2(pMin.x, pMax.y), ImVec2(pMax.x, pMax.y),
-                                   ImGui::ColorConvertFloat4ToU32(pal.accentHover));
-                    ImGui::SetTooltip("Open %s", authorUrl);
-                }
-                if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
-                    ShellExecuteA(nullptr, "open", authorUrl, nullptr, nullptr, SW_SHOWNORMAL);
-                }
+
+                auto drawFooterLink = [&](const char* label, const char* url) {
+                    ImGui::TextColored(pal.accentPrimary, "%s", label);
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        const ImVec2 pMin = ImGui::GetItemRectMin();
+                        const ImVec2 pMax = ImGui::GetItemRectMax();
+                        winDl->AddLine(ImVec2(pMin.x, pMax.y), ImVec2(pMax.x, pMax.y),
+                                       ImGui::ColorConvertFloat4ToU32(pal.accentHover));
+                        ImGui::SetTooltip("Open %s", url);
+                    }
+                    if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                        ShellExecuteA(nullptr, "open", url, nullptr, nullptr, SW_SHOWNORMAL);
+                    }
+                };
+
+                drawFooterLink(donateLabel, donateUrl);
+                ImGui::SameLine(0.0f, 0.0f);
+                const ImVec2 dotPos = ImGui::GetCursorScreenPos();
+                const float lineH = ImGui::GetTextLineHeight();
+                winDl->AddCircleFilled(
+                    ImVec2(dotPos.x + sepPad + dotR, dotPos.y + lineH * 0.5f),
+                    dotR, ImGui::ColorConvertFloat4ToU32(pal.textMuted));
+                ImGui::Dummy(ImVec2(dotSpan, lineH));
+                ImGui::SameLine(0.0f, 0.0f);
+                drawFooterLink(authorLabel, authorUrl);
                 ImGui::PopFont();
             }
 
@@ -4150,6 +4242,163 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             ImGui::End();
         }
     } // if (draw_menu)
+
+    if (show_update_popup) {
+        const auto snap = updateChecker.getPopupSnapshot();
+        if (snap.visible && snap.fadeAlpha > 0.001f) {
+            using namespace edpe::ui_theme;
+            const ImVec2 display = ImGui::GetIO().DisplaySize;
+            const float dispW = (display.x > 0.0f) ? display.x : 1920.0f;
+            const float dispH = (display.y > 0.0f) ? display.y : 1080.0f;
+            const float a = snap.fadeAlpha;
+
+            ResolvedSurfaceStyle popupStyle = app.menu;
+            popupStyle.chamferSize = (std::min)(popupStyle.chamferSize, 10.0f);
+            if (popupStyle.shape == CornerShape::Pill) {
+                popupStyle.shape = CornerShape::Rounded;
+                popupStyle.radius = 12.0f;
+            }
+            auto& pp = popupStyle.palette;
+            pp.surfaceBase.w *= a;
+            pp.surfaceRaised.w *= a;
+            pp.borderSubtle.w *= a;
+            pp.borderStrong.w *= a;
+            pp.accentBorder.w *= a;
+            pp.accentPrimary.w *= a;
+            pp.scanlineCol.w *= a;
+            pp.trackBg.w *= a;
+            pp.textPrimary.w *= a;
+            pp.textSecondary.w *= a;
+            pp.textMuted.w *= a;
+            pp.textOnAccent.w *= a;
+
+            applyImGuiStyle(ImGui::GetStyle(), s_base_imgui_style, popupStyle, uiScale);
+            ImGui::GetIO().FontGlobalScale = 1.0f;
+            ImFont* popupFont = selectFont(ui.fonts, popupStyle.font);
+            if (popupFont) {
+                ImGui::PushFont(popupFont, 0.0f);
+            }
+
+            const float margin = 18.0f * uiScale;
+            const float popupW = std::clamp(340.0f * uiScale, 260.0f, (std::max)(260.0f, dispW - 2.0f * margin));
+            float posY = margin;
+            if (show_perf) {
+                float hudRect[4]{};
+                if (edpe::PerfTracker::instance().lastOverlayRect(hudRect) &&
+                    hudRect[2] > dispW - popupW - 2.0f * margin &&
+                    hudRect[1] < 180.0f * uiScale) {
+                    posY = (std::min)(dispH - 120.0f * uiScale, hudRect[3] + 10.0f * uiScale);
+                }
+            }
+
+            ImGui::SetNextWindowPos(ImVec2(dispW - margin, posY), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+            ImGui::SetNextWindowSizeConstraints(ImVec2(popupW, 0.0f), ImVec2(popupW, dispH * 0.5f));
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, a);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * uiScale, 11.0f * uiScale));
+
+            constexpr ImGuiWindowFlags kPopupFlags =
+                ImGuiWindowFlags_NoDecoration |
+                ImGuiWindowFlags_NoInputs |
+                ImGuiWindowFlags_NoNav |
+                ImGuiWindowFlags_NoMove |
+                ImGuiWindowFlags_NoSavedSettings |
+                ImGuiWindowFlags_NoFocusOnAppearing |
+                ImGuiWindowFlags_AlwaysAutoResize |
+                ImGuiWindowFlags_NoBackground;
+
+            if (ImGui::Begin("##edpe_update_notification", nullptr, kPopupFlags)) {
+                ImDrawList* popDl = ImGui::GetWindowDrawList();
+                popDl->ChannelsSplit(2);
+                popDl->ChannelsSetCurrent(1);
+
+                const ImVec2 winPos = ImGui::GetWindowPos();
+                const float contentRight = winPos.x + popupW - 14.0f * uiScale;
+
+                // Header row: accent dot + title + version pill
+                const float lineH = ImGui::GetTextLineHeight();
+                const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+                const float dotR = 4.0f * uiScale;
+                popDl->AddCircleFilled(
+                    ImVec2(rowStart.x + dotR, rowStart.y + lineH * 0.5f),
+                    dotR, ImGui::ColorConvertFloat4ToU32(pp.accentPrimary));
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + dotR * 2.0f + 7.0f * uiScale);
+                const char* titleText = popupStyle.uppercaseHeaders
+                    ? "EDPE UPDATE AVAILABLE"
+                    : "EDPE Update Available";
+                ImGui::TextColored(pp.textPrimary, "%s", titleText);
+
+                if (!snap.latestVersion.empty()) {
+                    const ImVec2 verSz = ImGui::CalcTextSize(snap.latestVersion.c_str());
+                    const float pillPadX = 7.0f * uiScale;
+                    const float pillPadY = 2.0f * uiScale;
+                    const float pillW = verSz.x + pillPadX * 2.0f;
+                    const float pillH = verSz.y + pillPadY * 2.0f;
+                    const ImVec2 pillMin(contentRight - pillW, rowStart.y + (lineH - pillH) * 0.5f);
+                    const ImVec2 pillMax(contentRight, pillMin.y + pillH);
+                    popDl->AddRectFilled(pillMin, pillMax, ImGui::ColorConvertFloat4ToU32(pp.surfaceRaised), pillH * 0.5f);
+                    popDl->AddRect(pillMin, pillMax, ImGui::ColorConvertFloat4ToU32(pp.accentBorder), pillH * 0.5f);
+                    popDl->AddText(ImVec2(pillMin.x + pillPadX, pillMin.y + pillPadY),
+                                   ImGui::ColorConvertFloat4ToU32(pp.accentPrimary),
+                                   snap.latestVersion.c_str());
+                }
+
+                ImGui::Dummy(ImVec2(0.0f, 3.0f * uiScale));
+                ImGui::TextColored(pp.textSecondary, "Current: %s  ->  Latest: %s",
+                    snap.currentVersion.c_str(), snap.latestVersion.c_str());
+
+                ImGui::Dummy(ImVec2(0.0f, 4.0f * uiScale));
+                const ImVec2 keyPos = ImGui::GetCursorScreenPos();
+                const ImVec2 keyTextSz = ImGui::CalcTextSize("F1");
+                const float keyPadX = 6.0f * uiScale;
+                const float keyPadY = 2.0f * uiScale;
+                const float keyW = keyTextSz.x + keyPadX * 2.0f;
+                const float keyH = keyTextSz.y + keyPadY * 2.0f;
+                popDl->AddRectFilled(keyPos, ImVec2(keyPos.x + keyW, keyPos.y + keyH),
+                                     ImGui::ColorConvertFloat4ToU32(pp.accentPrimary), 4.0f * uiScale);
+                popDl->AddText(ImVec2(keyPos.x + keyPadX, keyPos.y + keyPadY),
+                               ImGui::ColorConvertFloat4ToU32(pp.textOnAccent), "F1");
+                ImGui::Dummy(ImVec2(keyW, keyH));
+                ImGui::SameLine(0.0f, 7.0f * uiScale);
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + keyPadY);
+                ImGui::PushStyleColor(ImGuiCol_Text, pp.textPrimary);
+                ImGui::TextWrapped("Press F1 to open the mod download page (%s)",
+                    edpe::distributionSourceLabel(snap.source));
+                ImGui::PopStyleColor();
+
+                ImGui::Dummy(ImVec2(0.0f, 6.0f * uiScale));
+                const ImVec2 barPos = ImGui::GetCursorScreenPos();
+                const float barW = (std::max)(40.0f, ImGui::GetContentRegionAvail().x);
+                const float barH = 3.0f * uiScale;
+                const float fillW = barW * std::clamp(snap.remainingFraction, 0.0f, 1.0f);
+                popDl->AddRectFilled(barPos, ImVec2(barPos.x + barW, barPos.y + barH),
+                                     ImGui::ColorConvertFloat4ToU32(pp.trackBg), barH * 0.5f);
+                if (fillW > 0.5f) {
+                    popDl->AddRectFilled(barPos, ImVec2(barPos.x + fillW, barPos.y + barH),
+                                         ImGui::ColorConvertFloat4ToU32(pp.accentPrimary), barH * 0.5f);
+                }
+                ImGui::Dummy(ImVec2(barW, barH));
+
+                ImGuiWindow* curPopWin = ImGui::GetCurrentWindow();
+                const ImVec2 popPad = ImGui::GetStyle().WindowPadding;
+                const ImVec2 winMax(
+                    winPos.x + popupW,
+                    (std::max)(winPos.y + 40.0f * uiScale, curPopWin->DC.CursorMaxPos.y + popPad.y));
+
+                popDl->ChannelsSetCurrent(0);
+                drawWindowBackdropAndChrome(popDl, winPos, winMax, popupStyle, uiScale,
+                                            wantPopupBlur ? blurTex : 0, display);
+                popDl->ChannelsMerge();
+                if (wantPopupBlur && blurTex != 0) {
+                    unionBlurRect(winPos.x, winPos.y, winMax.x, winMax.y);
+                }
+            }
+            ImGui::End();
+            ImGui::PopStyleVar(2);
+            if (popupFont) {
+                ImGui::PopFont();
+            }
+        }
+    }
 
 
     static UiBlurCallbackState s_blurCbState{};

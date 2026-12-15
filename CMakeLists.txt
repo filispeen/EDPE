@@ -207,6 +207,7 @@ add_library(EDPE_CORE STATIC
     src/system_info.cpp
     src/taa_pass.cpp
     src/ui_composite_pass.cpp
+    src/update_checker.cpp
     src/upscaler_backend.cpp
     src/version.cpp
     src/weapon_motion.cpp
@@ -227,7 +228,7 @@ if(NOT EDPE_BUILD_VERSION STREQUAL "dev")
 endif()
 set_source_files_properties(src/version.cpp PROPERTIES
     COMPILE_DEFINITIONS "${_edpe_version_defs}")
-target_link_libraries(EDPE_CORE PUBLIC d3dcompiler dbghelp)
+target_link_libraries(EDPE_CORE PUBLIC d3dcompiler dbghelp winhttp)
 
 option(EDPE_PRECOMPILE_MOTION_SHADERS "Precompile MotionPass HLSL shaders with fxc.exe at build time" ON)
 if(EDPE_PRECOMPILE_MOTION_SHADERS)
@@ -546,6 +547,10 @@ add_test(NAME system_info COMMAND system_info_test)
 add_executable(discord_rpc_test tests/discord_rpc.cpp)
 target_link_libraries(discord_rpc_test PRIVATE EDPE_CORE)
 add_test(NAME discord_rpc COMMAND discord_rpc_test)
+
+add_executable(update_checker_test tests/update_checker_test.cpp)
+target_link_libraries(update_checker_test PRIVATE EDPE_CORE)
+add_test(NAME update_checker COMMAND update_checker_test)
 if(EDPE_ENABLE_ASAN AND MSVC)
     # crash_logger_test intentionally triggers an access violation to verify SEH crash reporting.
     set_tests_properties(crash_logger PROPERTIES ENVIRONMENT "ASAN_OPTIONS=handle_segv=0")

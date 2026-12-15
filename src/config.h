@@ -368,6 +368,13 @@ public:
 
         discordRpcEnabled = GetPrivateProfileIntW(L"Discord", L"Enabled", 1, path.c_str()) != 0;
         discordRpcShowDetails = GetPrivateProfileIntW(L"Discord", L"ShowDetails", 0, path.c_str()) != 0;
+
+        checkForUpdates = GetPrivateProfileIntW(L"Update", L"CheckForUpdates", 1, path.c_str()) != 0;
+        int nexusVal = GetPrivateProfileIntW(L"Update", L"Nexus", -1, path.c_str());
+        if (nexusVal < 0) {
+            nexusVal = GetPrivateProfileIntW(L"General", L"Nexus", 0, path.c_str());
+        }
+        distributionNexus = (nexusVal > 0);
     }
 
     void save() {
@@ -587,6 +594,10 @@ public:
         appendSection("Discord");
         appendBool("Enabled", discordRpcEnabled);
         appendBool("ShowDetails", discordRpcShowDetails);
+
+        appendSection("Update");
+        appendBool("CheckForUpdates", checkForUpdates);
+        appendBool("Nexus", distributionNexus);
 
         return out;
     }
@@ -1222,6 +1233,9 @@ public:
 
     bool discordRpcEnabled = true;
     bool discordRpcShowDetails = false;
+
+    bool checkForUpdates = true;
+    bool distributionNexus = false;
 };
 
 } // namespace edpe

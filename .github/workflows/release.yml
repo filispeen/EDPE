@@ -101,12 +101,47 @@ jobs:
 
           # Copy documentation and default configuration
           Copy-Item "README.md" -Destination "$pkgDir/" -Force
-          if (Test-Path "edpe.ini") {
-            Copy-Item "edpe.ini" -Destination "$pkgDir/" -Force
+          if (-not (Test-Path "edpe.ini")) {
+            throw "Required configuration file not found: edpe.ini"
+          }
+          Copy-Item "edpe.ini" -Destination "$pkgDir/edpe.ini" -Force
+
+          $ghIniPath = Join-Path $pkgDir "edpe.ini"
+          $ghIniText = Get-Content -Path $ghIniPath -Raw -Encoding utf8
+          if ($ghIniText -match '(?m)^\s*Nexus\s*=') {
+            $ghIniText = [regex]::Replace($ghIniText, '(?m)^\s*Nexus\s*=.*$', 'Nexus=0')
+          } else {
+            $ghIniText = $ghIniText.TrimEnd() + "`r`n`r`n[Update]`r`nCheckForUpdates=1`r`nNexus=0`r`n"
+          }
+          Set-Content -Path $ghIniPath -Value $ghIniText -NoNewline -Encoding utf8
+          if (-not ((Get-Content -Path $ghIniPath -Raw -Encoding utf8) -match '(?m)^Nexus=0\r?$')) {
+            throw "GitHub package edpe.ini failed Nexus=0 assertion"
           }
 
           $archiveName = "EDPE($tag).zip"
           Compress-Archive -Path "$pkgDir/*" -DestinationPath $archiveName -Force
+
+          # Prepare separate Nexus Mods archive with Nexus=1 in edpe.ini
+          $nexusPkgDir = "EDPE-package-nexus"
+          New-Item -ItemType Directory -Path $nexusPkgDir -Force | Out-Null
+          Copy-Item "$pkgDir/*" -Destination "$nexusPkgDir/" -Recurse -Force
+          $nexusIniPath = Join-Path $nexusPkgDir "edpe.ini"
+          $nexusIniText = Get-Content -Path $nexusIniPath -Raw -Encoding utf8
+          if ($nexusIniText -match '(?m)^\s*Nexus\s*=') {
+            $nexusIniText = [regex]::Replace($nexusIniText, '(?m)^\s*Nexus\s*=.*$', 'Nexus=1')
+          } else {
+            $nexusIniText = $nexusIniText.TrimEnd() + "`r`n`r`n[Update]`r`nCheckForUpdates=1`r`nNexus=1`r`n"
+          }
+          Set-Content -Path $nexusIniPath -Value $nexusIniText -NoNewline -Encoding utf8
+          if (-not ((Get-Content -Path $nexusIniPath -Raw -Encoding utf8) -match '(?m)^Nexus=1\r?$')) {
+            throw "Nexus Mods package edpe.ini failed Nexus=1 assertion"
+          }
+
+          $nexusOutDir = "nexus-package"
+          New-Item -ItemType Directory -Path $nexusOutDir -Force | Out-Null
+          $nexusArchiveName = "$nexusOutDir/$archiveName"
+          Compress-Archive -Path "$nexusPkgDir/*" -DestinationPath $nexusArchiveName -Force
+          Write-Host "Created Nexus Mods archive: $nexusArchiveName"
 
           # Generate SHA256 checksum and sidecar file
           $sha256 = (Get-FileHash -Path $archiveName -Algorithm SHA256).Hash
@@ -174,6 +209,7 @@ jobs:
           Set-Content -Path "release-body.md" -Value $releaseBody -Encoding utf8
           $delim = "NEXUS_EOF_$([guid]::NewGuid().ToString('N'))"
           "archive_name=$archiveName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "nexus_archive_name=$nexusArchiveName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "sha_file=$shaFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "sha256=$sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "symbols_archive_name=$symbolsArchiveName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -214,7 +250,7 @@ jobs:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
           file_id: ${{ vars.NEXUSMODS_FILE_ID }}
           mod_id: ${{ steps.package.outputs.nexus_v3_mod_id }}
-          filename: ${{ steps.package.outputs.archive_name }}
+          filename: ${{ steps.package.outputs.nexus_archive_name }}
           version: ${{ steps.package.outputs.clean_version }}
           display_name: EDPE(V${{ steps.package.outputs.clean_version }})
           description: Automated release from GitHub (${{ steps.release.outputs.url }})
