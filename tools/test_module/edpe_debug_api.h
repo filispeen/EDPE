@@ -136,15 +136,17 @@ struct EdpeDebugModule {
     void (*tick)(void);
 
     // ABI v2.3 (appended at the end: every existing member keeps its offset; minor bump).
-    // 1 while the module wants a per-frame draw even with the EDPE menu closed — an active
-    // self-test, a capture phase banner, or the status overlay. wantsFrame flows module→host,
+    // 1 while the module wants a per-frame draw even with the EDPE menu closed — a running
+    // self-test or an active capture banner (implWantsFrame, test_module.cpp: the status text
+    // is never cleared, so it is deliberately NOT a trigger — it would keep the overlay alive
+    // forever after the first run). wantsFrame flows module→host,
     // so it lives on THIS table: an inline global in a shared header would give dxgi.dll and
     // edpe_debug.dll one instance each (the module would write its copy, the host read its
     // own — always 0). The host calls it through the function pointer, across the DLL
     // boundary. Contract: the host zero-fills this table before init() and null-checks the
     // pointer at every call site, so a pre-v2.3 module leaves it NULL and never asks for a
     // frame on its own. No size-gate constants: the null-check is the single compat contract.
-    int (*wantsFrame)(void);                        // 1 while capture/banner/status overlay is active
+    int (*wantsFrame)(void);                        // 1 while a self-test runs or a capture banner is active
 };
 
 // Exported by edpe_debug.dll. Returns nonzero on success.

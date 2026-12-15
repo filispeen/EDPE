@@ -7,8 +7,8 @@ Full workflow documentation: [docs/developer-test-harness.md](../../docs/develop
 | Path | What |
 |---|---|
 | `edpe-test.ps1` | Driver: `Status`, `Build`, `Deploy`, `Collect`, `Restore`. `Get-Help .\tools\test_module\edpe-test.ps1 -Full` lists the parameters. Refs with this folder build tracked (`-DEDPE_BUILD_TEST_MODULE=ON`); older refs fall back to the worktree + `apply_hook.py` injection |
-| `edpe_debug_api.h` | Versioned plain-C ABI between the host hook and the module (v2.2: packed major/minor, byte-size handshake, dynamic provider list `providerCount`/`providerInfo`, DRED toggle + live armed state `dredArmed`/`dredTrackedCount`), plus `EdpeDebugParseReport` for offline report parsing |
-| `debug_hook.{cpp,h}` | Host side: loads `edpe_debug.dll` when dev mode is on (`[Overlay] DEV` first, `[General] DEV` fallback per config.h), exposes the host table, logs timeline markers. `EdpeDebugTick(devMode, menuVisible)` is called once per Present from the UI frame, before its early-return |
+| `edpe_debug_api.h` | Versioned plain-C ABI between the host hook and the module (v2.3: packed major/minor, byte-size handshake, dynamic provider list `providerCount`/`providerInfo`, DRED toggle + live armed state `dredArmed`/`dredTrackedCount`, module→host `wantsFrame` function pointer on `EdpeDebugModule`), plus `EdpeDebugParseReport` for offline report parsing |
+| `debug_hook.{cpp,h}` | Host side: loads `edpe_debug.dll` when dev mode is on (`[Overlay] DEV` first, `[General] DEV` fallback per config.h), exposes the host table, logs timeline markers. `EdpeDebugTick(devMode, menuVisible)` is called once per Present from the UI frame, before its early-return; it polls DRED first (self-gated), so ini-armed DRED runs even with DEV=0 |
 | `debug_dred.{cpp,h}` | DRED for the bridge's D3D12 devices; inline no-ops when `debug_dred.cpp` is not linked. Gated by `[Test] Dred` in `edpe.ini` (default 0): zero DRED calls when off |
 | `test_module.cpp` | The module (`edpe_debug.dll`): self-test, switch stress, scripted FG capture, report writer, "EDPE Developer Tests" menu tab |
 | `capture_section.inc` | Scripted PresentMon capture, included into `test_module.cpp` |

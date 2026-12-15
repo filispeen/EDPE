@@ -823,12 +823,16 @@ void drawMenu() {
     ImGui::TextDisabled("%s", g_cap.statusText.empty() ? "Schedule: CaptureSequence in edpe_debug.ini. The menu can be closed during a capture; a banner marks each phase." : g_cap.statusText.c_str());
     ImGui::Separator();
     // Estimated length from the host's dynamic provider list: steady options are the available,
-    // non-refused entries actually measured — same filter as buildPhases (376-387). The FSR
+    // non-refused entries actually measured — same filter as buildPhases' steady loop (375-387;
+    // the stress phase it appends at 403 is covered by the stress term below, not counted here).
+    // The FSR
     // backend id==2 covers TWO sub-provider options (FSR 3.1.2 and FSR 4.1.2): refusals are
-    // stored under the SUB-provider ids (buildPhases maps stress to FSR31, ~439; refusals
-    // recorded under selectId, ~455), never under base FSRCORE — so both sub-ids are checked
+    // stored under the SUB-provider ids (buildPhases maps stress to FSR31, ~440; refusals
+    // recorded under selectId, ~448), never under base FSRCORE — so both sub-ids are checked
     // INDEPENDENTLY here, no cascade: r31 refused alone keeps FSR 4 selectable and vice versa
-    // (owner #58 round 8 point 6). FSR 4 counts only when available; with FSR 4 down the
+    // (owner #58 round 8 point 6). Edge: a stress-phase refusal is recorded under FSR31, so
+    // after one run with stress enabled the estimate drops FSR 3.1 — that matches buildPhases,
+    // which hides the refused option from later rounds too. FSR 4 counts only when available; with FSR 4 down the
     // backend collapses to the single FSR 3.1.2 option, so the estimate never over-counts a
     // phase that will not run (owner #58 round 7 point 12).
     const bool fsr4Ok = g_host->isFsr4Available && g_host->isFsr4Available();

@@ -292,7 +292,9 @@ void tryLoad() {
     // from this tree together (EDPE_BUILD_TEST_MODULE), so the host always provides them. The
     // HOST table (EdpeDebugHost) grew with these members; the host's own size is what the
     // module gates on (EdpeDebugInit), not MODULE_TABLE_SIZE_MIN below, which sizes the
-    // MODULE table (EdpeDebugModule) and did not change in v2.1 (owner #58 round 7 point 13).
+    // MODULE table (EdpeDebugModule): unchanged in v2.1 (owner #58 round 7 point 13); it grew
+    // the wantsFrame fn ptr in v2.3 (owner round 8 point 1), which is what the size-gate and
+    // null-checks below cover.
     host.dredArmed = []() -> int { return EdpeDredArmed() ? 1 : 0; };
     host.dredTrackedCount = []() -> int { return static_cast<int>(EdpeDredTrackedCount()); };
     // ABI v2.3: the v2.2 host.wantsFrame lambda is gone with the host-table member it served
@@ -413,7 +415,8 @@ void EdpeDebugTick(bool devMode, bool menuVisible) {
     // Poll FIRST, before every gate: ini-armed DRED must keep polling breadcrumbs and page
     // faults even with DEV=0 or without edpe_debug.dll (owner #58 round 8 point 3). Poll is
     // self-gated on EdpeDebugDredEnabled() — one relaxed atomic load per frame when [Test]
-    // Dred is off, zero DRED calls; it touches no module state, so running before tryLoad()
+    // Dred is off, zero DRED calls; it touches no EdpeDebugModule state (its own state lives
+    // in debug_dred.cpp), so running before tryLoad()
     // is safe (the same independence EdpeDebugFrame relies on below).
     EdpeDredPoll();
     if (!devMode) return;
