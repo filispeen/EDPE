@@ -412,18 +412,23 @@ void logTimeline(bool menuVisible) {
 } // namespace
 
 void EdpeDebugTick(bool devMode, bool menuVisible) {
+    // Poll FIRST, before every gate: ini-armed DRED must keep polling breadcrumbs and page
+    // faults even with DEV=0 or without edpe_debug.dll (owner #58 round 8 point 3). Poll is
+    // self-gated on EdpeDebugDredEnabled() — one relaxed atomic load per frame when [Test]
+    // Dred is off, zero DRED calls; it touches no module state, so running before tryLoad()
+    // is safe (the same independence EdpeDebugFrame relies on below).
+    EdpeDredPoll();
     if (!devMode) return;
     // Cache [Test] Dred here so the tick path does not depend on a wrapper firing first; the
     // gated wrappers in debug_dred.h self-arm DRED at device creation even without this call.
     if (g_edpeDredFns.refresh) g_edpeDredFns.refresh();  // exactly one GetPrivateProfileIntW per process (std::call_once), defined in debug_dred.cpp
     if (!g.tried) tryLoad();
-    // No per-frame work while the module is not loaded: no consumer for tick/timeline/poll.
+    // No per-frame module work while the module is not loaded: no consumer for tick/timeline.
     if (!g.ok) return;
     g.module.tick();
     // ABI v2.3: the module reports wantsFrame live through EdpeDebugModule::wantsFrame;
     // UiOnPresent reads it through EdpeDebugWantsFrame() below, which calls across the DLL.
     logTimeline(menuVisible);
-    EdpeDredPoll();
 }
 
 void EdpeDebugFrame(bool devMode, bool menuVisible) {

@@ -14,13 +14,17 @@
 namespace {
 
 struct Tracked {
+    // Reported lives in a side vector (g_reportedFlags, indexed like g_tracked): Tracked must
+    // stay trivially movable — vector<Tracked>::erase shift-assigns elements, and an atomic
+    // member deletes the copy assignment (owner #58 round 8 point 3: reported must be readable
+    // outside the lock without holding g_mutex across COM).
     ID3D12Device* device12 = nullptr;  // weak: the bridge owns it and unregisters before it releases it
     Microsoft::WRL::ComPtr<ID3D11Device> device11;
-    bool reported = false;
 };
 
 std::mutex g_mutex;
 std::vector<Tracked> g_tracked;
+std::vector<bool> g_reportedFlags;  // parallel to g_tracked, guarded by g_mutex
 
 // [Test] Dred ini read, exactly once (std::call_once). Lives here — not in debug_hook.cpp — so the
 // gated wrappers in debug_dred.h trigger it on first device creation: a bridge initialized before any
@@ -31,9 +35,16 @@ std::vector<Tracked> g_tracked;
 void EdpeDebugDredRefresh() {
     static std::once_flag s_once;
     std::call_once(s_once, [] {
-        wchar_t exePath[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        std::filesystem::path dir(exePath);
+        // edpe.ini beside dxgi.dll — the same file hostSetDredEnabled() writes (debug_hook.cpp).
+        // GetModuleFileNameW(nullptr, ...) would read beside the game .exe and diverge whenever
+        // dxgi.dll lives elsewhere (owner #58 round 8 point 3). hostDirectory() is file-static in
+        // debug_hook.cpp and stays there: keep this copy in sync with it.
+        HMODULE self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&EdpeDebugDredRefresh), &self);
+        wchar_t path[MAX_PATH]{};
+        GetModuleFileNameW(self, path, MAX_PATH);
+        std::filesystem::path dir(path);
         if (!dir.empty()) dir.remove_filename();
         const std::filesystem::path ini = dir / L"edpe.ini";
         const bool on = GetPrivateProfileIntW(L"Test", L"Dred", 0, ini.c_str()) != 0;
@@ -95,18 +106,26 @@ void registerDevice(ID3D12Device* device12, ID3D11Device* device11) {
     t.device12 = device12;
     t.device11 = device11;
     g_tracked.push_back(std::move(t));
+    g_reportedFlags.push_back(false);
     logf(L"EDPE DRED: tracking D3D12 device %p (%zu tracked)", static_cast<void*>(device12), g_tracked.size());
 }
 
 void unregisterDevice(ID3D12Device* device12) {
     if (!device12) return;
-    std::lock_guard lock(g_mutex);
-    for (auto it = g_tracked.begin(); it != g_tracked.end(); ++it) {
-        if (it->device12 == device12) {
-            g_tracked.erase(it);
-            return;
+    Microsoft::WRL::ComPtr<ID3D11Device> orphan;  // released at scope end, OUTSIDE the lock
+    {
+        std::lock_guard lock(g_mutex);
+        for (size_t i = 0; i < g_tracked.size(); ++i) {
+            if (g_tracked[i].device12 == device12) {
+                orphan = std::move(g_tracked[i].device11);  // keep the ref alive until after unlock
+                g_tracked.erase(g_tracked.begin() + i);
+                g_reportedFlags.erase(g_reportedFlags.begin() + i);  // keep the parallel vector in step
+                break;
+            }
         }
     }
+    // A COM release can take the D3D11 internal lock — never hold g_mutex across COM
+    // (owner #58 round 8 point 3).
 }
 
 const wchar_t* opName(D3D12_AUTO_BREADCRUMB_OP op) {
@@ -174,12 +193,11 @@ void reportPageFault(ID3D12DeviceRemovedExtendedData1* dred) {
     }
 }
 
-void report(Tracked& t, HRESULT reason12, HRESULT reason11) {
-    t.reported = true;
-    logf(L"EDPE DRED: device removed: D3D12 %p reason 0x%08X, D3D11 reason 0x%08X", static_cast<void*>(t.device12),
+void report(ID3D12Device* device12, HRESULT reason12, HRESULT reason11) {
+    logf(L"EDPE DRED: device removed: D3D12 %p reason 0x%08X, D3D11 reason 0x%08X", static_cast<void*>(device12),
          static_cast<unsigned>(reason12), static_cast<unsigned>(reason11));
     Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData1> dred;
-    if (SUCCEEDED(t.device12->QueryInterface(IID_PPV_ARGS(&dred)))) {
+    if (SUCCEEDED(device12->QueryInterface(IID_PPV_ARGS(&dred)))) {
         reportBreadcrumbs(dred.Get());
         reportPageFault(dred.Get());
     } else {
@@ -204,12 +222,43 @@ void EdpeDredPoll() {
     // Gated here as well as at the bridge call sites: EdpeDebugTick calls this every frame and
     // must make no DRED calls (no GetDeviceRemovedReason on any device) when [Test] Dred is off.
     if (!EdpeDebugDredEnabled()) return;
-    std::lock_guard lock(g_mutex);
-    for (auto& t : g_tracked) {
-        if (t.reported || !t.device12) continue;
-        const HRESULT r12 = t.device12->GetDeviceRemovedReason();
-        const HRESULT r11 = t.device11 ? t.device11->GetDeviceRemovedReason() : S_OK;
-        if (FAILED(r12) || FAILED(r11)) report(t, r12, r11);
+    // Snapshot raw pointers + reported flags under the lock, then run every COM query and the
+    // report OUTSIDE it: GetDeviceRemovedReason, QueryInterface and EdpeLogFlush must not run
+    // under g_mutex (owner #58 round 8 point 3). Raw pointers are safe only while the bridge
+    // unregisters before it releases — the Tracked::device12 contract, unchanged.
+    struct Snap {
+        ID3D12Device* device12;
+        ID3D11Device* device11;
+    };
+    std::vector<Snap> snap;
+    {
+        std::lock_guard lock(g_mutex);
+        for (size_t i = 0; i < g_tracked.size(); ++i) {
+            const Tracked& t = g_tracked[i];
+            if (g_reportedFlags[i] || !t.device12) continue;
+            snap.push_back({t.device12, t.device11.Get()});
+        }
+    }
+    for (auto& s : snap) {
+        const HRESULT r12 = s.device12->GetDeviceRemovedReason();
+        const HRESULT r11 = s.device11 ? s.device11->GetDeviceRemovedReason() : S_OK;
+        if (!FAILED(r12) && !FAILED(r11)) continue;
+        // Claim the report under a short second lock so two concurrent polls cannot log the
+        // same removal twice; first setter wins (owner round 8 point 3).
+        bool claim = false;
+        {
+            std::lock_guard lock(g_mutex);
+            for (size_t i = 0; i < g_tracked.size(); ++i) {
+                if (g_tracked[i].device12 == s.device12) {
+                    if (!g_reportedFlags[i]) {
+                        g_reportedFlags[i] = true;
+                        claim = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if (claim) report(s.device12, r12, r11);
     }
 }
 
