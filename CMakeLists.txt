@@ -177,6 +177,7 @@ endif()
 
 # Shared core modules compiled once and linked by EDPE_DXGI and unit/integration tests.
 add_library(EDPE_CORE STATIC
+    src/amd_antilag2_backend.cpp
     src/amd_fsr4_engine.cpp
     src/amd_fsr_fg_backend.cpp
     src/crash_logger.cpp
@@ -199,6 +200,7 @@ add_library(EDPE_CORE STATIC
     src/motion_pass.cpp
     src/ngx_context.cpp
     src/nvidia_sl_fg_backend.cpp
+    src/nvapi_reflex_backend.cpp
     src/renderdoc_support.cpp
     src/residual_flow_pass.cpp
     src/sampler_bias_manager.cpp
@@ -217,6 +219,7 @@ add_library(EDPE_CORE STATIC
 target_compile_features(EDPE_CORE PUBLIC cxx_std_20)
 target_compile_definitions(EDPE_CORE PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(EDPE_CORE PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(EDPE_CORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/external")
 if(MSVC AND NOT EDPE_ENABLE_ASAN)
     target_compile_options(EDPE_CORE PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Oi;/Ot;/Gw>)
 endif()
@@ -504,6 +507,10 @@ add_test(NAME frame_limiter COMMAND frame_limiter_test)
 add_executable(pacing_arbitration_test tests/pacing_arbitration_test.cpp)
 target_link_libraries(pacing_arbitration_test PRIVATE EDPE_CORE)
 add_test(NAME pacing_arbitration COMMAND pacing_arbitration_test)
+
+add_executable(latency_backend_test tests/latency_backend_test.cpp)
+target_link_libraries(latency_backend_test PRIVATE EDPE_CORE d3d11)
+add_test(NAME latency_backend COMMAND latency_backend_test)
 
 add_executable(perf_overlay_metrics_test tests/perf_overlay_metrics_test.cpp)
 target_link_libraries(perf_overlay_metrics_test PRIVATE EDPE_CORE)

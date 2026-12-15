@@ -82,6 +82,8 @@ struct CachedTelemetryStats {
     char pacingDetailLine[64]{};
     bool hasLatencyChip = false;
     char latencyChipLine[96]{};
+    bool hasDriverLatencyLine = false;
+    char driverLatencyLine[64]{};
     ReconStatusKind reconStatusKind = ReconStatusKind::Inactive;
 };
 

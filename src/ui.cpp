@@ -3,9 +3,12 @@
 #include "context_census.h"
 #include "ui_layer.h"
 #include "upscaler_backend.h"
+#include "d3d11_proxy.h"
 #include "fg_integration.h"
 #include "frame_limiter.h"
+#include "latency_manager.h"
 #include "loading_mesh.h"
+#include "max_frame_latency.h"
 #include "ngx_context.h"
 #include "capture_format.h"
 #include "config.h"
@@ -301,6 +304,12 @@ namespace {
 LRESULT CALLBACK edpeWndProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_DISPLAYCHANGE) {
         edpe::FrameLimiter::instance().invalidateDisplayRefresh();
+    }
+    if (message == WM_LBUTTONDOWN && !menu_visible.load(std::memory_order_acquire)) {
+        const auto& cfg = edpe::Config::instance();
+        if (cfg.devMode && cfg.latencyFlashIndicator) {
+            edpe::LatencyManager::instance().triggerFlashIndicator();
+        }
     }
     LRESULT fgResult = 0;
     if (edpe::FgRuntime::handleWindowMessage(window, message, wparam, lparam, &fgResult)) {
@@ -1760,13 +1769,14 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool overlay_capture_pending = !ui.overlay_items.empty();
     const bool show_perf = cfg.showPerfOverlay || overlay_capture_pending;
     const bool show_debug_view = false;
+    const bool show_flash_box = cfg.devMode && cfg.latencyFlashIndicator;
 
     auto& updateChecker = edpe::UpdateChecker::instance();
     const bool depthFound = updateChecker.needsDepthCheck() && (ContextCensusSceneDepthCandidate() >= 0);
     updateChecker.tickOnPresent(depthFound);
     const bool show_update_popup = updateChecker.isPopupVisible() && !overlay_capture_pending;
 
-    if (!show_menu && !show_perf && !show_update_popup && !show_debug_view) {
+    if (!show_menu && !show_perf && !show_update_popup && !show_debug_view && !show_flash_box) {
         ui.blur_pass.releaseTargets();
         std::lock_guard lock(input_mutex);
         pending_input.clear();
@@ -2198,7 +2208,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if ((isDrawer || ui.active_tab == 0)) {
                 const bool showUpCard = matchesFilter("upscaler dlss dlaa fsr xess intel dittosr taa sharpening mip native ui cockpit");
                 const bool showFgCard = matchesFilter("frame generation fg dlss-g fsr reflex mfg");
-                const bool showLimCard = matchesFilter("fps limiter cap async timer presets");
+                const bool showLimCard = matchesFilter("fps limiter cap async timer presets latency reflex antilag flip vrr frame");
                 drawDrawerSection("UPSCALING & FPS", showUpCard || showFgCard || showLimCard);
 
                 if (!isDrawer && (showUpCard || showFgCard || showLimCard)) {
@@ -3003,6 +3013,102 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                         } else {
                             TextDisabledWrapped("Off: game submits frames uncapped (subject to VSync / FG / driver caps).");
+                        }
+
+                        ImGui::Spacing();
+                        ImGui::Separator();
+                        ImGui::Spacing();
+
+                        // --- VRR Auto-Cap & Stand-Down ---
+                        if (toggleSwitch("VRR Auto-Cap (Below Display Hz)", &cfg.frameLimiterVrrAutoCap, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                            edpe::PerfTracker::instance().updateCachedStats();
+                        }
+                        if (cfg.frameLimiterVrrAutoCap) {
+                            const float hz = limiter.cachedRefreshHz();
+                            const auto fgNow = edpe::FgRuntime::instance().telemetry();
+                            const uint32_t mult = (fgNow.presentedFramesThisCycle > 0) ? fgNow.presentedFramesThisCycle : 1u;
+                            const auto vrrRes = edpe::FrameLimiter::computeEffectiveCap(
+                                cfg.gameFpsLimit, true, hz, fgNow.active, mult, cfg.frameGenDynamicMfg);
+                            if (vrrRes.vrrCapActive) {
+                                if (fgNow.active && !cfg.frameGenDynamicMfg && mult > 1u) {
+                                    ImGui::TextColored(pal.statusGood, "VRR Cap: %.0f Game -> %.0f FG @ %.0f Hz",
+                                        vrrRes.effectiveGameFps, vrrRes.vrrPresentedCap, hz);
+                                } else {
+                                    ImGui::TextColored(pal.statusGood, "VRR Cap: %.0f FPS @ %.0f Hz",
+                                        vrrRes.vrrPresentedCap, hz);
+                                }
+                            } else {
+                                ImGui::TextDisabled("VRR Auto-Cap: fallback to manual cap (refresh < 48 Hz or unknown)");
+                            }
+                        }
+                        if (toggleSwitch("Stand-Down Pacing on Loading / Menus", &cfg.frameLimiterStandDownOnLoading, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                        }
+
+                        ImGui::Spacing();
+                        ImGui::Separator();
+                        ImGui::Spacing();
+
+                        // --- Vendor Low Latency (NVIDIA Reflex / AMD Anti-Lag 2) ---
+                        auto& latMgr = edpe::LatencyManager::instance();
+                        const bool latAvail = latMgr.isBackendAvailable();
+                        const edpe::LatencyBackendKind latKind = latMgr.backendKind();
+                        const char* latVendorName = (latKind == edpe::LatencyBackendKind::NvidiaReflexD3D11)
+                            ? "NVIDIA Reflex"
+                            : (latKind == edpe::LatencyBackendKind::AmdAntiLag2D3D11 ? "AMD Anti-Lag 2" : "Low Latency");
+                        char latLabel[64]{};
+                        std::snprintf(latLabel, sizeof(latLabel), "Low Latency (%s)", latVendorName);
+                        const char* latModes[] = { "Off", "On", "On + Boost" };
+                        int latModeIdx = std::clamp(cfg.latencyMode, 0, 2);
+                        if (!latAvail) ImGui::BeginDisabled();
+                        if (ImGui::Combo(latLabel, &latModeIdx, latModes, IM_ARRAYSIZE(latModes))) {
+                            cfg.latencyMode = latModeIdx;
+                            if (cfg.latencyMode == 2 && !cfg.frameGenReflexBoost) {
+                                cfg.frameGenReflexBoost = true;
+                                edpe::FgRuntime::instance().applyConfig(
+                                    cfg.frameGenBackend, cfg.frameGenMultiplier,
+                                    cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
+                                    cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
+                            }
+                            cfg.save();
+                            edpe::PerfTracker::instance().updateCachedStats();
+                        }
+                        if (!latAvail) {
+                            ImGui::EndDisabled();
+                            char reasonUtf8[192]{};
+                            WideCharToMultiByte(CP_UTF8, 0, latMgr.backendUnavailableReason(), -1,
+                                reasonUtf8, sizeof(reasonUtf8), nullptr, nullptr);
+                            setItemTooltipAllowDisabled(reasonUtf8[0] ? reasonUtf8 : "Low Latency backend unavailable on this GPU/runtime.");
+                            TextDisabledWrapped(reasonUtf8[0] ? reasonUtf8 : "Low Latency unavailable.");
+                        }
+
+                        // --- Windows-Only D3D11 Flip Model & Max Frame Latency ---
+                        const bool winOnlyBlocked = edpe::isRunningUnderWine() || (GetModuleHandleW(L"renderdoc.dll") != nullptr);
+                        if (winOnlyBlocked) ImGui::BeginDisabled();
+                        if (toggleSwitch("D3D11 Flip Model (Borderless) [Windows-Only]", &cfg.latencyD3d11FlipModel, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                        }
+                        if (cfg.latencyD3d11FlipModel) {
+                            const char* bufItems[] = { "2 Buffers (Lowest Latency)", "3 Buffers (Smoother)" };
+                            int bufIdx = (cfg.latencyFlipBufferCount >= 3u) ? 1 : 0;
+                            if (ImGui::Combo("Flip Buffers", &bufIdx, bufItems, IM_ARRAYSIZE(bufItems))) {
+                                cfg.latencyFlipBufferCount = (bufIdx == 1) ? 3u : 2u;
+                                cfg.save();
+                            }
+                            ImGui::TextDisabled("Restart required for D3D11 Flip Model swapchain changes.");
+                        }
+                        const char* maxLatItems[] = { "Game Default", "1 (Min Queue)", "2", "3" };
+                        int maxLatIdx = static_cast<int>(std::clamp(cfg.latencyMaxFrameLatency, 0u, 3u));
+                        if (ImGui::Combo("Max Frame Latency [Windows-Only]", &maxLatIdx, maxLatItems, IM_ARRAYSIZE(maxLatItems))) {
+                            cfg.latencyMaxFrameLatency = static_cast<unsigned>(maxLatIdx);
+                            edpe::MaxFrameLatencyController::instance().setConfiguredLatency(cfg.latencyMaxFrameLatency);
+                            cfg.save();
+                            edpe::PerfTracker::instance().updateCachedStats();
+                        }
+                        if (winOnlyBlocked) {
+                            ImGui::EndDisabled();
+                            TextDisabledWrapped("D3D11 Flip Model & Max Frame Latency bypassed under Wine/Proton or RenderDoc.");
                         }
                     }
                     endCard(mStyle, uiScale);
@@ -3897,6 +4003,22 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             edpe::Profiler::instance().setEnabled(cfg.enableProfiler);
                             cfg.save();
                         }
+                        if (cfg.devMode) {
+                            if (toggleSwitch("Reflex Flash Indicator (DEV)", &cfg.latencyFlashIndicator, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.save();
+                            }
+                            const auto pDec = edpe::LatencyManager::instance().lastDecision();
+                            const auto scInfo = GetObservedSwapChainPresentInfo();
+                            const auto platDiag = edpe::MaxFrameLatencyController::instance().diagnostics();
+                            ImGui::TextDisabled("Pacing Owner: %s | Present: %s (Buf=%u, Tear=%d)",
+                                edpe::pacingOwnerName(pDec.owner),
+                                scInfo.flipUpgraded ? "Flip/MPO" : "BitBlt",
+                                scInfo.bufferCount,
+                                scInfo.tearingEnabled ? 1 : 0);
+                            ImGui::TextDisabled("PLAT-03: attached=%d cobra=%u applied=%u suppressed=%d",
+                                platDiag.attached ? 1 : 0, platDiag.cobraLatency,
+                                platDiag.appliedLatency, platDiag.suppressed ? 1 : 0);
+                        }
                         if (cfg.enableProfiler && (app.hud.hudLayout == HudLayout::Pill || app.hud.hudLayout == HudLayout::BarBottom)) {
                             TextDisabledWrapped("Profiler overlay is shown in Vertical, Split 2-Col, and Micro HUD layouts.");
                         }
@@ -4449,6 +4571,14 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
         ImDrawList* bgDl = ImGui::GetBackgroundDrawList();
         bgDl->AddCallback(runUiBlurCallback, &s_blurCbState);
         bgDl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+    }
+
+    if (show_flash_box) {
+        const ImVec2 disp = ImGui::GetIO().DisplaySize;
+        const float boxY = ((disp.y > 0.0f) ? disp.y * 0.5f : 540.0f) - 8.0f;
+        const bool flashOn = edpe::LatencyManager::instance().consumeFlashBoxActive();
+        const ImU32 col = flashOn ? IM_COL32(255, 255, 255, 255) : IM_COL32(0, 0, 0, 255);
+        ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(0.0f, boxY), ImVec2(16.0f, boxY + 16.0f), col);
     }
 
     ImGui::Render();

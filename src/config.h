@@ -166,11 +166,19 @@ public:
         frameLimiterVrrAutoCap = GetPrivateProfileIntW(L"FrameLimiter", L"VrrAutoCap", 0, path.c_str()) != 0;
         frameLimiterStandDownOnLoading = GetPrivateProfileIntW(L"FrameLimiter", L"StandDownOnLoading", 1, path.c_str()) != 0;
 
+        latencyMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Latency", L"Mode", 0, path.c_str())), 0, 2);
         latencyD3d11FlipModel = GetPrivateProfileIntW(L"Latency", L"D3D11FlipModel", 0, path.c_str()) != 0;
         const int flipBufVal = static_cast<int>(GetPrivateProfileIntW(L"Latency", L"FlipBufferCount", 2, path.c_str()));
         latencyFlipBufferCount = static_cast<unsigned>(std::clamp(flipBufVal, 2, 3));
         const int maxLatVal = static_cast<int>(GetPrivateProfileIntW(L"Latency", L"MaxFrameLatency", 0, path.c_str()));
         latencyMaxFrameLatency = static_cast<unsigned>(std::clamp(maxLatVal, 0, 3));
+        latencyFlashIndicator = GetPrivateProfileIntW(L"Latency", L"FlashIndicator", 0, path.c_str()) != 0;
+
+        // Backward-compatibility migration: Mode=2 synchronizes ReflexBoost=1, while
+        // Mode=0 preserves an existing [FrameGeneration] ReflexBoost=1 setting.
+        if (latencyMode == 2) {
+            frameGenReflexBoost = true;
+        }
 
         jitterEnabled = GetPrivateProfileIntW(L"Jitter", L"Enabled", 1, path.c_str()) != 0;
         jitterInvertX = GetPrivateProfileIntW(L"Jitter", L"InvertX", 0, path.c_str()) != 0;
@@ -482,9 +490,11 @@ public:
         appendBool("StandDownOnLoading", frameLimiterStandDownOnLoading);
 
         appendSection("Latency");
+        appendInt("Mode", latencyMode);
         appendBool("D3D11FlipModel", latencyD3d11FlipModel);
         appendUInt("FlipBufferCount", latencyFlipBufferCount);
         appendUInt("MaxFrameLatency", latencyMaxFrameLatency);
+        appendBool("FlashIndicator", latencyFlashIndicator);
 
         appendSection("Jitter");
         appendBool("Enabled", jitterEnabled);
@@ -1100,9 +1110,11 @@ public:
     bool frameLimiterVrrAutoCap = false;
     bool frameLimiterStandDownOnLoading = true;
 
+    int latencyMode = 0; // 0=Off, 1=On, 2=On+Boost
     bool latencyD3d11FlipModel = false;
     unsigned latencyFlipBufferCount = 2;
     unsigned latencyMaxFrameLatency = 0;
+    bool latencyFlashIndicator = false;
 
     static int parseJitterModeString(const wchar_t* s) {
         if (!s || !s[0]) return 0;

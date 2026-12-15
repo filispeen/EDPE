@@ -22,6 +22,7 @@
 #include "upscaler_backend.h"
 #include "fg_integration.h"
 #include "frame_limiter.h"
+#include "latency_manager.h"
 #include "loading_mesh.h"
 #include "ngx_context.h"
 #include "config.h"
@@ -15856,6 +15857,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
             if (s_last_main_scene_marker_frame != current_frame) {
                 s_last_main_scene_marker_frame = current_frame;
                 edpe::FgRuntime::instance().onMainSceneRenderStart();
+                edpe::LatencyManager::instance().onRenderSubmitStart();
             }
             for (UINT slot = 0; slot < 4; ++slot) {
                 ID3D11Resource* gbRes = nullptr;

@@ -388,11 +388,26 @@ void PerfTracker::updateCachedStats() {
     const auto scInfo = GetObservedSwapChainPresentInfo();
     const auto plat03 = MaxFrameLatencyController::instance().diagnostics();
     const auto pDec = LatencyManager::instance().lastDecision();
+    const auto latTel = LatencyManager::instance().queryTelemetry();
     const char* presentChip = (fgTel.active && !fgTel.pausedForMenu)
         ? "D3D12 Flip"
         : (scInfo.flipUpgraded ? "Flip/MPO" : "BitBlt");
     char chipBuf[96]{};
     int pos = snprintf(chipBuf, sizeof(chipBuf), "%s", presentChip);
+    if (pos > 0 && static_cast<size_t>(pos) < sizeof(chipBuf)) {
+        if (fgTel.active && fgTel.activeBackend == FrameGenerationBackend::NvidiaDlssG) {
+            pos += snprintf(chipBuf + pos, sizeof(chipBuf) - static_cast<size_t>(pos),
+                Config::instance().frameGenReflexBoost ? " | Reflex+Boost" : " | Reflex");
+        } else if (latTel.active) {
+            const char* latTag = "LowLat";
+            if (latTel.activeBackend == LatencyBackendKind::NvidiaReflexD3D11) {
+                latTag = (latTel.activeMode == LatencyMode::OnBoost) ? "Reflex+Boost" : "Reflex";
+            } else if (latTel.activeBackend == LatencyBackendKind::AmdAntiLag2D3D11) {
+                latTag = "Anti-Lag 2";
+            }
+            pos += snprintf(chipBuf + pos, sizeof(chipBuf) - static_cast<size_t>(pos), " | %s", latTag);
+        }
+    }
     if (pos > 0 && static_cast<size_t>(pos) < sizeof(chipBuf) && plat03.active) {
         pos += snprintf(chipBuf + pos, sizeof(chipBuf) - static_cast<size_t>(pos),
             " | MaxLat=%u", plat03.appliedLatency);
@@ -407,6 +422,16 @@ void PerfTracker::updateCachedStats() {
     }
     snprintf(cachedStats_.latencyChipLine, sizeof(cachedStats_.latencyChipLine), "%s", chipBuf);
     cachedStats_.hasLatencyChip = (cachedStats_.latencyChipLine[0] != '\0');
+
+    if (latTel.hasDriverTimingBreakdown) {
+        cachedStats_.hasDriverLatencyLine = true;
+        snprintf(cachedStats_.driverLatencyLine, sizeof(cachedStats_.driverLatencyLine),
+            "Sim %.1f | Q %.1f | GPU %.1f ms",
+            latTel.simulationMs, latTel.driverQueueMs, latTel.gpuRenderMs);
+    } else {
+        cachedStats_.hasDriverLatencyLine = false;
+        cachedStats_.driverLatencyLine[0] = '\0';
+    }
 
     snprintf(cachedStats_.gameFtLine, sizeof(cachedStats_.gameFtLine),
         "%6.2f ms", cachedStats_.gameFrametimeMs);
@@ -962,6 +987,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
     hashCombine(curHudSig, cachedStats_.fpsLimitActive ? 1ull : 0ull);
     hashCombine(curHudSig, cachedStats_.hasPacingMetrics ? 1ull : 0ull);
     hashCombine(curHudSig, cachedStats_.hasLatencyChip ? 1ull : 0ull);
+    hashCombine(curHudSig, cachedStats_.hasDriverLatencyLine ? 1ull : 0ull);
     hashCombine(curHudSig, static_cast<uint64_t>(std::lround(scale * 100.0f)));
     hashCombine(curHudSig, static_cast<uint64_t>(std::lround(cfg.uiScale * 100.0f)));
 
@@ -1242,6 +1268,9 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             if (cachedStats_.hasLatencyChip && !override) {
                 maxRowW = (std::max)(maxRowW, measureSpecRow("Pacing", cachedStats_.latencyChipLine));
             }
+            if (cachedStats_.hasDriverLatencyLine && !override) {
+                maxRowW = (std::max)(maxRowW, measureSpecRow("Latency", cachedStats_.driverLatencyLine));
+            }
             return maxRowW + 4.0f * scale;
         };
 
@@ -1268,6 +1297,9 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                 if (cachedStats_.fpsLimitActive && !override) {
                     c1 = (std::max)(c1, measureSpecRow("Limit", "60 FPS (Async | Wait 99.99 ms)"));
                 }
+            }
+            if (cachedStats_.hasDriverLatencyLine && !override) {
+                c1 = (std::max)(c1, measureSpecRow("Latency", cachedStats_.driverLatencyLine));
             }
             outCol1W = c1 + 4.0f * scale;
         };
@@ -1348,6 +1380,9 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                         ImGui::TableSetColumnIndex(0);
                         renderSpecRowWithBar("Pacing", cachedStats_.latencyChipLine, pal.textSecondary, false, 0.0f, pal.accentPrimary, col0W);
                         ImGui::TableSetColumnIndex(1);
+                        if (cachedStats_.hasDriverLatencyLine) {
+                            renderSpecRowWithBar("Latency", cachedStats_.driverLatencyLine, pal.textSecondary, false, 0.0f, pal.accentPrimary, col1W);
+                        }
                     }
                     ImGui::EndTable();
                 }
@@ -1375,6 +1410,9 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
                 }
                 if (cachedStats_.hasLatencyChip && !override) {
                     renderSpecRowWithBar("Pacing", cachedStats_.latencyChipLine, pal.textSecondary, false, 0.0f, pal.accentPrimary, col0W);
+                }
+                if (cachedStats_.hasDriverLatencyLine && !override) {
+                    renderSpecRowWithBar("Latency", cachedStats_.driverLatencyLine, pal.textSecondary, false, 0.0f, pal.accentPrimary, col0W);
                 }
                 ImGui::EndGroup();
             }

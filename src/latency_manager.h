@@ -2,11 +2,19 @@
 
 #include "fg_backend.h"
 #include "frame_limiter.h"
+#include "latency_backend.h"
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+
+struct ID3D11Device;
 
 namespace edpe {
+
+// Free helper safe to call from DirectInput / Win32 input hooks without vendor headers.
+void NotifyLatencyInputSample();
 
 // Triggers when frame deltas stay below 15 FPS (> 66.67 ms) continuously for >= 1000 ms.
 class LatencyWatchdog {
@@ -98,13 +106,14 @@ struct PacingDecision {
     float dynamicMfgTargetFps = 0.0f;
 };
 
-// Authoritative single-owner pacing arbiter (Invariant #1: Zero Double-Sleep).
+// Authoritative single-owner pacing arbiter & standalone vendor latency coordinator.
+// Guarantees zero double-sleep (Invariant #1) and lock-free off-thread InputSample safety.
 class LatencyManager {
 public:
     static LatencyManager& instance();
 
     LatencyManager() = default;
-    ~LatencyManager() = default;
+    ~LatencyManager();
 
     LatencyManager(const LatencyManager&) = delete;
     LatencyManager& operator=(const LatencyManager&) = delete;
@@ -112,23 +121,66 @@ public:
     // Pure deterministic state-machine arbitration (testable without GPU/DXGI).
     static PacingDecision arbitrate(const PacingFrameContext& ctx);
 
-    // Runtime post-Present step: updates watchdog, arbitrates, updates PLAT-03 & FrameLimiter,
-    // and executes at most ONE sleep owner per frame.
+    // Initializes vendor backend (NVIDIA Reflex D3D11 or AMD Anti-Lag 2 DX11) for primary D3D11 device.
+    bool initialize(ID3D11Device* d3d11Dev);
+    void shutdown();
+
+    // Test hook: injects a custom mock ILatencyBackend and initializes it on d3d11Dev.
+    bool initializeWithBackendForTest(std::unique_ptr<ILatencyBackend> backend, ID3D11Device* d3d11Dev);
+
+    bool isInitialized() const { return initialized_.load(std::memory_order_acquire); }
+    bool isBackendAvailable() const;
+    LatencyBackendKind backendKind() const;
+    const wchar_t* backendUnavailableReason() const;
+
+    // Runtime marker & pacing lifecycle:
+    void onRenderSubmitStart();
+    void onPrePresent(bool presentedViaFgProxy, bool isPresentTest);
     PacingDecision onPostPresent(const PacingFrameContext& ctx, float frameDeltaMs);
+
+    // Lock-free off-thread input marker (deduplicated once per published frameId).
+    void notifyInputSample();
+
+    // DEV=1 Reflex Flash Indicator trigger (WM_LBUTTONDOWN) and 1-frame UI draw latch.
+    void triggerFlashIndicator();
+    bool consumeFlashBoxActive();
 
     void onResizeOrFgTransition();
     PacingDecision lastDecision() const;
+    LatencyTelemetry queryTelemetry() const;
     bool isWatchdogTriggered() const { return watchdogTriggered_.load(std::memory_order_acquire); }
 
 private:
+    void waitDrainInFlightMarkers();
+
+    mutable std::mutex lifecycleMutex_;
+    ID3D11Device* initializedDevice_ = nullptr;
+    std::unique_ptr<ILatencyBackend> backend_;
+    std::atomic<ILatencyBackend*> activeBackendPtr_{nullptr};
+    std::atomic<bool> initialized_{false};
+    std::atomic<bool> shuttingDown_{false};
+    mutable std::atomic<uint32_t> inFlightInputMarkers_{0};
+    std::atomic<LatencyBackendKind> detectedKind_{LatencyBackendKind::None};
+
     LatencyWatchdog watchdog_{};
     std::atomic<bool> watchdogTriggered_{false};
+
+    uint64_t frameCounter_ = 0;
+    uint64_t activeFrameId_ = 0;
+    bool renderSubmitStarted_ = false;
+    bool presentStartEmitted_ = false;
+
+    std::atomic<uint64_t> publishedFrameId_{0};
+    std::atomic<uint64_t> lastInputSampledFrameId_{0};
+    std::atomic<bool> flashBoxPending_{false};
+
     std::atomic<uint8_t> lastOwner_{static_cast<uint8_t>(PacingOwner::Uncapped)};
     std::atomic<bool> lastStandDown_{false};
     std::atomic<bool> lastVrrCapActive_{false};
     std::atomic<float> lastEffectiveCap_{0.0f};
     std::atomic<float> lastVrrPresentedCap_{0.0f};
     std::atomic<bool> lastSuppressPlat03_{false};
+    std::atomic<int> lastRequestedMode_{0};
 };
 
 } // namespace edpe

@@ -113,6 +113,7 @@ ULONG STDMETHODCALLTYPE observedRelease(IUnknown* object) {
     else {
         if (isSwapChain) {
             if (ContextCensusIsObservedSwapChain(static_cast<IDXGISwapChain*>(object))) {
+                edpe::LatencyManager::instance().shutdown();
                 edpe::MaxFrameLatencyController::instance().detachPrimaryDevice();
                 updateObservedSwapChainPresentInfo(false, false, 0);
             }
@@ -399,6 +400,13 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         return result;
     }
     updateObservedSwapChainPresentInfo(flipUpgraded, tearingEnabled, flipBuffers);
+    if (!edpe::LatencyManager::instance().isInitialized()) {
+        ID3D11Device* latDev = nullptr;
+        if (SUCCEEDED(swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&latDev))) && latDev) {
+            edpe::LatencyManager::instance().initialize(latDev);
+            latDev->Release();
+        }
+    }
     if ((flags & DXGI_PRESENT_TEST) && edpe::isRunningInEliteProcess()) {
         const HRESULT result = callOriginalPresent(resolvePresentFlags(flags, nullptr));
         edpe::setLastD3D11HResult(result);
@@ -481,6 +489,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         bool exclusiveFs = false;
         const UINT presentFlags = resolvePresentFlags(flags, &exclusiveFs);
         s_observedExclusiveFullscreen.store(exclusiveFs, std::memory_order_release);
+        edpe::LatencyManager::instance().onPrePresent(false, (flags & DXGI_PRESENT_TEST) != 0);
         result = callOriginalPresent(presentFlags);
     }
     edpe::setLastD3D11HResult(result);
@@ -523,6 +532,8 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     pCtx.activeFgBackend = fgTelNow.activeBackend;
     pCtx.fgMultiplier = (fgTelNow.presentedFramesThisCycle > 0) ? fgTelNow.presentedFramesThisCycle : 1u;
     pCtx.dynamicMfg = cfg.frameGenDynamicMfg;
+    pCtx.requestedLatencyMode = cfg.latencyMode;
+    pCtx.vendorBackendAvailable = edpe::LatencyManager::instance().isBackendAvailable();
     pCtx.manualGameFpsLimit = cfg.gameFpsLimit;
     pCtx.vrrAutoCap = cfg.frameLimiterVrrAutoCap;
     pCtx.displayRefreshHz = refreshHz;
