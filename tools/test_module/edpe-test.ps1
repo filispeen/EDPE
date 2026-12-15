@@ -282,8 +282,10 @@ function Invoke-Build([string]$repo, [string]$sha) {
             try {
                 & git -C $repo archive --format=zip -o $zip $sha
                 if ($LASTEXITCODE -ne 0) { throw "git archive $sha failed with exit code $LASTEXITCODE" }
+                # Expand-Archive is a cmdlet: it throws on failure and never sets $LASTEXITCODE
+                # (verified: throw under ErrorActionPreference=Stop, $LASTEXITCODE keeps the stale
+                # native exit code). The throw is the failure signal; no exit-code test here.
                 Expand-Archive -Path $zip -DestinationPath $src -Force
-                if ($LASTEXITCODE -ne 0) { throw "Expand-Archive of $zip failed with exit code $LASTEXITCODE" }
             } finally {
                 # The temp zip is spent once extracted: deleted on success AND on every throw.
                 Remove-Item $zip -Force -ErrorAction SilentlyContinue
@@ -299,9 +301,11 @@ function Invoke-Build([string]$repo, [string]$sha) {
                     if (Test-Path (Join-Path $main 'external')) { $ext = Join-Path $main 'external' }
                 }
             }
-            # git archive can leave an empty external\ folder for the submodule; junction refuses a
-            # non-empty path and (Get-Item).Delete() refuses a non-empty reparse point, so clear the
-            # contents first (they came from the export, never $ext), then drop the empty folder.
+            # git archive materializes the submodule path as a plain folder in the export. The
+            # junction target check below runs BEFORE any junction exists at $extLink, so no child
+            # of it can be a harness-made junction; if a stale junction ever survives here, the
+            # New-Item fails and its error names $extLink — loud, never a silent wipe (owner
+            # round 8 blocker 2). Clear contents, then drop the empty folder.
             if (Test-Path $extLink) { Get-ChildItem $extLink -Force | Remove-Item -Recurse -Force }
             if ((Test-Path $extLink) -and -not (Get-ChildItem $extLink -Force)) { Remove-Item $extLink -Force }
             if (Test-Path $ext) { New-Item -ItemType Junction -Path $extLink -Target $ext | Out-Null }
