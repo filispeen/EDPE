@@ -412,9 +412,8 @@ void logTimeline(bool menuVisible) {
 
 void EdpeDebugTick(bool devMode, bool menuVisible) {
     if (!devMode) return;
-    // Refresh [Test] Dred before the module-load gate: the ini flag must be cached even when
-    // edpe_debug.dll is absent, so DRED still arms from the ini (the gated wrappers in
-    // debug_dred.h trigger the same call_once on first device creation).
+    // Cache [Test] Dred here so the tick path does not depend on a wrapper firing first; the
+    // gated wrappers in debug_dred.h self-arm DRED at device creation even without this call.
     if (g_edpeDredFns.refresh) g_edpeDredFns.refresh();  // exactly one GetPrivateProfileIntW per process (std::call_once), defined in debug_dred.cpp
     if (!g.tried) tryLoad();
     // No per-frame work while the module is not loaded: no consumer for tick/timeline/poll.
