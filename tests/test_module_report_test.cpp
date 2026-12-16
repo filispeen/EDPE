@@ -36,8 +36,7 @@ const char* kReport =
     "PASS  R1 Bypass (no reconstruction)          frames=600 median=2.23 ms p99=2.97 ms max=48.40 ms gpu=3.08 ms switches=0\n"
     "PASS  R1 AMD FSR 4.1.2                       frames=600 median=5.73 ms p99=11.64 ms max=60.46 ms gpu=2.87 ms switches=0\n"
     "PASS  switch stress (FSR 3.1.2 <-> 4.1.2)    frames=600 median=3.04 ms p99=102.71 ms max=108.15 ms gpu=0.96 ms switches=60\n"
-    // Long-name fixture row (owner M7): the old fixed char b[300]/b[512] snprintf buffers in
-    // writeReport truncated labels like this mid-object; the parser side must keep it whole.
+    // Long-name SKIP row: the parser must keep a 140+ char label whole (regression: fixed buffers truncated mid-object).
     "SKIP  AMD FSR unavailable: host refused the switch: backend or mode unsupported (\"quoted\", back\\slash, 1234567890abcdefghijklmnopqrstuvwxyz) frames=0 median=0.00 ms p99=0.00 ms max=0.00 ms switches=0\n";
 
 int run(HMODULE dll) {
@@ -65,7 +64,6 @@ int run(HMODULE dll) {
         check(strcmp(blocks[2].name, "R1 AMD FSR 4.1.2") == 0, "FSR4 block: name 'R1 AMD FSR 4.1.2'");
         check(blocks[3].switches == 60, "stress block: switches=60");
         check(strcmp(blocks[3].name, "switch stress (FSR 3.1.2 <-> 4.1.2)") == 0, "stress block: label kept whole");
-        // Long-name row (owner M7): 140+ char label, no gpu= field — parsed as SKIP, name whole.
         check(blocks[4].status == 2 && blocks[4].frames == 0, "long-name SKIP block: status SKIP, zero frames");
         check(blocks[4].gpuMs == -1.0, "long-name SKIP block: gpu absent -> -1");
         check(strncmp(blocks[4].name, "AMD FSR unavailable: host refused the switch", 44) == 0, "long-name SKIP block: label starts intact");

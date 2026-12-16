@@ -80,10 +80,10 @@ def main():
         if not rs:
             print("%-3d %-9s %5.0f (no PresentMon rows in this phase)" % (idx, name, secs))
             continue
-        ft = [num(r["FrameTime"]) for r in rs if num(r["FrameTime"]) is not None]  # is not None: a real 0.0 ms frame stays (owner M12)
-        dt = [num(r["DisplayedTime"]) for r in rs if num(r["DisplayedTime"]) is not None]  # same rule: "NA" parses to None and drops; a real 0.0 stays
+        ft = [num(r["FrameTime"]) for r in rs if num(r["FrameTime"]) is not None]  # is not None: a real 0.0 ms frame stays
+        dt = [num(r["DisplayedTime"]) for r in rs if num(r["DisplayedTime"]) is not None]
         unshown = sum(1 for r in rs if num(r["DisplayedTime"]) is None) / len(rs)  # frames DWM never put on screen
-        lat = [num(r["DisplayLatency"]) for r in rs if num(r["DisplayLatency"]) is not None]  # same rule as dt
+        lat = [num(r["DisplayLatency"]) for r in rs if num(r["DisplayLatency"]) is not None]
         modes = Counter(r["PresentMode"] for r in rs)
         modes_text = ", ".join("%s:%d%%" % (m.replace("Hardware: ", "HW ").replace("Composed: ", "Comp ")[:22],
                                             round(100 * c / len(rs))) for m, c in modes.most_common(2))

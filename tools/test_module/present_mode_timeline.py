@@ -65,8 +65,7 @@ def read_phases(events_path):
             detail = r.get("detail", "") or ""
             # The phase index lives in the detail field ("phase=N ..."), not a column of its own:
             # events.csv has columns event,qpc_ms,detail. Parse it from detail, fall back to the
-            # column if a future writer adds one. (Rows before the first phase_start belong to no
-            # bucket: excluded by analyse()'s bucket loop, bi is None.)
+            # column if a future writer adds one.
             pnum = ""
             for tok in detail.split():
                 if tok.startswith("phase="):
@@ -89,7 +88,7 @@ def analyse(csv_path, events_path, process):
     # t0 anchor: CPUStartQPCTime (presentmon) if present, else index-based seconds from FrameTime.
     has_qpc = f(rows[0].get("CPUStartQPCTime")) is not None
     if has_qpc:
-        t0 = f(rows[0]["CPUStartQPCTime"])  # re-parsed from the same row has_qpc tested; trivial
+        t0 = f(rows[0]["CPUStartQPCTime"])
 
         def ts(r):
             v = f(r.get("CPUStartQPCTime"))
@@ -101,7 +100,6 @@ def analyse(csv_path, events_path, process):
             ts_map[i] = acc / 1000.0
             ft = f(r.get("FrameTime"))
             acc += 0.0 if ft is None else ft  # explicit None guard: truthiness would drop 0.0
-        # fallback timing lives in ts_map (index-based); no ts() closure on this path
 
     # Phase windows.
     phases = read_phases(events_path) if has_qpc else []
@@ -109,7 +107,7 @@ def analyse(csv_path, events_path, process):
     if phases:
         for qpc, label in phases:
             if qpc is None:
-                continue  # defensive: read_phases parses float, so this never fires today
+                continue  # defensive
             bounds.append(((qpc - t0) / 1000.0, label))
     if not bounds:
         bounds = [(0.0, "whole")]
@@ -121,12 +119,11 @@ def analyse(csv_path, events_path, process):
     buckets = [[] for _ in bounds]
     for i, r in enumerate(rows):
         t = ts(r) if has_qpc else ts_map[i]
-        if t is None:
-            continue  # unparseable CPUStartQPCTime on this row: no time, no bucket
-        bi = None  # rows before the first phase_start belong to NO phase (read_phases comment, 68-69)
-        for k, (start, _) in enumerate(bounds):
-            if t >= start:
-                bi = k  # bounds ascend, no break: keep the last match (the active phase)
+        bi = None  # rows before the first phase_start belong to NO phase
+        if t is not None:
+            for k, (start, _) in enumerate(bounds):
+                if t >= start:
+                    bi = k  # bounds ascend, no break: keep the last match (the active phase)
         if bi is None:
             continue
         buckets[bi].append(r)
