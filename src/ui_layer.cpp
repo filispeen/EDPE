@@ -887,8 +887,6 @@ bool UiLayer::shouldInterceptDraw(uint64_t vsHash, uint64_t psHash, bool isHdrTa
         vsHash == 0xDF3503CD07F9B10Cull ||
         vsHash == 0x5453D19B6D362364ull ||
         vsHash == 0x44DDCDEBAEA137D8ull ||
-        // Keep in sync: the same hash additions belong to isConfirmedShipCockpitHudPair and
-        // isCandidateHudGlassOrStencilVs (context_census.cpp); the census list is the superset.
         vsHash == 0xA2C2D5510BF1926Dull ||
         vsHash == 0x9B34C331902DC1EDull ||
         vsHash == 0x9611A454527F7FEBull ||

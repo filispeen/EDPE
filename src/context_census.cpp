@@ -14101,7 +14101,6 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                 } else {
                     rearmHudDrawProbeFast(context);
                 }
-                // Relaxed force is safe: teardown is gated by rearmHudDrawProbe()'s hud_draw_hook_mask check.
                 hud_draw_probe_active.store(true, std::memory_order_relaxed);
             }
             if (s_hud_mask_active_pass) {
@@ -14193,7 +14192,6 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                                         } else {
                                             rearmHudDrawProbeFast(context);
                                         }
-                                        // Relaxed force is safe: teardown is gated by rearmHudDrawProbe()'s mask check.
                                         hud_draw_probe_active.store(true, std::memory_order_relaxed);
                                     }
                                 }
