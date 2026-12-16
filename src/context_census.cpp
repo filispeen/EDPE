@@ -16424,9 +16424,19 @@ extern "C" __declspec(dllexport) BOOL WINAPI EdpeBeginDrawHooksForTest() {
 // scene depth buffer (normally found by recognising Elite's depth pass), so out-of-game benchmarks
 // reach the weapon-motion capture checks on each draw. Exported the same way as the hook installer
 // above: __declspec(dllexport), never in dxgi_proxy.def.
+// Contract: EDPE holds its own reference on the texture (ComPtr assign = AddRef), so the caller may
+// release it immediately after this call; nullptr clears the installation (Reset). The census reads
+// scene_depth_source lock-free via s_scene_depth_raw, so a bare raw-assign would let the texture free
+// mid-run (UAF); this owns its ref instead.
 extern "C" __declspec(dllexport) void WINAPI EdpeSetSceneDepthForTest(ID3D11Texture2D* depth) {
     std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
-    scene_depth_source = depth;
+    if (!depth) {
+        scene_depth_source.Reset();
+        s_scene_depth_raw.store(nullptr, std::memory_order_release);
+        return;
+    }
+    scene_depth_source = depth;  // ComPtr assign AddRefs
+    s_scene_depth_raw.store(scene_depth_source.Get(), std::memory_order_release);
 }
 #endif // EDPE_TEST_EXPORTS
 
