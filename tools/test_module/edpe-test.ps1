@@ -354,7 +354,7 @@ function Invoke-Build([string]$repo, [string]$sha) {
         return
     }
 
-    Assert-Tool python 'Install Python 3 (used only by apply_hook.py).'
+    Assert-Tool python 'Install Python 3 (used by apply_hook.py (legacy) and the capture timeline in Collect).'
     $wt = Join-Path $work 'worktree'
     New-Item -ItemType Directory -Force $work | Out-Null
 

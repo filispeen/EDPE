@@ -31,7 +31,7 @@ The module talks to the hook through a versioned C ABI (`tools/test_module/edpe_
 ## Requirements
 
 - Windows 10 or 11 x64 and the EDPE build requirements from `BUILD.md` (Visual Studio 2022 C++ tools, CMake, Git). Run from an x64 Developer PowerShell.
-- Python 3, used only by `apply_hook.py`.
+- Python 3, used by `apply_hook.py` (legacy) and the capture timeline in `Collect`.
 - The `external/` folder (SDKs and imgui) in your EDPE checkout, as for any EDPE build.
 - Elite Dangerous installed. The scripted FG capture also needs AMD's PresentMon (`PresentMon-x64.exe`, installed with Adrenalin).
 
