@@ -759,9 +759,10 @@ void drawMenu() {
     if (!fsr31Avail) ImGui::TextDisabled("    %s", amdReason.c_str());
     ImGui::Text("FSR 4.1.2 available: %s", fsr4Avail ? "yes" : "no");
     if (!fsr4Avail) ImGui::TextDisabled("    %s", fsr4Reason.c_str());
-    // DRED toggle: writes [Test] Dred in edpe.ini through the host (it owns the file). The flag
-    // is read once per process and cached; the checkbox write refreshes the cache, so the switch
-    // applies immediately. DRED settings apply to devices created after arming, and the bridge
+    // DRED toggle: writes [Test] Dred in edpe.ini through the host (it owns the file). The host
+    // refreshes its cache from edpe.ini on every dredEnabled() call (debug_hook.cpp), and the
+    // checkbox write also stores directly, so the switch applies immediately. DRED settings apply
+    // to devices created after arming, and the bridge
     // device usually already exists at this point - so the state line below says whether arming
     // has actually happened and how many devices are tracked (live, via dredArmed/dredTrackedCount).
     if (g_host->dredEnabled && g_host->setDredEnabled) {

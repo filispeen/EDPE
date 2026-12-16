@@ -110,7 +110,7 @@ struct EdpeDebugHost {
 
     // DRED toggle ([Test] Dred in edpe.ini, default 0). The host owns edpe.ini (it lives
     // beside dxgi.dll), so the module's checkbox goes through these instead of writing files.
-    int (*dredEnabled)(void);                        // current state, 0/1 (cached flag, read once per process)
+    int (*dredEnabled)(void);                        // current state, 0/1 (refreshes edpe.ini on every call)
     void (*setDredEnabled)(int enabled);            // writes [Test] Dred=0/1 to edpe.ini
 
     // ABI v2.1 (appended at the end: every existing member keeps its offset; minor bump,
