@@ -264,10 +264,12 @@ void tryLoad() {
 
     // Byte-size thresholds for the module table, pinned with the ABI (edpe_debug_api.h):
     // MODULE_SIZE_MIN_VERSION covers {version,size} so .version is safe to read;
-    // MODULE_TABLE_SIZE_MIN covers every member the host calls (frame/shutdown/tick/wantsFrame).
-    // sizeof is compile-time: a drift between the two sides fails here, at build time.
+    // MODULE_TABLE_SIZE_MIN covers the required members (frame/tick): the threshold is
+    // offsetof(wantsFrame), so every slot below it is covered. wantsFrame (v2.3) is optional
+    // by contract — null-check at the call site (EdpeDebugWantsFrame) is its compat gate.
+    // offsetof/sizeof are compile-time: a drift between the two sides fails here, at build time.
     constexpr uint32_t MODULE_SIZE_MIN_VERSION = static_cast<uint32_t>(offsetof(EdpeDebugModule, frame));
-    constexpr uint32_t MODULE_TABLE_SIZE_MIN = static_cast<uint32_t>(sizeof(EdpeDebugModule));
+    constexpr uint32_t MODULE_TABLE_SIZE_MIN = static_cast<uint32_t>(offsetof(EdpeDebugModule, wantsFrame));
 
     EdpeDebugHost host{};
     host.version = EDPE_DEBUG_API_VERSION;
@@ -302,8 +304,8 @@ void tryLoad() {
     // ABI v2.1 members: live arming state from debug_dred.cpp. The host and module are built
     // from this tree together (EDPE_BUILD_TEST_MODULE), so the host always provides them. The
     // module gates on the HOST table's size (EdpeDebugInit); MODULE_TABLE_SIZE_MIN below sizes
-    // the MODULE table: EdpeDebugModule grew wantsFrame in v2.3; the size-gate and null-checks
-    // below cover it.
+    // the MODULE table: EdpeDebugModule grew wantsFrame in v2.3; wantsFrame is optional by
+    // contract — the null-check at EdpeDebugWantsFrame() below is its compat gate.
     host.dredArmed = []() -> int { return EdpeDredArmed() ? 1 : 0; };
     host.dredTrackedCount = []() -> int { return static_cast<int>(EdpeDredTrackedCount()); };
     // ABI v2.3: wantsFrame flows module→host, so it lives on g.module
@@ -348,7 +350,7 @@ void tryLoad() {
     }
     if (g.module.size < MODULE_TABLE_SIZE_MIN) {
         wchar_t msg[160];
-        swprintf_s(msg, L"EDPE debug: module table undersized for ABI v2 (size %u) — refusing", g.module.size);
+        swprintf_s(msg, L"EDPE debug: module table undersized — needs frame/tick (size %u) — refusing", g.module.size);
         EdpeLog(msg);
         FreeLibrary(g.dll);
         g.dll = nullptr;

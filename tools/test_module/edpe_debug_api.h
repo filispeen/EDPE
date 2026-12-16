@@ -148,7 +148,8 @@ struct EdpeDebugModule {
     // host zero-fills this table before init() and null-checks at every call site — the
     // null-check is the single compat contract, no size-gate constants. Hot-path rule:
     // wantsFrame() MUST be a pure flag read — no I/O, no locks, no allocation; a blocking
-    // implementation defeats UiOnPresent's early return every frame.
+    // implementation defeats UiOnPresent's early return every frame. Optional: an older module
+    // leaves it NULL (the host's size gate covers required members only), the host null-checks.
     int (*wantsFrame)(void);                        // 1 while a self-test runs or a capture banner is active
 };
 
