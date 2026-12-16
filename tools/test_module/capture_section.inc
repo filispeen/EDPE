@@ -305,8 +305,18 @@ void startCapture(int provider) {
     CreateDirectoryW(g_cap.dir.c_str(), nullptr);
 
     g_cap.events.open(g_cap.dir + L"events.csv");
-    g_cap.events << "qpc_ms,local_time,event,fg_configured,fg_active,paused_for_menu,menu_open,provider,rendered_fps,presented_fps,detail\n";
     g_cap.summary.open(g_cap.dir + L"summary.txt");
+    // r10: refuse the start when a stream failed to open: a capture with no files is a silent
+    // no-op the player only notices as missing data. Nothing changed in host state yet, so a
+    // plain close-and-return is the whole teardown here.
+    if (!g_cap.events.is_open() || !g_cap.summary.is_open()) {
+        g_host->log(L"EDPE debug: capture not started, could not open events.csv or summary.txt");
+        g_cap.events.close();
+        g_cap.summary.close();
+        g_cap.statusText = "capture not started: could not open the capture files";  // visible in the menu
+        return;
+    }
+    g_cap.events << "qpc_ms,local_time,event,fg_configured,fg_active,paused_for_menu,menu_open,provider,rendered_fps,presented_fps,detail\n";
     g_cap.summary << "EDPE capture " << timestamp() << "  build " << g_cfg.build << "  provider "
                   << (provider == EDPE_DEBUG_PROVIDER_FSR4 ? "FSR 4.1.2" : "FSR 3.1.2") << "\n";
 
@@ -315,7 +325,16 @@ void startCapture(int provider) {
     // can be off or swallowed by exclusive fullscreen (owner decision 2026-12-11: drop sounds).
     // capApplyPhase() sets the banner for phase 0 below; no placeholder text here.
 
-    g_host->selectProvider(provider);
+    if (g_host->selectProvider(provider) != 1) {
+        // r10: a refused provider selection means the whole schedule would run under the wrong
+        // backend (FSR 3.1 capture on a host without the AMD backend). Bail before any launch.
+        g_host->log(L"EDPE debug: capture not started, provider selection refused");
+        g_cap.summary << "result: NOT STARTED (provider selection refused)\n";
+        g_cap.events.close();
+        g_cap.summary.close();
+        g_cap.statusText = "capture not started: provider selection refused";  // visible in the menu
+        return;
+    }
     if (g_host->setFrameGenBackend(0) != 1) {  // Fix C: log only; a capture that never started cannot fault
         g_host->log(L"EDPE debug: setFrameGenBackend(0) refused at capture start");
         g_cap.summary << "warning: setFrameGenBackend(0) refused at capture start (FG-on phases still gated)\n";
