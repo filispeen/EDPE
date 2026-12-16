@@ -202,11 +202,11 @@ int expectedBackend(int id) {
     }
 }
 
-int hostBackendOf(int id) { return expectedBackend(id); }
-
 void selectOption(int id) {
+    // Ids below 0x100 ARE UpscalerBackend enum values (edpe_debug_api.h): pass them straight
+    // through. The AMD split (FSR31/FSR4, 0x100 range) is the host's selectProvider's job.
     if (id == EDPE_DEBUG_PROVIDER_FSR31 || id == EDPE_DEBUG_PROVIDER_FSR4) g_host->selectProvider(id);
-    else g_host->selectBackend(hostBackendOf(id));
+    else g_host->selectBackend(id);
 }
 
 std::string providerLabel() {
