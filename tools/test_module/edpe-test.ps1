@@ -578,13 +578,21 @@ function Invoke-Collect([string]$game) {
     $known = if (Test-Path $indexPath) { @(Get-Content $indexPath) } else { @() }
 
     $new = @(Get-ChildItem $game -Filter 'edpe-selftest-*' -File) + @(Get-ChildItem $game -Filter 'edpe-capture-*' -Directory)
-    $new = @($new | Where-Object { $known -notcontains $_.Name })
+
+    # Build id first: it dedupes the index AND names the destination folder, one value.
+    $buildId = 'unknown'
+    $dbgIni = Join-Path $game 'edpe_debug.ini'
+    if (Test-Path $dbgIni) { $m = Select-String -Path $dbgIni -Pattern '^Build=(.+)$' | Select-Object -First 1; if ($m) { $buildId = $m.Matches[0].Groups[1].Value.Trim() } }
+    # Pair key '<name> <buildId>' (plan #6): the same capture name under a NEW build is new
+    # data and must collect again; legacy bare-name lines = empty buildId, so they never
+    # suppress a new build's folder. Names come from the game dir and cannot collide with
+    # pair lines (edpe-selftest-*/edpe-capture-* filters), so plain name compare stays valid.
+    $new = @($new | Where-Object { ($known -notcontains $_.Name) -and ($known -notcontains "$($_.Name) $buildId") })
     if ($new.Count -eq 0) { 'No new self-test reports or capture folders in the game folder.'; return }
 
-    # Pair key: a capture and its presentmon.csv are one unit, named by the capture folder
-    # (the same key environment.txt health lines use). A capture whose presentmon.csv is not
-    # written yet stays unrecorded: the next Collect sees it again once PresentMon closes the
-    # csv. Recording the bare folder name would hide it forever after a half-written capture.
+    # Completeness: a capture folder without presentmon.csv is half-written (PresentMon still
+    # open, or interrupted). Skip it this run, do not record it: the next Collect sees it again
+    # once the csv exists. Self-test json files are complete when present.
     $complete = @($new | Where-Object {
         -not $_.PSIsContainer -or (Test-Path (Join-Path $_.FullName 'presentmon.csv'))
     })
@@ -593,9 +601,6 @@ function Invoke-Collect([string]$game) {
         return
     }
 
-    $buildId = 'unknown'
-    $dbgIni = Join-Path $game 'edpe_debug.ini'
-    if (Test-Path $dbgIni) { $m = Select-String -Path $dbgIni -Pattern '^Build=(.+)$' | Select-Object -First 1; if ($m) { $buildId = $m.Matches[0].Groups[1].Value.Trim() } }
     $label = ($buildId -replace '[^\w.@-]', '_')
     $dest = Join-Path $out "$(Get-Date -Format 'yyyyMMdd-HHmmss')-$label"
     New-Item -ItemType Directory -Force $dest | Out-Null
@@ -603,7 +608,7 @@ function Invoke-Collect([string]$game) {
     foreach ($f in 'edpe.log', 'edpe.ini', 'edpe_debug.ini') {
         if (Test-Path (Join-Path $game $f)) { Copy-Item (Join-Path $game $f) $dest -Force }
     }
-    Add-Content $indexPath ($complete | ForEach-Object { $_.Name })
+    Add-Content $indexPath ($complete | ForEach-Object { "$($_.Name) $buildId" })
     "Collected $($complete.Count) item(s) into $dest"
     Write-Environment $dest $game
 
