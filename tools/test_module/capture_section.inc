@@ -110,18 +110,22 @@ void capEvent(const char* name, const std::string& detail) {
     g_cap.events.flush();
 }
 
-std::vector<CapPhase> parseSequence(const std::string& text) {
+std::vector<CapPhase> parseSequence(const std::string& text, int* droppedOut) {
     std::vector<CapPhase> out;
+    if (droppedOut) *droppedOut = 0;
     size_t pos = 0;
+    int dropped = 0;  // r10: malformed items are counted, never silently dropped
     while (pos < text.size()) {
         size_t comma = text.find(',', pos);
         std::string item = text.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
         pos = comma == std::string::npos ? text.size() : comma + 1;
+        if (item.empty()) continue;  // a trailing comma is formatting, not a typo
         const size_t colon = item.find(':');
-        if (colon == std::string::npos) continue;
+        if (colon == std::string::npos) { ++dropped; continue; }
         std::string state = item.substr(0, colon);
+        if (state != "on" && state != "off") { ++dropped; continue; }  // r10: unknown state would run as "off" and hide the typo
         const double secs = std::atof(item.c_str() + colon + 1);
-        if (secs <= 0) continue;
+        if (secs <= 0) { ++dropped; continue; }
         CapPhase p;
         p.fg = (state == "on");
         p.seconds = secs;
@@ -133,6 +137,7 @@ std::vector<CapPhase> parseSequence(const std::string& text) {
         }
         out.push_back(p);
     }
+    if (droppedOut) *droppedOut = dropped;
     return out;
 }
 
@@ -279,10 +284,21 @@ void startCapture(int provider) {
         g_cap.statusText = "FSR 4 unavailable";
         return;
     }
-    g_cap.phases = parseSequence(capIniString(L"CaptureSequence", L"off:15:m1,off:20:m0,off:20:m1,on:15:m0,off:20:m0,off:20:m1"));
+    int dropped = 0;
+    g_cap.phases = parseSequence(capIniString(L"CaptureSequence", L"off:15:m1,off:20:m0,off:20:m1,on:15:m0,off:20:m0,off:20:m1"), &dropped);
     if (g_cap.phases.empty()) {
         g_host->log(L"EDPE debug: capture not started, CaptureSequence is empty or invalid");
+        g_cap.statusText = "capture not started: CaptureSequence is empty or invalid";  // visible in the menu
         return;
+    }
+    if (dropped > 0) {
+        // r10: a typo'd item silently shortened the schedule; run it, but say what was dropped.
+        wchar_t w[96];
+        swprintf_s(w, L"CaptureSequence: %d malformed item(s) dropped", dropped);
+        g_host->log(w);
+        char a[96];
+        std::snprintf(a, sizeof(a), "CaptureSequence: %d malformed item(s) dropped", dropped);
+        g_cap.statusText = a;  // visible in the menu next to the running capture
     }
     CapPhase settle;
     settle.fg = false;
