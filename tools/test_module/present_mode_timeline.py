@@ -22,6 +22,7 @@ import os
 import sys
 
 FLIP = "flip"
+COPY = "copy"
 
 
 def classify(mode):
@@ -30,7 +31,7 @@ def classify(mode):
     # Flip" (PresentMon 2.x) and "Hardware Composed: Independent Flip" are both direct scanout.
     if "independent flip" in m or ("flip" in m and "composed: flip" not in m):
         return FLIP
-    return "copy"
+    return COPY
 
 
 def f(x):
@@ -157,8 +158,13 @@ def analyse(csv_path, events_path, process):
             print(f"    t={t if t is not None else -1.0:7.2f}s  {arrow}   [{r.get('PresentMode','?')}]")  # None = unparseable stamp, -1.0 marks it
             trans += 1
         prev = cls
-    if prev == "copy":
-        print(f"    end state: COPY (stuck) — never flipped back")
+    if prev == COPY:
+        # "(stuck)" only when a flip->copy transition was actually seen; a capture that was
+        # copy the whole time is a plain copy end state, not stuck.
+        if trans > 0:
+            print("    end state: COPY (stuck) — never flipped back")
+        else:
+            print("    end state: COPY")
     elif prev == FLIP:
         print(f"    end state: FLIP (healthy)")
     if trans == 0:
