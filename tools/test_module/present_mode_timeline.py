@@ -65,8 +65,8 @@ def read_phases(events_path):
             detail = r.get("detail", "") or ""
             # The phase index lives in the detail field ("phase=N ..."), not a column of its own:
             # events.csv has columns event,qpc_ms,detail. Parse it from detail, fall back to the
-            # column if a future writer adds one. Rows before the first phase_start carry no phase
-            # and are excluded above, so they never land in a bucket here.
+            # column if a future writer adds one. (Rows before the first phase_start belong to no
+            # bucket: excluded by analyse()'s bucket loop, bi is None.)
             pnum = ""
             for tok in detail.split():
                 if tok.startswith("phase="):
@@ -89,7 +89,7 @@ def analyse(csv_path, events_path, process):
     # t0 anchor: CPUStartQPCTime (presentmon) if present, else index-based seconds from FrameTime.
     has_qpc = f(rows[0].get("CPUStartQPCTime")) is not None
     if has_qpc:
-        t0 = f(rows[0]["CPUStartQPCTime"])
+        t0 = f(rows[0]["CPUStartQPCTime"])  # re-parsed from the same row has_qpc tested; trivial
 
         def ts(r):
             v = f(r.get("CPUStartQPCTime"))
