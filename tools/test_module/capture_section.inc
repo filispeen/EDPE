@@ -537,6 +537,10 @@ void tickCapture() {
         // Fix A step 6 / Fix B: fault teardown is capFinish()-equivalent — restores state, stops PresentMon,
         // closes csv/summary; a bare return would leave g_cap.active true with no files written.
         const char* reason = g_cap.failReason ? g_cap.failReason : "fg not confirmed";
+        // A phase that finished measuring before the fault (fault lands after its confirm, before its
+        // rollover) keeps its summary row; a pending phase never measured, so writing one would report
+        // an empty window as data.
+        if (!g_cap.pendingConfirm && !g_cap.pendingOff) capWriteSummaryLine(cur);
         capEvent("capture_fault", reason);
         g_cap.summary << "result: FAILED (" << reason << ")\n";
         capFinish();  // never reentrant from capApplyPhase; runs here from tickCapture's failed-check
