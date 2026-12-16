@@ -497,7 +497,7 @@ void tickCapture() {
     int cfg = 0, act = 0, pau = 0;
     float rfps = 0, pfps = 0;
     g_host->getFrameGenState(&cfg, &act, &pau, &rfps, &pfps);
-    (void)cfg;  // cfg unread here; act, pau, rfps and pfps feed the pending gates and the Fix D pause window below (act at engaged=)
+    // cfg feeds the off-confirm host-state check below (r10), act/pau/rfps/pfps the pending gates and the Fix D pause window.
 
     if (g_cap.pendingConfirm) {
         // Fix A/B/P-A: the FG-on phase does not measure until FG engagement is proven.
@@ -529,7 +529,12 @@ void tickCapture() {
     } else if (g_cap.pendingOff) {
         // Fix P-B: an off phase does not measure until presentation cadence proves FG disengaged.
         // pfps <= 1.2 * rfps catches any real FG ratio (>=1.5x at 2x); partial ratios are post-hoc via P-C.
-        const bool offOk = rfps == 0 || pfps <= 1.2 * rfps;
+        // r10: also require the host's own state (configuredBackend == Off) and ~1 s of settled
+        // cadence. rfps is a rolling average, so on the window frame right after the off-switch it
+        // can still be low enough for pfps <= 1.2*rfps to pass while FG presents into the measure
+        // window; a host-state check plus a settle span closes that.
+        const bool offOk = (cfg == 0) && rfps > 0 && pfps <= 1.2 * rfps &&
+                           now - g_cap.pendingSinceMs >= 1000.0;
         if (offOk) {
             g_cap.pendingOff = false;
             g_cap.phaseStartMs = nowMs();
