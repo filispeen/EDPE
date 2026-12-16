@@ -264,12 +264,13 @@ void tryLoad() {
 
     // Byte-size thresholds for the module table, pinned with the ABI (edpe_debug_api.h):
     // MODULE_SIZE_MIN_VERSION covers {version,size} so .version is safe to read;
-    // MODULE_TABLE_SIZE_MIN requires tick: a module table may end at frame, shutdown or
-    // tick. wantsFrame (v2.3) sits above the gate: zero-filled before init(), read only
-    // through the null-check at EdpeDebugWantsFrame — that is its compat gate.
-    // size is module-declared input: a non-null wantsFrame is called at EdpeDebugWantsFrame.
+    // MODULE_TABLE_SIZE_MIN requires tick: tables must reach tick. wantsFrame (v2.3) sits
+    // above the gate: zero-filled before init(), read only through the null-check at
+    // EdpeDebugWantsFrame — that is its compat gate.
+    // size stays 0 until the module writes it: a silent module fails the undersize gate.
     // Dev-only path — a module that loads already runs code via init/frame/tick.
-    // offsetof/sizeof are compile-time: a drift between the two sides fails here, at build time.
+    // offsetof/sizeof are compile-time: in-tree builds (EDPE_BUILD_TEST_MODULE) fail here on
+    // ABI drift; a stale prebuilt edpe_debug.dll is caught only by the version/size gates.
     constexpr uint32_t MODULE_SIZE_MIN_VERSION = static_cast<uint32_t>(offsetof(EdpeDebugModule, frame));
     constexpr uint32_t MODULE_TABLE_SIZE_MIN = static_cast<uint32_t>(offsetof(EdpeDebugModule, tick));
 
@@ -312,26 +313,30 @@ void tryLoad() {
     host.dredTrackedCount = []() -> int { return static_cast<int>(EdpeDredTrackedCount()); };
     // ABI v2.3: wantsFrame flows module→host, so it lives on g.module
     // (EdpeDebugModule::wantsFrame) and EdpeDebugWantsFrame() calls it across the DLL boundary.
-    // No cached flag: an inline global here would be one instance per binary.
+    // No cached flag: a host-side cached copy goes stale — the state lives module-side.
 
-    // Contract (api.h): the host zero-fills this table before init(), so a pre-v2.3 module
-    // leaves wantsFrame NULL; the size gate requires tick, and the null-check is the whole
-    // compat story for wantsFrame.
+    // Contract (api.h): the host zero-fills this table before init(), so a module that
+    // predates wantsFrame leaves it NULL; the size gate requires tick, and the null-check is
+    // the whole compat story for wantsFrame.
     // shutdown: set by the module but never called by the host — the game exits via
     // TerminateProcess (test_module.cpp finishRun) or stays up; there is no host-side unload
     // point. The ABI keeps the slot for a future detach path.
     ZeroMemory(&g.module, sizeof(g.module));
-    g.module.size = sizeof(g.module);
 
     // Call init, then validate the returned table. The module writes version/size only after its
-    // own guards pass; a declined init answers 0 over the zero-fill, so refusals may log
-    // "module 0" — the host's own numbers name the mismatch. The guards stay: an
-    // ABI-incompatible or half-filled table is still refused.
+    // own guards pass; a declined init leaves size 0, so the undersize gate and the refusal log
+    // name the failure. The guards stay: an ABI-incompatible or half-filled table is still refused.
     const int initOk = init(&host, &g.module);
+    if (!initOk) {
+        EdpeLog(L"EDPE debug: module refused to initialize");
+        FreeLibrary(g.dll);
+        g.dll = nullptr;
+        return;
+    }
 
-    // Size before version: an undersized table makes the version read itself unsafe. The host
-    // fully allocates g.module before init(), so .size is always readable; later members are
-    // not. Two separate refusals so the log names the exact failure.
+    // Size before version: an undersized table makes the version read itself unsafe. A silent
+    // module answers size 0 and is refused here; later members are not readable before init.
+    // Two separate refusals so the log names the exact failure.
     // Every refusal below unloads the module: a refused handshake must not leave the DLL mapped
     // with its static state (threads, ImGui context) living on for the whole game session.
     if (g.module.size < MODULE_SIZE_MIN_VERSION) {
@@ -355,12 +360,6 @@ void tryLoad() {
         wchar_t msg[160];
         swprintf_s(msg, L"EDPE debug: module table undersized — needs tick (size %u) — refusing", g.module.size);
         EdpeLog(msg);
-        FreeLibrary(g.dll);
-        g.dll = nullptr;
-        return;
-    }
-    if (!initOk) {
-        EdpeLog(L"EDPE debug: module refused to initialize");
         FreeLibrary(g.dll);
         g.dll = nullptr;
         return;
@@ -460,7 +459,8 @@ void EdpeDebugFrame(bool devMode, bool menuVisible) {
 
 bool EdpeDebugWantsFrame(bool devMode) {
     if (!devMode || !g.ok) return false;
-    // Hot path: one call across the DLL, no I/O. CONTRACT: wantsFrame() must be a pure flag
-    // read — blocking defeats UiOnPresent's early return. NULL = pre-v2.3 module: inert, false.
+    // Hot path: one call across the DLL, no I/O. CONTRACT: wantsFrame() is a flag read plus
+    // non-blocking banner-expiry clear, QPC clock only; blocking defeats UiOnPresent's early
+    // return. NULL = module without wantsFrame: inert, false.
     return g.module.wantsFrame ? g.module.wantsFrame() != 0 : false;
 }

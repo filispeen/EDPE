@@ -6,7 +6,8 @@
 #include <cstddef>
 #include <windows.h>
 
-// Call once per presented frame from the UI frame, between ImGui::NewFrame and ImGui::Render.
+// Called from the UI frame while menu/overlay/wants_frame is active (caller ui.cpp:3821,
+// inside the early-return block at :1713), between ImGui::NewFrame and ImGui::Render.
 void EdpeDebugFrame(bool devMode, bool menuVisible);
 
 // Call once per presented frame before the UI early-return, so the module keeps running with

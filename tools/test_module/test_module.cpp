@@ -959,7 +959,10 @@ extern "C" __declspec(dllexport) int EdpeDebugInit(const EdpeDebugHost* host, Ed
     // MODULE-table optional member (flows module→host; no module-side call site). Major must
     // match exactly; a newer minor is accepted (appended members only — the module reads what its
     // size threshold covers). v1 hosts (version < 2.0 packed) are refused, not adapted.
-    if (host->size < static_cast<uint32_t>(offsetof(EdpeDebugHost, dredArmed))) return 0;
+    constexpr uint32_t HOST_TABLE_SIZE_MIN = static_cast<uint32_t>(offsetof(EdpeDebugHost, dredArmed));
+    static_assert(HOST_TABLE_SIZE_MIN == static_cast<uint32_t>(offsetof(EdpeDebugHost, dredArmed)),
+                  "gate pinned to first optional host member");
+    if (host->size < HOST_TABLE_SIZE_MIN) return 0;
     if ((host->version >> 16) != EDPE_DEBUG_API_MAJOR) return 0;
     // The host table lives on the host's stack during init: keep a copy, byte count clamped to
     // what the host declared (a newer host may append members; uncovered pointers stay NULL and

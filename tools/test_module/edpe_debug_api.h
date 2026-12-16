@@ -123,11 +123,6 @@ struct EdpeDebugHost {
     // then falls back to dredEnabled() only.
     int (*dredArmed)(void);                         // 1 once DRED settings were forced on this session
     int (*dredTrackedCount)(void);                  // bridge devices currently tracked for removal reporting
-
-    // ABI v2.3: the unreleased v2.2 host.wantsFrame member was removed here (never tagged,
-    // never shipped; historical note — there is no missing member in the layout below).
-    // wantsFrame flows module→host, so it lives on EdpeDebugModule below.
-    // If a v2.2 artifact ever ships, pin this removal behind a minor check instead.
 };
 
 struct EdpeDebugModule {
@@ -151,7 +146,7 @@ struct EdpeDebugModule {
     // implementation defeats UiOnPresent's early return every frame. Optional: an older module
     // leaves it NULL (the host's size gate requires tick, below this slot), the host
     // null-checks.
-    int (*wantsFrame)(void);                        // 1 while a self-test runs or a capture banner is active
+    int (*wantsFrame)(void);                        // 1 while a self-test runs, a capture is active, or a banner is non-empty
 };
 
 // Exported by edpe_debug.dll. Returns nonzero on success.
