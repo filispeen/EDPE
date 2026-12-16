@@ -216,30 +216,21 @@ std::filesystem::path hostDirectory() {
     return std::filesystem::path(path).parent_path();
 }
 
-// edpe.ini beside dxgi.dll (the game folder): the single source of truth for the ini path on
-// this side. EdpeDebugDredRefresh (debug_dred.cpp) reads the same path: it resolves its own
-// module directory with the identical GetModuleHandleExW recipe, and debug_dred.cpp is linked
-// into EDPE_DXGI together with this file (CMakeLists.txt), so both resolve to dxgi.dll's
-// directory. Config::getIniPath() (config.h) deliberately uses the GAME .exe directory for its
-// own Graphics/Options edits — a different file by design; do not route the [Test] Dred key
-// through it (owner #58 round 9 point 2).
+// edpe.ini beside dxgi.dll (the game folder): the single source of truth for the ini path here.
+// Config::getIniPath() deliberately uses the game .exe directory — a different file by design;
+// never route [Test] Dred through it.
 std::filesystem::path g_edpeIniPath;
 
-// [Test] Dred lives in debug_dred.cpp: EdpeDebugDredRefresh there re-reads the ini on every
-// call and caches it in g_edpeDredEnabled, triggered by the gated DRED wrappers on first device
-// creation and by EdpeDebugTick — so a bridge initialized before any EdpeDebugTick, and a
-// session without edpe_debug.dll, still arm DRED from the ini. hostSetDredEnabled (the developer
-// window's checkbox) writes the key and updates the cache directly, so a toggle applies
-// immediately.
+// [Test] Dred lives in debug_dred.cpp: EdpeDebugDredRefresh re-reads the ini on every call and
+// caches it in g_edpeDredEnabled, triggered by the gated wrappers and EdpeDebugTick.
+// hostSetDredEnabled writes the key and updates the cache directly, so a toggle applies immediately.
 
 int hostDredEnabled() { if (g_edpeDredFns.refresh) g_edpeDredFns.refresh(); return EdpeDebugDredEnabled() ? 1 : 0; }
 
 void hostSetDredEnabled(int enabled) {
     if (g_edpeIniPath.empty()) g_edpeIniPath = hostDirectory() / L"edpe.ini";
     WritePrivateProfileStringW(L"Test", L"Dred", enabled ? L"1" : L"0", g_edpeIniPath.c_str());
-    // Store AFTER the write: EdpeDebugDredRefresh re-reads the file on every gated call
-    // (debug_dred.cpp), so a refresh that starts before this write must not overwrite the
-    // checkbox's new value with the old file contents (owner review round 8 follow-up).
+    // Store after the write: a refresh racing this write must not overwrite the checkbox's new value.
     g_edpeDredEnabled.store(enabled != 0, std::memory_order_relaxed);
 }
 
@@ -305,32 +296,24 @@ void tryLoad() {
     host.setDredEnabled = hostSetDredEnabled;
     // ABI v2.1 members: live arming state from debug_dred.cpp. The host and module are built
     // from this tree together (EDPE_BUILD_TEST_MODULE), so the host always provides them. The
-    // HOST table (EdpeDebugHost) grew with these members; the host's own size is what the
-    // module gates on (EdpeDebugInit), not MODULE_TABLE_SIZE_MIN below, which sizes the
-    // MODULE table (EdpeDebugModule): unchanged in v2.1 (owner #58 round 7 point 13); it grew
-    // the wantsFrame fn ptr in v2.3 (owner round 8 point 1), which is what the size-gate and
-    // null-checks below cover.
+    // module gates on the HOST table's size (EdpeDebugInit); MODULE_TABLE_SIZE_MIN below sizes
+    // the MODULE table: EdpeDebugModule grew wantsFrame in v2.3; the size-gate and null-checks
+    // below cover it.
     host.dredArmed = []() -> int { return EdpeDredArmed() ? 1 : 0; };
     host.dredTrackedCount = []() -> int { return static_cast<int>(EdpeDredTrackedCount()); };
-    // ABI v2.3: the v2.2 host.wantsFrame lambda is gone with the host-table member it served
-    // (removed while unreleased, same PR). wantsFrame flows module→host, so it lives on
-    // g.module (EdpeDebugModule::wantsFrame) and EdpeDebugWantsFrame() calls it across the
-    // DLL boundary. No cached flag: an inline global here would be one instance per binary.
+    // ABI v2.3: wantsFrame flows module→host, so it lives on g.module
+    // (EdpeDebugModule::wantsFrame) and EdpeDebugWantsFrame() calls it across the DLL boundary.
+    // No cached flag: an inline global here would be one instance per binary.
 
-    // Explicit zero-fill: the api.h contract says "the host zero-fills this table before
-    // init()" so a pre-v2.3 module leaves wantsFrame NULL and the null-check is the single
-    // compat contract. Until now that relied on g being a static (zero-initialized by the
-    // loader) — an implementation detail of this one binary, not a stated guarantee. Spell it
-    // out (owner round 9 review): if g ever moves off static storage, the contract holds.
+    // Contract (api.h): the host zero-fills this table before init(), so a pre-v2.3 module
+    // leaves wantsFrame NULL and the null-check is the whole compat story.
     ZeroMemory(&g.module, sizeof(g.module));
     g.module.size = sizeof(g.module);
 
-    // Call init, then validate the returned table. The module writes version/size only after
-    // its own guards pass (owner #58 round 8 minor M13): a module that declines an undersized
-    // or wrong-major host table answers 0 and leaves the zero-filled {version,size} alone, so
-    // the refusal logs below show "module 0" - accepted (user decision 2026-12-15), the host's
-    // own numbers name the mismatch. The guards stay: an ABI-incompatible or half-filled table
-    // is still refused.
+    // Call init, then validate the returned table. The module writes version/size only after its
+    // own guards pass; a declined init answers 0 over the zero-fill, so refusals may log
+    // "module 0" — the host's own numbers name the mismatch. The guards stay: an
+    // ABI-incompatible or half-filled table is still refused.
     const int initOk = init(&host, &g.module);
 
     // Size before version: an undersized table makes the version read itself unsafe. The host
@@ -370,10 +353,8 @@ void tryLoad() {
         return;
     }
     // Re-check the returned table after init: a module that shrinks its own size or drops an
-    // entry point is unusable, and the log must say which. wantsFrame (ABI v2.3) is NOT in
-    // this check: it is optional by contract (api.h), the handshake zero-fills g.module
-    // explicitly above before init(), and EdpeDebugWantsFrame null-checks it, so a pre-v2.3
-    // module stays inert.
+    // entry point is unusable, and the log must say which. wantsFrame is optional by contract:
+    // zero-filled and null-checked, so a pre-v2.3 module stays inert.
     if (g.module.size < MODULE_TABLE_SIZE_MIN || !g.module.frame || !g.module.tick) {
         wchar_t msg[160];
         swprintf_s(msg, L"EDPE debug: module table invalid after init (size %u frame=%p tick=%p)",
@@ -434,27 +415,17 @@ void logTimeline(bool menuVisible) {
 } // namespace
 
 void EdpeDebugTick(bool devMode, bool menuVisible) {
-    // Refresh FIRST, before every gate: ini-armed DRED must arm and keep polling breadcrumbs and
-    // page faults even with DEV=0 or without edpe_debug.dll (owner #58 round 8/9 point 3).
-    // One GetPrivateProfileIntW per call — an uncached file read every Present in test-module
-    // builds (DEV=0 included; EdpeDebugTick is called unconditionally from UiOnPresent) until
-    // DRED arms; accepted cost: DEV builds only, one small ini. The same file
-    // hostSetDredEnabled writes (debug_dred.cpp resolves its own module directory with the
-    // identical recipe; both files link into EDPE_DXGI). EdpeDredPoll adds a once-a-second
-    // re-read while armed; this call's own read stays per-frame.
+    // Refresh before every gate: ini-armed DRED works with DEV=0 or without edpe_debug.dll.
+    // Cost: one small ini read per Present in test-module builds until DRED arms.
     if (g_edpeDredFns.refresh) g_edpeDredFns.refresh();
-    // Poll after the refresh: EdpeDredPoll is self-gated on EdpeDebugDredEnabled() — one
-    // relaxed atomic load per frame when [Test] Dred is off, zero DRED calls; it touches no
-    // EdpeDebugModule state (its own state lives in debug_dred.cpp), so running before
-    // tryLoad() is safe (the same independence EdpeDebugFrame relies on below).
+    // EdpeDredPoll is self-gated: one relaxed load per frame when off, zero DRED calls;
+    // touches no module state, safe before tryLoad().
     EdpeDredPoll();
     if (!devMode) return;
     if (!g.tried) tryLoad();
     // No per-frame module work while the module is not loaded: no consumer for tick/timeline.
     if (!g.ok) return;
     g.module.tick();
-    // ABI v2.3: the module reports wantsFrame live through EdpeDebugModule::wantsFrame;
-    // UiOnPresent reads it through EdpeDebugWantsFrame() below, which calls across the DLL.
     logTimeline(menuVisible);
 }
 
@@ -467,17 +438,7 @@ void EdpeDebugFrame(bool devMode, bool menuVisible) {
 
 bool EdpeDebugWantsFrame(bool devMode) {
     if (!devMode || !g.ok) return false;
-    // One direct call per frame through the module table, across the DLL boundary: no I/O and
-    // no handshake in the presented-frame path (owner profile: no cost when idle). The module
-    // answers with its live latch (running self-test / capture banner). UiOnPresent adds this
-    // to its early-return condition so the banner keeps drawing with the
-    // menu closed. The module-load handshake stays in EdpeDebugTick, which runs before
-    // UiOnPresent's early return. NULL pointer = pre-v2.3 module: inert, returns false.
-    // CONTRACT (owner round 9 review): wantsFrame() must be a pure flag read — no I/O, no
-    // locks, no allocation. A blocking implementation defeats UiOnPresent's early return and
-    // runs the full overlay path every frame, worse than before this hook existed. The host
-    // cannot enforce that across the boundary; keep it three relaxed loads and a nowMs()/
-    // bannerUntilMs compare, plus the expired-banner clear (test_module.cpp's implWantsFrame),
-    // and audit any change there.
+    // Hot path: one call across the DLL, no I/O. CONTRACT: wantsFrame() must be a pure flag
+    // read — blocking defeats UiOnPresent's early return. NULL = pre-v2.3 module: inert, false.
     return g.module.wantsFrame ? g.module.wantsFrame() != 0 : false;
 }
