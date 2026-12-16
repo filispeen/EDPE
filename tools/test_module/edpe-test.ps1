@@ -436,6 +436,9 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
     if (-not (Test-Path (Join-Path $archive 'dxgi.dll'))) {
         if ($NoBuild) { throw "No build archive for $sha in $archive and -NoBuild was given." }
         Invoke-Build $repo $sha
+        # A minutes-long build is time for the game to come back up; copying into a live game
+        # folder fails halfway through, with files half replaced. Re-check before we touch it.
+        Assert-GameClosed
     }
 
     $backupRoot = Join-Path $work 'game-backup'
