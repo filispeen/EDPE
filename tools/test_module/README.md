@@ -36,8 +36,10 @@ Full workflow documentation: [docs/developer-test-harness.md](../../docs/develop
   set `-DEDPE_BUILD_TEST_MODULE` in its own Configure step (it delegates to the reusable
   `build-edpe` action, which likewise does not set it). The option defaults to `OFF`
   (`CMakeLists.txt:53`), so a test build from CI does not contain the module unless someone
-  passes `-DEDPE_BUILD_TEST_MODULE=ON` explicitly (or flips the default). When built, CMake
-  stages `edpe_debug.dll` into the existing dxgi bundle; it never ships standalone.
+  passes `-DEDPE_BUILD_TEST_MODULE=ON` explicitly (or flips the default). When built,
+  `edpe-test.ps1 Build` archives `dxgi.dll` and `edpe_debug.dll` together in the per-commit
+  build archive and `Deploy` places them side by side in the game folder; CMake does not
+  stage the module into `build/stage`, so CI test-build bundles never contain it.
 
 ## DRED toggle
 
