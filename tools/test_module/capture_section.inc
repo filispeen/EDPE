@@ -38,9 +38,11 @@ struct Capture {
     // All four are single-threaded by construction: capSetMenu runs from capApplyPhase and the
     // teardown block of tickCapture, and tickCapture's verification runs in the same tick() pass
     // (test_module.cpp:900) — no second thread reads or writes them, so they need no atomics.
-    // Back-to-back capSetMenu calls (phase rollover) overwrite menuWanted/menuWantedSinceMs: a new
-    // request supersedes the pending one and its verify window restarts; serialization through
-    // capApplyPhase makes this safe (the previous request's phase is already done when it happens).
+    // Back-to-back capSetMenu calls overwrite menuWanted/menuWantedSinceMs: a new request
+    // supersedes the pending one and its verify window restarts. Both callers exercise this:
+    // phase rollover via capApplyPhase, and the finishing-block reopen — whose request never
+    // verifies by design (tickCapture clears menuWanted before reopening and returns early
+    // through finishing).
     int fgMultiplier = 2;             // Fix P-A/Q3: [FrameGeneration] Multiplier, read at capture start (diagnostic)
     std::vector<CapPhase> phases;
     size_t current = 0;
@@ -528,6 +530,7 @@ void tickCapture() {
         const int vis = g_host->menuVisible() ? 1 : 0;
         if (vis == g_cap.menuWanted) {
             g_cap.menuWanted = -1;
+            g_cap.menuDeadlineFrame = false;  // window ended matched: reset the deadline flag with it
         } else if (now - g_cap.menuWantedSinceMs >= kFgConfirmTimeoutMs) {
             // Deadline: the first tick past the window re-posts once more, do not fault yet. An F5
             // delivered on this very frame toggles the menu after the read above; faulting here would
