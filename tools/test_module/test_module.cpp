@@ -581,8 +581,7 @@ void writeReport() {
         j << "  \"summary\": [\n";
         for (size_t i = 0; i < summary.size(); ++i) {
             const auto& s = summary[i];
-            // Stream fields straight to the file (owner #58 round 8 minor M7): a fixed
-            // char b[300] truncated a long option label mid-object and produced invalid JSON.
+            // Stream fields directly: fixed snprintf buffers truncated long labels mid-object into invalid JSON.
             j << "    {\"option\": \"" << jsonEscape(s.label) << "\", \"blocks\": " << s.blocks
               << ", \"meanMedianMs\": " << std::fixed << std::setprecision(3) << s.meanMedian
               << ", \"minMedianMs\": " << s.minMedian
@@ -594,8 +593,6 @@ void writeReport() {
         j << "  ],\n  \"phases\": [\n";
         for (size_t i = 0; i < g_run.phases.size(); ++i) {
             const auto& p = g_run.phases[i];
-            // Same for the old char b[512]: long names (unavailable reasons with escaped
-            // characters) must never cut the object mid-field.
             j << "    {\"name\": \"" << jsonEscape(p.name) << "\", \"outcome\": \""
               << outcomeName(p.outcome) << "\", \"frames\": " << p.samples
               << ", \"medianMs\": " << std::fixed << std::setprecision(3) << p.medianMs
@@ -827,18 +824,14 @@ void drawMenu() {
     ImGui::TextDisabled("%s", g_cap.statusText.empty() ? "Schedule: CaptureSequence in edpe_debug.ini. The menu can be closed during a capture; a banner marks each phase." : g_cap.statusText.c_str());
     ImGui::Separator();
     // Estimated length from the host's dynamic provider list: steady options are the available,
-    // non-refused entries actually measured — same filter as buildPhases' steady loop (378-381;
-    // the stress phase it appends at 406-411 is covered by the stress term below, not counted here).
-    // The FSR backend id==2 covers TWO sub-provider options (FSR 3.1.2 and FSR 4.1.2): refusals are
-    // stored under the SUB-provider ids (beginPhase maps a stress switch to FSR31 at ~443; the
-    // stress phase's own id is FSR4 ~410; refusals recorded under selectId, ~459), never under
-    // base FSRCORE — so both sub-ids are checked
-    // INDEPENDENTLY here, no cascade: r31 refused alone keeps FSR 4 selectable and vice versa
-    // (owner #58 round 8 point 6). Edge: a stress-phase refusal is recorded under FSR31, so
-    // after one run with stress enabled the estimate drops FSR 3.1 — that matches buildPhases,
-    // which hides the refused option from later rounds too. FSR 4 counts only when available; with FSR 4 down the
-    // backend collapses to the single FSR 3.1.2 option, so the estimate never over-counts a
-    // phase that will not run (owner #58 round 7 point 12).
+    // non-refused entries actually measured — same filter as buildPhases' steady loop (its
+    // appended stress phase is covered by the stress term below). The FSR backend id 2 covers
+    // two sub-provider options (FSR 3.1.2 and FSR 4.1.2); refusals are stored under the
+    // sub-provider ids, never under base FSRCORE — so FSR31 and FSR4 are checked
+    // independently: one refused does not hide the other. Edge: a stress-phase refusal is
+    // recorded under FSR31, so the estimate drops FSR 3.1 after such a run, matching
+    // buildPhases. FSR 4 counts only when available, so the estimate never over-counts a
+    // phase that will not run.
     const bool fsr4Ok = g_host->isFsr4Available && g_host->isFsr4Available();
     int steadyOptions = 0;
     const int pcount = g_host->providerCount ? g_host->providerCount() : 0;
@@ -903,23 +896,12 @@ void tick() {
     tickCapture();
 }
 
-// ABI v2.3: wantsFrame lives on EdpeDebugModule — the host calls this across the DLL boundary
-// through the table pointer (no shared inline global: that gives dxgi.dll and edpe_debug.dll
-// one instance each, so the host would always read 0). UiOnPresent keeps the overlay alive for
-// banner/status drawing while the menu is closed (owner #58 round 7 point 5, moved table-side
-// per owner round 8 point 1). The latch is narrowed: RunState::Done must NOT keep it lit (it
-// sticks after the first self-test), and statusText is never cleared, so neither belongs here.
-// HOT-PATH RULE (owner #58 round 9 review): the host calls this once per presented frame
-// (EdpeDebugWantsFrame, debug_hook.cpp). Keep it a pure flag read — no I/O, no locks, no
-// allocation. A blocking implementation defeats UiOnPresent's early return and runs the full
-// overlay path every frame.
-// Banner expiry is cleared HERE, not only in capDrawBanner(): the verdict banner is set when
-// tickCapture() ends the capture (capture_section.inc), and capDrawBanner() runs only from
-// frame(), which stops running once wantsFrame goes false with the menu closed. If expiry were
-// checked only there, a capture ending in a frame where frame() did not draw would latch the
-// banner non-empty forever and keep wantsFrame lit — the exact latch this narrowing removes. The
-// clear is cheap on the hot path (empty check, nowMs(), and bannerUntilMs; the erase runs
-// once, at expiry). Same condition and clock as capDrawBanner.
+// ABI v2.3 wantsFrame, called by the host across the DLL once per presented frame
+// (EdpeDebugWantsFrame, debug_hook.cpp). Latch: Running or active capture or non-empty banner;
+// RunState::Done and statusText must NOT light it (they stick after the first run). Keep a pure
+// flag read — no I/O, no locks, no allocation. Banner expiry is cleared here because frame()
+// stops running once wantsFrame goes false with the menu closed; without this clear the verdict
+// banner latches non-empty forever. Same condition and clock as capDrawBanner.
 int implWantsFrame() {
     if (!g_cap.banner.empty() && !g_cap.active && nowMs() > g_cap.bannerUntilMs) {
         g_cap.banner.clear();  // expired verdict: same rule as capDrawBanner's clear
@@ -962,13 +944,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
 
 extern "C" __declspec(dllexport) int EdpeDebugInit(const EdpeDebugHost* host, EdpeDebugModule* out) {
     if (!host || !out) return 0;
-    // Version and the full table (frame/tick/shutdown/wantsFrame) are written ONLY after every
-    // guard passes, matching out->size (owner #58 round 8 minor M13). On a refusal out stays as
-    // the host zero-filled it: the host's mismatch log names its own version/size plus whatever
-    // it could read, and logs "module 0" for a module that declined before answering — accepted
-    // (user decision 2026-12-15). The host calls g.ok = true only when init returns 1, so a
-    // refused init leaves the function pointers NULL (debug_hook.cpp re-checks them after init
-    // and refuses a half-filled table).
+    // version/size and the full table are written only after every guard passes. A refused init
+    // leaves the host's zero-fill in place; the host re-checks the pointers after init and
+    // refuses a half-filled table.
     // Size before version: an undersized host table makes the version read unsafe. The threshold
     // is the offset of the first optional member (dredArmed, ABI v2.1): every member this module
     // calls *unconditionally* must be covered, but dredArmed/dredTrackedCount/wantsFrame are
@@ -985,7 +963,7 @@ extern "C" __declspec(dllexport) int EdpeDebugInit(const EdpeDebugHost* host, Ed
     g_host = &g_hostCopy;
     ImGui::SetAllocatorFunctions(host->imguiAlloc, host->imguiFree, host->imguiAllocUser);
     loadSettings();
-    out->version = EDPE_DEBUG_API_VERSION;  // after validation, matching out->size (owner M13)
+    out->version = EDPE_DEBUG_API_VERSION;  // written after validation, matching out->size
     out->size = sizeof(EdpeDebugModule);
     out->frame = frame;
     out->tick = tick;
