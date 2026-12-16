@@ -14101,6 +14101,9 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                 } else {
                     rearmHudDrawProbeFast(context);
                 }
+                // Why-harmless (owner round 9): beginHudDrawProbe() may early-return when already
+                // armed, so this relaxed force keeps active=true consistent with the intent here;
+                // teardown is gated by rearmHudDrawProbe()'s hud_draw_hook_mask check.
                 hud_draw_probe_active.store(true, std::memory_order_relaxed);
             }
             if (s_hud_mask_active_pass) {
@@ -14192,6 +14195,9 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                                         } else {
                                             rearmHudDrawProbeFast(context);
                                         }
+                                        // Why-harmless (owner round 9): same shape as the site at
+                                        // ~14104 — beginHudDrawProbe() may early-return when already
+                                        // armed; teardown is gated by rearmHudDrawProbe()'s mask check.
                                         hud_draw_probe_active.store(true, std::memory_order_relaxed);
                                     }
                                 }
@@ -16415,6 +16421,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI EdpeBeginDrawHooksForTest() {
     beginHudDrawProbe();
     // Only active when the probe actually installed hooks: a forced true with mask 0 would make
     // hookbench's liveness gate pass while no observer runs (owner review round 8 follow-up).
+    // Idempotent when already armed: beginHudDrawProbe() early-returns on mask!=0, so re-publishing
+    // true here cannot double-hook; racing endHudDrawProbe()'s store(false) needs the caller to call
+    // begin while a teardown runs — not a supported interleaving (owner round 9: keep, documented).
     hud_draw_probe_active.store(hud_draw_hook_mask != 0, std::memory_order_release);
     return hud_draw_hook_mask != 0 ? TRUE : FALSE;
 }

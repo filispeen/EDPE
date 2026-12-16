@@ -494,7 +494,7 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
     $ini = Join-Path $game 'edpe.ini'
     if (-not (Test-Path $ini) -and (Test-Path (Join-Path $archive 'edpe.ini.default'))) { Copy-Item (Join-Path $archive 'edpe.ini.default') $ini }
     if (-not $ModuleOnly) {
-        # The ini backend is always a valid UpscalerBackend id from $backendIds (0..3): the
+        # The ini backend is always a valid UpscalerBackend id from $backendIds (0..4): the
         # harness never writes Backend=5. FSR 4.1.2 vs 3.1.2 is the AMD provider's runtime
         # choice, selected through CaptureProvider in edpe_debug.ini (below), never Backend=5.
         Set-IniValue $ini 'Upscaler' 'Backend' $backendIds[$Backend]
@@ -508,6 +508,7 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
     if ($NoDev) { Set-IniValue $ini 'Overlay' 'DEV' 0 } elseif (-not $ModuleOnly) { Set-IniValue $ini 'Overlay' 'DEV' 1 }    # dev mode: the hook loads edpe_debug.dll when DEV=1 ([Overlay] first, [General] fallback per config.h)
 
     $name = (Get-Content (Join-Path $archive 'build.txt') | Where-Object { $_ -like 'name=*' } | Select-Object -First 1) -replace '^name=', ''
+    if (-not $name -or $name -eq 'undefined') { Write-Verbose "build.txt name= is empty (name-rev found no branch for $sha): the Build tag falls back to the bare sha" }
     $build = if ($name -and $name -ne 'undefined') { "$name@$sha" } else { $sha }
     if (-not $NoDev) {
         $debugIni = @("[Debug]", "AutoRun=$(if ($AutoRun) { 1 } else { 0 })", "AutoExit=$(if ($AutoExit) { 1 } else { 0 })",

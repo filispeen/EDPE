@@ -149,13 +149,13 @@ struct ProviderEntry {
     int id;
     const wchar_t* label;
 };
-    // Backend enum values only; the AMD FSR split (FSR 3.1/4) is selected through selectProvider
-    // with the disjoint 0x100-range ids, never as a backend enum value here.
-    // EDPE_DEBUG_PROVIDER_BYPASS (0) is NOT an entry: hostProviderInfo synthesizes index 0 as
-    // bypass, so this table holds exactly the non-bypass backends (single source of truth).
-    const ProviderEntry kHostProviders[] = {
-    // The list mirrors UpscalerBackend enum order (temporal_inputs.h); a backend added to the
-    // enum must be added here with its enum value and handled in hostProviderInfo below.
+// Backend enum values only; the AMD FSR split (FSR 3.1/4) is selected through selectProvider
+// with the disjoint 0x100-range ids, never as a backend enum value here.
+// EDPE_DEBUG_PROVIDER_BYPASS (0) is NOT an entry: hostProviderInfo synthesizes index 0 as
+// bypass, so this table holds exactly the non-bypass backends (single source of truth).
+// The list mirrors UpscalerBackend enum order (temporal_inputs.h); a backend added to the
+// enum must be added here with its enum value and handled in hostProviderInfo below.
+const ProviderEntry kHostProviders[] = {
     { static_cast<int>(edpe::UpscalerBackend::NvidiaDlss), L"NVIDIA DLSS" },
     { static_cast<int>(edpe::UpscalerBackend::AmdFsr), L"AMD FSR" },  // FSR 3.1/4 split is the AMD provider's own choice
     { static_cast<int>(edpe::UpscalerBackend::Taa), L"TAA" },         // EDPE TAAv2

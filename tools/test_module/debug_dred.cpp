@@ -26,7 +26,8 @@ std::mutex g_mutex;
 std::vector<Tracked> g_tracked;
 std::vector<bool> g_reportedFlags;  // parallel to g_tracked, guarded by g_mutex
 
-// [Test] Dred ini read, on EVERY call (the ini path resolves exactly once, std::call_once). The gated wrappers in debug_dred.h and
+// [Test] Dred ini read, on EVERY call (the ini path resolves exactly once, std::call_once).
+// The gated wrappers in debug_dred.h and
 // EdpeDebugTick trigger it on first device creation / first tick: a bridge initialized before any
 // EdpeDebugTick, and a session without edpe_debug.dll loaded at all, still arm DRED from the ini.
 // Ordinary code on the render thread; never inside DllMain (loader lock). hostSetDredEnabled
@@ -252,7 +253,7 @@ void EdpeDredPoll() {
     // only throttled refresh on the DEV=0 / no-edpe_debug.dll path — EdpeDebugTick's own
     // refresh() at its top covers every frame there too. EdpeDebugTick calls refresh() before
     // this, so the first armed frame is never skipped. GetTickCount64: no init, monotonic.
-    static ULONGLONG s_lastRefresh = 0;
+    static ULONGLONG s_lastRefresh = 0;  // render-thread only (EdpeDredPoll runs on the render thread): plain static, no atomics
     const ULONGLONG now = GetTickCount64();
     if (now - s_lastRefresh >= 1000) {
         // Stamp AFTER the refresh (owner #58 round 9): stamping first lets a refresh whose file

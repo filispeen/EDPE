@@ -255,6 +255,9 @@ void capWriteSummaryLine(const CapPhase& p) {
 
 void startCapture(int provider) {
     if (g_cap.active || g_run.state == RunState::Running) return;
+    // First thing: a refused start below must not leave the previous run's status text on screen
+    // (owner review round 9). The early returns set their own text or fall back to this empty state.
+    g_cap.statusText.clear();
     const std::wstring pmPath = capIniWide(L"PresentMonPath", L"C:\\Program Files\\AMD\\CNext\\CNext\\PresentMon-x64.exe");
     if (GetFileAttributesW(pmPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
         g_host->log(L"EDPE debug: capture not started, PresentMon not found (set PresentMonPath in edpe_debug.ini)");
@@ -301,7 +304,6 @@ void startCapture(int provider) {
     // top banner is the only thing the player sees while walking the sequence. No audio: system sounds
     // can be off or swallowed by exclusive fullscreen (owner decision 2026-12-11: drop sounds).
     // capApplyPhase() sets the banner for phase 0 below; no placeholder text here.
-    g_cap.statusText.clear();  // a stale failure from a previous attempt must not shadow this run (owner review round 8)
 
     g_host->selectProvider(provider);
     if (g_host->setFrameGenBackend(0) != 1) {  // Fix C: log only; a capture that never started cannot fault

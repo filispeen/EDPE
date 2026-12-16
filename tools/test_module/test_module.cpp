@@ -827,8 +827,8 @@ void drawMenu() {
     ImGui::TextDisabled("%s", g_cap.statusText.empty() ? "Schedule: CaptureSequence in edpe_debug.ini. The menu can be closed during a capture; a banner marks each phase." : g_cap.statusText.c_str());
     ImGui::Separator();
     // Estimated length from the host's dynamic provider list: steady options are the available,
-    // non-refused entries actually measured — same filter as buildPhases' steady loop (375-387;
-    // the stress phase it appends at 403 is covered by the stress term below, not counted here).
+    // non-refused entries actually measured — same filter as buildPhases' steady loop (378-381;
+    // the stress phase it appends at 406-411 is covered by the stress term below, not counted here).
     // The FSR backend id==2 covers TWO sub-provider options (FSR 3.1.2 and FSR 4.1.2): refusals are
     // stored under the SUB-provider ids (beginPhase maps a stress switch to FSR31 at ~443; the
     // stress phase's own id is FSR4 ~410; refusals recorded under selectId, ~459), never under
