@@ -576,18 +576,30 @@ function Invoke-Collect([string]$game) {
     $new = @($new | Where-Object { $known -notcontains $_.Name })
     if ($new.Count -eq 0) { 'No new self-test reports or capture folders in the game folder.'; return }
 
+    # Pair key: a capture and its presentmon.csv are one unit, named by the capture folder
+    # (the same key environment.txt health lines use). A capture whose presentmon.csv is not
+    # written yet stays unrecorded: the next Collect sees it again once PresentMon closes the
+    # csv. Recording the bare folder name would hide it forever after a half-written capture.
+    $complete = @($new | Where-Object {
+        -not $_.PSIsContainer -or (Test-Path (Join-Path $_.FullName 'presentmon.csv'))
+    })
+    if (-not $complete.Count) {
+        "Capture folders found but presentmon.csv not written yet: $($new.Name -join ', ') — collect again once PresentMon finishes."
+        return
+    }
+
     $buildId = 'unknown'
     $dbgIni = Join-Path $game 'edpe_debug.ini'
     if (Test-Path $dbgIni) { $m = Select-String -Path $dbgIni -Pattern '^Build=(.+)$' | Select-Object -First 1; if ($m) { $buildId = $m.Matches[0].Groups[1].Value.Trim() } }
     $label = ($buildId -replace '[^\w.@-]', '_')
     $dest = Join-Path $out "$(Get-Date -Format 'yyyyMMdd-HHmmss')-$label"
     New-Item -ItemType Directory -Force $dest | Out-Null
-    foreach ($item in $new) { Copy-Item $item.FullName $dest -Recurse -Force }
+    foreach ($item in $complete) { Copy-Item $item.FullName $dest -Recurse -Force }
     foreach ($f in 'edpe.log', 'edpe.ini', 'edpe_debug.ini') {
         if (Test-Path (Join-Path $game $f)) { Copy-Item (Join-Path $game $f) $dest -Force }
     }
-    Add-Content $indexPath ($new | ForEach-Object { $_.Name })
-    "Collected $($new.Count) item(s) into $dest"
+    Add-Content $indexPath ($complete | ForEach-Object { $_.Name })
+    "Collected $($complete.Count) item(s) into $dest"
     Write-Environment $dest $game
 
     # One row per option from each self-test JSON: frame time is present to present inside the process.
