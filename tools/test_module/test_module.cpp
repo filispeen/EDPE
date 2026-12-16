@@ -791,7 +791,7 @@ void drawMenu() {
     if (ImGui::Button("Run self-test")) startRun(false);
     if (running || fgOn) ImGui::EndDisabled();
     // Abort stays on its own line: SameLine here would land it after the orange fgOn warning
-    // (below), and when !running Abort is disabled anyway, so pairing it there is pointless.
+    // (below), and when !running there is no Abort to place.
     if (running) ImGui::BeginDisabled();
     ImGui::Checkbox("Include switch stress at the end", &g_cfg.runStress);
     if (running) ImGui::EndDisabled();
@@ -801,7 +801,7 @@ void drawMenu() {
     }
     if (running) {
         // Abort on its own line: SameLine here would land it after the orange fgOn warning, and
-        // when !running Abort is disabled anyway (nothing to abort), so pairing it there is pointless.
+        // when !running there is no Abort to place (the button is not rendered at all).
         if (ImGui::Button("Abort")) {
             g_host->setState(g_run.savedBackend, g_run.savedMode, g_run.savedFsr4);
             g_run.state = RunState::Idle;
