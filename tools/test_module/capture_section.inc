@@ -261,17 +261,18 @@ void capApplyPhase() {
         g_host->log(L"EDPE debug: capture fault, setFrameGenBackend(0) refused");
         g_cap.failed = true;
         g_cap.failReason = "setFrameGenBackend refused";
-        // dt holds the previous phase's complete window only when that phase was off: an fg-on
-        // phase can carry a Fix D pause restart (dt.clear() mid-window), so its window may be
-        // partial. Off predecessor -> mark measured so teardown writes exactly that row. fg-on
-        // predecessor: if prevPhaseComplete says its full window is still in dt (set at the last
-        // rollover, no dt.clear since), re-emit it under its own name now; a partial or absent
-        // window writes nothing (fail conservative).
-        if (g_cap.current > 0 && !g_cap.phases[g_cap.current - 1].fg) {
-            g_cap.phaseMeasured = true;
+        // dt holds a claimable window only when that phase's data is still in dt. An off
+        // predecessor whose phase already completed by rollover had its row written there
+        // and its dt cleared by this arm: a later-tick refusal would write only the tail
+        // under cur's name, so require dt non-empty. An fg-on predecessor re-emits its
+        // window under its own name when prevPhaseComplete says dt survived the rollover
+        // (full plus at most a few tail frames); a partial or absent window writes nothing.
+        if (g_cap.current > 0 && !g_cap.phases[g_cap.current - 1].fg && !g_cap.dt.empty()) {
+            g_cap.phaseMeasured = true;                  // dt holds the off predecessor's unclaimed complete window
         } else if (g_cap.current > 0 && g_cap.phases[g_cap.current - 1].fg && g_cap.prevPhaseComplete) {
             capWriteSummaryLine(g_cap.phases[g_cap.current - 1]);  // predecessor's row, its own name
             g_cap.prevPhaseComplete = false;  // dt consumed by this write
+            g_cap.phaseMeasured = false;      // lockstep: no window left to claim at teardown
         }
         return;  // no stamp: tickCapture faults the capture
     }
