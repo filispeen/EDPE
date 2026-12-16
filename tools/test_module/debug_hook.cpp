@@ -312,6 +312,9 @@ void tryLoad() {
 
     // Contract (api.h): the host zero-fills this table before init(), so a pre-v2.3 module
     // leaves wantsFrame NULL and the null-check is the whole compat story.
+    // shutdown: set by the module but never called by the host — the game exits via
+    // TerminateProcess (test_module.cpp finishRun) or stays up; there is no host-side unload
+    // point. The ABI keeps the slot for a future detach path.
     ZeroMemory(&g.module, sizeof(g.module));
     g.module.size = sizeof(g.module);
 
