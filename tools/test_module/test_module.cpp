@@ -829,8 +829,9 @@ void drawMenu() {
     // non-refused entries actually measured — same filter as buildPhases' steady loop (375-387;
     // the stress phase it appends at 403 is covered by the stress term below, not counted here).
     // The FSR backend id==2 covers TWO sub-provider options (FSR 3.1.2 and FSR 4.1.2): refusals are
-    // stored under the SUB-provider ids (buildPhases maps stress to FSR31, ~440; refusals
-    // recorded under selectId, ~448), never under base FSRCORE — so both sub-ids are checked
+    // stored under the SUB-provider ids (beginPhase maps a stress switch to FSR31 at ~443; the
+    // stress phase's own id is FSR4 ~410; refusals recorded under selectId, ~459), never under
+    // base FSRCORE — so both sub-ids are checked
     // INDEPENDENTLY here, no cascade: r31 refused alone keeps FSR 4 selectable and vice versa
     // (owner #58 round 8 point 6). Edge: a stress-phase refusal is recorded under FSR31, so
     // after one run with stress enabled the estimate drops FSR 3.1 — that matches buildPhases,
