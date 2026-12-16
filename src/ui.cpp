@@ -1704,8 +1704,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
 #ifdef EDPE_TEST_EXPORTS
     EdpeDebugTick(cfg.devMode, show_menu);
-    // The module wants the frame while a capture banner / self-test / status overlay is live,
-    // even with menu and perf overlay closed (owner #58 round 7 point 5).
+    // The module wants the frame while a capture banner / self-test is live, even with menu and perf overlay closed.
     const bool debug_wants_frame = EdpeDebugWantsFrame(cfg.devMode);
 #else
     const bool debug_wants_frame = false;
