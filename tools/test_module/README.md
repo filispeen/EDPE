@@ -25,8 +25,8 @@ Full workflow documentation: [docs/developer-test-harness.md](../../docs/develop
 ## Release-clean gate
 
 - `EDPE_BUILD_TEST_MODULE=OFF` (default): no code from this folder in `dxgi.dll`, no
-  `edpe_debug.dll` target; the gated host exports compile in only under `EDPE_TEST_EXPORTS`.
-  Nothing to forget to turn off.
+  `edpe_debug.dll` target; gated test-only code and host exports compile in only under
+  `EDPE_TEST_EXPORTS`. Nothing to forget to turn off.
 - `EDPE_BUILD_TEST_MODULE=ON`: diagnostic build — `dxgi.dll` + `edpe_debug.dll` + SDK runtimes.
   The hook compiles on FSR4 and pre-FSR4 trees (`EDPE_DEBUG_HAS_FSR4` probed from the tree).
 - CI: standard runners have no GPU or desktop session, so they build with the option OFF and
@@ -47,8 +47,7 @@ Full workflow documentation: [docs/developer-test-harness.md](../../docs/develop
 `dxgi.dll` (the same path the checkbox writes): `EdpeDebugDredRefresh` re-reads the ini on
 every call, and while DRED is armed `EdpeDredPoll` throttles its own re-read to about once a
 second; the developer test window's checkbox writes the same key. When off, no DRED API is
-touched at all (no
-FORCED_ON, no `GetDeviceRemovedReason`). When on, devices created after the switch carry DRED
+touched at all (no FORCED_ON, no `GetDeviceRemovedReason`). When on, devices created after the switch carry DRED
 — it must be armed before device creation, so a bridge restart re-arms existing devices. The
 developer window shows live arming state (via `dredArmed`/`dredTrackedCount`): green "armed:
 N device(s) tracked" once FORCED_ON has run, orange "not armed yet" until then. DRED covers
