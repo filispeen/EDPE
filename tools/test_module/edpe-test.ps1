@@ -86,8 +86,8 @@ script is absent. Off by default, because it can hide the bug it is meant to fin
 
 .PARAMETER Force
 Allow Build to wipe a non-empty plain (non-junction) external\ folder inside the harness's own
-src-<sha> export directory. Without it the harness refuses and names the path: a junction there
-is unlinked safely either way, so this only ever concerns foreign content (owner #58 round 9).
+src-<sha> export directory. Without it the harness refuses and names the path; a junction there
+is unlinked safely either way, so this only ever concerns foreign content.
 
 .EXAMPLE
 .\edpe-test.ps1 Status
@@ -137,9 +137,8 @@ param(
     [switch]$NoDev,
     [switch]$ModuleOnly,
     [switch]$Forensics,
-    # Wipe a non-empty plain (non-junction) external\ left inside the harness's own src-<sha>
-    # export dir instead of refusing. Harness-created exports only ever hold a junction or the
-    # empty git-archive submodule stub, so this fires only on foreign content (owner #58 round 9).
+    # Wipe a non-empty plain (non-junction) external\ in the harness's own src-<sha> export dir
+    # instead of refusing; only ever foreign content.
     [switch]$Force,
     [string]$Scene = ''
 )
@@ -274,18 +273,10 @@ function Invoke-Build([string]$repo, [string]$sha) {
         if ($LASTEXITCODE -ne 0) { throw "cannot resolve $sha to a commit in $repo" }
         if ($headSha -ne $shaFull) {
             $src = Join-Path $work "src-$sha"
-            # external\ under $src is either a junction from a previous run or a plain directory
-            # git archive materialized for the submodule. Handle both BEFORE Remove-Item -Recurse:
-            # PowerShell 5.1 can follow the junction and wipe $ext in the main repo (owner #58
-            # round 8 blocker 2). Check the ReparsePoint attribute, not LinkType: Windows
-            # PowerShell 5.1 has no LinkType property (added in 6.0), so a LinkType check is
-            # silently $null there and the junction would survive into Remove-Item.
-            # Delete() unlinks a reparse point without touching its target; the empty-directory
-            # Remove-Item (no -Recurse) then drops a plain empty git-archive stub. A non-empty
-            # plain directory stays: harness-created $src is only ever a junction or the empty
-            # git-archive submodule stub, so anything else is foreign content — Remove-Item $src
-            # -Recurse below would delete it anyway, so name it and require -Force (owner #58
-            # round 9 blocker 2).
+            # Handle external\ BEFORE Remove-Item -Recurse: PS 5.1 follows junctions and would wipe
+            # $ext in the main repo. Check the ReparsePoint attribute (LinkType does not exist in
+            # 5.1). Delete() unlinks without touching the target; an empty plain stub is removed;
+            # a non-empty plain dir is foreign content and needs -Force.
             $extLink = Join-Path $src 'external'
             if (Test-Path $extLink) {
                 $extItem = Get-Item $extLink -Force
@@ -321,16 +312,9 @@ function Invoke-Build([string]$repo, [string]$sha) {
                     if (Test-Path (Join-Path $main 'external')) { $ext = Join-Path $main 'external' }
                 }
             }
-            # git archive materializes the submodule path as a plain folder in the export (gitlink
-            # stub). The pre-delete block above already unlinked any junction and Remove-Item
-            # deleted $src, so what exists here is the stub Expand-Archive re-materialized — its
-            # content comes from $sha's tree, so clearing it is correct and cannot reach $ext.
-            # The stub can be NON-EMPTY (git archive carries the submodule's .gitfile from the
-            # tree), so clear its children, then drop the folder: New-Item -ItemType Junction
-            # fails on an existing path, and without this the build would configure against a
-            # stub with no imgui. Re-check the reparse attribute anyway: a junction here means a
-            # foreign harness, so unlink it with Delete() instead of Remove-Item -Recurse (5.1
-            # would follow it into $ext) (owner round 8 blocker 2).
+            # git archive makes the submodule path a plain stub (may hold its .gitfile). Clear
+            # children, drop the folder: New-Item -ItemType Junction fails on an existing path.
+            # A reparse point here is foreign — Delete() it, never Remove-Item -Recurse (5.1 follows into $ext).
             if (Test-Path $extLink) {
                 $extItem = Get-Item $extLink -Force
                 if ($extItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { $extItem.Delete() }
@@ -357,8 +341,7 @@ function Invoke-Build([string]$repo, [string]$sha) {
             New-Item -ItemType Directory -Force (Join-Path $archive 'D3D12') | Out-Null
             Copy-Item (Join-Path $out 'D3D12\D3D12Core.dll') (Join-Path $archive 'D3D12') -Force
         }
-        # edpe.ini.default must match the BUILT binaries: take it from $src (the exported tree),
-        # not $repo (a working checkout that may sit on a different commit; owner round 8 minor).
+        # from $src so edpe.ini.default matches the built binaries; $repo may sit on a different commit.
         if (Test-Path (Join-Path $src 'edpe.ini')) { Copy-Item (Join-Path $src 'edpe.ini') (Join-Path $archive 'edpe.ini.default') -Force }
         $branch = (& git -C $repo name-rev --name-only --no-undefined $sha 2>$null)
         if ($LASTEXITCODE -ne 0) { $branch = '' }  # tolerated: build.txt name= is intentional-empty, not error text
@@ -502,9 +485,8 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
         Set-IniValue $ini 'Upscaler' 'Sharpness' $Sharpness.ToString('0.00', $inv)
         Set-IniValue $ini 'Overlay' 'EnableProfiler' $(if ($EdpeProfiler) { 1 } else { 0 })
     }
-    # -ModuleOnly must not modify edpe.ini (owner #58 round 8 minor M8, contradicts
-    # docs/developer-test-harness.md "leaves edpe.ini alone"). A missing edpe.ini is still
-    # seeded from edpe.ini.default above: creating a missing file is not modifying one.
+    # -ModuleOnly must not modify edpe.ini (docs/developer-test-harness.md). A missing edpe.ini
+    # is still seeded from edpe.ini.default above: creating a missing file is not modifying one.
     if ($NoDev) { Set-IniValue $ini 'Overlay' 'DEV' 0 } elseif (-not $ModuleOnly) { Set-IniValue $ini 'Overlay' 'DEV' 1 }    # dev mode: the hook loads edpe_debug.dll when DEV=1 ([Overlay] first, [General] fallback per config.h)
 
     $name = (Get-Content (Join-Path $archive 'build.txt') | Where-Object { $_ -like 'name=*' } | Select-Object -First 1) -replace '^name=', ''
@@ -519,9 +501,9 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
             $debugIni += "AutoCapture=1"
             $debugIni += "CaptureProvider=$(if ($CaptureProvider -eq 'FSR31') { 256 } else { 257 })"  # EDPE_DEBUG_PROVIDER_FSR31=0x100 FSR4=0x101
         }
-        # [Test] Dred lives in edpe.ini (read by the host hook); capture runs force it on so a
-        # device removal during an FG capture leaves breadcrumbs in edpe.log. -ModuleOnly does not
-        # touch it (owner round 8 minor M8): the existing value stays, capture-deploys force 1.
+        # [Test] Dred lives in edpe.ini (read by the host hook); capture-deploys force 1 so a
+        # device removal during an FG capture leaves breadcrumbs in edpe.log. -ModuleOnly leaves
+        # it unchanged: the existing value stays.
         if ($ModuleOnly) { $dredWritten = 'unchanged' } elseif ($Capture) { Set-IniValue $ini 'Test' 'Dred' 1 } else { Set-IniValue $ini 'Test' 'Dred' 0 }
         if ($CaptureSequence) { $debugIni += "CaptureSequence=$CaptureSequence" }
         if ($PresentMonPath) { $debugIni += "PresentMonPath=$PresentMonPath" }
