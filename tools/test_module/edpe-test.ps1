@@ -439,6 +439,7 @@ function Invoke-Build([string]$repo, [string]$sha) {
     }
     if (Test-Path (Join-Path $wt 'edpe.ini')) { Copy-Item (Join-Path $wt 'edpe.ini') (Join-Path $archive 'edpe.ini.default') -Force }
     $branch = (& git -C $repo name-rev --name-only --no-undefined $sha 2>$null)
+    if ($LASTEXITCODE -ne 0) { $branch = '' }  # tolerated: build.txt name= is intentional-empty, not error text (same guard as the tracked path)
     Set-Content (Join-Path $archive 'build.txt') @("commit=$sha", "name=$branch", "hook=$(if ($Forensics) { 'forensics' } else { 'standard' })", "built=$(Get-Date -Format s)") -Encoding ascii
     "Built $sha with the debug hook: $archive"
 }
