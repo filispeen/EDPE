@@ -268,7 +268,7 @@ void capApplyPhase() {
         // window under its own name when prevPhaseComplete says dt survived the rollover
         // (full plus at most a few tail frames); a partial or absent window writes nothing.
         if (g_cap.current > 0 && !g_cap.phases[g_cap.current - 1].fg && !g_cap.dt.empty()) {
-            g_cap.phaseMeasured = true;                  // dt holds the off predecessor's unclaimed complete window
+            g_cap.phaseMeasured = true;                  // dt holds the off predecessor's unclaimed non-empty window
         } else if (g_cap.current > 0 && g_cap.phases[g_cap.current - 1].fg && g_cap.prevPhaseComplete) {
             capWriteSummaryLine(g_cap.phases[g_cap.current - 1]);  // predecessor's row, its own name
             g_cap.prevPhaseComplete = false;  // dt consumed by this write
