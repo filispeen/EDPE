@@ -902,8 +902,8 @@ void tick() {
 
 // ABI v2.3 wantsFrame, called by the host across the DLL once per presented frame
 // (EdpeDebugWantsFrame, debug_hook.cpp). Latch: Running or active capture or non-empty banner;
-// RunState::Done and statusText must NOT light it (they stick after the first run). Keep a pure
-// flag read — no I/O, no locks, no allocation. Banner expiry is cleared here because frame()
+// RunState::Done and statusText must NOT light it (they stick after the first run). Keep it at
+// no I/O, no locks, no allocation. Banner expiry is cleared here because frame()
 // stops running once wantsFrame goes false with the menu closed; without this clear the verdict
 // banner latches non-empty forever. Same condition and clock as capDrawBanner.
 int implWantsFrame() {

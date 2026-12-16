@@ -264,9 +264,11 @@ void tryLoad() {
 
     // Byte-size thresholds for the module table, pinned with the ABI (edpe_debug_api.h):
     // MODULE_SIZE_MIN_VERSION covers {version,size} so .version is safe to read;
-    // MODULE_TABLE_SIZE_MIN covers the required members (frame/tick): the threshold is
-    // offsetof(wantsFrame), so every slot below it is covered. wantsFrame (v2.3) is optional
-    // by contract — null-check at the call site (EdpeDebugWantsFrame) is its compat gate.
+    // MODULE_TABLE_SIZE_MIN covers every slot below wantsFrame: frame/tick are required,
+    // shutdown is in range, never called by the host. wantsFrame (v2.3) is optional by
+    // contract — null-check at the call site (EdpeDebugWantsFrame) is its compat gate.
+    // size is module-declared input: a non-null wantsFrame is called at EdpeDebugWantsFrame.
+    // Dev-only path — a module that loads already runs code via init/frame/tick.
     // offsetof/sizeof are compile-time: a drift between the two sides fails here, at build time.
     constexpr uint32_t MODULE_SIZE_MIN_VERSION = static_cast<uint32_t>(offsetof(EdpeDebugModule, frame));
     constexpr uint32_t MODULE_TABLE_SIZE_MIN = static_cast<uint32_t>(offsetof(EdpeDebugModule, wantsFrame));

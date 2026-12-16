@@ -146,10 +146,10 @@ struct EdpeDebugModule {
     // in a shared header would give dxgi.dll and edpe_debug.dll one instance each — the host
     // would always read 0; hence this function pointer across the DLL boundary. Contract: the
     // host zero-fills this table before init() and null-checks at every call site — the
-    // null-check is the single compat contract, no size-gate constants. Hot-path rule:
-    // wantsFrame() MUST be a pure flag read — no I/O, no locks, no allocation; a blocking
-    // implementation defeats UiOnPresent's early return every frame. Optional: an older module
-    // leaves it NULL (the host's size gate covers required members only), the host null-checks.
+    // null-check is the compat gate for wantsFrame. Hot-path rule:
+    // wantsFrame() MUST be no I/O, no locks, no allocation; a blocking implementation
+    // defeats UiOnPresent's early return every frame. Optional: an older module leaves it
+    // NULL (the host's size gate covers required members only), the host null-checks.
     int (*wantsFrame)(void);                        // 1 while a self-test runs or a capture banner is active
 };
 
