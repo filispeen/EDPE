@@ -53,8 +53,7 @@ struct Capture {
 // active or its verdict is still on screen. NoInputs: it must never steal game input (owner rule).
 void capDrawBanner() {
     if (!g_cap.banner.empty() && !g_cap.active && nowMs() > g_cap.bannerUntilMs) {
-        g_cap.banner.clear();  // verdict shown long enough (implWantsFrame clears the same way:
-                               // it is the other reader that must not latch on an expired banner)
+        g_cap.banner.clear();  // verdict shown long enough; implWantsFrame clears the same way so neither reader latches on an expired banner
         return;
     }
     if (g_cap.banner.empty()) return;
@@ -65,12 +64,8 @@ void capDrawBanner() {
     // its text and the x offset centers it.
     const ImVec2 io_size = ImGui::GetIO().DisplaySize;
     ImFont* font = ImGui::GetFont();
-    // PushFont's second parameter is a PIXEL font size (font_size_base_unscaled), not a scale
-    // multiplier: passing 2.0f rendered 2 px text (owner #58 round 8 point 4). Verified against
-    // external/imgui/imgui.h (1.92): lines 519-522 mark PushFont(NULL, GetFontSize()*2.0f)
-    // INCORRECT — GetFontSize() already includes the global scale (style.FontScaleMain, set at
-    // src/ui.cpp:1409), re-passing it double-applies the scale. The correct 2x form is
-    // style.FontSizeBase * 2.0f, the unscaled base times two. Both pushes below use this value.
+    // PushFont's second parameter is a pixel size, not a scale factor: use style.FontSizeBase * 2.0f
+    // (GetFontSize() already includes the global scale, re-passing it double-applies).
     const float fontSize = ImGui::GetStyle().FontSizeBase * 2.0f;
     ImGui::PushFont(font, fontSize);
     const ImVec2 sz = ImGui::CalcTextSize(g_cap.banner.c_str());
@@ -255,8 +250,7 @@ void capWriteSummaryLine(const CapPhase& p) {
 
 void startCapture(int provider) {
     if (g_cap.active || g_run.state == RunState::Running) return;
-    // First thing: a refused start below must not leave the previous run's status text on screen
-    // (owner review round 9). The early returns set their own text or fall back to this empty state.
+    // First thing: a refused start must not leave the previous run's status text on screen.
     g_cap.statusText.clear();
     const std::wstring pmPath = capIniWide(L"PresentMonPath", L"C:\\Program Files\\AMD\\CNext\\CNext\\PresentMon-x64.exe");
     if (GetFileAttributesW(pmPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -425,11 +419,8 @@ void tickCapture() {
             g_cap.statusText = g_cap.failed
                 ? "capture FAILED: " + std::string(g_cap.failReason ? g_cap.failReason : "see edpe.log")
                 : "capture finished";
-            // Verdict on the banner, held for a few seconds (implWantsFrame and capDrawBanner
-            // both clear it once bannerUntilMs passes — frame() keeps drawing while the banner is
-            // non-empty, and implWantsFrame keeps wantsFrame lit until then; tickCapture does NOT
-            // clear it: it stops running when the capture goes inactive, so relying on it here
-            // would latch the banner if frame() did not draw in the ending frame).
+            // Verdict banner held for a few seconds; implWantsFrame and capDrawBanner clear it at
+            // expiry — tickCapture stops running once inactive, so it cannot own the clear.
             g_cap.banner = g_cap.failed ? "CAPTURE FAILED - see edpe.log" : "CAPTURE FINISHED";
             g_cap.bannerUntilMs = nowMs() + 5000.0;
             // No completion beep: the banner verdict + reopened menu are the signal (owner decision 2026-12-11).
@@ -465,7 +456,7 @@ void tickCapture() {
             char d[160];
             std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f confirm_ms=%.0f pfps=%.1f rfps=%.1f", g_cap.current,
                           g_cap.phases[g_cap.current].name.c_str(), g_cap.phases[g_cap.current].seconds,
-                          nowMs() - g_cap.pendingSinceMs, pfps, rfps);  // name/seconds: analyze_capture.py and present_mode_timeline.py read them (owner #58 round 7 point 7)
+                          nowMs() - g_cap.pendingSinceMs, pfps, rfps);  // name/seconds are consumed by analyze_capture.py and present_mode_timeline.py
             capEvent("phase_start", d);
         } else if (now - g_cap.pendingSinceMs >= kFgConfirmTimeoutMs) {
             // Fix A step 4 / Fix B: FG never engaged (or FSR 4 dropped) within the timeout; fault and tear down.
@@ -525,11 +516,11 @@ void tickCapture() {
         // Fix A step 5: phaseStartMs is unset while pending; never print a bogus "s left".
         std::snprintf(st, sizeof(st), "capture: confirming FG... (phase %zu/%zu)", g_cap.current + 1, g_cap.phases.size());
         g_cap.banner = st;
-        g_cap.statusText = st;  // keep statusText live through the confirm window (owner #58 round 7 point 11)
+        g_cap.statusText = st;  // keep statusText live through the confirm window
     } else if (g_cap.pendingOff) {
         std::snprintf(st, sizeof(st), "capture: FG off confirming... (phase %zu/%zu)", g_cap.current + 1, g_cap.phases.size());
         g_cap.banner = st;
-        g_cap.statusText = st;  // keep statusText live through the off-confirm window (owner #58 round 7 point 11)
+        g_cap.statusText = st;  // keep statusText live through the off-confirm window
     } else {
         std::snprintf(st, sizeof(st), "capture: phase %zu/%zu fg=%s (%.0f s left)", g_cap.current + 1, g_cap.phases.size(),
                       cur.name.c_str(), std::max(0.0, cur.seconds - (now - g_cap.phaseStartMs) / 1000.0));
