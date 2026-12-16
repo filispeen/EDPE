@@ -14,14 +14,16 @@
 namespace {
 
 struct Tracked {
-    // reported lives in g_reportedFlags: Tracked must stay trivially movable for vector::erase.
     ID3D12Device* device12 = nullptr;  // weak: the bridge owns it and unregisters before it releases it
     Microsoft::WRL::ComPtr<ID3D11Device> device11;
+    // r10: reported lives here, not in a parallel vector: two vectors erased by separate index
+    // searches misalign silently the first time a mutation is not paired. vector::erase only needs
+    // MoveAssignable, which this satisfies (the old "trivially movable" note was wrong).
+    bool reported = false;  // guarded by g_mutex
 };
 
 std::mutex g_mutex;
 std::vector<Tracked> g_tracked;
-std::vector<bool> g_reportedFlags;  // parallel to g_tracked, guarded by g_mutex
 
 // [Test] Dred ini read on every call (path resolved once, call_once). Wrappers and EdpeDebugTick
 // trigger it; hostSetDredEnabled writes ini + cache directly. Render thread only, never DllMain.
@@ -82,7 +84,6 @@ void registerDevice(ID3D12Device* device12, ID3D11Device* device11) {
         if (g_tracked[i].device12 == device12) {
             stale = std::move(g_tracked[i].device11);
             g_tracked.erase(g_tracked.begin() + i);
-            g_reportedFlags.erase(g_reportedFlags.begin() + i);
             break;
         }
     }
@@ -90,7 +91,6 @@ void registerDevice(ID3D12Device* device12, ID3D11Device* device11) {
     t.device12 = device12;
     t.device11 = device11;
     g_tracked.push_back(std::move(t));
-    g_reportedFlags.push_back(false);
     logf(L"EDPE DRED: tracking D3D12 device %p (%zu tracked)", static_cast<void*>(device12), g_tracked.size());
 }
 
@@ -103,7 +103,6 @@ void unregisterDevice(ID3D12Device* device12) {
             if (g_tracked[i].device12 == device12) {
                 orphan = std::move(g_tracked[i].device11);  // keep the ref alive until after unlock
                 g_tracked.erase(g_tracked.begin() + i);
-                g_reportedFlags.erase(g_reportedFlags.begin() + i);  // keep the parallel vector in step
                 break;
             }
         }
@@ -227,49 +226,56 @@ void EdpeDredPoll() {
     // Gated here as well as at the bridge call sites: EdpeDebugTick calls this every frame and
     // must make no DRED calls (no GetDeviceRemovedReason on any device) when [Test] Dred is off.
     if (!EdpeDebugDredEnabled()) return;
-    // Re-read at most once a second while armed; EdpeDebugTick's own refresh covers every frame.
+    // Throttled re-read: at most once a second, armed or not — the check above means this only
+    // runs while enabled, so "once a second while armed" holds in practice; the stamp covers both
+    // paths. Relaxed atomic: EdpeDebugDredRefresh can also run from bridge init on another thread
+    // (r10 :234), so the stamp is not render-thread-private as the old comment claimed.
     // GetTickCount64: monotonic, no init.
-    static ULONGLONG s_lastRefresh = 0;  // render-thread only: plain static, no atomics
+    static std::atomic<ULONGLONG> s_lastRefresh{0};
     const ULONGLONG now = GetTickCount64();
-    if (now - s_lastRefresh >= 1000) {
+    if (now - s_lastRefresh.load(std::memory_order_relaxed) >= 1000) {
         // Stamp after the refresh: stamping first can store a stale read over the checkbox's fresh cache value; worst case one extra read-only refresh.
         EdpeDebugDredRefresh();
-        s_lastRefresh = now;
+        s_lastRefresh.store(now, std::memory_order_relaxed);
         if (!EdpeDebugDredEnabled()) return;  // the re-read turned it off: no DRED calls this frame
     }
-    // Snapshot pointers under the lock; all COM queries run outside it. Raw pointers valid while the bridge unregisters before release.
+    // r10: snapshot COM refs under the lock; the AddRef'd device12 keeps the pointer valid even if
+    // the bridge releases it mid-poll (the old raw-pointer snapshot relied on unregister-before-
+    // release ordering and had a use-after-free window). All COM queries run outside the lock;
+    // the refs release at scope end, never under g_mutex.
     struct Snap {
-        ID3D12Device* device12;
-        ID3D11Device* device11;
+        Microsoft::WRL::ComPtr<ID3D12Device> device12;
+        Microsoft::WRL::ComPtr<ID3D11Device> device11;
     };
     std::vector<Snap> snap;
     {
         std::lock_guard lock(g_mutex);
         for (size_t i = 0; i < g_tracked.size(); ++i) {
             const Tracked& t = g_tracked[i];
-            if (g_reportedFlags[i] || !t.device12) continue;
-            snap.push_back({t.device12, t.device11.Get()});
+            if (t.reported || !t.device12) continue;
+            snap.push_back({Microsoft::WRL::ComPtr<ID3D12Device>(t.device12), t.device11});
         }
     }
     for (auto& s : snap) {
         const HRESULT r12 = s.device12->GetDeviceRemovedReason();
         const HRESULT r11 = s.device11 ? s.device11->GetDeviceRemovedReason() : S_OK;
         if (!FAILED(r12) && !FAILED(r11)) continue;
-        // Claim under a short lock: first setter wins, no duplicate removal logs.
+        // Claim under a short lock: first setter wins, no duplicate removal logs. The device may
+        // have unregistered since the snapshot; then it is no longer tracked and nothing to claim.
         bool claim = false;
         {
             std::lock_guard lock(g_mutex);
             for (size_t i = 0; i < g_tracked.size(); ++i) {
-                if (g_tracked[i].device12 == s.device12) {
-                    if (!g_reportedFlags[i]) {
-                        g_reportedFlags[i] = true;
+                if (g_tracked[i].device12 == s.device12.Get()) {
+                    if (!g_tracked[i].reported) {
+                        g_tracked[i].reported = true;
                         claim = true;
                     }
                     break;
                 }
             }
         }
-        if (claim) report(s.device12, r12, r11);
+        if (claim) report(s.device12.Get(), r12, r11);
     }
 }
 
