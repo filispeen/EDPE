@@ -470,6 +470,11 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
     foreach ($f in $files) {
         $src = Join-Path $archive $f
         if (Test-Path $src) { Copy-Item $src $game -Force }
+        elseif ($f -eq 'edpe_debug.dll') {
+            # Named throw: a silent skip here deploys dxgi.dll with DEV=1 while the host hook
+            # looks for edpe_debug.dll and finds an old or absent module - a confusing half-deploy.
+            throw "-ModuleOnly needs edpe_debug.dll in $archive but it is not there. Re-run Build without -NoBuild."
+        }
     }
     if (-not $ModuleOnly -and (Test-Path (Join-Path $archive 'D3D12\D3D12Core.dll'))) {
         New-Item -ItemType Directory -Force (Join-Path $game 'D3D12') | Out-Null
