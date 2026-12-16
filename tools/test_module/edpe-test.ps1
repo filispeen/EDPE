@@ -261,6 +261,14 @@ function Invoke-Build([string]$repo, [string]$sha) {
         # Build root in the harness WorkDir, not in the checkout: one place for build caches,
         # and a stale cache can never disagree with the legacy path's worktree build.
         $build = Join-Path $work 'build-test'
+        # Offline suite BEFORE configure+build: a failing test suite must abort before $archive is
+        # created or overwritten (no untested binaries under builds\$sha). ctest on a fresh tree
+        # exits non-zero ("No tests were found!!!" is exit 0 only when a CTestTestfile exists but
+        # lists nothing; a fresh $build has none — B2 probed 2026-12-15), so the abort is real.
+        # The GPU tests (fg/presenter/fsr_fg, upscaler_dejitter) can reset the adapter mid-suite;
+        # this harness must not be a way to hang a box. test_module_report is the only test that
+        # needs no GPU and no desktop session.
+        Invoke-Native ctest @('--test-dir', $build, '-C', 'Release', '-R', 'test_module_report', '--output-on-failure')
         # -Ref must reach the compiler: if HEAD differs from $sha, export that commit to a clean
         # directory (git archive = tracked files only) and build from it. Building the checkout at
         # HEAD would archive different sources under builds\$sha - a mislabeled binary.
@@ -346,10 +354,7 @@ function Invoke-Build([string]$repo, [string]$sha) {
         $branch = (& git -C $repo name-rev --name-only --no-undefined $sha 2>$null)
         if ($LASTEXITCODE -ne 0) { $branch = '' }  # tolerated: build.txt name= is intentional-empty, not error text
         Set-Content (Join-Path $archive 'build.txt') @("commit=$sha", "name=$branch", 'hook=tracked-probes', "built=$(Get-Date -Format s)") -Encoding ascii
-        # Offline only: the GPU tests (fg/presenter/fsr_fg, upscaler_dejitter) can reset the
-        # adapter mid-suite; this harness must not be a way to hang a box. test_module_report is
-        # the only test that needs no GPU and no desktop session.
-        Invoke-Native ctest @('--test-dir', $build, '-C', 'Release', '-R', 'test_module_report', '--output-on-failure')
+        # The suite already ran at the top of this block, before configure+build could write $archive.
         "Built $sha with the tracked test module (EDPE_BUILD_TEST_MODULE=ON): $archive"
         return
     }
