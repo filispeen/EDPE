@@ -681,8 +681,10 @@ void tickCapture() {
         const char* reason = g_cap.failReason ? g_cap.failReason : "fg not confirmed";
         // A phase that finished measuring before the fault (fault lands after its confirm, before its
         // rollover) keeps its summary row; a pending phase never measured, so writing one would report
-        // an empty window as data.
-        if (!g_cap.pendingConfirm && !g_cap.pendingOff) capWriteSummaryLine(cur);
+        // an empty window as data. A capApplyPhase refusal (setFrameGenBackend) faults with both pending
+        // flags false and no phase_start ever emitted, so pending alone does not cover it: !failed here
+        // keeps the finished-before-fault row (400673b) and drops only the never-started one.
+        if (!g_cap.failed && !g_cap.pendingConfirm && !g_cap.pendingOff) capWriteSummaryLine(cur);
         capEvent("capture_fault", reason);
         g_cap.summary << "result: FAILED (" << reason << ")\n";
         capFinish();  // never reentrant from capApplyPhase; runs here from tickCapture's failed-check
