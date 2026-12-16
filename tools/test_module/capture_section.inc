@@ -29,6 +29,10 @@ struct Capture {
     const char* failReason = nullptr;  // why the capture faulted; set at the fault site with tickCapture's teardown
     double pendingSinceMs = 0;    // when the current phase started waiting for FG confirm
     bool pausedLogged = false;    // Fix D edge-trigger: pause logged once per episode
+    int menuWanted = -1;          // r10: the menu state capSetMenu last asked for (-1 none); tickCapture verifies it landed
+    double menuWantedSinceMs = 0; // when that request was posted, for the bounded re-post window
+    HWND menuHwnd = nullptr;      // r10: the game window capSetMenu posted to, reused by tickCapture's bounded re-post
+    bool menuOpenedByCapture = false;  // r10: teardown reopens the menu only if a capture phase hid it
     int fgMultiplier = 2;             // Fix P-A/Q3: [FrameGeneration] Multiplier, read at capture start (diagnostic)
     std::vector<CapPhase> phases;
     size_t current = 0;
@@ -167,15 +171,27 @@ BOOL CALLBACK capEnumWindow(HWND hwnd, LPARAM lp) {
 }
 
 // The menu is toggled by F5; post the key to the game window so EDPE handles it as a normal key press.
+// r10: a posted F5 can be swallowed (focus loss, raw-input path), so the request is remembered and
+// tickCapture verifies it landed, re-posting within a bounded window before faulting. capSetMenu runs
+// on the present thread (capApplyPhase/capFinish); verification runs in tickCapture, same thread.
 void capSetMenu(int wanted) {
-    if (wanted < 0 || (g_host->menuVisible() ? 1 : 0) == wanted) return;
+    if (wanted < 0) return;
+    const bool visible = g_host->menuVisible() ? true : false;
+    if ((visible ? 1 : 0) == wanted) {
+        g_cap.menuWanted = -1;  // already in the wanted state: nothing to verify
+        if (wanted == 0) g_cap.menuOpenedByCapture = true;  // capture hid it: teardown must reopen
+        return;
+    }
+    g_cap.menuWanted = wanted;
+    g_cap.menuWantedSinceMs = nowMs();
     CapWindowSearch s;
     s.pid = GetCurrentProcessId();
     EnumWindows(capEnumWindow, reinterpret_cast<LPARAM>(&s));
     if (!s.best) {
         g_host->log(L"EDPE debug: capture could not find the game window to toggle the menu");
-        return;
+        return;  // r10: menuWanted stays set: tickCapture re-posts if a window shows up later, or faults at the timeout
     }
+    g_cap.menuHwnd = s.best;  // reused by tickCapture's bounded re-post
     PostMessageW(s.best, WM_KEYDOWN, VK_F5, 1);
     PostMessageW(s.best, WM_KEYUP, VK_F5, static_cast<LPARAM>(0xC0000001));
 }
@@ -365,6 +381,8 @@ void startCapture(int provider) {
     g_cap.failReason = nullptr;
     g_cap.pendingSinceMs = 0;
     g_cap.pausedLogged = false;
+    g_cap.menuWanted = -1;  // r10: no pending menu request at capture start
+    g_cap.menuOpenedByCapture = false;  // r10: teardown reopens only if a phase hides the menu
     g_cap.bannerUntilMs = 0;  // a new capture inside the previous verdict's 5 s window must not show the stale FINISHED/FAILED banner
     g_cap.current = 0;
     g_cap.frames = 0;
@@ -416,6 +434,9 @@ void tickCapture() {
     const double now = nowMs();
 
     if (g_cap.finishing) {
+        // r10: clear any pending menu request: capFinish's teardown must not fault over a toggle
+        // that never verified, and tickCapture stops running once active goes false anyway.
+        g_cap.menuWanted = -1;
         const bool done = !g_cap.pm || WaitForSingleObject(g_cap.pm, 0) == WAIT_OBJECT_0;
         if (done || now >= g_cap.finishDeadlineMs) {
             if (g_cap.pm) {
@@ -429,7 +450,9 @@ void tickCapture() {
             // Reopen the menu and report the verdict: an "on+nomenu" phase hid it, and without this
             // the player sees nothing at all when a capture faults (owner report 2026-12-11: after
             // an FSR3 capture fault the overlay never came back and there was no completion signal).
-            capSetMenu(1);
+            // r10: reopen only if a capture phase actually hid the menu (menuOpenedByCapture); a
+            // user who closed it before or during a leave-only sequence must not have it forced open.
+            if (g_cap.menuOpenedByCapture) capSetMenu(1);
             g_cap.statusText = g_cap.failed
                 ? "capture FAILED: " + std::string(g_cap.failReason ? g_cap.failReason : "see edpe.log")
                 : "capture finished";
@@ -445,6 +468,30 @@ void tickCapture() {
     }
 
     ++g_cap.frames;
+
+    // r10: verify a menu request landed. A posted F5 can be swallowed (focus loss); without this
+    // an "off" phase measures with the wrong menu state, or a hidden-menu capture never comes back.
+    // Re-post within a bounded window (same 2 s budget as the FG confirms), then fault distinctly.
+    if (g_cap.menuWanted >= 0) {
+        const int vis = g_host->menuVisible() ? 1 : 0;
+        if (vis == g_cap.menuWanted) {
+            g_cap.menuWanted = -1;
+        } else if (now - g_cap.menuWantedSinceMs >= kFgConfirmTimeoutMs) {
+            g_host->log(L"EDPE debug: capture fault, menu toggle did not take effect");
+            g_cap.failed = true;
+            g_cap.failReason = "menu toggle not applied";
+        } else {
+            if (g_cap.menuHwnd) {  // re-post to the window capSetMenu found; if none was found, wait for one
+                PostMessageW(g_cap.menuHwnd, WM_KEYDOWN, VK_F5, 1);
+                PostMessageW(g_cap.menuHwnd, WM_KEYUP, VK_F5, static_cast<LPARAM>(0xC0000001));
+            } else {
+                CapWindowSearch s;
+                s.pid = GetCurrentProcessId();
+                EnumWindows(capEnumWindow, reinterpret_cast<LPARAM>(&s));
+                if (s.best) { g_cap.menuHwnd = s.best; }
+            }
+        }
+    }
 
     // One getFrameGenState read per frame, reused by the pending gate and Fix D.
     int cfg = 0, act = 0, pau = 0;
