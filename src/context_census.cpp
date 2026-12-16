@@ -16412,6 +16412,13 @@ extern "C" int WINAPI EdpeSceneDepthCandidate() {
 // names into every release build. Instead __declspec(dllexport) on the definitions emits them into
 // the export table directly, so `dumpbin /exports` shows them in a test build (EDPE_TEST_EXPORTS)
 // while a default build contains neither the functions nor the names.
+// Export name: EDPE_ prefix, matching every other test export (EDPE_ObservedPresentCount,
+// EDPE_TestFgPresent, EDPE_SetJitterTestOverride) and what hookbench resolves by name
+// (tools/hookbench/hookbench.cpp GetProcAddress). The old build f87e263 mapped the internal
+// Edpe* symbol to an EDPE_ export name via a .def text append; keep the public name identical
+// so existing hookbench builds and run.ps1 probes work unchanged.
+#pragma comment(linker, "/export:EDPE_BeginDrawHooksForTest=EdpeBeginDrawHooksForTest")
+#pragma comment(linker, "/export:EDPE_SetSceneDepthForTest=EdpeSetSceneDepthForTest")
 extern "C" __declspec(dllexport) BOOL WINAPI EdpeBeginDrawHooksForTest() {
     std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
     beginHudDrawProbe();
