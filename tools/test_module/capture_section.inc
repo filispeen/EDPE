@@ -186,7 +186,7 @@ BOOL CALLBACK capEnumWindow(HWND hwnd, LPARAM lp) {
 }
 
 // The menu is toggled by F5; post the key to the game window so EDPE handles it as a normal key press.
-// r10: a posted F5 can be swallowed (focus loss, raw-input path), so the request is remembered and
+// A posted F5 can be swallowed (focus loss, raw-input path), so the request is remembered and
 // tickCapture verifies it landed, re-posting within a bounded window before faulting. capSetMenu runs
 // on the present thread (capApplyPhase/capFinish); verification runs in tickCapture, same thread.
 void capSetMenu(int wanted) {
@@ -199,12 +199,13 @@ void capSetMenu(int wanted) {
     }
     g_cap.menuWanted = wanted;
     g_cap.menuWantedSinceMs = nowMs();
+    g_cap.menuDeadlineFrame = false;  // new window: the grace re-post is available again
     CapWindowSearch s;
     s.pid = GetCurrentProcessId();
     EnumWindows(capEnumWindow, reinterpret_cast<LPARAM>(&s));
     if (!s.best) {
         g_host->log(L"EDPE debug: capture could not find the game window to toggle the menu");
-        return;  // r10: menuWanted stays set: tickCapture re-posts if a window shows up later, or faults at the timeout
+        return;  // menuWanted stays set: tickCapture re-posts if a window shows up later, or faults at the timeout
     }
     g_cap.menuHwnd = s.best;  // reused by tickCapture's bounded re-post
     PostMessageW(s.best, WM_KEYDOWN, VK_F5, 1);
@@ -523,7 +524,7 @@ void tickCapture() {
 
     ++g_cap.frames;
 
-    // r10: verify a menu request landed. A posted F5 can be swallowed (focus loss); without this
+    // Verify a menu request landed. A posted F5 can be swallowed (focus loss); without this
     // an "off" phase measures with the wrong menu state, or a hidden-menu capture never comes back.
     // Re-post within a bounded window (same 2 s budget as the FG confirms), then fault distinctly.
     if (g_cap.menuWanted >= 0) {
@@ -532,12 +533,11 @@ void tickCapture() {
             g_cap.menuWanted = -1;
             g_cap.menuDeadlineFrame = false;  // window ended matched: reset the deadline flag with it
         } else if (now - g_cap.menuWantedSinceMs >= kFgConfirmTimeoutMs) {
-            // Deadline: the first tick past the window re-posts once more, do not fault yet. An F5
-            // delivered on this very frame toggles the menu after the read above; faulting here would
-            // kill a capture that actually took effect. The next tick sees vis == menuWanted and
-            // clears; only a still mismatched state faults there (one tick past the window, with the
-            // reason logged). A late-but-healthy toggle is safe: menu_visible flips synchronously in
-            // the wndproc before the next tick (docs/branches/tools-debugmodule-fixes findings F1/F2).
+            // Deadline: the first tick past the window re-posts once, do not fault yet — an F5
+            // delivered on this very frame toggles the menu after the read above, and faulting
+            // here would kill a capture that actually took effect. The next tick clears on a
+            // matched state; only a still mismatched state faults (one tick past the window,
+            // reason logged). Late toggles are safe: menu_visible flips synchronously in the wndproc.
             if (g_cap.menuDeadlineFrame) {
                 g_host->log(L"EDPE debug: capture fault, menu toggle not confirmed");
                 g_cap.failed = true;
