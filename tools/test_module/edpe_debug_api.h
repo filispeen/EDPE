@@ -121,15 +121,9 @@ struct EdpeDebugHost {
     int (*dredArmed)(void);                         // 1 once DRED settings were forced on this session
     int (*dredTrackedCount)(void);                  // bridge devices currently tracked for removal reporting
 
-    // ABI v2.3: the v2.2 wantsFrame member was REMOVED from this host table while still
-    // unreleased (same PR, never shipped — no host/module pair in the field depends on it).
-    // It asked the host whether the module wants a frame: the answer lives in the module, so
-    // asking through a host callback was a detour. It now lives on EdpeDebugModule below.
-    // Verified unreleased (owner round 9 review): no v2.2 tag exists, EDPE_DEBUG_API_MINOR
-    // went 2→3 in the same PR that removed this member, and edpe-test.ps1 ships no prebuilt
-    // module — a stale v2.2 module could only come from that unreleased tree, so the major
-    // handshake is the whole compat story. If a v2.2 artifact ever ships, pin this removal
-    // behind a minor check instead.
+    // ABI v2.3: the unreleased v2.2 host.wantsFrame member was removed here (never tagged,
+    // never shipped). wantsFrame flows module→host, so it lives on EdpeDebugModule below.
+    // If a v2.2 artifact ever ships, pin this removal behind a minor check instead.
 };
 
 struct EdpeDebugModule {
@@ -142,21 +136,15 @@ struct EdpeDebugModule {
     void (*tick)(void);
 
     // ABI v2.3 (appended at the end: every existing member keeps its offset; minor bump).
-    // 1 while the module wants a per-frame draw even with the EDPE menu closed — a running
-    // self-test or an active capture banner (implWantsFrame, test_module.cpp: the status text
-    // is never cleared, so it is deliberately NOT a trigger — it would keep the overlay alive
-    // forever after the first run; a finished capture's verdict banner is cleared at expiry by
-    // implWantsFrame itself, so the latch cannot stick). wantsFrame flows module→host,
-    // so it lives on THIS table: an inline global in a shared header would give dxgi.dll and
-    // edpe_debug.dll one instance each (the module would write its copy, the host read its
-    // own — always 0). The host calls it through the function pointer, across the DLL
-    // boundary. Contract: the host zero-fills this table before init() (debug_hook.cpp's
-    // tryLoad does ZeroMemory explicitly) and null-checks the pointer at every call site, so
-    // a pre-v2.3 module leaves it NULL and never asks for a frame on its own. No size-gate
-    // constants: the null-check is the single compat contract. Hot-path rule (owner round 9
-    // review): wantsFrame() MUST be a pure flag read — no I/O, no locks, no allocation. The
-    // host calls it once per presented frame; a blocking implementation defeats UiOnPresent's
-    // early return and runs the full overlay path every frame.
+    // 1 while a self-test runs or a capture banner is active (implWantsFrame, test_module.cpp).
+    // statusText is never cleared, so it is deliberately NOT a trigger; the verdict banner is
+    // cleared at expiry by implWantsFrame itself, so the latch cannot stick. An inline global
+    // in a shared header would give dxgi.dll and edpe_debug.dll one instance each — the host
+    // would always read 0; hence this function pointer across the DLL boundary. Contract: the
+    // host zero-fills this table before init() and null-checks at every call site — the
+    // null-check is the single compat contract, no size-gate constants. Hot-path rule:
+    // wantsFrame() MUST be a pure flag read — no I/O, no locks, no allocation; a blocking
+    // implementation defeats UiOnPresent's early return every frame.
     int (*wantsFrame)(void);                        // 1 while a self-test runs or a capture banner is active
 };
 
