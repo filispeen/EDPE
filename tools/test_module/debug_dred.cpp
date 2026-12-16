@@ -255,8 +255,12 @@ void EdpeDredPoll() {
     static ULONGLONG s_lastRefresh = 0;
     const ULONGLONG now = GetTickCount64();
     if (now - s_lastRefresh >= 1000) {
-        s_lastRefresh = now;
+        // Stamp AFTER the refresh (owner #58 round 9): stamping first lets a refresh whose file
+        // read started before hostSetDredEnabled's ini write (debug_hook.cpp) store the stale
+        // value after the checkbox's cache store, so the poll reads off and re-arm waits a full
+        // second. Stamping last costs at most one extra read-only refresh per window.
         EdpeDebugDredRefresh();
+        s_lastRefresh = now;
         if (!EdpeDebugDredEnabled()) return;  // the re-read turned it off: no DRED calls this frame
     }
     // Snapshot raw pointers + reported flags under the lock, then run every COM query and the
