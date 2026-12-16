@@ -31,7 +31,7 @@ struct Capture {
     bool pausedLogged = false;    // Fix D edge-trigger: pause logged once per episode
     int menuWanted = -1;          // r10: the menu state capSetMenu last asked for (-1 none); tickCapture verifies it landed
     double menuWantedSinceMs = 0; // when that request was posted, for the bounded re-post window
-    bool menuDeadlineFrame = false;  // first tick past the re-post window re-posted once; the next still-mismatched tick faults
+    bool menuDeadlineFrame = false;  // re-posted every tick while pending; at the deadline one grace re-post if a window is known, next past-window mismatch faults
     HWND menuHwnd = nullptr;      // r10: the game window capSetMenu posted to, reused by tickCapture's bounded re-post
     double cadenceOkSinceMs = 0;  // r12: first frame of the current >=1 s cadence-good streak in pendingOff (0 = no streak)
     bool menuOpenedByCapture = false;  // r10: teardown reopens the menu only if a capture phase hid it
@@ -207,7 +207,7 @@ void capSetMenu(int wanted) {
     EnumWindows(capEnumWindow, reinterpret_cast<LPARAM>(&s));
     if (!s.best) {
         g_host->log(L"EDPE debug: capture could not find the game window to toggle the menu");
-        return;  // menuWanted stays set: tickCapture re-posts if a window shows up later, or faults at the timeout
+        return;  // menuWanted stays set: tickCapture's window scan adopts a window later and re-posts on the next such tick, or the deadline faults
     }
     g_cap.menuHwnd = s.best;  // reused by tickCapture's bounded re-post
     PostMessageW(s.best, WM_KEYDOWN, VK_F5, 1);
@@ -546,7 +546,7 @@ void tickCapture() {
                 g_cap.failReason = "menu toggle not confirmed";
             } else {
                 g_cap.menuDeadlineFrame = true;
-                if (g_cap.menuHwnd) {  // no window ever found: nothing to re-post, the next tick faults
+                if (g_cap.menuHwnd) {  // no window at the deadline: nothing re-posts here; a window adopted by the pre-deadline scan re-posts on a later tick, otherwise the next past-window tick faults
                     PostMessageW(g_cap.menuHwnd, WM_KEYDOWN, VK_F5, 1);
                     PostMessageW(g_cap.menuHwnd, WM_KEYUP, VK_F5, static_cast<LPARAM>(0xC0000001));
                 }
