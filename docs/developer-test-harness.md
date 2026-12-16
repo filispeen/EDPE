@@ -31,7 +31,9 @@ The module talks to the hook through a versioned C ABI (`tools/test_module/edpe_
 ## Requirements
 
 - Windows 10 or 11 x64 and the EDPE build requirements from `BUILD.md` (Visual Studio 2022 C++ tools, CMake, Git). Run from an x64 Developer PowerShell.
-- Python 3, used by `apply_hook.py` (legacy) and the capture timeline in `Collect`.
+- Python 3, used by the capture timeline in `Collect` and — for legacy pre-test-module refs only —
+  by `apply_hook.py`, which lives in the private analysis repo (`GPU_Performance_Analysis/tools/`),
+  not on this branch (tracked refs never need it).
 - The `external/` folder (SDKs and imgui) in your EDPE checkout, as for any EDPE build.
 - Elite Dangerous installed. The scripted FG capture also needs AMD's PresentMon (`PresentMon-x64.exe`, installed with Adrenalin).
 
@@ -137,7 +139,7 @@ The table lists, per phase: FG state, present modes, fps, frame time p99 and max
 
 ## DRED
 
-EDPE turns D3D12 Device Removed Extended Data on for the devices it creates for the bridge and frame generation when `[Test] Dred=1` in `edpe.ini` (default `0`; the flag is read once per process, see the DRED toggle in `tools/test_module/README.md`). When off, no DRED API is touched. After a device removal, the breadcrumbs and page fault data are written to `edpe.log` lines that start with `EDPE DRED`.
+EDPE turns D3D12 Device Removed Extended Data on for the devices it creates for the bridge and frame generation when `[Test] Dred=1` in `edpe.ini` (default `0`; the flag is refreshed from disk on a ~1 s throttle — at bridge start and on the throttled tick/poll refreshes, see the DRED toggle in `tools/test_module/README.md` — so a mid-session ini edit takes effect within a second without a restart). When off, no DRED API is touched. After a device removal, the breadcrumbs and page fault data are written to `edpe.log` lines that start with `EDPE DRED`.
 
 ## Developer builds only: safety rules
 
