@@ -779,6 +779,7 @@ static float s_current_frame_dt = 0.01667f;
 
 static std::atomic<bool> s_inside_main_scene{false};
 static std::atomic<bool> s_in_edpe_present{false};
+static thread_local bool s_internal_om_bypass = false;
 static edpe::ProjectionJitter s_injected_jitter{};
 static unsigned long long s_jitter_injected_frame = ~0ull;
 static std::atomic<unsigned long long> s_cb0_jittered_frame{~0ull};
@@ -16250,7 +16251,7 @@ OMSetRenderTargetsAndUnorderedAccessViewsFn resolveOriginalOMUav(ID3D11DeviceCon
 void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, UINT count,
     ID3D11RenderTargetView* const* targets, ID3D11DepthStencilView* dsv) {
     OMSetRenderTargetsFn forward = resolveOriginalOM(context);
-    if (g_is_evaluating_upscaler.load(std::memory_order_acquire)) {
+    if (s_internal_om_bypass || g_is_evaluating_upscaler.load(std::memory_order_acquire)) {
         if (forward) forward(context, count, targets, dsv);
         return;
     }
@@ -16312,7 +16313,7 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
     ID3D11UnorderedAccessView* const* uavs,
     const UINT* initialCounts) {
     OMSetRenderTargetsAndUnorderedAccessViewsFn forward = resolveOriginalOMUav(context);
-    if (g_is_evaluating_upscaler.load(std::memory_order_acquire)) {
+    if (s_internal_om_bypass || g_is_evaluating_upscaler.load(std::memory_order_acquire)) {
         if (forward) forward(context, numRTVs, targets, dsv, uavStartSlot, numUAVs, uavs, initialCounts);
         return;
     }
@@ -17783,6 +17784,12 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             EdpeLog(subMsg);
         }
     }
+}
+
+bool ContextCensusSetInternalOmBypass(bool active) {
+    const bool prev = s_internal_om_bypass;
+    s_internal_om_bypass = active;
+    return prev;
 }
 
 void ContextCensusAfterOverlay(IDXGISwapChain* swap_chain, UINT flags) {

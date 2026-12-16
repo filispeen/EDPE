@@ -239,6 +239,24 @@ int main() {
             isFlipSwapEffect(DXGI_SWAP_EFFECT_DISCARD)) {
             return fail(46, "isFlipSwapEffect mismatch");
         }
+
+        DXGI_FORMAT fmt1 = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        sanitizeD3d11FlipResizeFormat(true, fmt1);
+        DXGI_FORMAT fmt2 = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        sanitizeD3d11FlipResizeFormat(true, fmt2);
+        DXGI_FORMAT fmt3 = DXGI_FORMAT_UNKNOWN;
+        sanitizeD3d11FlipResizeFormat(true, fmt3);
+        DXGI_FORMAT fmt4 = DXGI_FORMAT_R10G10B10A2_UNORM;
+        sanitizeD3d11FlipResizeFormat(true, fmt4);
+        DXGI_FORMAT fmt5 = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        sanitizeD3d11FlipResizeFormat(false, fmt5);
+        if (fmt1 != DXGI_FORMAT_R8G8B8A8_UNORM ||
+            fmt2 != DXGI_FORMAT_B8G8R8A8_UNORM ||
+            fmt3 != DXGI_FORMAT_UNKNOWN ||
+            fmt4 != DXGI_FORMAT_R10G10B10A2_UNORM ||
+            fmt5 != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+            return fail(47, "sanitizeD3d11FlipResizeFormat mismatch");
+        }
     }
 
     // 6. Fail-open retry when Flip swapchain creation fails.

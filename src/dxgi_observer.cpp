@@ -29,6 +29,7 @@ namespace {
 constexpr size_t kCreateSwapChain = 10;
 constexpr size_t kCreateSwapChainForHwnd = 15;
 constexpr size_t kPresent = 8;
+constexpr size_t kSetFullscreenState = 10;
 constexpr size_t kPresent1 = 22;
 constexpr size_t kAddRef = 1;
 constexpr size_t kRelease = 2;
@@ -45,7 +46,9 @@ struct HookTable {
     bool nativeFlipModel = false;
     bool tearingEnabled = false;
     bool presentTearingBlocked = false;
+    bool needsResizeAfterFullscreen = false;
     UINT flipBufferCount = 0;
+    uint64_t resizeGen = 0;
 };
 
 std::atomic<unsigned long long> present_count{0};
@@ -108,10 +111,170 @@ using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, 
 using CreateSwapChainForHwndFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND,
     const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using SetFullscreenStateFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, BOOL, IDXGIOutput*);
 using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(IUnknown*);
 using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 using ResizeBuffers1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*, IUnknown* const*);
+
+struct ScopedInternalOmBypass {
+    bool prev = ContextCensusSetInternalOmBypass(true);
+    ~ScopedInternalOmBypass() { ContextCensusSetInternalOmBypass(prev); }
+};
+
+struct ScopedFlipOmRestore {
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11RenderTargetView* rtvs[8]{};
+    ID3D11DepthStencilView* dsv = nullptr;
+    ID3D11UnorderedAccessView* uavs[8]{};
+    bool captured = false;
+
+    ~ScopedFlipOmRestore() { releaseAll(); }
+
+    void capture(IDXGISwapChain* swap_chain) {
+        releaseAll();
+        if (!swap_chain) return;
+        ID3D11Device* dev = nullptr;
+        if (FAILED(swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) || !dev) {
+            return;
+        }
+        dev->GetImmediateContext(&ctx);
+        dev->Release();
+        if (!ctx) return;
+        ctx->OMGetRenderTargetsAndUnorderedAccessViews(8, rtvs, &dsv, 0, 8, uavs);
+        captured = true;
+    }
+
+    void restoreAndRelease() {
+        if (captured && ctx) {
+            UINT numRtvs = 0;
+            for (UINT i = 0; i < 8; ++i) {
+                if (rtvs[i]) numRtvs = i + 1;
+            }
+            UINT firstUav = 8;
+            UINT lastUav = 0;
+            for (UINT i = 0; i < 8; ++i) {
+                if (uavs[i]) {
+                    if (firstUav == 8) firstUav = i;
+                    lastUav = i;
+                }
+            }
+            if (firstUav < 8) {
+                const UINT numUavs = lastUav - firstUav + 1;
+                if (firstUav >= numRtvs && firstUav + numUavs <= 8) {
+                    ScopedInternalOmBypass omBypass;
+                    ctx->OMSetRenderTargetsAndUnorderedAccessViews(
+                        numRtvs, rtvs, dsv, firstUav, numUavs, &uavs[firstUav], nullptr);
+                }
+            } else if (numRtvs > 0 || dsv != nullptr) {
+                ScopedInternalOmBypass omBypass;
+                ctx->OMSetRenderTargets(numRtvs, rtvs, dsv);
+            }
+        }
+        releaseAll();
+    }
+
+    void releaseAll() {
+        for (auto*& rtv : rtvs) {
+            if (rtv) { rtv->Release(); rtv = nullptr; }
+        }
+        if (dsv) { dsv->Release(); dsv = nullptr; }
+        for (auto*& uav : uavs) {
+            if (uav) { uav->Release(); uav = nullptr; }
+        }
+        if (ctx) { ctx->Release(); ctx = nullptr; }
+        captured = false;
+    }
+};
+
+bool tryRecoverFlipSwapChainAfterFullscreen(IDXGISwapChain* swap_chain, HookTable* tbl, bool& exclusiveFs) {
+    if (!swap_chain || !tbl) return false;
+
+    UiOnResize(swap_chain);
+    edpe::FgRuntime::instance().onResize(swap_chain);
+    ContextCensusOnResize(swap_chain);
+
+    ID3D11Device* dev = nullptr;
+    if (SUCCEEDED(swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) && dev) {
+        ID3D11DeviceContext* ctx = nullptr;
+        dev->GetImmediateContext(&ctx);
+        if (ctx) {
+            {
+                ScopedInternalOmBypass omBypass;
+                ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            }
+            ctx->Flush();
+            ctx->Release();
+        }
+        dev->Release();
+    }
+
+    DXGI_SWAP_CHAIN_DESC scDesc{};
+    UINT rFlags = SUCCEEDED(swap_chain->GetDesc(&scDesc)) ? scDesc.Flags : 0u;
+    UINT rCount = 0u;
+    edpe::sanitizeD3d11FlipResizeParams(tbl->flipUpgraded, tbl->tearingEnabled, rCount, rFlags);
+
+    const auto origResize = reinterpret_cast<ResizeBuffersFn>(tbl->original[kResizeBuffers]);
+    const HRESULT rzHr = origResize(swap_chain, 0, 0, 0, DXGI_FORMAT_UNKNOWN, rFlags);
+    if (SUCCEEDED(rzHr)) {
+        tbl->needsResizeAfterFullscreen = false;
+        ++tbl->resizeGen;
+        wchar_t msg[160]{};
+        swprintf_s(msg, L"EDPE: PRES-01 auto-completed ResizeBuffers after fullscreen transition (fs=%d)",
+            exclusiveFs ? 1 : 0);
+        EdpeLog(msg);
+        return true;
+    }
+
+    if (tbl->flipUpgraded && exclusiveFs) {
+        const auto origSetFs = reinterpret_cast<SetFullscreenStateFn>(tbl->original[kSetFullscreenState]);
+        origSetFs(swap_chain, FALSE, nullptr);
+        exclusiveFs = false;
+        s_observedExclusiveFullscreen.store(false, std::memory_order_release);
+        tbl->needsResizeAfterFullscreen = false;
+        wchar_t msg[224]{};
+        swprintf_s(msg,
+            L"EDPE: PRES-01 post-SetFullscreenState ResizeBuffers failed (hr=0x%08X); reverted to Borderless to prevent freeze (set [Latency] D3D11FlipModel=0 for legacy Exclusive Fullscreen)",
+            static_cast<unsigned>(rzHr));
+        EdpeLog(msg);
+        return true;
+    }
+
+    tbl->needsResizeAfterFullscreen = false;
+    wchar_t msg[160]{};
+    swprintf_s(msg, L"EDPE: PRES-01 post-SetFullscreenState ResizeBuffers failed (hr=0x%08X)",
+        static_cast<unsigned>(rzHr));
+    EdpeLog(msg);
+    return false;
+}
+
+HRESULT STDMETHODCALLTYPE observedSetFullscreenState(IDXGISwapChain* swap_chain,
+    BOOL fullscreen, IDXGIOutput* target) {
+    auto* tbl = tableOf(swap_chain);
+    const auto origSetFs = reinterpret_cast<SetFullscreenStateFn>(tbl->original[kSetFullscreenState]);
+    const uint64_t rzGenBefore = tbl->resizeGen;
+
+    UiOnResize(swap_chain);
+    edpe::FgRuntime::instance().onResize(swap_chain);
+    edpe::FrameLimiter::instance().invalidateDisplayRefresh();
+    edpe::LatencyManager::instance().onResizeOrFgTransition();
+    s_resetPacingQpc.store(true, std::memory_order_release);
+    ContextCensusOnResize(swap_chain);
+
+    const HRESULT hr = origSetFs(swap_chain, fullscreen, target);
+    wchar_t msg[160]{};
+    swprintf_s(msg, L"EDPE: SetFullscreenState(fullscreen=%d, flip=%d, hr=0x%08X)",
+        fullscreen ? 1 : 0, (tbl->flipUpgraded || tbl->nativeFlipModel) ? 1 : 0, static_cast<unsigned>(hr));
+    EdpeLog(msg);
+
+    if (SUCCEEDED(hr)) {
+        s_observedExclusiveFullscreen.store(fullscreen != FALSE, std::memory_order_release);
+        if ((tbl->flipUpgraded || tbl->nativeFlipModel) && tbl->resizeGen == rzGenBefore) {
+            tbl->needsResizeAfterFullscreen = true;
+        }
+    }
+    return hr;
+}
 
 ULONG STDMETHODCALLTYPE observedRelease(IUnknown* object) {
     auto* table = tableOf(object);
@@ -143,6 +306,7 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers(IDXGISwapChain* swap_chain, UINT
     const bool flipUpgraded = tbl->flipUpgraded;
     const bool tearingEnabled = tbl->tearingEnabled;
     const auto original = reinterpret_cast<ResizeBuffersFn>(tbl->original[kResizeBuffers]);
+    edpe::sanitizeD3d11FlipResizeFormat(flipUpgraded, format);
     edpe::sanitizeD3d11FlipResizeParams(flipUpgraded, tearingEnabled, buffer_count, flags);
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
@@ -151,9 +315,20 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers(IDXGISwapChain* swap_chain, UINT
     s_resetPacingQpc.store(true, std::memory_order_release);
     ContextCensusOnResize(swap_chain);
     const HRESULT hr = original(swap_chain, buffer_count, width, height, format, flags);
-    if (SUCCEEDED(hr) && buffer_count != 0 && flipUpgraded) {
-        tbl->flipBufferCount = buffer_count;
-        s_observedFlipBufferCount.store(buffer_count, std::memory_order_release);
+    if (SUCCEEDED(hr)) {
+        tbl->needsResizeAfterFullscreen = false;
+        ++tbl->resizeGen;
+        if (buffer_count != 0 && flipUpgraded) {
+            tbl->flipBufferCount = buffer_count;
+            s_observedFlipBufferCount.store(buffer_count, std::memory_order_release);
+        }
+    } else {
+        wchar_t msg[224]{};
+        swprintf_s(msg,
+            L"EDPE: ResizeBuffers failed (hr=0x%08X, buf=%u, %ux%u, fmt=%u, flags=0x%X, flip=%d)",
+            static_cast<unsigned>(hr), buffer_count, width, height,
+            static_cast<unsigned>(format), flags, flipUpgraded ? 1 : 0);
+        EdpeLog(msg);
     }
     return hr;
 }
@@ -165,6 +340,7 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers1(IDXGISwapChain3* swap_chain, UI
     const bool flipUpgraded = tbl->flipUpgraded;
     const bool tearingEnabled = tbl->tearingEnabled;
     const auto original = reinterpret_cast<ResizeBuffers1Fn>(tbl->original[kResizeBuffers1]);
+    edpe::sanitizeD3d11FlipResizeFormat(flipUpgraded, format);
     edpe::sanitizeD3d11FlipResizeParams(flipUpgraded, tearingEnabled, buffer_count, flags);
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
@@ -174,9 +350,20 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers1(IDXGISwapChain3* swap_chain, UI
     ContextCensusOnResize(swap_chain);
     const HRESULT hr = original(swap_chain, buffer_count, width, height, format, flags,
         creation_node_mask, present_queue);
-    if (SUCCEEDED(hr) && buffer_count != 0 && flipUpgraded) {
-        tbl->flipBufferCount = buffer_count;
-        s_observedFlipBufferCount.store(buffer_count, std::memory_order_release);
+    if (SUCCEEDED(hr)) {
+        tbl->needsResizeAfterFullscreen = false;
+        ++tbl->resizeGen;
+        if (buffer_count != 0 && flipUpgraded) {
+            tbl->flipBufferCount = buffer_count;
+            s_observedFlipBufferCount.store(buffer_count, std::memory_order_release);
+        }
+    } else {
+        wchar_t msg[224]{};
+        swprintf_s(msg,
+            L"EDPE: ResizeBuffers1 failed (hr=0x%08X, buf=%u, %ux%u, fmt=%u, flags=0x%X, flip=%d)",
+            static_cast<unsigned>(hr), buffer_count, width, height,
+            static_cast<unsigned>(format), flags, flipUpgraded ? 1 : 0);
+        EdpeLog(msg);
     }
     return hr;
 }
@@ -538,8 +725,21 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         result = fgPresentHr;
     } else {
         bool exclusiveFs = false;
-        const UINT presentFlags = resolvePresentFlags(flags, &exclusiveFs);
+        UINT presentFlags = resolvePresentFlags(flags, &exclusiveFs);
+        bool recoveredThisFrame = false;
+        if (tbl->needsResizeAfterFullscreen && (flipUpgraded || nativeFlipModel) && !(flags & DXGI_PRESENT_TEST)) {
+            recoveredThisFrame = true;
+            if (tryRecoverFlipSwapChainAfterFullscreen(swap_chain, tbl, exclusiveFs)) {
+                presentFlags = resolvePresentFlags(flags, &exclusiveFs);
+            }
+        }
         s_observedExclusiveFullscreen.store(exclusiveFs, std::memory_order_release);
+
+        ScopedFlipOmRestore omRestore;
+        if (flipUpgraded && !(flags & DXGI_PRESENT_TEST)) {
+            omRestore.capture(swap_chain);
+        }
+
         edpe::LatencyManager::instance().onPrePresent(false, (flags & DXGI_PRESENT_TEST) != 0);
         result = callOriginalPresent(presentFlags);
         if (result == DXGI_ERROR_INVALID_CALL &&
@@ -548,7 +748,29 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
             (flags & DXGI_PRESENT_ALLOW_TEARING) == 0) {
             tbl->presentTearingBlocked = true;
             EdpeLog(L"EDPE: PRES-01 DXGI_PRESENT_ALLOW_TEARING rejected (DXGI_ERROR_INVALID_CALL); disabling tearing flag and retrying Present");
-            result = callOriginalPresent(flags);
+            presentFlags = flags;
+            result = callOriginalPresent(presentFlags);
+        }
+        if (result == DXGI_ERROR_INVALID_CALL &&
+            (flipUpgraded || nativeFlipModel) &&
+            !recoveredThisFrame &&
+            !(flags & DXGI_PRESENT_TEST)) {
+            omRestore.releaseAll();
+            recoveredThisFrame = true;
+            BOOL isFs = FALSE;
+            if (SUCCEEDED(swap_chain->GetFullscreenState(&isFs, nullptr))) {
+                exclusiveFs = (isFs != FALSE);
+            }
+            if (tryRecoverFlipSwapChainAfterFullscreen(swap_chain, tbl, exclusiveFs)) {
+                presentFlags = resolvePresentFlags(flags, &exclusiveFs);
+                s_observedExclusiveFullscreen.store(exclusiveFs, std::memory_order_release);
+                result = callOriginalPresent(presentFlags);
+            }
+        }
+        if (SUCCEEDED(result)) {
+            omRestore.restoreAndRelease();
+        } else {
+            omRestore.releaseAll();
         }
     }
     edpe::setLastD3D11HResult(result);
@@ -658,6 +880,7 @@ void observeSwapChain(IDXGISwapChain* swap_chain,
         tbl->tearingEnabled = tearingEnabled;
         tbl->presentTearingBlocked = false;
         tbl->flipBufferCount = resolvedBuffers;
+        tbl->methods[kSetFullscreenState] = reinterpret_cast<void*>(&observedSetFullscreenState);
         tbl->methods[kResizeBuffers] = reinterpret_cast<void*>(&observedResizeBuffers);
         if (methodCount > kPresent1) {
             tbl->methods[kPresent1] = reinterpret_cast<void*>(&observedPresent1);

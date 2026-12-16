@@ -199,6 +199,17 @@ inline D3d11FlipUpgradeResult tryBuildD3d11FlipDesc1(const DXGI_SWAP_CHAIN_DESC1
     return res;
 }
 
+inline void sanitizeD3d11FlipResizeFormat(bool flipUpgraded, DXGI_FORMAT& format) {
+    if (!flipUpgraded) {
+        return;
+    }
+    if (format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+        format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    } else if (format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    }
+}
+
 inline void sanitizeD3d11FlipResizeParams(bool flipUpgraded,
                                           bool tearingEnabled,
                                           UINT& bufferCount,

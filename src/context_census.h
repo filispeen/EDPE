@@ -30,6 +30,7 @@ bool ContextCensusIsObservedSwapChain(IDXGISwapChain* swap_chain);
 void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame, UINT flags);
 void ContextCensusAfterPresent(IDXGISwapChain* swap_chain, UINT flags);
 void ContextCensusAfterOverlay(IDXGISwapChain* swap_chain, UINT flags);
+bool ContextCensusSetInternalOmBypass(bool active);
 void ContextCensusHookDeferredContext(ID3D11DeviceContext* context);
 void ContextCensusHookContext(ID3D11DeviceContext* context);
 void ContextCensusRegisterDevice(ID3D11Device* device, ID3D11DeviceContext* immContext);
