@@ -31,12 +31,16 @@ struct Capture {
     bool pausedLogged = false;    // Fix D edge-trigger: pause logged once per episode
     int menuWanted = -1;          // r10: the menu state capSetMenu last asked for (-1 none); tickCapture verifies it landed
     double menuWantedSinceMs = 0; // when that request was posted, for the bounded re-post window
+    bool menuDeadlineFrame = false;  // first tick past the re-post window re-posted once; the next still-mismatched tick faults
     HWND menuHwnd = nullptr;      // r10: the game window capSetMenu posted to, reused by tickCapture's bounded re-post
     double cadenceOkSinceMs = 0;  // r12: first frame of the current >=1 s cadence-good streak in pendingOff (0 = no streak)
     bool menuOpenedByCapture = false;  // r10: teardown reopens the menu only if a capture phase hid it
     // All four are single-threaded by construction: capSetMenu runs from capApplyPhase and the
     // teardown block of tickCapture, and tickCapture's verification runs in the same tick() pass
     // (test_module.cpp:900) — no second thread reads or writes them, so they need no atomics.
+    // Back-to-back capSetMenu calls (phase rollover) overwrite menuWanted/menuWantedSinceMs: a new
+    // request supersedes the pending one and its verify window restarts; serialization through
+    // capApplyPhase makes this safe (the previous request's phase is already done when it happens).
     int fgMultiplier = 2;             // Fix P-A/Q3: [FrameGeneration] Multiplier, read at capture start (diagnostic)
     std::vector<CapPhase> phases;
     size_t current = 0;
@@ -429,6 +433,7 @@ void startCapture(int provider) {
     g_cap.pendingSinceMs = 0;
     g_cap.pausedLogged = false;
     g_cap.menuWanted = -1;  // r10: no pending menu request at capture start
+    g_cap.menuDeadlineFrame = false;  // fresh verify window: first past-window tick re-posts, second faults
     g_cap.menuOpenedByCapture = false;  // r10: teardown reopens only if a phase hides the menu
     g_cap.bannerUntilMs = 0;  // a new capture inside the previous verdict's 5 s window must not show the stale FINISHED/FAILED banner
     g_cap.current = 0;
@@ -524,13 +529,22 @@ void tickCapture() {
         if (vis == g_cap.menuWanted) {
             g_cap.menuWanted = -1;
         } else if (now - g_cap.menuWantedSinceMs >= kFgConfirmTimeoutMs) {
-            // Deadline frame: re-post once more, do not fault yet. An F5 delivered on this very
-            // frame toggles the menu after the read above; faulting here would kill a capture that
-            // actually took effect. The next tick sees vis == menuWanted and clears; only a still
-            // mismatched state faults there (one tick past the window, with the reason logged).
-            if (g_cap.menuHwnd) {
-                PostMessageW(g_cap.menuHwnd, WM_KEYDOWN, VK_F5, 1);
-                PostMessageW(g_cap.menuHwnd, WM_KEYUP, VK_F5, static_cast<LPARAM>(0xC0000001));
+            // Deadline: the first tick past the window re-posts once more, do not fault yet. An F5
+            // delivered on this very frame toggles the menu after the read above; faulting here would
+            // kill a capture that actually took effect. The next tick sees vis == menuWanted and
+            // clears; only a still mismatched state faults there (one tick past the window, with the
+            // reason logged). A late-but-healthy toggle is safe: menu_visible flips synchronously in
+            // the wndproc before the next tick (docs/branches/tools-debugmodule-fixes findings F1/F2).
+            if (g_cap.menuDeadlineFrame) {
+                g_host->log(L"EDPE debug: capture fault, menu toggle not confirmed");
+                g_cap.failed = true;
+                g_cap.failReason = "menu toggle not confirmed";
+            } else {
+                g_cap.menuDeadlineFrame = true;
+                if (g_cap.menuHwnd) {  // no window ever found: nothing to re-post, the next tick faults
+                    PostMessageW(g_cap.menuHwnd, WM_KEYDOWN, VK_F5, 1);
+                    PostMessageW(g_cap.menuHwnd, WM_KEYUP, VK_F5, static_cast<LPARAM>(0xC0000001));
+                }
             }
         } else {
             if (g_cap.menuHwnd) {  // re-post to the window capSetMenu found; if none was found, wait for one
