@@ -194,7 +194,9 @@ void capSetMenu(int wanted) {
     const bool visible = g_host->menuVisible() ? true : false;
     if ((visible ? 1 : 0) == wanted) {
         g_cap.menuWanted = -1;  // already in the wanted state: nothing to verify
-        if (wanted == 0) g_cap.menuOpenedByCapture = true;  // capture hid it: teardown must reopen
+        if (wanted == 0) g_cap.menuOpenedByCapture = true;  // capture hid it: teardown must reopen; set from
+                                                              // the current visible state, self-heals via
+                                                              // tickCapture's verify window if a queued toggle lands late
         return;
     }
     g_cap.menuWanted = wanted;
@@ -524,7 +526,7 @@ void tickCapture() {
 
     ++g_cap.frames;
 
-    // Verify a menu request landed. A posted F5 can be swallowed (focus loss); without this
+    // Verify a menu request landed. A posted F5 can be swallowed (focus loss) or delayed in the queue; without this
     // an "off" phase measures with the wrong menu state, or a hidden-menu capture never comes back.
     // Re-post within a bounded window (same 2 s budget as the FG confirms), then fault distinctly.
     if (g_cap.menuWanted >= 0) {
