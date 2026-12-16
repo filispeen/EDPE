@@ -14,10 +14,7 @@
 namespace {
 
 struct Tracked {
-    // Reported lives in a side vector (g_reportedFlags, indexed like g_tracked): Tracked must
-    // stay trivially movable — vector<Tracked>::erase shift-assigns elements, and an atomic
-    // member deletes the copy assignment (owner #58 round 8 point 3: reported must be readable
-    // outside the lock without holding g_mutex across COM).
+    // reported lives in g_reportedFlags: Tracked must stay trivially movable for vector::erase.
     ID3D12Device* device12 = nullptr;  // weak: the bridge owns it and unregisters before it releases it
     Microsoft::WRL::ComPtr<ID3D11Device> device11;
 };
@@ -26,14 +23,8 @@ std::mutex g_mutex;
 std::vector<Tracked> g_tracked;
 std::vector<bool> g_reportedFlags;  // parallel to g_tracked, guarded by g_mutex
 
-// [Test] Dred ini read, on EVERY call (the ini path resolves exactly once, std::call_once).
-// The gated wrappers in debug_dred.h and
-// EdpeDebugTick trigger it on first device creation / first tick: a bridge initialized before any
-// EdpeDebugTick, and a session without edpe_debug.dll loaded at all, still arm DRED from the ini.
-// Ordinary code on the render thread; never inside DllMain (loader lock). hostSetDredEnabled
-// (debug_hook.cpp, the developer window's checkbox) writes the ini key and updates the cache
-// directly, so a toggle applies immediately without re-reading. The definition lives at global
-// scope after the namespace: debug_dred.h declares it there (owner #58 round 8 minor).
+// [Test] Dred ini read on every call (path resolved once, call_once). Wrappers and EdpeDebugTick
+// trigger it; hostSetDredEnabled writes ini + cache directly. Render thread only, never DllMain.
 
 // Arming provenance: set once when applySettings succeeds on the system runtime or a device
 // factory (DRED settings apply to devices created after this point). Read by the developer
@@ -86,10 +77,7 @@ void registerDevice(ID3D12Device* device12, ID3D11Device* device11) {
     if (!device12) return;
     Microsoft::WRL::ComPtr<ID3D11Device> stale;  // released at scope end, OUTSIDE the lock
     std::lock_guard lock(g_mutex);
-    // Same address re-registered: the bridge recreates a device at an address a freed earlier
-    // one occupied (initialize() calls shutdown() first, d3d12_bridge.cpp:72). Drop the stale
-    // entry — its weak device12 and its device11 ref would otherwise dangle and poll freed
-    // memory (owner review round 8 follow-up).
+    // Same address re-registered after shutdown(): drop the stale entry so its refs cannot poll freed memory.
     for (size_t i = 0; i < g_tracked.size(); ++i) {
         if (g_tracked[i].device12 == device12) {
             stale = std::move(g_tracked[i].device11);
@@ -120,8 +108,7 @@ void unregisterDevice(ID3D12Device* device12) {
             }
         }
     }
-    // A COM release can take the D3D11 internal lock — never hold g_mutex across COM
-    // (owner #58 round 8 point 3).
+    // A COM release can take the D3D11 internal lock — never hold g_mutex across COM.
 }
 
 const wchar_t* opName(D3D12_AUTO_BREADCRUMB_OP op) {
@@ -214,20 +201,14 @@ struct Registrar {
 
 } // namespace
 
-// Global scope: debug_dred.h declares this at global scope, so it must NOT be defined in the
-// anonymous namespace above — that would be a different symbol (owner #58 round 8 minor). The
-// Registrar keeps the fn-ptr; anon-namespace names stay visible to the end of this TU.
+// Global scope: debug_dred.h declares it here; the anonymous namespace would be a different symbol.
 void EdpeDebugDredRefresh() {
     // ini path resolved once (call_once): the module directory never changes for a loaded DLL.
     static std::filesystem::path s_ini;
     static std::once_flag s_pathOnce;
     std::call_once(s_pathOnce, [] {
-        // edpe.ini beside dxgi.dll — the same file hostSetDredEnabled() writes (debug_hook.cpp).
-        // GetModuleFileNameW(nullptr, ...) would read beside the game .exe and diverge whenever
-        // dxgi.dll lives elsewhere (owner #58 round 8 point 3). hostDirectory() is file-static in
-        // debug_hook.cpp and stays there: this resolves the identical recipe on a function in
-        // THIS TU, and debug_dred.cpp links into EDPE_DXGI with debug_hook.cpp (CMakeLists.txt),
-        // so both land on dxgi.dll's directory — one path, two resolvers (owner round 9 point 2).
+        // edpe.ini beside dxgi.dll — the same file hostSetDredEnabled writes.
+        // GetModuleFileNameW(nullptr) would read beside the game .exe and diverge.
         HMODULE self = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            reinterpret_cast<LPCWSTR>(&EdpeDebugDredRefresh), &self);
@@ -237,10 +218,7 @@ void EdpeDebugDredRefresh() {
         if (!dir.empty()) dir.remove_filename();
         s_ini = dir / L"edpe.ini";
     });
-    // The flag itself is read on EVERY call, not once: hostSetDredEnabled() (the checkbox) writes
-    // the ini key AND updates the cache directly, so a second toggle must not be undone by a
-    // stale once-cached read racing the write (owner review round 8 follow-up). The cache stays
-    // authoritative between calls — this refresh only re-reads the file the checkbox just wrote.
+    // Flag read on every call: the checkbox writes ini then stores the cache; a once-cached read could undo a second toggle.
     const bool on = GetPrivateProfileIntW(L"Test", L"Dred", 0, s_ini.c_str()) != 0;
     g_edpeDredEnabled.store(on, std::memory_order_relaxed);
 }
@@ -249,25 +227,17 @@ void EdpeDredPoll() {
     // Gated here as well as at the bridge call sites: EdpeDebugTick calls this every frame and
     // must make no DRED calls (no GetDeviceRemovedReason on any device) when [Test] Dred is off.
     if (!EdpeDebugDredEnabled()) return;
-    // Re-read [Test] Dred at most once a second while armed (owner #58 round 9 point 3): the
-    // only throttled refresh on the DEV=0 / no-edpe_debug.dll path — EdpeDebugTick's own
-    // refresh() at its top covers every frame there too. EdpeDebugTick calls refresh() before
-    // this, so the first armed frame is never skipped. GetTickCount64: no init, monotonic.
-    static ULONGLONG s_lastRefresh = 0;  // render-thread only (EdpeDredPoll runs on the render thread): plain static, no atomics
+    // Re-read at most once a second while armed; EdpeDebugTick's own refresh covers every frame.
+    // GetTickCount64: monotonic, no init.
+    static ULONGLONG s_lastRefresh = 0;  // render-thread only: plain static, no atomics
     const ULONGLONG now = GetTickCount64();
     if (now - s_lastRefresh >= 1000) {
-        // Stamp AFTER the refresh (owner #58 round 9): stamping first lets a refresh whose file
-        // read started before hostSetDredEnabled's ini write (debug_hook.cpp) store the stale
-        // value after the checkbox's cache store, so the poll reads off and re-arm waits a full
-        // second. Stamping last costs at most one extra read-only refresh per window.
+        // Stamp after the refresh: stamping first can store a stale read over the checkbox's fresh cache value; worst case one extra read-only refresh.
         EdpeDebugDredRefresh();
         s_lastRefresh = now;
         if (!EdpeDebugDredEnabled()) return;  // the re-read turned it off: no DRED calls this frame
     }
-    // Snapshot raw pointers + reported flags under the lock, then run every COM query and the
-    // report OUTSIDE it: GetDeviceRemovedReason, QueryInterface and EdpeLogFlush must not run
-    // under g_mutex (owner #58 round 8 point 3). Raw pointers are safe only while the bridge
-    // unregisters before it releases — the Tracked::device12 contract, unchanged.
+    // Snapshot pointers under the lock; all COM queries run outside it. Raw pointers valid while the bridge unregisters before release.
     struct Snap {
         ID3D12Device* device12;
         ID3D11Device* device11;
@@ -285,8 +255,7 @@ void EdpeDredPoll() {
         const HRESULT r12 = s.device12->GetDeviceRemovedReason();
         const HRESULT r11 = s.device11 ? s.device11->GetDeviceRemovedReason() : S_OK;
         if (!FAILED(r12) && !FAILED(r11)) continue;
-        // Claim the report under a short second lock so two concurrent polls cannot log the
-        // same removal twice; first setter wins (owner round 8 point 3).
+        // Claim under a short lock: first setter wins, no duplicate removal logs.
         bool claim = false;
         {
             std::lock_guard lock(g_mutex);
