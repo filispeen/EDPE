@@ -1,7 +1,6 @@
 #include "ui_layer.h"
 #include "context_census.h"
 #include "dxbc_fanout.h"
-#include "log.h"
 #include "renderdoc_support.h"
 #include "shader_probe.h"
 
@@ -1126,10 +1125,6 @@ bool UiLayer::beginHoloRemap(ID3D11DeviceContext* context, uint64_t psHash,
                 if (patchHoloPixelShader(srcBytes.data(), bytes, psHash, patchedBytes, reason)) {
                     device_->CreatePixelShader(
                         patchedBytes.data(), patchedBytes.size(), nullptr, &holoPatchedPs_[slot]);
-                } else if (!reason.empty()) {
-                    wchar_t wmsg[256]{};  // ASCII-only reason from patchHoloPixelShader
-                    MultiByteToWideChar(CP_UTF8, 0, reason.c_str(), -1, wmsg, 256);
-                    EdpeLog(wmsg);  // loud once per slot: refused patches land in edpe.log
                 }
             }
         }
