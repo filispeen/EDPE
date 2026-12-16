@@ -35,10 +35,10 @@ struct Capture {
     double cadenceOkSinceMs = 0;  // r12: first frame of the current >=1 s cadence-good streak in pendingOff (0 = no streak)
     bool menuOpenedByCapture = false;  // r10: teardown reopens the menu only if a capture phase hid it
     bool phaseMeasured = false;   // dt holds a complete window for the current phase: set when measuring starts (confirm,
-                                    // immediate stamp) and kept across a Fix D pause restart (which clears dt mid-window without
-                                    // closing it); cleared when a new phase is armed; at an off-branch refusal set only where
-                                    // dt still holds the previous phase's complete window.
-    // All four are single-threaded by construction: capSetMenu runs from capApplyPhase and the
+                                    // immediate stamp); a Fix D pause restart clears dt mid-window without closing it; cleared
+                                    // when a new phase is armed; at an off-branch refusal set only where the previous phase
+                                    // was off, so dt holds its complete window.
+    // These flags are single-threaded by construction: capSetMenu runs from capApplyPhase and the
     // teardown block of tickCapture, and tickCapture's verification runs in the same tick() pass
     // (test_module.cpp:900) — no second thread reads or writes them, so they need no atomics.
     int fgMultiplier = 2;             // Fix P-A/Q3: [FrameGeneration] Multiplier, read at capture start (diagnostic)
@@ -253,10 +253,11 @@ void capApplyPhase() {
         g_host->log(L"EDPE debug: capture fault, setFrameGenBackend(0) refused");
         g_cap.failed = true;
         g_cap.failReason = "setFrameGenBackend refused";
-        // dt still holds the previous phase's complete window (off phases are armed after an off
-        // phase or the settle); mark it measured so teardown writes exactly that row. An fg-on
-        // refusal never sets this: its window never opened.
-        if (g_cap.current > 0) g_cap.phaseMeasured = true;
+        // dt holds the previous phase's complete window only when that phase was off: an fg-on
+        // phase can carry a Fix D pause restart (dt.clear() mid-window), so its window may be
+        // partial. Off predecessor -> mark measured so teardown writes exactly that row; fg-on
+        // predecessor or first phase -> leave false, a partial or absent window writes nothing.
+        if (g_cap.current > 0 && !g_cap.phases[g_cap.current - 1].fg) g_cap.phaseMeasured = true;
         return;  // no stamp: tickCapture faults the capture
     }
     capSetMenu(p.menu);
@@ -645,8 +646,7 @@ void tickCapture() {
             }
             if (nowPaused) {
                 g_cap.dt.clear();
-                g_cap.phaseStartMs = now;
-                g_cap.phaseMeasured = true;  // Fix D: the window restarts, it does not close (idempotent)
+                g_cap.phaseStartMs = now;  // Fix D: the window restarts, it does not close; phaseMeasured stays set
             }
         }
     }
