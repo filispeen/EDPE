@@ -123,8 +123,6 @@ static std::vector<BYTE> patch(const std::vector<BYTE>& in){
 }
 
 enum class HoloRemapKind : uint8_t { kHologramDepth = 0, kFrostedBase = 1 };
-// bytes is the DXBC container size of ps. ps45 is accepted only at the same byte count;
-// a different size is refused loudly, never mis-patched.
 struct HoloProgram { uint64_t ps; uint64_t ps45; uint32_t bytes; HoloRemapKind kind; };
 inline constexpr HoloProgram kHoloPrograms[] = {
     {0xEA02FAC2BD6C643Cull, 0xF98A4172A82672DDull, 7092,  HoloRemapKind::kHologramDepth},
@@ -654,17 +652,7 @@ inline bool patchHoloPixelShader(const void* data, size_t bytes, uint64_t psHash
     reason.clear();
     const int slot = findHoloProgramSlot(psHash);
     if (slot < 0 || !data || bytes != dxbc_fanout_detail::kHoloPrograms[slot].bytes) {
-        // Loud refusal: a size mismatch means an unpinned shader build; the caller logs reason.
-        // r10: distinct messages — "pinned 0" for an unknown hash read like a real pinned size.
-        char msg[160];
-        if (slot < 0) {
-            snprintf(msg, sizeof(msg), "unsupported hologram pixel shader 0x%016llX (size %zu, hash not pinned)",
-                     static_cast<unsigned long long>(psHash), bytes);
-        } else {
-            snprintf(msg, sizeof(msg), "unsupported hologram pixel shader 0x%016llX (size %zu, pinned %u)",
-                     static_cast<unsigned long long>(psHash), bytes, dxbc_fanout_detail::kHoloPrograms[slot].bytes);
-        }
-        reason = msg;
+        reason = "unsupported hologram pixel shader";
         return false;
     }
     try {
