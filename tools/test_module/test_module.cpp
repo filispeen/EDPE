@@ -432,36 +432,40 @@ void startRun(bool autoRun) {
 }
 
 void beginPhase() {
-    // Skip entries need no measuring; move to the next runnable phase.
-    while (g_run.current < g_run.phases.size() && g_run.phases[g_run.current].outcome == Outcome::Skip) ++g_run.current;
-    if (g_run.current >= g_run.phases.size()) return;
-    Phase& p = g_run.phases[g_run.current];
-    g_run.counter = 0;
-    g_run.measuring = false;
-    g_run.dt.clear();
-    g_run.gpu.clear();
-    const int selectId = p.kind == Kind::Stress ? EDPE_DEBUG_PROVIDER_FSR31 : p.id;
-    selectOption(selectId);
-    // The host refuses an option its backend cannot run: Basic TAA is native-resolution only,
-    // so a Performance-scale run cannot switch to it (the manager logs "mode ... not supported
-    // by backend ..." and the synchronous readback keeps showing the old backend). A refused
-    // option is recorded once, SKIPs now and in every later round, and is hidden from the menu
-    // — never measured under its own name, never failed. (Owner decision 2026-12-10: hide
-    // refused features dynamically, per the test's own logic.)
-    if (optionRefused(selectId)) {
-        p.outcome = Outcome::Skip;
-        p.detail = "host refused the switch: backend or mode unsupported";
-        ++g_run.current;
-        beginPhase();
-        return;
-    }
-    if (optionUnavailable(selectId)) {
-        g_run.refused.push_back(selectId);
-        g_host->log(L"EDPE debug: self-test option refused by host (backend/mode unsupported), skipping");
-        p.outcome = Outcome::Skip;
-        p.detail = "host refused the switch: backend or mode unsupported";
-        ++g_run.current;
-        beginPhase();
+    // Loop, not recursion: a refusal marks the phase Skip and advances, so every skip path
+    // re-enters here. Recursion depth grew with the phase count; the loop bounds it (round-9 I).
+    while (true) {
+        // Skip entries need no measuring; move to the next runnable phase.
+        while (g_run.current < g_run.phases.size() && g_run.phases[g_run.current].outcome == Outcome::Skip) ++g_run.current;
+        if (g_run.current >= g_run.phases.size()) return;
+        Phase& p = g_run.phases[g_run.current];
+        g_run.counter = 0;
+        g_run.measuring = false;
+        g_run.dt.clear();
+        g_run.gpu.clear();
+        const int selectId = p.kind == Kind::Stress ? EDPE_DEBUG_PROVIDER_FSR31 : p.id;
+        selectOption(selectId);
+        // The host refuses an option its backend cannot run: Basic TAA is native-resolution only,
+        // so a Performance-scale run cannot switch to it (the manager logs "mode ... not supported
+        // by backend ..." and the synchronous readback keeps showing the old backend). A refused
+        // option is recorded once, SKIPs now and in every later round, and is hidden from the menu
+        // — never measured under its own name, never failed. (Owner decision 2026-12-10: hide
+        // refused features dynamically, per the test's own logic.)
+        if (optionRefused(selectId)) {
+            p.outcome = Outcome::Skip;
+            p.detail = "host refused the switch: backend or mode unsupported";
+            ++g_run.current;
+            continue;
+        }
+        if (optionUnavailable(selectId)) {
+            g_run.refused.push_back(selectId);
+            g_host->log(L"EDPE debug: self-test option refused by host (backend/mode unsupported), skipping");
+            p.outcome = Outcome::Skip;
+            p.detail = "host refused the switch: backend or mode unsupported";
+            ++g_run.current;
+            continue;
+        }
+        return;  // runnable phase armed: measuring starts on the next ticks
     }
 }
 
