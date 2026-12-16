@@ -717,8 +717,10 @@ $repoPath = Resolve-RepoDir
 $work = if ($WorkDir) { $WorkDir } elseif ($env:EDPE_TEST_DIR) { $env:EDPE_TEST_DIR } else { Join-Path $env:LOCALAPPDATA 'edpe-test' }
 if ($Capture -and $AutoRun) { throw '-Capture and -AutoRun both start at StartDelay; pick one.' }
 if ($NoDev) {
-    foreach ($m in @('ModuleOnly', 'AutoRun', 'Capture')) { if ((Get-Variable $m).Value) { throw "-NoDev is a clean release deploy and cannot be combined with -$m." } }
-    if ($DebugKey) { throw '-NoDev writes no edpe_debug.ini; -DebugKey has no effect. Remove it.' }
+    foreach ($m in @('ModuleOnly', 'AutoRun', 'Capture', 'DebugKey')) {
+        $bad = if ($m -eq 'DebugKey') { [bool]$DebugKey } else { (Get-Variable $m).Value }
+        if ($bad) { throw "-NoDev is a clean release deploy and cannot be combined with -$m." }
+    }
 }
 $gamePath = Find-GameDir
 
