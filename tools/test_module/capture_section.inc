@@ -312,16 +312,30 @@ void startCapture(int provider) {
     g_cap.summary << "fg multiplier=" << g_cap.fgMultiplier << "\n";
 
     wchar_t cmd[2048];
-    swprintf_s(cmd,
-               L"\"%s\" --process_id %lu --output_file \"%spresentmon.csv\" --session_name EDPEDbg%lu --timed %d "
-               L"--terminate_after_timed --no_console_stats --qpc_time_ms",
-               pmPath.c_str(), GetCurrentProcessId(), g_cap.dir.c_str(), GetCurrentProcessId(),
-               static_cast<int>(total) + 8);
+    // Defense-in-depth: swprintf_s returns -1 and leaves cmd indeterminate on failure (buffer
+    // too small, invalid format). Per MSVC's default invalid-parameter behavior the CRT
+    // terminates before a -1 is observable, so this check is belt-and-braces, not a live bug.
+    // cmdOk routes both failures through the same cleanup block below CreateProcessW.
+    bool cmdOk = swprintf_s(cmd,
+                             L"\"%s\" --process_id %lu --output_file \"%spresentmon.csv\" --session_name EDPEDbg%lu --timed %d "
+                             L"--terminate_after_timed --no_console_stats --qpc_time_ms",
+                             pmPath.c_str(), GetCurrentProcessId(), g_cap.dir.c_str(), GetCurrentProcessId(),
+                             static_cast<int>(total) + 8) >= 0;
+    if (!cmdOk) {
+        g_host->log(L"EDPE debug: capture not started, PresentMon command formatting failed");
+    }
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        g_host->log(L"EDPE debug: capture not started, PresentMon failed to launch");
+    if (!cmdOk || !CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (cmdOk) {
+            // GetLastError() here is CreateProcessW's; on the formatting path it is stale but
+            // harmless — the log line above already names which step failed. host->log takes a
+            // plain wchar_t* (edpe_debug_api.h:94), no varargs, so format into a buffer first.
+            wchar_t err[160];
+            swprintf_s(err, L"EDPE debug: capture not started, PresentMon failed to launch (GetLastError=%lu)", GetLastError());
+            g_host->log(err);
+        }
         // Restore what the start attempt already changed: provider/FSR4 selection and FG backend
         // were switched above, before the launch. capFinish() never runs for a capture that
         // never began, so restore here (same calls, same saved values), then close the streams.
@@ -506,8 +520,19 @@ void tickCapture() {
     g_cap.lastTickMs = now;
 
     if (now - g_cap.markerMs >= 1000.0) {
+        // F3: marker runs every tick, including the teardown frame where current == phases.size().
+        // Bound it. Marker gains the current phase (same key=value pattern as phase_start at
+        // :464/:484) so analyze_capture can name marker-only windows.
         g_cap.markerMs = now;
-        capEvent("marker", "frames=" + std::to_string(g_cap.frames) + capDwmText());
+        if (g_cap.current < g_cap.phases.size()) {
+            const CapPhase& mk = g_cap.phases[g_cap.current];
+            char md[160];
+            std::snprintf(md, sizeof(md), "frames=%zu phase=%zu name=%s seconds=%.0f",
+                          g_cap.frames, g_cap.current, mk.name.c_str(), mk.seconds);
+            capEvent("marker", std::string(md) + capDwmText());
+        } else {
+            capEvent("marker", "frames=" + std::to_string(g_cap.frames) + capDwmText());
+        }
     }
 
     char st[160];
