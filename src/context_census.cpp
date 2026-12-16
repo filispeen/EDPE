@@ -16408,18 +16408,13 @@ extern "C" int WINAPI EdpeSceneDepthCandidate() {
 // measure the per-draw path. The hooks stay while reconstruction is active (ContextCensusOnPresent
 // removes them when it is not). Returns TRUE when the hooks are installed.
 // Consumers resolve these by name at run time (hookbench's --require-edpe gate, edpe_debug tools).
-// Deliberately NOT in dxgi_proxy.def: a .def entry lives outside the #ifdef and would put these
-// names into every release build. Instead __declspec(dllexport) on the definitions emits them into
-// the export table directly, so `dumpbin /exports` shows them in a test build (EDPE_TEST_EXPORTS)
-// while a default build contains neither the functions nor the names.
-// Export name: EDPE_ prefix, matching every other test export (EDPE_ObservedPresentCount,
-// EDPE_TestFgPresent, EDPE_SetJitterTestOverride) and what hookbench resolves by name
-// (tools/hookbench/hookbench.cpp GetProcAddress). The old build f87e263 mapped the internal
-// Edpe* symbol to an EDPE_ export name via a .def text append; keep the public name identical
-// so existing hookbench builds and run.ps1 probes work unchanged.
-#pragma comment(linker, "/export:EDPE_BeginDrawHooksForTest=EdpeBeginDrawHooksForTest")
-#pragma comment(linker, "/export:EDPE_SetSceneDepthForTest=EdpeSetSceneDepthForTest")
-extern "C" __declspec(dllexport) BOOL WINAPI EdpeBeginDrawHooksForTest() {
+// The public names carry the EDPE_ prefix - every test export does (EDPE_ObservedPresentCount,
+// EDPE_TestFgPresent, EDPE_SetJitterTestOverride) - and hookbench resolves exactly these names
+// (tools/hookbench/hookbench.cpp GetProcAddress). No .def alias: a .def entry lives outside the
+// #ifdef and would put these names into every release build, so __declspec(dllexport) on the
+// definitions emits them directly: `dumpbin /exports` shows them in a test build
+// (EDPE_TEST_EXPORTS) while a default build contains neither the functions nor the names.
+extern "C" __declspec(dllexport) BOOL WINAPI EDPE_BeginDrawHooksForTest() {
     std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
     beginHudDrawProbe();
     // active mirrors hook installation: mask 0 means no observer, so the liveness gate must not pass.
@@ -16435,7 +16430,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI EdpeBeginDrawHooksForTest() {
 // release it immediately after this call; nullptr clears the installation (Reset). The census reads
 // scene_depth_source lock-free via s_scene_depth_raw, so a bare raw-assign would let the texture free
 // mid-run (UAF); this owns its ref instead.
-extern "C" __declspec(dllexport) void WINAPI EdpeSetSceneDepthForTest(ID3D11Texture2D* depth) {
+extern "C" __declspec(dllexport) void WINAPI EDPE_SetSceneDepthForTest(ID3D11Texture2D* depth) {
     std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
     if (!depth) {
         scene_depth_source.Reset();
