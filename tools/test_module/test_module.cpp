@@ -290,12 +290,9 @@ void beginPhase();
 
 // Switching backends while frame generation is running crashed the game once (an access violation inside AMD's frame
 // generation provider, in a self-test that began with Bypass), so the self-test refuses to start in that state.
-bool g_fgBlocked = false;
-
 void startRun(bool autoRun) {
     if (g_cap.active) return;
-    g_fgBlocked = g_host->isFrameGenActive() != 0;
-    if (g_fgBlocked) {
+    if (g_host->isFrameGenActive() != 0) {  // r10: the check is local; a write-only global added no state
         g_host->log(L"EDPE debug: self-test not started, frame generation is on (turn it off first)");
         return;
     }
@@ -792,10 +789,13 @@ void drawMenu() {
     if (running || fgOn) ImGui::BeginDisabled();
     if (ImGui::Button("Run self-test")) startRun(false);
     if (running || fgOn) ImGui::EndDisabled();
-    // Abort stays on its own line: SameLine here would land it after the orange fgOn warning
-    // (below), and when !running there is no Abort to place.
+    // Run-local copy for the UI (r10 :794): the checkbox edits runStressUi and copies to
+    // g_cfg.runStress only on a user click; startRun snapshots g_cfg.runStress into
+    // g_run.stress. A live &g_cfg.runStress made a post-Done flip silently drift the saved
+    // config away from edpe_debug.ini (nothing ever wrote it back).
+    static bool runStressUi = g_cfg.runStress;  // initialized once from the ini at first draw
     if (running) ImGui::BeginDisabled();
-    ImGui::Checkbox("Include switch stress at the end", &g_cfg.runStress);
+    if (ImGui::Checkbox("Include switch stress at the end", &runStressUi)) g_cfg.runStress = runStressUi;  // explicit copy, not a live pointer
     if (running) ImGui::EndDisabled();
     if (fgOn) {
         ImGui::SameLine();
