@@ -43,10 +43,11 @@ Where Collect writes results. Default: .\edpe-test-results
 The external\ folder (SDKs, imgui) shared with the worktree through a junction. Default: <RepoDir>\external, or the main checkout's external\ when RepoDir is a linked worktree.
 
 .PARAMETER Backend
-Upscaler selected at game start: Bypass, DLSS, FSR3 or TAA. Default FSR3. Maps to edpe.ini
-[Upscaler] Backend id 0..3 (UpscalerBackend, src/temporal_inputs.h). There is no Backend=5:
+Upscaler selected at game start: Bypass, DLSS, FSR3, TAA or BasicTaa. Default FSR3. Maps to edpe.ini
+[Upscaler] Backend id 0..4 (UpscalerBackend, src/temporal_inputs.h). There is no Backend=5:
 FSR 4.1.2 is the AMD provider's runtime choice, selected via CaptureProvider in edpe_debug.ini
-(-CaptureProvider), never through the ini backend id.
+(-CaptureProvider), never through the ini backend id. BasicTaa runs at native resolution only
+(mode 1): pair it with -Mode NativeAA.
 
 .PARAMETER StartDelay
 Upscaler frames to wait before an AutoRun self-test starts. Default 3600 (about 20 to 30 seconds of rendering). The count starts when the upscaler first runs, so a short delay can start the test while the scene is still settling after a load.
