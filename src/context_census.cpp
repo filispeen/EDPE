@@ -1,4 +1,4 @@
-﻿#include <chrono>
+#include <chrono>
 #include "context_census.h"
 #include "crash_logger.h"
 #include "camera_delta.h"
