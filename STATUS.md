@@ -320,7 +320,7 @@ Per `docs/render-pipeline-observations.md` (2026-10-15 in-game visual analysis &
 
 1. **Phase 15–16 Hardware Validation:** Verify Intel XeSS **XMX** path on Intel Arc GPUs and live NVIDIA **Multi Frame Generation** (`3x`/`4x`) on RTX 50+ Blackwell hardware.
 2. **Phase 17 — Low-Latency, Frame Pacing & Stability (`17.1`–`17.5`):** Native D3D11 Flip Model (`PRES-01`), `SetMaximumFrameLatency` (`PLAT-03`), VRR auto-cap & loading stand-down, F7 0.1% Low / jitter telemetry, standalone & FG-coupled NVIDIA Reflex / AMD Anti-Lag 2, and P2 Intel XeLL D3D12 research (`docs/phase-17-low-latency-framework-research.md`).
-3. **Phase 18–19 — NVIDIA DLSS-NR & Third-Party Mod Compatibility:** Neural rendering research and full hash-resilient EDHM/3Dmigoto HUD detection + ReShade pipeline ordering (building on `[Proxy] ChainDxgiDll`).
+3. **Phase 18–19 — Neural Rendering (DLSS-NR) / G-Buffer Reconstruction & Third-Party Mod Compatibility:** Phase `18.1`–`18.2` G-Buffer DXBC audit, cross-vendor reactive/specular masking & Specular AA gate (plus `18.3` DLSS-NR via user-staged community repositories/libraries until official public SDK ships; DLSS-RR rejected, `docs/phase-18-nvidia-dlss-rr-research.md`), and full hash-resilient EDHM/3Dmigoto HUD detection + ReShade pipeline ordering (building on `[Proxy] ChainDxgiDll`).
 4. **Game-Side Optimization Backlog (`docs/elite_dangerous_optimization_roadmap.md`):** Prioritized `PRES-*`, `VIS-*`, `GPU-*`, and `PLAT-*` items beyond `station_opt` and `tonemap_dither.h`.
 
 ---

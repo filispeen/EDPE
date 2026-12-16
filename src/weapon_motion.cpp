@@ -355,7 +355,8 @@ void WeaponMotionTracker::beginFrame(ID3D11DeviceContext* context, UINT width, U
 bool WeaponMotionTracker::recordCapturedDraw(const WeaponDrawIdentity& identity,
                                              uint32_t vertexCount,
                                              uint32_t* outByteOffset,
-                                             bool isSkinnedNpc) {
+                                             bool isSkinnedNpc,
+                                             bool isKnownSkinnedNpc) {
     if (!vertexCount) return false;
     const uint32_t bytes = vertexCount * 16u; // float4 clipPos
     if (bytes > kWeaponSoPoolBytes || writeCursorBytes_ > kWeaponSoPoolBytes - bytes) {
@@ -363,7 +364,7 @@ bool WeaponMotionTracker::recordCapturedDraw(const WeaponDrawIdentity& identity,
     }
     const uint32_t offset = writeCursorBytes_;
     writeCursorBytes_ += bytes;
-    draws_[curSlot_].push_back({identity, offset, vertexCount, isSkinnedNpc});
+    draws_[curSlot_].push_back({identity, offset, vertexCount, isSkinnedNpc, isSkinnedNpc && isKnownSkinnedNpc});
     if (outByteOffset) *outByteOffset = offset;
     return true;
 }
@@ -818,7 +819,7 @@ uint32_t WeaponMotionTracker::computeObjectKey(uint32_t startInstance, uint32_t 
 }
 
 VsMotionClass WeaponMotionTracker::classifyVsCached(ID3D11VertexShader* vs, uint64_t vsHash) {
-    if (isSkinnedNpcVertexShader(vsHash)) return VsMotionClass::SkinnedNpc;
+    if (isSkinnedNpcVertexShader(vsHash)) return VsMotionClass::KnownSkinnedNpc;
     auto it = vsClassCache_.find(vsHash);
     if (it != vsClassCache_.end()) return it->second;
 
@@ -986,7 +987,7 @@ static bool captureDrawCommon(
     void (*observeShipSeed)(void*, ID3D11DeviceContext*, uint32_t, uint32_t),
     uint32_t (*computeObjKey)(void*, uint32_t, uint32_t),
     ID3D11GeometryShader* (*getSoGs)(void*, ID3D11VertexShader*, uint64_t),
-    bool (*recordDraw)(void*, const WeaponDrawIdentity&, uint32_t, uint32_t*, bool),
+    bool (*recordDraw)(void*, const WeaponDrawIdentity&, uint32_t, uint32_t*, bool, bool),
     void* tracker,
     DrawFn&& invokeDraw) {
     if (!device || !context || !soBuffer) return false;
@@ -994,6 +995,7 @@ static bool captureDrawCommon(
     if (instanceCount == 0u || instanceCount > kSkinnedNpcMaxInstancesPerDraw) return false;
 
     bool isSkinnedNpc = false;
+    bool isKnownSkinnedNpc = false;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vsCom;
     ID3D11VertexShader* activeVs = nullptr;
     uint64_t vsHash = 0;
@@ -1012,9 +1014,10 @@ static bool captureDrawCommon(
     const bool hasDynamicShadowStencil =
         (shadowHint && shadowHint->hasDs && shadowHint->dsNonNull &&
          (shadowHint->stencilRef & kDynamicViewmodelStencilMask) != 0u);
-    if (vsClass == VsMotionClass::SkinnedNpc &&
+    if ((vsClass == VsMotionClass::KnownSkinnedNpc || vsClass == VsMotionClass::SkinnedNpc) &&
         checkSkinnedNpc(tracker, context, expectedDepthTex, expectedDsv, false)) {
         isSkinnedNpc = true;
+        isKnownSkinnedNpc = (vsClass == VsMotionClass::KnownSkinnedNpc);
     } else if (vsClass == VsMotionClass::ShipSeed &&
                !hasDynamicShadowStencil &&
                checkSkinnedNpc(tracker, context, expectedDepthTex, expectedDsv, true)) {
@@ -1063,12 +1066,14 @@ static bool captureDrawCommon(
     id.indexCount = indexCount;
     id.boneBase = (startIndex & 0xFFFFu) | ((static_cast<uint32_t>(baseVertex) & 0xFFFFu) << 16);
     id.signature = hashBufferIdentity(
-        context, vsHash, isSkinnedNpc || (vsClass == VsMotionClass::SkinnedNpc), instanceCount,
-        startIndex, baseVertex);
+        context, vsHash,
+        isSkinnedNpc || vsClass == VsMotionClass::SkinnedNpc || vsClass == VsMotionClass::KnownSkinnedNpc,
+        instanceCount, startIndex, baseVertex);
     id.objectKey = isSkinnedNpc ? computeObjKey(tracker, startInstance, instanceCount) : 0u;
     uint32_t ordinal = 1u;
     for (const auto& prevCap : curDraws) {
         if (prevCap.isSkinnedNpc == isSkinnedNpc &&
+            prevCap.isKnownSkinnedNpc == isKnownSkinnedNpc &&
             prevCap.identity.boneBase == id.boneBase &&
             prevCap.identity.signature == id.signature &&
             prevCap.identity.indexCount == id.indexCount &&
@@ -1079,7 +1084,7 @@ static bool captureDrawCommon(
     id.instanceCount = ordinal;
 
     uint32_t byteOffset = 0;
-    if (!recordDraw(tracker, id, soVertexCount, &byteOffset, isSkinnedNpc)) return false;
+    if (!recordDraw(tracker, id, soVertexCount, &byteOffset, isSkinnedNpc, isKnownSkinnedNpc)) return false;
 
     // Zero tail SO slots before strip capture so strip-cut restarts never leave stale w != 0 vertices.
     if (isTriangleStrip) {
@@ -1144,8 +1149,8 @@ bool WeaponMotionTracker::captureDrawIndexedInstanced(
         [](void* t, ID3D11VertexShader* vs, uint64_t h) {
             return static_cast<WeaponMotionTracker*>(t)->getOrCreateStreamOutGs(vs, h);
         },
-        [](void* t, const WeaponDrawIdentity& id, uint32_t vc, uint32_t* off, bool isNpc) {
-            return static_cast<WeaponMotionTracker*>(t)->recordCapturedDraw(id, vc, off, isNpc);
+        [](void* t, const WeaponDrawIdentity& id, uint32_t vc, uint32_t* off, bool isNpc, bool isKnownNpc) {
+            return static_cast<WeaponMotionTracker*>(t)->recordCapturedDraw(id, vc, off, isNpc, isKnownNpc);
         },
         this,
         [&]() { origDraw(context, indexCount, instanceCount, startIndex, baseVertex, startInstance); });
@@ -1189,8 +1194,8 @@ bool WeaponMotionTracker::captureDrawIndexed(
         [](void* t, ID3D11VertexShader* vs, uint64_t h) {
             return static_cast<WeaponMotionTracker*>(t)->getOrCreateStreamOutGs(vs, h);
         },
-        [](void* t, const WeaponDrawIdentity& id, uint32_t vc, uint32_t* off, bool isNpc) {
-            return static_cast<WeaponMotionTracker*>(t)->recordCapturedDraw(id, vc, off, isNpc);
+        [](void* t, const WeaponDrawIdentity& id, uint32_t vc, uint32_t* off, bool isNpc, bool isKnownNpc) {
+            return static_cast<WeaponMotionTracker*>(t)->recordCapturedDraw(id, vc, off, isNpc, isKnownNpc);
         },
         this,
         [&]() { origDraw(context, indexCount, startIndex, baseVertex); });
@@ -1222,10 +1227,11 @@ bool WeaponMotionTracker::resolve(ID3D11DeviceContext* context,
             if (usedPrev[j]) continue;
             const auto& prev = prevDraws[j];
             if (cur.isSkinnedNpc == prev.isSkinnedNpc &&
+                cur.isKnownSkinnedNpc == prev.isKnownSkinnedNpc &&
                 sameWeaponIdentity(cur.identity, prev.identity) &&
                 cur.vertexCount == prev.vertexCount) {
                 usedPrev[j] = 1u;
-                const MatchedPair mp{cur.vertexOffsetBytes, prev.vertexOffsetBytes, cur.vertexCount, cur.isSkinnedNpc};
+                const MatchedPair mp{cur.vertexOffsetBytes, prev.vertexOffsetBytes, cur.vertexCount, cur.isSkinnedNpc, cur.isKnownSkinnedNpc};
                 if (cur.isSkinnedNpc) {
                     npcPairs.push_back(mp);
                 } else {
@@ -1302,7 +1308,8 @@ bool WeaponMotionTracker::resolve(ID3D11DeviceContext* context,
     for (const auto& mp : npcPairs) {
         const uint32_t drawVerts = (mp.vertexCount / 3u) * 3u;
         if (drawVerts < 3u) continue;
-        uploadResolveCb(worldNear_, 2.0f, mp.curOffset / 16u, mp.prevOffset / 16u, npcJit);
+        const float coverageTag = mp.isKnownSkinnedNpc ? 3.0f : 2.0f;
+        uploadResolveCb(worldNear_, coverageTag, mp.curOffset / 16u, mp.prevOffset / 16u, npcJit);
         context->Draw(drawVerts, 0);
         ++matchedDraws_;
         ++matchedNpcDraws_;

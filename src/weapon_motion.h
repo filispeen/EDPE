@@ -43,6 +43,7 @@ enum class VsMotionClass : uint8_t {
     SkinnedNpc = 1,
     ShipSeed = 2,
     ExcludedWorldT33T38 = 3,
+    KnownSkinnedNpc = 4,
 };
 
 // Matches DXBC header digest against 4 little-endian or byte-swapped words for
@@ -245,6 +246,7 @@ public:
         uint32_t vertexOffsetBytes = 0;
         uint32_t vertexCount = 0;
         bool isSkinnedNpc = false;
+        bool isKnownSkinnedNpc = false;
     };
 
     bool initialize(ID3D11Device* device);
@@ -285,7 +287,8 @@ public:
     bool recordCapturedDraw(const WeaponDrawIdentity& identity,
                             uint32_t vertexCount,
                             uint32_t* outByteOffset,
-                            bool isSkinnedNpc = false);
+                            bool isSkinnedNpc = false,
+                            bool isKnownSkinnedNpc = false);
 
     // Captures a live stencil-0x10 DrawIndexedInstanced call into the current SO pool using a
     // lazily cached D3D11_SO_NO_RASTERIZED_STREAM Geometry Shader (leaves G-buffer untouched).
@@ -404,11 +407,12 @@ private:
         uint32_t prevOffset;
         uint32_t vertexCount;
         bool isSkinnedNpc;
+        bool isKnownSkinnedNpc;
     };
     struct VsFrameCacheEntry {
         ID3D11VertexShader* vs = nullptr;
         uint64_t hash = 0;
-        uint8_t state = 0; // 0=empty, 1=noHash, 2=None, 3=SkinnedNpc, 4=ShipSeed, 5=ExcludedWorldT33T38
+        uint8_t state = 0; // 0=empty, 1=noHash, 2=None, 3=SkinnedNpc, 4=ShipSeed, 5=ExcludedWorldT33T38, 6=KnownSkinnedNpc
     };
     struct DsFrameCacheEntry {
         ID3D11DepthStencilState* ds = nullptr;

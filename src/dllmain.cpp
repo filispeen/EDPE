@@ -4,6 +4,7 @@
 #include "frame_limiter.h"
 #include "latency_manager.h"
 #include "log.h"
+#include "plugin_host.h"
 #include "station_opt.h"
 #include "system_info.h"
 #include "update_checker.h"
@@ -20,6 +21,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved) {
         *crashPtr = 42;
 #endif
     } else if (reason == DLL_PROCESS_DETACH) {
+        edpe::PluginHost::instance().shutdownAll(lpvReserved == nullptr);
         edpe::DiscordRpc::instance().requestStop();
         edpe::UpdateChecker::instance().requestStop();
         edpe::station_opt::shutdown();

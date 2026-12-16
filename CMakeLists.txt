@@ -184,6 +184,7 @@ add_library(EDPE_CORE STATIC
     src/d3d12_bridge.cpp
     src/d3d12_presenter.cpp
     src/discord_rpc.cpp
+    src/plugin_host.cpp
     src/dittosr_pass.cpp
     src/dxbc_hash.cpp
     src/fg_backend.cpp
@@ -570,6 +571,10 @@ target_link_libraries(system_info_test PRIVATE EDPE_CORE)
 add_test(NAME system_info COMMAND system_info_test)
 
 add_executable(discord_rpc_test tests/discord_rpc.cpp)
+add_executable(plugin_host_test tests/plugin_host_test.cpp)
+target_compile_features(plugin_host_test PRIVATE cxx_std_20)
+target_include_directories(plugin_host_test PRIVATE src)
+add_test(NAME plugin_host_abi COMMAND plugin_host_test)
 target_link_libraries(discord_rpc_test PRIVATE EDPE_CORE)
 add_test(NAME discord_rpc COMMAND discord_rpc_test)
 
