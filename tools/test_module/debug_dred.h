@@ -4,13 +4,10 @@
 // that compile d3d12_bridge.cpp without this file still link.
 //
 // Gated at runtime by [Test] Dred in edpe.ini (default 0 = off). The flag lives in
-// g_edpeDredEnabled (atomic): the host hook refreshes it on its first Present — outside any
-// loader lock, from ordinary code on the render thread — and again once a second while DRED is
-// armed (EdpeDredPoll's throttle), so ini-armed DRED works even with DEV=0 and without
-// edpe_debug.dll. The developer window's checkbox (hostSetDredEnabled) writes the key and
-// updates the cache directly, so a toggle applies immediately. Nothing resolves paths inside
-// DllMain (loader lock: GetModuleFileNameW can load and initialize further loader-lock-sensitive
-// DLLs).
+// g_edpeDredEnabled (atomic): the host hook refreshes it on its first Present and once a
+// second while armed (EdpeDredPoll's throttle), so ini-armed DRED works even with DEV=0 and
+// without edpe_debug.dll. The checkbox (hostSetDredEnabled) writes the key and updates the
+// cache directly. Never resolves paths inside DllMain (loader lock).
 //
 // See tools/test_module/README.md.
 #pragma once
@@ -21,40 +18,27 @@
 
 #include <atomic>
 
-// [Test] Dred, cached. Written by the host hook (debug_hook.cpp) at its first Present and on every
-// checkbox toggle; refreshed by the DRED wrappers below through g_edpeDredFns.refresh on EVERY
-// call (only the ini path resolution inside refresh is call_once), so a bridge created before the
-// first tick still sees the ini value. Default 0: an off run makes no DRED calls at all (the
-// refresh reads the ini once per call site; a 0 result keeps every gated wrapper closed).
+// [Test] Dred, cached. Written at the host hook's first Present and on every checkbox toggle;
+// refreshed through g_edpeDredFns.refresh on every call. Default 0: an off run makes no DRED calls.
 inline std::atomic<bool> g_edpeDredEnabled{false};
-
-// True when [Test] Dred is on. No file access: one relaxed atomic load per call.
 
 struct EdpeDredFns {
     void (*enableFactory)(ID3D12DeviceFactory*) = nullptr;
     void (*enableSystem)(HMODULE) = nullptr;
     void (*registerDevice)(ID3D12Device*, ID3D11Device*) = nullptr;
     void (*unregisterDevice)(ID3D12Device*) = nullptr;
-    // Reads [Test] Dred from edpe.ini (the file beside dxgi.dll — the same path
-    // hostSetDredEnabled writes; resolved here with its own GetModuleHandleExW recipe,
-    // debug_dred.cpp) and caches it in g_edpeDredEnabled. EdpeDebugTick calls it every Present
-    // (unthrottled until DRED arms); EdpeDredPoll re-reads once a second while armed; the gated
-    // wrappers call it through this fn-ptr before reading the
-    // flag, so first device creation arms DRED even when no EdpeDebugTick ran yet and even when
-    // edpe_debug.dll is absent (the host hook only wires the flag path through this TU).
+    // Re-reads [Test] Dred from edpe.ini (beside dxgi.dll) and caches it in g_edpeDredEnabled.
+    // Called by EdpeDebugTick every Present, by EdpeDredPoll once a second while armed, and by
+    // the gated wrappers before reading the flag.
     void (*refresh)() = nullptr;
 };
 inline EdpeDredFns g_edpeDredFns;
 
 inline bool EdpeDebugDredEnabled() { return g_edpeDredEnabled.load(std::memory_order_relaxed); }
 
-// Re-reads [Test] Dred from edpe.ini on EVERY call and caches it in g_edpeDredEnabled (only the
-// ini path resolution inside is std::call_once); defined in debug_dred.cpp so the ini path and
-// read live in the same TU as the DRED arming they gate.
-// Reached through g_edpeDredFns.refresh (wired by the Registrar there): every in-tree caller is
-// an inline wrapper below or debug_hook.cpp, and both reach it through the fn-ptr, so no TU takes
-// a direct link dependency on debug_dred.cpp's refresh symbol. Not called during DllMain
-// (loader lock): the wrappers run at device creation, ordinary code on the render thread.
+// Re-reads [Test] Dred from edpe.ini on every call and caches it in g_edpeDredEnabled (the ini
+// path resolves once, call_once). Defined in debug_dred.cpp; reached through g_edpeDredFns.refresh
+// so no TU takes a direct link dependency on its symbol. Never called during DllMain (loader lock).
 void EdpeDebugDredRefresh();
 
 inline void EdpeDredEnableForFactory(ID3D12DeviceFactory* factory) {
