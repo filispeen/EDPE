@@ -1,7 +1,7 @@
 """Join a debug-module capture (events.csv) to its PresentMon CSV and print one table per phase.
 
-    python tools/analyze_capture.py <capture folder>              # a folder made by the module: edpe-capture-<stamp>-fsr4
-    python tools/analyze_capture.py <capture folder> --timeline   # also print the present-mode run-length timeline
+    python tools/test_module/analyze_capture.py <capture folder>              # a folder made by the module: edpe-capture-<stamp>-fsr4
+    python tools/test_module/analyze_capture.py <capture folder> --timeline   # also print the present-mode run-length timeline
 
 The module writes events.csv with the QPC time in ms (the same clock PresentMon prints with --qpc_time_ms), so each
 PresentMon row lands in exactly one phase. No wall-clock guessing and no hand timing.

@@ -8,7 +8,7 @@ Full workflow documentation: [docs/developer-test-harness.md](../../docs/develop
 |---|---|
 | `edpe-test.ps1` | Driver: `Status`, `Build`, `Deploy`, `Collect`, `Restore`. `Get-Help .\tools\test_module\edpe-test.ps1 -Full` lists the parameters. Refs with this folder build tracked (`-DEDPE_BUILD_TEST_MODULE=ON`); older refs fall back to the worktree + `apply_hook.py` injection |
 | `edpe_debug_api.h` | Versioned plain-C ABI between the host hook and the module (v2.3: packed major/minor, byte-size handshake, dynamic provider list `providerCount`/`providerInfo`, DRED toggle + live armed state `dredArmed`/`dredTrackedCount`, module→host `wantsFrame` function pointer on `EdpeDebugModule`), plus `EdpeDebugParseReport` for offline report parsing |
-| `debug_hook.{cpp,h}` | Host side: loads `edpe_debug.dll` when dev mode is on (`[Overlay] DEV` first, `[General] DEV` fallback per config.h), exposes the host table, logs timeline markers. `EdpeDebugTick(devMode, menuVisible)` is called once per Present from the UI frame, before its early-return; it polls DRED first (self-gated), so ini-armed DRED runs even with DEV=0 |
+| `debug_hook.{cpp,h}` | Host side: loads `edpe_debug.dll` when dev mode is on (`[Overlay] DEV` first, `[General] DEV` fallback per config.h), exposes the host table, logs timeline markers. `EdpeDebugTick(devMode, menuVisible)` is called once per Present from the UI frame, before its input early-return; it polls DRED first (self-gated), so ini-armed DRED runs even with DEV=0 |
 | `debug_dred.{cpp,h}` | DRED for the bridge's D3D12 devices; inline no-ops when `debug_dred.cpp` is not linked. Gated by `[Test] Dred` in `edpe.ini` (default 0): zero DRED calls when off |
 | `test_module.cpp` | The module (`edpe_debug.dll`): self-test, switch stress, scripted FG capture, report writer, "EDPE Developer Tests" menu tab |
 | `capture_section.inc` | Scripted PresentMon capture, included into `test_module.cpp` |
@@ -25,8 +25,8 @@ Full workflow documentation: [docs/developer-test-harness.md](../../docs/develop
 ## Release-clean gate
 
 - `EDPE_BUILD_TEST_MODULE=OFF` (default): no code from this folder in `dxgi.dll`, no
-  `edpe_debug.dll` target, gated exports absent from the generated `.def` and not compiled
-  (`EDPE_TEST_EXPORTS`). Nothing to forget to turn off.
+  `edpe_debug.dll` target; the gated host exports compile in only under `EDPE_TEST_EXPORTS`.
+  Nothing to forget to turn off.
 - `EDPE_BUILD_TEST_MODULE=ON`: diagnostic build — `dxgi.dll` + `edpe_debug.dll` + SDK runtimes.
   The hook compiles on FSR4 and pre-FSR4 trees (`EDPE_DEBUG_HAS_FSR4` probed from the tree).
 - CI: standard runners have no GPU or desktop session, so they build with the option OFF and
@@ -35,16 +35,17 @@ Full workflow documentation: [docs/developer-test-harness.md](../../docs/develop
 - Test builds (`.github/workflows/test-build.yml`, test branches only): the workflow does **not**
   set `-DEDPE_BUILD_TEST_MODULE` in its own Configure step (it delegates to the reusable
   `build-edpe` action, which likewise does not set it). The option defaults to `OFF`
-  (`CMakeLists.txt:53`), so a test build ships the module only when someone passes
-  `-DEDPE_BUILD_TEST_MODULE=ON` explicitly (or flips the default). When built, `edpe_debug.dll`
-  ships inside the existing dxgi bundle (staged by CMake), never standalone.
+  (`CMakeLists.txt:53`), so a test build from CI does not contain the module unless someone
+  passes `-DEDPE_BUILD_TEST_MODULE=ON` explicitly (or flips the default). When built, CMake
+  stages `edpe_debug.dll` into the existing dxgi bundle; it never ships standalone.
 
 ## DRED toggle
 
 `[Test] Dred` in `edpe.ini` (default `0`). The host hook refreshes it from the file beside
-`dxgi.dll` (the same path the checkbox writes): once at its first Present, then about once a
-second while DRED is armed (throttled inside `EdpeDredPoll`); the developer
-test window's checkbox writes the same key. When off, no DRED API is touched at all (no
+`dxgi.dll` (the same path the checkbox writes): `EdpeDebugDredRefresh` re-reads the ini on
+every call, and while DRED is armed `EdpeDredPoll` throttles its own re-read to about once a
+second; the developer test window's checkbox writes the same key. When off, no DRED API is
+touched at all (no
 FORCED_ON, no `GetDeviceRemovedReason`). When on, devices created after the switch carry DRED
 — it must be armed before device creation, so a bridge restart re-arms existing devices. The
 developer window shows live arming state (via `dredArmed`/`dredTrackedCount`): green "armed:
