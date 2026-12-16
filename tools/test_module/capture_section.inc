@@ -32,7 +32,11 @@ struct Capture {
     int menuWanted = -1;          // r10: the menu state capSetMenu last asked for (-1 none); tickCapture verifies it landed
     double menuWantedSinceMs = 0; // when that request was posted, for the bounded re-post window
     HWND menuHwnd = nullptr;      // r10: the game window capSetMenu posted to, reused by tickCapture's bounded re-post
+    double cadenceOkSinceMs = 0;  // r12: first frame of the current >=1 s cadence-good streak in pendingOff (0 = no streak)
     bool menuOpenedByCapture = false;  // r10: teardown reopens the menu only if a capture phase hid it
+    // All four are single-threaded by construction: capSetMenu runs from capApplyPhase and the
+    // teardown block of tickCapture, and tickCapture's verification runs in the same tick() pass
+    // (test_module.cpp:900) — no second thread reads or writes them, so they need no atomics.
     int fgMultiplier = 2;             // Fix P-A/Q3: [FrameGeneration] Multiplier, read at capture start (diagnostic)
     std::vector<CapPhase> phases;
     size_t current = 0;
@@ -205,6 +209,11 @@ void capSetMenu(int wanted) {
 // 2 s is generous against the observed ~175 ms FG arm (docs/known-issues/frame-stalls.md) without masking a dead enable.
 constexpr double kFgConfirmTimeoutMs = 2000.0;
 
+// r12: the off-confirm requires a >=1 s settled-cadence streak, so its fault budget must exceed
+// the streak floor: a disengage that settles within 1-2 s is healthy and must not fault.
+// 3 s = the 1 s streak plus the old 2 s margin, applied to the off window only.
+constexpr double kOffConfirmTimeoutMs = 3000.0;
+
 void capApplyPhase() {
     const CapPhase& p = g_cap.phases[g_cap.current];
     // Banner text for this phase: number, FG state, menu state. Countdown is refreshed per frame in
@@ -226,6 +235,7 @@ void capApplyPhase() {
         // Fix A/P-A: wait for FG to engage before measuring; phaseStartMs is stamped on confirm in tickCapture.
         g_cap.pendingConfirm = true;
         g_cap.pendingOff = false;
+        g_cap.cadenceOkSinceMs = 0;  // r12: the streak belongs to one pendingOff window; start clean
         g_cap.pendingSinceMs = nowMs();  // plan L26: clock starts at first frame where configuredBackend != Off
         char d[96];
         std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f", g_cap.current, p.name.c_str(), p.seconds);
@@ -246,6 +256,7 @@ void capApplyPhase() {
     if (fgWasOn) {
         g_cap.pendingOff = true;
         g_cap.pendingConfirm = false;
+        g_cap.cadenceOkSinceMs = 0;  // r12: fresh streak for this pendingOff window
         g_cap.pendingSinceMs = nowMs();
         char d[96];
         std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f", g_cap.current, p.name.c_str(), p.seconds);
@@ -412,6 +423,7 @@ void startCapture(int provider) {
     g_cap.finishing = false;
     g_cap.pendingConfirm = false;
     g_cap.pendingOff = false;
+    g_cap.cadenceOkSinceMs = 0;  // r12: no streak before the first pendingOff window
     g_cap.failed = false;
     g_cap.failReason = nullptr;
     g_cap.pendingSinceMs = 0;
@@ -512,9 +524,14 @@ void tickCapture() {
         if (vis == g_cap.menuWanted) {
             g_cap.menuWanted = -1;
         } else if (now - g_cap.menuWantedSinceMs >= kFgConfirmTimeoutMs) {
-            g_host->log(L"EDPE debug: capture fault, menu toggle did not take effect");
-            g_cap.failed = true;
-            g_cap.failReason = "menu toggle not applied";
+            // Deadline frame: re-post once more, do not fault yet. An F5 delivered on this very
+            // frame toggles the menu after the read above; faulting here would kill a capture that
+            // actually took effect. The next tick sees vis == menuWanted and clears; only a still
+            // mismatched state faults there (one tick past the window, with the reason logged).
+            if (g_cap.menuHwnd) {
+                PostMessageW(g_cap.menuHwnd, WM_KEYDOWN, VK_F5, 1);
+                PostMessageW(g_cap.menuHwnd, WM_KEYUP, VK_F5, static_cast<LPARAM>(0xC0000001));
+            }
         } else {
             if (g_cap.menuHwnd) {  // re-post to the window capSetMenu found; if none was found, wait for one
                 PostMessageW(g_cap.menuHwnd, WM_KEYDOWN, VK_F5, 1);
@@ -564,12 +581,23 @@ void tickCapture() {
     } else if (g_cap.pendingOff) {
         // Fix P-B: an off phase does not measure until presentation cadence proves FG disengaged.
         // pfps <= 1.2 * rfps catches any real FG ratio (>=1.5x at 2x); partial ratios are post-hoc via P-C.
-        // r10: also require the host's own state (configuredBackend == Off) and ~1 s of settled
-        // cadence. rfps is a rolling average, so on the window frame right after the off-switch it
-        // can still be low enough for pfps <= 1.2*rfps to pass while FG presents into the measure
-        // window; a host-state check plus a settle span closes that.
-        const bool offOk = (cfg == 0) && rfps > 0 && pfps <= 1.2 * rfps &&
-                           now - g_cap.pendingSinceMs >= 1000.0;
+        // r10: three requirements, each closing one false-pass mode:
+        // - hostOff (!act || cfg == 0): host-state proof FG is gone. act is the presenter's own
+        //   word for this frame; cfg (configuredBackend) only updates where onPresent reaches its
+        //   publish (fg_integration.cpp:679) — the exclusive-fullscreen early return can leave it
+        //   stale, so cfg alone must never fault a healthy capture (r12 B-R12-1).
+        // - rfps > 0: the ratio must be measured against a real refresh, not the zero default.
+        // - a >=1 s streak of cadence-good frames (cadenceOkSince), not one sample: rfps is a
+        //   rolling average, so the window frame right after the off-switch can pass while FG
+        //   still presents (r10 :471). The streak starts at the first good frame, so a slow
+        //   disengage extends the pending window instead of faulting early; the 2 s timeout only
+        //   fires if cadence never settles (r12 B-R12-2).
+        const bool hostOff = !act || cfg == 0;
+        const bool cadenceOk = rfps > 0 && pfps <= 1.2 * rfps;
+        if (cadenceOk && g_cap.cadenceOkSinceMs == 0) g_cap.cadenceOkSinceMs = now;
+        if (!cadenceOk) g_cap.cadenceOkSinceMs = 0;
+        const bool offOk = hostOff && cadenceOk && g_cap.cadenceOkSinceMs != 0 &&
+                           now - g_cap.cadenceOkSinceMs >= 1000.0;
         if (offOk) {
             g_cap.pendingOff = false;
             g_cap.phaseStartMs = nowMs();
@@ -579,8 +607,10 @@ void tickCapture() {
                           g_cap.current, g_cap.phases[g_cap.current].name.c_str(), g_cap.phases[g_cap.current].seconds,
                           nowMs() - g_cap.pendingSinceMs, pfps, rfps);
             capEvent("phase_start", d);  // off-confirm also emits phase_start so analyze_capture sees the window (R1)
-        } else if (now - g_cap.pendingSinceMs >= kFgConfirmTimeoutMs) {
+        } else if (now - g_cap.pendingSinceMs >= kOffConfirmTimeoutMs) {
             // Fix P-B: FG kept presenting after the off-switch — the presenter-latch failure mode.
+            // r12: budget is kOffConfirmTimeoutMs (3 s) so a healthy 1-2 s settle streak completes;
+            // only cadence that never settles faults.
             g_host->log(L"EDPE debug: capture fault, FG still presenting after off-switch");
             g_cap.failed = true;
             g_cap.failReason = "fg stuck on";

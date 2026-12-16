@@ -593,8 +593,8 @@ function Write-Environment([string]$dest, [string]$game) {
         $events = Join-Path $cap.FullName 'events.csv'
         $pm = Join-Path $cap.FullName 'presentmon.csv'
         if (-not ((Test-Path $events) -and (Test-Path $pm))) { continue }
-        // -as [double] instead of a cast: a malformed or empty cell yields $null and the row is
-        // filtered out, where [double] would throw and kill Collect (r10 :486).
+        # -as [double] instead of a cast: a malformed or empty cell yields $null and the row is
+        # filtered out, where [double] would throw and kill Collect (r10 :486).
         $starts = @(Import-Csv $events | Where-Object { $_.event -eq 'phase_start' } | ForEach-Object { $_.qpc_ms -as [double] } | Where-Object { $null -ne $_ })
         if ($starts.Count -lt 2) { continue }
         $rows = @(Import-Csv $pm | Where-Object { $t = $_.CPUStartQPCTime -as [double]; $null -ne $t -and $t -ge $starts[0] -and $t -lt $starts[1] })
