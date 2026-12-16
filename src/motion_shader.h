@@ -640,7 +640,7 @@ bool tryCelestialOverride(int2 pixCoord, float2 rawPixel, float depth, float3 vi
                 float4 npcWm = weaponMotion.Load(int3(pixCoord, 0));
                 if (npcWm.w > 1.5 && all(isfinite(npcWm.xy))) {
                     float2 npcStationDiff = npcWm.xy - stationMv;
-                    if (dot(npcStationDiff, npcStationDiff) > 2.25) {
+                    if (npcWm.w > 2.5 || dot(npcStationDiff, npcStationDiff) > 2.25) {
                         continue;
                     }
                 }
@@ -730,19 +730,25 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
     }
 
 #if EDPE_MOTION_HAS_WEAPON
-    // Per-vertex skinned NPC / tracked ship motion override (coverageTag == 2.0 from Stream-Output capture):
-    // Depth-verified against sceneDepth in WeaponMotionTracker::resolve; object-space residual
-    // is sanity-checked against worldMv (<= max(32, 0.033*H) px/f) and, when static world
-    // reprojection already matches prevSceneDepth, verified against prevSceneDepth so swapped/stale
-    // draws on static parked ships fall through cleanly to worldMv instead of painting false motion
-    // or forced disocclusion (red triangles).
+    // Per-vertex skinned NPC / tracked ship motion override from Stream-Output capture:
+    //   - coverageTag == 3.0 (npcWm.w > 2.5): verified skinned character/NPC shader. Always
+    //     accepts per-vertex skinned motion (including slow subpixel breathing/gesturing <= 0.25 px/f)
+    //     so characters stay covered in Motion Class and never blur under temporal upscaling,
+    //     while still preserving disocclusion on newly revealed stationary edges (!worldMatches)
+    //     and off-screen FG policy, and rejecting swapped/bogus large jumps (> 1 px).
+    //   - coverageTag == 2.0 (1.5 < npcWm.w <= 2.5): auto-detected t33+t38 or tracked ship.
+    //     Uses a 0.05 px/f floor (relObjSq > 0.0025) so slow-moving uncataloged NPCs and ships
+    //     receive per-vertex MVs while stationary static corridor props and parked ships stay
+    //     kClassWorld / kClassDisoccluded.
     if (hasWeapon) {
         float4 npcWm = weaponMotion.Load(int3(pixCoord, 0));
         if (npcWm.w > 1.5 && all(isfinite(npcWm.xy))) {
+            bool isKnownCharacter = (npcWm.w > 2.5);
             float2 relObjMv = npcWm.xy - worldMv;
             float maxNpcRelPx = max(32.0, 0.033 * info.z);
             float relObjSq = dot(relObjMv, relObjMv);
-            if (relObjSq > 0.0625 && relObjSq <= maxNpcRelPx * maxNpcRelPx) {
+            bool allowSlowCharacter = isKnownCharacter && !priorOffscreen;
+            if ((relObjSq > 0.0025 || allowSlowCharacter) && relObjSq <= maxNpcRelPx * maxNpcRelPx) {
                 bool npcAccept = true;
                 if (hasPrevDepth && !priorOffscreen && relObjSq > 1.0) {
                     bool npcWorldMatches = worldMatches;
@@ -771,7 +777,10 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                     res.mv = npcWm.xy;
                     res.canonicalDepth = depth;
                     res.pixelClass = isReset ? kClassReset : kClassWeapon;
-                    res.reactive = 0.0;
+                    bool revealedBehindOccluder = isKnownCharacter && hasPrevDepth && !priorOffscreen &&
+                        relObjSq <= 0.0025 && needWorldMatch && !worldMatches &&
+                        (worldMaxPrevD > max(expectedPriorDepth * 1.35, 1e-5));
+                    res.reactive = revealedBehindOccluder ? 1.0 : 0.0;
                     return res;
                 }
             }

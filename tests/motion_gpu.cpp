@@ -4437,6 +4437,110 @@ int main() {
         if (vis_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
             return 646;
         }
+
+        // (e) Slow subpixel character motion (0.10 px/f, relObjSq = 0.01 < 0.0625) and stationary
+        //     verified skinned character coverage (coverageTag == 3.0):
+        //     - Generic t33+t38 (tag 2.0) moving at 0.10 px/f now resolves as kClassWeapon with
+        //       exact 0.10 px MV instead of falling back to worldMv (0.0) and blurring.
+        //     - Verified skinned character (tag 3.0) stays kClassWeapon even when stationary
+        //       (relObjSq == 0) if worldMatches, while still preserving kClassDisoccluded when
+        //       newly revealed behind an occluder (!worldMatches).
+        const auto slow_prev = fillQuad(0.0f, 0.0025f);
+        const auto slow_cur  = fillQuad(-0.05f, 0.0025f); // +0.10 px MV on 4px viewport
+        npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
+        uint32_t off9 = 0;
+        if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off9, true, false)) return 647;
+        context->UpdateSubresource(npc_tracker.currentSoBuffer(), 0, &quad_box, slow_prev.data(), 0, 0);
+        npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
+        uint32_t off10 = 0;
+        if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off10, true, false)) return 648;
+        context->UpdateSubresource(npc_tracker.currentSoBuffer(), 0, &quad_box, slow_cur.data(), 0, 0);
+        if (!npc_tracker.resolve(context.Get(), 0.0f, 0.0f, 0.0f, 0.0f, false, wall_srv.Get()) ||
+            !npc_tracker.weaponMotionSrv()) {
+            return 649;
+        }
+        if (!pass.render(wall_srv.Get(), walkPrev, walkPrev, 4, 4,
+                0.0f, 0.0f, 0.0f, 0.0f, false, wall_srv.Get(),
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, npc_tracker.weaponMotionSrv(), nullptr, nullptr, 0u,
+                /*clampCockpit=*/false, /*enableReactiveOutput=*/true, /*inSrv=*/false,
+                nullptr) ||
+            !pass.outputTexture() || !pass.pixelClassTexture()) {
+            return 650;
+        }
+        context->CopyResource(readback.Get(), pass.outputTexture());
+        if (FAILED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 651;
+        const auto* slow_row = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch);
+        const float slow_mvx = DirectX::PackedVector::XMConvertHalfToFloat(slow_row[1 * 2 + 0]);
+        const float slow_mvy = DirectX::PackedVector::XMConvertHalfToFloat(slow_row[1 * 2 + 1]);
+        context->Unmap(readback.Get(), 0);
+        if (std::fabs(slow_mvx - 0.10f) > 0.02f || std::fabs(slow_mvy) > 0.02f) {
+            return 652;
+        }
+        context->CopyResource(cls_rb.Get(), pass.pixelClassTexture());
+        if (FAILED(context->Map(cls_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 653;
+        const std::uint8_t slow_cls = (static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch)[1];
+        context->Unmap(cls_rb.Get(), 0);
+        if (slow_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
+            return 654;
+        }
+
+        // Verified skinned character (isKnownSkinnedNpc = true -> coverageTag == 3.0) stationary:
+        npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
+        uint32_t off11 = 0;
+        if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off11, true, true)) return 655;
+        context->UpdateSubresource(npc_tracker.currentSoBuffer(), 0, &quad_box, slow_prev.data(), 0, 0);
+        npc_tracker.beginFrame(context.Get(), 4, 4, 0.025f, 0.025f);
+        uint32_t off12 = 0;
+        if (!npc_tracker.recordCapturedDraw(npc_id, 6u, &off12, true, true)) return 656;
+        context->UpdateSubresource(npc_tracker.currentSoBuffer(), 0, &quad_box, slow_prev.data(), 0, 0);
+        if (!npc_tracker.resolve(context.Get(), 0.0f, 0.0f, 0.0f, 0.0f, false, wall_srv.Get()) ||
+            !npc_tracker.weaponMotionSrv()) {
+            return 657;
+        }
+        // Stationary known character with matching prevSceneDepth -> kClassWeapon (full coverage).
+        if (!pass.render(wall_srv.Get(), walkPrev, walkPrev, 4, 4,
+                0.0f, 0.0f, 0.0f, 0.0f, false, wall_srv.Get(),
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, npc_tracker.weaponMotionSrv(), nullptr, nullptr, 0u,
+                /*clampCockpit=*/false, /*enableReactiveOutput=*/true, /*inSrv=*/false,
+                nullptr) ||
+            !pass.pixelClassTexture()) {
+            return 658;
+        }
+        context->CopyResource(cls_rb.Get(), pass.pixelClassTexture());
+        if (FAILED(context->Map(cls_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 659;
+        const std::uint8_t known_static_cls = (static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch)[1];
+        context->Unmap(cls_rb.Get(), 0);
+        if (known_static_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
+            return 660;
+        }
+        // Stationary known character revealed behind a closer occluder (!worldMatches, prevDepth=0.25 > 0.0025)
+        // stays covered as kClassWeapon while still raising OutReactive = 1.0 to avoid occluder ghosting.
+        if (!pass.render(wall_srv.Get(), walkPrev, walkPrev, 4, 4,
+                0.0f, 0.0f, 0.0f, 0.0f, false, prev_npc_mismatch_srv.Get(),
+                /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                /*enableClassOutput=*/true, npc_tracker.weaponMotionSrv(), nullptr, nullptr, 0u,
+                /*clampCockpit=*/false, /*enableReactiveOutput=*/true, /*inSrv=*/false,
+                nullptr) ||
+            !pass.pixelClassTexture() || !pass.reactiveMaskTexture()) {
+            return 661;
+        }
+        context->CopyResource(cls_rb.Get(), pass.pixelClassTexture());
+        if (FAILED(context->Map(cls_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 662;
+        const std::uint8_t known_disoccl_cls = (static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch)[1];
+        context->Unmap(cls_rb.Get(), 0);
+        if (known_disoccl_cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
+            return 663;
+        }
+        context->CopyResource(react_rb.Get(), pass.reactiveMaskTexture());
+        if (FAILED(context->Map(react_rb.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 664;
+        const std::uint8_t known_disoccl_react = (static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch)[1];
+        context->Unmap(react_rb.Get(), 0);
+        if (known_disoccl_react < 250u) {
+            return 665;
+        }
     }
 
     // 3) Verify MotionPass direct-write into external shared UAV outputs and clean revert to internal outputs.

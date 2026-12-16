@@ -8,14 +8,14 @@ namespace edpe {
 //     WeaponMotion (R16G16B16A16_FLOAT):
 //       xy = prev - cur in render pixels (+Y down, jitter delta stripped when viewmodel jittered)
 //       z  = canonicalDepth = saturate(rawDepth * worldNear / weaponNear)
-//       w  = coverageTag (1.0 = weapon/cockpit, 2.0 = skinnedNpc/ship)
+//       w  = coverageTag (1.0 = weapon/cockpit, 2.0 = auto t33+t38 / ship, 3.0 = known skinned character)
 inline constexpr char kWeaponMotionRasterShader[] = R"(
 // vkd3d-shader (Wine/Proton) lacks SM4 isfinite; NaN/Inf fail this compare. Works for scalars and vectors.
 #define isfinite(x) (abs(x) <= 3.402823e38)
 cbuffer WeaponMotionConstants : register(b0) {
     float4 viewport;      // x: width, y: height, z: worldNear, w: weaponNear
     float4 jitterDelta;   // x: jitterNowX - jitterPrevX, y: jitterNowY - jitterPrevY, z: stripJitter (0 or 1), w: hasSceneDepth (0 or 1)
-    float4 modeParams;    // x: coverageTag (1.0=weapon/cockpit, 2.0=skinnedNpc), yzw: unused
+    float4 modeParams;    // x: coverageTag (1.0=weapon/cockpit, 2.0=t33+t38/ship, 3.0=knownSkinnedNpc), yzw: unused
     uint4  drawOffsets;   // x: curBaseVert, y: prevBaseVert, zw: unused
 };
 Buffer<float4> curSoBuf : register(t0);
