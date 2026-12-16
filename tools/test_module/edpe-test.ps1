@@ -262,13 +262,20 @@ function Invoke-Build([string]$repo, [string]$sha) {
         # and a stale cache can never disagree with the legacy path's worktree build.
         $build = Join-Path $work 'build-test'
         # Offline suite BEFORE configure+build: a failing test suite must abort before $archive is
-        # created or overwritten (no untested binaries under builds\$sha). ctest on a fresh tree
-        # exits non-zero ("No tests were found!!!" is exit 0 only when a CTestTestfile exists but
-        # lists nothing; a fresh $build has none — B2 probed 2026-12-15), so the abort is real.
+        # created or overwritten (no untested binaries under builds\$sha). Guard required: ctest
+        # exits 0 on a fresh tree with no CTestTestfile.cmake - "No tests were found!!!" is not
+        # an error there (B2 probed 2026-12-15: empty dir, exit 0) - so only run ctest where a
+        # configured suite already exists. When HEAD differs from $sha the export below is built;
+        # its suite runs there before $archive. When HEAD equals $sha the checkout builds into a
+        # fresh $build with no suite to run first: the post-build ctest is the backstop there.
         # The GPU tests (fg/presenter/fsr_fg, upscaler_dejitter) can reset the adapter mid-suite;
         # this harness must not be a way to hang a box. test_module_report is the only test that
         # needs no GPU and no desktop session.
-        Invoke-Native ctest @('--test-dir', $build, '-C', 'Release', '-R', 'test_module_report', '--output-on-failure')
+        $suiteRun = $false
+        if (Test-Path (Join-Path $build 'CTestTestfile.cmake')) {
+            Invoke-Native ctest @('--test-dir', $build, '-C', 'Release', '-R', 'test_module_report', '--output-on-failure')
+            $suiteRun = $true
+        }
         # -Ref must reach the compiler: if HEAD differs from $sha, export that commit to a clean
         # directory (git archive = tracked files only) and build from it. Building the checkout at
         # HEAD would archive different sources under builds\$sha - a mislabeled binary.
@@ -335,6 +342,14 @@ function Invoke-Build([string]$repo, [string]$sha) {
             else { throw "external folder not found: $ext. Run 'git submodule update --init --recursive' and fetch the SDKs as BUILD.md describes, or pass -ExternalDir." }
             # One build dir per source tree: a cache configured for $repo refuses -S src-$sha.
             $build = Join-Path $work "build-test-$sha"
+            if (-not $suiteRun) {
+                # First build of this sha and HEAD differs from it: run the offline gate from this
+                # clean export now - before $archive is written.
+                Invoke-Native cmake @('-S', $src, '-B', $build, '-A', 'x64', '-DEDPE_BUILD_TEST_MODULE=ON')
+                Invoke-Native cmake @('--build', $build, '--config', 'Release', '--target', 'test_module_report_test', '--parallel')
+                Invoke-Native ctest @('--test-dir', $build, '-C', 'Release', '-R', 'test_module_report', '--output-on-failure')
+                $suiteRun = $true
+            }
         }
         Invoke-Native cmake @('-S', $src, '-B', $build, '-A', 'x64', '-DEDPE_BUILD_TEST_MODULE=ON')
         Invoke-Native cmake @('--build', $build, '--config', 'Release', '--target', 'EDPE_DXGI', 'edpe_debug', 'test_module_report_test', '--parallel')
@@ -354,7 +369,13 @@ function Invoke-Build([string]$repo, [string]$sha) {
         $branch = (& git -C $repo name-rev --name-only --no-undefined $sha 2>$null)
         if ($LASTEXITCODE -ne 0) { $branch = '' }  # tolerated: build.txt name= is intentional-empty, not error text
         Set-Content (Join-Path $archive 'build.txt') @("commit=$sha", "name=$branch", 'hook=tracked-probes', "built=$(Get-Date -Format s)") -Encoding ascii
-        # The suite already ran at the top of this block, before configure+build could write $archive.
+        # Backstop ctest: when HEAD differs from $sha the suite already ran from the clean export
+        # before $archive was written; when HEAD equals $sha this is the first gate (fresh build
+        # dir at the top of the block has no suite, and ctest exits 0 there - B2). Offline only:
+        # the GPU tests (fg/presenter/fsr_fg, upscaler_dejitter) can reset the adapter mid-suite;
+        # this harness must not be a way to hang a box. test_module_report is the only test that
+        # needs no GPU and no desktop session.
+        Invoke-Native ctest @('--test-dir', $build, '-C', 'Release', '-R', 'test_module_report', '--output-on-failure')
         "Built $sha with the tracked test module (EDPE_BUILD_TEST_MODULE=ON): $archive"
         return
     }
