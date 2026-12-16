@@ -1,4 +1,4 @@
-#include <chrono>
+﻿#include <chrono>
 #include "context_census.h"
 #include "crash_logger.h"
 #include "camera_delta.h"
@@ -17212,8 +17212,6 @@ unsigned ContextCensusGetHudDrawsReplayed() {
     const unsigned subs = s_clean_camera_substitutions.load(std::memory_order_relaxed);
     return subs > 0 ? subs : s_hud_mask_latest_draws.load(std::memory_order_relaxed);
 }
-
-
 
 // Bounce-state summary for the developer test module timeline marker (tools/test_module): the
 // census owns the process-wide bounce object, so this is the only honest source for those
