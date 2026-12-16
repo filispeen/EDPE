@@ -48,8 +48,11 @@ def main():
     if not qcol:
         sys.exit("no QPC column in presentmon.csv; columns: %s" % list(pm_rows[0].keys()))
 
-    starts = [(float(e["qpc_ms"]), e["detail"]) for e in events if e["event"] == "phase_start"]
-    end = next((float(e["qpc_ms"]) for e in events if e["event"] == "capture_end"), None)
+    # num() guards on every qpc_ms/flag parse: events.csv rows can be malformed (empty,
+    # truncated by a crash) and a bare float()/int() raises out of the parser. Rows whose
+    # stamp does not parse are skipped, same as presentmon rows already are at :75.
+    starts = [(num(e["qpc_ms"]), e["detail"]) for e in events if e["event"] == "phase_start" and num(e["qpc_ms"]) is not None]
+    end = next((num(e["qpc_ms"]) for e in events if e["event"] == "capture_end" and num(e["qpc_ms"]) is not None), None)
     if not starts or end is None:
         sys.exit("events.csv has no complete phase list (capture did not finish?)")
     markers = [e for e in events if e["event"] == "marker"]
@@ -92,12 +95,17 @@ def main():
         last_change = ""
         prev = None
         for r in rs:
+            t = num(r[qcol])  # rs is already filtered to parseable stamps, so t is not None here
             if prev is not None and r["PresentMode"] != prev:
-                last_change = "%+.1fs" % ((num(r[qcol]) - t0) / 1000.0)
+                last_change = "%+.1fs" % ((t - t0) / 1000.0)
             prev = r["PresentMode"]
-        in_phase = [m for m in markers if t0 <= float(m["qpc_ms"]) < t1]
-        fg_active = (sum(int(m["fg_active"]) for m in in_phase) / len(in_phase)) if in_phase else 0.0
-        menu_open = (sum(int(m.get("menu_open", 0) or 0) for m in in_phase) / len(in_phase)) if in_phase else 0.0
+        in_phase = [m for m in markers if num(m["qpc_ms"]) is not None and t0 <= num(m["qpc_ms"]) < t1]
+        # int() guards on the flag columns too: a malformed marker row must not raise.
+        def flag(m, key):
+            v = num(m.get(key, 0) or 0)
+            return int(v) if v is not None else 0
+        fg_active = (sum(flag(m, "fg_active") for m in in_phase) / len(in_phase)) if in_phase else 0.0
+        menu_open = (sum(flag(m, "menu_open") for m in in_phase) / len(in_phase)) if in_phase else 0.0
         print("%-3d %-9s %5.0f %-34s %6.0f %6.2f %6.2f %6.1f %7.2f %7.2f %6.3f %6.1f %7.0f%% %4.0f%% %6.0f%% %s" % (
             idx, name, secs, modes_text, len(rs) / secs, st.median(ft) if ft else 0, pct(ft, 0.99),
             max(ft) if ft else 0, st.median(dt) if dt else 0, pct(dt, 0.99), cad, st.median(lat) if lat else 0,
