@@ -264,14 +264,14 @@ void tryLoad() {
 
     // Byte-size thresholds for the module table, pinned with the ABI (edpe_debug_api.h):
     // MODULE_SIZE_MIN_VERSION covers {version,size} so .version is safe to read;
-    // MODULE_TABLE_SIZE_MIN covers every slot below wantsFrame: frame/tick are required,
-    // shutdown is in range, never called by the host. wantsFrame (v2.3) is optional by
-    // contract — null-check at the call site (EdpeDebugWantsFrame) is its compat gate.
+    // MODULE_TABLE_SIZE_MIN requires tick: a module table may end at frame, shutdown or
+    // tick. wantsFrame (v2.3) sits above the gate: zero-filled before init(), read only
+    // through the null-check at EdpeDebugWantsFrame — that is its compat gate.
     // size is module-declared input: a non-null wantsFrame is called at EdpeDebugWantsFrame.
     // Dev-only path — a module that loads already runs code via init/frame/tick.
     // offsetof/sizeof are compile-time: a drift between the two sides fails here, at build time.
     constexpr uint32_t MODULE_SIZE_MIN_VERSION = static_cast<uint32_t>(offsetof(EdpeDebugModule, frame));
-    constexpr uint32_t MODULE_TABLE_SIZE_MIN = static_cast<uint32_t>(offsetof(EdpeDebugModule, wantsFrame));
+    constexpr uint32_t MODULE_TABLE_SIZE_MIN = static_cast<uint32_t>(offsetof(EdpeDebugModule, tick));
 
     EdpeDebugHost host{};
     host.version = EDPE_DEBUG_API_VERSION;
@@ -315,7 +315,8 @@ void tryLoad() {
     // No cached flag: an inline global here would be one instance per binary.
 
     // Contract (api.h): the host zero-fills this table before init(), so a pre-v2.3 module
-    // leaves wantsFrame NULL and the null-check is the whole compat story.
+    // leaves wantsFrame NULL; the size gate requires tick, and the null-check is the whole
+    // compat story for wantsFrame.
     // shutdown: set by the module but never called by the host — the game exits via
     // TerminateProcess (test_module.cpp finishRun) or stays up; there is no host-side unload
     // point. The ABI keeps the slot for a future detach path.
@@ -352,7 +353,7 @@ void tryLoad() {
     }
     if (g.module.size < MODULE_TABLE_SIZE_MIN) {
         wchar_t msg[160];
-        swprintf_s(msg, L"EDPE debug: module table undersized — needs frame/tick (size %u) — refusing", g.module.size);
+        swprintf_s(msg, L"EDPE debug: module table undersized — needs tick (size %u) — refusing", g.module.size);
         EdpeLog(msg);
         FreeLibrary(g.dll);
         g.dll = nullptr;
@@ -365,8 +366,8 @@ void tryLoad() {
         return;
     }
     // Re-check the returned table after init: a module that shrinks its own size or drops an
-    // entry point is unusable, and the log must say which. wantsFrame is optional by contract:
-    // zero-filled and null-checked, so a pre-v2.3 module stays inert.
+    // entry point is unusable, and the log must say which. wantsFrame sits above the size
+    // gate: zero-filled and null-checked, so a module that does not provide it stays inert.
     if (g.module.size < MODULE_TABLE_SIZE_MIN || !g.module.frame || !g.module.tick) {
         wchar_t msg[160];
         swprintf_s(msg, L"EDPE debug: module table invalid after init (size %u frame=%p tick=%p)",
