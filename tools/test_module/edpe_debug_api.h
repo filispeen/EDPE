@@ -3,8 +3,9 @@
 // (edpe_debug.dll). Plain C types only, so the two sides need no common runtime. The host
 // passes the table; the module returns its own table. Both carry a version and a size.
 // Version is packed: (major << 16) | minor. The v2 layout is shape-compatible with v1 —
-// every v1 member keeps its offset, two function pointers are appended at the end of
-// EdpeDebugHost — but NOT behavior-identical: v2 adds the dynamic provider list
+// every v1 member keeps its offset, four function pointers are appended (providerCount,
+// providerInfo, dredEnabled, setDredEnabled) — but NOT behavior-identical: v2 adds the dynamic
+// provider list
 // (providerCount/providerInfo) and the handshake checks major plus byte-size thresholds
 // instead of exact equality. A v1 module is refused, not adapted: no prebuilt v1 exists
 // publicly (checked 2026-12-09 against filispeen/EDPE releases and a package-manager
@@ -37,9 +38,10 @@ extern "C" {
 #define EDPE_DEBUG_PROVIDER_FSR31 0x100
 #define EDPE_DEBUG_PROVIDER_FSR4 0x101
 
-// EDPE self-test report block label width: the writer pads the label column to 38 chars
-// (test_module.cpp, "%-38s"), plus up to 5 for the "R1 "/"R2 " round prefixes. name holds a
-// full label; longer labels are truncated by the parser, never overflow (UTF-8, NUL kept).
+// EDPE self-test report block label width: the writer emits "OUTCOME name frames=..." with no
+// column padding (test_module.cpp writeReport, owner directive #58); the parser splits each block
+// line at " frames=" and keeps everything before it as the name. name holds a full label; longer
+// labels are truncated by the parser, never overflow (UTF-8, NUL kept).
 #define EDPE_DEBUG_BLOCK_NAME_CHARS 64
 
 // Parsed view of one measured block of a self-test report (the "PASS R1 AMD FSR 4.1.2
@@ -94,7 +96,8 @@ struct EdpeDebugHost {
     void (*log)(const wchar_t* message);             // writes to edpe.log
     void (*flushLog)(void);                          // flushes edpe.log to disk (before TerminateProcess)
 
-    // ABI v2 (appended at the end: every v1 member keeps its offset). Dynamic provider list —
+    // ABI v2 (in this struct: every v1 member keeps its offset; providerCount/providerInfo sit
+    // mid-struct after the log pair, dredEnabled/setDredEnabled at the end). Dynamic provider list —
     // the module must not hardcode which upscalers exist. Indices are stable within a session:
     // 0 = bypass (EDPE_DEBUG_PROVIDER_BYPASS, always "available"), then every upscaler backend
     // the host exposes, in UpscalerBackend enum order. The host's kHostProviders table
@@ -122,7 +125,8 @@ struct EdpeDebugHost {
     int (*dredTrackedCount)(void);                  // bridge devices currently tracked for removal reporting
 
     // ABI v2.3: the unreleased v2.2 host.wantsFrame member was removed here (never tagged,
-    // never shipped). wantsFrame flows module→host, so it lives on EdpeDebugModule below.
+    // never shipped; historical note — there is no missing member in the layout below).
+    // wantsFrame flows module→host, so it lives on EdpeDebugModule below.
     // If a v2.2 artifact ever ships, pin this removal behind a minor check instead.
 };
 
@@ -136,7 +140,7 @@ struct EdpeDebugModule {
     void (*tick)(void);
 
     // ABI v2.3 (appended at the end: every existing member keeps its offset; minor bump).
-    // 1 while a self-test runs or a capture banner is active (implWantsFrame, test_module.cpp).
+    // 1 while a self-test runs, a capture is active, or a banner is non-empty (implWantsFrame, test_module.cpp).
     // statusText is never cleared, so it is deliberately NOT a trigger; the verdict banner is
     // cleared at expiry by implWantsFrame itself, so the latch cannot stick. An inline global
     // in a shared header would give dxgi.dll and edpe_debug.dll one instance each — the host

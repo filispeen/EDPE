@@ -655,10 +655,15 @@ inline bool patchHoloPixelShader(const void* data, size_t bytes, uint64_t psHash
     const int slot = findHoloProgramSlot(psHash);
     if (slot < 0 || !data || bytes != dxbc_fanout_detail::kHoloPrograms[slot].bytes) {
         // Loud refusal: a size mismatch means an unpinned shader build; the caller logs reason.
+        // r10: distinct messages — "pinned 0" for an unknown hash read like a real pinned size.
         char msg[160];
-        snprintf(msg, sizeof(msg), "unsupported hologram pixel shader 0x%016llX (size %zu, pinned %u)",
-                 static_cast<unsigned long long>(psHash), bytes,
-                 slot >= 0 ? dxbc_fanout_detail::kHoloPrograms[slot].bytes : 0u);
+        if (slot < 0) {
+            snprintf(msg, sizeof(msg), "unsupported hologram pixel shader 0x%016llX (size %zu, hash not pinned)",
+                     static_cast<unsigned long long>(psHash), bytes);
+        } else {
+            snprintf(msg, sizeof(msg), "unsupported hologram pixel shader 0x%016llX (size %zu, pinned %u)",
+                     static_cast<unsigned long long>(psHash), bytes, dxbc_fanout_detail::kHoloPrograms[slot].bytes);
+        }
         reason = msg;
         return false;
     }

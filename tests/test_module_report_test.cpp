@@ -57,6 +57,9 @@ int run(HMODULE dll) {
         check(true, "parses the five block lines (summary/continuation lines are skipped)");
         check(blocks[0].status == 2 && blocks[0].frames == 0, "SKIP block: status SKIP, zero frames");
         check(strcmp(blocks[0].name, "NVIDIA DLSS") == 0, "SKIP block: name 'NVIDIA DLSS'");
+        // r10 :40: the first SKIP row carries gpu=0.00, so gpuMs must pin 0.0 — the -1 absent-field
+        // sentinel is pinned separately at the long-name SKIP row below.
+        check(blocks[0].gpuMs == 0.0, "SKIP block: gpu=0.00 parses to 0.0, not the -1 absent sentinel");
         check(blocks[1].status == 0 && blocks[1].frames == 600, "PASS block: status PASS, 600 frames");
         check(blocks[1].medianMs > 2.22 && blocks[1].medianMs < 2.24, "PASS block: median 2.23");
         check(strcmp(blocks[1].name, "R1 Bypass (no reconstruction)") == 0, "PASS block: name with parentheses");

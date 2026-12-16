@@ -15,6 +15,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -124,9 +125,9 @@ int hostIsFrameGenActive() { return edpe::FgRuntime::instance().telemetry().acti
 void hostDescribeProvider(char* buffer, uint32_t size) {
     if (!buffer || size == 0) return;
 #ifdef EDPE_DEBUG_HAS_FSR4
-    snprintf(buffer, size, "%s", mgr().describeAmdProvider().c_str());
+    snprintf(buffer, size, "%s", mgr().describeAmdProvider().c_str());  // latent: the CMake probe leaves this out until src/amd_fsr4_engine.h returns; verify against that header before re-enabling
 #else
-    snprintf(buffer, size, "%s", "FSR3.1.2");  // only AMD provider in pre-FSR4 trees
+    snprintf(buffer, size, "%s", "FSR 3.1.2");  // only AMD provider in pre-FSR4 trees; spaced to match describeAmdProvider's wording
 #endif
 }
 #ifdef EDPE_DEBUG_HAS_FSR4
@@ -225,7 +226,11 @@ std::filesystem::path g_edpeIniPath;
 // caches it in g_edpeDredEnabled, triggered by the gated wrappers and EdpeDebugTick.
 // hostSetDredEnabled writes the key and updates the cache directly, so a toggle applies immediately.
 
-int hostDredEnabled() { if (g_edpeDredFns.refresh) g_edpeDredFns.refresh(); return EdpeDebugDredEnabled() ? 1 : 0; }
+int hostDredEnabled() {
+    if (g_edpeDredFns.refresh) g_edpeDredFns.refresh();
+    else { static bool warned = false; if (!warned) { warned = true; EdpeLog(L"EDPE debug: DRED refresh hook not registered (init order): the flag stays at its cached default"); } }  // r10 :228: a silent null-skip hides an init-order bug
+    return EdpeDebugDredEnabled() ? 1 : 0;
+}
 
 void hostSetDredEnabled(int enabled) {
     if (g_edpeIniPath.empty()) g_edpeIniPath = hostDirectory() / L"edpe.ini";
@@ -392,9 +397,9 @@ void logTimeline(bool menuVisible) {
     lastMenu = menu;
 
 #ifdef EDPE_DEBUG_HAS_FSR4
-    const std::string provider = mgr().describeAmdProvider();
+    const std::string provider = mgr().describeAmdProvider();  // latent: the CMake probe leaves this out until src/amd_fsr4_engine.h returns; verify against that header before re-enabling
 #else
-    const std::string provider = "FSR3.1.2";  // only AMD provider in pre-FSR4 trees
+    const std::string provider = "FSR 3.1.2";  // only AMD provider in pre-FSR4 trees; spaced to match describeAmdProvider's wording
 #endif
     // Bounce counters come from the census object via EdpeDebugBounceSummary (context_census.h).
     // Tracked builds always link it: debug_hook.cpp is added to EDPE_DXGI in the same
@@ -415,9 +420,18 @@ void logTimeline(bool menuVisible) {
 } // namespace
 
 void EdpeDebugTick(bool devMode, bool menuVisible) {
-    // Refresh before every gate: ini-armed DRED works with DEV=0 or without edpe_debug.dll.
-    // Cost: one small ini read per Present in test-module builds until DRED arms.
-    if (g_edpeDredFns.refresh) g_edpeDredFns.refresh();
+    // Refresh throttled to ~1 s (same budget as EdpeDredPoll's): ini-armed DRED still works with
+    // DEV=0 or without edpe_debug.dll, and a checkbox toggle lands within a second of the write
+    // (hostSetDredEnabled updates the cache directly, so the checkbox path is instant). The old
+    // every-Present read was a disk hit per frame for the whole session (r10 ui.cpp:1706).
+    // Relaxed atomics: EdpeDebugDredRefresh also runs from bridge init on another thread.
+    // GetTickCount64: monotonic, no init.
+    static std::atomic<ULONGLONG> s_lastTickRefresh{0};
+    const ULONGLONG now = GetTickCount64();
+    if (g_edpeDredFns.refresh && now - s_lastTickRefresh.load(std::memory_order_relaxed) >= 1000) {
+        g_edpeDredFns.refresh();
+        s_lastTickRefresh.store(now, std::memory_order_relaxed);
+    }
     // EdpeDredPoll is self-gated: one relaxed load per frame when off, zero DRED calls;
     // touches no module state, safe before tryLoad().
     EdpeDredPoll();

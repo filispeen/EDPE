@@ -407,7 +407,16 @@ function Invoke-Build([string]$repo, [string]$sha) {
     $link = Join-Path $wt 'external'
     $isJunction = (Test-Path $link) -and ((Get-Item $link -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
     if (-not $isJunction) {
-        if (Test-Path $link) { Remove-Item $link -Recurse -Force }
+        # r10: never Remove-Item -Recurse a plain directory here: if the path became a real dir it
+        # holds SDK content and recursion wipes it. Refuse unless empty; -Force wipes deliberately.
+        if (Test-Path $link) {
+            if ((Get-ChildItem $link -Force)) {
+                if (-not $Force) { throw "refusing to delete non-empty $link (not a junction): pass -Force to wipe it" }
+                Remove-Item $link -Recurse -Force
+            } else {
+                Remove-Item $link -Force
+            }
+        }
         New-Item -ItemType Junction -Path $link -Target $ext | Out-Null
     }
 
@@ -584,9 +593,11 @@ function Write-Environment([string]$dest, [string]$game) {
         $events = Join-Path $cap.FullName 'events.csv'
         $pm = Join-Path $cap.FullName 'presentmon.csv'
         if (-not ((Test-Path $events) -and (Test-Path $pm))) { continue }
-        $starts = @(Import-Csv $events | Where-Object { $_.event -eq 'phase_start' } | ForEach-Object { [double]$_.qpc_ms })
+        # -as [double] instead of a cast: a malformed or empty cell yields $null and the row is
+        # filtered out, where [double] would throw and kill Collect (r10 :486).
+        $starts = @(Import-Csv $events | Where-Object { $_.event -eq 'phase_start' } | ForEach-Object { $_.qpc_ms -as [double] } | Where-Object { $null -ne $_ })
         if ($starts.Count -lt 2) { continue }
-        $rows = @(Import-Csv $pm | Where-Object { $t = [double]$_.CPUStartQPCTime; $t -ge $starts[0] -and $t -lt $starts[1] })
+        $rows = @(Import-Csv $pm | Where-Object { $t = $_.CPUStartQPCTime -as [double]; $null -ne $t -and $t -ge $starts[0] -and $t -lt $starts[1] })
         if ($rows.Count -eq 0) { continue }
         $never = 100.0 * @($rows | Where-Object { $_.DisplayedTime -eq 'NA' }).Count / $rows.Count
         $flag = if ($never -gt 5) { 'DEGRADED (over 5%)' } else { 'ok' }
@@ -641,7 +652,10 @@ function Invoke-Collect([string]$game) {
     # One row per option from each self-test JSON: frame time is present to present inside the process.
     $rows = @()
     foreach ($j in Get-ChildItem $dest -Filter 'edpe-selftest-*.json' -File) {
-        $d = Get-Content $j.FullName -Raw | ConvertFrom-Json
+        # try/catch per file: a self-test JSON truncated by a crash mid-write must warn and skip,
+        # not abort the whole Collect (r10 :526). -ErrorAction Stop makes ConvertFrom-Json throw.
+        $d = $null
+        try { $d = Get-Content $j.FullName -Raw | ConvertFrom-Json } catch { "self-test JSON unreadable, skipped: $($j.Name) ($($_.Exception.Message))" | Write-Host; continue }
         if (-not $d.summary) { continue }
         foreach ($s in $d.summary) {
             $rows += [pscustomobject]@{

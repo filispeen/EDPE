@@ -29,6 +29,14 @@ struct Capture {
     const char* failReason = nullptr;  // why the capture faulted; set at the fault site with tickCapture's teardown
     double pendingSinceMs = 0;    // when the current phase started waiting for FG confirm
     bool pausedLogged = false;    // Fix D edge-trigger: pause logged once per episode
+    int menuWanted = -1;          // r10: the menu state capSetMenu last asked for (-1 none); tickCapture verifies it landed
+    double menuWantedSinceMs = 0; // when that request was posted, for the bounded re-post window
+    HWND menuHwnd = nullptr;      // r10: the game window capSetMenu posted to, reused by tickCapture's bounded re-post
+    double cadenceOkSinceMs = 0;  // r12: first frame of the current >=1 s cadence-good streak in pendingOff (0 = no streak)
+    bool menuOpenedByCapture = false;  // r10: teardown reopens the menu only if a capture phase hid it
+    // All four are single-threaded by construction: capSetMenu runs from capApplyPhase and the
+    // teardown block of tickCapture, and tickCapture's verification runs in the same tick() pass
+    // (test_module.cpp:900) — no second thread reads or writes them, so they need no atomics.
     int fgMultiplier = 2;             // Fix P-A/Q3: [FrameGeneration] Multiplier, read at capture start (diagnostic)
     std::vector<CapPhase> phases;
     size_t current = 0;
@@ -106,18 +114,22 @@ void capEvent(const char* name, const std::string& detail) {
     g_cap.events.flush();
 }
 
-std::vector<CapPhase> parseSequence(const std::string& text) {
+std::vector<CapPhase> parseSequence(const std::string& text, int* droppedOut) {
     std::vector<CapPhase> out;
+    if (droppedOut) *droppedOut = 0;
     size_t pos = 0;
+    int dropped = 0;  // r10: malformed items are counted, never silently dropped
     while (pos < text.size()) {
         size_t comma = text.find(',', pos);
         std::string item = text.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
         pos = comma == std::string::npos ? text.size() : comma + 1;
+        if (item.empty()) continue;  // a trailing comma is formatting, not a typo
         const size_t colon = item.find(':');
-        if (colon == std::string::npos) continue;
+        if (colon == std::string::npos) { ++dropped; continue; }
         std::string state = item.substr(0, colon);
+        if (state != "on" && state != "off") { ++dropped; continue; }  // r10: unknown state would run as "off" and hide the typo
         const double secs = std::atof(item.c_str() + colon + 1);
-        if (secs <= 0) continue;
+        if (secs <= 0) { ++dropped; continue; }
         CapPhase p;
         p.fg = (state == "on");
         p.seconds = secs;
@@ -129,6 +141,7 @@ std::vector<CapPhase> parseSequence(const std::string& text) {
         }
         out.push_back(p);
     }
+    if (droppedOut) *droppedOut = dropped;
     return out;
 }
 
@@ -167,15 +180,27 @@ BOOL CALLBACK capEnumWindow(HWND hwnd, LPARAM lp) {
 }
 
 // The menu is toggled by F5; post the key to the game window so EDPE handles it as a normal key press.
+// r10: a posted F5 can be swallowed (focus loss, raw-input path), so the request is remembered and
+// tickCapture verifies it landed, re-posting within a bounded window before faulting. capSetMenu runs
+// on the present thread (capApplyPhase/capFinish); verification runs in tickCapture, same thread.
 void capSetMenu(int wanted) {
-    if (wanted < 0 || (g_host->menuVisible() ? 1 : 0) == wanted) return;
+    if (wanted < 0) return;
+    const bool visible = g_host->menuVisible() ? true : false;
+    if ((visible ? 1 : 0) == wanted) {
+        g_cap.menuWanted = -1;  // already in the wanted state: nothing to verify
+        if (wanted == 0) g_cap.menuOpenedByCapture = true;  // capture hid it: teardown must reopen
+        return;
+    }
+    g_cap.menuWanted = wanted;
+    g_cap.menuWantedSinceMs = nowMs();
     CapWindowSearch s;
     s.pid = GetCurrentProcessId();
     EnumWindows(capEnumWindow, reinterpret_cast<LPARAM>(&s));
     if (!s.best) {
         g_host->log(L"EDPE debug: capture could not find the game window to toggle the menu");
-        return;
+        return;  // r10: menuWanted stays set: tickCapture re-posts if a window shows up later, or faults at the timeout
     }
+    g_cap.menuHwnd = s.best;  // reused by tickCapture's bounded re-post
     PostMessageW(s.best, WM_KEYDOWN, VK_F5, 1);
     PostMessageW(s.best, WM_KEYUP, VK_F5, static_cast<LPARAM>(0xC0000001));
 }
@@ -183,6 +208,11 @@ void capSetMenu(int wanted) {
 // Confirm timeout for an FG-on phase: if frame generation is not active within this window the capture faults.
 // 2 s is generous against the observed ~175 ms FG arm (docs/known-issues/frame-stalls.md) without masking a dead enable.
 constexpr double kFgConfirmTimeoutMs = 2000.0;
+
+// r12: the off-confirm requires a >=1 s settled-cadence streak, so its fault budget must exceed
+// the streak floor: a disengage that settles within 1-2 s is healthy and must not fault.
+// 3 s = the 1 s streak plus the old 2 s margin, applied to the off window only.
+constexpr double kOffConfirmTimeoutMs = 3000.0;
 
 void capApplyPhase() {
     const CapPhase& p = g_cap.phases[g_cap.current];
@@ -205,6 +235,7 @@ void capApplyPhase() {
         // Fix A/P-A: wait for FG to engage before measuring; phaseStartMs is stamped on confirm in tickCapture.
         g_cap.pendingConfirm = true;
         g_cap.pendingOff = false;
+        g_cap.cadenceOkSinceMs = 0;  // r12: the streak belongs to one pendingOff window; start clean
         g_cap.pendingSinceMs = nowMs();  // plan L26: clock starts at first frame where configuredBackend != Off
         char d[96];
         std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f", g_cap.current, p.name.c_str(), p.seconds);
@@ -225,6 +256,7 @@ void capApplyPhase() {
     if (fgWasOn) {
         g_cap.pendingOff = true;
         g_cap.pendingConfirm = false;
+        g_cap.cadenceOkSinceMs = 0;  // r12: fresh streak for this pendingOff window
         g_cap.pendingSinceMs = nowMs();
         char d[96];
         std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f", g_cap.current, p.name.c_str(), p.seconds);
@@ -263,10 +295,21 @@ void startCapture(int provider) {
         g_cap.statusText = "FSR 4 unavailable";
         return;
     }
-    g_cap.phases = parseSequence(capIniString(L"CaptureSequence", L"off:15:m1,off:20:m0,off:20:m1,on:15:m0,off:20:m0,off:20:m1"));
+    int dropped = 0;
+    g_cap.phases = parseSequence(capIniString(L"CaptureSequence", L"off:15:m1,off:20:m0,off:20:m1,on:15:m0,off:20:m0,off:20:m1"), &dropped);
     if (g_cap.phases.empty()) {
         g_host->log(L"EDPE debug: capture not started, CaptureSequence is empty or invalid");
+        g_cap.statusText = "capture not started: CaptureSequence is empty or invalid";  // visible in the menu
         return;
+    }
+    if (dropped > 0) {
+        // r10: a typo'd item silently shortened the schedule; run it, but say what was dropped.
+        wchar_t w[96];
+        swprintf_s(w, L"CaptureSequence: %d malformed item(s) dropped", dropped);
+        g_host->log(w);
+        char a[96];
+        std::snprintf(a, sizeof(a), "CaptureSequence: %d malformed item(s) dropped", dropped);
+        g_cap.statusText = a;  // visible in the menu next to the running capture
     }
     CapPhase settle;
     settle.fg = false;
@@ -289,8 +332,18 @@ void startCapture(int provider) {
     CreateDirectoryW(g_cap.dir.c_str(), nullptr);
 
     g_cap.events.open(g_cap.dir + L"events.csv");
-    g_cap.events << "qpc_ms,local_time,event,fg_configured,fg_active,paused_for_menu,menu_open,provider,rendered_fps,presented_fps,detail\n";
     g_cap.summary.open(g_cap.dir + L"summary.txt");
+    // r10: refuse the start when a stream failed to open: a capture with no files is a silent
+    // no-op the player only notices as missing data. Nothing changed in host state yet, so a
+    // plain close-and-return is the whole teardown here.
+    if (!g_cap.events.is_open() || !g_cap.summary.is_open()) {
+        g_host->log(L"EDPE debug: capture not started, could not open events.csv or summary.txt");
+        g_cap.events.close();
+        g_cap.summary.close();
+        g_cap.statusText = "capture not started: could not open the capture files";  // visible in the menu
+        return;
+    }
+    g_cap.events << "qpc_ms,local_time,event,fg_configured,fg_active,paused_for_menu,menu_open,provider,rendered_fps,presented_fps,detail\n";
     g_cap.summary << "EDPE capture " << timestamp() << "  build " << g_cfg.build << "  provider "
                   << (provider == EDPE_DEBUG_PROVIDER_FSR4 ? "FSR 4.1.2" : "FSR 3.1.2") << "\n";
 
@@ -299,7 +352,16 @@ void startCapture(int provider) {
     // can be off or swallowed by exclusive fullscreen (owner decision 2026-12-11: drop sounds).
     // capApplyPhase() sets the banner for phase 0 below; no placeholder text here.
 
-    g_host->selectProvider(provider);
+    if (g_host->selectProvider(provider) != 1) {
+        // r10: a refused provider selection means the whole schedule would run under the wrong
+        // backend (FSR 3.1 capture on a host without the AMD backend). Bail before any launch.
+        g_host->log(L"EDPE debug: capture not started, provider selection refused");
+        g_cap.summary << "result: NOT STARTED (provider selection refused)\n";
+        g_cap.events.close();
+        g_cap.summary.close();
+        g_cap.statusText = "capture not started: provider selection refused";  // visible in the menu
+        return;
+    }
     if (g_host->setFrameGenBackend(0) != 1) {  // Fix C: log only; a capture that never started cannot fault
         g_host->log(L"EDPE debug: setFrameGenBackend(0) refused at capture start");
         g_cap.summary << "warning: setFrameGenBackend(0) refused at capture start (FG-on phases still gated)\n";
@@ -361,10 +423,13 @@ void startCapture(int provider) {
     g_cap.finishing = false;
     g_cap.pendingConfirm = false;
     g_cap.pendingOff = false;
+    g_cap.cadenceOkSinceMs = 0;  // r12: no streak before the first pendingOff window
     g_cap.failed = false;
     g_cap.failReason = nullptr;
     g_cap.pendingSinceMs = 0;
     g_cap.pausedLogged = false;
+    g_cap.menuWanted = -1;  // r10: no pending menu request at capture start
+    g_cap.menuOpenedByCapture = false;  // r10: teardown reopens only if a phase hides the menu
     g_cap.bannerUntilMs = 0;  // a new capture inside the previous verdict's 5 s window must not show the stale FINISHED/FAILED banner
     g_cap.current = 0;
     g_cap.frames = 0;
@@ -416,6 +481,9 @@ void tickCapture() {
     const double now = nowMs();
 
     if (g_cap.finishing) {
+        // r10: clear any pending menu request: capFinish's teardown must not fault over a toggle
+        // that never verified, and tickCapture stops running once active goes false anyway.
+        g_cap.menuWanted = -1;
         const bool done = !g_cap.pm || WaitForSingleObject(g_cap.pm, 0) == WAIT_OBJECT_0;
         if (done || now >= g_cap.finishDeadlineMs) {
             if (g_cap.pm) {
@@ -429,7 +497,9 @@ void tickCapture() {
             // Reopen the menu and report the verdict: an "on+nomenu" phase hid it, and without this
             // the player sees nothing at all when a capture faults (owner report 2026-12-11: after
             // an FSR3 capture fault the overlay never came back and there was no completion signal).
-            capSetMenu(1);
+            // r10: reopen only if a capture phase actually hid the menu (menuOpenedByCapture); a
+            // user who closed it before or during a leave-only sequence must not have it forced open.
+            if (g_cap.menuOpenedByCapture) capSetMenu(1);
             g_cap.statusText = g_cap.failed
                 ? "capture FAILED: " + std::string(g_cap.failReason ? g_cap.failReason : "see edpe.log")
                 : "capture finished";
@@ -446,11 +516,40 @@ void tickCapture() {
 
     ++g_cap.frames;
 
+    // r10: verify a menu request landed. A posted F5 can be swallowed (focus loss); without this
+    // an "off" phase measures with the wrong menu state, or a hidden-menu capture never comes back.
+    // Re-post within a bounded window (same 2 s budget as the FG confirms), then fault distinctly.
+    if (g_cap.menuWanted >= 0) {
+        const int vis = g_host->menuVisible() ? 1 : 0;
+        if (vis == g_cap.menuWanted) {
+            g_cap.menuWanted = -1;
+        } else if (now - g_cap.menuWantedSinceMs >= kFgConfirmTimeoutMs) {
+            // Deadline frame: re-post once more, do not fault yet. An F5 delivered on this very
+            // frame toggles the menu after the read above; faulting here would kill a capture that
+            // actually took effect. The next tick sees vis == menuWanted and clears; only a still
+            // mismatched state faults there (one tick past the window, with the reason logged).
+            if (g_cap.menuHwnd) {
+                PostMessageW(g_cap.menuHwnd, WM_KEYDOWN, VK_F5, 1);
+                PostMessageW(g_cap.menuHwnd, WM_KEYUP, VK_F5, static_cast<LPARAM>(0xC0000001));
+            }
+        } else {
+            if (g_cap.menuHwnd) {  // re-post to the window capSetMenu found; if none was found, wait for one
+                PostMessageW(g_cap.menuHwnd, WM_KEYDOWN, VK_F5, 1);
+                PostMessageW(g_cap.menuHwnd, WM_KEYUP, VK_F5, static_cast<LPARAM>(0xC0000001));
+            } else {
+                CapWindowSearch s;
+                s.pid = GetCurrentProcessId();
+                EnumWindows(capEnumWindow, reinterpret_cast<LPARAM>(&s));
+                if (s.best) { g_cap.menuHwnd = s.best; }
+            }
+        }
+    }
+
     // One getFrameGenState read per frame, reused by the pending gate and Fix D.
     int cfg = 0, act = 0, pau = 0;
     float rfps = 0, pfps = 0;
     g_host->getFrameGenState(&cfg, &act, &pau, &rfps, &pfps);
-    (void)cfg;  // cfg unread here; act, pau, rfps and pfps feed the pending gates and the Fix D pause window below (act at engaged=)
+    // cfg feeds the off-confirm host-state check below (r10), act/pau/rfps/pfps the pending gates and the Fix D pause window.
 
     if (g_cap.pendingConfirm) {
         // Fix A/B/P-A: the FG-on phase does not measure until FG engagement is proven.
@@ -482,7 +581,23 @@ void tickCapture() {
     } else if (g_cap.pendingOff) {
         // Fix P-B: an off phase does not measure until presentation cadence proves FG disengaged.
         // pfps <= 1.2 * rfps catches any real FG ratio (>=1.5x at 2x); partial ratios are post-hoc via P-C.
-        const bool offOk = rfps == 0 || pfps <= 1.2 * rfps;
+        // r10: three requirements, each closing one false-pass mode:
+        // - hostOff (!act || cfg == 0): host-state proof FG is gone. act is the presenter's own
+        //   word for this frame; cfg (configuredBackend) only updates where onPresent reaches its
+        //   publish (fg_integration.cpp:679) — the exclusive-fullscreen early return can leave it
+        //   stale, so cfg alone must never fault a healthy capture (r12 B-R12-1).
+        // - rfps > 0: the ratio must be measured against a real refresh, not the zero default.
+        // - a >=1 s streak of cadence-good frames (cadenceOkSince), not one sample: rfps is a
+        //   rolling average, so the window frame right after the off-switch can pass while FG
+        //   still presents (r10 :471). The streak starts at the first good frame, so a slow
+        //   disengage extends the pending window instead of faulting early; the 2 s timeout only
+        //   fires if cadence never settles (r12 B-R12-2).
+        const bool hostOff = !act || cfg == 0;
+        const bool cadenceOk = rfps > 0 && pfps <= 1.2 * rfps;
+        if (cadenceOk && g_cap.cadenceOkSinceMs == 0) g_cap.cadenceOkSinceMs = now;
+        if (!cadenceOk) g_cap.cadenceOkSinceMs = 0;
+        const bool offOk = hostOff && cadenceOk && g_cap.cadenceOkSinceMs != 0 &&
+                           now - g_cap.cadenceOkSinceMs >= 1000.0;
         if (offOk) {
             g_cap.pendingOff = false;
             g_cap.phaseStartMs = nowMs();
@@ -492,8 +607,10 @@ void tickCapture() {
                           g_cap.current, g_cap.phases[g_cap.current].name.c_str(), g_cap.phases[g_cap.current].seconds,
                           nowMs() - g_cap.pendingSinceMs, pfps, rfps);
             capEvent("phase_start", d);  // off-confirm also emits phase_start so analyze_capture sees the window (R1)
-        } else if (now - g_cap.pendingSinceMs >= kFgConfirmTimeoutMs) {
+        } else if (now - g_cap.pendingSinceMs >= kOffConfirmTimeoutMs) {
             // Fix P-B: FG kept presenting after the off-switch — the presenter-latch failure mode.
+            // r12: budget is kOffConfirmTimeoutMs (3 s) so a healthy 1-2 s settle streak completes;
+            // only cadence that never settles faults.
             g_host->log(L"EDPE debug: capture fault, FG still presenting after off-switch");
             g_cap.failed = true;
             g_cap.failReason = "fg stuck on";
