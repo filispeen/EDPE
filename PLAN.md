@@ -15,7 +15,7 @@ Add modern temporal reconstruction, Frame Generation, and low-latency pacing to 
 - **Temporal Upscaling, Anti-Aliasing & G-Buffer / Neural Rendering:** NVIDIA DLAA / DLSS SR, AMD FSR 3.1.2 (D3D11), Native D3D11 TAA / TAAv2, AMD FSR 4.1.2 *(by DoctorEvil)*, DittoSR 0.7.0 *(native D3D11 SM 5.0)*, and Intel XeSS 3.0.2 *(DP4a verified; XMX on Intel Arc awaiting hardware check)* *(shipped, Phases 7–11 & 16)*; Neural Rendering (`DLSS-NR`) & G-Buffer Reconstruction *(Phase 18)*.
 - **Frame Generation (via D3D11/D3D12 interop):** AMD FSR Frame Generation *(verified)*; NVIDIA Streamline DLSS-G *(verified, capability-gated; Multi Frame Generation on Blackwell awaiting hardware check)*.
 - **Low Latency, Frame Pacing & Stability:** Native D3D11 Flip Model (`PRES-01`), `SetMaximumFrameLatency` queue control (`PLAT-03`), VRR-aware `FrameLimiter` + loading stand-down, F7 0.1% Low / jitter / queue telemetry, NVIDIA Reflex (NVAPI D3D11 + Streamline `sl.reflex`/`sl.pcl`), AMD Anti-Lag 2 (DX11/DX12), and D3D12-only Intel XeLL research *(Phase 17)*.
-- **Ecosystem & Optimization Tracks:** Proxy chaining (`[Proxy] ChainDxgiDll` prototype shipped) and ReShade / EDHM / 3Dmigoto compatibility *(Phase 19)*; internal CPU/GPU/VRAM Waves 1–4 & `station_opt` hangar culling *(shipped)*; game-side D3D11/DXGI optimization backlog (`docs/elite_dangerous_optimization_roadmap.md`).
+- **Ecosystem & Optimization Tracks:** Third-party mod compatibility (`19.1`–`19.4` implemented on `feat/phase-19`: hardened `ChainDxgiDll`, cooperative `ChainD3D11Dll`, EDHM Tier-1/`VIS-04` HUD protection, `nvapi64.dll` isolation, `F5`/`edpe.log` diagnostics); internal CPU/GPU/VRAM Waves 1–4 & `station_opt` hangar culling *(shipped)*; game-side D3D11/DXGI optimization backlog (`docs/elite_dangerous_optimization_roadmap.md`).
 
 Rendering-only scope: never modify gameplay, networking, or anti-cheat behavior.
 
@@ -156,7 +156,7 @@ Reference: `docs/phase-18-nvidia-dlss-rr-research.md`.
 
 ---
 
-### Phase 19 — Third-Party Mod & Ecosystem Compatibility
+### Phase 19 — Third-Party Mod & Ecosystem Compatibility *(Implemented `19.1`–`19.4` on `feat/phase-19`)*
 Reference: `docs/phase-19-mod-compatibility-research.md`.
 
 Ensure seamless co-existence with **EDHM-UI / 3Dmigoto**, **ReShade (v5/v6)**, **Special K**, **RTSS**, **Steam / Discord / NVIDIA / AMD overlays**, and **Linux / Proton (DXVK, MangoHud, vkBasalt, Gamescope)** across both `No-FG` (Phase 17 Low Latency) and `FG-Active` (`D3D12ProxyPresenter`).

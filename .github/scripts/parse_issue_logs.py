@@ -42,6 +42,13 @@ class ParsedLogInfo:
     gpu: str = ""
     driver: str = ""
     d3d11: str = ""
+    # Mod Ecosystem fields (Phase 19)
+    proxy_chain_dxgi: str = ""
+    proxy_chain_d3d11: str = ""
+    hud_compat_mode: str = ""
+    local_nvapi: str = ""
+    overlays_injectors: str = ""
+    linux_layers: str = ""
     # Crash-only fields
     exception_code: str = ""
     exception_address: str = ""
@@ -66,6 +73,18 @@ class ParsedLogInfo:
 
     def has_crash_data(self) -> bool:
         return bool(self.exception_code or self.exception_address)
+
+    def has_mod_ecosystem_data(self) -> bool:
+        return any(
+            (
+                self.proxy_chain_dxgi,
+                self.proxy_chain_d3d11,
+                self.hud_compat_mode,
+                self.local_nvapi,
+                self.overlays_injectors,
+                self.linux_layers,
+            )
+        )
 
 
 def _clean_value(val: str) -> str:
@@ -177,7 +196,8 @@ def parse_log_text(text: str, source_name: str = "inline log") -> ParsedLogInfo 
     else:
         in_session_banner = False
         in_gpu_block = False
-        for raw_line in lines[:300]:
+        in_mod_block = False
+        for raw_line in lines[:800]:
             line = raw_line.strip()
             if not line:
                 continue
@@ -192,6 +212,12 @@ def parse_log_text(text: str, source_name: str = "inline log") -> ParsedLogInfo 
                 continue
             if in_gpu_block and line.startswith("--------"):
                 in_gpu_block = False
+                continue
+            if line == "--- Mod Ecosystem ---" or line.endswith("--- Mod Ecosystem ---"):
+                in_mod_block = True
+                continue
+            if in_mod_block and line.startswith("--------"):
+                in_mod_block = False
                 continue
 
             if in_session_banner:
@@ -216,8 +242,21 @@ def parse_log_text(text: str, source_name: str = "inline log") -> ParsedLogInfo 
                     info.driver = _clean_value(line.split(":", 1)[1])
                 elif line.startswith("D3D11:") and not info.d3d11:
                     info.d3d11 = _clean_value(line.split(":", 1)[1])
+            elif in_mod_block:
+                if line.startswith("Proxy Chain DXGI:") and not info.proxy_chain_dxgi:
+                    info.proxy_chain_dxgi = _clean_value(line.split(":", 1)[1])
+                elif line.startswith("Proxy Chain D3D11:") and not info.proxy_chain_d3d11:
+                    info.proxy_chain_d3d11 = _clean_value(line.split(":", 1)[1])
+                elif line.startswith("HUD Compat Mode:") and not info.hud_compat_mode:
+                    info.hud_compat_mode = _clean_value(line.split(":", 1)[1])
+                elif line.startswith("Local NVAPI:") and not info.local_nvapi:
+                    info.local_nvapi = _clean_value(line.split(":", 1)[1])
+                elif line.startswith("Overlays & Injectors:") and not info.overlays_injectors:
+                    info.overlays_injectors = _clean_value(line.split(":", 1)[1])
+                elif line.startswith("Linux Layers:") and not info.linux_layers:
+                    info.linux_layers = _clean_value(line.split(":", 1)[1])
 
-    if not info.has_env_data() and not info.has_crash_data():
+    if not info.has_env_data() and not info.has_crash_data() and not info.has_mod_ecosystem_data():
         return None
     return info
 
@@ -250,6 +289,12 @@ def merge_parsed_logs(logs: list[ParsedLogInfo]) -> tuple[ParsedLogInfo | None, 
         merged.gpu = pick(merged.gpu, item.gpu)
         merged.driver = pick(merged.driver, item.driver)
         merged.d3d11 = pick(merged.d3d11, item.d3d11)
+        merged.proxy_chain_dxgi = pick(merged.proxy_chain_dxgi, item.proxy_chain_dxgi)
+        merged.proxy_chain_d3d11 = pick(merged.proxy_chain_d3d11, item.proxy_chain_d3d11)
+        merged.hud_compat_mode = pick(merged.hud_compat_mode, item.hud_compat_mode)
+        merged.local_nvapi = pick(merged.local_nvapi, item.local_nvapi)
+        merged.overlays_injectors = pick(merged.overlays_injectors, item.overlays_injectors)
+        merged.linux_layers = pick(merged.linux_layers, item.linux_layers)
         merged.exception_code = pick(merged.exception_code, item.exception_code)
         merged.exception_address = pick(merged.exception_address, item.exception_address)
         merged.access_violation = pick(merged.access_violation, item.access_violation)
@@ -259,7 +304,7 @@ def merge_parsed_logs(logs: list[ParsedLogInfo]) -> tuple[ParsedLogInfo | None, 
         merged.resolution = pick(merged.resolution, item.resolution)
         merged.frame_number = pick(merged.frame_number, item.frame_number)
 
-    if not merged.has_env_data() and not merged.has_crash_data():
+    if not merged.has_env_data() and not merged.has_crash_data() and not merged.has_mod_ecosystem_data():
         return None, []
     return merged, sources
 
@@ -289,6 +334,28 @@ def render_summary_comment(info: ParsedLogInfo, sources: list[str]) -> str:
     for label, val in env_rows:
         if val:
             lines.append(f"| **{label}** | {_escape_md_code(val)} |")
+
+    if info.has_mod_ecosystem_data():
+        lines.extend(
+            [
+                "",
+                "### 🧩 Mod Ecosystem",
+                "",
+                "| Field | Value |",
+                "| :--- | :--- |",
+            ]
+        )
+        mod_rows = [
+            ("Proxy Chain DXGI", info.proxy_chain_dxgi),
+            ("Proxy Chain D3D11", info.proxy_chain_d3d11),
+            ("HUD Compat Mode", info.hud_compat_mode),
+            ("Local NVAPI", info.local_nvapi),
+            ("Overlays & Injectors", info.overlays_injectors),
+            ("Linux Layers", info.linux_layers),
+        ]
+        for label, val in mod_rows:
+            if val:
+                lines.append(f"| **{label}** | {_escape_md_code(val)} |")
 
     if info.has_crash_data():
         lines.extend(

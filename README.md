@@ -50,7 +50,7 @@ As of December 2026 (`v0.9.0`), the working pipeline covers:
 | 16 | Intel XeSS, AMD FSR 4 & DittoSR | Verified (Except XMX on Intel ARC) | **AMD FSR 4.1.2** verified in-game via `D3D11D3D12Bridge` ([#27](https://github.com/filispeen/EDPE/issues/27), thanks to **DoctorEvil**); **[DittoSR](https://github.com/Vancete/DittoSR)** implemented natively on D3D11 SM 5.0 (`DittoSrPass`); **Intel XeSS** (`IntelXessEngine`, dynamic `libxess.dll` over `D3D11D3D12Bridge`, XMX on Intel Arc & DP4a everywhere) implemented. |
 | 17 | Low-latency, frame pacing & stability | In Progress | Phased (`17.1`–`17.5`) D3D11 Flip Model (`PRES-01`), `SetMaximumFrameLatency` (`PLAT-03`), VRR auto-cap & loading stand-down, F7 0.1% Low / jitter telemetry, standalone & FG-coupled NVIDIA Reflex / AMD Anti-Lag 2, and D3D12-only Intel XeLL research (`FrameLimiter` and Streamline `sl.reflex`/`sl.pcl` foundations shipped). |
 | 18 | Neural Rendering (DLSS-NR) & G-Buffer Reconstruction | Research (`18.1`–`18.3`) | Phased G-Buffer DXBC audit (`18.1`), cross-vendor D3D11 reactive/specular masking & Specular AA gate (`18.2`), and NVIDIA DLSS-NR (`sl.dlss_nr`, initially loaded from user-staged community libraries until official public SDK ships; DLSS-RR rejected). |
-| 19 | Third-party mod compatibility | Prototype | Phased (`19.1`–`19.4`) proxy chaining (`[Proxy] ChainDxgiDll` shipped; `ReShadeDisableLoadingCheck`, cooperative `ChainD3D11Dll`, EDHM Tier-1/`VIS-04` HUD protection, `nvapi64.dll` isolation, Phase 17/FG & Linux/Proton coexistence). |
+| 19 | Third-party mod compatibility | Implemented (`19.1`–`19.4`) | Hardened `[Proxy] ChainDxgiDll` + `ReShadeDisableLoadingCheck`, cooperative `ChainD3D11Dll` (EDHM/3Dmigoto), `nvapi64.dll` isolation, EDHM Tier-1 & `VIS-04` structural HUD protection, custom `[HUD]` shader allowlists, read-only `d3dx.ini` diagnostics, `F5`/`edpe.log` Mod Ecosystem panel, and Linux/Proton multi-mod coexistence. |
 
 See [STATUS.md](STATUS.md) for verified test and capture logs, and [PLAN.md](PLAN.md) for the full technical roadmap.
 
@@ -154,7 +154,14 @@ To uninstall, delete or rename `dxgi.dll` and any accompanying vendor SDK DLLs i
      ```
 3. **DXVK constant-buffer performance:** EDPE automatically enables its cached RAM constant-buffer map-bounce pool (`[Pipeline] MapBounceMode=auto`) under Wine/Proton to avoid slow CPU reads from DXVK write-combined BAR memory. For diagnostic comparison, you can set `MapBounceMode=off` in `edpe.ini` and test `d3d11.cachedDynamicResources = c` in a `dxvk.conf` file next to `EliteDangerous64.exe`.
 4. **Input & logs:** `[Input] WrapDirectInputKeyboard` defaults to `0` under Wine/Proton so remapped and virtual keys work reliably. Diagnostic logs (`edpe.log`) are written directly next to `EliteDangerous64.exe`.
-5. **Optional `dxgi.dll` chaining:** To chain EDPE with another `dxgi.dll` wrapper (such as ReShade or a custom DXVK build), rename the other DLL (for example `dxgi_reshade.dll`) and set `[Proxy] ChainDxgiDll=dxgi_reshade.dll` in `edpe.ini`.
+5. **Third-party mod compatibility (EDHM, ReShade, Linux/Proton layers):**
+   * **EDHM / 3Dmigoto (`d3d11.dll`):** Install EDHM normally next to `EliteDangerous64.exe`. EDPE keeps `dxgi.dll` and cooperates automatically via `[Proxy] ChainD3D11Dll=Auto`, isolates `nvapi64.dll` to `System32`, and protects EDHM-recolored cockpit HUDs with Tier-1 Context-Gated VS Fallback (`[HUD] EdhmCompatMode=Auto`) + `VIS-04` structural frosted-backdrop filtering (`[HUD] StructuralHudMatch=1`). On Linux/Proton, load both EDPE and EDHM with:
+     ```
+     WINEDLLOVERRIDES="dxgi,d3d11,d3dcompiler_47=n,b" %command%
+     ```
+   * **ReShade (post-upscale):** Rename ReShade's DLL to `ReShade64.dll` (or `dxgi_reshade.dll`) next to `EliteDangerous64.exe` and set `[Proxy] ChainDxgiDll=ReShade64.dll` (or `[Proxy] AutoDiscoverProxy=1`). EDPE automatically sets `RESHADE_DISABLE_LOADING_CHECK=1` so ReShade initializes cleanly. When EDPE Frame Generation (`D3D12ProxyPresenter`) is active, D3D11 ReShade pauses safely and resumes if FG is turned off. On Linux/Proton, prefer Vulkan-layer `ENABLE_VKBASALT=1` (works with both standard upscaling and Frame Generation).
+   * **AMD FSR 4 on Linux/Proton + DXVK:** If DXVK vendor spoofing hides your AMD GPU, add `DXVK_CONFIG="dxgi.customVendorId=-1;dxgi.hideAmdGpu=False"` to Steam launch options.
+   * **RTSS / Special K / MangoHud:** Set external FPS caps to `0` when using EDPE Frame Limiter or Frame Generation. Avoid Special K alongside active Frame Generation. Inspect active chains and warnings anytime in `F5 -> Debug -> Mod Ecosystem & Proxy Chain` or the `--- Mod Ecosystem ---` block in `edpe.log`.
 
 ## Controls and hotkeys
 
@@ -165,7 +172,7 @@ To uninstall, delete or rename `dxgi.dll` and any accompanying vendor SDK DLLs i
 | `F7` | Toggle Performance HUD | Shows or hides FPS, `Presented FPS (+FG)`, 1% low FPS, game/upscaler/total frametimes, frametime graph, GPU usage, VRAM usage, and Frame Gen status. |
 | `F9` | Record jitter diagnostics | Available only when `DEV=1`. Starts or stops frame-indexed logging to `jitter_view.log`. |
 
-Inside the tabbed `F5` menu (`Upscaling & FPS`, `HUD & Visuals`, `Appearance`, plus `Tuning` & `Debug` when `DEV=1`):
+Inside the tabbed `F5` menu (`Upscaling & FPS`, `HUD & Visuals`, `Appearance`, `Debug`, plus `Tuning` when `DEV=1`):
 
 * `Upscaler & Image Quality`: switch between `Native (Bypass)`, `NVIDIA DLSS / DLAA`, `AMD FSR 3.1.2`, `AMD FSR 4.1.2 (D3D12 bridge)`, `DittoSR (Native AA / SR, D3D11)`, `Intel XeSS (D3D12 bridge)`, `TAA`, and `Modded TAA`, choose the DLSS preset (`Auto`, `E (CNN Fast)`, `J`, `K`, `L`, `M`), adjust sharpening (`0.00` to `1.00`), `Texture MIP Bias Offset`, `FSR Velocity Factor`, DittoSR controls (`Frame Weight`, `Sharpness`, `Sharpen Filter`, `Anti-Shimmer`, `10-bit History`), `Preserve Native UI`, `Preserve Cockpit HUD`, `Smooth Bloom Gradients (Dither)`, `Rotating Station Motion Vectors`, and `Optimized Stations (Hangar Culling)` / `Skip Sun Shadow Cascade in Hangar`.
 * `Frame Generation`: switch between `Off`, `AMD FSR Frame Generation`, and `NVIDIA DLSS-G` (availability and multiplier options are capability-driven; includes `Dilate Motion Vectors`, in-game VSync warning, `Rendered FPS`, `Presented FPS`, `Total Generated`, `D3D12 Copy` latency, and `DEV=1` DLSS-G diagnostics).
@@ -307,8 +314,23 @@ WrapDirectInputMouse=1
 WrapDirectInputKeyboard=1
 
 [Proxy]
-; Optional chained DXGI DLL (e.g. dxgi_reshade.dll)
+; Optional chained DXGI DLL (e.g. ReShade64.dll or dxgi_reshade.dll)
 ChainDxgiDll=
+; Automatically set RESHADE_DISABLE_LOADING_CHECK=1 when chaining a DXGI proxy (0 | 1)
+ReShadeDisableLoadingCheck=1
+; Cooperative D3D11 forwarding for EDHM / 3Dmigoto (Auto | Off | <path>)
+ChainD3D11Dll=Auto
+; Opt-in auto-discovery of ReShade64.dll / dxgi_reshade.dll when ChainDxgiDll is empty (0 | 1)
+AutoDiscoverProxy=0
+
+[HUD]
+; EDHM / 3Dmigoto cockpit HUD fallback (Auto | Force | Off)
+EdhmCompatMode=Auto
+; VIS-04 structural HUD matcher & resolution-independent blurred-backdrop exclusion (0 | 1)
+StructuralHudMatch=1
+; Optional comma-separated 64-bit hex shader hash allowlists for custom HUD mods
+CustomPixelShaders=
+CustomVertexShaders=
 
 [LoadingScreen]
 DancerEnabled=1

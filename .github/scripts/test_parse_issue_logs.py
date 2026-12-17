@@ -140,5 +140,36 @@ class TestParseIssueLogs(unittest.TestCase):
         self.assertIsNone(pil.parse_log_text("Hello, my game flickers in stations!", "issue"))
 
 
+    def test_parse_mod_ecosystem_beyond_300_lines(self) -> None:
+        filler = "\n".join(f"EDPE: startup line {i}" for i in range(360))
+        log = (
+            "EDPE Session Start (2026-12-18 01:00:00)\n"
+            "Build: 0.9.0\n"
+            "OS: Windows 11\n"
+            "========================================\n"
+            f"{filler}\n"
+            "--- Mod Ecosystem ---\n"
+            "Proxy Chain DXGI: ReShade64.dll (RESHADE_DISABLE_LOADING_CHECK=1)\n"
+            "Proxy Chain D3D11: d3d11.dll (EDHM / 3Dmigoto detected; d3dx.ini=yes; overrides=42)\n"
+            "HUD Compat Mode: Auto (Tier-1 Context-Gated VS Fallback active) [VIS-04 structural=1]\n"
+            "Local NVAPI: detected (System32\\nvapi64.dll isolation active)\n"
+            "Overlays & Injectors: ReShade, Steam\n"
+            "Linux Layers: MangoHud=1, vkBasalt=0, Gamescope=0\n"
+            "------------------------------------------------------------\n"
+        )
+        parsed = pil.parse_log_text(log, "edpe.log")
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertIn("ReShade64.dll", parsed.proxy_chain_dxgi)
+        self.assertIn("EDHM / 3Dmigoto", parsed.proxy_chain_d3d11)
+        self.assertIn("Tier-1", parsed.hud_compat_mode)
+        self.assertIn("System32", parsed.local_nvapi)
+        self.assertEqual(parsed.overlays_injectors, "ReShade, Steam")
+        self.assertIn("MangoHud=1", parsed.linux_layers)
+        md = pil.render_summary_comment(parsed, ["edpe.log"])
+        self.assertIn("### 🧩 Mod Ecosystem", md)
+        self.assertIn("Proxy Chain D3D11", md)
+
+
 if __name__ == "__main__":
     unittest.main()

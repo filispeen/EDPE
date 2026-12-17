@@ -21,6 +21,7 @@
 #include "profiler.h"
 #include "ui_theme.h"
 #include "ui_blur_pass.h"
+#include "mod_compat.h"
 
 
 #include <d3d11_1.h>
@@ -3032,10 +3033,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             // =========================================================================
             if ((isDrawer || ui.active_tab == 1)) {
                 const bool showTonemapCard = matchesFilter("ingame cockpit hud tonemapping uilayer brightness contrast gamma backdrop atten");
+                const bool showEdhmCompatCard = matchesFilter("edhm 3dmigoto hud compatibility fallback structural frosted custom shaders");
                 const bool showDancerCard = matchesFilter("dancer gangnam loading screen hologram spin speed");
                 const bool showDiscordCard = matchesFilter("discord rpc rich presence activity status details upscaler");
                 const bool showUpdateCard = matchesFilter("update notification version github nexus download f1 check");
-                drawDrawerSection("HUD & VISUALS", showTonemapCard || showDancerCard || showDiscordCard || showUpdateCard);
+                drawDrawerSection("HUD & VISUALS", showTonemapCard || showEdhmCompatCard || showDancerCard || showDiscordCard || showUpdateCard);
 
                 if (showTonemapCard) {
                     if (isDrawer) ++drawerMatchedCards;
@@ -3064,6 +3066,45 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             edpe::UiLayer::instance().setTonemapTuning(tuning);
                         }
                         if (!preserveUiActive) ImGui::EndDisabled();
+                    }
+                    endCard(mStyle, uiScale);
+                }
+
+                if (showEdhmCompatCard) {
+                    if (isDrawer) ++drawerMatchedCards;
+                    if (beginCard("card_edhm_compat", "EDHM / Mod HUD Compatibility", mStyle, uiScale)) {
+                        const auto ecoSnap = edpe::mod_compat::getSnapshot();
+                        TextDisabledWrapped("Keeps Preserve Native UI crisp when EDHM / 3Dmigoto replaces cockpit HUD pixel shaders.");
+                        static const char* const kEdhmModes[] = { "Auto (when EDHM detected)", "Force On", "Off (exact hashes only)" };
+                        int edhmMode = std::clamp(cfg.edhmCompatMode, 0, 2);
+                        if (ImGui::Combo("EDHM Tier-1 Fallback", &edhmMode, kEdhmModes, IM_ARRAYSIZE(kEdhmModes))) {
+                            cfg.edhmCompatMode = edhmMode;
+                            const bool tier1ActiveAfter =
+                                (edhmMode != static_cast<int>(edpe::mod_compat::EdhmCompatMode::Off)) &&
+                                ecoSnap.edhmTier1Active;
+                            edpe::mod_compat::recordHudCompatState(
+                                static_cast<edpe::mod_compat::EdhmCompatMode>(edhmMode),
+                                tier1ActiveAfter,
+                                cfg.structuralHudMatch);
+                            cfg.save();
+                        }
+                        bool structMatch = cfg.structuralHudMatch;
+                        if (toggleSwitch("VIS-04 Structural HUD Match & Blurred Backdrop Filter", &structMatch, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.structuralHudMatch = structMatch;
+                            edpe::mod_compat::recordHudCompatState(
+                                static_cast<edpe::mod_compat::EdhmCompatMode>(cfg.edhmCompatMode),
+                                ecoSnap.edhmTier1Active,
+                                structMatch);
+                            cfg.save();
+                        }
+                        ImGui::TextDisabled("EDHM: %s | Tier-1 Fallback: %s",
+                            ecoSnap.edhmDetected ? "detected" : "not detected",
+                            ecoSnap.edhmTier1Active ? "active" : "idle");
+                        if (!cfg.customHudAllowlist.empty()) {
+                            ImGui::TextDisabled("Custom [HUD] allowlist: %zu PS, %zu VS",
+                                cfg.customHudAllowlist.pixelShaders.size(),
+                                cfg.customHudAllowlist.vertexShaders.size());
+                        }
                     }
                     endCard(mStyle, uiScale);
                 }
@@ -3812,11 +3853,12 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 auto& rdoc = edpe::RenderDocBridge::instance();
                 rdoc.refresh();
                 const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg dlss-g diagnostics depth separation camerafar hudless lifecycle mvec scale proj fence");
+                const bool showModEcoCard = matchesFilter("mod ecosystem proxy chain dxgi d3d11 edhm reshade specialk rtss nvapi overlay proton mangohud vkbasalt");
                 const bool showDbgKeysCard = matchesFilter("profiler keybinds shortcuts f5 f7 f9");
                 const bool showRdocCard = (rdoc.isAvailable() || rdoc.isVulkanLayerActive() || cfg.devMode) &&
                     matchesFilter("renderdoc capture annotations vulkan replay");
                 const bool showCapturesCard = cfg.devMode && matchesFilter("screenshot comparison capture dsv depth motion hud snapshot");
-                drawDrawerSection("DEBUG", showDbgViewCard || showDbgKeysCard || showRdocCard || showCapturesCard);
+                drawDrawerSection("DEBUG", showDbgViewCard || showModEcoCard || showDbgKeysCard || showRdocCard || showCapturesCard);
 
                 if (showDbgViewCard) {
                     if (isDrawer) ++drawerMatchedCards;
@@ -3882,6 +3924,78 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             TextDisabledWrapped("Dims and desaturates the game view while highlighting subpixel jitter pixels in green.");
                         } else {
                             ImGui::TextDisabled("No debug view active.");
+                        }
+                    }
+                    endCard(mStyle, uiScale);
+                }
+
+                if (showModEcoCard) {
+                    if (isDrawer) ++drawerMatchedCards;
+                    if (beginCard("card_mod_ecosystem", "Mod Ecosystem & Proxy Chain", mStyle, uiScale)) {
+                        const auto eco = edpe::mod_compat::getSnapshot();
+                        if (!eco.scanned) {
+                            ImGui::TextDisabled("Ecosystem scan pending first frame...");
+                        } else {
+                            ImGui::Text("DXGI Chain: %s%s",
+                                (eco.dxgiChained && !eco.dxgiChainTarget.empty()) ? eco.dxgiChainTarget.c_str() : "System32\\dxgi.dll (none)",
+                                eco.dxgiAutoDiscovered ? " [auto]" : "");
+                            if (eco.d3d11Chained && !eco.d3d11ChainTarget.empty()) {
+                                if (eco.edhmDetected || eco.d3dxIniPresent) {
+                                    ImGui::Text("D3D11 Chain: %s (EDHM/3Dmigoto, overrides=%u)",
+                                        eco.d3d11ChainTarget.c_str(),
+                                        static_cast<unsigned>(eco.d3dxShaderOverrideCount));
+                                } else {
+                                    ImGui::Text("D3D11 Chain: %s", eco.d3d11ChainTarget.c_str());
+                                }
+                            } else if (eco.d3d11FallbackTriggered) {
+                                ImGui::TextColored(pal.statusWarn, "D3D11 Chain: System32\\d3d11.dll (fail-open fallback)");
+                            } else {
+                                ImGui::Text("D3D11 Chain: System32\\d3d11.dll (%s)",
+                                    eco.edhmDetected ? "local detected, bypassed" : "none");
+                            }
+                            ImGui::Text("HUD Compat: %s%s | VIS-04 Structural: %s",
+                                edpe::mod_compat::edhmCompatModeToString(eco.edhmCompatMode),
+                                eco.edhmTier1Active ? " (Tier-1 active)" : "",
+                                eco.structuralHudMatchEnabled ? "On" : "Off");
+                            if (eco.localNvapiDetected) {
+                                ImGui::Text("Local NVAPI: detected (System32\\nvapi64.dll isolated)");
+                            }
+                            std::string ovList;
+                            auto addOv = [&](const char* name) {
+                                if (!ovList.empty()) ovList += ", ";
+                                ovList += name;
+                            };
+                            if (eco.reShadeDetected) addOv("ReShade");
+                            if (eco.specialKDetected) addOv("Special K");
+                            if (eco.rtssDetected) addOv("RTSS");
+                            if (eco.steamOverlayDetected) addOv("Steam");
+                            if (eco.discordOverlayDetected) addOv("Discord");
+                            if (eco.nvidiaOverlayDetected) addOv("NVIDIA");
+                            if (eco.amdOverlayDetected) addOv("AMD");
+                            if (eco.renderDocDetected) addOv("RenderDoc");
+                            ImGui::Text("Overlays / Injectors: %s", ovList.empty() ? "None" : ovList.c_str());
+                            if (eco.isWineOrProton || eco.mangoHudActive || eco.vkBasaltActive || eco.gamescopeActive) {
+                                ImGui::Text("Linux / Proton: MangoHud=%d, vkBasalt=%d, Gamescope=%d%s",
+                                    eco.mangoHudActive ? 1 : 0,
+                                    eco.vkBasaltActive ? 1 : 0,
+                                    eco.gamescopeActive ? 1 : 0,
+                                    eco.dxvkVendorSpoofDisabled ? ", VendorSpoof=Off" : "");
+                            }
+                            if (eco.d3dxIniProxyLoopRisk) {
+                                ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
+                                ImGui::TextWrapped("Warning: d3dx.ini [System] proxy_d3d11 points to a proxy/EDPE DLL (loop risk). Comment it out when using EDPE cooperative D3D11 chaining.");
+                                ImGui::PopStyleColor();
+                            }
+                            if (eco.specialKDetected) {
+                                ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
+                                ImGui::TextWrapped("Warning: Special K detected. Disable Special K Flip Model / FPS cap, and avoid using Special K with Frame Generation.");
+                                ImGui::PopStyleColor();
+                            }
+                            if (eco.rtssDetected) {
+                                ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
+                                ImGui::TextWrapped("Note: RTSS detected. Set RTSS FPS cap to 0 when using EDPE Frame Limiter or Frame Generation.");
+                                ImGui::PopStyleColor();
+                            }
                         }
                     }
                     endCard(mStyle, uiScale);

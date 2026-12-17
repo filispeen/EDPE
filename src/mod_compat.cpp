@@ -162,10 +162,7 @@ void logModEcosystemOnce() {
     const ModEcosystemSnapshot snap = getSnapshot();
     const std::string block = formatModEcosystemLogBlock(snap);
     if (!block.empty()) {
-        const std::wstring wide = utf8ToWide(block);
-        if (!wide.empty()) {
-            EdpeLog(wide.c_str());
-        }
+        EdpeLogWriteRaw(block.c_str());
     }
 }
 

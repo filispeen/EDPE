@@ -463,6 +463,14 @@ public:
             }
             out += "\r\n";
         };
+        auto appendStr = [&](const char* key, const char* val) {
+            out += key;
+            out += '=';
+            if (val && val[0]) {
+                out += val;
+            }
+            out += "\r\n";
+        };
 
         appendSection("Upscaler");
         appendInt("Backend", upscalerBackend);
@@ -528,6 +536,14 @@ public:
         appendFloat("DebugOpacity", "%.2f", hudDebugOpacity);
         appendFloat("DebugThreshold", "%.3f", hudDebugThreshold);
         appendInt("DebugMode", hudDebugMode);
+        appendStr("EdhmCompatMode", mod_compat::edhmCompatModeToString(static_cast<mod_compat::EdhmCompatMode>(edhmCompatMode)));
+        appendBool("StructuralHudMatch", structuralHudMatch);
+        if (!customHudPixelShaders.empty()) {
+            appendStr("CustomPixelShaders", customHudPixelShaders.c_str());
+        }
+        if (!customHudVertexShaders.empty()) {
+            appendStr("CustomVertexShaders", customHudVertexShaders.c_str());
+        }
 
         appendSection("Motion");
         appendBool("ZeroMotion", zeroMotionVectors);
@@ -615,16 +631,6 @@ public:
         appendBool("ReShadeDisableLoadingCheck", reShadeDisableLoadingCheck);
         appendWide("ChainD3D11Dll", chainD3D11Dll.c_str());
         appendBool("AutoDiscoverProxy", autoDiscoverProxy);
-
-        appendSection("HUD");
-        appendStr("EdhmCompatMode", mod_compat::edhmCompatModeToString(static_cast<mod_compat::EdhmCompatMode>(edhmCompatMode)));
-        appendBool("StructuralHudMatch", structuralHudMatch);
-        if (!customHudPixelShaders.empty()) {
-            appendStr("CustomPixelShaders", customHudPixelShaders.c_str());
-        }
-        if (!customHudVertexShaders.empty()) {
-            appendStr("CustomVertexShaders", customHudVertexShaders.c_str());
-        }
 
         appendSection("LoadingScreen");
         appendBool("DancerEnabled", loadingScreenDancer);
