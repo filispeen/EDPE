@@ -37,7 +37,9 @@ const char* kReport =
     "PASS  R1 AMD FSR 4.1.2                       frames=600 median=5.73 ms p99=11.64 ms max=60.46 ms gpu=2.87 ms switches=0\n"
     "PASS  switch stress (FSR 3.1.2 <-> 4.1.2)    frames=600 median=3.04 ms p99=102.71 ms max=108.15 ms gpu=0.96 ms switches=60\n"
     // Long-name SKIP row: the parser must keep a 140+ char label whole (regression: fixed buffers truncated mid-object).
-    "SKIP  AMD FSR unavailable: host refused the switch: backend or mode unsupported (\"quoted\", back\\slash, 1234567890abcdefghijklmnopqrstuvwxyz) frames=0 median=0.00 ms p99=0.00 ms max=0.00 ms switches=0\n";
+    "SKIP  AMD FSR unavailable: host refused the switch: backend or mode unsupported (\"quoted\", back\\slash, 1234567890abcdefghijklmnopqrstuvwxyz) frames=0 median=0.00 ms p99=0.00 ms max=0.00 ms switches=0\n"
+    // Unsigned-domain pin: frames > INT_MAX must survive the %u producer/consumer round trip intact.
+    "PASS  R2 unsigned domain pin                 frames=4294967295 median=1.00 ms p99=1.50 ms max=2.00 ms gpu=0.50 ms switches=0\n";
 
 int run(HMODULE dll) {
     const auto parse = reinterpret_cast<EdpeDebugParseReportFn>(GetProcAddress(dll, EDPE_DEBUG_PARSE_REPORT_NAME));
@@ -46,15 +48,15 @@ int run(HMODULE dll) {
 
     EdpeDebugBlockStat blocks[8]{};
     const int n = parse(kReport, blocks, 8);
-    if (n != 5) {
-        std::printf("FAIL  expected 5 blocks, got %d\n", n);
+    if (n != 6) {
+        std::printf("FAIL  expected 6 blocks, got %d\n", n);
         for (int i = 0; i < n && i < 8; ++i) {
             std::printf("      [%d] status=%d frames=%llu median=%.2f gpu=%.2f switches=%u name='%s'\n",
                        i, blocks[i].status, blocks[i].frames, blocks[i].medianMs, blocks[i].gpuMs,
                        blocks[i].switches, blocks[i].name);
         }
     } else {
-        check(true, "parses the five block lines (summary/continuation lines are skipped)");
+        check(true, "parses the six block lines (summary/continuation lines are skipped)");
         check(blocks[0].status == 2 && blocks[0].frames == 0, "SKIP block: status SKIP, zero frames");
         check(strcmp(blocks[0].name, "NVIDIA DLSS") == 0, "SKIP block: name 'NVIDIA DLSS'");
         // r10 :40: the first SKIP row carries gpu=0.00, so gpuMs must pin 0.0 — the -1 absent-field
@@ -70,11 +72,12 @@ int run(HMODULE dll) {
         check(blocks[4].status == 2 && blocks[4].frames == 0, "long-name SKIP block: status SKIP, zero frames");
         check(blocks[4].gpuMs == -1.0, "long-name SKIP block: gpu absent -> -1");
         check(strncmp(blocks[4].name, "AMD FSR unavailable: host refused the switch", 44) == 0, "long-name SKIP block: label starts intact");
+        check(blocks[5].status == 0 && blocks[5].frames == 4294967295ULL, "unsigned-domain block: frames=4294967295 (> INT_MAX) survives round trip");
     }
 
     check(parse("not a report", blocks, 8) == -1, "non-report text returns -1");
     check(parse(nullptr, blocks, 8) == -1, "null text returns -1");
-    check(parse(kReport, nullptr, 8) == 5, "null output counts instead of filling");
+    check(parse(kReport, nullptr, 8) == 6, "null output counts instead of filling");
     // Canary: blocks[2..7] must stay untouched when capacity is 2. Proves the parser stops
     // filling at outCapacity, not just that it reports the limited count.
     for (int i = 2; i < 8; ++i) blocks[i].status = 7;

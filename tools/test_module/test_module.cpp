@@ -553,8 +553,8 @@ void writeReport() {
             // std::string tail, not a fixed char[96]: a long option label must never truncate the
             // key=value fields (the harness parses frames=/median= after " frames=").
             char statsTail[128];
-            std::snprintf(statsTail, sizeof(statsTail), "frames=%d median=%.2f ms p99=%.2f ms max=%.2f ms gpu=%.2f ms switches=%d",
-                          p.samples, p.medianMs, p.p99Ms, p.maxMs, p.gpuMedianMs, p.switches);
+            std::snprintf(statsTail, sizeof(statsTail), "frames=%u median=%.2f ms p99=%.2f ms max=%.2f ms gpu=%.2f ms switches=%d",
+                          static_cast<unsigned>(p.samples), p.medianMs, p.p99Ms, p.maxMs, p.gpuMedianMs, p.switches);
             std::string line(outcomeName(p.outcome));
             line += " ";
             line += p.name;  // full label, never truncated by a fixed buffer
@@ -1010,17 +1010,19 @@ extern "C" __declspec(dllexport) int EdpeDebugParseReport(const char* reportText
         *fe = '\0';
         const char* rest = fe + 1;
         double gpuMs = -1.0;
-        if (sscanf_s(rest, "frames=%llu median=%lf ms p99=%lf ms max=%lf ms gpu=%lf ms switches=%u",
-                     &frames, &median, &p99, &maxv, &gpuMs, &switches) != 6) {
+        unsigned framesVal = 0;  // %u consumer must receive unsigned*: parse here, widen to frames below
+        if (sscanf_s(rest, "frames=%u median=%lf ms p99=%lf ms max=%lf ms gpu=%lf ms switches=%u",
+                     &framesVal, &median, &p99, &maxv, &gpuMs, &switches) != 6) {
             gpuMs = -1.0;  // reset: the failed attempt above may have written a partial value
-            if (sscanf_s(rest, "frames=%llu median=%lf ms p99=%lf ms max=%lf ms switches=%u",
-                         &frames, &median, &p99, &maxv, &switches) != 5) {
+            if (sscanf_s(rest, "frames=%u median=%lf ms p99=%lf ms max=%lf ms switches=%u",
+                         &framesVal, &median, &p99, &maxv, &switches) != 5) {
                 continue;  // neither the 6-field gpu= format nor the 5-field no-gpu fallback
             }
             // 5-field match: legacy/hand-edited reports without a gpu= field (the current
             // writeReport() always emits gpu=, so this is back-compat only); gpuMs stays -1
             // (api.h contract for "no GPU time reported").
         }
+        frames = framesVal;  // unsigned long long <- unsigned, value fits (producer emits %u)
         char name[128]{};
         strncpy_s(name, label + 4, _TRUNCATE);  // strip the "PASS"/"FAIL"/"SKIP" prefix
         while (name[0] == ' ') { memmove(name, name + 1, strlen(name)); }  // left-align ("switch stress ...")

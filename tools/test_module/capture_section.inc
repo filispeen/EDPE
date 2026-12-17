@@ -700,7 +700,7 @@ void tickCapture() {
         if (g_cap.current < g_cap.phases.size()) {
             const CapPhase& mk = g_cap.phases[g_cap.current];
             char md[160];
-            std::snprintf(md, sizeof(md), "frames=%zu phase=%zu name=%s seconds=%.0f",
+            std::snprintf(md, sizeof(md), "frames=%llu phase=%zu name=%s seconds=%.0f",
                           g_cap.frames, g_cap.current, mk.name.c_str(), mk.seconds);
             capEvent("marker", std::string(md) + capDwmText());
         } else {
