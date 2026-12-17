@@ -4,6 +4,7 @@
 
 constexpr std::uint32_t EDPE_PLUGIN_ABI_VERSION = 1u;
 constexpr std::uint32_t EDPE_UI_API_VERSION = 1u;
+constexpr std::uint32_t EDPE_UI_API_VERSION_V2 = 2u;
 
 struct EdpeHostApi {
     std::uint32_t abiVersion;
@@ -24,6 +25,8 @@ struct EdpeUiApi {
     bool (*sliderFloat)(const char* label, float* value, float minVal, float maxVal,
                         const char* format);
     bool (*combo)(const char* label, int* currentItem, const char* const* items, int itemsCount);
+    void (*beginDisabled)(bool disabled);
+    void (*endDisabled)();
 };
 
 struct EdpePluginInfo {
@@ -50,10 +53,26 @@ namespace edpe {
 
 [[nodiscard]] inline bool ValidateUiApi(
     const EdpeUiApi* ui, std::uint32_t expectedUiAbi = EDPE_UI_API_VERSION) noexcept {
-    return ui != nullptr && ui->uiAbiVersion == expectedUiAbi && ui->text != nullptr &&
-           ui->textDisabled != nullptr && ui->separator != nullptr && ui->sameLine != nullptr &&
-           ui->button != nullptr && ui->checkbox != nullptr && ui->sliderFloat != nullptr &&
-           ui->combo != nullptr;
+    if (ui == nullptr) {
+        return false;
+    }
+    const bool versionOk =
+        (ui->uiAbiVersion == expectedUiAbi) ||
+        (expectedUiAbi == EDPE_UI_API_VERSION && ui->uiAbiVersion == EDPE_UI_API_VERSION_V2);
+    if (!versionOk) {
+        return false;
+    }
+    const bool baseOk = ui->text != nullptr && ui->textDisabled != nullptr &&
+                        ui->separator != nullptr && ui->sameLine != nullptr &&
+                        ui->button != nullptr && ui->checkbox != nullptr &&
+                        ui->sliderFloat != nullptr && ui->combo != nullptr;
+    if (!baseOk) {
+        return false;
+    }
+    if (ui->uiAbiVersion >= EDPE_UI_API_VERSION_V2) {
+        return ui->beginDisabled != nullptr && ui->endDisabled != nullptr;
+    }
+    return true;
 }
 
 }  // namespace edpe

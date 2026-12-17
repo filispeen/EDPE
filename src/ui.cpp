@@ -4080,7 +4080,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             ImGui::TextColored(pal.textMuted, "Status: Active (EDPE Plugin ABI v%u)", EDPE_PLUGIN_ABI_VERSION);
                             if (p.onImGuiTabEx) {
                                 static const EdpeUiApi kPluginUiApi{
-                                    EDPE_UI_API_VERSION,
+                                    EDPE_UI_API_VERSION_V2,
                                     [](const char* text) {
                                         if (text) ImGui::TextUnformatted(text);
                                     },
@@ -4100,9 +4100,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     },
                                     [](const char* label, int* currentItem, const char* const* items, int itemsCount) {
                                         return (label && currentItem && items && itemsCount > 0)
-                                                   ? ImGui::Combo(label, currentItem, items, itemsCount)
-                                                   : false;
+                                                ? ImGui::Combo(label, currentItem, items, itemsCount)
+                                                : false;
                                     },
+                                    [](bool disabled) { ImGui::BeginDisabled(disabled); },
+                                    []() { ImGui::EndDisabled(); },
                                 };
                                 p.onImGuiTabEx(&kPluginUiApi);
                             } else if (p.onImGuiTab) {

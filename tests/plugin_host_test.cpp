@@ -20,6 +20,8 @@ bool DummyButton(const char*) { return false; }
 bool DummyCheckbox(const char*, bool*) { return false; }
 bool DummySliderFloat(const char*, float*, float, float, const char*) { return false; }
 bool DummyCombo(const char*, int*, const char* const*, int) { return false; }
+void DummyBeginDisabled(bool) {}
+void DummyEndDisabled() {}
 
 }  // namespace
 
@@ -38,13 +40,24 @@ int main() {
 
     EdpeUiApi validUi{
         EDPE_UI_API_VERSION, &DummyText, &DummyText, &DummySep, &DummySameLine,
-        &DummyButton, &DummyCheckbox, &DummySliderFloat, &DummyCombo,
+        &DummyButton, &DummyCheckbox, &DummySliderFloat, &DummyCombo, nullptr, nullptr,
     };
     EDPE_CHECK(edpe::ValidateUiApi(&validUi));
     EDPE_CHECK(!edpe::ValidateUiApi(nullptr));
 
-    EdpeUiApi badVersionUi = validUi;
-    badVersionUi.uiAbiVersion = EDPE_UI_API_VERSION + 1u;
+    EdpeUiApi validUiV2{
+        EDPE_UI_API_VERSION_V2, &DummyText, &DummyText, &DummySep, &DummySameLine,
+        &DummyButton, &DummyCheckbox, &DummySliderFloat, &DummyCombo,
+        &DummyBeginDisabled, &DummyEndDisabled,
+    };
+    EDPE_CHECK(edpe::ValidateUiApi(&validUiV2));
+
+    EdpeUiApi badV2NullFn = validUiV2;
+    badV2NullFn.beginDisabled = nullptr;
+    EDPE_CHECK(!edpe::ValidateUiApi(&badV2NullFn));
+
+    EdpeUiApi badVersionUi = validUiV2;
+    badVersionUi.uiAbiVersion = EDPE_UI_API_VERSION_V2 + 1u;
     EDPE_CHECK(!edpe::ValidateUiApi(&badVersionUi));
 
     EdpeUiApi nullFnUi = validUi;
