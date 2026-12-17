@@ -149,3 +149,7 @@ int ContextCensusGetHudDebugMode();
 float ContextCensusGetHudMaskCoverage();
 unsigned ContextCensusGetHudDrawsReplayed();
 
+#ifdef EDPE_TEST_EXPORTS
+// Bounce-state summary for the developer test module timeline marker (tools/test_module).
+void EdpeDebugBounceSummary(wchar_t* out, size_t count);
+#endif

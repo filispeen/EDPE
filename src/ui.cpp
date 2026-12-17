@@ -1,4 +1,7 @@
 #include "ui.h"
+#ifdef EDPE_TEST_EXPORTS
+#include "debug_hook.h"  // developer test module host hook (EDPE_BUILD_TEST_MODULE=ON)
+#endif
 #include "log.h"
 #include "context_census.h"
 #include "ui_layer.h"
@@ -1699,7 +1702,15 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool show_perf = cfg.showPerfOverlay || overlay_capture_pending;
     const bool show_debug_view = false;
 
-    if (!show_menu && !show_perf && !show_debug_view) {
+#ifdef EDPE_TEST_EXPORTS
+    EdpeDebugTick(cfg.devMode, show_menu);
+    // The module wants the frame while a capture banner / self-test is live, even with menu and perf overlay closed.
+    const bool debug_wants_frame = EdpeDebugWantsFrame(cfg.devMode);
+#else
+    const bool debug_wants_frame = false;
+#endif
+
+    if (!show_menu && !show_perf && !show_debug_view && !debug_wants_frame) {
         std::lock_guard lock(input_mutex);
         pending_input.clear();
         return;
@@ -3805,6 +3816,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             ImGui::End();
         }
     } // if (draw_menu)
+
+#ifdef EDPE_TEST_EXPORTS
+    EdpeDebugFrame(cfg.devMode, draw_menu);
+#endif
 
 
     ImGui::Render();
