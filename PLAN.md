@@ -176,18 +176,19 @@ Ensure seamless co-existence with **EDHM-UI / 3Dmigoto**, **ReShade (v5/v6)**, *
       Branch -- "FG-Active" --> Bridge["D3D11D3D12Bridge + FgUiPackPass -> FSR FG / DLSS-G"]
       Bridge --> Present12["D3D12ProxyPresenter (EDPE_FgOverlay, System dxgi.dll) + D3D12/Vulkan Overlays"]
   ```
-  - **ReShade must run post-upscale** (pre-upscale bloom/grain/LUT corrupts temporal history). Under active FG, `D3D12ProxyPresenter` skips D3D11 `Present` and bypasses `ChainDxgiDll` safely (Windows ReShade + FG requires Phase 19.4 Add-on bridge; on Linux/Proton, `vkBasalt` runs post-DXVK/vkd3d-proton in both `No-FG` and `FG`).
+  - **ReShade must run post-upscale** (pre-upscale bloom/grain/LUT corrupts temporal history). Under active FG, `D3D12ProxyPresenter` skips D3D11 `Present` and bypasses `ChainDxgiDll` safely (Windows ReShade + FG requires a future P2 ReShade v6 `.addon64` bridge; on Linux/Proton, `vkBasalt` runs post-DXVK/vkd3d-proton in both `No-FG` and `FG`).
 - **Phased Implementation Plan (`19.1` → `19.4`):**
-  1. **Phase 19.1 (`P0`) — Proxy Hardening, Cooperative `d3d11.dll` Forwarding & `nvapi64.dll` Isolation:**
-     - Add `[Proxy] ReShadeDisableLoadingCheck=1` before `LoadChainedOrSystemDll()`, opt-in `[Proxy] AutoDiscoverProxy=0|1`, and fail-open `DXGIDeclareAdapterRemovalSupport` forwarding.
-     - Add `[Proxy] ChainD3D11Dll=Auto|Off|<path>` in `src/d3d11_proxy.cpp` so outer `D3D11CreateDevice*` calls forward to local `d3d11.dll` (fixing the silent EDHM/3Dmigoto bypass) while inner calls (`t_d3d11CreateDepth > 1`) resolve `System32\d3d11.dll`.
-     - Pin Phase 17.3 NVAPI Reflex to `LoadSystemDll(L"nvapi64.dll")` (avoiding 3Dmigoto's local `nvapi64.dll` wrapper) and add runtime module scanning (`F5` status + `--- Mod Ecosystem ---` in `edpe.log`, Special K Flip/Waitable stand-down, RTSS/Special K pacing warnings).
-  2. **Phase 19.2 (`P0`) — EDHM Tier-1 Context-Gated VS Fallback:**
-     - Unify HUD shader matching between `src/context_census.cpp` and `src/ui_layer.cpp`, and arm `[HUD] EdhmCompatMode=Auto|Force|Off` (allowing `VS-only` fallback on paired HUD VS hashes only when Pass 35 HDR HUD phase is latched and `DepthWriteMask == ZERO`).
-  3. **Phase 19.3 (`P1`) — `VIS-04` Structural HUD Matcher, Diagnostics & Allowlists:**
-     - Add `[HUD] StructuralHudMatch=1` (state-based HUD checks + resolution-independent `renderW/8` blurred `t0` frosted-backdrop exclusion), read-only `d3dx.ini` diagnostics, `[HUD] CustomPixelShaders` / `CustomVertexShaders`, `DEV=1` Pass 35 unmatched shader capture, and documented Linux/Proton `WINEDLLOVERRIDES` / `vkBasalt` / `MangoHud` workflows.
-  4. **Phase 19.4 (`P2 / Research`) — ReShade v6 Add-on Bridge for FG & Depth Interop:**
-     - Optional `.addon64` companion using `reshade::api::effect_runtime` to run ReShade effects and `Home` menu cleanly alongside `D3D12ProxyPresenter` FG and expose `DSV #2`.
+  1. **Phase 19.1 (`P0`) — Core Proxy Hardening, Self-Chain/Re-Entrancy Guards, Cooperative `d3d11.dll` Forwarding & Module Scanner:**
+     - Fix `EdpeCreateDXGIFactory*` re-entrancy (`t_dxgiFactoryDepth > 0` → `LoadSystemDll(L"dxgi.dll")`) and pre-load canonical/file-index self-chain detection in `src/system_dll.h`.
+     - Add `[Proxy] ReShadeDisableLoadingCheck=1` before `LoadChainedOrSystemDll()`, opt-in `[Proxy] AutoDiscoverProxy=0|1`, and fail-open `DXGIDeclareAdapterRemovalSupport` / `DXGIGetDebugInterface1` forwarding.
+     - Add `[Proxy] ChainD3D11Dll=Auto|Off|<path>` in `src/d3d11_proxy.cpp` so outer `D3D11CreateDevice*` calls (`t_d3d11CreateDepth == 0`) forward to local `d3d11.dll` (fixing the silent EDHM/3Dmigoto bypass) while nested calls resolve `resolveRealSystemD3D11()`.
+     - Add isolated `src/mod_compat_logic.h` + `src/mod_compat.h/.cpp` (`loadSystemNvapi64()` helper ready for Phase 17.3, runtime module/Proton env scanner, Special K Flip/Waitable stand-down policy, RTSS/Special K pacing conflict detection).
+  2. **Phase 19.2 (`P0`) — Single-Source HUD Classifier, `ContextShadowState` DepthWriteMask, EDHM Tier-1 Fallback & Pipeline Guards:**
+     - Unify HUD shader matching between `src/context_census.cpp` and `src/ui_layer.cpp` into `src/edhm_hud_compat.h`, extend `ContextShadowState` (`src/context_state_shadow.h`) with POD `depthWriteZero`, and arm `[HUD] EdhmCompatMode=Auto|Force|Off` Tier-1 fallback (latched Pass 35 HDR HUD + `depthWriteZero` + frosted/darken guards) plus one-shot FG/overlay conflict logging.
+  3. **Phase 19.3 (`P1`) — `VIS-04` Structural HUD Matcher, `d3dx.ini` Introspection & Custom Allowlists:**
+     - Add `[HUD] StructuralHudMatch=1` (state-based HUD checks + resolution-independent `renderW/8` blurred `t0` frosted-backdrop exclusion), read-only `d3dx.ini` / `ShaderFixes/` diagnostics, `[HUD] CustomPixelShaders` / `CustomVertexShaders`, and `DEV=1` unmatched Pass 35 shader logging.
+  4. **Phase 19.4 (`P1`) — Ecosystem Diagnostics UI (`F5` & `edpe.log`), Log Parser Integration & Linux/Proton Docs:**
+     - Emit `--- Mod Ecosystem ---` in `edpe.log` + parse in `.github/scripts/parse_issue_logs.py`, add `F5 -> Debug` Mod Ecosystem status panel & `HUD & Visuals` EDHM controls, and document Windows + Linux/Proton (`WINEDLLOVERRIDES`, `DXVK_CONFIG`, `vkBasalt`, `MangoHud`) workflows (keeping ReShade v6 `.addon64` FG bridge as future P2 research).
 
 ---
 
