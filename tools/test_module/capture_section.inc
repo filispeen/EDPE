@@ -199,8 +199,9 @@ void capSetMenu(int wanted) {
     if ((visible ? 1 : 0) == wanted) {
         g_cap.menuWanted = -1;  // already in the wanted state: nothing to verify
         if (wanted == 0) g_cap.menuOpenedByCapture = true;  // capture hid it: teardown must reopen; set from
-                                                              // the current visible state, self-heals via
-                                                              // tickCapture's verify window if a queued toggle lands late
+                                                              // the state the capture asked for, so teardown
+                                                              // reopens the menu it intended to hide even if
+                                                              // the posted F5 never lands
         return;
     }
     g_cap.menuWanted = wanted;
