@@ -347,6 +347,24 @@ int main() {
         if (zeroLoaded.gameFpsLimit != 0.0f) {
             return fail(49, "GameFpsLimit=0 must load as 0.0f");
         }
+
+        // Legacy/obsolete [Plugins] INI section and unknown keys must be silently ignored
+        // without corrupting or resetting other user settings.
+        const std::filesystem::path obsoleteIniPath = dir / L"edpe_config_obsolete_keys_test.ini";
+        std::filesystem::remove(obsoleteIniPath, ec);
+        if (!writeFileAtomic(obsoleteIniPath,
+                "[Upscaler]\r\nBackend=2\r\nMode=3\r\nLegacyKey=999\r\n"
+                "[Plugins]\r\nEnabled=1\r\nAutoLoad=1\r\n"
+                "[Overlay]\r\nCorner=5\r\nShowPerfOverlay=1\r\n")) {
+            return fail(93, "write obsolete keys ini failed");
+        }
+        Config obsoleteLoaded{};
+        obsoleteLoaded.loadFrom(obsoleteIniPath.wstring());
+        std::filesystem::remove(obsoleteIniPath, ec);
+        if (obsoleteLoaded.upscalerBackend != 2 || obsoleteLoaded.upscaleMode != 3 ||
+            obsoleteLoaded.perfOverlayCorner != 5 || !obsoleteLoaded.showPerfOverlay) {
+            return fail(94, "obsolete [Plugins] section/keys must not disturb other config settings");
+        }
     }
 
     // 7. SSAA XML parser and effective MipLODBias calculation tests.
