@@ -154,14 +154,36 @@ To uninstall, delete or rename `dxgi.dll` and any accompanying vendor SDK DLLs i
      ```
 3. **DXVK constant-buffer performance:** EDPE automatically enables its cached RAM constant-buffer map-bounce pool (`[Pipeline] MapBounceMode=auto`) under Wine/Proton to avoid slow CPU reads from DXVK write-combined BAR memory. For diagnostic comparison, you can set `MapBounceMode=off` in `edpe.ini` and test `d3d11.cachedDynamicResources = c` in a `dxvk.conf` file next to `EliteDangerous64.exe`.
 4. **Input & logs:** `[Input] WrapDirectInputKeyboard` defaults to `0` under Wine/Proton so remapped and virtual keys work reliably. Diagnostic logs (`edpe.log`) are written directly next to `EliteDangerous64.exe`.
-5. **Third-party mod compatibility (EDHM, ReShade, Linux/Proton layers):**
-   * **EDHM / 3Dmigoto (`d3d11.dll`):** Install EDHM normally next to `EliteDangerous64.exe`. EDPE keeps `dxgi.dll` and cooperates automatically via `[Proxy] ChainD3D11Dll=Auto`, isolates `nvapi64.dll` to `System32`, and protects EDHM-recolored cockpit HUDs with Tier-1 Context-Gated VS Fallback (`[HUD] EdhmCompatMode=Auto`) + `VIS-04` structural frosted-backdrop filtering (`[HUD] StructuralHudMatch=1`). On Linux/Proton, load both EDPE and EDHM with:
-     ```
-     WINEDLLOVERRIDES="dxgi,d3d11,d3dcompiler_47=n,b" %command%
-     ```
-   * **ReShade (post-upscale):** Rename ReShade's DLL to `ReShade64.dll` (or `dxgi_reshade.dll`) next to `EliteDangerous64.exe` and set `[Proxy] ChainDxgiDll=ReShade64.dll` (or `[Proxy] AutoDiscoverProxy=1`). EDPE automatically sets `RESHADE_DISABLE_LOADING_CHECK=1` so ReShade initializes cleanly. When EDPE Frame Generation (`D3D12ProxyPresenter`) is active, D3D11 ReShade pauses safely and resumes if FG is turned off. On Linux/Proton, prefer Vulkan-layer `ENABLE_VKBASALT=1` (works with both standard upscaling and Frame Generation).
-   * **AMD FSR 4 on Linux/Proton + DXVK:** If DXVK vendor spoofing hides your AMD GPU, add `DXVK_CONFIG="dxgi.customVendorId=-1;dxgi.hideAmdGpu=False"` to Steam launch options.
-   * **RTSS / Special K / MangoHud:** Set external FPS caps to `0` when using EDPE Frame Limiter or Frame Generation. Avoid Special K alongside active Frame Generation. Inspect active chains and warnings anytime in `F5 -> Debug -> Mod Ecosystem & Proxy Chain` or the `--- Mod Ecosystem ---` block in `edpe.log`.
+5. **AMD FSR 4 with DXVK vendor spoofing:** If DXVK hides your AMD GPU from Elite Dangerous, add `DXVK_CONFIG="dxgi.customVendorId=-1;dxgi.hideAmdGpu=False"` to the Steam launch options.
+
+## Third-party mod compatibility
+
+EDPE can run alongside EDHM (3Dmigoto), ReShade, and standard overlays at the same time on both Windows and Linux/Proton. Each mod sits in its own hook point so upscaling, HUD preservation, and post-processing run in the right order.
+
+### Stacking EDPE, EDHM, and ReShade
+
+EDPE + EDHM works out of the box with no edits to `edpe.ini`. Leave EDPE as `dxgi.dll` and install EDHM normally as `d3d11.dll` (with `d3dx.ini` and `ShaderFixes/`) next to `EliteDangerous64.exe`. EDPE forwards outer `D3D11CreateDevice` calls to EDHM automatically (`[Proxy] ChainD3D11Dll=Auto`), pins its own NVAPI calls to `System32\nvapi64.dll`, and keeps EDHM-recolored cockpit HUDs sharp under `Preserve Native UI` using Tier-1 vertex-shader fallback (`[HUD] EdhmCompatMode=Auto`) and resolution-independent blurred-backdrop filtering (`[HUD] StructuralHudMatch=1`). Leave `[System] proxy_d3d11` commented out in `d3dx.ini`, because pointing it back at `dxgi.dll` or an EDPE DLL creates a load loop (EDPE flags this in `edpe.log` and in the `F5` menu). For uncommon custom EDHM themes that replace vertex shaders, you can list 64-bit hex hashes in `[HUD] CustomVertexShaders` or `[HUD] CustomPixelShaders` (unmatched Pass 35 draws log once per pair when `DEV=1`).
+
+To add ReShade on top of EDPE (either alone or together with EDHM), rename ReShade's DLL to `ReShade64.dll` or `dxgi_reshade.dll` next to `EliteDangerous64.exe` and add one line under `[Proxy]` in `edpe.ini`:
+
+```ini
+[Proxy]
+ChainDxgiDll=ReShade64.dll
+```
+
+You can also set `AutoDiscoverProxy=1` instead of naming the file explicitly. EDPE sets `RESHADE_DISABLE_LOADING_CHECK=1` automatically and runs ReShade after upscaling so post-processing effects do not corrupt temporal history for DLSS, FSR, or XeSS. While EDPE Frame Generation (`D3D12ProxyPresenter`) is active, D3D11 `Present` is bypassed, so chained D3D11 ReShade pauses safely and resumes as soon as you turn Frame Generation off. EDPE Frame Generation and EDHM continue to work together normally.
+
+### Overlays, frame limiters, and Linux layers
+
+Steam, Discord, NVIDIA, AMD, and RTSS overlays work alongside EDPE, EDHM, and ReShade. Set the RTSS or MangoHud framerate cap to `0` whenever you use the EDPE Frame Limiter or Frame Generation so two limiters do not fight over pacing. Special K is discouraged with EDPE: disable its Flip Model and FPS limiter if you run it without Frame Generation, and disable Special K completely when Frame Generation is on to avoid swapchain resize deadlocks.
+
+On Linux/Proton, stack EDPE, EDHM, MangoHud, and vkBasalt from Steam launch options:
+
+```bash
+ENABLE_VKBASALT=1 MANGOHUD=1 WINEDLLOVERRIDES="dxgi,d3d11,d3dcompiler_47=n,b" %command%
+```
+
+Prefer `vkBasalt` over D3D11 ReShade on Linux, since it runs as a Vulkan layer after DXVK and `vkd3d-proton` and stays active with both standard upscaling and Frame Generation. You can inspect active proxy chains, detected overlays, `d3dx.ini` status, and conflict warnings anytime in `F5 -> Debug -> Mod Ecosystem & Proxy Chain` or in the `--- Mod Ecosystem ---` section of `edpe.log`.
 
 ## Controls and hotkeys
 
@@ -177,9 +199,9 @@ Inside the tabbed `F5` menu (`Upscaling & FPS`, `HUD & Visuals`, `Appearance`, `
 * `Upscaler & Image Quality`: switch between `Native (Bypass)`, `NVIDIA DLSS / DLAA`, `AMD FSR 3.1.2`, `AMD FSR 4.1.2 (D3D12 bridge)`, `DittoSR (Native AA / SR, D3D11)`, `Intel XeSS (D3D12 bridge)`, `TAA`, and `Modded TAA`, choose the DLSS preset (`Auto`, `E (CNN Fast)`, `J`, `K`, `L`, `M`), adjust sharpening (`0.00` to `1.00`), `Texture MIP Bias Offset`, `FSR Velocity Factor`, DittoSR controls (`Frame Weight`, `Sharpness`, `Sharpen Filter`, `Anti-Shimmer`, `10-bit History`), `Preserve Native UI`, `Preserve Cockpit HUD`, `Smooth Bloom Gradients (Dither)`, `Rotating Station Motion Vectors`, and `Optimized Stations (Hangar Culling)` / `Skip Sun Shadow Cascade in Hangar`.
 * `Frame Generation`: switch between `Off`, `AMD FSR Frame Generation`, and `NVIDIA DLSS-G` (availability and multiplier options are capability-driven; includes `Dilate Motion Vectors`, in-game VSync warning, `Rendered FPS`, `Presented FPS`, `Total Generated`, `D3D12 Copy` latency, and `DEV=1` DLSS-G diagnostics).
 * `Game FPS Limiter`: cap rendered game FPS asynchronously after `Present` (`0 = Off`, `10..500` FPS) without interfering with Frame Generation pacing.
-* `HUD & Visuals`: configure `In-Game HUD Tonemapping (UiLayer)`, `Loading Screen Dancer`, `Discord Rich Presence` (`Enable Discord Rich Presence`, `Show Upscaler & Resolution Details`, live connection status), and `Updates` (`Check for Updates on Startup`, current/latest version & channel status, download button, and `DEV=1` 7s popup preview).
+* `HUD & Visuals`: configure `In-Game HUD Tonemapping (UiLayer)`, `EDHM / Mod HUD Compatibility` (`EDHM Tier-1 Fallback` mode and `VIS-04 Structural HUD Match`), `Loading Screen Dancer`, `Discord Rich Presence` (`Enable Discord Rich Presence`, `Show Upscaler & Resolution Details`, live connection status), and `Updates` (`Check for Updates on Startup`, current/latest version & channel status, download button, and `DEV=1` 7s popup preview).
 * `Appearance`: switch `UI Preset & Color Theme` (5 presets), configure `Performance HUD & Overlay Scaling` (8 anchor positions or drag HUD while menu is open, `HUD Scale`, `UI Scale`), customize `UI & HUD Appearance (Builder)`, and edit `Overlay & HUD Colors` / Kawase frosted blur.
-* `Tuning & Debug` (`DEV=1`): `TAAv2 Tuning & Debug`, `Jitter & Telemetry Tuning`, `Motion Vectors Tuning` (`ZeroMotion`, `InvertX`, `InvertY`, `Scale`, `ResidualFlow`, `EmissiveReactive`), `Debug View` (`None`, `Subpixel Jitter`, `Motion Class` with live GPU histogram, `Frame Gen Debug`; HUD mask debug via `[HUD] DebugView=1`), `Profiler & Keybinds`, `RenderDoc`, `Diagnostics & Captures` (`Reconstruction Screenshot Comparison` in `comparison/`, `CameraTrace`, DSV/snapshot viewers), and `F9` (`jitter_view.log`).
+* `Debug` (always visible): `Debug View` (`None`, `Subpixel Jitter`, plus `Motion Class` and `Frame Gen Debug` when `DEV=1`), `Mod Ecosystem & Proxy Chain` (DXGI/D3D11 chains, EDHM/`d3dx.ini` status, overlays, Linux layers, and conflict warnings), `Profiler & Keybinds`, and `RenderDoc` (plus `Diagnostics & Captures` and `Tuning` tab when `DEV=1`).
 
 ## Configuration (`edpe.ini`)
 
