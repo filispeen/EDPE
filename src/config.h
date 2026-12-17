@@ -333,6 +333,15 @@ public:
         while (!chainVal.empty() && std::iswspace(chainVal.back())) chainVal.pop_back();
         chainDxgiDll = std::move(chainVal);
 
+        reShadeDisableLoadingCheck = GetPrivateProfileIntW(L"Proxy", L"ReShadeDisableLoadingCheck", 1, path.c_str()) != 0;
+        autoDiscoverProxy = GetPrivateProfileIntW(L"Proxy", L"AutoDiscoverProxy", 0, path.c_str()) != 0;
+        wchar_t chainD3d11Buf[MAX_PATH]{};
+        GetPrivateProfileStringW(L"Proxy", L"ChainD3D11Dll", L"Auto", chainD3d11Buf, MAX_PATH, path.c_str());
+        std::wstring chainD3d11Val(chainD3d11Buf);
+        while (!chainD3d11Val.empty() && std::iswspace(chainD3d11Val.front())) chainD3d11Val.erase(chainD3d11Val.begin());
+        while (!chainD3d11Val.empty() && std::iswspace(chainD3d11Val.back())) chainD3d11Val.pop_back();
+        chainD3D11Dll = chainD3d11Val.empty() ? L"Auto" : std::move(chainD3d11Val);
+
         loadingScreenDancer = GetPrivateProfileIntW(L"LoadingScreen", L"DancerEnabled", 1, path.c_str()) != 0;
         loadingScreenDancerSpin = GetPrivateProfileIntW(L"LoadingScreen", L"DancerSpin", 1, path.c_str()) != 0;
         loadingScreenDancerAllHolograms = GetPrivateProfileIntW(L"LoadingScreen", L"DancerAllHolograms", 0, path.c_str()) != 0;
@@ -576,6 +585,9 @@ public:
 
         appendSection("Proxy");
         appendWide("ChainDxgiDll", chainDxgiDll.c_str());
+        appendBool("ReShadeDisableLoadingCheck", reShadeDisableLoadingCheck);
+        appendWide("ChainD3D11Dll", chainD3D11Dll.c_str());
+        appendBool("AutoDiscoverProxy", autoDiscoverProxy);
 
         appendSection("LoadingScreen");
         appendBool("DancerEnabled", loadingScreenDancer);
@@ -1219,6 +1231,9 @@ public:
     bool wrapDirectInputKeyboard = !isRunningUnderWine();
 
     std::wstring chainDxgiDll;
+    bool reShadeDisableLoadingCheck = true;
+    std::wstring chainD3D11Dll = L"Auto";
+    bool autoDiscoverProxy = false;
 
     bool loadingScreenDancer = true;
     bool loadingScreenDancerSpin = true;

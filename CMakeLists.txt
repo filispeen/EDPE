@@ -194,6 +194,7 @@ add_library(EDPE_CORE STATIC
     src/linear_blit_pass.cpp
     src/loading_mesh.cpp
     src/log.cpp
+    src/mod_compat.cpp
     src/motion_pass.cpp
     src/ngx_context.cpp
     src/nvidia_sl_fg_backend.cpp
@@ -539,6 +540,11 @@ add_test(NAME jitter_view_report COMMAND jitter_view_report_test)
 add_executable(crash_logger_test tests/crash_logger_test.cpp)
 target_link_libraries(crash_logger_test PRIVATE EDPE_CORE dxgi)
 add_test(NAME crash_logger COMMAND crash_logger_test)
+
+add_executable(proxy_chaining_test tests/proxy_chaining_test.cpp)
+target_include_directories(proxy_chaining_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(proxy_chaining_test PRIVATE cxx_std_20)
+add_test(NAME proxy_chaining COMMAND proxy_chaining_test)
 
 add_executable(system_info_test tests/system_info_test.cpp)
 target_link_libraries(system_info_test PRIVATE EDPE_CORE)

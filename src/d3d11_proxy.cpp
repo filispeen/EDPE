@@ -5,6 +5,7 @@
 #include "dxbc_fanout.h"
 #include "input_hook.h"
 #include "log.h"
+#include "mod_compat.h"
 #include "sampler_bias_manager.h"
 #include "shader_probe.h"
 #include "system_dll.h"
@@ -537,6 +538,86 @@ void processDeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, UI
     }
 }
 
+namespace {
+std::atomic<void*> s_orig_d3d11_iat{nullptr};
+std::atomic<void*> s_orig_d3d11_sc_iat{nullptr};
+
+bool isModuleSystemD3D11(HMODULE mod) {
+    if (!mod) return false;
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+    wchar_t modPath[MAX_PATH]{};
+    const DWORD modLen = GetModuleFileNameW(mod, modPath, MAX_PATH);
+    if (sysLen == 0 || modLen == 0 || modLen >= MAX_PATH) return false;
+    return edpe::mod_compat::isPathUnderDirectory(
+        SystemDllWideToUtf8(std::wstring(modPath, modLen)),
+        SystemDllWideToUtf8(std::wstring(sysDir, sysLen)));
+}
+
+template <typename Fn>
+Fn resolveCooperativeD3D11CreateProc(const char* procName,
+                                     void* origIatPtr,
+                                     const void* selfFnPtr,
+                                     std::wstring* outTargetPath) {
+    if (outTargetPath) outTargetPath->clear();
+    const std::wstring& cfgVal = edpe::Config::instance().chainD3D11Dll;
+    std::string customUtf8;
+    const auto mode = edpe::mod_compat::parseChainD3D11Setting(SystemDllWideToUtf8(cfgVal), &customUtf8);
+    if (mode == edpe::mod_compat::ChainD3D11Mode::Off) {
+        return nullptr;
+    }
+
+    HMODULE selfMod = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&resolveRealSystemD3D11), &selfMod);
+
+    if (mode == edpe::mod_compat::ChainD3D11Mode::CustomPath && !customUtf8.empty()) {
+        static std::wstring s_cachedCustomPath;
+        static HMODULE s_cachedCustomMod = [&]() -> HMODULE {
+            std::wstring resolvedPath;
+            HMODULE mod = LoadChainedOrSystemDll(L"d3d11.dll", cfgVal.c_str(), &resolvedPath);
+            if (mod && !resolvedPath.empty()) {
+                s_cachedCustomPath = std::move(resolvedPath);
+                return mod;
+            }
+            return nullptr;
+        }();
+        if (s_cachedCustomMod && !s_cachedCustomPath.empty()) {
+            if (auto fn = reinterpret_cast<Fn>(GetProcAddress(s_cachedCustomMod, procName))) {
+                if (outTargetPath) *outTargetPath = s_cachedCustomPath;
+                return fn;
+            }
+        }
+        return nullptr;
+    }
+
+    // Auto mode: forward to saved IAT pointer only if it belongs to a local non-System32,
+    // non-RenderDoc, non-EDPE d3d11.dll (e.g. EDHM / 3Dmigoto).
+    if (!origIatPtr || origIatPtr == selfFnPtr) {
+        return nullptr;
+    }
+    if (IsAddressInRenderDocModule(origIatPtr)) {
+        return nullptr;
+    }
+    HMODULE ownerMod = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            static_cast<LPCWSTR>(origIatPtr), &ownerMod) || !ownerMod) {
+        return nullptr;
+    }
+    if (ownerMod == selfMod || isModuleSystemD3D11(ownerMod)) {
+        return nullptr;
+    }
+    wchar_t modPath[MAX_PATH]{};
+    const DWORD modLen = GetModuleFileNameW(ownerMod, modPath, MAX_PATH);
+    if (modLen > 0 && modLen < MAX_PATH && outTargetPath) {
+        outTargetPath->assign(modPath, modLen);
+    }
+    return reinterpret_cast<Fn>(origIatPtr);
+}
+} // namespace
+
 namespace edpe {
 bool isSmoothMotionDetected() {
     static const bool s_nvPresent = (GetModuleHandleW(L"NvPresent64.dll") != nullptr);
@@ -555,14 +636,16 @@ void installD3D11Hooks() {
         GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         reinterpret_cast<LPCWSTR>(&installD3D11Hooks), &selfMod);
 
-    static void* s_orig_d3d11 = nullptr;
+    void* origD3d11 = nullptr;
     if (patchIatEntry(gameExe, "d3d11.dll", "D3D11CreateDevice",
-            reinterpret_cast<void*>(&EdpeD3D11CreateDevice), &s_orig_d3d11)) {
+            reinterpret_cast<void*>(&EdpeD3D11CreateDevice), &origD3d11)) {
+        s_orig_d3d11_iat.store(origD3d11, std::memory_order_release);
         EdpeLog(L"EDPE: D3D11CreateDevice IAT hook installed in main executable");
     }
-    static void* s_orig_d3d11_sc = nullptr;
+    void* origD3d11Sc = nullptr;
     if (patchIatEntry(gameExe, "d3d11.dll", "D3D11CreateDeviceAndSwapChain",
-            reinterpret_cast<void*>(&EdpeD3D11CreateDeviceAndSwapChain), &s_orig_d3d11_sc)) {
+            reinterpret_cast<void*>(&EdpeD3D11CreateDeviceAndSwapChain), &origD3d11Sc)) {
+        s_orig_d3d11_sc_iat.store(origD3d11Sc, std::memory_order_release);
         EdpeLog(L"EDPE: D3D11CreateDeviceAndSwapChain IAT hook installed in main executable");
     }
 
@@ -654,9 +737,39 @@ extern "C" HRESULT WINAPI EdpeD3D11CreateDevice(
     logDeviceCreationCall(L"D3D11CreateDevice", adapter, driver_type, flags,
         feature_levels, feature_level_count, sdk_version);
 
-    ScopedD3D11Depth guard(t_d3d11CreateDepth);
-    const HRESULT result = create_device(adapter, driver_type, software, flags,
-        feature_levels, feature_level_count, sdk_version, device, feature_level, context);
+    std::wstring chainedD3d11Path;
+    auto active_create_device = create_device;
+    bool usedChained = false;
+    if (t_d3d11CreateDepth == 0) {
+        if (auto chainedFn = resolveCooperativeD3D11CreateProc<decltype(&D3D11CreateDevice)>(
+                "D3D11CreateDevice",
+                s_orig_d3d11_iat.load(std::memory_order_acquire),
+                reinterpret_cast<const void*>(&EdpeD3D11CreateDevice),
+                &chainedD3d11Path)) {
+            active_create_device = chainedFn;
+            usedChained = true;
+            static std::atomic<bool> s_logged_chain_dev{false};
+            if (!s_logged_chain_dev.exchange(true, std::memory_order_acq_rel)) {
+                std::wstring msg = L"EDPE: cooperative D3D11CreateDevice forwarding -> " + chainedD3d11Path;
+                EdpeLog(msg.c_str());
+            }
+        }
+    }
+
+    HRESULT result = E_FAIL;
+    {
+        ScopedD3D11Depth guard(t_d3d11CreateDepth);
+        result = active_create_device(adapter, driver_type, software, flags,
+            feature_levels, feature_level_count, sdk_version, device, feature_level, context);
+        if (usedChained && FAILED(result)) {
+            EdpeLog(L"EDPE: chained D3D11CreateDevice failed; falling back to system d3d11.dll");
+            edpe::mod_compat::recordD3D11Chain(false, chainedD3d11Path, true);
+            result = create_device(adapter, driver_type, software, flags,
+                feature_levels, feature_level_count, sdk_version, device, feature_level, context);
+        } else if (usedChained && SUCCEEDED(result)) {
+            edpe::mod_compat::recordD3D11Chain(true, chainedD3d11Path, false);
+        }
+    }
     if (SUCCEEDED(result) && device && *device) {
         edpe::setLastD3D11HResult(result);
         edpe::updateCrashGpuInfoFromDevice(*device);
@@ -710,9 +823,39 @@ extern "C" HRESULT WINAPI EdpeD3D11CreateDeviceAndSwapChain(
     logDeviceCreationCall(L"D3D11CreateDeviceAndSwapChain", pAdapter, DriverType, Flags,
         pFeatureLevels, FeatureLevels, SDKVersion);
 
-    ScopedD3D11Depth guard(t_d3d11CreateDepth);
-    const HRESULT result = create_device_and_swap_chain(pAdapter, DriverType, Software, Flags,
-        pFeatureLevels, FeatureLevels, SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
+    std::wstring chainedD3d11Path;
+    auto active_create_sc = create_device_and_swap_chain;
+    bool usedChained = false;
+    if (t_d3d11CreateDepth == 0) {
+        if (auto chainedFn = resolveCooperativeD3D11CreateProc<decltype(&D3D11CreateDeviceAndSwapChain)>(
+                "D3D11CreateDeviceAndSwapChain",
+                s_orig_d3d11_sc_iat.load(std::memory_order_acquire),
+                reinterpret_cast<const void*>(&EdpeD3D11CreateDeviceAndSwapChain),
+                &chainedD3d11Path)) {
+            active_create_sc = chainedFn;
+            usedChained = true;
+            static std::atomic<bool> s_logged_chain_sc{false};
+            if (!s_logged_chain_sc.exchange(true, std::memory_order_acq_rel)) {
+                std::wstring msg = L"EDPE: cooperative D3D11CreateDeviceAndSwapChain forwarding -> " + chainedD3d11Path;
+                EdpeLog(msg.c_str());
+            }
+        }
+    }
+
+    HRESULT result = E_FAIL;
+    {
+        ScopedD3D11Depth guard(t_d3d11CreateDepth);
+        result = active_create_sc(pAdapter, DriverType, Software, Flags,
+            pFeatureLevels, FeatureLevels, SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
+        if (usedChained && FAILED(result)) {
+            EdpeLog(L"EDPE: chained D3D11CreateDeviceAndSwapChain failed; falling back to system d3d11.dll");
+            edpe::mod_compat::recordD3D11Chain(false, chainedD3d11Path, true);
+            result = create_device_and_swap_chain(pAdapter, DriverType, Software, Flags,
+                pFeatureLevels, FeatureLevels, SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
+        } else if (usedChained && SUCCEEDED(result)) {
+            edpe::mod_compat::recordD3D11Chain(true, chainedD3d11Path, false);
+        }
+    }
     if (SUCCEEDED(result)) {
         if (ppDevice && *ppDevice) {
             edpe::updateCrashGpuInfoFromDevice(*ppDevice);

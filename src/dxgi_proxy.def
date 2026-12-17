@@ -2,6 +2,8 @@ EXPORTS
     CreateDXGIFactory=EdpeCreateDXGIFactory
     CreateDXGIFactory1=EdpeCreateDXGIFactory1
     CreateDXGIFactory2=EdpeCreateDXGIFactory2
+    DXGIDeclareAdapterRemovalSupport=EdpeDXGIDeclareAdapterRemovalSupport
+    DXGIGetDebugInterface1=EdpeDXGIGetDebugInterface1
     D3D11CreateDevice=EdpeD3D11CreateDevice
     D3D11CreateDeviceAndSwapChain=EdpeD3D11CreateDeviceAndSwapChain
     EDPE_ObservedPresentCount=EdpeObservedPresentCount

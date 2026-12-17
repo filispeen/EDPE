@@ -4,6 +4,7 @@
 #include "discord_rpc.h"
 #include "frame_limiter.h"
 #include "log.h"
+#include "mod_compat.h"
 #include "renderdoc_support.h"
 #include "system_dll.h"
 #include "input_hook.h"
@@ -38,19 +39,35 @@ Fn resolveDxgiFactoryProc(HMODULE systemDxgi, const char* name, bool bypassHooks
 
 HMODULE resolveBackendDxgi() {
     static const HMODULE s_backendDxgi = []() -> HMODULE {
-        const auto& chainPath = edpe::Config::instance().chainDxgiDll;
+        const auto& cfg = edpe::Config::instance();
+        std::wstring chainPath = cfg.chainDxgiDll;
+        bool autoDiscovered = false;
+        if (chainPath.empty() && cfg.autoDiscoverProxy) {
+            chainPath = edpe::mod_compat::discoverProxyDllInGameDir();
+            autoDiscovered = !chainPath.empty();
+        }
         if (!chainPath.empty()) {
+            bool setReShadeEnv = false;
+            if (cfg.reShadeDisableLoadingCheck) {
+                SetEnvironmentVariableW(L"RESHADE_DISABLE_LOADING_CHECK", L"1");
+                setReShadeEnv = true;
+            }
             std::wstring resolvedPath;
             HMODULE mod = LoadChainedOrSystemDll(L"dxgi.dll", chainPath.c_str(), &resolvedPath);
             if (mod && !resolvedPath.empty()) {
+                edpe::mod_compat::recordDxgiChain(true, resolvedPath, setReShadeEnv, autoDiscovered);
                 std::wstring msg = L"EDPE: chained dxgi.dll -> " + resolvedPath;
+                if (autoDiscovered) msg += L" (auto-discovered)";
+                if (setReShadeEnv) msg += L" [RESHADE_DISABLE_LOADING_CHECK=1]";
                 EdpeLog(msg.c_str());
                 return mod;
             }
+            edpe::mod_compat::recordDxgiChain(false, L"", false, false);
             std::wstring warn = L"EDPE: failed to chain dxgi.dll (" + chainPath + L"); falling back to system dxgi.dll";
             EdpeLog(warn.c_str());
             return mod;
         }
+        edpe::mod_compat::recordDxgiChain(false, L"", false, false);
         return LoadSystemDll(L"dxgi.dll");
     }();
     return s_backendDxgi;
@@ -75,6 +92,7 @@ void syncConfigOnce() {
             edpe::station_opt::initialize(cfg.optimizedStationsEnabled, cfg.optimizedStationSunShadowsEnabled);
         }
         edpe::installD3D11Hooks();
+        edpe::mod_compat::scanRuntimeEcosystem(edpe::isRunningUnderWine());
         if (cfg.syncEliteGraphicsConfig()) {
             wchar_t msg[200]{};
             const float targetSsaa = edpe::Config::getTargetSsaaMultiplier(cfg.upscalerBackend, cfg.upscaleMode);
@@ -98,7 +116,7 @@ extern "C" HRESULT WINAPI EdpeCreateDXGIFactory(REFIID iid, void** factory) {
         ScopedDepth probeGuard(t_dxgiFactoryDepth);
         EnsureRenderDocFactoryHooked();
     }
-    const HMODULE system_dxgi = resolveBackendDxgi();
+    const HMODULE system_dxgi = (t_dxgiFactoryDepth > 0) ? LoadSystemDll(L"dxgi.dll") : resolveBackendDxgi();
     if (!system_dxgi) return HRESULT_FROM_WIN32(GetLastError());
 
     const auto create_factory = resolveDxgiFactoryProc<decltype(&CreateDXGIFactory)>(
@@ -123,7 +141,7 @@ extern "C" HRESULT WINAPI EdpeCreateDXGIFactory1(REFIID iid, void** factory) {
         ScopedDepth probeGuard(t_dxgiFactoryDepth);
         EnsureRenderDocFactoryHooked();
     }
-    const HMODULE system_dxgi = resolveBackendDxgi();
+    const HMODULE system_dxgi = (t_dxgiFactoryDepth > 0) ? LoadSystemDll(L"dxgi.dll") : resolveBackendDxgi();
     if (!system_dxgi) return HRESULT_FROM_WIN32(GetLastError());
 
     const auto create_factory = resolveDxgiFactoryProc<decltype(&CreateDXGIFactory1)>(
@@ -148,7 +166,7 @@ extern "C" HRESULT WINAPI EdpeCreateDXGIFactory2(UINT flags, REFIID iid, void** 
         ScopedDepth probeGuard(t_dxgiFactoryDepth);
         EnsureRenderDocFactoryHooked();
     }
-    const HMODULE system_dxgi = resolveBackendDxgi();
+    const HMODULE system_dxgi = (t_dxgiFactoryDepth > 0) ? LoadSystemDll(L"dxgi.dll") : resolveBackendDxgi();
     if (!system_dxgi) return HRESULT_FROM_WIN32(GetLastError());
 
     const auto create_factory = resolveDxgiFactoryProc<decltype(&CreateDXGIFactory2)>(
@@ -164,4 +182,23 @@ extern "C" HRESULT WINAPI EdpeCreateDXGIFactory2(UINT flags, REFIID iid, void** 
     EdpeLog(SUCCEEDED(result) ? L"EDPE: DXGI factory created"
                               : L"EDPE: DXGI factory creation failed");
     return result;
+}
+
+extern "C" HRESULT WINAPI EdpeDXGIDeclareAdapterRemovalSupport() {
+    const HMODULE system_dxgi = LoadSystemDll(L"dxgi.dll");
+    if (!system_dxgi) return DXGI_ERROR_UNSUPPORTED;
+    using Fn = HRESULT(WINAPI*)();
+    const auto fn = reinterpret_cast<Fn>(GetProcAddress(system_dxgi, "DXGIDeclareAdapterRemovalSupport"));
+    if (!fn) return DXGI_ERROR_UNSUPPORTED;
+    return fn();
+}
+
+extern "C" HRESULT WINAPI EdpeDXGIGetDebugInterface1(UINT flags, REFIID riid, void** pDebug) {
+    if (pDebug) *pDebug = nullptr;
+    const HMODULE system_dxgi = LoadSystemDll(L"dxgi.dll");
+    if (!system_dxgi) return E_NOINTERFACE;
+    using Fn = HRESULT(WINAPI*)(UINT, REFIID, void**);
+    const auto fn = reinterpret_cast<Fn>(GetProcAddress(system_dxgi, "DXGIGetDebugInterface1"));
+    if (!fn) return E_NOINTERFACE;
+    return fn(flags, riid, pDebug);
 }
