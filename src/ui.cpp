@@ -1,6 +1,5 @@
 #include "ui.h"
 #include "log.h"
-#include "plugin_host.h"
 #include "context_census.h"
 #include "ui_layer.h"
 #include "upscaler_backend.h"
@@ -114,7 +113,7 @@ struct UiState {
     ImFont* font_proggy_forever = nullptr;
     edpe::ui_theme::FontSet fonts{};
     edpe::UiBlurPass blur_pass{};
-    int active_tab = 0; // 0=Upscaling & FPS, 1=HUD & Visuals, 2=Appearance, 3=Tuning (DEV), 4=Debug, 5=Plugins
+    int active_tab = 0; // 0=Upscaling & FPS, 1=HUD & Visuals, 2=Appearance, 3=Tuning (DEV), 4=Debug
     char drawer_filter[128]{};
     int builder_scope = 0; // 0=Both, 1=Menu, 2=HUD
     std::vector<TextureCaptureRequest> pending_captures;
@@ -1571,7 +1570,6 @@ bool initializeUi(IDXGISwapChain* swap_chain) {
     if (context1) context1->Release();
     if (device1) device1->Release();
     edpe::UpscalerManager::instance().initialize(ui.device, ui.context);
-    edpe::PluginHost::instance().loadAll(ui.imgui);
     if (edpe::isRunningInEliteProcess()) {
         edpe::installInputHooks();
     }
@@ -2016,17 +2014,16 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
             // Tab definitions (Tuning strictly omitted when !cfg.devMode)
             struct TabItem { int id; const char* label; };
-            static constexpr TabItem kTabsAll[6] = {
+            static constexpr TabItem kTabsAll[5] = {
                 { 0, "Upscaling & FPS" },
                 { 1, "HUD & Visuals" },
                 { 2, "Appearance" },
                 { 3, "Tuning" },
                 { 4, "Debug" },
-                { 5, "Plugins" },
             };
-            TabItem visibleTabs[6]{};
+            TabItem visibleTabs[5]{};
             int tabCount = 0;
-            for (int i = 0; i < 6; ++i) {
+            for (int i = 0; i < 5; ++i) {
                 if (kTabsAll[i].id == 3 && !cfg.devMode) continue;
                 visibleTabs[tabCount++] = kTabsAll[i];
             }
@@ -4063,57 +4060,6 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
                     }
                     endCard(mStyle, uiScale);
-                }
-            }
-
-            if ((!isDrawer && ui.active_tab == 5) || (isDrawer && ui.drawer_filter[0] == '\0')) {
-                const auto& loadedPlugins = edpe::PluginHost::instance().plugins();
-                ImGui::TextColored(pal.textSecondary, "Loaded plugins: %zu", loadedPlugins.size());
-                ImGui::Spacing();
-                if (loadedPlugins.empty()) {
-                    ImGui::TextWrapped("No EDPE plugins loaded. Place compatible plugin DLLs in the edpe_plugins\\ folder next to dxgi.dll and restart the game.");
-                } else {
-                    for (const auto& p : loadedPlugins) {
-                        const std::string header = p.name + " v" + p.version + "##plugin_" + p.name;
-                        if (ImGui::CollapsingHeader(header.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
-                            ImGui::Indent(8.0f * uiScale);
-                            ImGui::TextColored(pal.textMuted, "Status: Active (EDPE Plugin ABI v%u)", EDPE_PLUGIN_ABI_VERSION);
-                            if (p.onImGuiTabEx) {
-                                static const EdpeUiApi kPluginUiApi{
-                                    EDPE_UI_API_VERSION_V2,
-                                    [](const char* text) {
-                                        if (text) ImGui::TextUnformatted(text);
-                                    },
-                                    [](const char* text) {
-                                        if (text) ImGui::TextDisabled("%s", text);
-                                    },
-                                    []() { ImGui::Separator(); },
-                                    []() { ImGui::SameLine(); },
-                                    [](const char* label) {
-                                        return label ? ImGui::Button(label) : false;
-                                    },
-                                    [](const char* label, bool* value) {
-                                        return (label && value) ? ImGui::Checkbox(label, value) : false;
-                                    },
-                                    [](const char* label, float* value, float minVal, float maxVal, const char* fmt) {
-                                        return (label && value) ? ImGui::SliderFloat(label, value, minVal, maxVal, fmt ? fmt : "%.2f") : false;
-                                    },
-                                    [](const char* label, int* currentItem, const char* const* items, int itemsCount) {
-                                        return (label && currentItem && items && itemsCount > 0)
-                                                ? ImGui::Combo(label, currentItem, items, itemsCount)
-                                                : false;
-                                    },
-                                    [](bool disabled) { ImGui::BeginDisabled(disabled); },
-                                    []() { ImGui::EndDisabled(); },
-                                };
-                                p.onImGuiTabEx(&kPluginUiApi);
-                            } else if (p.onImGuiTab) {
-                                p.onImGuiTab();
-                            }
-                            ImGui::Unindent(8.0f * uiScale);
-                            ImGui::Spacing();
-                        }
-                    }
                 }
             }
 

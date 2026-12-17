@@ -1586,25 +1586,6 @@ void drawNavIcon(ImDrawList* dl, int tabId, ImVec2 center, float size, ImU32 col
         dl->AddCircleFilled(center, r * 0.15f, col, 8);
         break;
     }
-    case 5: { // Plugins: modular 2x2 blocks (top-right offset/filled)
-        const float gap = r * 0.16f;
-        const float cell = r * 0.68f;
-        const float rnd = size * 0.10f;
-        // Top-left
-        dl->AddRect(ImVec2(center.x - gap - cell, center.y - gap - cell),
-                    ImVec2(center.x - gap, center.y - gap), col, rnd, 0, thick);
-        // Bottom-left
-        dl->AddRect(ImVec2(center.x - gap - cell, center.y + gap),
-                    ImVec2(center.x - gap, center.y + gap + cell), col, rnd, 0, thick);
-        // Bottom-right
-        dl->AddRect(ImVec2(center.x + gap, center.y + gap),
-                    ImVec2(center.x + gap + cell, center.y + gap + cell), col, rnd, 0, thick);
-        // Top-right (filled & slightly popped out)
-        const float pop = r * 0.12f;
-        dl->AddRectFilled(ImVec2(center.x + gap + pop, center.y - gap - cell - pop),
-                          ImVec2(center.x + gap + cell + pop, center.y - gap - pop), col, rnd);
-        break;
-    }
     case 4: // Debug: looped square (command glyph)
     default: {
         const float d = r * 0.54f;
