@@ -231,8 +231,8 @@ void capWriteSummaryLine(const CapPhase& p);  // defined below; called at rollov
 
 void capApplyPhase() {
     const CapPhase& p = g_cap.phases[g_cap.current];
-    // New phase armed: nothing measured yet. The flag stays set only where a refusal closes the
-    // previous phase's complete window (off-branch refusal below); an fg-on fresh arm has none.
+    // New phase armed: nothing measured yet. An off-branch refusal below leaves it false, so the
+    // never-started phase writes no row at fault teardown; a successful arm sets it again.
     g_cap.phaseMeasured = false;
     // Banner text for this phase: number, FG state, menu state. Countdown is refreshed per frame in
     // tickCapture; this sets the static part. menu=-1 (leave) is shown as-is from the current state.
@@ -265,9 +265,9 @@ void capApplyPhase() {
         g_cap.failed = true;
         g_cap.failReason = "setFrameGenBackend refused";
         // dt deliberately NOT cleared here: it still holds the predecessor's complete window,
-        // already written under its own name at rollover (tickCapture :749). This refusal
-        // faults the capture; fault teardown writes no row (phaseMeasured false, :242) —
-        // the predecessor's data is safe in its own row, nothing to salvage or duplicate.
+        // already written under its own name at rollover (tickCapture). This refusal faults the
+        // capture; fault teardown writes no row (capApplyPhase set phaseMeasured false at entry)
+        // — the predecessor's data is safe in its own row, nothing to salvage or duplicate.
         return;  // no stamp: tickCapture faults the capture
     }
     capSetMenu(p.menu);
