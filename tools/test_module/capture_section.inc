@@ -35,7 +35,17 @@ struct Capture {
     HWND menuHwnd = nullptr;      // r10: the game window capSetMenu posted to, reused by tickCapture's bounded re-post
     double cadenceOkSinceMs = 0;  // r12: first frame of the current >=1 s cadence-good streak in pendingOff (0 = no streak)
     bool menuOpenedByCapture = false;  // r10: teardown reopens the menu only if a capture phase hid it
-    // All four are single-threaded by construction: capSetMenu runs from capApplyPhase and the
+    bool phaseMeasured = false;   // dt holds a complete window for the current phase: set when measuring starts (confirm,
+                                    // immediate stamp); a Fix D pause restart clears dt mid-window without closing it; cleared
+                                    // when a new phase is armed; at an off-branch refusal set only where the previous phase
+                                    // was off, so dt holds its complete window.
+    bool prevPhaseComplete = false;  // dt still holds the previous phase's complete window: set after a rollover arm
+                                    // succeeds (the completed phase's row was written, its data stays in dt until a
+                                    // confirm/stamp clears it); at an off-branch refusal with an fg-on predecessor the
+                                    // recovery re-emits that window under phases[current-1]'s name, then clears the flag.
+                                    // Cleared in lockstep with every dt.clear() (immediate stamp, on/off confirm,
+                                    // Fix D restart) and at startCapture.
+    // These flags are single-threaded by construction: capSetMenu runs from capApplyPhase and the
     // teardown block of tickCapture, and tickCapture's verification runs in the same tick() pass
     // (test_module.cpp:900) — no second thread reads or writes them, so they need no atomics.
     // Back-to-back capSetMenu calls overwrite menuWanted/menuWantedSinceMs: a new request
@@ -223,8 +233,13 @@ constexpr double kFgConfirmTimeoutMs = 2000.0;
 // 3 s = the 1 s streak plus the old 2 s margin, applied to the off window only.
 constexpr double kOffConfirmTimeoutMs = 3000.0;
 
+void capWriteSummaryLine(const CapPhase& p);  // defined below; called by capApplyPhase's refusal recovery
+
 void capApplyPhase() {
     const CapPhase& p = g_cap.phases[g_cap.current];
+    // New phase armed: nothing measured yet. The flag stays set only where a refusal closes the
+    // previous phase's complete window (off-branch refusal below); an fg-on fresh arm has none.
+    g_cap.phaseMeasured = false;
     // Banner text for this phase: number, FG state, menu state. Countdown is refreshed per frame in
     // tickCapture; this sets the static part. menu=-1 (leave) is shown as-is from the current state.
     char b[128];
@@ -255,6 +270,19 @@ void capApplyPhase() {
         g_host->log(L"EDPE debug: capture fault, setFrameGenBackend(0) refused");
         g_cap.failed = true;
         g_cap.failReason = "setFrameGenBackend refused";
+        // dt holds a claimable window only when that phase's data is still in dt. An off
+        // predecessor whose phase already completed by rollover had its row written there
+        // and its dt cleared by this arm: a later-tick refusal would write only the tail
+        // under cur's name, so require dt non-empty. An fg-on predecessor re-emits its
+        // window under its own name when prevPhaseComplete says dt survived the rollover
+        // (full plus at most a few tail frames); a partial or absent window writes nothing.
+        if (g_cap.current > 0 && !g_cap.phases[g_cap.current - 1].fg && !g_cap.dt.empty()) {
+            g_cap.phaseMeasured = true;                  // dt holds the off predecessor's unclaimed non-empty window
+        } else if (g_cap.current > 0 && g_cap.phases[g_cap.current - 1].fg && g_cap.prevPhaseComplete) {
+            capWriteSummaryLine(g_cap.phases[g_cap.current - 1]);  // predecessor's row, its own name
+            g_cap.prevPhaseComplete = false;  // dt consumed by this write
+            g_cap.phaseMeasured = false;      // lockstep: no window left to claim at teardown
+        }
         return;  // no stamp: tickCapture faults the capture
     }
     capSetMenu(p.menu);
@@ -274,6 +302,8 @@ void capApplyPhase() {
     }
     g_cap.phaseStartMs = nowMs();
     g_cap.dt.clear();
+    g_cap.prevPhaseComplete = false;  // lockstep: dt cleared, no predecessor window left
+    g_cap.phaseMeasured = true;  // measuring starts here (immediate stamp): dt is this phase's window
     char d[96];
     std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f", g_cap.current, p.name.c_str(), p.seconds);
     capEvent("phase_start", d);
@@ -439,6 +469,8 @@ void startCapture(int provider) {
     g_cap.pausedLogged = false;
     g_cap.menuWanted = -1;  // r10: no pending menu request at capture start
     g_cap.menuDeadlineFrame = false;  // fresh verify window: first past-window tick re-posts, second faults
+    g_cap.phaseMeasured = false;  // no measuring window open before the first phase is armed
+    g_cap.prevPhaseComplete = false;  // no predecessor window before the first phase is armed
     g_cap.menuOpenedByCapture = false;  // r10: teardown reopens only if a phase hides the menu
     g_cap.bannerUntilMs = 0;  // a new capture inside the previous verdict's 5 s window must not show the stale FINISHED/FAILED banner
     g_cap.current = 0;
@@ -585,6 +617,8 @@ void tickCapture() {
             g_cap.pendingConfirm = false;
             g_cap.phaseStartMs = nowMs();
             g_cap.dt.clear();  // frames before confirm are neither measured nor carried over
+            g_cap.prevPhaseComplete = false;  // lockstep: dt cleared, no predecessor window left
+            g_cap.phaseMeasured = true;  // on-confirm: this phase's window opens now
             char d[160];
             std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f confirm_ms=%.0f pfps=%.1f rfps=%.1f", g_cap.current,
                           g_cap.phases[g_cap.current].name.c_str(), g_cap.phases[g_cap.current].seconds,
@@ -621,6 +655,8 @@ void tickCapture() {
             g_cap.pendingOff = false;
             g_cap.phaseStartMs = nowMs();
             g_cap.dt.clear();  // frames before off-confirm are neither measured nor carried over
+            g_cap.prevPhaseComplete = false;  // lockstep: dt cleared, no predecessor window left
+            g_cap.phaseMeasured = true;  // off-confirm: this phase's window opens now
             char d[160];
             std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f confirm_ms=%.0f pfps=%.1f rfps=%.1f",
                           g_cap.current, g_cap.phases[g_cap.current].name.c_str(), g_cap.phases[g_cap.current].seconds,
@@ -649,7 +685,8 @@ void tickCapture() {
             }
             if (nowPaused) {
                 g_cap.dt.clear();
-                g_cap.phaseStartMs = now;
+                g_cap.prevPhaseComplete = false;  // lockstep: dt cleared, no predecessor window left
+                g_cap.phaseStartMs = now;  // Fix D: the window restarts, it does not close; phaseMeasured stays set
             }
         }
     }
@@ -698,10 +735,10 @@ void tickCapture() {
         // Fix A step 6 / Fix B: fault teardown is capFinish()-equivalent — restores state, stops PresentMon,
         // closes csv/summary; a bare return would leave g_cap.active true with no files written.
         const char* reason = g_cap.failReason ? g_cap.failReason : "fg not confirmed";
-        // A phase that finished measuring before the fault (fault lands after its confirm, before its
-        // rollover) keeps its summary row; a pending phase never measured, so writing one would report
-        // an empty window as data.
-        if (!g_cap.pendingConfirm && !g_cap.pendingOff) capWriteSummaryLine(cur);
+        // Summary rows follow measurement state, not fault state: write only when dt holds a
+        // complete window for cur. A never-started phase (capApplyPhase refusal) has the flag
+        // false and writes nothing; a phase that measured before the fault keeps its row (400673b).
+        if (g_cap.phaseMeasured) capWriteSummaryLine(cur);
         capEvent("capture_fault", reason);
         g_cap.summary << "result: FAILED (" << reason << ")\n";
         capFinish();  // never reentrant from capApplyPhase; runs here from tickCapture's failed-check
@@ -714,7 +751,8 @@ void tickCapture() {
         if (g_cap.current >= g_cap.phases.size()) {
             capFinish();
         } else {
-            capApplyPhase();
-        }
+            capApplyPhase();                           // a refusal here returns before the set below: no double-write
+            g_cap.prevPhaseComplete = true;          // prev phase's complete window now sits in dt, recoverable
+        }                                            // at a later-tick refusal (capApplyPhase off-branch, :260 else-if)
     }
 }
