@@ -264,19 +264,17 @@ void tryLoad() {
 
     // Byte-size thresholds for the module table, pinned with the ABI (edpe_debug_api.h):
     // MODULE_SIZE_MIN_VERSION covers {version,size} so .version is safe to read;
-    // MODULE_TABLE_SIZE_MIN = offsetof(tick) = 24, a strict-prefix gate: size is total bytes
-    // (the module writes sizeof), so passing means the table declares tick's slot at offset
-    // 24. Reading tick needs size >= offsetof(tick) + sizeof(tick) = 32, which every
-    // conforming module reports (v2.2 sizeof = 32, v2.3 sizeof = 40); the post-init
-    // null-check at the re-check below catches a size-24 liar. wantsFrame (v2.3) sits at
-    // offset 32, covered only by v2.3 tables: zero-filled before init(), read only through
-    // the null-check at EdpeDebugWantsFrame — that is its compat gate.
+    // MODULE_TABLE_SIZE_MIN = end of tick slot: offsetof(tick) + sizeof(tick) = 32 on x64.
+    // A table that stops before tick has size == 24, which passes a gate at offsetof(tick)
+    // (24) while leaving tick outside the declaration; 32 is the exact minimum that covers
+    // tick. wantsFrame (v2.3, offset 32) stays optional above the gate: zero-filled before
+    // init(), read only through the null-check at EdpeDebugWantsFrame.
     // size stays 0 until the module writes it: a silent module fails the undersize gate.
     // Dev-only path — a module that loads already runs code via init/frame/tick.
     // offsetof/sizeof are compile-time: in-tree builds (EDPE_BUILD_TEST_MODULE) fail here on
     // ABI drift; a stale prebuilt edpe_debug.dll is caught only by the version/size gates.
     constexpr uint32_t MODULE_SIZE_MIN_VERSION = static_cast<uint32_t>(offsetof(EdpeDebugModule, frame));
-    constexpr uint32_t MODULE_TABLE_SIZE_MIN = static_cast<uint32_t>(offsetof(EdpeDebugModule, tick));
+    constexpr uint32_t MODULE_TABLE_SIZE_MIN = static_cast<uint32_t>(offsetof(EdpeDebugModule, tick)) + static_cast<uint32_t>(sizeof(EdpeDebugModule::tick));
 
     EdpeDebugHost host{};
     host.version = EDPE_DEBUG_API_VERSION;
@@ -320,8 +318,8 @@ void tryLoad() {
     // No cached flag: a host-side cached copy goes stale — the state lives module-side.
 
     // Contract (api.h): the host zero-fills this table before init(), so a module that
-    // predates wantsFrame leaves it NULL; the size gate requires size >= offsetof(tick) = 24,
-    // declaring tick's slot, and the null-check is the whole compat story for wantsFrame.
+    // predates wantsFrame leaves it NULL; the size gate requires size >= offsetof(tick) +
+    // sizeof(tick) = 32, covering tick, and the null-check is the whole compat story for wantsFrame.
     // shutdown: set by the module but never called by the host — the game exits via
     // TerminateProcess (test_module.cpp finishRun) or stays up; there is no host-side unload
     // point. The ABI keeps the slot for a future detach path.
