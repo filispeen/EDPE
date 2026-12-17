@@ -1,30 +1,463 @@
-# Additional Game Optimization Ideas (Outside PLAN.md)
+# Elite Dangerous: Odyssey optimization catalog for EDPE
 
-Date: 2026-11-15
+- Audit date: 2026-12-18
+- EDPE baseline: `v0.9.0` (`master`, base commit `2c5bf33`) `[VERIFIED: STATUS.md, git HEAD 2c5bf33]`
+- Target game: Elite Dangerous: Odyssey 2D Direct3D 11 renderer on Cobra Engine, 4.5.x branch (verified builds `337337`, `337574`, `337764`) `[VERIFIED: src/station_opt_hooks.h]`
+- Target platforms: Windows 10/11 (native D3D11 and the D3D11/D3D12 bridge for FSR 4, XeSS 3, and Frame Generation) and Linux/Proton (DXVK, `vkd3d-shader`, `vkd3d-proton`) `[VERIFIED: STATUS.md, docs/linux-proton-and-renderdoc-research.md]`
+- Related docs: [PLAN.md](../PLAN.md), [STATUS.md](../STATUS.md), [elite_dangerous_optimization_roadmap.md](elite_dangerous_optimization_roadmap.md), [v0.8.2-optimizations.md](v0.8.2-optimizations.md), [renderdoc-pipeline-analysis.md](renderdoc-pipeline-analysis.md), [runtime_rva_resolver_design.md](runtime_rva_resolver_design.md), [phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md), [phase-18-nvidia-dlss-rr-research.md](phase-18-nvidia-dlss-rr-research.md), [phase-19-mod-compatibility-research.md](phase-19-mod-compatibility-research.md)
 
-> Note: True Render Scale (Phase 10), D3D11/D3D12 interop (Phase 13), and Low Latency / Frame Pacing (Phase 17, sections 43 and 44) are already planned in [PLAN.md](../PLAN.md), so they are excluded here.
+## 1. Overview and evidence legend
 
-These ideas target the Elite Dangerous graphics pipeline through `dxgi.dll` and D3D11 hooks and are not currently on the roadmap.
+This catalog tracks client-side rendering, CPU/GPU pipeline, memory, culling, and frame-presentation optimizations for Elite Dangerous: Odyssey in EDPE (`dxgi.dll` proxy). It replaces the initial `2026-11-15` brainstorm, maps every existing ID from [elite_dangerous_optimization_roadmap.md](elite_dangerous_optimization_roadmap.md), and records the results of a codebase and Cobra Engine pipeline audit.
 
-## 1. Ideas outside the current plan
+### 1.1 Project boundaries and implementation layers
 
-### Shader hash replacement and simplification
+All proposals are restricted to client-side rendering and presentation. Nothing here touches gameplay logic, physics, network traffic, or anything that grants an unfair advantage or violates the game's ToS. Each item is assigned to an implementation layer:
 
-Identify expensive Cobra pixel or compute passes by shader hash from RenderDoc captures (such as `gameplay.rdc`) when those effects cannot be turned off cleanly in the game settings, including volumetric fog, shadows, SSAO, heavy bloom or blur, and reflections. Replace them with simpler or faster HLSL shaders.
+| Layer | EDPE mechanism | Patch resilience | Required safeguards |
+| :--- | :--- | :--- | :--- |
+| `D3D11/DXGI` | COM vtable hooks on `ID3D11Device`, `ID3D11DeviceContext`, and `IDXGI*` from `dxgi.dll` (no `d3d11.dll` proxy, keeping compatibility with EDHM/3Dmigoto) `[VERIFIED: src/d3d11_proxy.cpp, src/dxgi_proxy.cpp]` | Highest | Fail open on API or format mismatch; bypass deferred contexts; validate with D3D11 Debug Layer |
+| `DXBC` | Structural shader bytecode analysis and replacement via `src/dxbc_fanout.h`, disk cache in `src/shader_cache.cpp`, and hash remapping via `tools/remap_dxbc_hashes.py` `[VERIFIED: src/dxbc_fanout.h, tools/remap_dxbc_hashes.py]` | Medium (breaks if `.arc` shaders recompile) | Verify input/CB signatures; fall back to vanilla shader on mismatch; pass `python3 tests/check_linux_shaders.py` (`-O1`, `EDPE_NO_LDS=1`) |
+| `Cobra` | Native inline hooks in `EliteDangerous64.exe` (as in `src/cobra_camera_inject.h` and `src/station_opt_hooks.cpp`) `[VERIFIED: src/cobra_camera_inject.h, src/station_opt_hooks.cpp]` | Low without resolver; high for hotfixes once `edpe::rva_resolver` lands `[VERIFIED: docs/runtime_rva_resolver_design.md]` | Gate-first checks, prologue and witness verification (`uniqueness == 1`), `SehFaultGuard`, Ghidra check via [tools/findedpeoffsets.java](../tools/findedpeoffsets.java) |
 
-### D3D11 state caching and redundant call filtering
+### 1.2 Evidence legend (Zero Hallucination Gate)
 
-In `ID3D11DeviceContext` hooks, skip duplicate `VSSetShader`, `PSSetShader`, `PSSetConstantBuffers`, `OMSetRenderTargets`, and sampler calls when the state has not changed. Drop unnecessary `CopyResource`, `ResolveSubresource`, and repeated `ClearRenderTargetView` or `ClearDepthStencilView` calls within a frame.
+- `[VERIFIED: <artifact/path>]`: confirmed directly by EDPE source code, unit tests, a RenderDoc capture (`menu.rdc`, `gameplay.rdc`, `edo(issue11).rdc`, `EDO1.rdc`, `EDO2.rdc`, `shipMotions-frame48383.rdc`), or a profiling log in the repository.
+- `[INFERRED: <rationale>]`: derived from D3D11, DXGI, DXVK, or `vkd3d-proton` API behavior, or from verified Cobra Engine pipeline structure.
+- `[HYPOTHESIS: needs profiling]`: an unverified hypothesis that requires a live capture (PIX, RenderDoc, ETW/WPA, PresentMon, `DXVK_HUD`, or Ghidra) before design or implementation.
 
-### Resource and streaming optimization (`CreateTexture2D` / `UpdateSubresource` / `Map`)
+### 1.3 Status legend
 
-Intercept texture and buffer creation or updates to spot and remove CPU-GPU synchronization bottlenecks, such as `D3D11_MAP_READ` or suboptimal usage and staging copies in the game.
+- `IMPLEMENTED`: shipped and verified on `master`.
+- `IN_PROGRESS`: design doc or phase spec is approved and sits on the active roadmap (`Phase 17-19` or `Runtime .pdata RVA Resolver`).
+- `EXTENSIBLE`: a base implementation is already on `master`, with a verified path to expand it.
+- `CANDIDATE`: prioritized open item with a defined mechanism, fail-open contract, and verification protocol (`Tier 1` or `Tier 2`).
+- `RESEARCH_GATE`: promising item that needs profiling or reverse engineering before a `GO / NO-GO` decision (`Tier 3`).
+- `REJECTED`: ruled out due to poor ROI, regression risk, pipeline breakage, or out-of-scope behavior.
 
-### Geometry and draw call reduction (experimental)
+## 2. Master priority matrix
 
-If profiling with RenderDoc or GPU timers shows a CPU bottleneck around stations or planetary settlements, test culling or simplifying small rendering passes at the D3D11 context level.
+This table lists open items (`CANDIDATE` and `RESEARCH_GATE`). Already-implemented and active-phase items (`PRES-01`, `PRES-02`, `PLAT-03`, `VIS-01`, `VIS-04`, `station_opt`, Waves 1-4) are tracked in Section 3.
 
-## 2. Constraints
+| ID | Title | Domain | Bottleneck | Layer | Expected impact | Complexity | Risk | Win / Proton | Evidence | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `GPU-02` | Extended redundant D3D11 state-bind filtering (`ContextShadowState`) | CPU / D3D11 | ~9,400+ API calls/frame; driver and DXVK CPU validation | `D3D11` | Medium (CPU render thread; highest under DXVK) `[HYPOTHESIS]` | Low-Med | Low | Win + Proton | `[VERIFIED]` (base) / `[HYPOTHESIS]` (duplicate %) | `CANDIDATE` (Tier 1) |
+| `CPU-01` | EDPE hook hot-path reduction in CPU-bound settlements | CPU / D3D11 | EDPE `Map`/`Unmap` and draw hook overhead at 2,500-5,000 draws | `D3D11` | Low-Med (-0.10 to -0.25 ms CPU in heavy scenes) `[HYPOTHESIS]` | Low | Low | Win + Proton | `[VERIFIED]` (`v0.8.2` profile) / `[HYPOTHESIS]` (settlements) | `CANDIDATE` (Tier 1) |
+| `GPU-01` | Simplifying heavy settlement and concourse passes (Bloom, SSAO, Shadow Filter, Spot-Shadow Scale) | GPU Shading | 30-50% FPS drop in powered Odyssey settlements | `DXBC` + `D3D11` | High (`>= 30%` on target passes `>= 0.5 ms`) `[HYPOTHESIS]` | Medium | Medium | Win + Proton | `[INFERRED]` / `[HYPOTHESIS]` | `CANDIDATE` (Tier 1) |
+| `PLAT-04` | DXVK vendor-spoof diagnostics (FSR4 to FSR3), VRAM budget (`PLAT-01`), and interop fallback (`PLAT-02`) | Linux / Proton | Silent FSR 4 fallback on AMD, 8 GB VRAM spill, shared-handle gaps | `DXGI` + `D3D11/12` | High on Linux/Proton (removes `> 100 ms` spikes and FSR4 fallback) `[HYPOTHESIS]` | Medium | Low-Med | Proton-Only | `[VERIFIED]` (`gpu_vendor.h`) / `[HYPOTHESIS]` (driver matrix) | `CANDIDATE` (Tier 1) |
+| `VIS-02` | Pass 06 directional shadow atlas precision upgrade (`R16_TYPELESS` to `R24G8`/`R32`) | GPU Shadows / Quality | 16-bit shadow acne and cascade shimmer (`3072x1024 D16`) | `D3D11` | High (shadow quality and temporal upscaler stability) `[INFERRED]` | Medium | Medium | Win + Proton | `[VERIFIED]` (layout) / `[HYPOTHESIS]` (bias parity) | `CANDIDATE` (Tier 1) |
+| `GPU-03` | Temporal amortization of `Pass 28-29` (Env Probe / cubemap) and `Pass 25-26` (Radar) | Culling / GPU | Per-frame or periodic GPU cost of `1024x1024` env probe and `512x512` radar | `D3D11` | Medium (smoother 1% / 0.1% lows, `>= 0.5 ms` saved) `[HYPOTHESIS]` | Medium | Medium | Win + Proton | `[VERIFIED]` (passes) / `[HYPOTHESIS]` (ms, cadence, persistence) | `CANDIDATE` (Tier 2) |
+| `GPU-05` | Dynamic amortization of the far shadow cascade (`Pass 06` Cascade 2) | GPU Shadows / CPU | 386 draws/frame in `Pass 06` (`3072x1024`), frequent far-cascade updates | `D3D11` | Med-High (lower shadow CPU+GPU cost outside hangars) `[HYPOTHESIS]` | Med-High | Medium | Win + Proton | `[VERIFIED]` (`station_opt_draw_mask.h`) / `[HYPOTHESIS]` (split-cascade clear) | `CANDIDATE` (Tier 2) |
+| `MEM-01` | Audit and mitigation of `Create*` / `Map(READ)` / `UpdateSubresource*` hitches (`GPU-04` + streaming) | Memory / Stutters | 15-60 ms spikes on supercruise drops and planet/settlement approach | `D3D11` | Med-High (better 1% and 0.1% lows) `[HYPOTHESIS]` | Med-High | Medium | Win + Proton | `[VERIFIED]` (hooks exist) / `[HYPOTHESIS]` (stall breakdown) | `CANDIDATE` (Tier 2) |
+| `FG-01` | Lowering D3D11/D3D12 bridge overhead and sync waits (FG + D3D12 SR) | Presentation / Bridge | Resize `waitAllGpuIdle()`, `cpuWaitCount()`, ~175 ms FG-enable transient | `D3D11/12` | Medium (cleaner FG frame pacing, lower VRAM peaks) `[INFERRED]` | Medium | Medium | Win + Proton | `[VERIFIED]` (`PLAN.md` §17.4) / `[HYPOTHESIS]` (live measurements) | `CANDIDATE` (Tier 2) |
+| `GPU-06` | Targeted DXBC patching for transparent overdraw (`Pass 27`), fog/atmosphere, and post-effects | GPU Shading | Pixel overdraw (smoke, glass, particles) and atmosphere raymarching | `DXBC` | Med-High in GPU-bound scenes (rings, atmospheres, smoke) `[HYPOTHESIS]` | High | Med-High | Win + Proton | `[VERIFIED]` (`Pass 27`) / `[HYPOTHESIS]` (GPU ms) | `CANDIDATE` (Tier 2) |
+| `CULL-01` | Extending `edpe::station_opt` to Station Concourse, Odyssey settlement interiors, and planetary bases | Scene Culling | Exterior geometry and lights rendered behind interior walls | `Cobra` | Very high in Concourse and settlement interiors `[HYPOTHESIS]` | High | High | Win + Proton | `[VERIFIED]` (`station_opt`) / `[HYPOTHESIS]` (portals/zones) | `RESEARCH_GATE` (Tier 3) |
+| `CULL-02` | Instancing and LOD pipeline audit for asteroid rings and planetary scatter | Scene Culling / GPU | High draw/shadow cost for small scatter and ring LOD popping | `D3D11` / `Cobra` | Medium in RES rings and on planetary surfaces `[HYPOTHESIS]` | High | High | Win + Proton | `[HYPOTHESIS]` | `RESEARCH_GATE` (Tier 3) |
+| `ENG-01` | Live runtime render-scale switching without restart (bypassing `0.5f` clamp) and DRS on `rva_resolver` | Engine / Upscaling | `<SSAAMultiplier>` requires restart; no dynamic resolution scaling | `Cobra` + `D3D11` | Very high (UX and holding target FPS in settlements) `[INFERRED]` | High | High | Win + Proton | `[INFERRED]` (`dxgi_proxy.cpp`, `runtime_rva_resolver_design.md`) | `RESEARCH_GATE` (Tier 3) |
+| `MEM-02` | Full 8 GB VRAM budget audit (Upscaler + FG + `UiLayer`) and intermediate buffer pooling/aliasing | Memory / VRAM | PCIe/WDDM/DXVK thrashing on 8 GB GPUs under Ultra + SR + FG | `D3D11/12` | Med-High on 8 GB GPUs (prevents FPS collapse) `[INFERRED]` | Medium | Low-Med | Win + Proton | `[INFERRED]` (`v0.8.2-optimizations.md`) / `[HYPOTHESIS]` (full census) | `RESEARCH_GATE` (Tier 3) |
+| `VIS-03` | Orbit-line shader fix (AMD RDNA2/3 + analytic AA) | GPU Shading / Quality | Broken or clipped orbit lines on AMD RDNA2/3, 1 px aliasing | `DXBC` | Medium (visual correctness in supercruise) `[INFERRED]` | Medium | Low-Med | Win + Proton | `[HYPOTHESIS]` (needs `gameplay_supercruise.rdc`) | `RESEARCH_GATE` (Tier 3) |
+| `PRES-03` | Optional 10-bit SDR (`R10G10B10A2_UNORM`) swapchain on top of `PRES-01` | Presentation | 8-bit quantization on 10-bit SDR displays even with dithering | `DXGI` + `D3D11` | Low-Med (cleaner space and nebula gradients) `[INFERRED]` | Medium | Medium | Win-Only | `[INFERRED]` / `[HYPOTHESIS]` (`Tex#6879` + 2-bit alpha) | `RESEARCH_GATE` (Tier 3) |
 
-- Do not optimize game logic, physics, networking, or system generation in `EliteDangerous64.exe` through the D3D11 proxy, as that risks instability and anti-cheat issues.
-- Only implement an optimization after confirming the bottleneck in RenderDoc or a profiler, and keep fail-open fallback behavior.
+## 3. Implemented and active baseline
+
+### 3.1 Legacy ID mapping
+
+This table preserves backward compatibility with the `2026-11-15` version of `docs/game-optimization-opportunities.md` and every cross-reference in [PLAN.md](../PLAN.md), [STATUS.md](../STATUS.md), [elite_dangerous_optimization_roadmap.md](elite_dangerous_optimization_roadmap.md), and the Phase 17-19 research docs.
+
+| Legacy item / ID | Source | Current ID / section | Status | Repository verification |
+| :--- | :--- | :--- | :--- | :--- |
+| Shader hash replacement and simplification | `game-optimization-opportunities.md` (2026-11-15) | `GPU-01`, `GPU-06`, `VIS-03` | `CANDIDATE` / `RESEARCH_GATE` | Core infrastructure is in place: [src/dxbc_fanout.h](../src/dxbc_fanout.h), [tools/remap_dxbc_hashes.py](../tools/remap_dxbc_hashes.py), [src/flare_stab.h](../src/flare_stab.h) (`IMPLEMENTED`), [src/tonemap_dither.h](../src/tonemap_dither.h) (`IMPLEMENTED`) `[VERIFIED]` |
+| D3D11 state caching and redundant call filtering | `game-optimization-opportunities.md` (2026-11-15) | `GPU-02` (state filter) + Section 8 (`Clear*` rejected) | `EXTENSIBLE` / `CANDIDATE` | `ContextShadowState` for `VSSetShader` and `OMSetDepthStencilState` shipped in Wave 4A ([src/context_state_shadow.h](../src/context_state_shadow.h)); `Clear*` filtering was rejected (Section 8) `[VERIFIED]` |
+| Resource and streaming optimization (`CreateTexture2D` / `UpdateSubresource` / `Map`) | `game-optimization-opportunities.md` (2026-11-15) | `MEM-01` (includes `GPU-04`), `MEM-02` | `CANDIDATE` / `RESEARCH_GATE` | EDPE's own stalls were fixed in Waves 1-2 ([docs/v0.8.2-optimizations.md](v0.8.2-optimizations.md), [src/cb_map_bounce.h](../src/cb_map_bounce.h)); Cobra's resource audit stays open under `MEM-01` `[VERIFIED]` |
+| Geometry and draw call reduction (experimental) | `game-optimization-opportunities.md` (2026-11-15) | `station_opt` (Section 3.2) + `CULL-01`, `CULL-02`, `GPU-05` + Section 8 | `IMPLEMENTED` (hangars) / `RESEARCH_GATE` (other) | Implemented at the Cobra admission layer for hangars ([src/station_opt.cpp](../src/station_opt.cpp)); heuristic culling at `DrawIndexed` was rejected (Section 8) `[VERIFIED]` |
+| `PRES-01` | `elite_dangerous_optimization_roadmap.md` | Section 3.2 (Phase 17.1) | `IN_PROGRESS` | Specified in [docs/phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) and [PLAN.md](../PLAN.md) §4 (Phase 17.1) `[VERIFIED]` |
+| `PRES-02` | `elite_dangerous_optimization_roadmap.md` | Section 3.2 (Phase 17.3) | `IN_PROGRESS` | Specified in [docs/phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) (`ILatencyBackend`, NVAPI Reflex and Anti-Lag 2 DX11) `[VERIFIED]` |
+| `PRES-03` | `elite_dangerous_optimization_roadmap.md` | `PRES-03` (Tier 3) | `RESEARCH_GATE` | Requires `Tex#6879` and 2-bit destination alpha audit after `PRES-01` `[VERIFIED: docs/elite_dangerous_optimization_roadmap.md]` |
+| `VIS-01` | `elite_dangerous_optimization_roadmap.md` | Section 3.2 (`BloomDither`) | `IMPLEMENTED` / `EXTENSIBLE` | TPDF IGN dithering for FP16-to-8-bit bloom resolve is implemented in [src/tonemap_dither.h](../src/tonemap_dither.h) (`[Upscaler] BloomDither=1`). The full cross-platform post-tonemap path (`HighPrecisionTonemapTarget=0|1` on `R16G16B16A16_FLOAT` plus `OutputDither=1`, independent of Windows-only `PRES-03`) is tracked in [docs/elite_dangerous_optimization_roadmap.md](elite_dangerous_optimization_roadmap.md) `[VERIFIED: STATUS.md, src/tonemap_dither.h]` |
+| `VIS-02` | `elite_dangerous_optimization_roadmap.md` | `VIS-02` (Tier 1) | `CANDIDATE` | Retained as a Tier 1 candidate with a capture gate `[VERIFIED: docs/elite_dangerous_optimization_roadmap.md]` |
+| `VIS-03` | `elite_dangerous_optimization_roadmap.md` | `VIS-03` (Tier 3) | `RESEARCH_GATE` | Waiting on `gameplay_supercruise.rdc` `[VERIFIED: docs/elite_dangerous_optimization_roadmap.md]` |
+| `VIS-04` | `elite_dangerous_optimization_roadmap.md` | Section 3.2 (Phase 19.2-19.3) | `IN_PROGRESS` | Specified in [docs/phase-19-mod-compatibility-research.md](phase-19-mod-compatibility-research.md) and [PLAN.md](../PLAN.md) §4 `[VERIFIED]` |
+| `GPU-01` | `elite_dangerous_optimization_roadmap.md` | `GPU-01` (Tier 1) | `CANDIDATE` | Retained as a Tier 1 candidate with a `>= 0.5 ms` PIX gate `[VERIFIED: docs/elite_dangerous_optimization_roadmap.md]` |
+| `GPU-02` | `elite_dangerous_optimization_roadmap.md` | `GPU-02` (Tier 1) | `CANDIDATE` | Extends existing [src/context_state_shadow.h](../src/context_state_shadow.h) `[VERIFIED]` |
+| `GPU-03` | `elite_dangerous_optimization_roadmap.md` | `GPU-03` (Tier 2) | `CANDIDATE` | Retained as a Tier 2 candidate, gated on cubemap face cadence checks (including hypothesized periodic spikes `[HYPOTHESIS]`) `[VERIFIED: docs/elite_dangerous_optimization_roadmap.md]` |
+| `GPU-04` | `elite_dangerous_optimization_roadmap.md` | `MEM-01` (Tier 2) | `CANDIDATE` | Merged with the `Create*` stutter audit under `MEM-01` (`GPU-04` kept as an alias) `[VERIFIED]` |
+| `PLAT-01` | `elite_dangerous_optimization_roadmap.md` | `PLAT-04` (Tier 1) | `CANDIDATE` | Consolidated with DXVK vendor-spoof handling under `PLAT-04` (`PLAT-01` kept as a sub-item) `[VERIFIED]` |
+| `PLAT-02` | `elite_dangerous_optimization_roadmap.md` | `PLAT-04` (Tier 1) | `CANDIDATE` | Consolidated under `PLAT-04` (`PLAT-02` kept as a sub-item) `[VERIFIED]` |
+| `PLAT-03` | `elite_dangerous_optimization_roadmap.md` | Section 3.2 (Phase 17.1) | `IN_PROGRESS` | Specified in [docs/phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) and [PLAN.md](../PLAN.md) §4 `[VERIFIED]` |
+
+### 3.2 Implemented and active EDPE baseline
+
+| Subsystem | Status | Summary and verified effect | Repository files |
+| :--- | :--- | :--- | :--- |
+| Optimized Stations (`edpe::station_opt`) | `IMPLEMENTED` / `EXTENSIBLE` | Lock-free exterior geometry culling via 8 Cobra hooks (`AdmissionStore`, `rigVeto`, `ProducerB[0..1]`, `PadReader[0..3]` for builds `337337/337574/337764`), D16 sun shadow skip (`OptimizedStationSunShadows`) in sealed hangars and on-foot in sun-off Station Concourse, deferred sun lighting gate, and read-only `ConcourseDiagState` / `ConcoursePrefixCensus` diagnostics `[VERIFIED]` | [src/station_opt.cpp](../src/station_opt.cpp), [src/station_opt_hooks.h](../src/station_opt_hooks.h), [src/station_opt_draw_mask.h](../src/station_opt_draw_mask.h), [src/station_opt_core.h](../src/station_opt_core.h) |
+| EDPE Waves 1-4 (CPU/GPU/VRAM/Bridge) | `IMPLEMENTED` | Cut EDPE internal overhead to ~0.34 ms CPU and ~0.30 ms GPU (excluding upscaler evaluation) at 1440p; `ContextShadowState` (`VS`+`DS`), disk `ShaderCache`, precompiled FXC DXBC `MotionPass`, zero-copy/scissor `UiBlurPass`, `D3D11_USAGE_DYNAMIC` buffers, TAA/DittoSR packing, shared `ID3D12Device`, and direct `MotionPass` writes into shared UAVs `[VERIFIED]` | [docs/v0.8.2-optimizations.md](v0.8.2-optimizations.md), [src/context_state_shadow.h](../src/context_state_shadow.h), [src/shader_cache.cpp](../src/shader_cache.cpp), [tools/compile_motion_shaders.py](../tools/compile_motion_shaders.py), [src/ui_blur_pass.cpp](../src/ui_blur_pass.cpp), [src/d3d12_bridge.cpp](../src/d3d12_bridge.cpp) |
+| Wine/Proton hardening and sampler/CB pool | `IMPLEMENTED` | `CbMapBounce` (8-slot RAM bounce for WC BAR `Map(WRITE_DISCARD)`), lock-free `SamplerBiasManager` (1024 slots), `EDPE_NO_LDS=1`, `-O1` compilation under Wine, and `gpu_vendor.h` AMD spoof guard `[VERIFIED]` | [src/cb_map_bounce.h](../src/cb_map_bounce.h), [src/sampler_bias_manager.cpp](../src/sampler_bias_manager.cpp), [src/gpu_vendor.h](../src/gpu_vendor.h), [tests/check_linux_shaders.py](../tests/check_linux_shaders.py) |
+| Preserve Native UI, BloomDither, and FlareStab | `IMPLEMENTED` | 3-layer native `UiLayer`, linear `UiCompositePass`, station flare stabilization (`flare_stab.h`), and TPDF IGN dithering (`tonemap_dither.h`) `[VERIFIED]` | [src/ui_layer.cpp](../src/ui_layer.cpp), [src/ui_composite_pass.cpp](../src/ui_composite_pass.cpp), [src/flare_stab.h](../src/flare_stab.h), [src/tonemap_dither.h](../src/tonemap_dither.h) |
+| Phase 17 Low-Latency (`PRES-01`, `PRES-02`, `PLAT-03`) | `IN_PROGRESS` | `FrameLimiter` and Streamline `sl.reflex` (under DLSS-G) are active; `17.1-17.5` (`D3D11FlipModel`, `SetMaximumFrameLatency`, `LatencyManager`, NVAPI Reflex D3D11, Anti-Lag 2 DX11/DX12) are specified `[VERIFIED]` | [src/frame_limiter.cpp](../src/frame_limiter.cpp), [docs/phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) |
+| Phase 18 G-Buffer and DLSS-NR | `IN_PROGRESS` | `18.1` DXBC audit of `RTV0..3`, `18.2a` G-Buffer reactive/specular masking, `18.2b` Specular AA, `18.3` DLSS-NR; DLSS-RR rejected `[VERIFIED]` | [docs/phase-18-nvidia-dlss-rr-research.md](phase-18-nvidia-dlss-rr-research.md) |
+| Phase 19 Mod Compat (`VIS-04`) | `IN_PROGRESS` | `[Proxy] ChainDxgiDll` is implemented; `ChainD3D11Dll`, `EdhmCompatMode`, and the `VIS-04` structural matcher are specified `[VERIFIED]` | [src/dxgi_proxy.cpp](../src/dxgi_proxy.cpp), [docs/phase-19-mod-compatibility-research.md](phase-19-mod-compatibility-research.md) |
+| Runtime `.pdata` RVA Resolver | `IN_PROGRESS` | 4-tier resolution of all 9 Cobra hooks (`Tier 0..3`) so EDPE survives minor game hotfixes without manual offset updates `[VERIFIED]` | [docs/runtime_rva_resolver_design.md](runtime_rva_resolver_design.md) |
+
+## 4. Tier 1: high ROI, lower risk
+
+### `GPU-02`: Extended redundant D3D11 state-object bind filtering (`ContextShadowState`)
+
+- Domain: CPU and D3D11 API / state overhead | Layer: `D3D11` | Status: `CANDIDATE`
+- Evidence: `[VERIFIED: docs/renderdoc-pipeline-analysis.md, src/context_state_shadow.h]` (9,412 API calls/frame in `gameplay.rdc`; base `ContextShadowState` for `VS` and `DS` already runs) / `[HYPOTHESIS: needs profiling]` (duplicate rate for `PS`, `RS`, `BS`, and `PSSetSamplers`)
+- Bottleneck: In CPU-bound scenes (Odyssey settlements, stations) and especially on Linux/Proton where DXVK translates D3D11 state changes into Vulkan pipeline and descriptor state, repeated identical calls to `PSSetShader`, `RSSetState`, `OMSetBlendState`, and `PSSetSamplers` burn CPU time in driver validation `[INFERRED: D3D11/DXVK state-validation model]`.
+- Mechanism:
+  1. Profiling gate: add `DEV=1` counters in `src/context_census.cpp` to record `skipped / total` per slot across 300 frames in Scene B (settlement).
+  2. Selective filtering: for any slot with `>= 15%` duplicates, extend [src/context_state_shadow.h](../src/context_state_shadow.h):
+     - `OMSetBlendState`: key on `(pBlendState, BlendFactor[4]` normalized with `nullptr -> {1,1,1,1}`, `SampleMask)`.
+     - `PSSetShader` and `VSSetShader`: bypass and invalidate whenever `NumClassInstances > 0`.
+     - `PSSetSamplers`: run after `SamplerBiasManager` (comparing already-remapped pointers across slots `0..15`) so `MipLODBias` updates are never skipped.
+     - `RSSetState`: run after any RS substitution from `VIS-02`, with mandatory invalidation on Pass 06 entry and exit.
+     - ABA safety without `ComPtr` cycles: use non-owning pointers plus per-type `std::atomic<uint64_t>` epochs (`fetch_add(release)` in the existing `CreateVertexShader`, `CreatePixelShader`, and `CreateSamplerState` hooks and new `CreateRasterizerState` and `CreateBlendState` hooks in [src/d3d11_proxy.cpp](../src/d3d11_proxy.cpp)), with full invalidation on `ClearState`, `ExecuteCommandList(!Restore)`, `SwapDeviceContextState`, `Present`/`Present1`, and after every internal EDPE pass.
+- EDPE pipeline compatibility: Compatible with DLSS, FSR, XeSS, DittoSR, TAAv2, `MotionPass`, Frame Generation (D3D11/D3D12 bridge), and `Preserve Native UI`, provided state invalidates after internal EDPE passes.
+- Platform compatibility: Windows (D3D11) and Linux/Proton (DXVK, where relative gains should be highest). Deferred contexts (`D3D11_DEVICE_CONTEXT_DEFERRED`) are bypassed completely.
+- Fail-open strategy: Disabled by default (`[GameOptimizations] StateFilter=0`). Automatically disables if third-party overlays or chained proxies (ReShade, RTSS) are detected, since they can mutate context state outside EDPE hooks.
+- Verification protocol:
+  - Scene: Scene B (powered Odyssey settlement, on-foot) and Scene A (hangar/concourse).
+  - Tools: `EDPE PROFILE_SUB` ([src/context_census.cpp](../src/context_census.cpp)), `ProfileZone` ([src/profiler.h](../src/profiler.h)), RenderDoc (FG Off, bit-identical frame check), `DXVK_HUD=fps,frametimes,drawcalls`, ETW/WPA.
+  - Metrics: percent of filtered state calls, CPU render-thread time (ms), 1% low.
+  - `GO / NO-GO`: `GO` if duplicate rate is `>= 15%` on at least one hot slot, CPU savings are `>= 0.15 ms` (Windows or DXVK), D3D11 Debug Layer reports 0 errors, and RenderDoc shows 0 visual diffs. Otherwise `NO-GO`.
+
+### `CPU-01`: EDPE hook hot-path optimization in CPU-bound settlements
+
+- Domain: CPU and D3D11 API / state overhead | Layer: `D3D11` | Status: `CANDIDATE`
+- Evidence: `[VERIFIED: docs/v0.8.2-optimizations.md]` (post-Waves 1-3 medians at 1440p DLSS Performance: `map` `0.147 ms`, `upscaleHook` `0.145 ms`, `om` `0.034 ms`, `draw` `0.014 ms`) / `[HYPOTHESIS: needs profiling]` (overhead scaling at 3,000-5,000+ draws/frame in settlements and under Wine/DXVK)
+- Bottleneck: `src/context_census.cpp` (~19,280 lines) intercepts `Map`/`Unmap`, `OMSetRenderTargets*`, `PSSetSamplers`, `VSSetShader`, `OMSetDepthStencilState`, `ClearDepthStencilView`, and `Draw*` `[VERIFIED: src/context_census.cpp]`. In heavy Odyssey settlements, `Map`/`Unmap` and `Draw*` counts climb steeply. Even 50-100 ns of extra branching or hash lookups per call adds 0.2-0.5 ms on the main render thread `[INFERRED: linear hook overhead scaling]`.
+- Mechanism:
+  - Profile per-hook micro-latencies using `EDPE PROFILE_SUB` (`SubZone::MapMiss`, `Unmap208`, `Unmap5376`, `OmRtvScan`, `DeferredCb0Vp`, `WeaponCapture` in [src/context_census.cpp](../src/context_census.cpp)), `ProfileZone` (`MapUnmap`, `OMSetRenderTargets`, `DrawProbe` in [src/profiler.h](../src/profiler.h)), ETW/WPA CPU sampling, and the `hookbench` microbenchmark (developed on branch `feat/hookbench`).
+  - Add an early O(1) exit in `observedMap`/`observedUnmap` for buffers whose byte width does not match tracked constant buffers (`5360`, `5376`, `208` bytes, and tracked dynamic CBs) via a lock-free cache check before touching context state.
+  - Consolidate `observedDraw*` fast-path checks into a single bitmask of active frame phases (`uint32_t activeDrawPhases`, relaxed load) instead of separate checks for `s_hud_mask_active_pass`, `motion_pair_active`, `station_opt`, `LoadingMeshReplacer`, and `DeferredCb0ViewportJitterScope`. Outside the 3D window (`s_scene_window_closed_frame == cur`) and HUD window, the hook executes one `test + jz` and jumps straight to `origDraw`.
+  - Skip `WeaponMotionTracker` checks until the main `DSV #2` has been captured in the current frame.
+- EDPE pipeline compatibility: Zero behavioral change to Upscalers, `MotionPass`, FG, or `Preserve Native UI`. This is a pure fast-path reorganization.
+- Platform compatibility: Windows (D3D11) and Linux/Proton (DXVK).
+- Fail-open strategy: Reset all fast-path phase bits on `Present`/`Present1`, `ClearState`, and `ResizeBuffers`. Keep full coverage under `context_state_shadow`, `vtable_hook`, and `proxy_smoke` tests.
+- Verification protocol:
+  - Scene: Scene B (powered Odyssey settlement at CPU-bound 720p/Performance) plus synthetic `hookbench` (from branch `feat/hookbench`).
+  - Tools: `EDPE PROFILE_SUB`, ETW/WPA (CPU sampling), `ctest`.
+  - Metrics: combined median and p95 EDPE hook CPU time (`map + om + draw + wmCap + defVp`, ms/frame).
+  - `GO / NO-GO`: `GO` if EDPE hook CPU time drops by `>= 20%` (or `>= 0.10 ms` p95 in a settlement) with zero regressions in `ctest`, HUD, or `MotionPass`. Otherwise `NO-GO`.
+
+### `GPU-01`: Simplifying heavy settlement and concourse passes (Bloom, SSAO, Shadow Filter, Spot-Shadow Atlas Scale)
+
+- Domain: GPU shading, lighting, and post-processing | Layer: `DXBC` + `D3D11` | Status: `CANDIDATE`
+- Evidence: `[VERIFIED: docs/renderdoc-pipeline-analysis.md]` (10-pass Kawase Bloom pyramid `Pass 36-45` from `1280x720` down to `80x45` and back to `1280x720`; SSAO `Pass 14-16` at `160x90` to `640x360`; Shadow Filter `Pass 07-08` at `1536x512 R16G16B16A16_UNORM`; Clustered Deferred Lighting `Pass 23-24`) / `[HYPOTHESIS: needs profiling]` (exact GPU ms split in a powered settlement)
+- Bottleneck: Powered Odyssey surface settlements and station concourses activate 10-20+ local shadow-casting spotlights. Combined with 10-pass Bloom, SSAO, and shadow filtering, this drives a 30-50% GPU FPS drop `[INFERRED: docs/elite_dangerous_optimization_roadmap.md §4.2]`.
+- Mechanism (strictly without heuristic per-`DrawIndexed` culling):
+  1. Capture exact per-pass GPU timings in Scene B via Microsoft PIX (Windows) or `GpuProfileZone` / AMD RGP / Nsight (Linux).
+  2. For each pass costing `>= 0.5 ms` at baseline (1440p Ultra, RTX 3060 class), add independent opt-in flags under `[GameOptimizations]` (all default `0`):
+     - `FastBloom=1`: collapse the 10-pass Kawase Bloom (`Pass 36-45`) into a 6-pass dual-filter pyramid, or skip the finest `1280x720` mip while preserving the `Tex#44224` output contract expected by Pass 52 Tonemap.
+     - `FastSsao=1` and `FastShadowFilter=1`: lower-sample compute shaders for `Pass 15-16` and `Pass 07-08` (compatible with `vkd3d-shader`, `EDPE_NO_LDS=1`, `-O1`).
+     - `SpotShadowAtlasScale=0.5`: uniformly scale the spot-shadow atlas resolution at `CreateTexture2D` (only after verifying post-`CreateSwapChain` creation, zero descriptor collisions, and no `CopyResource` mismatches), paired with proportional `RSSetViewports` and `RSSetScissorRects` scaling.
+- EDPE pipeline compatibility:
+  - Upscalers and `MotionPass`: unaffected. `DSV #2`, `cb1`, and the G-Buffer stay untouched, and `FastBloom` runs after Pass 35.
+  - `Preserve Native UI`: `FastBloom` must keep the exact `Tex#44224` format and dimensions for Pass 52 Tonemap and `UiLayer` re-issue.
+  - Frame Generation: unaffected (runs before `D3D11D3D12Bridge`).
+- Platform compatibility: Windows and Linux/Proton (must pass `python3 tests/check_linux_shaders.py --vkd3d`).
+- Fail-open strategy: Every shader replacement validates both hash and binding signature, falling back quietly to the vanilla shader with a one-time `edpe.log` warning. For immutable `SpotShadowAtlasScale`, any `CopyResource` mismatch logs an error and disables the flag in `edpe.ini` for the next launch.
+- Verification protocol:
+  - Scene: Scene B (powered Odyssey settlement with active spotlights, 1440p Ultra).
+  - Tools: Microsoft PIX (Windows), `GpuProfileZone` / AMD RGP (Linux), RenderDoc (visual diff), `tests/check_linux_shaders.py`.
+  - Metrics: target pass GPU ms, total GPU frametime, 1% low.
+  - `GO / NO-GO`: `GO` if the baseline pass costs `>= 0.5 ms` and the optimization cuts its time by `>= 30%` (or saves `>= 0.3 ms` net) with no light leaking, tonemap corruption, or broken star/HUD bloom. Otherwise `NO-GO`.
+
+### `PLAT-04`: Linux/Proton bundle: DXVK vendor-spoof diagnostics (FSR4), VRAM budget (`PLAT-01`), and interop fallback (`PLAT-02`)
+
+- Domain: Linux / Proton (DXVK and `vkd3d-proton`) | Layer: `DXGI` + `D3D11/12` | Status: `CANDIDATE`
+- Evidence: `[VERIFIED: src/gpu_vendor.h, docs/linux-proton-and-renderdoc-research.md]` (DXVK forces NVIDIA vendor ID `0x10DE` / `0x1586` for `EliteDangerous64.exe`; known gaps in `VK_KHR_external_memory_win32`) / `[HYPOTHESIS: needs profiling]` (Cobra's reaction to `QueryVideoMemoryInfo` and 8 GB VRAM over-commit behavior)
+- Bottleneck: Three linked issues degrade Linux/Proton sessions:
+  1. Silent FSR 4 to FSR 3 fallback on AMD GPUs: DXVK's built-in app profile for `EliteDangerous64.exe` sets `dxgi.customVendorId=10de`, which can stop AMD FSR 4.1.1+ from recognizing RDNA3/4 hardware and silently drop it to FSR 3 `[INFERRED: src/gpu_vendor.h + Proton field reports]`.
+  2. VRAM over-commit (`PLAT-01`): on 8 GB GPUs under Proton, Cobra plus DXVK plus EDPE (FSR 4, XeSS, or FG) can spill over PCIe into system RAM and trigger repeated `> 100 ms` hitches `[HYPOTHESIS: needs profiling]`.
+  3. Inconsistent shared-handle interop (`PLAT-02`): support for `VK_KHR_external_memory_win32` and `VK_KHR_external_semaphore_win32` varies across Mesa RADV, NVK, and NVIDIA Linux drivers `[VERIFIED: docs/linux-proton-and-renderdoc-research.md §4]`.
+- Mechanism:
+  - DXVK vendor-spoof diagnostic: under `isRunningUnderWine()`, when `classifyGpuVendor()` ([src/gpu_vendor.h](../src/gpu_vendor.h)) detects an AMD GPU spoofed as `VendorId == 0x10DE` with FSR 4 selected, show a clear hint in the `F5` overlay and `edpe.log` pointing to `DXVK_CONFIG="dxgi.customVendorId=-1;dxgi.hideAmdGpu=False"`.
+  - VRAM budget without wrapping `IDXGIAdapter*` (`PLAT-01`): attach direct COM vtable hooks (with TLS re-entrancy guards for EDPE's own queries) to real `IDXGIAdapter*` objects (`GetDesc*`, `QueryVideoMemoryInfo`), log how often and how Cobra queries VRAM, warn on `<= 8 GB` GPUs lacking a local `dxvk.conf`, and (if Cobra responds to budget changes) expose opt-in `[Linux] VramHeadroomMB=512`.
+  - D3D12-to-D3D11 shared-handle fallback (`PLAT-02`): in [src/d3d12_bridge.cpp](../src/d3d12_bridge.cpp), fall back to creating the shared texture on the D3D12 side and importing it via `ID3D11Device1::OpenSharedResource1` when D3D11-to-D3D12 NT-handle import fails on a given Vulkan driver.
+- EDPE pipeline compatibility: Improves FSR 4, XeSS 3, and FG reliability under Proton without touching `MotionPass` or `UiLayer`. Avoiding `IDXGIAdapter*` wrappers preserves EDHM/3Dmigoto compatibility.
+- Platform compatibility: Strictly `[Linux/Proton-Only]` (complete no-op when `!isRunningUnderWine()`).
+- Fail-open strategy: If both shared-handle directions or shared-fence (`OpenSharedFence`) fail, `D3D11D3D12Bridge` disables D3D12 features cleanly and falls back to native D3D11 (`FSR 3.1.2`, `DittoSR`, `TAAv2`). `VramHeadroomMB` defaults to off.
+- Verification protocol:
+  - Scene: Scene E (30-minute run: orbital glide, powered settlement, station on an 8 GB GPU under Proton Experimental / GE-Proton).
+  - Tools: `DXVK_HUD=fps,frametimes,drawcalls,memory`, `EDPE PROFILE_SUB`, `d3d12PrepareMs`/`d3d12CopyMs`, `d3d11_d3d12_bridge_test`.
+  - Metrics: count of VRAM-spill frametime spikes `> 100 ms`, FSR 4.1.2 activation status on AMD RDNA3/4, count of `VK_ERROR_DEVICE_LOST`.
+  - `GO / NO-GO`: `GO` if a 30-minute run records 0 `VK_ERROR_DEVICE_LOST`, 0 VRAM-spill spikes `> 100 ms` (with the VRAM gate active), and accurate vendor-spoof diagnostics. Otherwise `NO-GO`.
+
+### `VIS-02`: Pass 06 directional shadow atlas precision upgrade (`R16_TYPELESS` to `R24G8`/`R32`) and `DepthBias` scaling
+
+- Domain: GPU shadows and temporal stability | Layer: `D3D11` | Status: `CANDIDATE`
+- Evidence: `[VERIFIED: docs/renderdoc-pipeline-analysis.md]` (Pass 06 renders 3 cascades of `1024x1024` into `3072x1024 D16_UNORM`, 386 draws) / `[HYPOTHESIS: needs profiling]` (post-`CreateSwapChain` creation timing, descriptor uniqueness, exact `DepthBias` values in `D3D11_RASTERIZER_DESC`)
+- Bottleneck: 16-bit depth precision (65,536 steps) over station and planetary distances causes shadow acne and shadow-edge shimmer, which triggers false disocclusions and history flicker in DLSS, FSR, XeSS, and TAAv2 `[INFERRED: docs/elite_dangerous_optimization_roadmap.md §4.1]`.
+- Mechanism:
+  - In `CreateTexture2D` ([src/d3d11_proxy.cpp](../src/d3d11_proxy.cpp)), intercept the verified `3072x1024` (or `6144x2048`) `R16_TYPELESS` atlas with `BIND_DEPTH_STENCIL | BIND_SHADER_RESOURCE` and promote it to `DXGI_FORMAT_R24G8_TYPELESS` (DSV as `D24_UNORM_S8_UINT`, SRV as `R24_UNORM_X8_TYPELESS`), scaling integer `DepthBias` by `256x` via a companion `ID3D11RasterizerState` (`R32_TYPELESS` is allowed only if `DepthBias == 0`).
+  - Guard the promoted-texture registry with `std::mutex` and `SetPrivateDataInterface` for ABA-safe removal on destroy.
+  - Coordinate with `GPU-02`: invalidate the RS slot in `ContextShadowState` on Pass 06 entry and exit, holding the original RS in a `ComPtr` until unbind or `Present`.
+- EDPE pipeline compatibility: Compatible with all upscalers (reduces shadow shimmer in temporal history), `MotionPass`, `UiLayer`, FG, and `OptimizedStationSunShadows` (verify `ClearDepthStencilView` handling in [src/station_opt_draw_mask.h](../src/station_opt_draw_mask.h) and [src/station_opt_core.h](../src/station_opt_core.h) for `D24_UNORM_S8_UINT`).
+- Platform compatibility: Windows and Linux/Proton (DXVK supports `VK_FORMAT_D24_UNORM_S8_UINT` and `VK_FORMAT_D32_SFLOAT`).
+- Fail-open strategy: Opt-in (`[Quality] ShadowAtlasPrecision=0`). If a future game patch introduces a `CopyResource` from the atlas into a 16-bit target, log an error and auto-disable the option in `edpe.ini`.
+- Verification protocol:
+  - Scene: Scene A (station hangar at low sun angle) and Scene D (planetary surface).
+  - Tools: RenderDoc (inspect `CreateTexture2D`, `CreateDepthStencilView`, `CreateShaderResourceView`, and `D3D11_RASTERIZER_DESC`), D3D11 Debug Layer, PIX.
+  - Metrics: 0 D3D11 Debug Layer errors, Pass 06 GPU time delta (`<= +0.15 ms`), VRAM delta (`+6.3 MB` at `3072x1024`), visual removal of shadow acne.
+  - `GO / NO-GO`: `GO` if post-`CreateSwapChain` creation, 0 descriptor collisions, 0 16-bit `CopyResource` calls, exact `DepthBias` parity, and GPU overhead `<= +0.15 ms` are confirmed. Otherwise `NO-GO`.
+
+## 5. Tier 2: high impact, medium-to-high complexity
+
+### `GPU-03`: Temporal amortization of `Pass 28-29` (Environment Probe / Cubemap) and `Pass 25-26` (Cockpit Radar)
+
+- Domain: Scene culling and periodic render passes | Layer: `D3D11` | Status: `CANDIDATE`
+- Evidence: `[VERIFIED: docs/renderdoc-pipeline-analysis.md]` (`Pass 28-29`: `1024x1024 R11G11B10_FLOAT` + `D16_UNORM` + compute cubemap convolution; `Pass 25-26`: two `512x512` radar/hologram passes) / `[HYPOTHESIS: needs profiling]` (exact GPU ms, target persistence across frames, 6-face vs 1-face/frame cadence, and possible ~1 Hz cubemap spikes)
+- Bottleneck: Auxiliary reflection and 3D radar passes spend GPU time every frame or produce periodic ~1 Hz frametime spikes during flight, docking, and combat `[INFERRED: docs/elite_dangerous_optimization_roadmap.md §4.2]`.
+- Mechanism (strictly gated on RenderDoc target-persistence checks):
+  - Atomically skip `Clear*`, draw/dispatch, and `CopySubresourceRegion`/`GenerateMips` on amortized frames for `Pass 28-29` (`[GameOptimizations] EnvProbeInterval`) and `Pass 25-26` (`[GameOptimizations] HalfRateRadar=1`).
+  - Cubemap face-starvation guard: if Cobra updates 1 face per frame (`frameIndex % 6`), dividing by `2`, `3`, `4`, `6`, or `12` will permanently freeze some faces. Use a coprime stride (`5` or `7`) or a state machine that runs a 6-frame burst followed by `6 * k` sleep frames.
+  - Force an immediate refresh (6-frame burst for the cubemap) whenever camera translation exceeds `5 m`, rotation exceeds `30 deg`, or a camera cut occurs, using `s_camera_now` and `s_camera_previous` ([src/context_census.cpp](../src/context_census.cpp)).
+- EDPE pipeline compatibility: Leaves main `DSV #2`, `MotionPass`, and `UiLayer` untouched, provided RenderDoc confirms `Pass 28-29` and `Pass 25-26` targets are not aliased as scratch buffers for `Pass 30` or `Pass 35`. Compatible with all upscalers and FG.
+- Platform compatibility: Windows and Linux/Proton.
+- Fail-open strategy: Disabled by default. Automatically disables if `s_camera_now` is not captured or if target dimensions/formats differ from the verified signature.
+- Verification protocol:
+  - Scene: Scene A (hangar/concourse), Scene B (settlement), and active ship rotation/combat.
+  - Tools: PIX (Windows), `GpuProfileZone` (Linux), RenderDoc (resource lifetime and aliasing check over 2-6 consecutive frames), PresentMon (1% / 0.1% lows).
+  - Metrics: GPU ms for `Pass 28-29` and `Pass 25-26`, amplitude of 1 Hz spikes, visual integrity of all 6 reflection faces and cockpit radar.
+  - `GO / NO-GO`: `GO` if the target pass costs `>= 0.5 ms` (or causes a `>= 2.0 ms` 1 Hz spike), RenderDoc confirms zero target aliasing, and no artifacts appear on canopy glass (`Pass 30`) or the radar. Otherwise `NO-GO`.
+
+### `GPU-05`: Dynamic amortization of the far shadow cascade (`Pass 06` Cascade 2)
+
+- Domain: Scene culling and shadow passes | Layer: `D3D11` | Status: `CANDIDATE`
+- Evidence: `[VERIFIED: docs/renderdoc-pipeline-analysis.md, src/station_opt_draw_mask.h, src/station_opt_core.h]` (`Pass 06` renders three `1024x1024` cascades into `3072x1024 D16_UNORM` across 386 draws; EDPE already detects and intercepts the D16 sun shadow pass in [src/station_opt_draw_mask.h](../src/station_opt_draw_mask.h) and [src/station_opt_core.h](../src/station_opt_core.h)) / `[HYPOTHESIS: needs profiling]` (whether Cobra clears the whole atlas in one `ClearDepthStencilView` or per cascade, and what fraction of the 386 draws belongs to Cascade 2)
+- Bottleneck: Outside sealed hangars and sun-off Station Concourse (where `OptimizedStationSunShadows` already skips sun shadows `[VERIFIED: src/station_opt.cpp]`), Cobra re-renders all 3 directional cascades every frame. The farthest cascade (Cascade 2, spanning hundreds of meters) changes slowly but still generates many draw calls and vertex work `[INFERRED: standard open-world CSM behavior]`.
+- Mechanism (capture-gated):
+  - If RenderDoc confirms Cascade 2 uses a dedicated viewport at `TopLeftX == 2048, Width == 1024` (for `3072x1024`) and previous-frame data remains valid:
+    - On skipped frames (`frame % N != 0`, `N = 2..3`), preserve the Cascade 2 rectangle (if Cobra clears the entire atlas in one call, save and restore the `1024x1024` sub-rect via `CopySubresourceRegion` into a 2 MB cache texture, which is cheaper than ~100-150 draw calls) and skip draws whose active viewport/scissor falls strictly inside Cascade 2.
+    - Force an immediate update on any frame where camera movement/rotation or light-matrix delta crosses a threshold (for example, frustum shift `> 1` Cascade 2 texel).
+- EDPE pipeline compatibility: Compatible with Upscalers, `MotionPass`, `UiLayer`, and FG (`Pass 06` does not depend on camera jitter `[VERIFIED: docs/renderdoc-pipeline-analysis.md §2]`). When `OptimizedStationSunShadows` is active in a sealed hangar, the full pass is still skipped as before.
+- Platform compatibility: Windows and Linux/Proton (pure D3D11).
+- Fail-open strategy: Opt-in (`[GameOptimizations] FarShadowCascadeInterval=1` by default, meaning disabled). Falls back immediately to rendering all 3 cascades if viewport/DSV geometry does not match or camera data is missing.
+- Verification protocol:
+  - Scene: Scene B (planetary surface settlement) and Scene D (low-altitude planetary flight).
+  - Tools: RenderDoc (inspect `ClearDepthStencilView` and the distribution of 386 draws across `0/1024/2048` viewports), PIX (GPU ms), `EDPE PROFILE_SUB` (CPU draw time).
+  - Metrics: skipped draws/frame, `Pass 06` GPU ms, CPU render-thread ms, visual check for jerky distant shadows.
+  - `GO / NO-GO`: `GO` if Cascade 2 accounts for `>= 25%` of draws or `>= 0.4 ms` of `Pass 06` GPU time, and net savings (after any `CopySubresourceRegion`) are `>= 0.3 ms` GPU or `>= 0.15 ms` CPU with no distracting shadow lag. Otherwise `NO-GO`.
+
+### `MEM-01`: Audit and mitigation of resource/shader creation hitches and synchronous CPU-GPU stalls (includes `GPU-04`)
+
+- Domain: Memory, streaming, shader creation, and frame-time stutters | Layer: `D3D11` | Status: `CANDIDATE`
+- Evidence: `[VERIFIED: src/d3d11_proxy.cpp]` (`CreateBuffer`, `CreateTexture2D`, `CreateVertexShader`, `CreatePixelShader`, and `CreateSamplerState` are already hooked) / `[HYPOTHESIS: needs profiling]` (exact breakdown of 15-60 ms spikes during supercruise drops, planet approach, and settlement approach)
+- Bottleneck: Instance transitions, orbital glides, and settlement approaches produce 15-60 ms frametime spikes (0.1% low drops). Likely D3D11-level causes are synchronous `CreateVertexShader`/`CreatePixelShader` driver or DXVK compiles on the render thread, `CreateTexture2D` and staging `CopyResource` stalls, blocking `Map(D3D11_MAP_READ)` calls without `DO_NOT_WAIT`, and heavy `UpdateSubresource*` traffic on `D3D11_USAGE_DEFAULT` buffers `[INFERRED: D3D11 architecture + docs/elite_dangerous_optimization_roadmap.md §4.2 GPU-04]`.
+- Mechanism (two-phase, strictly driven by profiling data):
+  - Phase 1 (Stutter Telemetry, `DEV=1`): add lightweight `QueryPerformanceCounter` timing to `CreateVertexShader`, `CreatePixelShader`, `CreateTexture2D`, `CreateBuffer`, `Map(READ)`, `UpdateSubresource`/`UpdateSubresource1`, and `STAGING` `Copy*` hooks. Log only calls taking `>= 1.0 ms`, grouped by `(ByteWidth/WidthxHeight, Format, BindFlags, MiscFlags)` and whether creation happened after `CreateSwapChain`.
+  - Phase 2 (Targeted mitigation based on Phase 1 data):
+    - For `GPU-04`: if hot `USAGE_DEFAULT` buffers satisfy every zero-collision rule (`pDstBox == nullptr` only, `IMMEDIATE` context only, zero `Copy*` writes, legal `BindFlags`/`MiscFlags`), add opt-in promotion to `D3D11_USAGE_DYNAMIC` with `Map(WRITE_DISCARD)` (routed through `CbMapBounce` under Wine/DXVK).
+    - If EDPE's own lazy allocations or shader compiles dominate transitions (such as the `WeaponMotionTracker` SO pool or state-change recompiles), move warmup into the cache or async prep.
+- EDPE pipeline compatibility: Compatible with all EDPE subsystems. Never alters `Map(READ)` semantics or returns fake data.
+- Platform compatibility: Windows (D3D11) and Linux/Proton (DXVK, where surfacing `UpdateSubresource` and shader-compile stalls is particularly useful).
+- Fail-open strategy: Phase 1 is read-only telemetry (`DEV=1`). Phase 2 is opt-in (`Default=0`); if an unexpected `pDstBox != nullptr`, deferred context, or `Copy*` hits a promoted buffer, fall back to a CPU shadow re-upload or log and auto-disable in `edpe.ini`.
+- Verification protocol:
+  - Scene: Scene E (supercruise to orbital glide to settlement landing, 3 runs).
+  - Tools: PresentMon / CapFrameX (0.1% low, count of spikes `> 25 ms`), ETW/WPA (Thread/Wait analysis), `DEV=1` Stutter Telemetry, D3D11 Debug Layer.
+  - Metrics: breakdown of `>= 1 ms` spikes by API call, 1% and 0.1% low FPS.
+  - `GO / NO-GO`: `GO` for Phase 2 only if profiling confirms `>= 50` full-buffer `UpdateSubresource*` calls/frame or recurring `>= 1.0 ms` stalls, and mitigation improves 0.1% low by `>= 10%` with 0 D3D11 Debug Layer errors. Otherwise keep Phase 1 as a diagnostic tool (`NO-GO` on descriptor mutation).
+
+### `FG-01`: Reducing D3D11/D3D12 bridge overhead and sync waits (Frame Generation and D3D12 SR)
+
+- Domain: Presentation, frame pacing, and D3D11/D3D12 bridge | Layer: `D3D11/12` | Status: `CANDIDATE`
+- Evidence: `[VERIFIED: PLAN.md §4 (Phase 17.4), src/d3d12_bridge.cpp, src/fg_integration.cpp]` (open items confirmed: `FgRuntime` resize `waitAllGpuIdle()`, `D3D11D3D12Bridge::cpuWaitCount()` audit, ~175 ms DWM transient on FG toggle) / `[HYPOTHESIS: needs profiling]` (savings from barrier cleanup and intermediate texture aliasing in the D3D12 SR + D3D12 FG chain)
+- Bottleneck: Even after Wave 4B/4C unified `ID3D12Device` and wrote `MotionPass` directly into shared UAVs (~0.08 ms D3D12 copy at 1440p `[VERIFIED: STATUS.md]`), four issues remain: synchronous `waitAllGpuIdle()` on resize or mode switches, potential CPU waits on the shared fence (`cpuWaitCount()`) under load, a ~175 ms DWM visual hiccup when creating the `D3D12ProxyPresenter` `WS_CHILD` window on FG enable, and redundant resource barriers or VRAM copies when D3D12 upscalers (FSR 4, XeSS 3) run alongside D3D12 FG `[INFERRED: src/d3d12_bridge.cpp, src/fg_integration.cpp]`.
+- Mechanism:
+  - Profile `D3D11D3D12Bridge::cpuWaitCount()`, `d3d12PrepareMs`, and `d3d12CopyMs` in live Windows and Proton sessions (especially `FSR 4 + FSR FG` and `XeSS 3 + FSR FG`).
+  - Coalesce back-to-back `waitAllGpuIdle()` calls during `ResizeBuffers` bursts and Alt-Tab.
+  - Audit `D3D12ProxyPresenter` to pre-warm or reuse the `WS_CHILD` HWND without the ~175 ms DWM pause when toggling FG.
+  - Check whether redundant `ResourceBarrier` transitions or intermediate copies can be removed when passing `hudlessColor`, `depth`, and `motion` directly from `Fsr4Engine`/`IntelXessEngine` to `FgRuntime` in D3D12.
+- EDPE pipeline compatibility: Directly benefits D3D12 SR (`FSR 4`, `XeSS 3`) and Frame Generation (`FSR FG`, `DLSS-G`) while keeping `Preserve Native UI` (`FgUiPackPass`) and `ID3D11Fence`/`ID3D12Fence` sync invariants (no `KeyedMutex`).
+- Platform compatibility: Windows (D3D12) and Linux/Proton (`vkd3d-proton`).
+- Fail-open strategy: Any bridge or `D3D12ProxyPresenter` error drops presentation back to native D3D11 `Present` without a black screen `[VERIFIED: STATUS.md]`.
+- Verification protocol:
+  - Scene: Scene A (hangar) and Scene B (settlement) with `FSR 4 + FSR FG` and `DLSS + DLSS-G` / `FSR FG`, plus 10x Alt-Tab and FG On/Off toggles.
+  - Tools: PIX (D3D12 timeline), PresentMon (`MsBetweenPresents` p99 and 0.1% low), `EDPE PROFILE_SUB` (`d3d12PrepareMs`, `d3d12CopyMs`, `cpuWaitCount`).
+  - Metrics: `cpuWaitCount` per 1,000 frames, FG toggle time (ms), `d3d12PrepareMs + d3d12CopyMs`, 0.1% low.
+  - `GO / NO-GO`: `GO` if `cpuWaitCount` drops to `0` in steady gameplay, FG-enable transient drops by `>= 50%`, or `d3d12PrepareMs + d3d12CopyMs` drops by `>= 20%`, with 0 `DEVICE_LOST` or deadlocks across 10x Alt-Tab. Otherwise `NO-GO`.
+
+### `GPU-06`: Targeted DXBC patching for transparent overdraw (`Pass 27`), volumetric fog/atmosphere, and post-effects
+
+- Domain: GPU shading, volumetrics, and transparency overdraw | Layer: `DXBC` | Status: `CANDIDATE`
+- Evidence: `[VERIFIED: docs/renderdoc-pipeline-analysis.md]` (`Pass 27`: 56+ forward draws of space dust, engine trails, and transparent particles; DXBC analysis infrastructure exists in [src/dxbc_fanout.h](../src/dxbc_fanout.h) and [tools/remap_dxbc_hashes.py](../tools/remap_dxbc_hashes.py)) / `[HYPOTHESIS: needs profiling]` (GPU ms of `Pass 27` and volumetric/atmosphere raymarch shaders, plus their impact on 1% lows in rings and settlements)
+- Bottleneck: In Odyssey settlement smoke/fires, dusty asteroid rings, and tenuous planetary atmospheres, layered full-resolution transparent particles and volumetric pixel shaders cause heavy pixel overdraw and ALU/bandwidth bottlenecks that in-game settings do not fix `[HYPOTHESIS: needs profiling]`.
+- Mechanism (capture-gated):
+  - Use PIX and RenderDoc in Scene C (dusty asteroid ring) and Scene D (atmospheric planet / settlement smoke) to isolate the top 5 most expensive pixel shaders in `Pass 27` and volumetric fog.
+  - For raymarch or multi-tap filter shaders costing `>= 0.5 ms`, build opt-in DXBC replacements with fewer steps (for example, 50-65% of vanilla step count plus light blue-noise or IGN step jitter, which EDPE's active temporal upscaler reconstructs cleanly).
+  - Store shader hash tables in the format supported by [tools/remap_dxbc_hashes.py](../tools/remap_dxbc_hashes.py) for quick updates after Frontier patches.
+- EDPE pipeline compatibility:
+  - Upscalers: pairs well with DLSS, FSR, XeSS, DittoSR, and TAAv2, because temporal reconstruction smooths the stochastic jitter from reduced step counts.
+  - `MotionPass`, `Preserve Native UI`, and FG: does not touch `DSV #2`, `Pass 35` HUD, or `UiLayer`.
+- Platform compatibility: Windows and Linux/Proton (strictly gated on `tests/check_linux_shaders.py --vkd3d`).
+- Fail-open strategy: Strictly opt-in (`[GameOptimizations]`). Validates shader hash plus SRV/CB counts and types; any mismatch falls back to the vanilla Cobra DXBC with a one-time `edpe.log` entry.
+- Verification protocol:
+  - Scene: Scene C (dusty asteroid ring) and Scene D (atmospheric planet / settlement smoke).
+  - Tools: PIX (Windows), `GpuProfileZone` / RGP (Linux), RenderDoc (DXBC disassembly), `tests/check_linux_shaders.py`.
+  - Metrics: target shader GPU ms, total GPU frametime, visual A/B inspection for banding or noise under active DLSS/FSR/TAAv2.
+  - `GO / NO-GO`: `GO` if the baseline shader costs `>= 0.5 ms`, the replacement cuts pass time by `>= 30%` with no obvious visual degradation at 100% zoom, and `--vkd3d` passes. Otherwise `NO-GO`.
+
+## 6. Tier 3: deep engine and research gates
+
+These items have high upside, but each requires a dedicated research pass (Ghidra, RenderDoc, or PIX) before writing production code.
+
+### `CULL-01`: Extending `edpe::station_opt` (`AdmissionStore` / `rigVeto`) to Station Concourse, Odyssey settlement interiors, and planetary bases
+
+- Domain: Scene culling and visibility | Layer: `Cobra` | Status: `RESEARCH_GATE`
+- Evidence: `[VERIFIED: src/station_opt.cpp, src/station_opt_hooks.h, docs/runtime_rva_resolver_design.md]` (8 Cobra hooks run stably in sealed hangars on builds `337337/337574/337764`; `src/station_opt.cpp` already enables on-foot D16 sun-shadow skip in sun-off Concourse and runs read-only `ConcourseDiagState` / `ConcoursePrefixCensus` diagnostics) / `[HYPOTHESIS: needs profiling]` (Cobra zone/portal structure for geometry admission culling in Concourse and settlement interiors)
+- Bottleneck: Even when the player stands inside a closed Odyssey settlement building (Power Building, Command Center) or Station Concourse, Cobra often keeps submitting large portions of exterior geometry, terrain, and distant scene nodes, loading both CPU traversal and the GPU `[HYPOTHESIS: needs profiling]`.
+- Mechanism and research gate:
+  1. Prerequisite: ship [Runtime `.pdata` RVA Resolver](runtime_rva_resolver_design.md) first so adding Cobra hooks does not multiply patch maintenance work.
+  2. Ghidra and `Status.json` / `AdmissionStore` study: verify whether admission records (`record + 0x208` `viewMask`, `node + 0x00` node names, `rig + 0x3A8`) carry reliable markers for settlement interiors and Concourse, and figure out how to handle Concourse windows. Unlike a sealed hangar, the Concourse looks out into the docking bay through panoramic glass, so blind box culling would blank out the window view; a portal or frustum gate is needed.
+  3. Strict ToS/gameplay rule: never cull NPCs, players, interactive objects, grenades/projectiles, or any geometry that affects combat visibility.
+- EDPE pipeline compatibility: Compatible with Upscalers, `MotionPass`, `UiLayer`, and FG (culling happens before D3D11 submission, matching `station_opt`).
+- Platform compatibility: Windows and Linux/Proton (`EliteDangerous64.exe` has an identical PE32+ image under Wine `[VERIFIED: docs/runtime_rva_resolver_design.md §6]`).
+- Fail-open strategy: Gate-first checks, `uniqueness == 1` via `rva_resolver`, `isValidUserPtr`, `SehFaultGuard` circuit breaker (immediate disarm on first fault or uncertain zone state), and an opt-in `edpe.ini` toggle.
+- Verification protocol:
+  - Scene: Scene A (Station Concourse by the window and in the corridor) and Scene B (inside a powered settlement building).
+  - Tools: Ghidra and [tools/findedpeoffsets.java](../tools/findedpeoffsets.java), RenderDoc (before/after draw counts), PresentMon / `F7` HUD.
+  - Metrics: culled draws/frame, CPU/GPU FPS gain, 0 window popping glitches, 0 missing NPCs or interior walls.
+  - `GO / NO-GO`: `GO` if a deterministic seal/portal marker is confirmed with zero false culling of window-visible geometry or NPCs, and target interiors gain `>= 10%` FPS. Otherwise `NO-GO`.
+
+### `CULL-02`: Instancing and LOD pipeline audit for asteroid rings and planetary scatter
+
+- Domain: Scene culling and geometry | Layer: `D3D11` / `Cobra` | Status: `RESEARCH_GATE`
+- Evidence: `[HYPOTHESIS: needs profiling]` (submission path, whether GPU-driven `DrawIndexedInstancedIndirect` or CPU instancing, is not yet captured in repository `.rdc` files)
+- Bottleneck: Asteroid rings (RES/hotspots) and Odyssey planetary scatter (rocks, flora) place heavy load on draw calls, vertex shaders, and shadow cascades `[HYPOTHESIS: needs profiling]`.
+- Mechanism and research gate: Capture RenderDoc and PIX in Scene C (asteroid ring) and Scene D (dense planetary scatter) to measure: (a) how much GPU and CPU time scatter and asteroids consume in the G-Buffer and `Pass 06`; (b) whether small decorative rocks can be safely culled only from distant `Pass 06` shadow draws without touching visible geometry or collisions.
+- EDPE pipeline compatibility: If scoped strictly to small decorative scatter shadows, it will not break `DSV #2`, `MotionPass`, Upscalers, `UiLayer`, or FG.
+- Platform compatibility: Windows and Linux/Proton.
+- Fail-open strategy: Opt-in; automatic bypass if buffer or shader signatures do not match.
+- Verification protocol:
+  - Scene: Scene C (asteroid ring) and Scene D (planetary surface).
+  - Tools: RenderDoc, PIX, PresentMon.
+  - Metrics: GPU ms and draw/instance counts for scatter and asteroids in the G-Buffer and `Pass 06`.
+  - `GO / NO-GO`: `GO` if scatter/rings cost `>= 1.0 ms` GPU or `>= 25%` of `Pass 06` draws and a deterministic way exists to filter purely decorative shadows without popping large asteroids or props. Otherwise `NO-GO`.
+
+### `ENG-01`: Live runtime render-scale switching without restart (bypassing `0.5f` clamp) and Dynamic Resolution Scaling (DRS) foundation
+
+- Domain: Engine / upscaling pipeline | Layer: `Cobra` + `D3D11` | Status: `RESEARCH_GATE`
+- Evidence: `[VERIFIED: PLAN.md §3 Phase 10, src/config.h, src/config.c, src/dxgi_proxy.cpp, docs/runtime_rva_resolver_design.md]` (EDPE currently syncs `<SSAAMultiplier>` via `Custom.*.fxcfg` in [src/config.h](../src/config.h) and [src/config.c](../src/config.c), with logging in [src/dxgi_proxy.cpp](../src/dxgi_proxy.cpp)) / `[HYPOTHESIS: needs profiling]` (exact location of Cobra's `0.5f` lower clamp and whether changing internal scale at runtime leaks memory or crashes `ResizeBuffers`)
+- Bottleneck: Players cannot switch upscale quality (`Quality`, `Balanced`, `Performance`, `Ultra Performance` below 0.5x) on the fly without restarting the game. Without runtime scale switching, EDPE also cannot offer Dynamic Resolution Scaling (DRS) to hold 60/120 FPS when moving from space into a powered Odyssey settlement `[INFERRED: Phase 10 architecture]`.
+- Mechanism and research gate:
+  - Finish the Ghidra study of `EliteDangerous64.exe`'s render-scale apply routine (after `edpe::rva_resolver` is in place) and check two things: (1) whether relaxing the `0.5f` floor (down to `0.333f` for `Ultra Performance`) is safe; (2) whether Cobra rebuilds the G-Buffer and DSV cleanly without VRAM leaks at runtime, and whether `ContextCensus`, `MotionPass`, `UiLayer`, and `D3D11D3D12Bridge` pick up the new `renderW x renderH` without a black screen.
+- EDPE pipeline compatibility: Requires synchronized upscaler history resets (DLSS, FSR, XeSS, DittoSR, TAAv2), `MotionPass` rebuild, and `FgRuntime` (`D3D11D3D12Bridge`) handling of input-resolution changes. `Preserve Native UI` (`UiLayer`) continues rendering at native display resolution.
+- Platform compatibility: Windows and Linux/Proton (requires full `edpe::rva_resolver` support).
+- Fail-open strategy: If RVA resolution does not return a unique match (`matches != 1`) or target recreation fails, fall back cleanly to the current `Custom.*.fxcfg` sync path.
+- Verification protocol:
+  - Scene: Scene A (hangar) and Scene B (settlement), 10 consecutive scale switches (`1.0x`, `0.67x`, `0.50x`, `0.33x`, `1.0x`) across DLSS, FSR 3.1.2/4.1.2, XeSS 3, TAAv2, and FG.
+  - Tools: Ghidra, D3D11 Debug Layer, PIX / `DXVK_HUD=memory` (VRAM leak check across switches), `edpe.log`.
+  - Metrics: 0 crashes, 0 VRAM leaks after 10 switches, switch time `< 250 ms`.
+  - `GO / NO-GO`: `GO` if runtime scale changes pass 10/10 iterations with zero VRAM leaks, zero `MotionPass`/`UiLayer` artifacts, and zero FG crashes. Otherwise `NO-GO`.
+
+### `MEM-02`: 8 GB GPU VRAM pressure audit (Upscaler + FG + `UiLayer`) and intermediate buffer aliasing
+
+- Domain: Memory and VRAM management | Layer: `D3D11/12` | Status: `RESEARCH_GATE`
+- Evidence: `[VERIFIED: docs/v0.8.2-optimizations.md §3.3]` (Wave 2 already cut 350-600+ MB of idle VRAM via lazy `sharedUi_` and `WeaponMotionTracker` allocation plus `releaseResources()`) / `[HYPOTHESIS: needs profiling]` (remaining combined VRAM peak under `Ultra + FSR 4 / XeSS 3 + FG + UiLayer + WeaponMotionTracker 64 MiB SO`)
+- Bottleneck: On 8 GB GPUs, Odyssey Ultra textures combined with the 4-slot D3D11/D3D12 shared texture ring, three native `UiLayer` textures, and the 64 MiB `WeaponMotionTracker` SO pool can push close to the WDDM/DXVK budget and cause thrashing `[INFERRED: footprint estimates in docs/v0.8.2-optimizations.md]`.
+- Mechanism and research gate:
+  - Run a full per-object VRAM census of all EDPE allocations at 1440p and 4K via PIX Memory Profiler and `DXVK_HUD=memory`.
+  - Evaluate three options: (1) shrinking or dynamically growing the `WeaponMotionTracker` SO pool ([src/weapon_motion.cpp](../src/weapon_motion.cpp)) instead of holding a fixed peak in scenes without NPCs; (2) trimming `sharedUi_` or intermediate ring depth where it does not raise `cpuWaitCount() > 0`; (3) testing how Cobra responds to `IDXGIAdapter3::QueryVideoMemoryInfo` (`PLAT-01`) on both Windows and Proton.
+- EDPE pipeline compatibility: Improves stability across all Upscalers (DLSS, FSR, XeSS, DittoSR, TAAv2), `MotionPass` (dynamic `WeaponMotionTracker` SO pool with overflow fallback), FG, and `UiLayer` on 8 GB cards.
+- Platform compatibility: Windows and Linux/Proton.
+- Fail-open strategy: Conservative memory profile (opt-in or automatic on `<= 8 GB` GPUs) that expands back to the standard pool on overflow.
+- Verification protocol:
+  - Scene: Scene E (30 min: station, supercruise, powered settlement) on an 8 GB GPU at 1440p Ultra + SR + FG.
+  - Tools: PIX Memory Profiler (Windows), `DXVK_HUD=memory` (Linux), `F7` HUD VRAM telemetry, PresentMon.
+  - Metrics: peak EDPE VRAM (MB), WDDM/DXVK eviction count, 0.1% low.
+  - `GO / NO-GO`: `GO` if the audit finds `>= 100 MB` of safely reducible or aliasable VRAM at 1440p with no rise in `cpuWaitCount()` or GPU frametime. Otherwise `NO-GO`.
+
+### `VIS-03`: Orbit-line shader fix (AMD RDNA2/3 and analytic AA)
+
+- Domain: GPU shading / visual fixes | Layer: `DXBC` | Status: `RESEARCH_GATE`
+- Evidence: `[INFERRED: docs/elite_dangerous_optimization_roadmap.md §4.1 VIS-03]` / `[HYPOTHESIS: needs profiling]` (exact VS/PS DXBC hashes and `LINELIST` vs expanded-quad topology are not yet in a captured `.rdc`)
+- Bottleneck / Defect: Orbit lines and exclusion zones in supercruise alias at 1 px on all GPUs and intermittently break or clip on AMD RDNA2/3 `[INFERRED: docs/elite_dangerous_optimization_roadmap.md]`.
+- Mechanism: Capture `gameplay_supercruise.rdc`, check the draw topology (`LINELIST`/`LINESTRIP` vs quad ribbons), and replace the matching DXBC shader (adding `fwidth` smoothstep AA if quads, or an AMD-only fix if hardware 1 px lines).
+- EDPE pipeline compatibility: Must not disturb `UiLayer` or `MotionPass`; compatible with all Upscalers and FG.
+- Platform compatibility: Windows and Linux/Proton (`--vkd3d`).
+- Fail-open strategy: `[Quality] FixOrbitLines=1` with fallback to the vanilla shader on hash or signature mismatch.
+- Verification protocol:
+  - Scene: Scene E (supercruise near a planet with orbit lines enabled).
+  - Tools: RenderDoc (`gameplay_supercruise.rdc`), `tests/check_linux_shaders.py --vkd3d`, visual check on NVIDIA and AMD (Windows and RADV).
+  - Metrics: intact orbit lines, 0 `UiLayer` artifacts, 0 `--vkd3d` errors.
+  - `GO / NO-GO`: `GO` once hashes and topology are verified in `gameplay_supercruise.rdc` and tested on AMD RDNA2/3. Otherwise `NO-GO`.
+
+### `PRES-03`: Optional 10-bit SDR (`R10G10B10A2_UNORM`) swapchain on top of `PRES-01`
+
+- Domain: Presentation and color precision | Layer: `DXGI` + `D3D11` | Status: `RESEARCH_GATE`
+- Evidence: `[VERIFIED: docs/renderdoc-pipeline-analysis.md]` (Cobra uses `R8G8B8A8_UNORM` for `Tex#6879` and swapchain `Tex#44`) / `[HYPOTHESIS: needs profiling]` (`Tex#6879` descriptor uniqueness at `CreateTexture2D` and whether `UiLayer`, ImGui, or Pass 54 rely on 8-bit destination alpha)
+- Bottleneck / Defect: 8-bit output limits gradient precision on 10-bit SDR and OLED monitors even with dithering (`src/tonemap_dither.h`) `[INFERRED: docs/elite_dangerous_optimization_roadmap.md §4.3 PRES-03]`.
+- Mechanism: After `PRES-01` (Flip Model) lands, add opt-in `[Presentation] TenBitOutput=0|1` gated on `IDXGIOutput6::GetDesc1().BitsPerColor >= 10` (queried via `MonitorFromWindow` + `EnumOutputs` before swapchain creation), promoting `Tex#6879` (or compositing from `s_clean_hdr_scene_texture`) and converting via `LinearBlitPass` if FG is toggled on at runtime.
+- EDPE pipeline compatibility: Upscalers (DLSS, FSR, XeSS, DittoSR, TAAv2) and `MotionPass` are untouched because `PRES-03` operates at `Pass 52`/`Present`. Requires auditing `UiLayer`, ImGui, and `Pass 54` blend states for `DEST_ALPHA` (`R10G10B10A2` has only 2 alpha bits) plus `LinearBlitPass` fallback for FG.
+- Platform compatibility: Strictly `[Windows-Only]` (`!isRunningUnderWine()`).
+- Fail-open strategy: Default `0`; falls back automatically to `R8G8B8A8_UNORM` on 8-bit displays or if `CreateSwapChain` fails.
+- Verification protocol:
+  - Scene: Scene E (dark nebula and planetary atmosphere limb on a 10-bit monitor).
+  - Tools: RenderDoc (confirm 10-bit end-to-end from Pass 52 to swapchain and audit blend states), live FG toggle test.
+  - Metrics: 0 `CopyResource` or blend errors, visible banding reduction, clean FG transition.
+  - `GO / NO-GO`: `GO` only after `PRES-01` is complete and RenderDoc confirms zero 2-bit dest-alpha artifacts. Otherwise `NO-GO`.
+
+## 7. Measurement and profiling playbook
+
+No `[HYPOTHESIS]` candidate moves into implementation without empirical validation under this protocol.
+
+### 7.1 Standardized Elite Dangerous: Odyssey benchmark scenes
+
+| Scene | Location and conditions | Primary load profile | Target candidates |
+| :--- | :--- | :--- | :--- |
+| Scene A: Station Hangar / Concourse | Orbital station (Coriolis/Orbis): sealed hangar plus Concourse by the panoramic window | Directional CSM (`Pass 06`), `Pass 28-29` Env Probe, `Pass 25-26` Radar, GPU-bound presentation queue | `VIS-02`, `GPU-03`, `FG-01`, `CULL-01`, `ENG-01`, Phase 17 |
+| Scene B: Powered On-Foot Settlement | Powered Odyssey surface settlement at night or dusk with active spotlights and NPCs | Worst-case CPU draw calls (2,500-5,000+), Spot Shadows, SSAO (`Pass 14-16`), Deferred Lighting (`Pass 23-24`), Bloom (`Pass 36-45`) | `GPU-01`, `GPU-02`, `CPU-01`, `GPU-05`, `CULL-01`, `FG-01` |
+| Scene C: Asteroid Ring (RES) | Dense planetary ring with dust/fog and direct sunlight | Instanced geometry/LOD, `Pass 27` transparent overdraw, shadow casters | `GPU-06`, `CULL-02` |
+| Scene D: Planetary Surface (Atmosphere) | Low flight and landing on a thin-atmosphere planet with dense scatter | Atmospheric raymarching, planetary scatter, far shadow cascade (`Pass 06` Cascade 2) | `VIS-02`, `GPU-05`, `GPU-06`, `CULL-02` |
+| Scene E: Supercruise and Orbital Glide Transition | Supercruise jump, pass by dark nebula and orbit lines, orbital glide, and settlement landing (15-30 min) | Asset streaming, `Create*`/staging/upload stalls, 8 GB VRAM over-commit, orbit lines, 8-bit banding | `MEM-01` (`GPU-04`), `MEM-02`, `PLAT-04` (`PLAT-01`/`PLAT-02`), `VIS-03`, `PRES-03` |
+
+### 7.2 Data collection workflow and tools
+
+1. Baseline FPS and frame pacing (PresentMon / CapFrameX):
+   - Duration: `60 s` (Scenes A-D) or `15-30 min` (Scene E), fixed camera or route, 30 s warmup.
+   - Record: `Avg FPS`, `1% Low`, `0.1% Low`, `p99 MsBetweenPresents`, `PresentMode`, `RenderQueue`, `MsUntilDisplayed` / `ClickToPhoton`.
+2. Per-pass GPU timings (Microsoft PIX / AMD RGP / Nsight / `GpuProfileZone`):
+   - On Windows, use Microsoft PIX for hardware GPU ms per pass (`Pass 06`, `07-08`, `14-16`, `23-24`, `25-26`, `28-29`, `36-45`).
+   - On Linux/Proton, use AMD RGP, NVIDIA Nsight Graphics, or EDPE's built-in `GpuProfileZone` (`[Debug] EnableProfiler=1` logged to `edpe.log`). Never use RenderDoc replay timings to rank GPU ms.
+3. Frame, resource, and shader inspection (RenderDoc with FG disabled):
+   - Windows: launch with FG Off and `FSR 3.1.2` or `TAAv2` (`[RenderDoc] EnableAnnotations=1`, `[Overlay] DEV=1`), since NGX and D3D12 FG are automatically bypassed under `renderdoc.dll` `[VERIFIED: docs/linux-proton-and-renderdoc-research.md §3.2]`.
+   - Linux/Proton: `WINEDLLOVERRIDES="dxgi=n,b" ENABLE_VULKAN_RENDERDOC_CAPTURE=1 DXVK_DEBUG=markers %command%` (`DXVK_ASYNC=0` for complete pipeline capture).
+4. CPU profiling and hook overhead (ETW/WPA, `EDPE PROFILE_SUB`, `hookbench`):
+   - Enable `[Debug] EnableProfiler=1` in `edpe.ini` to collect 120-frame medians, p95, and max per subzone (`map`, `om`, `draw`, `wmCap`, `defVp`, `upscaleHook`).
+   - For lock contention, kernel waits, and D3D11 driver overhead, capture a 15-second ETW trace (WPR `CPU` + `DirectX`) and inspect it in Windows Performance Analyzer (WPA).
+   - For isolated vtable/detour microbenchmarks, run `hookbench` (from branch `feat/hookbench` once merged to `master`).
+5. Mandatory automated checks before opening a PR:
+   - `ctest --test-dir build-ninja --output-on-failure`
+   - `python3 tests/check_linux_shaders.py` (and `--vkd3d` in Linux CI) for any HLSL or DXBC changes.
+
+### 7.3 Before/after benchmark record template
+
+```markdown
+### Benchmark Record: <ID> (<Name>)
+- Date / EDPE Commit / Elite Build: YYYY-MM-DD / `<sha>` / `4.5.x (<build>)`
+- Setup: GPU + driver, CPU, OS / Proton + DXVK version, resolution, Upscaler + Mode, FG On/Off
+- Scene: Scene <A/B/C/D/E> (`60 s` / `30 min`)
+- Before (Baseline): Avg FPS | 1% Low | 0.1% Low | Target Pass GPU ms | CPU Hook ms | VRAM MB
+- After (Candidate): Avg FPS | 1% Low | 0.1% Low | Target Pass GPU ms | CPU Hook ms | VRAM MB
+- Delta: `+X.X%` Avg | `+X.X%` 1% Low | `-X.XX ms` Pass | `-X.XX ms` CPU | `+/-X MB` VRAM
+- Validation: D3D11 Debug Layer (0 errors) | RenderDoc visual diff (clean) | `check_linux_shaders.py` (pass)
+- Verdict: `GO` / `NO-GO` (reason)
+```
+
+## 8. Rejected, low-ROI, and out-of-scope approaches (kill-list)
+
+These approaches were evaluated and ruled out so engineering effort is not repeated on them:
+
+| Rejected approach | Reason for `NO-GO` | Source / evidence |
+| :--- | :--- | :--- |
+| Global `D3D11On12` wrapper for the entire Cobra pipeline | Adds heavy CPU and driver translation overhead, breaks DXVK/Proton compatibility, and loses to the targeted `D3D11D3D12Bridge` plus native D3D11 Flip Model (`PRES-01`). | `[VERIFIED: docs/elite_dangerous_optimization_roadmap.md §5, docs/phase-17-low-latency-framework-research.md]` |
+| Heuristic `DrawIndexed` culling by `indexCount` or bounding size in the D3D11 proxy | Walls, doors, and large occluders often have low triangle counts; culling by `indexCount` causes light leaking and geometry popping. Safe culling requires engine admission hooks (as in `station_opt`). | `[VERIFIED: docs/elite_dangerous_optimization_roadmap.md §5]` |
+| Filtering `ClearRenderTargetView` / `ClearDepthStencilView` | Requires flawless tracking of every write via aliased views, UAVs, `Copy*`, `Resolve`, `GenerateMips`, and Flip-Model `Present`. One missed dirty state corrupts the frame for tiny ROI. | `[VERIFIED: docs/elite_dangerous_optimization_roadmap.md §5]` |
+| Unconditional blocking or faking of `D3D11_MAP_READ` on game buffers | Returning stale or dummy data breaks CPU readbacks (occlusion queries, screenshots, internal logic). Only profiling and zero-collision `UpdateSubresource*` promotion (`MEM-01`/`GPU-04`) are allowed. | `[VERIFIED: docs/elite_dangerous_optimization_roadmap.md §5]` |
+| NVIDIA DLSS-RR / AMD FSR Ray Regeneration / NRD / OIDN | Ray-tracing denoisers make no sense for Cobra's pure-raster D3D11 engine without DXR and require pre-lighting demodulated signals. | `[VERIFIED: PLAN.md §4 Phase 18, docs/phase-18-nvidia-dlss-rr-research.md]` |
+| Skipping `OutDepth` (`EDPE_CanonicalDepth`) in `MotionPass` for FSR 4 / XeSS / FG | Regression trap: without `R32_FLOAT` `OutDepth`, FSR 4, XeSS, and FG lose the `CopyResource` fast path and trigger a separate 12 B/px depth-extract compute pass. Safe only for `BasicTaa` with `FG=Off`. | `[VERIFIED: docs/v0.8.2-optimizations.md §2 #3]` |
+| Optimizing NPC AI, navmesh, physics, networking, or P2P instancing in `EliteDangerous64.exe` | Outside rendering scope, unreachable from D3D11, and carries unacceptable crash, desync, and ToS/anti-cheat risk. | `[VERIFIED: PLAN.md §1, docs/elite_dangerous_optimization_roadmap.md §5]` |
+| Patching proprietary vendor DLLs (`sl.interposer.dll`) or reverse-chaining through `dinput8.dll` / ASI Loader | Conflicts with `src/input_hook.cpp` (`DINPUT8.dll`), breaks the early DXGI factory hook (`PRES-01`), breaks simple `WINEDLLOVERRIDES="dxgi=n,b"` on Proton, and brings legal/stability risks. | `[VERIFIED: docs/phase-19-mod-compatibility-research.md]` |
+| Unconditional shader-hash patches without fail-open and signature validation | Break whenever Frontier recompiles `.arc` archives. Every DXBC replacement must validate its signature and fall back quietly to the vanilla shader. | `[VERIFIED: docs/elite_dangerous_optimization_roadmap.md §5]` |
