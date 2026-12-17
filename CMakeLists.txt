@@ -546,6 +546,11 @@ target_include_directories(proxy_chaining_test PRIVATE "${CMAKE_CURRENT_SOURCE_D
 target_compile_features(proxy_chaining_test PRIVATE cxx_std_20)
 add_test(NAME proxy_chaining COMMAND proxy_chaining_test)
 
+add_executable(edhm_hud_compat_test tests/edhm_hud_compat_test.cpp)
+target_include_directories(edhm_hud_compat_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(edhm_hud_compat_test PRIVATE cxx_std_20)
+add_test(NAME edhm_hud_compat COMMAND edhm_hud_compat_test)
+
 add_executable(system_info_test tests/system_info_test.cpp)
 target_link_libraries(system_info_test PRIVATE EDPE_CORE)
 add_test(NAME system_info COMMAND system_info_test)

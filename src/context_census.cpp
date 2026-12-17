@@ -13,6 +13,8 @@
 #include "residual_flow_pass.h"
 #include "weapon_motion.h"
 #include "context_state_shadow.h"
+#include "edhm_hud_compat.h"
+#include "mod_compat.h"
 #include "celestial_motion.h"
 #include "station_motion.h"
 #include "station_opt.h"
@@ -2844,119 +2846,23 @@ enum class HudDrawResult {
 };
 
 bool isConfirmedShipCockpitHudPair(std::uint64_t vs_hash, std::uint64_t ps_hash) {
-    // Ship-cockpit holographic instrumentation whose presence proves an active ship
-    // cockpit (as opposed to on-foot suit HUD / menus using kGuiText/kUiWidget).
-    if (vs_hash == 0x81216C77F90DEDD6ull || vs_hash == 0x9A80F437CC6C9D3Cull || // Cockpit holo panels (stock lit A2965EC2 / 2A24AB58, EDHM 16F88966, unlit B4786E0A, text 41B9D7B2, icons B357E4E5, radar sweep C610FB6F, AB82734F)
-        vs_hash == 0x1989E6D3B405FDE0ull || // Cockpit holo panels (DisableGuiEffects variant PS EAB8A1C95A13FFBE)
-        vs_hash == 0x925ACEDA0153AA5Bull || // Planetary / Orbital Cruise shadowless holo panels (kUiVsHoloNoShadow)
-        vs_hash == 0xDF3503CD07F9B10Cull || // Radar disc & stalks hologram family (kHoloFamiliesTake)
-        vs_hash == 0x5453D19B6D362364ull || // Radar stalks hologram family (kHoloFamiliesTake)
-        vs_hash == 0x44DDCDEBAEA137D8ull || // Radar hologram family
-        vs_hash == 0xA2C2D5510BF1926Dull || // Radar contact hologram family 1 (kHoloFamiliesTake)
-        vs_hash == 0x9B34C331902DC1EDull || // Radar contact hologram family 2 (kHoloFamiliesTake)
-        vs_hash == 0x9611A454527F7FEBull || // Radar contact hologram family 3 (kHoloFamiliesTake)
-        vs_hash == 0xB932058F26B76691ull) { // Radar contact hologram family 4 (kHoloFamiliesTake)
-        return true;
-    }
-    return ((vs_hash == 0x2CECEC3065EF0D4Aull && ps_hash == 0xA4D03619D631B186ull) ||
-            (vs_hash == 0x0465548F9DE478A3ull && ps_hash == 0x59A23EE4E4F29063ull)) || // Cockpit HUD stencil setup & frosted panel backdrops (A4D03619 / 59A23EE4; color draws pass through to Cobra HDR scene)
-           (vs_hash == 0xF8D8A92E96419901ull && ps_hash == 0x16196F69ADE35E77ull) || // Hologram icon core (kHoloFamiliesTake)
-           (vs_hash == 0x1989B75BF034ECC3ull &&
-            (ps_hash == 0xDB79AE788E049DFDull || ps_hash == 0x0082491602416C98ull)) || // Radar contact triangles & elevation stalks
-           ((vs_hash == 0xC7FA0C0F5DD49180ull || vs_hash == 0x922068CF3AB866A7ull) &&
-            ps_hash == 0x6EEF165A350DA30Full) || // Orbit / exclusion lines (kOrbitLines)
-           (vs_hash == 0xA47A3315FFF5E2E4ull && ps_hash == 0x869FFF43E875906Eull) || // Supercruise speed/distance bars (kSupercruiseBars)
-           (vs_hash == 0x27CC03C6B975C020ull && ps_hash == 0xE477BE9350D37DBBull) || // Cockpit 3D curved holo panel (parallax, stencil 0x04)
-           (vs_hash == 0x320587120A79EEC0ull && ps_hash == 0x5BEB7F1695E118C3ull);   // Cockpit HUD panel overlay (stencil == 0x04)
+    return edpe::edhm_hud::isConfirmedShipCockpitHudPairExact(vs_hash, ps_hash);
 }
 
 bool isPrimaryCockpitHudShaderPair(std::uint64_t vs_hash, std::uint64_t ps_hash) {
-    // Primary cockpit / HUD / HDR UI shader families whose execution confirms an
-    // active cockpit or UI overlay rather than bare on-foot 3D hangar/world draws.
-    if (isConfirmedShipCockpitHudPair(vs_hash, ps_hash)) {
-        return true;
-    }
-    if (vs_hash == 0xE508648660A352B2ull || vs_hash == 0x1A6EE8FA9FE4F7B6ull || // HUD sprite & target/distance/planetary label composite (kHudSprite, PS 499044B497EE6B2C / 63ABD86359B57D01)
-        vs_hash == 0x5DA53D8B0133341Eull || vs_hash == 0x78851FEC3D9213EDull) { // Target direction indicator quad (kTargetIndicator)
-        return true;
-    }
-    return (vs_hash == 0x1012E00B3CB44469ull && ps_hash == 0x666EF0C4C616F67Eull) || // HDR UI glyph atlas text / SRV turret HUD (kGuiText)
-           (vs_hash == 0xA3E5D3FCBC1165F8ull && ps_hash == 0x019E81F4EECFB371ull) || // HDR UI BC7 icon pages / SRV turret HUD (kGuiIcons)
-           (vs_hash == 0x1E8D013722FE71B8ull && ps_hash == 0x3D62E1CE0B0ECDF6ull) || // HDR UI solid/gradient widget primitives (kUiWidget)
-           ((vs_hash == 0x12382D2EA45E9632ull || vs_hash == 0xF576B509683F05FCull) &&
-            ps_hash == 0x855C469156AB997Full) || // Galaxy/System Map & Orrery canvas (kMapCanvas)
-           ((vs_hash == 0xC31238331D8AC3D4ull || vs_hash == 0x9B1195D037242B7Aull) && // Galaxy/System Map & Orrery sprites (kMapSprite)
-            (ps_hash == 0xBD0FEB3276C8B2D7ull || ps_hash == 0x539A4858CE3A3477ull || ps_hash == 0x964221955A9E77E7ull));
+    return edpe::edhm_hud::isPrimaryCockpitHudShaderPairExact(vs_hash, ps_hash);
 }
 
 bool isHudShaderPair(std::uint64_t vs_hash, std::uint64_t ps_hash) {
-    // Verified Cockpit HUD & HDR UI shader families.
-    // Explicitly excludes non-HUD Pass 35 & pre-atmosphere world shaders:
-    // - 0xD1281DF454A153AD (4.5+: 0x1F148B1E2B0E3584) / 0x97DBC87FCAA429C4 (sun corona & radar glow; taking it pulls the real sun over the cockpit)
-    // - 0xB12F7A618E1BDE98 & non-hologram 0x5559BD94B6852E83 (4.5+: 0x8F0406C30FE7F2DC) PS variants (planetary rings & on-foot 3D world shaders)
-    // - 0x71DD8B8B09060A81 / 0x2D037A047171BF3B (world-space brackets)
-    // - 0xB018D143700AB803 (4.5+: 0x96E5335E27592314) / 0x258B95AC99520C1F (null-output depth/stencil quad)
-    // - 0x4EF6DDB075A927FA (4.5+: 0xE262B84818F23EF6) (main menu hangar / loading screen quad)
-    if (isPrimaryCockpitHudShaderPair(vs_hash, ps_hash)) {
-        return true;
-    }
-    return vs_hash == 0xB7790CBFC6554097ull || // Flight HUD vector lines, altimeter ladder & pitch ladder (PS 8DEF46452FA459F5 / EDHM B1CA8D8EEF7C886D)
-           ((vs_hash == 0x5559BD94B6852E83ull &&
-             (ps_hash == 0xEA02FAC2BD6C643Cull || ps_hash == 0xE95634B0F61D218Full)) ||
-            (vs_hash == 0x8F0406C30FE7F2DCull &&
-             (ps_hash == 0xF98A4172A82672DDull || ps_hash == 0xE6E29EE4A860F7BEull))) || // Target & Own-Ship 3D schematic hologram billboards (cockpit-gated)
-           ((vs_hash == 0x9BFC7FD232328391ull || vs_hash == 0x72A645B0F8726E57ull) &&
-            ps_hash == 0xDBF1725726018F52ull) || // Supercruise space dust particles (kSpaceDust)
-           (vs_hash == 0xE904D334BC8B11EAull && ps_hash == 0x095030F27D2C362Aull);   // Normal-space dust particles (kNormalSpaceDust)
+    return edpe::edhm_hud::isHudShaderPairExact(vs_hash, ps_hash);
 }
 
 bool isGlassShaderPair(std::uint64_t vs_hash, std::uint64_t ps_hash) {
-    return ((vs_hash == 0xF512712C40D93C12ull || vs_hash == 0x546345D9FD8EFEC5ull) &&
-            (ps_hash == 0x4A71EB0D34E9F2EFull || ps_hash == 0xAFED1D4B087E18A9ull)) ||
-           ((vs_hash == 0x8C091FFD08644E02ull || vs_hash == 0x9B5E70DC18A70C28ull) &&
-            ps_hash == 0x70F56E2EB7032E1Aull);
+    return edpe::edhm_hud::isGlassShaderPairExact(vs_hash, ps_hash);
 }
 
 static inline bool isCandidateHudGlassOrStencilVs(std::uint64_t vs_hash) {
-    switch (vs_hash) {
-    // isPrimaryCockpitHudShaderPair
-    case 0x81216C77F90DEDD6ull: case 0x9A80F437CC6C9D3Cull:
-    case 0x1989E6D3B405FDE0ull:
-    case 0x925ACEDA0153AA5Bull:
-    case 0xE508648660A352B2ull: case 0x1A6EE8FA9FE4F7B6ull:
-    case 0x5DA53D8B0133341Eull: case 0x78851FEC3D9213EDull:
-    case 0xDF3503CD07F9B10Cull:
-    case 0x5453D19B6D362364ull:
-    case 0x44DDCDEBAEA137D8ull:
-    case 0xA2C2D5510BF1926Dull:
-    case 0x9B34C331902DC1EDull:
-    case 0x9611A454527F7FEBull:
-    case 0xB932058F26B76691ull:
-    case 0x2CECEC3065EF0D4Aull: case 0x0465548F9DE478A3ull:
-    case 0xF8D8A92E96419901ull:
-    case 0x1989B75BF034ECC3ull:
-    case 0xC7FA0C0F5DD49180ull: case 0x922068CF3AB866A7ull:
-    case 0xA47A3315FFF5E2E4ull:
-    case 0xCC5404AECB474CECull:
-    case 0x27CC03C6B975C020ull:
-    case 0x320587120A79EEC0ull:
-    case 0x1012E00B3CB44469ull:
-    case 0xA3E5D3FCBC1165F8ull:
-    case 0x1E8D013722FE71B8ull:
-    case 0x12382D2EA45E9632ull: case 0xF576B509683F05FCull:
-    case 0xC31238331D8AC3D4ull: case 0x9B1195D037242B7Aull:
-    // isHudShaderPair extra VS
-    case 0xB7790CBFC6554097ull:
-    case 0x5559BD94B6852E83ull: case 0x8F0406C30FE7F2DCull:
-    case 0x9BFC7FD232328391ull: case 0x72A645B0F8726E57ull:
-    case 0xE904D334BC8B11EAull:
-    // isGlassShaderPair
-    case 0xF512712C40D93C12ull: case 0x546345D9FD8EFEC5ull:
-    case 0x8C091FFD08644E02ull: case 0x9B5E70DC18A70C28ull:
-        return true;
-    default:
-        return false;
-    }
+    return edpe::edhm_hud::isCandidateHudGlassOrStencilVs(vs_hash);
 }
 
 inline constexpr char kHudHdrMergeShader[] = R"hlsl(
@@ -4613,10 +4519,50 @@ HudDrawResult observeHudDrawImpl(ID3D11DeviceContext* context, char kind, UINT i
         return HudDrawResult::GlassReplay;
     }
 
-    if (isHudShaderPair(vs_hash, ps_hash)) {
-        if (isConfirmedShipCockpitHudPair(vs_hash, ps_hash)) {
+    const bool exact_hud_match = isHudShaderPair(vs_hash, ps_hash);
+    bool tier1_hud_match = false;
+    if (!exact_hud_match && hud_first_match_seen) {
+        const auto edhmMode = static_cast<edpe::mod_compat::EdhmCompatMode>(
+            edpe::Config::instance().edhmCompatMode);
+        const bool edhmDetected = edpe::mod_compat::isEdhmDetectedFast();
+        if (edpe::edhm_hud::isEdhmTier1Armed(edhmMode, edhmDetected) &&
+            s_primary_shadow_state.isDepthWriteZero()) {
+            const bool cockpit_holo_latched =
+                (s_last_primary_cockpit_hud_frame != ~0ull &&
+                 motion_color_frame <= s_last_primary_cockpit_hud_frame + 2);
+            if (edpe::edhm_hud::isPairedHudVsForTier1Fallback(vs_hash, cockpit_holo_latched)) {
+                edpe::edhm_hud::HudCompatEvalContext evalCtx{};
+                evalCtx.mode = edhmMode;
+                evalCtx.edhmDetected = edhmDetected;
+                evalCtx.isHdrTarget = true;
+                evalCtx.pass35Latched = hud_first_match_seen;
+                evalCtx.cockpitHoloLatched = cockpit_holo_latched;
+                evalCtx.depthWriteZero = true;
+                evalCtx.isFrostedBackdrop = getFastBoundPsFrostedBackdrop(context);
+                evalCtx.isDarkenBlend = false;
+                tier1_hud_match =
+                    (edpe::edhm_hud::evaluateHudDrawCompat(vs_hash, ps_hash, evalCtx) ==
+                     edpe::edhm_hud::HudMatchKind::Tier1VsFallback);
+                if (tier1_hud_match) {
+                    static std::atomic<bool> s_logged_tier1{false};
+                    if (!s_logged_tier1.load(std::memory_order_relaxed) &&
+                        !s_logged_tier1.exchange(true, std::memory_order_acq_rel)) {
+                    edpe::mod_compat::recordHudCompatState(edhmMode, true, true);
+                    wchar_t t1Msg[192]{};
+                    swprintf_s(t1Msg,
+                        L"EDPE: EDHM Tier-1 Context-Gated VS Fallback matched VS=%016llX PS=%016llX",
+                        vs_hash, ps_hash);
+                        EdpeLog(t1Msg);
+                    }
+                }
+            }
+        }
+    }
+
+    if (exact_hud_match || tier1_hud_match) {
+        if (exact_hud_match && isConfirmedShipCockpitHudPair(vs_hash, ps_hash)) {
             s_last_primary_cockpit_hud_frame = motion_color_frame;
-        } else if (!isPrimaryCockpitHudShaderPair(vs_hash, ps_hash)) {
+        } else if (exact_hud_match && !isPrimaryCockpitHudShaderPair(vs_hash, ps_hash)) {
             const bool cockpit_hud_active =
                 (s_last_primary_cockpit_hud_frame != ~0ull &&
                  motion_color_frame <= s_last_primary_cockpit_hud_frame + 2) ||
@@ -16507,7 +16453,13 @@ void STDMETHODCALLTYPE observedOMSetDepthStencilState(
         if (g_is_evaluating_upscaler.load(std::memory_order_relaxed)) {
             s_primary_shadow_state.invalidate();
         } else {
-            s_primary_shadow_state.onOMSetDepthStencilState(pDepthStencilState, StencilRef);
+            bool depthWriteZero = false;
+            if (pDepthStencilState != nullptr) {
+                D3D11_DEPTH_STENCIL_DESC dsDesc{};
+                pDepthStencilState->GetDesc(&dsDesc);
+                depthWriteZero = (dsDesc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO);
+            }
+            s_primary_shadow_state.onOMSetDepthStencilState(pDepthStencilState, StencilRef, depthWriteZero);
         }
     }
 }

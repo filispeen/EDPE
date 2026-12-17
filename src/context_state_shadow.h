@@ -16,6 +16,7 @@ struct ContextShadowState {
     ID3D11VertexShader* vs = nullptr;
     bool dsValid = false;
     bool dsNonNull = false;
+    bool depthWriteZero = false;
     uint32_t stencilRef = 0u;
 
     void onVSSetShader(ID3D11VertexShader* shader) noexcept {
@@ -23,10 +24,16 @@ struct ContextShadowState {
         vsValid = true;
     }
 
-    void onOMSetDepthStencilState(const ID3D11DepthStencilState* state, uint32_t ref) noexcept {
+    void onOMSetDepthStencilState(const ID3D11DepthStencilState* state, uint32_t ref,
+                                  bool isDepthWriteZero = false) noexcept {
         dsNonNull = (state != nullptr);
+        depthWriteZero = (state != nullptr) && isDepthWriteZero;
         stencilRef = ref;
         dsValid = true;
+    }
+
+    bool isDepthWriteZero() const noexcept {
+        return dsValid && depthWriteZero;
     }
 
     void onClearState() noexcept {
@@ -44,6 +51,7 @@ struct ContextShadowState {
         vs = nullptr;
         dsValid = false;
         dsNonNull = false;
+        depthWriteZero = false;
         stencilRef = 0u;
     }
 

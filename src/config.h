@@ -16,6 +16,7 @@
 #include <windows.h>
 #include "profiler.h"
 #include "atomic_file.h"
+#include "mod_compat_logic.h"
 #include "renderdoc_support.h"
 
 namespace edpe {
@@ -342,6 +343,14 @@ public:
         while (!chainD3d11Val.empty() && std::iswspace(chainD3d11Val.back())) chainD3d11Val.pop_back();
         chainD3D11Dll = chainD3d11Val.empty() ? L"Auto" : std::move(chainD3d11Val);
 
+        wchar_t edhmModeBuf[32]{};
+        GetPrivateProfileStringW(L"HUD", L"EdhmCompatMode", L"Auto", edhmModeBuf, 32, path.c_str());
+        std::string edhmModeUtf8;
+        for (const wchar_t* pCh = edhmModeBuf; *pCh != L'\0'; ++pCh) {
+            if (*pCh < 128) edhmModeUtf8.push_back(static_cast<char>(*pCh));
+        }
+        edhmCompatMode = static_cast<int>(mod_compat::parseEdhmCompatMode(edhmModeUtf8));
+
         loadingScreenDancer = GetPrivateProfileIntW(L"LoadingScreen", L"DancerEnabled", 1, path.c_str()) != 0;
         loadingScreenDancerSpin = GetPrivateProfileIntW(L"LoadingScreen", L"DancerSpin", 1, path.c_str()) != 0;
         loadingScreenDancerAllHolograms = GetPrivateProfileIntW(L"LoadingScreen", L"DancerAllHolograms", 0, path.c_str()) != 0;
@@ -588,6 +597,9 @@ public:
         appendBool("ReShadeDisableLoadingCheck", reShadeDisableLoadingCheck);
         appendWide("ChainD3D11Dll", chainD3D11Dll.c_str());
         appendBool("AutoDiscoverProxy", autoDiscoverProxy);
+
+        appendSection("HUD");
+        appendStr("EdhmCompatMode", mod_compat::edhmCompatModeToString(static_cast<mod_compat::EdhmCompatMode>(edhmCompatMode)));
 
         appendSection("LoadingScreen");
         appendBool("DancerEnabled", loadingScreenDancer);
@@ -1234,6 +1246,7 @@ public:
     bool reShadeDisableLoadingCheck = true;
     std::wstring chainD3D11Dll = L"Auto";
     bool autoDiscoverProxy = false;
+    int edhmCompatMode = 0; // 0=Auto, 1=Force, 2=Off
 
     bool loadingScreenDancer = true;
     bool loadingScreenDancerSpin = true;

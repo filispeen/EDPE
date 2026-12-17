@@ -29,6 +29,7 @@ HMODULE loadSystemNvapi64();
 // Convenience policy helpers (fail-open, lock-free cached or lightweight).
 bool shouldStandDownFlipModel(bool flipModelRequested);
 bool isLocalNvapiDetected();
+bool isEdhmDetectedFast() noexcept;
 
 // Auto-discovery helper for [Proxy] AutoDiscoverProxy=1 (outside DllMain).
 std::wstring discoverProxyDllInGameDir();

@@ -16,6 +16,7 @@ namespace {
 std::mutex g_mutex;
 ModEcosystemSnapshot g_snapshot{};
 std::atomic<bool> g_logged_once{false};
+std::atomic<bool> g_edhm_detected_fast{false};
 
 std::string wideToUtf8(const std::wstring& ws) {
     if (ws.empty()) return {};
@@ -132,6 +133,7 @@ void scanRuntimeEcosystem(bool isWineOrProton) {
     }
     classifyLoadedModules(modulePaths, sysDir, gameDir, g_snapshot);
     parseLinuxLayerEnv(mangohud, vkBasalt, gamescope, dxvkCfg, g_snapshot);
+    g_edhm_detected_fast.store(g_snapshot.edhmDetected, std::memory_order_release);
 }
 
 void logModEcosystemOnce() {
@@ -179,6 +181,10 @@ bool shouldStandDownFlipModel(bool flipModelRequested) {
 bool isLocalNvapiDetected() {
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_snapshot.localNvapiDetected;
+}
+
+bool isEdhmDetectedFast() noexcept {
+    return g_edhm_detected_fast.load(std::memory_order_acquire);
 }
 
 std::wstring discoverProxyDllInGameDir() {

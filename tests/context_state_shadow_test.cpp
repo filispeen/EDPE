@@ -113,6 +113,18 @@ int main() {
     EXPECT_FALSE(hint.hasDs);
     EXPECT_FALSE(hint.dsNonNull);
 
+    // 7. depthWriteZero tracking (Phase 19.2)
+    state.invalidate();
+    EXPECT_FALSE(state.isDepthWriteZero());
+    state.onOMSetDepthStencilState(nullptr, 0x00u, true);
+    EXPECT_FALSE(state.isDepthWriteZero()); // nullptr DS uses D3D11 default DEPTH_WRITE_MASK_ALL
+    state.onOMSetDepthStencilState(fakeDs, 0x00u, false);
+    EXPECT_FALSE(state.isDepthWriteZero());
+    state.onOMSetDepthStencilState(fakeDs, 0x00u, true);
+    EXPECT_TRUE(state.isDepthWriteZero());
+    state.onClearState();
+    EXPECT_FALSE(state.isDepthWriteZero());
+
     std::cout << "All context_state_shadow checks passed successfully\n";
     return 0;
 }

@@ -2,6 +2,7 @@
 #include "config.h"
 #include "crash_logger.h"
 #include "log.h"
+#include "mod_compat.h"
 #include "system_dll.h"
 #include "ui.h"
 #include "context_census.h"
@@ -275,6 +276,15 @@ HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_
     }
     edpe::PerfTracker::instance().onPresentStart(swap_chain);
     ContextCensusOnPresent(swap_chain, frame, flags);
+    if (frame == 1) {
+        edpe::mod_compat::scanRuntimeEcosystem(edpe::isRunningUnderWine());
+        const auto& cfgForCompat = edpe::Config::instance();
+        edpe::mod_compat::recordHudCompatState(
+            static_cast<edpe::mod_compat::EdhmCompatMode>(cfgForCompat.edhmCompatMode),
+            false,
+            true);
+        edpe::mod_compat::logModEcosystemOnce();
+    }
     if (edpe::isRunningInEliteProcess() && (frame == 1 || (frame % 60) == 0)) {
         const auto& cfg = edpe::Config::instance();
         const auto& upscaler = edpe::UpscalerManager::instance();
@@ -307,6 +317,27 @@ HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_
     HRESULT fgPresentHr = S_OK;
     edpe::FgRuntime::instance().setFrameLimitFps(edpe::FrameLimiter::instance().targetFps());
     edpe::FgRuntime::instance().onPresent(swap_chain, sync_interval, flags, &presentedViaFgProxy, UiMenuVisible(), &fgPresentHr);
+    if (presentedViaFgProxy) {
+        static std::atomic<bool> s_fg_compat_checked{false};
+        if (!s_fg_compat_checked.load(std::memory_order_relaxed) &&
+            !s_fg_compat_checked.exchange(true, std::memory_order_acq_rel)) {
+            const auto snap = edpe::mod_compat::getSnapshot();
+            edpe::mod_compat::ConflictPolicyInput policyIn{};
+            policyIn.fgActive = true;
+            policyIn.frameLimiterActive = (edpe::FrameLimiter::instance().targetFps() > 0.0f);
+            policyIn.chainedDxgiActive = snap.dxgiChained;
+            const auto policy = edpe::mod_compat::evaluateConflictPolicy(snap, policyIn);
+            if (policy.infoReShadePausedByFg) {
+                EdpeLog(L"EDPE: Frame Generation active (D3D12ProxyPresenter); chained D3D11 ReShade is paused while FG presents and will resume if FG is disabled");
+            }
+            if (policy.warnSpecialKWithFg) {
+                EdpeLog(L"EDPE: WARNING: Special K detected alongside active Frame Generation; disable Special K when using EDPE Frame Generation to avoid resize deadlocks");
+            }
+            if (policy.warnExternalFpsLimiter) {
+                EdpeLog(L"EDPE: WARNING: external overlay/limiter (RTSS / Special K / MangoHud) detected with active FG/pacing; ensure external FPS cap is set to 0");
+            }
+        }
+    }
     const HRESULT result = presentedViaFgProxy ? fgPresentHr : original(swap_chain, sync_interval, flags);
     edpe::setLastD3D11HResult(result);
     ContextCensusAfterPresent(swap_chain, flags);
