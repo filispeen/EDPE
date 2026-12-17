@@ -231,7 +231,7 @@ bool UiProcessInput(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
         wparam == VK_F7 && !(lparam & (1LL << 30))) {
         cfg.showPerfOverlay = !cfg.showPerfOverlay;
         cfg.save();
-        EdpeLog(cfg.showPerfOverlay ? L"EDPE: F7 pressed — Performance HUD enabled" : L"EDPE: F7 pressed — Performance HUD disabled");
+        EdpeLog(cfg.showPerfOverlay ? L"EDPE: F7 pressed - Performance HUD enabled" : L"EDPE: F7 pressed - Performance HUD disabled");
         return true;
     }
     if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == VK_F7) return true;

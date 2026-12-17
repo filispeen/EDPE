@@ -23,14 +23,20 @@
 namespace edpe::cobra_camera {
 
 // RVA constants in EliteDangerous64.exe:
-//   Odyssey 4.5.0.0 ("Law & Disorder"):
+//   Odyssey 4.5.x (build 337764):
+//     0x0594B70 : view-constant refresh entry (camera in R8 / param_3)
+//   Odyssey 4.5.x (build 337574):
+//     0x0594BB0 : view-constant refresh entry (camera in R8 / param_3)
+//   Odyssey 4.5.0.0 ("Law & Disorder", build 337337):
 //     0x0594B10 : view-constant refresh entry (FUN_140594b10, camera in R8 / param_3)
 //   Odyssey 4.3.1.1 (legacy):
 //     0x05921F0 : view-constant refresh entry (FUN_1405921f0, camera in RCX / param_1)
 //     0x0592300 : mid-function tangent / matrix finalizer site
+constexpr uintptr_t kViewConstRefreshEntryRva337764 = 0x0594B70;
+constexpr uintptr_t kViewConstRefreshEntryRva337574 = 0x0594BB0;
 constexpr uintptr_t kViewConstRefreshEntryRva45     = 0x0594B10;
 constexpr uintptr_t kViewConstRefreshEntryRvaLegacy = 0x05921F0;
-constexpr uintptr_t kViewConstRefreshEntryRva       = kViewConstRefreshEntryRva45;
+constexpr uintptr_t kViewConstRefreshEntryRva       = kViewConstRefreshEntryRva337764;
 constexpr uintptr_t kViewConstRefreshSiteRva        = 0x0592300;
 
 // Deferred lighting shader hashes (Pass 35 / Deferred lighting CB2 slot 2):
@@ -1582,6 +1588,8 @@ public:
             bool cameraInR8;
         };
         constexpr RefreshHookCandidate kCandidates[] = {
+            { kViewConstRefreshEntryRva337764, true  },
+            { kViewConstRefreshEntryRva337574, true  },
             { kViewConstRefreshEntryRva45,     true  },
             { kViewConstRefreshEntryRvaLegacy, false },
         };
