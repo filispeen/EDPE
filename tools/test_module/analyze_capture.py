@@ -90,7 +90,7 @@ def main():
         modes = Counter(r["PresentMode"] for r in rs)
         modes_text = ", ".join("%s:%d%%" % (m.replace("Hardware: ", "HW ").replace("Composed: ", "Comp ")[:22],
                                             round(100 * c / len(rs))) for m, c in modes.most_common(2))
-        mean = st.mean(dt)  # zero-guard: a window of all-zero DisplayedTime must print cad 0.0, never raise (F1)
+        mean = st.mean(dt) if len(dt) > 5 else 0.0  # zero-guard: a window of all-zero DisplayedTime must print cad 0.0, never raise (F1); empty dt (all-unshown phase) must not reach st.mean and raise StatisticsError
         cad = (st.pstdev(dt) / mean) if len(dt) > 5 and mean > 0 else 0.0
         # when did the present mode last change inside this phase (seconds from phase start)
         last_change = ""
