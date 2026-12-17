@@ -749,9 +749,11 @@ function Show-Status([string]$repo, [string]$game) {
         if ($deployed -and (Test-Path (Join-Path $game 'edpe_debug.ini'))) { $m = Select-String -Path (Join-Path $game 'edpe_debug.ini') -Pattern '^Build=(.+)$' | Select-Object -First 1; if ($m) { $b = " ($($m.Matches[0].Groups[1].Value.Trim()))" } }
         "Deployed: $(if ($deployed) { "test build$b" } else { 'no' })"
         # Module presence and liveness (owner decision 2026-12-11): hashes of the
-        # deployed binaries, and the newest self-test report as the handshake proof -
-        # a report only exists if the module loaded and talked to the host. A live
-        # game session with an old report means the module never initialized.
+        # deployed binaries, and the newest completed report as the handshake proof -
+        # a completed report only exists if the module loaded and talked to the host.
+        # Completion proof: a self-test .json pairs with its .txt (the .txt closes last);
+        # a capture folder needs its summary.txt. A completed report proves the handshake
+        # regardless of age; age alone is a soft note, never a hard STALE verdict.
         foreach ($f in 'dxgi.dll', 'edpe_debug.dll') {
             $p = Join-Path $game $f
             if (Test-Path $p) {
@@ -761,15 +763,15 @@ function Show-Status([string]$repo, [string]$game) {
                 "$($f.PadRight(16)): not deployed"
             }
         }
-        $report = @(Get-ChildItem $game -Filter 'edpe-selftest-*.json' -File -EA SilentlyContinue) + @(Get-ChildItem $game -Filter 'edpe-capture-*' -Directory -EA SilentlyContinue) | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $report = @(Get-ChildItem $game -Filter 'edpe-selftest-*.json' -File -EA SilentlyContinue | Where-Object { Test-Path ($_.FullName -replace '\.json$', '.txt') }) + @(Get-ChildItem $game -Filter 'edpe-capture-*' -Directory -EA SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'summary.txt') }) | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         $running = Get-Process EliteDangerous64 -ErrorAction SilentlyContinue
         if ($report) {
             $ageMin = [math]::Round(((Get-Date) - $report.LastWriteTime).TotalMinutes, 1)
             "Last report : $($report.Name) ($ageMin min ago)"
-            if ($running -and $ageMin -gt 10) { 'Handshake   : STALE - game running but no report this session; module not initialized (check edpe.log for "EDPE debug: edpe_debug.dll loaded (developer test build)")' }
+            if ($running -and $ageMin -gt 10) { 'Handshake   : module answered (completed report on disk); none this session yet - check edpe.log for "EDPE debug: edpe_debug.dll loaded (developer test build)"' }
             elseif ($running) { 'Handshake   : live (module reported this session)' }
         } else {
-            "Last report : none$(if ($running) { ' - game running with no report; module not initialized (check edpe.log)' })"
+            "Last report : none$(if ($running) { ' - no report yet: module not initialized, or deployed with AutoRun=0 and nothing triggered (check edpe.log)' })"
         }
     }
     $builds = Join-Path $work 'builds'
