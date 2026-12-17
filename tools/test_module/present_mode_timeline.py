@@ -179,7 +179,10 @@ def analyse(csv_path, events_path, process):
     prev = None
     trans = 0
     last_arrow = None  # F4: kind of the most recent arrow; "(stuck)" only on a trailing FLIP->COPY
+    first_start = bounds[0][0] if bounds else None  # buckets' open-side filter (:148-154): rows before it belong to no phase
     for r, t in in_window:
+        if first_start is not None and t < first_start:
+            continue  # pre-first-phase rows are out of every bucket; an onset must be inside a measured phase
         cls = classify(r.get("PresentMode"))
         if prev is not None and cls != prev:
             arrow = "FLIP->COPY (judder onset)" if prev == FLIP else "COPY->FLIP (recovered)"
