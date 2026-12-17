@@ -902,8 +902,8 @@ void tick() {
 
 // ABI v2.3 wantsFrame, called by the host across the DLL once per presented frame
 // (EdpeDebugWantsFrame, debug_hook.cpp). Latch: Running or active capture or non-empty banner;
-// RunState::Done and statusText must NOT light it (they stick after the first run). Keep a pure
-// flag read — no I/O, no locks, no allocation. Banner expiry is cleared here because frame()
+// RunState::Done and statusText must NOT light it (they stick after the first run). Keep it at
+// no I/O, no locks, no allocation. Banner expiry is cleared here because frame()
 // stops running once wantsFrame goes false with the menu closed; without this clear the verdict
 // banner latches non-empty forever. Same condition and clock as capDrawBanner.
 int implWantsFrame() {
@@ -953,12 +953,16 @@ extern "C" __declspec(dllexport) int EdpeDebugInit(const EdpeDebugHost* host, Ed
     // refuses a half-filled table.
     // Size before version: an undersized host table makes the version read unsafe. The threshold
     // is the offset of the first optional member (dredArmed, ABI v2.1): every member this module
-    // calls *unconditionally* must be covered, but dredArmed/dredTrackedCount/wantsFrame are
-    // documented optional (api.h) and every call site null-checks them, so a v2.0 host that stops
-    // before dredArmed is accepted, not refused. Major must match exactly; a newer minor is
-    // accepted (appended members only — the module reads what its size threshold covers). v1 hosts
-    // (version < 2.0 packed) are refused, not adapted.
-    if (host->size < static_cast<uint32_t>(offsetof(EdpeDebugHost, dredArmed))) return 0;
+    // calls *unconditionally* must be covered, but dredArmed/dredTrackedCount are host-table
+    // members documented optional (api.h) and every module-side call site null-checks them, so a
+    // v2.0 host that stops before dredArmed is accepted, not refused. wantsFrame is the
+    // MODULE-table optional member (flows module→host; no module-side call site). Major must
+    // match exactly; a newer minor is accepted (appended members only — the module reads what its
+    // size threshold covers). v1 hosts (version < 2.0 packed) are refused, not adapted.
+    constexpr uint32_t HOST_TABLE_SIZE_MIN = static_cast<uint32_t>(offsetof(EdpeDebugHost, dredArmed));
+    static_assert(HOST_TABLE_SIZE_MIN == static_cast<uint32_t>(offsetof(EdpeDebugHost, dredArmed)),
+                  "gate pinned to first optional host member");
+    if (host->size < HOST_TABLE_SIZE_MIN) return 0;
     if ((host->version >> 16) != EDPE_DEBUG_API_MAJOR) return 0;
     // The host table lives on the host's stack during init: keep a copy, byte count clamped to
     // what the host declared (a newer host may append members; uncovered pointers stay NULL and

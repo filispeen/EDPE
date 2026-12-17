@@ -123,11 +123,6 @@ struct EdpeDebugHost {
     // then falls back to dredEnabled() only.
     int (*dredArmed)(void);                         // 1 once DRED settings were forced on this session
     int (*dredTrackedCount)(void);                  // bridge devices currently tracked for removal reporting
-
-    // ABI v2.3: the unreleased v2.2 host.wantsFrame member was removed here (never tagged,
-    // never shipped; historical note — there is no missing member in the layout below).
-    // wantsFrame flows module→host, so it lives on EdpeDebugModule below.
-    // If a v2.2 artifact ever ships, pin this removal behind a minor check instead.
 };
 
 struct EdpeDebugModule {
@@ -146,10 +141,12 @@ struct EdpeDebugModule {
     // in a shared header would give dxgi.dll and edpe_debug.dll one instance each — the host
     // would always read 0; hence this function pointer across the DLL boundary. Contract: the
     // host zero-fills this table before init() and null-checks at every call site — the
-    // null-check is the single compat contract, no size-gate constants. Hot-path rule:
-    // wantsFrame() MUST be a pure flag read — no I/O, no locks, no allocation; a blocking
-    // implementation defeats UiOnPresent's early return every frame.
-    int (*wantsFrame)(void);                        // 1 while a self-test runs or a capture banner is active
+    // null-check on top of the host's full zero-fill is the compat gate for wantsFrame.
+    // Hot-path rule: wantsFrame() MUST be no I/O, no locks, no allocation; a blocking
+    // implementation defeats UiOnPresent's early return every frame. Optional: an older module
+    // leaves it NULL (the host's size gate requires tick, below this slot), the host
+    // null-checks.
+    int (*wantsFrame)(void);                        // 1 while a self-test runs, a capture is active, or a banner is non-empty
 };
 
 // Exported by edpe_debug.dll. Returns nonzero on success.
