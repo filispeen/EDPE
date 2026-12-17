@@ -144,8 +144,8 @@ struct EdpeDebugModule {
     // null-check on top of the host's full zero-fill is the compat gate for wantsFrame.
     // Hot-path rule: wantsFrame() MUST be no I/O, no locks, no allocation; a blocking
     // implementation defeats UiOnPresent's early return every frame. Optional: an older module
-    // leaves it NULL (the host's size gate requires the table to include tick, at offset 24;
-    // wantsFrame sits above that gate), the host
+    // leaves it NULL (the host's size gate requires size >= offsetof(tick) = 24, declaring
+    // tick's slot; conforming modules report sizeof >= 32, which reads it), the host
     // null-checks.
     int (*wantsFrame)(void);                        // 1 while a self-test runs, a capture is active, or a banner is non-empty
 };
