@@ -126,8 +126,8 @@ def analyse(csv_path, events_path, process):
     else:
         bounds.sort(key=lambda b: b[0])  # bucket scan assumes ascending starts; events.csv rows can arrive out of order
 
-    # One filtered row set feeds every section (P3): drop unparseable stamps and teardown
-    # frames at/after capture_end (F2). The drop here is distinct from the bucket loop's
+    # One filtered row set feeds every section: drop unparseable stamps and teardown
+    # frames at/after capture_end. The drop here is distinct from the bucket loop's
     # pre-first-phase drop below: this one closes the window at the end, that one opens it.
     # in_window carries (row, t) pairs: t was computed once here with the original row index
     # for ts_map; downstream loops never recompute or re-index it.
@@ -138,7 +138,7 @@ def analyse(csv_path, events_path, process):
         if t is None:
             continue  # unparseable stamp: no time, belongs to no window
         if end_s is not None and t >= end_s:
-            continue  # teardown frames past capture_end (F2)
+            continue  # teardown frames past capture_end
         in_window.append((r, t))
 
     # Per-phase present-mode + unshown.
@@ -171,18 +171,18 @@ def analyse(csv_path, events_path, process):
         dom = classify(top[0][0]) if top else "?"
         print(f"  phase {label:<16} n={n:<5} unshown={100*na/n:4.1f}%  med={med:5.2f} p99={p99:5.2f}  [{dom}] {mode_txt}")
 
-    # Transition timeline over the same in-window rows as the buckets (F3): pre-first-phase and
+    # Transition timeline over the same in-window rows as the buckets: pre-first-phase and
     # post-capture_end rows are excluded here exactly as they are from the phase table, so an
     # onset printed here is an onset inside a measured phase. in_window rows all have a stamp,
     # so the old -1.0 unparseable-stamp marker path is gone with them.
     print("  transitions (flip<->copy):")
     prev = None
     trans = 0
-    last_arrow = None  # F4: kind of the most recent arrow; "(stuck)" only on a trailing FLIP->COPY
-    first_start = bounds[0][0] if bounds else None  # buckets' open-side filter (:148-154): rows before it belong to no phase
+    last_arrow = None  # Kind of the most recent arrow; "(stuck)" only on a trailing FLIP->COPY
+    first_start = bounds[0][0] if bounds else None  # buckets' open-side filter (the bucket loop above): rows before it belong to no phase
     for r, t in in_window:
         if first_start is not None and t < first_start:
-            continue  # pre-first-phase rows are out of every bucket; an onset must be inside a measured phase
+            continue
         cls = classify(r.get("PresentMode"))
         if prev is not None and cls != prev:
             arrow = "FLIP->COPY (judder onset)" if prev == FLIP else "COPY->FLIP (recovered)"
