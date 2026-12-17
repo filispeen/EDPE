@@ -4,10 +4,11 @@
 // that compile d3d12_bridge.cpp without this file still link.
 //
 // Gated at runtime by [Test] Dred in edpe.ini (default 0 = off). The flag lives in
-// g_edpeDredEnabled (atomic): the host hook refreshes it on its first Present and once a
-// second while armed (EdpeDredPoll's throttle), so ini-armed DRED works even with DEV=0 and
-// without edpe_debug.dll. The checkbox (hostSetDredEnabled) writes the key and updates the
-// cache directly. Never resolves paths inside DllMain (loader lock).
+// g_edpeDredEnabled (atomic): refreshed from EdpeDebugTick at most once a second (own stamp),
+// plus EdpeDredPoll's ~1 s re-read while armed, plus the gated wrappers at device creation, so
+// ini-armed DRED works even with DEV=0 and without edpe_debug.dll. The checkbox
+// (hostSetDredEnabled) writes the key and updates the cache directly. Never resolves paths
+// inside DllMain (loader lock).
 //
 // See tools/test_module/README.md.
 #pragma once
@@ -18,8 +19,8 @@
 
 #include <atomic>
 
-// [Test] Dred, cached. Written at the host hook's first Present and on every checkbox toggle;
-// refreshed through g_edpeDredFns.refresh on every call. Default 0: an off run makes no DRED calls.
+// [Test] Dred, cached. Written on every checkbox toggle; refreshed through g_edpeDredFns.refresh
+// ~1 s throttled by its callers. Default 0: an off run makes no DRED calls.
 inline std::atomic<bool> g_edpeDredEnabled{false};
 
 struct EdpeDredFns {
@@ -28,7 +29,7 @@ struct EdpeDredFns {
     void (*registerDevice)(ID3D12Device*, ID3D11Device*) = nullptr;
     void (*unregisterDevice)(ID3D12Device*) = nullptr;
     // Re-reads [Test] Dred from edpe.ini (beside dxgi.dll) and caches it in g_edpeDredEnabled.
-    // Called by EdpeDebugTick every Present, by EdpeDredPoll once a second while armed, and by
+    // Called by EdpeDebugTick at most once a second, by EdpeDredPoll once a second while armed, and by
     // the gated wrappers before reading the flag.
     void (*refresh)() = nullptr;
 };

@@ -431,9 +431,9 @@ void logTimeline(bool menuVisible) {
 } // namespace
 
 void EdpeDebugTick(bool devMode, bool menuVisible) {
-    // Refresh throttled to ~1 s (same budget as EdpeDredPoll's): ini-armed DRED still works with
-    // DEV=0 or without edpe_debug.dll, and a checkbox toggle lands within a second of the write
-    // (hostSetDredEnabled updates the cache directly, so the checkbox path is instant). The old
+    // Refresh throttled to ~1 s (its own stamp, independent of EdpeDredPoll's): ini-armed DRED still
+    // works with DEV=0 or without edpe_debug.dll, and a checkbox toggle lands within a second of the
+    // write (hostSetDredEnabled updates the cache directly, so the checkbox path is instant). The old
     // every-Present read was a disk hit per frame for the whole session (r10 ui.cpp:1706).
     // Relaxed atomics: EdpeDebugDredRefresh also runs from bridge init on another thread.
     // GetTickCount64: monotonic, no init.

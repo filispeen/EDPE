@@ -25,8 +25,9 @@ struct Tracked {
 std::mutex g_mutex;
 std::vector<Tracked> g_tracked;
 
-// [Test] Dred ini read on every call (path resolved once, call_once). Wrappers and EdpeDebugTick
-// trigger it; hostSetDredEnabled writes ini + cache directly. Render thread only, never DllMain.
+// [Test] Dred ini read on every call (path resolved once, call_once); every caller throttles, so
+// it never runs unthrottled on the frame path. Wrappers and EdpeDebugTick trigger it;
+// hostSetDredEnabled writes ini + cache directly. Render thread only, never DllMain.
 
 // Arming provenance: set once when applySettings succeeds on the system runtime or a device
 // factory (DRED settings apply to devices created after this point). Read by the developer
@@ -218,6 +219,8 @@ void EdpeDebugDredRefresh() {
         s_ini = dir / L"edpe.ini";
     });
     // Flag read on every call: the checkbox writes ini then stores the cache; a once-cached read could undo a second toggle.
+    // Every caller throttles (EdpeDebugTick's ~1 s stamp, EdpeDredPoll's own stamp, wrappers at device
+    // creation only), so this never runs unthrottled on the frame path.
     const bool on = GetPrivateProfileIntW(L"Test", L"Dred", 0, s_ini.c_str()) != 0;
     g_edpeDredEnabled.store(on, std::memory_order_relaxed);
 }
