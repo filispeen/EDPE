@@ -527,8 +527,15 @@ void cbPadReader(uintptr_t padObj, int readerIdx, int retCode, const PadOwnerFie
 #ifdef _WIN32
 void winLogSink(const char* utf8Line) {
     if (!utf8Line || !*utf8Line) return;
-    EdpeLogWriteRaw(utf8Line);
-    EdpeLogWriteRaw("\n");
+    wchar_t wbuf[1024]{};
+    const int n = MultiByteToWideChar(
+        CP_UTF8, 0, utf8Line, -1, wbuf, static_cast<int>(sizeof(wbuf) / sizeof(wbuf[0])));
+    if (n > 1) {
+        EdpeLog(wbuf);
+    } else {
+        EdpeLogWriteRaw(utf8Line);
+        EdpeLogWriteRaw("\r\n");
+    }
 }
 #endif
 

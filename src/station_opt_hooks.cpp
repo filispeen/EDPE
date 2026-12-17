@@ -387,56 +387,94 @@ bool installHooks(const HookCallbacks& cb) noexcept {
     const auto base = reinterpret_cast<uintptr_t>(exeMod);
 
     // 1. Fail-closed verification BEFORE patching a single byte of game memory.
-    const uintptr_t storeAddr = base + kStoreHookRva;
-    size_t storeAvail = 0;
-    if (!queryExecutableSpan(storeAddr, kStoreMinVerifySpan, &storeAvail)) {
-        EdpeLog(L"EDPE [StationOpt]: stand-down — admission store RVA 0x439F860 unreadable");
-        return false;
+    const EngineRvaProfile* matchedProfile = nullptr;
+    wchar_t firstFailure[192]{};
+    for (const auto& prof : kBuildProfiles) {
+        const uintptr_t storeAddr = base + prof.storeHookRva;
+        size_t storeAvail = 0;
+        if (!queryExecutableSpan(storeAddr, kStoreMinVerifySpan, &storeAvail)) {
+            if (firstFailure[0] == L'\0') {
+                swprintf_s(firstFailure,
+                    L"EDPE [StationOpt]: stand-down - admission store RVA 0x%llX unreadable (build %u)",
+                    static_cast<unsigned long long>(prof.storeHookRva), prof.buildNumber);
+            }
+            continue;
+        }
+        const auto storeVer = verifyStoreInstall(reinterpret_cast<const uint8_t*>(storeAddr), storeAvail);
+        if (storeVer.verdict != HookInstallVerdict::kOk) {
+            if (firstFailure[0] == L'\0') {
+                swprintf_s(firstFailure,
+                    L"EDPE [StationOpt]: stand-down - admission store pin/witness mismatch (build %u verdict=%u mask=0x%X)",
+                    prof.buildNumber, static_cast<unsigned>(storeVer.verdict), storeVer.failedWitnessMask);
+            }
+            continue;
+        }
+
+        bool padsOk = true;
+        for (size_t i = 0; i < prof.padReaderRvas.size(); ++i) {
+            const uintptr_t padAddr = base + prof.padReaderRvas[i];
+            size_t avail = 0;
+            if (!queryExecutableSpan(padAddr, kPadProloguePin.size(), &avail)) {
+                if (firstFailure[0] == L'\0') {
+                    swprintf_s(firstFailure,
+                        L"EDPE [StationOpt]: stand-down - pad reader r%zu unreadable (build %u)",
+                        i, prof.buildNumber);
+                }
+                padsOk = false;
+                break;
+            }
+            const auto padVer = verifyPadInstall(reinterpret_cast<const uint8_t*>(padAddr), avail);
+            if (padVer != HookInstallVerdict::kOk) {
+                if (firstFailure[0] == L'\0') {
+                    swprintf_s(firstFailure,
+                        L"EDPE [StationOpt]: stand-down - pad reader r%zu prologue mismatch (build %u)",
+                        i, prof.buildNumber);
+                }
+                padsOk = false;
+                break;
+            }
+        }
+        if (!padsOk) continue;
+
+        const uintptr_t rigAddr = base + prof.rigVetoHookRva;
+        size_t rigAvail = 0;
+        if (!queryExecutableSpan(rigAddr, 16u, &rigAvail)) {
+            if (firstFailure[0] == L'\0') {
+                swprintf_s(firstFailure,
+                    L"EDPE [StationOpt]: stand-down - rig veto RVA 0x%llX unreadable (build %u)",
+                    static_cast<unsigned long long>(prof.rigVetoHookRva), prof.buildNumber);
+            }
+            continue;
+        }
+
+        bool prodBOk = true;
+        for (size_t i = 0; i < prof.producerBVetoRvas.size(); ++i) {
+            size_t pAvail = 0;
+            if (!queryExecutableSpan(base + prof.producerBVetoRvas[i], 16u, &pAvail)) {
+                if (firstFailure[0] == L'\0') {
+                    swprintf_s(firstFailure,
+                        L"EDPE [StationOpt]: stand-down - producer-B[%zu] unreadable (build %u)",
+                        i, prof.buildNumber);
+                }
+                prodBOk = false;
+                break;
+            }
+        }
+        if (!prodBOk) continue;
+
+        matchedProfile = &prof;
+        break;
     }
-    const auto storeVer = verifyStoreInstall(reinterpret_cast<const uint8_t*>(storeAddr), storeAvail);
-    if (storeVer.verdict != HookInstallVerdict::kOk) {
-        wchar_t msg[192]{};
-        swprintf_s(msg,
-            L"EDPE [StationOpt]: stand-down — admission store pin/witness mismatch (verdict=%u mask=0x%X)",
-            static_cast<unsigned>(storeVer.verdict), storeVer.failedWitnessMask);
-        EdpeLog(msg);
+
+    if (!matchedProfile) {
+        EdpeLog(firstFailure[0] != L'\0'
+            ? firstFailure
+            : L"EDPE [StationOpt]: stand-down - no matching Elite build RVA profile");
         return false;
     }
 
-    for (size_t i = 0; i < kPadReaderRvas.size(); ++i) {
-        const uintptr_t padAddr = base + kPadReaderRvas[i];
-        size_t avail = 0;
-        if (!queryExecutableSpan(padAddr, kPadProloguePin.size(), &avail)) {
-            wchar_t msg[160]{};
-            swprintf_s(msg, L"EDPE [StationOpt]: stand-down — pad reader r%zu unreadable", i);
-            EdpeLog(msg);
-            return false;
-        }
-        const auto padVer = verifyPadInstall(reinterpret_cast<const uint8_t*>(padAddr), avail);
-        if (padVer != HookInstallVerdict::kOk) {
-            wchar_t msg[160]{};
-            swprintf_s(msg, L"EDPE [StationOpt]: stand-down — pad reader r%zu prologue mismatch", i);
-            EdpeLog(msg);
-            return false;
-        }
-    }
-
-    const uintptr_t rigAddr = base + kRigVetoHookRva;
-    size_t rigAvail = 0;
-    if (!queryExecutableSpan(rigAddr, 16u, &rigAvail)) {
-        EdpeLog(L"EDPE [StationOpt]: stand-down — rig veto RVA 0x43A8840 unreadable");
-        return false;
-    }
-
-    for (size_t i = 0; i < kProducerBVetoRvas.size(); ++i) {
-        size_t pAvail = 0;
-        if (!queryExecutableSpan(base + kProducerBVetoRvas[i], 16u, &pAvail)) {
-            wchar_t msg[160]{};
-            swprintf_s(msg, L"EDPE [StationOpt]: stand-down — producer-B[%zu] unreadable", i);
-            EdpeLog(msg);
-            return false;
-        }
-    }
+    const uintptr_t storeAddr = base + matchedProfile->storeHookRva;
+    const uintptr_t rigAddr = base + matchedProfile->rigVetoHookRva;
 
     // 2. Keep all gates closed during installation (gate-first).
     g_storeGate.store(0u, std::memory_order_release);
@@ -449,7 +487,7 @@ bool installHooks(const HookCallbacks& cb) noexcept {
             reinterpret_cast<void*>(storeAddr),
             reinterpret_cast<void*>(&detourAdmissionStore),
             reinterpret_cast<void**>(&g_origStore))) {
-        EdpeLog(L"EDPE [StationOpt]: stand-down — failed to patch admission store hook");
+        EdpeLog(L"EDPE [StationOpt]: stand-down - failed to patch admission store hook");
         return false;
     }
 
@@ -461,10 +499,10 @@ bool installHooks(const HookCallbacks& cb) noexcept {
     };
     for (size_t i = 0; i < 4; ++i) {
         if (!installOneWithRelay(g_padHooks[i], &g_padRelays[i],
-                reinterpret_cast<void*>(base + kPadReaderRvas[i]),
+                reinterpret_cast<void*>(base + matchedProfile->padReaderRvas[i]),
                 padDetours[i],
                 reinterpret_cast<void**>(&g_origPad[i]))) {
-            EdpeLog(L"EDPE [StationOpt]: stand-down — failed to patch pad reader hook");
+            EdpeLog(L"EDPE [StationOpt]: stand-down - failed to patch pad reader hook");
             uninstallHooks();
             return false;
         }
@@ -474,7 +512,7 @@ bool installHooks(const HookCallbacks& cb) noexcept {
             reinterpret_cast<void*>(rigAddr),
             reinterpret_cast<void*>(&detourRigVeto),
             reinterpret_cast<void**>(&g_origRig))) {
-        EdpeLog(L"EDPE [StationOpt]: stand-down — failed to patch rig veto hook");
+        EdpeLog(L"EDPE [StationOpt]: stand-down - failed to patch rig veto hook");
         uninstallHooks();
         return false;
     }
@@ -485,17 +523,20 @@ bool installHooks(const HookCallbacks& cb) noexcept {
     };
     for (size_t i = 0; i < 2; ++i) {
         if (!installOneWithRelay(g_prodBHooks[i], &g_prodBRelays[i],
-                reinterpret_cast<void*>(base + kProducerBVetoRvas[i]),
+                reinterpret_cast<void*>(base + matchedProfile->producerBVetoRvas[i]),
                 prodBDetours[i],
                 reinterpret_cast<void**>(&g_origProdB[i]))) {
-            EdpeLog(L"EDPE [StationOpt]: stand-down — failed to patch producer-B hook");
+            EdpeLog(L"EDPE [StationOpt]: stand-down - failed to patch producer-B hook");
             uninstallHooks();
             return false;
         }
     }
 
     g_installed.store(true, std::memory_order_release);
-    EdpeLog(L"EDPE [StationOpt]: engine hooks installed (build 337337 verified, gate-first)");
+    wchar_t okMsg[128]{};
+    swprintf_s(okMsg, L"EDPE [StationOpt]: engine hooks installed (build %u verified, gate-first)",
+        matchedProfile->buildNumber);
+    EdpeLog(okMsg);
     return true;
 }
 

@@ -235,7 +235,7 @@ bool UiProcessInput(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
         wparam == VK_F7 && !(lparam & (1LL << 30))) {
         cfg.showPerfOverlay = !cfg.showPerfOverlay;
         cfg.save();
-        EdpeLog(cfg.showPerfOverlay ? L"EDPE: F7 pressed — Performance HUD enabled" : L"EDPE: F7 pressed — Performance HUD disabled");
+        EdpeLog(cfg.showPerfOverlay ? L"EDPE: F7 pressed - Performance HUD enabled" : L"EDPE: F7 pressed - Performance HUD disabled");
         return true;
     }
     if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == VK_F7) return true;
@@ -4268,7 +4268,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             ImGui::TextColored(pal.textMuted, "Status: Active (EDPE Plugin ABI v%u)", EDPE_PLUGIN_ABI_VERSION);
                             if (p.onImGuiTabEx) {
                                 static const EdpeUiApi kPluginUiApi{
-                                    EDPE_UI_API_VERSION,
+                                    EDPE_UI_API_VERSION_V2,
                                     [](const char* text) {
                                         if (text) ImGui::TextUnformatted(text);
                                     },
@@ -4288,9 +4288,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     },
                                     [](const char* label, int* currentItem, const char* const* items, int itemsCount) {
                                         return (label && currentItem && items && itemsCount > 0)
-                                                   ? ImGui::Combo(label, currentItem, items, itemsCount)
-                                                   : false;
+                                                ? ImGui::Combo(label, currentItem, items, itemsCount)
+                                                : false;
                                     },
+                                    [](bool disabled) { ImGui::BeginDisabled(disabled); },
+                                    []() { ImGui::EndDisabled(); },
                                 };
                                 p.onImGuiTabEx(&kPluginUiApi);
                             } else if (p.onImGuiTab) {

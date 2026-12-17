@@ -11,38 +11,64 @@
 namespace edpe::station_opt {
 
 // ============================================================================
-// Elite Dangerous 4.5.0.0 (build 337337) Engine RVAs & Prologue/Witness Pins
+// Elite Dangerous 4.5.x Engine RVAs & Prologue/Witness Pins
 // ============================================================================
 
-inline constexpr uintptr_t kStoreHookRva = 0x439F860ull;
+struct EngineRvaProfile {
+    uint32_t buildNumber;
+    uintptr_t storeHookRva;
+    std::array<uintptr_t, 4> padReaderRvas;
+    uintptr_t rigVetoHookRva;
+    std::array<uintptr_t, 2> producerBVetoRvas;
+};
+
+// Ordered newest-first; installHooks() selects the first profile whose
+// prologue and witness pins verify cleanly against the live executable.
+inline constexpr std::array<EngineRvaProfile, 3> kBuildProfiles = {{
+    {
+        337764u,
+        0x439FEA0ull,
+        { 0x12F0900ull, 0x12F7D90ull, 0x12F7BF0ull, 0x12F8130ull },
+        0x43A8E80ull,
+        { 0x43A0C60ull, 0x370ED20ull },
+    },
+    {
+        337574u,
+        0x439FB40ull,
+        { 0x12F0820ull, 0x12F7CF0ull, 0x12F7B50ull, 0x12F8090ull },
+        0x43A8B20ull,
+        { 0x43A0900ull, 0x370EA20ull },
+    },
+    {
+        337337u,
+        0x439F860ull,
+        { 0x12F0520ull, 0x12F79F0ull, 0x12F7850ull, 0x12F7D90ull },
+        0x43A8840ull,
+        { 0x43A0620ull, 0x370D280ull },
+    },
+}};
+
+inline constexpr uintptr_t kStoreHookRva = kBuildProfiles[0].storeHookRva;
 inline constexpr std::array<uint8_t, 16> kStoreProloguePin = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x41,
     0x57, 0x48, 0x8D, 0xAC, 0x24, 0x68, 0xFE, 0xFF
 };
 
-inline constexpr size_t kStoreWitnessArg5Off        = 0x439F889ull - kStoreHookRva; // 0x029
-inline constexpr size_t kStoreWitnessNode18Off      = 0x439F8BDull - kStoreHookRva; // 0x05D
-inline constexpr size_t kStoreWitnessAdmitted234Off = 0x439FE27ull - kStoreHookRva; // 0x5C7
-inline constexpr size_t kStoreWitnessViewMask208Off = 0x439FE3Dull - kStoreHookRva; // 0x5DD
+inline constexpr size_t kStoreWitnessArg5Off        = 0x029u;
+inline constexpr size_t kStoreWitnessNode18Off      = 0x05Du;
+inline constexpr size_t kStoreWitnessAdmitted234Off = 0x5C7u;
+inline constexpr size_t kStoreWitnessViewMask208Off = 0x5DDu;
 inline constexpr size_t kStoreMinVerifySpan         = kStoreWitnessViewMask208Off + 12u;
 
-inline constexpr std::array<uintptr_t, 4> kPadReaderRvas = {
-    0x12F0520ull, // r0
-    0x12F79F0ull, // r1
-    0x12F7850ull, // r2
-    0x12F7D90ull, // r3
-};
+inline constexpr std::array<uintptr_t, 4> kPadReaderRvas = kBuildProfiles[0].padReaderRvas;
 inline constexpr std::array<uint8_t, 6> kPadProloguePin = {
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x20
 };
 
-inline constexpr uintptr_t kRigVetoHookRva = 0x43A8840ull;
-inline constexpr std::array<uintptr_t, 2> kProducerBVetoRvas = {
-    0x43A0620ull,
-    0x370D280ull,
-};
+inline constexpr uintptr_t kRigVetoHookRva = kBuildProfiles[0].rigVetoHookRva;
+inline constexpr std::array<uintptr_t, 2> kProducerBVetoRvas = kBuildProfiles[0].producerBVetoRvas;
 
-// Internal Cobra struct offsets (build 337337, verified via Ghidra on 0x439F860 / 0x43A8840)
+// Internal Cobra struct offsets (verified on 4.5.x builds 337337 / 337574 / 337764)
 inline constexpr size_t kNodeNameOffset          = 0x00u;  // *(node + 0x00) -> const char* name
 inline constexpr size_t kNodeMeshDescOffset      = 0x08u;  // *(node + 0x08) -> mesh/bounds descriptor
 inline constexpr size_t kMeshDescLocalSphereOff  = 0x20u;  // *(meshDesc + 0x20) -> float[4] (lx, ly, lz, r)
