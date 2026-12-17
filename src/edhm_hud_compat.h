@@ -2,7 +2,11 @@
 
 #include "mod_compat_logic.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <string_view>
+#include <vector>
 
 namespace edpe::edhm_hud {
 
@@ -160,10 +164,89 @@ inline constexpr bool isPairedHudVsForTier1Fallback(uint64_t vsHash, bool cockpi
     }
 }
 
+// VIS-04 resolution-independent frosted-backdrop t0 heuristic:
+// Cobra blurs the HDR scene into a 1/8-resolution mip (e.g. 240x135 at 1080p, 320x180 at 1440p,
+// 480x270 at 4K, 430x180 at 3440x1440) and binds it to PS t0 for frosted HUD panels.
+inline constexpr bool isBlurredHdrBackdropTextureSize(uint32_t texW,
+                                                      uint32_t texH,
+                                                      uint32_t renderW,
+                                                      uint32_t renderH) noexcept {
+    if (renderW < 64u || renderH < 64u || texW == 0u || texH == 0u) {
+        return false;
+    }
+    const uint32_t expectedW = renderW / 8u;
+    const uint32_t expectedH = renderH / 8u;
+    const uint32_t diffW = (texW >= expectedW) ? (texW - expectedW) : (expectedW - texW);
+    const uint32_t diffH = (texH >= expectedH) ? (texH - expectedH) : (expectedH - texH);
+    return diffW <= 2u && diffH <= 2u;
+}
+
+inline std::vector<uint64_t> parseHexShaderHashList(std::string_view raw) {
+    std::vector<uint64_t> out;
+    size_t i = 0;
+    while (i < raw.size()) {
+        while (i < raw.size() &&
+               (raw[i] == ',' || raw[i] == ';' || std::isspace(static_cast<unsigned char>(raw[i])))) {
+            ++i;
+        }
+        const size_t start = i;
+        while (i < raw.size() &&
+               raw[i] != ',' && raw[i] != ';' && !std::isspace(static_cast<unsigned char>(raw[i]))) {
+            ++i;
+        }
+        std::string_view tok = raw.substr(start, i - start);
+        if (tok.size() >= 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
+            tok.remove_prefix(2);
+        }
+        if (tok.empty() || tok.size() > 16) {
+            continue;
+        }
+        uint64_t val = 0;
+        bool ok = true;
+        for (char c : tok) {
+            uint64_t digit = 0;
+            if (c >= '0' && c <= '9') digit = static_cast<uint64_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') digit = static_cast<uint64_t>(10 + (c - 'a'));
+            else if (c >= 'A' && c <= 'F') digit = static_cast<uint64_t>(10 + (c - 'A'));
+            else { ok = false; break; }
+            val = (val << 4) | digit;
+        }
+        if (ok && val != 0) {
+            out.push_back(val);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+struct CustomHudShaderAllowlist {
+    std::vector<uint64_t> pixelShaders;
+    std::vector<uint64_t> vertexShaders;
+
+    bool empty() const noexcept {
+        return pixelShaders.empty() && vertexShaders.empty();
+    }
+
+    bool matches(uint64_t vsHash, uint64_t psHash) const noexcept {
+        if (vsHash != 0 && !vertexShaders.empty() &&
+            std::binary_search(vertexShaders.begin(), vertexShaders.end(), vsHash)) {
+            return true;
+        }
+        if (psHash != 0 && !pixelShaders.empty() &&
+            std::binary_search(pixelShaders.begin(), pixelShaders.end(), psHash)) {
+            return true;
+        }
+        return false;
+    }
+};
+
 enum class HudMatchKind {
     None = 0,
     ExactMatch = 1,
-    Tier1VsFallback = 2
+    Tier1VsFallback = 2,
+    CustomAllowlist = 3,
+    StructuralMatch = 4
 };
 
 struct HudCompatEvalContext {
@@ -174,7 +257,10 @@ struct HudCompatEvalContext {
     bool cockpitHoloLatched = false;
     bool depthWriteZero = false;
     bool isFrostedBackdrop = false;
+    bool isBlurredBackdropT0 = false;
     bool isDarkenBlend = false;
+    bool structuralHudMatchEnabled = true;
+    const CustomHudShaderAllowlist* customAllowlist = nullptr;
 };
 
 inline constexpr bool isEdhmTier1Armed(mod_compat::EdhmCompatMode mode, bool edhmDetected) noexcept {
@@ -185,23 +271,32 @@ inline constexpr bool isEdhmTier1Armed(mod_compat::EdhmCompatMode mode, bool edh
     }
 }
 
-inline constexpr HudMatchKind evaluateHudDrawCompat(uint64_t vsHash,
-                                                    uint64_t psHash,
-                                                    const HudCompatEvalContext& ctx) noexcept {
+inline HudMatchKind evaluateHudDrawCompat(uint64_t vsHash,
+                                          uint64_t psHash,
+                                          const HudCompatEvalContext& ctx) noexcept {
     if (!ctx.isHdrTarget || vsHash == 0) {
         return HudMatchKind::None;
     }
     if (isHudShaderPairExact(vsHash, psHash)) {
         return HudMatchKind::ExactMatch;
     }
-    if (!isEdhmTier1Armed(ctx.mode, ctx.edhmDetected)) {
+    if (ctx.isFrostedBackdrop || ctx.isDarkenBlend ||
+        (ctx.structuralHudMatchEnabled && ctx.isBlurredBackdropT0)) {
         return HudMatchKind::None;
     }
-    if (!ctx.pass35Latched || !ctx.depthWriteZero || ctx.isFrostedBackdrop || ctx.isDarkenBlend) {
+    if (ctx.pass35Latched && ctx.customAllowlist && ctx.customAllowlist->matches(vsHash, psHash)) {
+        return HudMatchKind::CustomAllowlist;
+    }
+    if (!ctx.pass35Latched || !ctx.depthWriteZero) {
         return HudMatchKind::None;
     }
-    if (isPairedHudVsForTier1Fallback(vsHash, ctx.cockpitHoloLatched)) {
+    if (isEdhmTier1Armed(ctx.mode, ctx.edhmDetected) &&
+        isPairedHudVsForTier1Fallback(vsHash, ctx.cockpitHoloLatched)) {
         return HudMatchKind::Tier1VsFallback;
+    }
+    if (ctx.structuralHudMatchEnabled &&
+        isPairedHudVsForTier1Fallback(vsHash, ctx.cockpitHoloLatched)) {
+        return HudMatchKind::StructuralMatch;
     }
     return HudMatchKind::None;
 }

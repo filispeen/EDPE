@@ -104,6 +104,7 @@ int main() {
     {
         auto autoNoEdhm = ctx;
         autoNoEdhm.edhmDetected = false;
+        autoNoEdhm.structuralHudMatchEnabled = false;
         EXPECT_TRUE(evaluateHudDrawCompat(0x1989B75BF034ECC3ull, kMutatedEdhmPs, autoNoEdhm) == HudMatchKind::None);
 
         auto forceNoEdhm = autoNoEdhm;
@@ -112,6 +113,7 @@ int main() {
 
         auto offWithEdhm = ctx;
         offWithEdhm.mode = EdhmCompatMode::Off;
+        offWithEdhm.structuralHudMatchEnabled = false;
         EXPECT_TRUE(evaluateHudDrawCompat(0x1989B75BF034ECC3ull, kMutatedEdhmPs, offWithEdhm) == HudMatchKind::None);
     }
 
@@ -121,6 +123,61 @@ int main() {
         offCtx.mode = EdhmCompatMode::Off;
         EXPECT_TRUE(evaluateHudDrawCompat(0x1989B75BF034ECC3ull, 0xDB79AE788E049DFDull, offCtx) == HudMatchKind::ExactMatch);
         EXPECT_TRUE(evaluateHudDrawCompat(0x5559BD94B6852E83ull, 0xEA02FAC2BD6C643Cull, offCtx) == HudMatchKind::ExactMatch);
+    }
+
+    // 7. Phase 19.3: VIS-04 resolution-independent blurred HDR t0 backdrop size check
+    EXPECT_TRUE(isBlurredHdrBackdropTextureSize(240, 135, 1920, 1080));   // 1080p
+    EXPECT_TRUE(isBlurredHdrBackdropTextureSize(320, 180, 2560, 1440));   // 1440p
+    EXPECT_TRUE(isBlurredHdrBackdropTextureSize(480, 270, 3840, 2160));   // 4K
+    EXPECT_TRUE(isBlurredHdrBackdropTextureSize(430, 180, 3440, 1440));   // Ultrawide
+    EXPECT_TRUE(isBlurredHdrBackdropTextureSize(242, 133, 1920, 1080));   // +/- 2px tolerance
+    EXPECT_FALSE(isBlurredHdrBackdropTextureSize(243, 135, 1920, 1080));  // > 2px
+    EXPECT_FALSE(isBlurredHdrBackdropTextureSize(128, 128, 1920, 1080));  // UI icon
+    EXPECT_FALSE(isBlurredHdrBackdropTextureSize(1920, 1080, 1920, 1080));// Fullscreen
+    EXPECT_FALSE(isBlurredHdrBackdropTextureSize(0, 0, 1920, 1080));      // Zero tex
+    EXPECT_FALSE(isBlurredHdrBackdropTextureSize(8, 8, 32, 32));          // Tiny render target
+
+    // 8. Phase 19.3: Custom [HUD] hex shader allowlist parser and matching
+    {
+        const auto parsed = parseHexShaderHashList("0x1122334455667788, AABBCCDDEEFF0011 ; invalid, 0x0, 0x1122334455667788");
+        EXPECT_TRUE(parsed.size() == 2);
+        EXPECT_TRUE(parsed[0] == 0x1122334455667788ull);
+        EXPECT_TRUE(parsed[1] == 0xAABBCCDDEEFF0011ull);
+
+        CustomHudShaderAllowlist allow{};
+        allow.pixelShaders = parsed;
+        allow.vertexShaders = parseHexShaderHashList("0xFEEDFACECAFEBABE");
+        EXPECT_TRUE(allow.matches(0x1234ull, 0x1122334455667788ull));
+        EXPECT_TRUE(allow.matches(0xFEEDFACECAFEBABEull, 0x5678ull));
+        EXPECT_FALSE(allow.matches(0x1234ull, 0x5678ull));
+
+        auto customCtx = ctx;
+        customCtx.edhmDetected = false;
+        customCtx.structuralHudMatchEnabled = false;
+        customCtx.customAllowlist = &allow;
+        EXPECT_TRUE(evaluateHudDrawCompat(0xFEEDFACECAFEBABEull, 0x9999ull, customCtx) == HudMatchKind::CustomAllowlist);
+
+        // Must still reject blurred t0 backdrop when structuralHudMatchEnabled is on
+        auto blurredCtx = customCtx;
+        blurredCtx.structuralHudMatchEnabled = true;
+        blurredCtx.isBlurredBackdropT0 = true;
+        EXPECT_TRUE(evaluateHudDrawCompat(0xFEEDFACECAFEBABEull, 0x9999ull, blurredCtx) == HudMatchKind::None);
+    }
+
+    // 9. Phase 19.3: StructuralMatch covers Frontier PS churn when EDHM is not installed
+    {
+        auto structCtx = ctx;
+        structCtx.edhmDetected = false;
+        structCtx.structuralHudMatchEnabled = true;
+        EXPECT_TRUE(evaluateHudDrawCompat(0x1989B75BF034ECC3ull, kMutatedEdhmPs, structCtx) == HudMatchKind::StructuralMatch);
+
+        auto blurredStruct = structCtx;
+        blurredStruct.isBlurredBackdropT0 = true;
+        EXPECT_TRUE(evaluateHudDrawCompat(0x1989B75BF034ECC3ull, kMutatedEdhmPs, blurredStruct) == HudMatchKind::None);
+
+        auto offStruct = structCtx;
+        offStruct.structuralHudMatchEnabled = false;
+        EXPECT_TRUE(evaluateHudDrawCompat(0x1989B75BF034ECC3ull, kMutatedEdhmPs, offStruct) == HudMatchKind::None);
     }
 
     std::cout << "All edhm_hud_compat_test checks passed successfully\n";

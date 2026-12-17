@@ -179,6 +179,46 @@ int main() {
         EXPECT_TRUE(logBlock.find("------------------------------------------------------------") != std::string::npos);
     }
 
+    // 7. Phase 19.3: Read-only d3dx.ini diagnostics parser
+    {
+        const char* cleanIni =
+            "; 3Dmigoto EDHM config\n"
+            "[System]\n"
+            "; proxy_d3d11 = dxgi.dll\n"
+            "[ShaderOverrideCockpit]\n"
+            "hash = 12345678\n"
+            "[ShaderOverrideRadar]\n"
+            "hash = 87654321\n";
+        const auto d1 = parseD3dxIniDiagnostics(cleanIni);
+        EXPECT_TRUE(d1.parsed);
+        EXPECT_FALSE(d1.proxyD3d11Configured);
+        EXPECT_FALSE(d1.proxyLoopRisk);
+        EXPECT_TRUE(d1.shaderOverrideCount == 2);
+
+        const char* loopIni =
+            "[System]\n"
+            "proxy_d3d11 = edpe_d3d11.dll ; loop risk\n"
+            "[ShaderOverride1]\n";
+        const auto d2 = parseD3dxIniDiagnostics(loopIni);
+        EXPECT_TRUE(d2.proxyD3d11Configured);
+        EXPECT_TRUE(d2.proxyLoopRisk);
+        EXPECT_TRUE(d2.shaderOverrideCount == 1);
+
+        const char* benignIni =
+            "[System]\n"
+            "proxy_d3d11 = custom_helper.dll\n";
+        const auto d3 = parseD3dxIniDiagnostics(benignIni);
+        EXPECT_TRUE(d3.proxyD3d11Configured);
+        EXPECT_FALSE(d3.proxyLoopRisk);
+
+        const char* bomIni =
+            "\xEF\xBB\xBF[System]\n"
+            "proxy_d3d11 = dxgi.dll\n";
+        const auto d4 = parseD3dxIniDiagnostics(bomIni);
+        EXPECT_TRUE(d4.proxyD3d11Configured);
+        EXPECT_TRUE(d4.proxyLoopRisk);
+    }
+
     std::cout << "All proxy_chaining_test checks passed successfully\n";
     return 0;
 }

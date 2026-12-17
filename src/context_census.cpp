@@ -2600,6 +2600,47 @@ static inline bool lookupOrFetchPsFrostedBackdrop(ID3D11PixelShader* ps) {
     return frosted;
 }
 
+static UINT s_last_hdr_render_width = 0;
+static UINT s_last_hdr_render_height = 0;
+
+static bool isBoundPsT0BlurredHdrBackdrop(ID3D11DeviceContext* context, UINT renderW, UINT renderH) {
+    if (!context || renderW < 64u || renderH < 64u) {
+        return false;
+    }
+    ID3D11ShaderResourceView* srv0 = nullptr;
+    context->PSGetShaderResources(0, 1, &srv0);
+    if (!srv0) {
+        return false;
+    }
+    ID3D11Resource* res = nullptr;
+    srv0->GetResource(&res);
+    srv0->Release();
+    if (!res) {
+        return false;
+    }
+    ID3D11Texture2D* tex = nullptr;
+    const HRESULT hr = res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex));
+    res->Release();
+    if (FAILED(hr) || !tex) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    tex->GetDesc(&td);
+    tex->Release();
+    const bool isRenderTargetOrUav =
+        (td.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS)) != 0;
+    const bool isHdrFloatFormat =
+        (td.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
+         td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+         td.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
+         td.Format == DXGI_FORMAT_R32G32B32A32_FLOAT ||
+         td.Format == DXGI_FORMAT_R32G32B32A32_TYPELESS);
+    if (!isRenderTargetOrUav || !isHdrFloatFormat) {
+        return false;
+    }
+    return edpe::edhm_hud::isBlurredHdrBackdropTextureSize(td.Width, td.Height, renderW, renderH);
+}
+
 static inline bool getFastBoundPsFrostedBackdrop(ID3D11DeviceContext* context) {
     if (!context) return false;
     ID3D11PixelShader* ps = nullptr;
@@ -3882,6 +3923,10 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
             }
         }
     }
+    if (srcW > 0 && srcH > 0) {
+        s_last_hdr_render_width = srcW;
+        s_last_hdr_render_height = srcH;
+    }
 
     const UINT8 neededStencilMask = orig_stencil_enable
         ? static_cast<UINT8>((original_ds ? origDsDesc.StencilReadMask : static_cast<UINT8>(D3D11_DEFAULT_STENCIL_READ_MASK)) & 0x95u)
@@ -4104,7 +4149,11 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
         (s_current_hud_ps_hash == 0x59A23EE4E4F29063ull) ||
         (s_current_hud_ps_hash == 0x0146ABCC53240479ull) ||
         (s_current_hud_ps_hash == 0x72B92CF7CB0182D0ull) ||
-        getFastBoundPsFrostedBackdrop(context);
+        getFastBoundPsFrostedBackdrop(context) ||
+        (edpe::Config::instance().structuralHudMatch &&
+         isBoundPsT0BlurredHdrBackdrop(context,
+                                       srcW ? srcW : s_hud_mask_width,
+                                       srcH ? srcH : s_hud_mask_height));
     if (isFrostedBackdrop || isDarkenBlend) {
         // Frosted-glass HUD backdrops (sampling 320x180 blurred HDR scene t0 via SV_Position * cb1[332].zw)
         // and multiplicative darkening quads must blend directly in Cobra's pre-tonemap linear HDR scene.
@@ -4458,8 +4507,14 @@ HudDrawResult observeHudDrawImpl(ID3D11DeviceContext* context, char kind, UINT i
     if (!motion_pair_active) {
         vs_hash = getFastBoundVsHash(context);
         if (outVsHash) *outVsHash = vs_hash;
-        if (!vs_hash || !isCandidateHudGlassOrStencilVs(vs_hash)) {
+        if (!vs_hash) {
             return HudDrawResult::None;
+        }
+        if (!isCandidateHudGlassOrStencilVs(vs_hash)) {
+            const auto& cfgFast = edpe::Config::instance();
+            if (!(hud_first_match_seen && (cfgFast.devMode || !cfgFast.customHudAllowlist.empty()))) {
+                return HudDrawResult::None;
+            }
         }
         ps_hash = getFastBoundPsHash(context);
         if (outPsHash) *outPsHash = ps_hash;
@@ -4520,46 +4575,101 @@ HudDrawResult observeHudDrawImpl(ID3D11DeviceContext* context, char kind, UINT i
     }
 
     const bool exact_hud_match = isHudShaderPair(vs_hash, ps_hash);
-    bool tier1_hud_match = false;
+    bool compat_hud_match = false;
     if (!exact_hud_match && hud_first_match_seen) {
-        const auto edhmMode = static_cast<edpe::mod_compat::EdhmCompatMode>(
-            edpe::Config::instance().edhmCompatMode);
+        const auto& cfg = edpe::Config::instance();
+        const auto edhmMode = static_cast<edpe::mod_compat::EdhmCompatMode>(cfg.edhmCompatMode);
         const bool edhmDetected = edpe::mod_compat::isEdhmDetectedFast();
-        if (edpe::edhm_hud::isEdhmTier1Armed(edhmMode, edhmDetected) &&
-            s_primary_shadow_state.isDepthWriteZero()) {
-            const bool cockpit_holo_latched =
-                (s_last_primary_cockpit_hud_frame != ~0ull &&
-                 motion_color_frame <= s_last_primary_cockpit_hud_frame + 2);
-            if (edpe::edhm_hud::isPairedHudVsForTier1Fallback(vs_hash, cockpit_holo_latched)) {
-                edpe::edhm_hud::HudCompatEvalContext evalCtx{};
-                evalCtx.mode = edhmMode;
-                evalCtx.edhmDetected = edhmDetected;
-                evalCtx.isHdrTarget = true;
-                evalCtx.pass35Latched = hud_first_match_seen;
-                evalCtx.cockpitHoloLatched = cockpit_holo_latched;
-                evalCtx.depthWriteZero = true;
-                evalCtx.isFrostedBackdrop = getFastBoundPsFrostedBackdrop(context);
-                evalCtx.isDarkenBlend = false;
-                tier1_hud_match =
-                    (edpe::edhm_hud::evaluateHudDrawCompat(vs_hash, ps_hash, evalCtx) ==
-                     edpe::edhm_hud::HudMatchKind::Tier1VsFallback);
-                if (tier1_hud_match) {
-                    static std::atomic<bool> s_logged_tier1{false};
-                    if (!s_logged_tier1.load(std::memory_order_relaxed) &&
-                        !s_logged_tier1.exchange(true, std::memory_order_acq_rel)) {
-                    edpe::mod_compat::recordHudCompatState(edhmMode, true, true);
+        const bool depthWriteZero = s_primary_shadow_state.isDepthWriteZero();
+        const bool hasCustomMatch = !cfg.customHudAllowlist.empty() &&
+                                    cfg.customHudAllowlist.matches(vs_hash, ps_hash);
+        const bool cockpit_holo_latched =
+            (s_last_primary_cockpit_hud_frame != ~0ull &&
+             motion_color_frame <= s_last_primary_cockpit_hud_frame + 2);
+        const bool candidateVs =
+            depthWriteZero &&
+            (edpe::edhm_hud::isEdhmTier1Armed(edhmMode, edhmDetected) || cfg.structuralHudMatch) &&
+            edpe::edhm_hud::isPairedHudVsForTier1Fallback(vs_hash, cockpit_holo_latched);
+
+        if (hasCustomMatch || candidateVs) {
+            const UINT obsW = s_observed_scene_width.load(std::memory_order_relaxed);
+            const UINT obsH = s_observed_scene_height.load(std::memory_order_relaxed);
+            const UINT renderW = obsW ? obsW : (s_last_hdr_render_width ? s_last_hdr_render_width : s_hud_mask_width);
+            const UINT renderH = obsH ? obsH : (s_last_hdr_render_height ? s_last_hdr_render_height : s_hud_mask_height);
+            edpe::edhm_hud::HudCompatEvalContext evalCtx{};
+            evalCtx.mode = edhmMode;
+            evalCtx.edhmDetected = edhmDetected;
+            evalCtx.isHdrTarget = true;
+            evalCtx.pass35Latched = hud_first_match_seen;
+            evalCtx.cockpitHoloLatched = cockpit_holo_latched;
+            evalCtx.depthWriteZero = depthWriteZero;
+            evalCtx.isFrostedBackdrop = getFastBoundPsFrostedBackdrop(context);
+            evalCtx.isBlurredBackdropT0 = cfg.structuralHudMatch &&
+                                          !evalCtx.isFrostedBackdrop &&
+                                          isBoundPsT0BlurredHdrBackdrop(context, renderW, renderH);
+            evalCtx.isDarkenBlend = false;
+            evalCtx.structuralHudMatchEnabled = cfg.structuralHudMatch;
+            evalCtx.customAllowlist = cfg.customHudAllowlist.empty() ? nullptr : &cfg.customHudAllowlist;
+            const auto matchKind = edpe::edhm_hud::evaluateHudDrawCompat(vs_hash, ps_hash, evalCtx);
+            compat_hud_match = (matchKind != edpe::edhm_hud::HudMatchKind::None);
+            if (matchKind == edpe::edhm_hud::HudMatchKind::Tier1VsFallback) {
+                static std::atomic<bool> s_logged_tier1{false};
+                if (!s_logged_tier1.load(std::memory_order_relaxed) &&
+                    !s_logged_tier1.exchange(true, std::memory_order_acq_rel)) {
+                    edpe::mod_compat::recordHudCompatState(edhmMode, true, cfg.structuralHudMatch);
                     wchar_t t1Msg[192]{};
                     swprintf_s(t1Msg,
                         L"EDPE: EDHM Tier-1 Context-Gated VS Fallback matched VS=%016llX PS=%016llX",
                         vs_hash, ps_hash);
-                        EdpeLog(t1Msg);
+                    EdpeLog(t1Msg);
+                }
+            } else if (matchKind == edpe::edhm_hud::HudMatchKind::StructuralMatch) {
+                static std::atomic<bool> s_logged_struct{false};
+                if (!s_logged_struct.load(std::memory_order_relaxed) &&
+                    !s_logged_struct.exchange(true, std::memory_order_acq_rel)) {
+                    wchar_t stMsg[192]{};
+                    swprintf_s(stMsg,
+                        L"EDPE: VIS-04 Structural HUD Match intercepted VS=%016llX PS=%016llX",
+                        vs_hash, ps_hash);
+                    EdpeLog(stMsg);
+                }
+            } else if (matchKind == edpe::edhm_hud::HudMatchKind::CustomAllowlist) {
+                static std::atomic<bool> s_logged_custom{false};
+                if (!s_logged_custom.load(std::memory_order_relaxed) &&
+                    !s_logged_custom.exchange(true, std::memory_order_acq_rel)) {
+                    wchar_t cuMsg[192]{};
+                    swprintf_s(cuMsg,
+                        L"EDPE: Custom [HUD] allowlist matched VS=%016llX PS=%016llX",
+                        vs_hash, ps_hash);
+                    EdpeLog(cuMsg);
+                }
+            }
+        } else if (cfg.devMode && vs_hash != 0 && ps_hash != 0 &&
+                   !edpe::edhm_hud::isExplicitlyExcludedWorldVs(vs_hash)) {
+            struct UnmatchedPair { uint64_t vs; uint64_t ps; };
+            static UnmatchedPair s_dev_unmatched[32]{};
+            static uint32_t s_dev_unmatched_count = 0;
+            if (s_dev_unmatched_count < 32u) {
+                bool seen = false;
+                for (uint32_t i = 0; i < s_dev_unmatched_count; ++i) {
+                    if (s_dev_unmatched[i].vs == vs_hash && s_dev_unmatched[i].ps == ps_hash) {
+                        seen = true;
+                        break;
                     }
+                }
+                if (!seen) {
+                    s_dev_unmatched[s_dev_unmatched_count++] = {vs_hash, ps_hash};
+                    wchar_t devMsg[192]{};
+                    swprintf_s(devMsg,
+                        L"EDPE: [DEV] Pass 35 unmatched draw VS=%016llX PS=%016llX depthWriteZero=%d",
+                        vs_hash, ps_hash, depthWriteZero ? 1 : 0);
+                    EdpeLog(devMsg);
                 }
             }
         }
     }
 
-    if (exact_hud_match || tier1_hud_match) {
+    if (exact_hud_match || compat_hud_match) {
         if (exact_hud_match && isConfirmedShipCockpitHudPair(vs_hash, ps_hash)) {
             s_last_primary_cockpit_hud_frame = motion_color_frame;
         } else if (exact_hud_match && !isPrimaryCockpitHudShaderPair(vs_hash, ps_hash)) {

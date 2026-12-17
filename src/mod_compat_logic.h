@@ -328,6 +328,77 @@ inline ConflictPolicyResult evaluateConflictPolicy(const ModEcosystemSnapshot& s
     return res;
 }
 
+struct D3dxIniDiagnostics {
+    bool parsed = false;
+    bool proxyD3d11Configured = false;
+    bool proxyLoopRisk = false;
+    std::string proxyD3d11Value;
+    uint32_t shaderOverrideCount = 0;
+};
+
+inline D3dxIniDiagnostics parseD3dxIniDiagnostics(std::string_view iniContent) {
+    D3dxIniDiagnostics diag{};
+    diag.parsed = true;
+    if (iniContent.size() >= 3 &&
+        static_cast<unsigned char>(iniContent[0]) == 0xEF &&
+        static_cast<unsigned char>(iniContent[1]) == 0xBB &&
+        static_cast<unsigned char>(iniContent[2]) == 0xBF) {
+        iniContent.remove_prefix(3);
+    }
+    bool inSystemSection = false;
+    size_t pos = 0;
+    while (pos < iniContent.size()) {
+        size_t eol = iniContent.find('\n', pos);
+        if (eol == std::string_view::npos) {
+            eol = iniContent.size();
+        }
+        std::string_view rawLine = iniContent.substr(pos, eol - pos);
+        if (!rawLine.empty() && rawLine.back() == '\r') {
+            rawLine.remove_suffix(1);
+        }
+        pos = (eol < iniContent.size()) ? (eol + 1) : eol;
+
+        std::string line = trimAscii(rawLine);
+        if (line.empty() || line[0] == ';' || line[0] == '#') {
+            continue;
+        }
+        if (line.front() == '[') {
+            const size_t closeBracket = line.find(']');
+            if (closeBracket != std::string::npos) {
+                const std::string secLower = toLowerAscii(trimAscii(std::string_view(line).substr(1, closeBracket - 1)));
+                inSystemSection = (secLower == "system");
+                if (secLower.rfind("shaderoverride", 0) == 0) {
+                    ++diag.shaderOverrideCount;
+                }
+            }
+            continue;
+        }
+        if (inSystemSection) {
+            const size_t eq = line.find('=');
+            if (eq != std::string::npos) {
+                const std::string key = toLowerAscii(trimAscii(std::string_view(line).substr(0, eq)));
+                if (key == "proxy_d3d11") {
+                    std::string val = trimAscii(std::string_view(line).substr(eq + 1));
+                    const size_t semi = val.find(';');
+                    if (semi != std::string::npos) {
+                        val = trimAscii(std::string_view(val).substr(0, semi));
+                    }
+                    if (!val.empty()) {
+                        diag.proxyD3d11Configured = true;
+                        diag.proxyD3d11Value = val;
+                        const std::string fname = extractFilenameLower(val);
+                        if (fname == "dxgi.dll" || fname == "d3d11.dll" ||
+                            fname.find("edpe") != std::string::npos) {
+                            diag.proxyLoopRisk = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return diag;
+}
+
 inline std::string formatModEcosystemLogBlock(const ModEcosystemSnapshot& snap) {
     std::ostringstream oss;
     oss << "--- Mod Ecosystem ---\r\n";

@@ -282,7 +282,7 @@ HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_
         edpe::mod_compat::recordHudCompatState(
             static_cast<edpe::mod_compat::EdhmCompatMode>(cfgForCompat.edhmCompatMode),
             false,
-            true);
+            cfgForCompat.structuralHudMatch);
         edpe::mod_compat::logModEcosystemOnce();
     }
     if (edpe::isRunningInEliteProcess() && (frame == 1 || (frame % 60) == 0)) {

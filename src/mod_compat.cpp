@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <tlhelp32.h>
@@ -113,10 +114,26 @@ void scanRuntimeEcosystem(bool isWineOrProton) {
     }
 
     bool d3dxPresent = false;
-    if (!gameDir.empty()) {
+    bool shaderFixesPresent = false;
+    D3dxIniDiagnostics d3dxDiag{};
+    const std::wstring gameDirW = getGameDirectoryW();
+    if (!gameDirW.empty()) {
         std::error_code ec;
-        const std::filesystem::path d3dxPath = std::filesystem::path(getGameDirectoryW()) / L"d3dx.ini";
-        d3dxPresent = std::filesystem::exists(d3dxPath, ec) && !ec;
+        const std::filesystem::path d3dxPath = std::filesystem::path(gameDirW) / L"d3dx.ini";
+        d3dxPresent = std::filesystem::is_regular_file(d3dxPath, ec) && !ec;
+        ec.clear();
+        const std::filesystem::path sfPath = std::filesystem::path(gameDirW) / L"ShaderFixes";
+        shaderFixesPresent = std::filesystem::is_directory(sfPath, ec) && !ec;
+        if (d3dxPresent) {
+            std::ifstream ifs(d3dxPath, std::ios::binary);
+            if (ifs) {
+                constexpr size_t kMaxReadBytes = 512u * 1024u;
+                std::string content(kMaxReadBytes, '\0');
+                ifs.read(content.data(), static_cast<std::streamsize>(kMaxReadBytes));
+                content.resize(static_cast<size_t>(ifs.gcount()));
+                d3dxDiag = parseD3dxIniDiagnostics(content);
+            }
+        }
     }
 
     const std::string mangohud = readEnvUtf8(L"MANGOHUD");
@@ -128,7 +145,9 @@ void scanRuntimeEcosystem(bool isWineOrProton) {
     g_snapshot.scanned = true;
     g_snapshot.isWineOrProton = isWineOrProton;
     g_snapshot.d3dxIniPresent = d3dxPresent;
-    if (d3dxPresent) {
+    g_snapshot.d3dxIniProxyLoopRisk = d3dxDiag.proxyLoopRisk;
+    g_snapshot.d3dxShaderOverrideCount = d3dxDiag.shaderOverrideCount;
+    if (d3dxPresent || shaderFixesPresent) {
         g_snapshot.edhmDetected = true;
     }
     classifyLoadedModules(modulePaths, sysDir, gameDir, g_snapshot);

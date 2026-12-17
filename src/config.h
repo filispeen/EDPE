@@ -16,6 +16,7 @@
 #include <windows.h>
 #include "profiler.h"
 #include "atomic_file.h"
+#include "edhm_hud_compat.h"
 #include "mod_compat_logic.h"
 #include "renderdoc_support.h"
 
@@ -350,6 +351,23 @@ public:
             if (*pCh < 128) edhmModeUtf8.push_back(static_cast<char>(*pCh));
         }
         edhmCompatMode = static_cast<int>(mod_compat::parseEdhmCompatMode(edhmModeUtf8));
+        structuralHudMatch = GetPrivateProfileIntW(L"HUD", L"StructuralHudMatch", 1, path.c_str()) != 0;
+        {
+            wchar_t customPsBuf[2048]{};
+            GetPrivateProfileStringW(L"HUD", L"CustomPixelShaders", L"", customPsBuf, 2048, path.c_str());
+            customHudPixelShaders.clear();
+            for (const wchar_t* pCh = customPsBuf; *pCh != L'\0'; ++pCh) {
+                if (*pCh < 128) customHudPixelShaders.push_back(static_cast<char>(*pCh));
+            }
+            wchar_t customVsBuf[2048]{};
+            GetPrivateProfileStringW(L"HUD", L"CustomVertexShaders", L"", customVsBuf, 2048, path.c_str());
+            customHudVertexShaders.clear();
+            for (const wchar_t* pCh = customVsBuf; *pCh != L'\0'; ++pCh) {
+                if (*pCh < 128) customHudVertexShaders.push_back(static_cast<char>(*pCh));
+            }
+            customHudAllowlist.pixelShaders = edhm_hud::parseHexShaderHashList(customHudPixelShaders);
+            customHudAllowlist.vertexShaders = edhm_hud::parseHexShaderHashList(customHudVertexShaders);
+        }
 
         loadingScreenDancer = GetPrivateProfileIntW(L"LoadingScreen", L"DancerEnabled", 1, path.c_str()) != 0;
         loadingScreenDancerSpin = GetPrivateProfileIntW(L"LoadingScreen", L"DancerSpin", 1, path.c_str()) != 0;
@@ -600,6 +618,13 @@ public:
 
         appendSection("HUD");
         appendStr("EdhmCompatMode", mod_compat::edhmCompatModeToString(static_cast<mod_compat::EdhmCompatMode>(edhmCompatMode)));
+        appendBool("StructuralHudMatch", structuralHudMatch);
+        if (!customHudPixelShaders.empty()) {
+            appendStr("CustomPixelShaders", customHudPixelShaders.c_str());
+        }
+        if (!customHudVertexShaders.empty()) {
+            appendStr("CustomVertexShaders", customHudVertexShaders.c_str());
+        }
 
         appendSection("LoadingScreen");
         appendBool("DancerEnabled", loadingScreenDancer);
@@ -1247,6 +1272,10 @@ public:
     std::wstring chainD3D11Dll = L"Auto";
     bool autoDiscoverProxy = false;
     int edhmCompatMode = 0; // 0=Auto, 1=Force, 2=Off
+    bool structuralHudMatch = true;
+    std::string customHudPixelShaders;
+    std::string customHudVertexShaders;
+    edhm_hud::CustomHudShaderAllowlist customHudAllowlist;
 
     bool loadingScreenDancer = true;
     bool loadingScreenDancerSpin = true;
