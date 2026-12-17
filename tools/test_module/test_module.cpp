@@ -404,12 +404,12 @@ void startRun(bool autoRun) {
         Phase s;
         s.name = "switch stress (FSR 3.1.2 <-> 4.1.2)";
         s.kind = Kind::Stress;
-        s.id = EDPE_DEBUG_PROVIDER_FSR4;
+        s.id = EDPE_DEBUG_PROVIDER_FSR31;  // F5: matches beginPhase's first select for Stress (:443); a refusal is recorded under FSR31 (:457-460), so the menu filter (:866) hides this row like any other refused option
         g_run.phases.push_back(s);
         Phase t;
         t.name = "settle after stress";
         t.kind = Kind::Settle;
-        t.id = EDPE_DEBUG_PROVIDER_FSR4;
+        t.id = EDPE_DEBUG_PROVIDER_FSR4;  // F7: label reflects the stress start state; stress alternates (:714) and may end on FSR31 — the id is a display label, not an assertion (P4 exempts Settle)
         g_run.phases.push_back(t);
     } else if (g_run.stress) {
         Phase s;
@@ -690,8 +690,12 @@ void tickRun() {
         // option is recorded in g_run.refused, reported SKIP (never FAIL) and hidden from the
         // menu — if one reaches warm-up anyway, refuse it here so later rounds skip it too
         // (owner decision 2026-12-10: refused features are skipped and hidden, never measured).
-        if (!optionRefused(p.id) && optionUnavailable(p.id)) {
-            g_run.refused.push_back(p.id);
+        // F6: same selectId convention as beginPhase (:443) — the stress phase arms FSR31, so the
+        // check and the refusal record must use FSR31 too; harmless today (expectedBackend maps
+        // both to 2, :199-200) but this site must not silently diverge if that ever splits.
+        const int selectId = p.kind == Kind::Stress ? EDPE_DEBUG_PROVIDER_FSR31 : p.id;
+        if (!optionRefused(selectId) && optionUnavailable(selectId)) {
+            g_run.refused.push_back(selectId);
             p.outcome = Outcome::Skip;
             p.detail = "host refused the switch: backend or mode unsupported";
             ++g_run.current;

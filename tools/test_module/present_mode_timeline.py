@@ -54,13 +54,24 @@ def read_rows(path, process):
 
 
 def read_phases(events_path):
-    """Return [(start_seconds, label), ...] from a capture events.csv (phase_start rows)."""
+    """Return ([(start_seconds, label), ...], end_qpc) from a capture events.csv.
+
+    phases: phase_start rows, as before. end_qpc: the qpc_ms of the capture_end row (the
+    module writes it at capture teardown, capture_section.inc:492), or None when the file is
+    absent or never finished. The end closes the last phase's window: PresentMon keeps tracing
+    through capFinish's teardown (~10 s), and those frames must not land in the final phase.
+    """
     if not events_path or not os.path.exists(events_path):
-        return []
+        return [], None
     phases = []
+    end_qpc = None
     with open(events_path, newline="", encoding="utf-8-sig") as fh:
         for r in csv.DictReader(fh):
-            if (r.get("event", "") or "") != "phase_start":
+            event = (r.get("event", "") or "")
+            if event == "capture_end":
+                end_qpc = f(r.get("qpc_ms"))  # same f() guard as phase_start stamps
+                continue
+            if event != "phase_start":
                 continue
             qpc = f(r.get("qpc_ms"))
             detail = r.get("detail", "") or ""
@@ -77,7 +88,7 @@ def read_phases(events_path):
             name = detail.split("name=")[-1].split()[0] if "name=" in detail else ""
             label = f"{pnum} {name}".strip() if pnum else name
             phases.append((qpc, label))
-    return phases
+    return phases, end_qpc
 
 
 def analyse(csv_path, events_path, process):
@@ -102,8 +113,8 @@ def analyse(csv_path, events_path, process):
             ft = f(r.get("FrameTime"))
             acc += 0.0 if ft is None else ft  # explicit None guard: truthiness would drop 0.0
 
-    # Phase windows.
-    phases = read_phases(events_path) if has_qpc else []
+    # Phase windows. read_phases also returns the capture_end stamp (None when unfinished).
+    phases, end_qpc = read_phases(events_path) if has_qpc else ([], None)
     bounds = []  # (start_seconds, label)
     if phases:
         for qpc, label in phases:
@@ -115,11 +126,25 @@ def analyse(csv_path, events_path, process):
     else:
         bounds.sort(key=lambda b: b[0])  # bucket scan assumes ascending starts; events.csv rows can arrive out of order
 
+    # One filtered row set feeds every section (P3): drop unparseable stamps and teardown
+    # frames at/after capture_end (F2). The drop here is distinct from the bucket loop's
+    # pre-first-phase drop below: this one closes the window at the end, that one opens it.
+    # in_window carries (row, t) pairs: t was computed once here with the original row index
+    # for ts_map; downstream loops never recompute or re-index it.
+    end_s = None if end_qpc is None else (end_qpc - t0) / 1000.0
+    in_window = []
+    for i, r in enumerate(rows):
+        t = ts(r) if has_qpc else ts_map[i]
+        if t is None:
+            continue  # unparseable stamp: no time, belongs to no window
+        if end_s is not None and t >= end_s:
+            continue  # teardown frames past capture_end (F2)
+        in_window.append((r, t))
+
     # Per-phase present-mode + unshown.
     print(f"== {os.path.basename(os.path.dirname(csv_path)) if os.path.basename(csv_path)=='presentmon.csv' else os.path.basename(csv_path)}")
     buckets = [[] for _ in bounds]
-    for i, r in enumerate(rows):
-        t = ts(r) if has_qpc else ts_map[i]
+    for r, t in in_window:
         bi = None  # rows before the first phase_start belong to NO phase
         if t is not None:
             for k, (start, _) in enumerate(bounds):
@@ -146,22 +171,28 @@ def analyse(csv_path, events_path, process):
         dom = classify(top[0][0]) if top else "?"
         print(f"  phase {label:<16} n={n:<5} unshown={100*na/n:4.1f}%  med={med:5.2f} p99={p99:5.2f}  [{dom}] {mode_txt}")
 
-    # Transition timeline across the whole capture (in row order = present order).
+    # Transition timeline over the same in-window rows as the buckets (F3): pre-first-phase and
+    # post-capture_end rows are excluded here exactly as they are from the phase table, so an
+    # onset printed here is an onset inside a measured phase. in_window rows all have a stamp,
+    # so the old -1.0 unparseable-stamp marker path is gone with them.
     print("  transitions (flip<->copy):")
     prev = None
     trans = 0
-    for i, r in enumerate(rows):
+    last_arrow = None  # F4: kind of the most recent arrow; "(stuck)" only on a trailing FLIP->COPY
+    for r, t in in_window:
         cls = classify(r.get("PresentMode"))
-        t = ts(r) if has_qpc else ts_map[i]
         if prev is not None and cls != prev:
             arrow = "FLIP->COPY (judder onset)" if prev == FLIP else "COPY->FLIP (recovered)"
-            print(f"    t={t if t is not None else -1.0:7.2f}s  {arrow}   [{r.get('PresentMode','?')}]")  # None = unparseable stamp, -1.0 marks it
+            print(f"    t={t:7.2f}s  {arrow}   [{r.get('PresentMode','?')}]")
             trans += 1
+            last_arrow = prev  # the class the arrow departed from: FLIP means this was a judder onset
         prev = cls
     if prev == COPY:
-        # "(stuck)" only when a flip->copy transition was actually seen; a capture that was
-        # copy the whole time is a plain copy end state, not stuck.
-        if trans > 0:
+        # "(stuck)" only when the trailing arrow was a judder onset (F4): FLIP->COPY->FLIP
+        # ending COPY again was a recovery followed by a new onset, but a lone trailing
+        # COPY->FLIP... ending COPY cannot happen; a capture copy the whole time never had an
+        # onset at all and is a plain copy end state, not stuck.
+        if trans > 0 and last_arrow == FLIP:
             print("    end state: COPY (stuck) — never flipped back")
         else:
             print("    end state: COPY")
