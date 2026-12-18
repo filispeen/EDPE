@@ -9,6 +9,7 @@
 #include "fsr4_logic.h"
 #include "gpu_vendor.h"
 #include "nvidia_dlss_nr_backend.h"
+#include "dlss_nr_config_logic.h"
 
 std::atomic<bool> g_is_evaluating_upscaler{false};
 std::atomic<int> g_evaluating_upscaler_depth{0};
@@ -1704,18 +1705,27 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
     const auto& cfg = Config::instance();
     DlssNrRuntimeConfig nrCfg{};
     if (cfg.neuralRenderingEnabled) {
-        nrCfg.enabled = true;
-        nrCfg.isWineOrProton = isRunningUnderWine();
+        std::string nrPathUtf8;
         if (!cfg.neuralRenderingLibraryPath.empty()) {
             const int needed = WideCharToMultiByte(
                 CP_UTF8, 0, cfg.neuralRenderingLibraryPath.c_str(), -1, nullptr, 0, nullptr, nullptr);
             if (needed > 1) {
-                nrCfg.libraryPath.resize(static_cast<size_t>(needed - 1));
+                nrPathUtf8.resize(static_cast<size_t>(needed - 1));
                 WideCharToMultiByte(
                     CP_UTF8, 0, cfg.neuralRenderingLibraryPath.c_str(), -1,
-                    nrCfg.libraryPath.data(), needed, nullptr, nullptr);
+                    nrPathUtf8.data(), needed, nullptr, nullptr);
             }
         }
+        DlssNrConfigValues nrVals{};
+        nrVals.enabled = true;
+        nrVals.hookPoint = cfg.neuralRenderingHookPoint;
+        nrVals.detailStability = cfg.neuralRenderingDetailStability;
+        nrVals.style = cfg.neuralRenderingStyle;
+        nrVals.preset = cfg.neuralRenderingPreset;
+        nrVals.intensity = cfg.neuralRenderingIntensity;
+        nrVals.localStructure = cfg.neuralRenderingLocalStructure;
+        nrVals.localTone = cfg.neuralRenderingLocalTone;
+        nrCfg = buildDlssNrRuntimeConfig(nrVals, nrPathUtf8, isRunningUnderWine());
     }
 
     bool evalSuccess = false;

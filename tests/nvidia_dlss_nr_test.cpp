@@ -1,4 +1,6 @@
 #include "nvidia_dlss_nr_backend.h"
+#include "dlss_nr_config_logic.h"
+#include <limits>
 
 #include <cstdio>
 #include <cstdlib>
@@ -329,12 +331,45 @@ void testAbandonForProcessExit() {
 
 } // namespace
 
+void testConfigSanitizationAndClamping() {
+    // Default values must be strictly opt-in (Enabled=0) and Render hook point.
+    DlssNrConfigValues def{};
+    const auto cleanDef = sanitizeDlssNrConfig(def);
+    check(!cleanDef.enabled, "default [NeuralRendering] Enabled must be false");
+    check(cleanDef.hookPoint == 0, "default HookPoint must be 0 (Render)");
+    check(cleanDef.detailStability == 1, "default DetailStability must be 1 (Auto)");
+    check(cleanDef.style == 0 && cleanDef.preset == 0, "default Style/Preset must be 0");
+    check(cleanDef.intensity == 1.0f && cleanDef.localStructure == 1.0f && cleanDef.localTone == 1.0f,
+          "default float tuning values must be 1.0");
+
+    // Out-of-range and NaN/Inf values must clamp or reset safely.
+    DlssNrConfigValues bad{};
+    bad.enabled = true;
+    bad.hookPoint = 99;
+    bad.detailStability = -5;
+    bad.style = 7;
+    bad.preset = 42;
+    bad.intensity = std::numeric_limits<float>::quiet_NaN();
+    bad.localStructure = 9.5f;
+    bad.localTone = -2.0f;
+    const auto rt = buildDlssNrRuntimeConfig(bad, "C:\\Games\\nvngx_dlssnr.dll", true);
+    check(rt.enabled && rt.isWineOrProton, "enabled and isWineOrProton must propagate");
+    check(rt.hookPoint == DlssNrHookPoint::Render, "invalid HookPoint must fall back to Render");
+    check(rt.detailStability == DlssNrDetailStability::Auto, "invalid DetailStability must fall back to Auto");
+    check(rt.style == DlssNrStyle::Default && rt.preset == 0u, "invalid Style/Preset must fall back to 0");
+    check(rt.intensity == 1.0f, "NaN Intensity must fall back to 1.0");
+    check(rt.localStructureStrength == 2.0f, "LocalStructure > 2.0 must clamp to 2.0");
+    check(rt.localToneStrength == 0.0f, "LocalTone < 0.0 must clamp to 0.0");
+    check(rt.passes == 1u, "Passes must remain clamped to 1");
+}
+
 int main() {
     testFailOpenWhenDisabledOrMissingDll();
     testFailOpenOnAbiMismatchAndWine();
     testMockHappyPathRenderAndUpscaledHookPoints();
     testPartialInitCleanup();
     testAbandonForProcessExit();
+    testConfigSanitizationAndClamping();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "nvidia_dlss_nr_test: %d failure(s)\n", g_failures);

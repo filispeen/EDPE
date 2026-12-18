@@ -1,7 +1,7 @@
 # Phase 18.3b ABI Specification: Direct User-Staged NVIDIA DLSS 5 Neural Rendering (`nvngx_dlssnr.dll`)
 
-**Date:** 2026-12-18  
-**Branch:** `feat/phase-18` (Phase `18.3b`)  
+**Date:** 2026-12-18
+**Branch:** `feat/phase-18` (Phase `18.3b`)
 **Primary Open-Source References:**
 - `faisalkindi/DLSS5oneclick` (`src/ngx.rs`, `src/installer.rs`, `src/reshade_ini.rs`)
 - `Dagherbou/OptiScaler_DLSSNR` & `Skynizz/optiscaler-dlss5` (`OptiScaler/dlssnr/DlssNr_Proxy.cpp`, `OptiScaler/dlssnr/forwarder/dlssnr_forwarder.cpp`, `OptiScaler/shaders/dlssnr/DlssNr_Dx12.cpp`, `OptiScaler/dlssnr/DlssNr_Menu.cpp`, `OptiScaler/Config.h`)

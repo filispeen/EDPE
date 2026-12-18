@@ -4158,15 +4158,80 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 static_cast<unsigned long long>(fgDbgTel.bridgeCpuWaitCount),
                                 fgDbgTel.d3d12CopyMs,
                                 fgDbgTel.d3d12PrepareMs);
-                            if (toggleSwitch("NVIDIA DLSS-NR User-Staged Adapter (DEV / Opt-In)", &cfg.neuralRenderingEnabled, mStyle.useSwitches, mStyle, uiScale)) {
+                            if (toggleSwitch("NVIDIA DLSS 5 Neural Rendering (nvngx_dlssnr.dll, Opt-In)", &cfg.neuralRenderingEnabled, mStyle.useSwitches, mStyle, uiScale)) {
+                                if (cfg.neuralRenderingEnabled) {
+                                    edpe::NvidiaDlssNrBackend::instance().clearFaultAndRetry();
+                                } else {
+                                    edpe::NvidiaDlssNrBackend::instance().shutdown();
+                                }
                                 cfg.save();
                             }
+                            if (cfg.neuralRenderingEnabled) {
+                                static const char* const kNrHookItems[] = {
+                                    "Render (Pre-Upscale, RTX 20-50)",
+                                    "Upscaled (Post-Upscale, Pre-HUD)"
+                                };
+                                if (ImGui::Combo("NR Hook Point", &cfg.neuralRenderingHookPoint, kNrHookItems, IM_ARRAYSIZE(kNrHookItems))) {
+                                    cfg.save();
+                                }
+                                static const char* const kNrStabItems[] = { "Off", "Auto", "Always" };
+                                if (ImGui::Combo("NR Detail Stability", &cfg.neuralRenderingDetailStability, kNrStabItems, IM_ARRAYSIZE(kNrStabItems))) {
+                                    cfg.save();
+                                }
+                                static const char* const kNrStyleItems[] = { "Default", "Natural", "Cinematic" };
+                                if (ImGui::Combo("NR Style", &cfg.neuralRenderingStyle, kNrStyleItems, IM_ARRAYSIZE(kNrStyleItems))) {
+                                    cfg.save();
+                                }
+                                if (ImGui::SliderFloat("NR Intensity", &cfg.neuralRenderingIntensity, 0.0f, 2.0f, "%.2f")) {
+                                    cfg.save();
+                                }
+                                if (ImGui::SliderFloat("NR Local Structure", &cfg.neuralRenderingLocalStructure, 0.0f, 2.0f, "%.2f")) {
+                                    cfg.save();
+                                }
+                                if (ImGui::SliderFloat("NR Local Tone", &cfg.neuralRenderingLocalTone, 0.0f, 2.0f, "%.2f")) {
+                                    cfg.save();
+                                }
+                            }
+                            static std::string s_nrProbeSummary;
+                            if (ImGui::SmallButton("Probe / Retry nvngx_dlssnr.dll")) {
+                                std::string reqUtf8;
+                                if (!cfg.neuralRenderingLibraryPath.empty()) {
+                                    const int n = WideCharToMultiByte(
+                                        CP_UTF8, 0, cfg.neuralRenderingLibraryPath.c_str(), -1, nullptr, 0, nullptr, nullptr);
+                                    if (n > 1) {
+                                        reqUtf8.resize(static_cast<size_t>(n - 1));
+                                        WideCharToMultiByte(
+                                            CP_UTF8, 0, cfg.neuralRenderingLibraryPath.c_str(), -1,
+                                            reqUtf8.data(), n, nullptr, nullptr);
+                                    }
+                                }
+                                std::string foundPath;
+                                std::string foundVer;
+                                const bool found = edpe::NvidiaDlssNrBackend::instance().probeUserStagedLibrary(
+                                    reqUtf8, &foundPath, &foundVer);
+                                if (cfg.neuralRenderingEnabled) {
+                                    edpe::NvidiaDlssNrBackend::instance().clearFaultAndRetry();
+                                }
+                                if (found) {
+                                    s_nrProbeSummary = "Found (" + (foundVer.empty() ? std::string("unknown") : foundVer) + "): " + foundPath;
+                                } else {
+                                    s_nrProbeSummary = "Not found: " + foundPath;
+                                }
+                            }
                             const auto nrSnap = edpe::NvidiaDlssNrBackend::instance().statusSnapshot();
-                            ImGui::TextDisabled("DLSS-NR (sl.dlss_nr): %s | ABI=%u | Eval=%llu | Skip=%llu",
+                            ImGui::TextDisabled("DLSS 5 NR (%s): %s | %ux%u | %.2f ms | Eval=%llu | Skip=%llu",
+                                nrSnap.usingDirectNgx ? "Direct NGX F18" : "C-ABI/Idle",
                                 nrSnap.initialized ? "Active" : (nrSnap.faulted ? "Faulted (Fail-Open)" : "Inactive (Fail-Open)"),
-                                nrSnap.detectedAbiVersion,
+                                nrSnap.activeWidth,
+                                nrSnap.activeHeight,
+                                nrSnap.lastGpuTimeMs,
                                 static_cast<unsigned long long>(nrSnap.evaluatedFrames),
                                 static_cast<unsigned long long>(nrSnap.skippedInvalidFrames));
+                            if (nrSnap.detectedDllVersion[0] != '\0') {
+                                ImGui::TextDisabled("NR DLL: v%s (%s)", nrSnap.detectedDllVersion, nrSnap.resolvedPath);
+                            } else if (!s_nrProbeSummary.empty()) {
+                                TextDisabledWrapped(s_nrProbeSummary.c_str());
+                            }
                             if (nrSnap.unavailableReason[0] != '\0') {
                                 TextDisabledWrapped(nrSnap.unavailableReason);
                             }

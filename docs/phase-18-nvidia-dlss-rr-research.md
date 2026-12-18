@@ -251,9 +251,14 @@ struct GBufferFrameInputs {
   - Modules: `src/specular_aa_logic.h`, `src/specular_aa_shader.h`, `src/specular_aa_pass.h/.cpp` (Tokuyoshi/Kaplanyan projected-space normal variance roughness filter on `RTV2` between Pass 10 exit and Pass 23 deferred lighting, depth-edge gated, `kappa=0.18`, full D3D11 state save/restore, clean pass-through when `RTV2` lacks UAV support or `GBufferFrameInputs` is invalid).
   - Config (`edpe.ini` `[GBuffer]`): `GeometricSpecularAA=0` (default OFF), `SpecularAaStrength=0.25`.
   - Unit test: `specular_aa_pass` (`tests/specular_aa_pass_test.cpp`).
-- **Phase 18.3 (`P1`, `DEV=1` / Opt-In) — NVIDIA DLSS-NR (`sl.dlss_nr`, User-Staged Community Runtime):**
-  - Modules: `src/nvidia_dlss_nr_backend.h/.cpp` (dynamic `LoadLibraryExW` loader, mockable `DlssNrOps` C-ABI table, ABI version check, `cleanupPartialInit()`, zero mid-session `slShutdown()`, `abandonForProcessExit()` wired in `FgRuntime::onProcessExit()`, Wine/Proton & missing-DLL fail-open, `DEV=1` diagnostics in `F5 -> Debug`). Zero bundled NR binaries; zero NVIDIA DLSS-RR code.
-  - Config (`edpe.ini` `[NeuralRendering]`): `Enabled=0` (default OFF), `LibraryPath=` (empty -> user-staged `sl.dlss_nr.dll` next to `EliteDangerous64.exe`).
-  - Unit test: `nvidia_dlss_nr` (`tests/nvidia_dlss_nr_test.cpp`).
+- **Phase 18.3b (`P0`/`P1`, `DEV=1` / Opt-In) — Direct User-Staged NVIDIA DLSS 5 Neural Rendering (`nvngx_dlssnr.dll`, NGX Feature 18):**
+  - ABI & mapping specification: `docs/phase-18-dlss5-nr-abi-spec.md` (derived from `DLSS5oneclick` / `OptiScaler_DLSSNR` / `optiscaler-dlss5`; distinguishes `[VERIFIED-IN-SRC]` vs `[NEEDS-LIVE-PROBE]` items).
+  - Modules:
+    - `src/gbuffer_unpack_logic.h`, `src/gbuffer_unpack_shader.h`, `src/gbuffer_unpack_pass.h/.cpp` (`vkd3d-shader`-compliant D3D11 compute pass unpacking Cobra 4.5.x `RTV0..2` into `NormalRough` `R16G16B16A16_FLOAT`, `Albedo` `R8G8B8A8_UNORM`, and `Material` `R16G16B16A16_FLOAT`).
+    - `src/d3d12_bridge.h/.cpp` (`NeuralRenderingBridgeSlots` lazily allocated only when `[NeuralRendering] Enabled=1`, zero VRAM overhead when off).
+    - `src/nvidia_dlss_nr_backend.h/.cpp` & `src/dlss_nr_config_logic.h` (direct `_nvngx.dll` NGX Feature 18 proxy with dynamic `LoadLibraryExW` for `nvngx_dlssnr.dll`, driver capability vtable probe, `HookPoint::Render` pre-upscale / `HookPoint::Upscaled` post-upscale strictly before `UiLayer`, `cleanupPartialInit()`, zero mid-session `slShutdown()`/`FreeLibrary()`, `abandonForProcessExit()` in `FgRuntime::onProcessExit()`, Wine/Proton & missing-DLL fail-open).
+    - Wired into `UpscalerManager::evaluate()` / `shutdown()` (`src/upscaler_backend.cpp`) and `F5 -> Debug` (`src/ui.cpp`) with DLL probe button and live telemetry. Zero bundled NR binaries; zero NVIDIA DLSS-RR code.
+  - Config (`edpe.ini` `[NeuralRendering]`): `Enabled=0` (default OFF), `LibraryPath=`, `HookPoint=0` (`Render`), `DetailStability=1` (`Auto`), `Style=0`, `Preset=0`, `Intensity=1.00`, `LocalStructure=1.00`, `LocalTone=1.00`.
+  - Unit tests: `gbuffer_unpack_pass` (`tests/gbuffer_unpack_pass_test.cpp`) and `nvidia_dlss_nr` (`tests/nvidia_dlss_nr_test.cpp`).
 
 - **Live Audit Correction (Elite 4.5.x Hangar, `2026-12-18`):** Live `DEV=1` G-Buffer inspection confirmed that Cobra binds **World Normals on `RTV0`** (`DXGI_FORMAT_R10G10B10A2_TYPELESS`, view `UNORM`, `bind=0xA8`), **Albedo on `RTV1`** (`DXGI_FORMAT_R8G8B8A8_TYPELESS`, view `UNORM`, `bind=0xA8`), and **Roughness/Metal on `RTV2`** (`DXGI_FORMAT_R8G8B8A8_TYPELESS`, view `UNORM`, `bind=0xA8`, `UAV=1`) — correcting the earlier swapped `RTV0`/`RTV1` assumption from `docs/renderdoc-pipeline-analysis.md`.

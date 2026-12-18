@@ -259,6 +259,29 @@ public:
         wchar_t nrPathBuf[512]{};
         GetPrivateProfileStringW(L"NeuralRendering", L"LibraryPath", L"", nrPathBuf, 512, path.c_str());
         neuralRenderingLibraryPath = nrPathBuf;
+        neuralRenderingHookPoint = GetPrivateProfileIntW(L"NeuralRendering", L"HookPoint", 0, path.c_str());
+        if (neuralRenderingHookPoint < 0 || neuralRenderingHookPoint > 1) neuralRenderingHookPoint = 0;
+        neuralRenderingDetailStability = GetPrivateProfileIntW(L"NeuralRendering", L"DetailStability", 1, path.c_str());
+        if (neuralRenderingDetailStability < 0 || neuralRenderingDetailStability > 2) neuralRenderingDetailStability = 1;
+        neuralRenderingStyle = GetPrivateProfileIntW(L"NeuralRendering", L"Style", 0, path.c_str());
+        if (neuralRenderingStyle < 0 || neuralRenderingStyle > 2) neuralRenderingStyle = 0;
+        neuralRenderingPreset = GetPrivateProfileIntW(L"NeuralRendering", L"Preset", 0, path.c_str());
+        if (neuralRenderingPreset < 0 || neuralRenderingPreset > 3) neuralRenderingPreset = 0;
+        GetPrivateProfileStringW(L"NeuralRendering", L"Intensity", L"1.00", buf, 64, path.c_str());
+        neuralRenderingIntensity = static_cast<float>(_wtof(buf));
+        if (!std::isfinite(neuralRenderingIntensity) || neuralRenderingIntensity < 0.0f || neuralRenderingIntensity > 2.0f) {
+            neuralRenderingIntensity = 1.0f;
+        }
+        GetPrivateProfileStringW(L"NeuralRendering", L"LocalStructure", L"1.00", buf, 64, path.c_str());
+        neuralRenderingLocalStructure = static_cast<float>(_wtof(buf));
+        if (!std::isfinite(neuralRenderingLocalStructure) || neuralRenderingLocalStructure < 0.0f || neuralRenderingLocalStructure > 2.0f) {
+            neuralRenderingLocalStructure = 1.0f;
+        }
+        GetPrivateProfileStringW(L"NeuralRendering", L"LocalTone", L"1.00", buf, 64, path.c_str());
+        neuralRenderingLocalTone = static_cast<float>(_wtof(buf));
+        if (!std::isfinite(neuralRenderingLocalTone) || neuralRenderingLocalTone < 0.0f || neuralRenderingLocalTone > 2.0f) {
+            neuralRenderingLocalTone = 1.0f;
+        }
 
         showPerfOverlay = GetPrivateProfileIntW(L"Overlay", L"ShowPerfOverlay", 0, path.c_str()) != 0;
         captureOverlayInComparison = GetPrivateProfileIntW(L"Overlay", L"CaptureOverlayInComparison", 0, path.c_str()) != 0;
@@ -560,6 +583,13 @@ public:
         appendSection("NeuralRendering");
         appendBool("Enabled", neuralRenderingEnabled);
         appendWide("LibraryPath", neuralRenderingLibraryPath.c_str());
+        appendInt("HookPoint", neuralRenderingHookPoint);
+        appendInt("DetailStability", neuralRenderingDetailStability);
+        appendInt("Style", neuralRenderingStyle);
+        appendInt("Preset", neuralRenderingPreset);
+        appendFloat("Intensity", "%.2f", neuralRenderingIntensity);
+        appendFloat("LocalStructure", "%.2f", neuralRenderingLocalStructure);
+        appendFloat("LocalTone", "%.2f", neuralRenderingLocalTone);
 
         appendSection("Optimizations");
         appendBool("OptimizedStations", optimizedStationsEnabled);
@@ -1207,6 +1237,13 @@ public:
     float gbufferSpecularAaStrength = 0.25f;
     bool neuralRenderingEnabled = false;
     std::wstring neuralRenderingLibraryPath;
+    int neuralRenderingHookPoint = 0;        // 0=Render (pre-upscale), 1=Upscaled (post-upscale)
+    int neuralRenderingDetailStability = 1;  // 0=Off, 1=Auto, 2=Always
+    int neuralRenderingStyle = 0;            // 0=Default, 1=Natural, 2=Cinematic
+    int neuralRenderingPreset = 0;           // 0..3
+    float neuralRenderingIntensity = 1.0f;   // [0.0, 2.0]
+    float neuralRenderingLocalStructure = 1.0f; // [0.0, 2.0]
+    float neuralRenderingLocalTone = 1.0f;   // [0.0, 2.0]
 
     bool showPerfOverlay = false;
     bool captureOverlayInComparison = false;
