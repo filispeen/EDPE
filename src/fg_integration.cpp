@@ -1321,7 +1321,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     BridgeFrameOutputs upscalerOut{};
     const bool hasUpscalerBridge =
         canGenerateThisFrame && UpscalerManager::instance().getLatestBridgeFrameOutputs(&upscalerOut);
-    const bool wineRuntime = isRunningUnderWine();
+    const bool wineRuntime = edpe::isRunningUnderWine();
     const bool sameD3D12Device =
         !wineRuntime &&
         hasUpscalerBridge &&

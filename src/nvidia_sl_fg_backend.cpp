@@ -1944,8 +1944,8 @@ void NvidiaStreamlineFgBackend::notifyInputSample() {
     impl_->inputSampleGate.dispatchOncePerFrame([&](void* tok, uint64_t /*fid*/) {
         auto* slTok = static_cast<sl::FrameToken*>(tok);
         if (slTok && !impl_->faulted.load(std::memory_order_acquire)) {
-            callSlGuarded(L"slPCLSetMarker(eInputSample)", &impl_->faulted, [&] {
-                return fn(sl::PCLMarker::eInputSample, *slTok);
+            callSlGuarded(L"slPCLSetMarker(eControllerInputSample)", &impl_->faulted, [&] {
+                return fn(sl::PCLMarker::eControllerInputSample, *slTok);
             });
         }
     });
