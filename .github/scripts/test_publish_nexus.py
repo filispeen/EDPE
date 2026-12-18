@@ -191,6 +191,7 @@ class TestPublishWorkflowHttp(unittest.TestCase):
             ver_call = [c for c in transport.calls if c["method"] == "POST" and "/mod-files/file-9/versions" in c["url"]][0]
             ver_body = json.loads(ver_call["body"].decode("utf-8"))
             self.assertTrue(ver_body["archive_existing_file"])
+            self.assertTrue(ver_body["primary_mod_manager_download"])
             self.assertFalse(ver_body["allow_mod_manager_download"])
             self.assertTrue(ver_body["update_mod_version"])
             self.assertEqual(ver_body["file_category"], "main")
@@ -232,6 +233,7 @@ class TestPublishWorkflowHttp(unittest.TestCase):
             create_body = json.loads(create_call["body"].decode("utf-8"))
             self.assertEqual(create_body["mod_id"], "12345")
             self.assertEqual(create_body["file_category"], "main")
+            self.assertTrue(create_body["primary_mod_manager_download"])
             self.assertFalse(create_body["allow_mod_manager_download"])
             self.assertTrue(create_body["update_mod_version"])
 
