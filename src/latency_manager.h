@@ -99,6 +99,7 @@ struct PacingFrameContext {
     int requestedLatencyMode = 0; // 0=Off, 1=On, 2=On+Boost
     bool vendorBackendAvailable = false;
     bool fgAntiLag2Dx12Available = false;
+    bool waitableSwapChainActive = false;
 
     float manualGameFpsLimit = 0.0f;
     bool vrrAutoCap = false;
@@ -111,6 +112,7 @@ struct PacingDecision {
     bool runCpuFrameLimiter = false;
     bool runVendorSleep = false;
     bool runFgAntiLag2Dx12Sleep = false;
+    bool runWaitableSwapChainWait = false;
     bool suppressStandaloneVendor = true;
     bool suppressPlat03 = false;
     bool vrrCapActive = false;
@@ -209,6 +211,7 @@ private:
     std::atomic<float> lastVrrPresentedCap_{0.0f};
     std::atomic<bool> lastSuppressPlat03_{false};
     std::atomic<bool> lastRunFgAntiLag2Dx12Sleep_{false};
+    std::atomic<bool> lastRunWaitableSwapChainWait_{false};
     std::atomic<int> lastRequestedMode_{0};
 };
 

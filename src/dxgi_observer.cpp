@@ -45,10 +45,12 @@ struct HookTable {
     bool flipUpgraded = false;
     bool nativeFlipModel = false;
     bool tearingEnabled = false;
+    bool waitableEnabled = false;
     bool presentTearingBlocked = false;
     bool needsResizeAfterFullscreen = false;
     UINT flipBufferCount = 0;
     uint64_t resizeGen = 0;
+    edpe::WaitableSwapChainController waitable;
 };
 
 std::atomic<unsigned long long> present_count{0};
@@ -212,7 +214,7 @@ bool tryRecoverFlipSwapChainAfterFullscreen(IDXGISwapChain* swap_chain, HookTabl
     DXGI_SWAP_CHAIN_DESC scDesc{};
     UINT rFlags = SUCCEEDED(swap_chain->GetDesc(&scDesc)) ? scDesc.Flags : 0u;
     UINT rCount = 0u;
-    edpe::sanitizeD3d11FlipResizeParams(tbl->flipUpgraded, tbl->tearingEnabled, rCount, rFlags);
+    edpe::sanitizeD3d11FlipResizeParams(tbl->flipUpgraded, tbl->tearingEnabled, rCount, rFlags, tbl->waitableEnabled);
 
     const auto origResize = reinterpret_cast<ResizeBuffersFn>(tbl->original[kResizeBuffers]);
     const HRESULT rzHr = origResize(swap_chain, 0, 0, 0, DXGI_FORMAT_UNKNOWN, rFlags);
@@ -295,6 +297,7 @@ ULONG STDMETHODCALLTYPE observedRelease(IUnknown* object) {
             edpe::FgRuntime::instance().onSwapChainRelease(object);
             ContextCensusOnSwapChainRelease(object);
         }
+        table->waitable.close();
         delete table;
     }
     return remaining;
@@ -307,7 +310,7 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers(IDXGISwapChain* swap_chain, UINT
     const bool tearingEnabled = tbl->tearingEnabled;
     const auto original = reinterpret_cast<ResizeBuffersFn>(tbl->original[kResizeBuffers]);
     edpe::sanitizeD3d11FlipResizeFormat(flipUpgraded, format);
-    edpe::sanitizeD3d11FlipResizeParams(flipUpgraded, tearingEnabled, buffer_count, flags);
+    edpe::sanitizeD3d11FlipResizeParams(flipUpgraded, tearingEnabled, buffer_count, flags, tbl->waitableEnabled);
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
     edpe::FrameLimiter::instance().invalidateDisplayRefresh();
@@ -341,7 +344,7 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers1(IDXGISwapChain3* swap_chain, UI
     const bool tearingEnabled = tbl->tearingEnabled;
     const auto original = reinterpret_cast<ResizeBuffers1Fn>(tbl->original[kResizeBuffers1]);
     edpe::sanitizeD3d11FlipResizeFormat(flipUpgraded, format);
-    edpe::sanitizeD3d11FlipResizeParams(flipUpgraded, tearingEnabled, buffer_count, flags);
+    edpe::sanitizeD3d11FlipResizeParams(flipUpgraded, tearingEnabled, buffer_count, flags, tbl->waitableEnabled);
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
     edpe::FrameLimiter::instance().invalidateDisplayRefresh();
@@ -384,12 +387,14 @@ bool hookObject(IUnknown* object, size_t count, size_t method, void* replacement
 void observeSwapChain(IDXGISwapChain* swap_chain,
                       bool flipUpgraded = false,
                       bool tearingEnabled = false,
-                      UINT flipBufferCount = 0);
+                      UINT flipBufferCount = 0,
+                      bool waitableEnabled = false);
 
 edpe::D3d11FlipEnv buildFlipEnvForFactory(IUnknown* factory) {
     const auto& cfg = edpe::Config::instance();
     edpe::D3d11FlipEnv env{};
     env.flipOptIn = cfg.latencyD3d11FlipModel;
+    env.waitableOptIn = cfg.latencyD3d11FlipModel && cfg.latencyWaitableSwapChain;
     env.bufferCount = cfg.latencyFlipBufferCount;
     env.isWine = edpe::isRunningUnderWine();
     env.renderDocLoaded = (GetModuleHandleW(L"renderdoc.dll") != nullptr);
@@ -421,8 +426,8 @@ void logFlipUpgradeResult(const wchar_t* tag,
         EdpeLog(skipMsg);
     } else if (flipRes.upgraded && SUCCEEDED(result)) {
         wchar_t flipMsg[192]{};
-        swprintf_s(flipMsg, L"EDPE: PRES-01 D3D11 Flip Model%ls active (buffers=%u, tearing=%u)",
-            tag, flipRes.bufferCount, flipRes.tearingEnabled ? 1u : 0u);
+        swprintf_s(flipMsg, L"EDPE: PRES-01 D3D11 Flip Model%ls active (buffers=%u, tearing=%u, waitable=%u)",
+            tag, flipRes.bufferCount, flipRes.tearingEnabled ? 1u : 0u, flipRes.waitableEnabled ? 1u : 0u);
         EdpeLog(flipMsg);
     }
 }
@@ -457,7 +462,7 @@ HRESULT STDMETHODCALLTYPE observedCreateSwapChain(IDXGIFactory* factory, IUnknow
             static_cast<void*>(*swap_chain),
             d3d_dev ? static_cast<void*>(d3d_dev) : static_cast<void*>(device));
         EdpeLog(scMsg);
-        observeSwapChain(*swap_chain, flipRes.upgraded, flipRes.tearingEnabled, flipRes.bufferCount);
+        observeSwapChain(*swap_chain, flipRes.upgraded, flipRes.tearingEnabled, flipRes.bufferCount, flipRes.waitableEnabled);
     }
     return result;
 }
@@ -494,7 +499,7 @@ HRESULT STDMETHODCALLTYPE observedCreateSwapChainForHwnd(IDXGIFactory2* factory,
             static_cast<void*>(*swap_chain),
             d3d_dev ? static_cast<void*>(d3d_dev) : static_cast<void*>(device));
         EdpeLog(scMsg);
-        observeSwapChain(*swap_chain, flipRes.upgraded, flipRes.tearingEnabled, flipRes.bufferCount);
+        observeSwapChain(*swap_chain, flipRes.upgraded, flipRes.tearingEnabled, flipRes.bufferCount, flipRes.waitableEnabled);
     }
     return result;
 }
@@ -824,8 +829,17 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     pCtx.fgAntiLag2Dx12Available = fgTelNow.amdAntiLag2Dx12Available;
     pCtx.manualGameFpsLimit = cfg.gameFpsLimit;
     pCtx.vrrAutoCap = cfg.frameLimiterVrrAutoCap;
+    const bool isExclusiveFsNow = s_observedExclusiveFullscreen.load(std::memory_order_acquire);
+    pCtx.waitableSwapChainActive = (tbl->waitableEnabled && tbl->waitable.isActive() && !isExclusiveFsNow);
     pCtx.displayRefreshHz = refreshHz;
-    edpe::LatencyManager::instance().onPostPresent(pCtx, frameDeltaMs);
+    const auto pDec = edpe::LatencyManager::instance().onPostPresent(pCtx, frameDeltaMs);
+    if (pDec.runWaitableSwapChainWait && tbl->waitableEnabled) {
+        bool justDisabled = false;
+        tbl->waitable.waitIfAllowed(true, (flags & DXGI_PRESENT_TEST) != 0, isExclusiveFsNow, &justDisabled);
+        if (justDisabled) {
+            EdpeLog(L"EDPE: Waitable SwapChain auto-disabled (timeout watchdog or wait error; fail-open).");
+        }
+    }
 
     edpe::PerfTracker::instance().onPresentEnd();
     return result;
@@ -840,10 +854,35 @@ HRESULT STDMETHODCALLTYPE observedPresent1(IDXGISwapChain1* swap_chain, UINT syn
     return observedPresentCommon(swap_chain, sync_interval, flags, present_params, true);
 }
 
+void attachWaitableSwapChainHandle(IDXGISwapChain* swap_chain, HookTable* tbl, bool waitableEnabled) {
+    if (!swap_chain || !tbl) return;
+    tbl->waitable.close();
+    // Preserve creation-time waitable flag unconditionally so ResizeBuffers/ResizeBuffers1
+    // never strip DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT even if QI/handle fails.
+    tbl->waitableEnabled = waitableEnabled;
+    if (!waitableEnabled) return;
+    IDXGISwapChain2* sc2 = nullptr;
+    if (SUCCEEDED(swap_chain->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(&sc2))) && sc2) {
+        const UINT maxLat = edpe::WaitableSwapChainController::clampMaxLatency(
+            edpe::Config::instance().latencyMaxFrameLatency);
+        (void)sc2->SetMaximumFrameLatency(maxLat);
+        HANDLE hWait = sc2->GetFrameLatencyWaitableObject();
+        sc2->Release();
+        if (hWait) {
+            tbl->waitable.attach(hWait);
+            wchar_t wMsg[160]{};
+            swprintf_s(wMsg, L"EDPE: Waitable SwapChain attached (maxLatency=%u, timeout=%lums)",
+                maxLat, static_cast<unsigned long>(edpe::WaitableSwapChainController::kWaitTimeoutMs));
+            EdpeLog(wMsg);
+        }
+    }
+}
+
 void observeSwapChain(IDXGISwapChain* swap_chain,
                       bool flipUpgraded,
                       bool tearingEnabled,
-                      UINT flipBufferCount) {
+                      UINT flipBufferCount,
+                      bool waitableEnabled) {
     if (!swap_chain) return;
     bool nativeFlip = false;
     UINT resolvedBuffers = flipBufferCount;
@@ -865,6 +904,7 @@ void observeSwapChain(IDXGISwapChain* swap_chain,
             tbl->tearingEnabled = tearingEnabled;
             tbl->presentTearingBlocked = false;
             tbl->flipBufferCount = resolvedBuffers;
+            attachWaitableSwapChainHandle(swap_chain, tbl, waitableEnabled);
             updateObservedSwapChainPresentInfo(flipUpgraded, tearingEnabled, resolvedBuffers, false);
         }
         return;
@@ -881,6 +921,7 @@ void observeSwapChain(IDXGISwapChain* swap_chain,
         tbl->tearingEnabled = tearingEnabled;
         tbl->presentTearingBlocked = false;
         tbl->flipBufferCount = resolvedBuffers;
+        attachWaitableSwapChainHandle(swap_chain, tbl, waitableEnabled);
         tbl->methods[kSetFullscreenState] = reinterpret_cast<void*>(&observedSetFullscreenState);
         tbl->methods[kResizeBuffers] = reinterpret_cast<void*>(&observedResizeBuffers);
         if (methodCount > kPresent1) {

@@ -235,11 +235,14 @@ PacingDecision LatencyManager::arbitrate(const PacingFrameContext& ctx) {
         return out;
     }
 
-    // 4b. Fallback: PLAT-03 + CPU FrameLimiter.
+    // 4b. Fallback: PLAT-03 (or Borderless Waitable SwapChain when uncapped) + CPU FrameLimiter.
+    // Enforce Invariant #1 (Zero Double-Sleep): never wait on Waitable SwapChain when CpuFrameLimiter sleeps.
     out.suppressStandaloneVendor = true;
-    out.suppressPlat03 = false;
     out.runVendorSleep = false;
     out.runCpuFrameLimiter = (cap.effectiveGameFps >= FrameLimiter::kMinTargetFps);
+    out.runWaitableSwapChainWait =
+        ctx.waitableSwapChainActive && !ctx.presentedViaFgProxy && !out.runCpuFrameLimiter;
+    out.suppressPlat03 = ctx.waitableSwapChainActive && !ctx.presentedViaFgProxy;
     out.owner = out.runCpuFrameLimiter ? PacingOwner::CpuFrameLimiter : PacingOwner::Uncapped;
     return out;
 }
@@ -420,6 +423,7 @@ PacingDecision LatencyManager::onPostPresent(const PacingFrameContext& ctx, floa
     lastVrrPresentedCap_.store(dec.vrrPresentedCap, std::memory_order_release);
     lastSuppressPlat03_.store(dec.suppressPlat03, std::memory_order_release);
     lastRunFgAntiLag2Dx12Sleep_.store(dec.runFgAntiLag2Dx12Sleep, std::memory_order_release);
+    lastRunWaitableSwapChainWait_.store(dec.runWaitableSwapChainWait, std::memory_order_release);
 
     MaxFrameLatencyController::instance().setSuppressed(dec.suppressPlat03);
 
@@ -471,6 +475,7 @@ PacingDecision LatencyManager::lastDecision() const {
                            (d.effectiveGameFpsCap >= FrameLimiter::kMinTargetFps);
     d.runVendorSleep = (d.owner == PacingOwner::VendorD3D11Backend);
     d.runFgAntiLag2Dx12Sleep = lastRunFgAntiLag2Dx12Sleep_.load(std::memory_order_acquire);
+    d.runWaitableSwapChainWait = lastRunWaitableSwapChainWait_.load(std::memory_order_acquire);
     d.suppressStandaloneVendor = !d.runVendorSleep;
     return d;
 }

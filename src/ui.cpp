@@ -3145,6 +3145,12 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             cfg.save();
                         }
                         if (cfg.latencyD3d11FlipModel && flipSystemSupported) {
+                            if (toggleSwitch("Waitable SwapChain (Borderless) [Windows-Only]", &cfg.latencyWaitableSwapChain, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Opt-in DXGI waitable object backpressure (requires restart). "
+                                "Borderless only: blocks Exclusive Fullscreen. Auto-stands down under FG, Reflex, Anti-Lag 2, Wine, or RenderDoc.");
                             const char* bufItems[] = { "2 Buffers (Lowest Latency)", "3 Buffers (Smoother)" };
                             int bufIdx = (cfg.latencyFlipBufferCount >= 3u) ? 1 : 0;
                             if (ImGui::Combo("Flip Buffers", &bufIdx, bufItems, IM_ARRAYSIZE(bufItems))) {

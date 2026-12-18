@@ -79,6 +79,7 @@ inline bool isD3d11FlipCompatibleFormat(DXGI_FORMAT fmt) {
 
 struct D3d11FlipEnv {
     bool flipOptIn = false;
+    bool waitableOptIn = false;
     unsigned bufferCount = 2;
     bool isWine = false;
     bool renderDocLoaded = false;
@@ -89,6 +90,7 @@ struct D3d11FlipEnv {
 struct D3d11FlipUpgradeResult {
     bool upgraded = false;
     bool tearingEnabled = false;
+    bool waitableEnabled = false;
     UINT bufferCount = 0;
     const wchar_t* skipReason = nullptr;
 };
@@ -137,6 +139,14 @@ inline D3d11FlipUpgradeResult tryBuildD3d11FlipDesc(const DXGI_SWAP_CHAIN_DESC& 
         outDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     } else {
         outDesc.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    }
+
+    if (env.waitableOptIn) {
+        outDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        res.waitableEnabled = true;
+    } else {
+        outDesc.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+        res.waitableEnabled = false;
     }
 
     res.upgraded = true;
@@ -193,6 +203,14 @@ inline D3d11FlipUpgradeResult tryBuildD3d11FlipDesc1(const DXGI_SWAP_CHAIN_DESC1
         outDesc.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
     }
 
+    if (env.waitableOptIn) {
+        outDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        res.waitableEnabled = true;
+    } else {
+        outDesc.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+        res.waitableEnabled = false;
+    }
+
     res.upgraded = true;
     res.tearingEnabled = env.tearingSupported;
     res.bufferCount = targetBuffers;
@@ -213,7 +231,8 @@ inline void sanitizeD3d11FlipResizeFormat(bool flipUpgraded, DXGI_FORMAT& format
 inline void sanitizeD3d11FlipResizeParams(bool flipUpgraded,
                                           bool tearingEnabled,
                                           UINT& bufferCount,
-                                          UINT& flags) {
+                                          UINT& flags,
+                                          bool waitableEnabled = false) {
     if (!flipUpgraded) {
         return;
     }
@@ -225,6 +244,11 @@ inline void sanitizeD3d11FlipResizeParams(bool flipUpgraded,
         flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     } else {
         flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    }
+    if (waitableEnabled) {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    } else {
+        flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
     }
 }
 
@@ -268,8 +292,20 @@ inline HRESULT createSwapChainWithFlipFallback(const DXGI_SWAP_CHAIN_DESC* origD
         return flipHr;
     }
 
+    // If Waitable SwapChain creation failed, retry plain Flip Model before falling back to original.
+    if (localRes.waitableEnabled) {
+        mutDesc.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+        localRes.waitableEnabled = false;
+        const HRESULT plainFlipHr = createFn(&mutDesc);
+        if (SUCCEEDED(plainFlipHr)) {
+            if (outResult) *outResult = localRes;
+            return plainFlipHr;
+        }
+    }
+
     localRes.upgraded = false;
     localRes.tearingEnabled = false;
+    localRes.waitableEnabled = false;
     localRes.bufferCount = origDesc->BufferCount;
     localRes.skipReason = L"flip creation failed; fell back to original";
     if (outResult) *outResult = localRes;
@@ -302,8 +338,20 @@ inline HRESULT createSwapChainWithFlipFallback(const DXGI_SWAP_CHAIN_DESC1* orig
         return flipHr;
     }
 
+    // If Waitable SwapChain creation failed, retry plain Flip Model before falling back to original.
+    if (localRes.waitableEnabled) {
+        mutDesc.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+        localRes.waitableEnabled = false;
+        const HRESULT plainFlipHr = createFn(&mutDesc);
+        if (SUCCEEDED(plainFlipHr)) {
+            if (outResult) *outResult = localRes;
+            return plainFlipHr;
+        }
+    }
+
     localRes.upgraded = false;
     localRes.tearingEnabled = false;
+    localRes.waitableEnabled = false;
     localRes.bufferCount = origDesc->BufferCount;
     localRes.skipReason = L"flip creation failed; fell back to original";
     if (outResult) *outResult = localRes;
@@ -322,5 +370,111 @@ inline bool queryDxgiFactoryTearingSupport(IUnknown* factory) {
     factory5->Release();
     return SUCCEEDED(hr) && (allowTearing != FALSE);
 }
+
+
+// Injectable OS handle operations for unit-testing WaitableSwapChainController without Win32 handles.
+struct WaitableHandleOps {
+    void* ctx = nullptr;
+    DWORD (*waitFn)(void* ctx, HANDLE h, DWORD timeoutMs) = nullptr;
+    BOOL (*closeFn)(void* ctx, HANDLE h) = nullptr;
+};
+
+// Borderless-only Waitable SwapChain lifecycle & finite-timeout watchdog (Phase 17.4c).
+// Invariant #5:
+// - WaitForSingleObjectEx is ALWAYS called with finite timeout (1000 ms, never INFINITE).
+// - Never waits on DXGI_PRESENT_TEST or Exclusive Fullscreen.
+// - Auto-disables after 3 consecutive WAIT_TIMEOUT results.
+// - Always closes the HANDLE via CloseHandle on attach/replace, close(), or destruction.
+class WaitableSwapChainController {
+public:
+    static constexpr DWORD kWaitTimeoutMs = 1000u;
+    static constexpr uint32_t kMaxConsecutiveTimeouts = 3u;
+
+    WaitableSwapChainController() = default;
+    explicit WaitableSwapChainController(const WaitableHandleOps& ops)
+        : useCustomOps_(true), customOps_(ops) {}
+
+    ~WaitableSwapChainController() { close(); }
+
+    WaitableSwapChainController(const WaitableSwapChainController&) = delete;
+    WaitableSwapChainController& operator=(const WaitableSwapChainController&) = delete;
+
+    static UINT clampMaxLatency(unsigned configuredMaxLatency) {
+        if (configuredMaxLatency == 0u) return 1u;
+        return static_cast<UINT>(std::clamp(configuredMaxLatency, 1u, 2u));
+    }
+
+    void attach(HANDLE waitHandle) {
+        if (waitHandle == reinterpret_cast<HANDLE>(static_cast<intptr_t>(-1))) {
+            waitHandle = nullptr;
+        }
+        if (waitHandle == handle_) {
+            consecutiveTimeouts_ = 0u;
+            disabledByTimeout_ = false;
+            return;
+        }
+        close();
+        handle_ = waitHandle;
+        consecutiveTimeouts_ = 0u;
+        disabledByTimeout_ = false;
+    }
+
+    void close() {
+        if (handle_) {
+            if (useCustomOps_) {
+                if (customOps_.closeFn) {
+                    customOps_.closeFn(customOps_.ctx, handle_);
+                }
+            } else {
+                CloseHandle(handle_);
+            }
+            handle_ = nullptr;
+        }
+        consecutiveTimeouts_ = 0u;
+    }
+
+    bool hasHandle() const { return handle_ != nullptr; }
+    bool isActive() const { return handle_ != nullptr && !disabledByTimeout_; }
+    bool isDisabledByTimeout() const { return disabledByTimeout_; }
+    uint32_t consecutiveTimeouts() const { return consecutiveTimeouts_; }
+
+    // Performs finite-timeout wait when allowed by LatencyManager::arbitrate().
+    // Returns true if WAIT_OBJECT_0 was observed; sets *outJustDisabledByTimeout on the 3rd timeout.
+    bool waitIfAllowed(bool allowedByArbiter,
+                       bool isPresentTest,
+                       bool isExclusiveFullscreen,
+                       bool* outJustDisabledByTimeout = nullptr) {
+        if (outJustDisabledByTimeout) *outJustDisabledByTimeout = false;
+        if (!handle_ || disabledByTimeout_ || !allowedByArbiter || isPresentTest || isExclusiveFullscreen) {
+            return false;
+        }
+        const DWORD waitRes = useCustomOps_
+            ? (customOps_.waitFn ? customOps_.waitFn(customOps_.ctx, handle_, kWaitTimeoutMs) : WAIT_FAILED)
+            : WaitForSingleObjectEx(handle_, kWaitTimeoutMs, FALSE);
+        if (waitRes == WAIT_OBJECT_0) {
+            consecutiveTimeouts_ = 0u;
+            return true;
+        }
+        if (waitRes == WAIT_TIMEOUT) {
+            ++consecutiveTimeouts_;
+            if (consecutiveTimeouts_ >= kMaxConsecutiveTimeouts) {
+                disabledByTimeout_ = true;
+                if (outJustDisabledByTimeout) *outJustDisabledByTimeout = true;
+            }
+            return false;
+        }
+        // WAIT_FAILED or unexpected wait result: fail open permanently for this swapchain.
+        disabledByTimeout_ = true;
+        if (outJustDisabledByTimeout) *outJustDisabledByTimeout = true;
+        return false;
+    }
+
+private:
+    bool useCustomOps_ = false;
+    WaitableHandleOps customOps_{};
+    HANDLE handle_ = nullptr;
+    uint32_t consecutiveTimeouts_ = 0u;
+    bool disabledByTimeout_ = false;
+};
 
 } // namespace edpe
