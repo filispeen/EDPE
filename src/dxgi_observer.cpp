@@ -328,7 +328,7 @@ HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_
             policyIn.chainedDxgiActive = snap.dxgiChained;
             const auto policy = edpe::mod_compat::evaluateConflictPolicy(snap, policyIn);
             if (policy.infoReShadePausedByFg) {
-                EdpeLog(L"EDPE: Frame Generation active (D3D12ProxyPresenter); chained D3D11 ReShade is paused while FG presents and will resume if FG is disabled");
+                EdpeLog(L"EDPE: Frame Generation active (D3D12ProxyPresenter); ReShade runs on the D3D12 presenter with forwarded input while FG is active, and resumes on D3D11 if FG is disabled");
             }
             if (policy.warnSpecialKWithFg) {
                 EdpeLog(L"EDPE: WARNING: Special K detected alongside active Frame Generation; disable Special K when using EDPE Frame Generation to avoid resize deadlocks");

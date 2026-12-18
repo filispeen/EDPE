@@ -490,4 +490,44 @@ inline std::string formatModEcosystemLogBlock(const ModEcosystemSnapshot& snap) 
     return oss.str();
 }
 
+// ReShade's D3D12 backend hardcodes api_version = D3D_FEATURE_LEVEL_12_0 (0xC000),
+// while its D3D11 backend reports _orig->GetFeatureLevel(). ReShade's effect cache
+// keys compiled .cso blobs solely by `_renderer_id` (not shader model / API).
+// When a D3D11 game creates a FL 12_0 (0xC000) device alongside EDPE's D3D12 FG
+// presenter, both runtimes collide on the `-49152-` cache prefix: D3D12 writes SM 5.1
+// DXBC that ID3D11Device::Create*Shader rejects ("Failed to create graphics pipeline
+// for pass 0"). Capping D3D11 requested feature levels to <= 11_1 (0xB100) gives
+// D3D11 its own `-45312-` SM 5.0 cache while D3D12 keeps `-49152-` SM 5.1.
+constexpr uint32_t kD3DFeatureLevel11_0 = 0xB000u;
+constexpr uint32_t kD3DFeatureLevel11_1 = 0xB100u;
+constexpr uint32_t kD3DFeatureLevel12_0 = 0xC000u;
+
+inline bool capD3D11FeatureLevelsForReShade(const uint32_t* requested,
+                                            size_t count,
+                                            bool reShadeActive,
+                                            std::vector<uint32_t>& outLevels) {
+    outLevels.clear();
+    if (!reShadeActive || !requested || count == 0) {
+        return false;
+    }
+    bool hadLevel12 = false;
+    outLevels.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (requested[i] >= kD3DFeatureLevel12_0) {
+            hadLevel12 = true;
+        } else {
+            outLevels.push_back(requested[i]);
+        }
+    }
+    if (!hadLevel12) {
+        outLevels.clear();
+        return false;
+    }
+    if (outLevels.empty()) {
+        outLevels.push_back(kD3DFeatureLevel11_1);
+        outLevels.push_back(kD3DFeatureLevel11_0);
+    }
+    return true;
+}
+
 } // namespace edpe::mod_compat

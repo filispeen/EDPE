@@ -736,6 +736,43 @@ struct ScopedD3D11Depth {
     ~ScopedD3D11Depth() { --depth; }
 };
 
+bool isReShadePresentForFeatureLevelCap() {
+    const auto snap = edpe::mod_compat::getSnapshot();
+    if (snap.dxgiChained || snap.reShadeDetected) {
+        return true;
+    }
+    return GetModuleHandleW(L"reshade.dll") != nullptr ||
+           GetModuleHandleW(L"ReShade64.dll") != nullptr ||
+           GetModuleHandleW(L"dxgi_reshade.dll") != nullptr ||
+           GetModuleHandleW(L"d3d11_reshade.dll") != nullptr;
+}
+
+void prepareD3D11FeatureLevelsForReShade(const D3D_FEATURE_LEVEL*& levels,
+                                         UINT& count,
+                                         std::vector<D3D_FEATURE_LEVEL>& storage) {
+    if (!levels || count == 0 || !isReShadePresentForFeatureLevelCap()) {
+        return;
+    }
+    std::vector<uint32_t> req(count);
+    for (UINT i = 0; i < count; ++i) {
+        req[i] = static_cast<uint32_t>(levels[i]);
+    }
+    std::vector<uint32_t> capped;
+    if (!edpe::mod_compat::capD3D11FeatureLevelsForReShade(req.data(), req.size(), true, capped)) {
+        return;
+    }
+    storage.resize(capped.size());
+    for (size_t i = 0; i < capped.size(); ++i) {
+        storage[i] = static_cast<D3D_FEATURE_LEVEL>(capped[i]);
+    }
+    levels = storage.data();
+    count = static_cast<UINT>(storage.size());
+    static std::atomic<bool> s_logged_fl_cap{false};
+    if (!s_logged_fl_cap.exchange(true, std::memory_order_acq_rel)) {
+        EdpeLog(L"EDPE: capped D3D11 feature level from 12_0 to 11_1 for ReShade D3D11/D3D12 shader cache isolation");
+    }
+}
+
 template <typename Fn>
 Fn resolveD3D11CreateProc(HMODULE systemD3D11, const char* name, bool bypassHooks) {
     if (bypassHooks) {
@@ -774,6 +811,9 @@ extern "C" HRESULT WINAPI EdpeD3D11CreateDevice(
         return create_device(adapter, driver_type, software, flags,
             feature_levels, feature_level_count, sdk_version, device, feature_level, context);
     }
+
+    std::vector<D3D_FEATURE_LEVEL> cappedFeatureLevels;
+    prepareD3D11FeatureLevelsForReShade(feature_levels, feature_level_count, cappedFeatureLevels);
 
     logDeviceCreationCall(L"D3D11CreateDevice", adapter, driver_type, flags,
         feature_levels, feature_level_count, sdk_version);
@@ -860,6 +900,9 @@ extern "C" HRESULT WINAPI EdpeD3D11CreateDeviceAndSwapChain(
         return create_device_and_swap_chain(pAdapter, DriverType, Software, Flags,
             pFeatureLevels, FeatureLevels, SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
     }
+
+    std::vector<D3D_FEATURE_LEVEL> cappedFeatureLevels;
+    prepareD3D11FeatureLevelsForReShade(pFeatureLevels, FeatureLevels, cappedFeatureLevels);
 
     logDeviceCreationCall(L"D3D11CreateDeviceAndSwapChain", pAdapter, DriverType, Flags,
         pFeatureLevels, FeatureLevels, SDKVersion);

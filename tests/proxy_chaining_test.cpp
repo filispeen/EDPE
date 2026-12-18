@@ -219,6 +219,33 @@ int main() {
         EXPECT_TRUE(d4.proxyLoopRisk);
     }
 
+    // 9. ReShade D3D11/D3D12 shader cache isolation (cap D3D11 FL 12_0 -> 11_1)
+    {
+        const uint32_t eliteLevels[] = { kD3DFeatureLevel12_0, kD3DFeatureLevel11_1, kD3DFeatureLevel11_0 };
+        std::vector<uint32_t> out;
+
+        EXPECT_FALSE(capD3D11FeatureLevelsForReShade(eliteLevels, 3, false, out));
+        EXPECT_TRUE(out.empty());
+
+        EXPECT_TRUE(capD3D11FeatureLevelsForReShade(eliteLevels, 3, true, out));
+        EXPECT_TRUE(out.size() == 2);
+        EXPECT_TRUE(out[0] == kD3DFeatureLevel11_1);
+        EXPECT_TRUE(out[1] == kD3DFeatureLevel11_0);
+
+        const uint32_t only12[] = { 0xC100u, kD3DFeatureLevel12_0 };
+        EXPECT_TRUE(capD3D11FeatureLevelsForReShade(only12, 2, true, out));
+        EXPECT_TRUE(out.size() == 2);
+        EXPECT_TRUE(out[0] == kD3DFeatureLevel11_1);
+        EXPECT_TRUE(out[1] == kD3DFeatureLevel11_0);
+
+        const uint32_t already11[] = { kD3DFeatureLevel11_1, kD3DFeatureLevel11_0 };
+        EXPECT_FALSE(capD3D11FeatureLevelsForReShade(already11, 2, true, out));
+        EXPECT_TRUE(out.empty());
+
+        EXPECT_FALSE(capD3D11FeatureLevelsForReShade(nullptr, 0, true, out));
+        EXPECT_TRUE(out.empty());
+    }
+
     std::cout << "All proxy_chaining_test checks passed successfully\n";
     return 0;
 }
