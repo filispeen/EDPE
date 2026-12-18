@@ -98,7 +98,7 @@ bool LatencyManager::initializeWithBackendForTest(std::unique_ptr<ILatencyBacken
 }
 
 void LatencyManager::waitDrainInFlightMarkers() {
-    while (inFlightInputMarkers_.load(std::memory_order_acquire) > 0) {
+    while (inFlightInputMarkers_.load(std::memory_order_seq_cst) > 0) {
         YieldProcessor();
     }
 }
@@ -108,7 +108,9 @@ void LatencyManager::shutdown() {
     shuttingDown_.store(true, std::memory_order_seq_cst);
     publishedFrameId_.store(0, std::memory_order_release);
     activeBackendPtr_.store(nullptr, std::memory_order_seq_cst);
+    externalInputSampleFn_.store(nullptr, std::memory_order_seq_cst);
     waitDrainInFlightMarkers();
+    externalInputSampleCtx_.store(nullptr, std::memory_order_release);
 
     if (backend_) {
         backend_->shutdown();
@@ -129,6 +131,8 @@ void LatencyManager::onProcessExit() {
     shuttingDown_.store(true, std::memory_order_seq_cst);
     publishedFrameId_.store(0, std::memory_order_release);
     activeBackendPtr_.store(nullptr, std::memory_order_seq_cst);
+    externalInputSampleFn_.store(nullptr, std::memory_order_seq_cst);
+    externalInputSampleCtx_.store(nullptr, std::memory_order_release);
     initialized_.store(false, std::memory_order_release);
     initializedDevice_.store(nullptr, std::memory_order_release);
     detectedKind_.store(LatencyBackendKind::None, std::memory_order_release);
@@ -258,9 +262,32 @@ void LatencyManager::notifyInputSample() {
                 break;
             }
         }
+    } else if (ExternalInputSampleFn extFn = externalInputSampleFn_.load(std::memory_order_seq_cst)) {
+        void* extCtx = externalInputSampleCtx_.load(std::memory_order_acquire);
+        extFn(extCtx);
     }
 
     inFlightInputMarkers_.fetch_sub(1, std::memory_order_release);
+}
+
+void LatencyManager::setExternalInputSampleHandler(ExternalInputSampleFn fn, void* ctx) {
+    if (!fn) {
+        clearExternalInputSampleHandler(false);
+        return;
+    }
+    // Clear fn first, store ctx, then publish fn with release semantics.
+    externalInputSampleFn_.store(nullptr, std::memory_order_seq_cst);
+    waitDrainInFlightMarkers();
+    externalInputSampleCtx_.store(ctx, std::memory_order_release);
+    externalInputSampleFn_.store(fn, std::memory_order_release);
+}
+
+void LatencyManager::clearExternalInputSampleHandler(bool forProcessExit) {
+    externalInputSampleFn_.store(nullptr, std::memory_order_seq_cst);
+    if (!forProcessExit) {
+        waitDrainInFlightMarkers();
+    }
+    externalInputSampleCtx_.store(nullptr, std::memory_order_release);
 }
 
 void LatencyManager::triggerFlashIndicator() {

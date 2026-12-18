@@ -518,6 +518,10 @@ add_executable(amd_antilag2_dx12_test tests/amd_antilag2_dx12_test.cpp)
 target_link_libraries(amd_antilag2_dx12_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME amd_antilag2_dx12 COMMAND amd_antilag2_dx12_test)
 
+add_executable(sl_pcl_telemetry_test tests/sl_pcl_telemetry_test.cpp)
+target_link_libraries(sl_pcl_telemetry_test PRIVATE EDPE_CORE d3d11 dxgi)
+add_test(NAME sl_pcl_telemetry COMMAND sl_pcl_telemetry_test)
+
 add_executable(perf_overlay_metrics_test tests/perf_overlay_metrics_test.cpp)
 target_link_libraries(perf_overlay_metrics_test PRIVATE EDPE_CORE)
 add_test(NAME perf_overlay_metrics COMMAND perf_overlay_metrics_test)

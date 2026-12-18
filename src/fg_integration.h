@@ -72,6 +72,7 @@ struct FgRuntimeTelemetry {
     double d3d12PrepareMs = 0.0;
     bool amdAntiLag2Dx12Available = false;
     bool amdAntiLag2Dx12Active = false;
+    uint64_t bridgeCpuWaitCount = 0;
     wchar_t statusMessage[256] = L"Off";
 };
 
@@ -137,6 +138,7 @@ public:
     bool isCapabilitiesProbeInProgress() const;
 
     FgRuntimeTelemetry telemetry() const;
+    LatencyTelemetry streamlineLatencyTelemetry() const;
     bool isBackendAvailable(FrameGenerationBackend backend) const;
     void setFgDebugView(bool enabled);
     bool fgDebugView() const;
@@ -239,6 +241,8 @@ private:
     std::atomic<bool> nvidiaFgActive_{false};
     std::atomic<bool> reflexLimiterActive_{false};
     std::atomic<bool> processExiting_{false};
+    bool gpuIdleDrainedThisFrame_ = false;
+    bool slInputHandlerRegistered_ = false;
     std::atomic<float> frameLimitFps_{0.0f};
     std::atomic<float> dynamicTargetFpsOverride_{0.0f};
 

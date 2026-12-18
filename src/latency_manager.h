@@ -155,6 +155,13 @@ public:
     // Lock-free off-thread input marker (deduplicated once per published frameId).
     void notifyInputSample();
 
+    // Registers an FG-coupled external lock-free input marker handler (e.g. Streamline PCL
+    // eInputSample) invoked when standalone D3D11 backend is inactive. Never locks a mutex
+    // on the input thread; clearing waits for any in-flight input marker call to drain.
+    using ExternalInputSampleFn = void(*)(void*);
+    void setExternalInputSampleHandler(ExternalInputSampleFn fn, void* ctx);
+    void clearExternalInputSampleHandler(bool forProcessExit = false);
+
     // DEV=1 Reflex Flash Indicator trigger (WM_LBUTTONDOWN) and 1-frame UI draw latch.
     void triggerFlashIndicator();
     bool consumeFlashBoxActive();
@@ -191,6 +198,8 @@ private:
 
     std::atomic<uint64_t> publishedFrameId_{0};
     std::atomic<uint64_t> lastInputSampledFrameId_{0};
+    std::atomic<ExternalInputSampleFn> externalInputSampleFn_{nullptr};
+    std::atomic<void*> externalInputSampleCtx_{nullptr};
     std::atomic<bool> flashBoxPending_{false};
 
     std::atomic<uint8_t> lastOwner_{static_cast<uint8_t>(PacingOwner::Uncapped)};

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fg_backend.h"
+#include "latency_backend.h"
 
 #include <cstdint>
 #include <memory>
@@ -174,6 +175,15 @@ public:
 
     // Emits early eSimulationEnd + eRenderSubmitStart PCL markers for the in-flight frame token.
     void markRenderSubmitStart();
+
+    // Lock-free off-thread input marker (eInputSample, deduplicated 1/frame, never locks mutex).
+    void notifyInputSample();
+
+    // Unified Reflex latency telemetry populated from rate-limited slReflexGetState().
+    LatencyTelemetry latencyTelemetry() const;
+
+    // Safe process-exit teardown: closes lock-free input gate without spinning or locking.
+    void abandonForProcessExit();
 
     StreamlineStatusSnapshot statusSnapshot() const;
 

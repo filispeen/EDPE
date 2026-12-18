@@ -536,7 +536,10 @@ bool FgRuntime::ensureSharedHudlessSlot(uint32_t slot,
         }
     }
     if (anySizeMismatch) {
-        presenter_.waitAllGpuIdle();
+        if (!gpuIdleDrainedThisFrame_) {
+            presenter_.waitAllGpuIdle();
+            gpuIdleDrainedThisFrame_ = true;
+        }
         for (auto& s : sharedHudless_) {
             s.reset();
         }
@@ -573,7 +576,10 @@ bool FgRuntime::ensureSharedDepthSlot(ID3D11Device* dev11,
         }
     }
     if (anySizeMismatch) {
-        presenter_.waitAllGpuIdle();
+        if (!gpuIdleDrainedThisFrame_) {
+            presenter_.waitAllGpuIdle();
+            gpuIdleDrainedThisFrame_ = true;
+        }
         for (uint32_t i = 0; i < kSharedSlotCount; ++i) {
             sharedDepthUav_[i].Reset();
             sharedDepthSrv_[i].Reset();
@@ -627,7 +633,10 @@ bool FgRuntime::ensureSharedMvecSlot(ID3D11Device* dev11,
         }
     }
     if (anySizeMismatch) {
-        presenter_.waitAllGpuIdle();
+        if (!gpuIdleDrainedThisFrame_) {
+            presenter_.waitAllGpuIdle();
+            gpuIdleDrainedThisFrame_ = true;
+        }
         for (uint32_t i = 0; i < kSharedSlotCount; ++i) {
             sharedMvecUav_[i].Reset();
             sharedMvecSrv_[i].Reset();
@@ -691,7 +700,10 @@ bool FgRuntime::ensureSharedUiSlot(ID3D11Device* dev11,
         }
     }
     if (anySizeMismatch) {
-        presenter_.waitAllGpuIdle();
+        if (!gpuIdleDrainedThisFrame_) {
+            presenter_.waitAllGpuIdle();
+            gpuIdleDrainedThisFrame_ = true;
+        }
         for (uint32_t i = 0; i < kSharedSlotCount; ++i) {
             sharedUiUav_[i].Reset();
             sharedUi_[i].reset();
@@ -787,6 +799,10 @@ void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
     nvidiaFgActive_.store(false, std::memory_order_relaxed);
     reflexLimiterActive_.store(false, std::memory_order_relaxed);
     presenter_.setPrePresentCallback(nullptr, nullptr);
+    if (slInputHandlerRegistered_) {
+        LatencyManager::instance().clearExternalInputSampleHandler(false);
+        slInputHandlerRegistered_ = false;
+    }
     if (auto* b = manager_.getBackend(FrameGenerationBackend::AmdFsrFg)) {
         static_cast<AmdFsrFgBackend*>(b)->setAntiLag2Backend(nullptr, false);
     }
@@ -849,6 +865,10 @@ void FgRuntime::shutdown() {
 
 void FgRuntime::onProcessExit() {
     processExiting_.store(true, std::memory_order_release);
+    LatencyManager::instance().clearExternalInputSampleHandler(true);
+    if (auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
+        static_cast<NvidiaStreamlineFgBackend*>(b)->abandonForProcessExit();
+    }
     if (auto* b = manager_.getBackend(FrameGenerationBackend::AmdFsrFg)) {
         static_cast<AmdFsrFgBackend*>(b)->abandonAntiLag2ForProcessExit();
     }
@@ -1033,10 +1053,15 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     }
 
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    struct ResetWaitedSlotGuard {
+    struct ResetFrameGuards {
         uint32_t& slot;
-        ~ResetWaitedSlotGuard() { slot = UINT32_MAX; }
-    } resetWaitedGuard{waitedSlotForFrame_};
+        bool& gpuIdleDrained;
+        ResetFrameGuards(uint32_t& s, bool& g) : slot(s), gpuIdleDrained(g) { gpuIdleDrained = false; }
+        ~ResetFrameGuards() {
+            slot = UINT32_MAX;
+            gpuIdleDrained = false;
+        }
+    } resetFrameGuards{waitedSlotForFrame_, gpuIdleDrainedThisFrame_};
 
     telemetry_.configuredBackend = configuredBackend_;
     telemetry_.renderDocBlocked = D3D12ProxyPresenter::isCrossApiPresentBlockedByRenderDoc();
@@ -1447,6 +1472,26 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         }
     }
 
+    const bool isNvidiaDlssG = (manager_.selectedBackend() == FrameGenerationBackend::NvidiaDlssG);
+    if (isNvidiaDlssG) {
+        if (!slInputHandlerRegistered_) {
+            if (auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
+                auto* slBackend = static_cast<NvidiaStreamlineFgBackend*>(b);
+                LatencyManager::instance().setExternalInputSampleHandler(
+                    [](void* ctx) {
+                        if (ctx) {
+                            static_cast<NvidiaStreamlineFgBackend*>(ctx)->notifyInputSample();
+                        }
+                    },
+                    slBackend);
+                slInputHandlerRegistered_ = true;
+            }
+        }
+    } else if (slInputHandlerRegistered_) {
+        LatencyManager::instance().clearExternalInputSampleHandler(false);
+        slInputHandlerRegistered_ = false;
+    }
+
     const bool isAmdFsrFg = (manager_.selectedBackend() == FrameGenerationBackend::AmdFsrFg);
     bool wantAntiLag2Dx12 = false;
     const int configuredLatencyMode = Config::instance().latencyMode;
@@ -1549,6 +1594,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     telemetry_.fgGpuTimeMs = mgrDiag.fgGpuTimeMs;
     telemetry_.d3d12CopyMs = lastCopyMs_;
     telemetry_.d3d12PrepareMs = lastPrepareMs_;
+    telemetry_.bridgeCpuWaitCount = presenter_.bridge().cpuWaitCount();
     telemetry_.amdAntiLag2Dx12Available = (amdAntiLag2Dx12_ != nullptr && amdAntiLag2Dx12_->isAvailable());
     telemetry_.amdAntiLag2Dx12Active = (isAmdFsrFg && presentedOk && presentHr != DXGI_STATUS_OCCLUDED &&
                                         amdAntiLag2Dx12_ != nullptr && amdAntiLag2Dx12_->isActive());
@@ -1628,6 +1674,17 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     }
 }
 
+LatencyTelemetry FgRuntime::streamlineLatencyTelemetry() const {
+    if (processExiting_.load(std::memory_order_acquire)) {
+        return {};
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
+        return static_cast<const NvidiaStreamlineFgBackend*>(b)->latencyTelemetry();
+    }
+    return {};
+}
+
 FgRuntimeTelemetry FgRuntime::telemetry() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     FgRuntimeTelemetry tel = telemetry_;
@@ -1682,6 +1739,11 @@ bool FgRuntime::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
     if (!ctx4 || !out || !renderW || !renderH) return false;
     if (!motionNeeded_.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    struct ResetGpuIdleGuard {
+        bool& drained;
+        explicit ResetGpuIdleGuard(bool& d) : drained(d) { drained = false; }
+        ~ResetGpuIdleGuard() { drained = false; }
+    } resetGpuIdleGuard{gpuIdleDrainedThisFrame_};
     if (configuredBackend_ == FrameGenerationBackend::Off ||
         !motionNeeded_.load(std::memory_order_relaxed) ||
         !presenter_.isInitialized() || !cachedDev11_) {

@@ -447,11 +447,21 @@ void PerfTracker::updateCachedStats() {
     snprintf(cachedStats_.latencyChipLine, sizeof(cachedStats_.latencyChipLine), "%s", chipBuf);
     cachedStats_.hasLatencyChip = (cachedStats_.latencyChipLine[0] != '\0');
 
-    if (latTel.hasDriverTimingBreakdown) {
+    LatencyTelemetry effectiveLatTel = latTel;
+    if (!effectiveLatTel.hasDriverTimingBreakdown &&
+        (pDec.owner == PacingOwner::StreamlineReflex ||
+         (fgTel.active && fgTel.activeBackend == FrameGenerationBackend::NvidiaDlssG))) {
+        const LatencyTelemetry slTel = fgRt.streamlineLatencyTelemetry();
+        if (slTel.hasDriverTimingBreakdown) {
+            effectiveLatTel = slTel;
+        }
+    }
+
+    if (effectiveLatTel.hasDriverTimingBreakdown) {
         cachedStats_.hasDriverLatencyLine = true;
         formatDriverLatencyLine(
             cachedStats_.driverLatencyLine, sizeof(cachedStats_.driverLatencyLine),
-            latTel.simulationMs, latTel.driverQueueMs, latTel.gpuRenderMs);
+            effectiveLatTel.simulationMs, effectiveLatTel.driverQueueMs, effectiveLatTel.gpuRenderMs);
     } else {
         cachedStats_.hasDriverLatencyLine = false;
         cachedStats_.driverLatencyLine[0] = '\0';

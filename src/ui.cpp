@@ -4084,6 +4084,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             ImGui::TextDisabled("PLAT-03: attached=%d cobra=%u applied=%u suppressed=%d",
                                 platDiag.attached ? 1 : 0, platDiag.cobraLatency,
                                 platDiag.appliedLatency, platDiag.suppressed ? 1 : 0);
+                            const auto fgDbgTel = edpe::FgRuntime::instance().telemetry();
+                            ImGui::TextDisabled("D3D12 Bridge: cpuWaits=%llu | Copy=%.2f ms | Prepare=%.2f ms",
+                                static_cast<unsigned long long>(fgDbgTel.bridgeCpuWaitCount),
+                                fgDbgTel.d3d12CopyMs,
+                                fgDbgTel.d3d12PrepareMs);
                         }
                         if (cfg.enableProfiler && (app.hud.hudLayout == HudLayout::Pill || app.hud.hudLayout == HudLayout::BarBottom)) {
                             TextDisabledWrapped("Profiler overlay is shown in Vertical, Split 2-Col, and Micro HUD layouts.");
