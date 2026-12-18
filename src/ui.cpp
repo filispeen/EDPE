@@ -4182,13 +4182,25 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 if (ImGui::Combo("NR Style", &cfg.neuralRenderingStyle, kNrStyleItems, IM_ARRAYSIZE(kNrStyleItems))) {
                                     cfg.save();
                                 }
-                                if (ImGui::SliderFloat("NR Intensity", &cfg.neuralRenderingIntensity, 0.0f, 2.0f, "%.2f")) {
+                                static float s_nrIntensityEdit = -1.0f;
+                                static float s_nrStructEdit = -1.0f;
+                                static float s_nrToneEdit = -1.0f;
+                                if (s_nrIntensityEdit < 0.0f) s_nrIntensityEdit = cfg.neuralRenderingIntensity;
+                                if (s_nrStructEdit < 0.0f) s_nrStructEdit = cfg.neuralRenderingLocalStructure;
+                                if (s_nrToneEdit < 0.0f) s_nrToneEdit = cfg.neuralRenderingLocalTone;
+                                ImGui::SliderFloat("NR Intensity", &s_nrIntensityEdit, 0.0f, 2.0f, "%.2f");
+                                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                                    cfg.neuralRenderingIntensity = s_nrIntensityEdit;
                                     cfg.save();
                                 }
-                                if (ImGui::SliderFloat("NR Local Structure", &cfg.neuralRenderingLocalStructure, 0.0f, 2.0f, "%.2f")) {
+                                ImGui::SliderFloat("NR Local Structure", &s_nrStructEdit, 0.0f, 2.0f, "%.2f");
+                                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                                    cfg.neuralRenderingLocalStructure = s_nrStructEdit;
                                     cfg.save();
                                 }
-                                if (ImGui::SliderFloat("NR Local Tone", &cfg.neuralRenderingLocalTone, 0.0f, 2.0f, "%.2f")) {
+                                ImGui::SliderFloat("NR Local Tone", &s_nrToneEdit, 0.0f, 2.0f, "%.2f");
+                                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                                    cfg.neuralRenderingLocalTone = s_nrToneEdit;
                                     cfg.save();
                                 }
                             }

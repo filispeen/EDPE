@@ -379,8 +379,8 @@ void testLiveTuningAndDeactivateFeature() {
     live.localToneStrength = 1.25f;
     live.style = DlssNrStyle::Cinematic;
     live.detailStability = DlssNrDetailStability::Off;
-    check(base.tuningDiffersFrom(live), "live slider/style edits must be detected by tuningDiffersFrom");
-    check(!base.requiresReinitFrom(live), "live slider/style edits must NOT require NGX feature reinit");
+    check(base.tuningDiffersFrom(live), "slider/style edits must be detected by tuningDiffersFrom");
+    check(base.requiresReinitFrom(live), "slider/style edits must trigger Feature 18 rebuild (baked at CreateFeature)");
 
     // Structural changes (HookPoint, Preset, LibraryPath) MUST trigger reinit.
     DlssNrRuntimeConfig hookChange = base;

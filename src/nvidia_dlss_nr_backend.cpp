@@ -57,6 +57,7 @@ using PFN_NgxSetUll = void(__thiscall*)(void*, const char*, unsigned long long);
 using PFN_NgxSetFloat = void(__thiscall*)(void*, const char*, float);
 using PFN_NgxSetUint = void(__thiscall*)(void*, const char*, unsigned int);
 using PFN_NgxGetFloat = int(__thiscall*)(void*, const char*, float*);
+using PFN_NgxGetUint = int(__thiscall*)(void*, const char*, unsigned int*);
 
 struct NgxPathListInfo {
     const wchar_t* const* path = nullptr;
@@ -291,21 +292,56 @@ struct DirectNgxNrContext {
             capParams, name, reinterpret_cast<unsigned long long>(res));
     }
 
+    int getFloatSlotIndex = 14; // MSVC reverses overloaded virtuals: Get(float*) is slot 14
+
+    bool getFloat(const char* name, float* outVal) const {
+        if (!capParams || !outVal) return false;
+        void** vt = *reinterpret_cast<void***>(capParams);
+        return reinterpret_cast<PFN_NgxGetFloat>(vt[getFloatSlotIndex])(capParams, name, outVal) == kNgxResultSuccess;
+    }
+
+    bool getUInt(const char* name, uint32_t* outVal) const {
+        if (!capParams || !outVal) return false;
+        void** vt = *reinterpret_cast<void***>(capParams);
+        // Try slot 11 (mirror of VT_SET_UINT=3) then slot 12 (unsigned int)
+        unsigned int v = 0;
+        if (reinterpret_cast<PFN_NgxGetUint>(vt[kNgxVtSetUint + 8])(capParams, name, &v) == kNgxResultSuccess) {
+            *outVal = v;
+            return true;
+        }
+        return false;
+    }
+
     void discoverFloatSlot() {
         if (floatSlot >= 0 || !capParams) return;
         void** vt = *reinterpret_cast<void***>(capParams);
         constexpr float kProbe = 0.3125f;
-        for (int slot = 0; slot < 8; ++slot) {
-            float readBack = 0.0f;
-            reinterpret_cast<PFN_NgxSetFloat>(vt[slot])(capParams, "DLSSNR.Probe", kProbe);
-            if (reinterpret_cast<PFN_NgxGetFloat>(vt[slot + 8])(capParams, "DLSSNR.Probe", &readBack) ==
-                    kNgxResultSuccess &&
-                readBack == kProbe) {
-                floatSlot = slot;
-                return;
+        // MSVC lays out overloaded virtuals in reverse order within each overload group:
+        // Set(float) is slot 6 and Get(float*) is slot 14; non-MSVC / header order is 1 and 9.
+        // Probe candidate setter slots while reading back ONLY through the real float getter
+        // (never calling Get(void**) or Get(double*) onto a 4-byte float).
+        const int getCandidates[2] = { 14, 9 };
+        const int setOrder[8] = { 6, 1, 2, 5, 4, 3, 7, 0 };
+        for (int getSlot : getCandidates) {
+            for (int setSlot : setOrder) {
+                alignas(16) float readBackBuf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                reinterpret_cast<PFN_NgxSetFloat>(vt[setSlot])(capParams, "DLSSNR.Probe", kProbe);
+                if (reinterpret_cast<PFN_NgxGetFloat>(vt[getSlot])(capParams, "DLSSNR.Probe", &readBackBuf[0]) ==
+                        kNgxResultSuccess &&
+                    readBackBuf[0] == kProbe) {
+                    floatSlot = setSlot;
+                    getFloatSlotIndex = getSlot;
+                    wchar_t msg[160]{};
+                    swprintf_s(msg, L"EDPE DLSS-NR: discovered NGX float vtable slots set=%d get=%d",
+                               setSlot, getSlot);
+                    EdpeLog(msg);
+                    return;
+                }
             }
         }
-        floatSlot = 1; // SDK header default fallback
+        floatSlot = 6;
+        getFloatSlotIndex = 14;
+        EdpeLog(L"EDPE DLSS-NR: float slot probe fell back to MSVC default set=6 get=14");
     }
 
     void setFloat(const char* name, float v) const {
@@ -545,6 +581,19 @@ int32_t directNgxEvaluate(void* context, const DlssNrEvalDesc* desc) {
         ctx->featureHandle = handle;
         ctx->width = desc->renderWidth;
         ctx->height = desc->renderHeight;
+
+        float rbIntensity = -1.0f, rbStruct = -1.0f, rbTone = -1.0f;
+        uint32_t rbStyle = 99u;
+        ctx->getFloat("DLSSNR.Intensity", &rbIntensity);
+        ctx->getFloat("DLSSNR.LocalStructureStrength", &rbStruct);
+        ctx->getFloat("DLSSNR.LocalToneStrength", &rbTone);
+        ctx->getUInt("DLSSNR.Style", &rbStyle);
+        wchar_t msg[320]{};
+        swprintf_s(msg,
+                   L"EDPE DLSS-NR: CreateFeature(18) OK %ux%u | readback Intensity=%.2f Struct=%.2f Tone=%.2f Style=%u (floatSet=%d)",
+                   desc->renderWidth, desc->renderHeight,
+                   rbIntensity, rbStruct, rbTone, rbStyle, ctx->floatSlot);
+        EdpeLog(msg);
     }
 
     const uint32_t gw = desc->effectiveGuideWidth();

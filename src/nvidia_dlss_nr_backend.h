@@ -73,17 +73,14 @@ struct DlssNrRuntimeConfig {
         return hookPoint == DlssNrHookPoint::Upscaled;
     }
 
-    // Parameters that require recreating the NGX Feature 18 handle (stage/preset/DLL).
+    // nvngx_dlssnr.dll reads tuning parameters (Intensity, Style, LocalStructure, LocalTone,
+    // SkinStructure, UseAutoMask, Preset) once during CreateFeature(18); values written only at
+    // EvaluateFeature are ignored. Rebuilding Feature 18 (while keeping D3D12Bridge & NGX Init
+    // cached) applies every control cleanly.
     bool requiresReinitFrom(const DlssNrRuntimeConfig& o) const noexcept {
         return hookPoint != o.hookPoint ||
                preset != o.preset ||
-               libraryPath != o.libraryPath;
-    }
-
-    // All tuning parameters (including per-frame EvaluateFeature sliders/style that update live
-    // without recreating the NGX feature or recompiling TensorRT engines).
-    bool tuningDiffersFrom(const DlssNrRuntimeConfig& o) const noexcept {
-        return requiresReinitFrom(o) ||
+               libraryPath != o.libraryPath ||
                detailStability != o.detailStability ||
                style != o.style ||
                intensity != o.intensity ||
@@ -91,6 +88,10 @@ struct DlssNrRuntimeConfig {
                localToneStrength != o.localToneStrength ||
                skinStructureStrength != o.skinStructureStrength ||
                useAutoMask != o.useAutoMask;
+    }
+
+    bool tuningDiffersFrom(const DlssNrRuntimeConfig& o) const noexcept {
+        return requiresReinitFrom(o);
     }
 };
 

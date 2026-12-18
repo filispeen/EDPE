@@ -1784,14 +1784,10 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
                 nrIn.workHeight = inputs.outputHeight;
                 nrIn.guideWidth = inputs.renderWidth;
                 nrIn.guideHeight = inputs.renderHeight;
-                const float scaleX = inputs.renderWidth > 0
-                    ? static_cast<float>(inputs.outputWidth) / static_cast<float>(inputs.renderWidth)
-                    : 1.0f;
-                const float scaleY = inputs.renderHeight > 0
-                    ? static_cast<float>(inputs.outputHeight) / static_cast<float>(inputs.renderHeight)
-                    : 1.0f;
-                nrIn.mvScaleX = inputs.motionScaleX * scaleX;
-                nrIn.mvScaleY = inputs.motionScaleY * scaleY;
+                // Pass guide motion scale directly: DLSSNR.MVecSubrectWidth/Height already tells
+                // the model the guide resolution, so multiplying by output/render double-scales MVs.
+                nrIn.mvScaleX = inputs.motionScaleX;
+                nrIn.mvScaleY = inputs.motionScaleY;
                 nrIn.depthInverted = inputs.depthInverted;
                 nrIn.reset = diagnostics_.reset;
                 nrIn.pauseOrMenuActive = false;
