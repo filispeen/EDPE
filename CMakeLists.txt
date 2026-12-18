@@ -699,10 +699,8 @@ target_compile_definitions(specular_aa_pass_test PRIVATE WIN32_LEAN_AND_MEAN NOM
 target_include_directories(specular_aa_pass_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_test(NAME specular_aa_pass COMMAND specular_aa_pass_test)
 
-add_executable(nvidia_dlss_nr_test tests/nvidia_dlss_nr_test.cpp src/nvidia_dlss_nr_backend.cpp)
-target_compile_features(nvidia_dlss_nr_test PRIVATE cxx_std_20)
-target_compile_definitions(nvidia_dlss_nr_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_include_directories(nvidia_dlss_nr_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+add_executable(nvidia_dlss_nr_test tests/nvidia_dlss_nr_test.cpp)
+target_link_libraries(nvidia_dlss_nr_test PRIVATE EDPE_CORE d3d11 dxgi)
 add_test(NAME nvidia_dlss_nr COMMAND nvidia_dlss_nr_test)
 
 add_executable(xess_logic_test tests/xess_logic_test.cpp)
