@@ -47,6 +47,12 @@ HMODULE resolveBackendDxgi() {
             autoDiscovered = !chainPath.empty();
         }
         if (!chainPath.empty()) {
+            // Preload real System32 dxgi.dll before loading a chained DLL. When ReShade is loaded
+            // under a non-"dxgi.dll" filename (e.g. reshade.dll / ReShade64.dll), its DllMain skips
+            // export-module registration and only installs MinHook hooks on System32\dxgi.dll if
+            // System32\dxgi.dll is already loaded; otherwise reshade::hooks::call(CreateDXGIFactory1)
+            // returns nullptr and crashes on RIP=0x0.
+            HMODULE systemDxgi = LoadSystemDll(L"dxgi.dll");
             bool setReShadeEnv = false;
             if (cfg.reShadeDisableLoadingCheck) {
                 SetEnvironmentVariableW(L"RESHADE_DISABLE_LOADING_CHECK", L"1");
@@ -55,17 +61,21 @@ HMODULE resolveBackendDxgi() {
             std::wstring resolvedPath;
             HMODULE mod = LoadChainedOrSystemDll(L"dxgi.dll", chainPath.c_str(), &resolvedPath);
             if (mod && !resolvedPath.empty()) {
+                const bool isReShade = (GetProcAddress(mod, "ReShadeVersion") != nullptr);
                 edpe::mod_compat::recordDxgiChain(true, resolvedPath, setReShadeEnv, autoDiscovered);
                 std::wstring msg = L"EDPE: chained dxgi.dll -> " + resolvedPath;
                 if (autoDiscovered) msg += L" (auto-discovered)";
                 if (setReShadeEnv) msg += L" [RESHADE_DISABLE_LOADING_CHECK=1]";
+                if (isReShade && systemDxgi) msg += L" [via System32 hook]";
                 EdpeLog(msg.c_str());
-                return mod;
+                // ReShade hooks System32\dxgi.dll exports in DllMain via MinHook; dispatching through
+                // systemDxgi enters ReShade's hooks when active and fails open cleanly if hooks were skipped.
+                return (isReShade && systemDxgi) ? systemDxgi : mod;
             }
             edpe::mod_compat::recordDxgiChain(false, L"", false, false);
             std::wstring warn = L"EDPE: failed to chain dxgi.dll (" + chainPath + L"); falling back to system dxgi.dll";
             EdpeLog(warn.c_str());
-            return mod;
+            return mod ? mod : systemDxgi;
         }
         edpe::mod_compat::recordDxgiChain(false, L"", false, false);
         return LoadSystemDll(L"dxgi.dll");
@@ -83,8 +93,8 @@ void syncConfigOnce() {
         edpe::RenderDocBridge::instance().refresh();
         // Preload backend/system DLLs before patching IATs so RenderDoc's LoadLibrary hook
         // does not immediately overwrite EDPE's D3D11 IAT entries.
-        resolveBackendDxgi();
         LoadSystemDll(L"d3d11.dll");
+        resolveBackendDxgi();
         if (edpe::isRunningInEliteProcess()) {
             edpe::DiscordRpc::instance().start();
             edpe::UpdateChecker::instance().start();
