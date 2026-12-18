@@ -735,12 +735,18 @@ add_test(NAME proxy_smoke COMMAND proxy_smoke $<TARGET_FILE:EDPE_DXGI> $<TARGET_
 add_test(NAME proxy_shader_probe COMMAND proxy_smoke $<TARGET_FILE:EDPE_DXGI> $<TARGET_FILE_DIR:proxy_smoke>/edpe.log shader-probe)
 set_tests_properties(proxy_smoke proxy_shader_probe PROPERTIES RUN_SERIAL TRUE)
 
+add_library(EDPE_NVNGX_NR_FWD SHARED src/nvngx_nr_forwarder.cpp)
+set_target_properties(EDPE_NVNGX_NR_FWD PROPERTIES OUTPUT_NAME "nvngx.dll_edpe_nr")
+target_compile_features(EDPE_NVNGX_NR_FWD PRIVATE cxx_std_20)
+target_compile_definitions(EDPE_NVNGX_NR_FWD PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+
 set(EDPE_STAGE "${CMAKE_CURRENT_BINARY_DIR}/stage")
 add_custom_target(proxy_stage ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "${EDPE_STAGE}"
     COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:EDPE_DXGI> "${EDPE_STAGE}/dxgi.dll"
+    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:EDPE_NVNGX_NR_FWD> "${EDPE_STAGE}/nvngx.dll_edpe_nr.dll"
     COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:proxy_smoke> "${EDPE_STAGE}/proxy_smoke.exe"
-    DEPENDS EDPE_DXGI proxy_smoke)
+    DEPENDS EDPE_DXGI EDPE_NVNGX_NR_FWD proxy_smoke)
 if(MSVC)
     set(_edpe_copy_if_exists "${CMAKE_CURRENT_BINARY_DIR}/copy_if_exists.cmake")
     file(WRITE "${_edpe_copy_if_exists}"
