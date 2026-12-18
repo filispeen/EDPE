@@ -143,7 +143,7 @@ Eliminates the 2–3 frame D3D11/driver render queue, DWM composition copies, an
 
 ---
 
-### Phase 18 — Neural Rendering (DLSS-NR) & G-Buffer Reconstruction
+### Phase 18 — Neural Rendering (DLSS-NR) & G-Buffer Reconstruction (`18.1`–`18.3` Implemented & Unit-Tested)
 Reference: `docs/phase-18-nvidia-dlss-rr-research.md`.
 
 - **Goal:** Leverage Cobra's verified 4-MRT G-Buffer (`RTV0..3`, `DSV #2`, `SceneCbLayout` 5360/5376B) through a vendor-neutral `GBufferFrameInputs` layer to improve specular stability and temporal reconstruction across **all GPUs** (Windows & Linux/Proton), while preparing clean 3D/G-Buffer inputs for official **NVIDIA DLSS-NR (DLSS 5 — 3D-Guided Neural Rendering, `sl.dlss_nr`)** once its public SDK ships.

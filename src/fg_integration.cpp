@@ -10,6 +10,7 @@
 #include "log.h"
 #include "motion_pass.h"
 #include "nvidia_sl_fg_backend.h"
+#include "nvidia_dlss_nr_backend.h"
 #include "renderdoc_support.h"
 #include "upscaler_backend.h"
 
@@ -908,6 +909,7 @@ void FgRuntime::onProcessExit() {
     if (intelXeLL_) {
         intelXeLL_->abandonForProcessExit();
     }
+    NvidiaDlssNrBackend::instance().abandonForProcessExit();
 }
 
 void FgRuntime::restartForUpscalerChange() {

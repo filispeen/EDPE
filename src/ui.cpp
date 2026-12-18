@@ -2,6 +2,7 @@
 #include "log.h"
 #include "context_census.h"
 #include "gbuffer_inputs.h"
+#include "nvidia_dlss_nr_backend.h"
 #include "ui_layer.h"
 #include "upscaler_backend.h"
 #include "d3d11_flip_model.h"
@@ -4155,6 +4156,18 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 static_cast<unsigned long long>(fgDbgTel.bridgeCpuWaitCount),
                                 fgDbgTel.d3d12CopyMs,
                                 fgDbgTel.d3d12PrepareMs);
+                            if (toggleSwitch("NVIDIA DLSS-NR User-Staged Adapter (DEV / Opt-In)", &cfg.neuralRenderingEnabled, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.save();
+                            }
+                            const auto nrSnap = edpe::NvidiaDlssNrBackend::instance().statusSnapshot();
+                            ImGui::TextDisabled("DLSS-NR (sl.dlss_nr): %s | ABI=%u | Eval=%llu | Skip=%llu",
+                                nrSnap.initialized ? "Active" : (nrSnap.faulted ? "Faulted (Fail-Open)" : "Inactive (Fail-Open)"),
+                                nrSnap.detectedAbiVersion,
+                                static_cast<unsigned long long>(nrSnap.evaluatedFrames),
+                                static_cast<unsigned long long>(nrSnap.skippedInvalidFrames));
+                            if (nrSnap.unavailableReason[0] != '\0') {
+                                TextDisabledWrapped(nrSnap.unavailableReason);
+                            }
                         }
                         if (cfg.enableProfiler && (app.hud.hudLayout == HudLayout::Pill || app.hud.hudLayout == HudLayout::BarBottom)) {
                             TextDisabledWrapped("Profiler overlay is shown in Vertical, Split 2-Col, and Micro HUD layouts.");

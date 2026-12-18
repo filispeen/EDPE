@@ -4,7 +4,7 @@
 **Base Commit:** `ebe4b8e` (`v0.9.0`, `master`)
 **Scope:** Phase 18 ([PLAN.md](../PLAN.md) §1 & §4; [README.md](../README.md#roadmap); [STATUS.md](../STATUS.md); `AGENTS.md` shared temporal inputs, vendor isolation, fail-open, and Linux/Proton shader invariants)
 **Prerequisites (Shipped in `master`):** Phase 2/3 (Cobra 4-MRT G-Buffer & `DSV #2`), Phase 4 (`SceneCbLayout` 5360/5376B), Phase 6 (`MotionPass` `OutMotion`/`OutDepth`/`OutClass`/`OutReactive`), Phase 8/9 (`NgxContext` DLAA/DLSS SR), Phase 12 (`UiLayer` 3-layer HUD isolation), Phase 13 (`D3D11D3D12Bridge`), Phase 15 (`NvidiaStreamlineFgBackend` v2.14.16), Phase 16 (FSR 4.1.2, DittoSR 0.7.0, XeSS 3.0.2)
-**Status:** `RESEARCH COMPLETE — PHASED ROADMAP DEFINED (18.1–18.3)`
+**Status:** `IMPLEMENTED & UNIT-TESTED (18.1–18.3; AWAITING LIVE IN-GAME VERIFICATION)`
 - **Actionable Cross-Vendor Track (`PURSUE` / `RESEARCH GATE`):** G-Buffer DXBC verification (`18.1`), cross-vendor G-Buffer-guided reactive/specular masking (`18.2a`), and pre-lighting Geometric Specular Anti-Aliasing (`18.2b`) — native D3D11 compute, zero external DLLs, all GPUs (NVIDIA/AMD/Intel), Windows + Linux/Proton. Also prepares the verified `GBufferFrameInputs` foundation needed for future Neural Rendering.
 - **Primary Neural Rendering Target (`EXPERIMENTAL — USER-STAGED COMMUNITY RUNTIME`):** **NVIDIA DLSS-NR (DLSS 5 — 3D-Guided Neural Rendering, `sl.dlss_nr` / `kFeatureDLSS_NR`)** (`18.3`) — declared in Streamline v2.14.0–2.14.16 changelog (RTX 50 Series), while official public SDK headers/runtime remain NDA-gated as of December 2026. Until official public NVIDIA SDK binaries ship, EDPE will support **user-staged runtime loading from community repositories/libraries** (dynamic `LoadLibraryExW` + fail-open; never bundled in the EDPE git repo or GitHub/Nexus release archives).
 - **Explicitly Rejected Denoisers / Ray Reconstruction (`REJECT`):** **NVIDIA DLSS-RR (`nvngx_dlssd.dll` / `sl.dlss_d.dll`)**, **AMD FSR Ray Regeneration 1.2.1 (`amd_fidelityfx_denoiser_dx12.dll`)**, **Legacy FidelityFX Denoiser (`ffx_denoiser`)**, **NVIDIA NRD (`REBLUR`/`RELAX`/`SIGMA`)**, **Intel XeSS 3.0.2** (no denoiser), and **Intel OIDN** (offline spatial). Cobra is a purely rasterized D3D11 renderer with zero DXR rays — ray-tracing denoisers offer no viable quality/cost upside over EDPE's existing temporal upscalers (`DLSS SR Preset K/M`, `FSR 4.1.2`, `XeSS 3.0.2`).
@@ -235,3 +235,23 @@ struct GBufferFrameInputs {
 - **Runtime Sourcing:** Until NVIDIA publishes public `sl.dlss_nr` SDK binaries, EDPE loads NR libraries dynamically from **user-staged community repositories/libraries** placed alongside `dxgi.dll` (never bundled in git or GitHub/Nexus release archives), with seamless migration to official NVIDIA SDK binaries once released.
 - **Integration Strategy:** Reuse `D3D11D3D12Bridge` (Phase 13), `NvidiaStreamlineFgBackend`'s Streamline v2.14+ host (`sl::PreferenceFlags::eUseManualHooking`, feature-only unload without mid-session `slShutdown()`), `UiLayer` pre-HUD world isolation, and `GBufferFrameInputs` verified in Phase `18.1`.
 - **Go/No-Go Gate (`18.3`):** Capability-gated runtime probe, strict fail-open to standard upscaling when user-staged NR DLLs are missing/unsupported or fail initialization, zero HUD/cockpit text distortion, and verifiable visual/frametime telemetry across Coriolis exterior, hangar interior, and Odyssey settlement.
+---
+
+## 7. Implementation Summary (`feat/phase-18`, `18.1`–`18.3`)
+
+- **Phase 18.1 (`P0`) — Read-Only G-Buffer Tracker & `DEV=1` Debug Views:**
+  - Modules: `src/gbuffer_inputs.h`, `src/gbuffer_tracker.h/.cpp`, `src/gbuffer_debug_shader.h`, `src/gbuffer_debug_pass.h/.cpp`, wired into `src/context_census.h/.cpp` and `src/ui.cpp` (`F5 -> Debug -> Debug View` behind `DEV=1`: `RTV0` Albedo, `RTV1` Normals, `RTV2` Roughness/Metal, `RTV1` Normal `|N| in [0.99, 1.01]` Error).
+  - Latches `RTV0..3` + `DSV #2` strictly at Pass 10 exit (before Pass 23 deferred lighting, Pass 30 canopy glass, and Pass 35 `UiLayer`) with `SceneCbLayout` (`5360/5376B`) tracking and `GBufferFrameInputs::isValidForFrame()`.
+  - Unit test: `gbuffer_inputs` (`tests/gbuffer_inputs_test.cpp`).
+- **Phase 18.2a (`P0`) — Cross-Vendor D3D11 G-Buffer Reactive & Specular Masking:**
+  - Modules: `src/gbuffer_reactive_logic.h`, `src/gbuffer_reactive_shader.h`, `src/gbuffer_reactive_pass.h/.cpp` (`vkd3d-shader`-compliant `[numthreads(8,8,1)]` compute pass, zero external DLLs, monotonic `max(existingReactive, gbufferReactive)` enrichment of `OutReactive` for all upscalers).
+  - Config (`edpe.ini` `[GBuffer]`): `ReactiveMask=1` (default ON), `ReactiveStrength=0.65`.
+  - Unit test: `gbuffer_reactive_pass` (`tests/gbuffer_reactive_pass_test.cpp`).
+- **Phase 18.2b (`P1`, Opt-In) — Pre-Lighting Geometric Specular AA:**
+  - Modules: `src/specular_aa_logic.h`, `src/specular_aa_shader.h`, `src/specular_aa_pass.h/.cpp` (Tokuyoshi/Kaplanyan projected-space normal variance roughness filter on `RTV2` between Pass 10 exit and Pass 23 deferred lighting, depth-edge gated, `kappa=0.18`, full D3D11 state save/restore, clean pass-through when `RTV2` lacks UAV support or `GBufferFrameInputs` is invalid).
+  - Config (`edpe.ini` `[GBuffer]`): `GeometricSpecularAA=0` (default OFF), `SpecularAaStrength=0.25`.
+  - Unit test: `specular_aa_pass` (`tests/specular_aa_pass_test.cpp`).
+- **Phase 18.3 (`P1`, `DEV=1` / Opt-In) — NVIDIA DLSS-NR (`sl.dlss_nr`, User-Staged Community Runtime):**
+  - Modules: `src/nvidia_dlss_nr_backend.h/.cpp` (dynamic `LoadLibraryExW` loader, mockable `DlssNrOps` C-ABI table, ABI version check, `cleanupPartialInit()`, zero mid-session `slShutdown()`, `abandonForProcessExit()` wired in `FgRuntime::onProcessExit()`, Wine/Proton & missing-DLL fail-open, `DEV=1` diagnostics in `F5 -> Debug`). Zero bundled NR binaries; zero NVIDIA DLSS-RR code.
+  - Config (`edpe.ini` `[NeuralRendering]`): `Enabled=0` (default OFF), `LibraryPath=` (empty -> user-staged `sl.dlss_nr.dll` next to `EliteDangerous64.exe`).
+  - Unit test: `nvidia_dlss_nr` (`tests/nvidia_dlss_nr_test.cpp`).

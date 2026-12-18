@@ -255,6 +255,11 @@ public:
             gbufferSpecularAaStrength = 0.25f;
         }
 
+        neuralRenderingEnabled = GetPrivateProfileIntW(L"NeuralRendering", L"Enabled", 0, path.c_str()) != 0;
+        wchar_t nrPathBuf[512]{};
+        GetPrivateProfileStringW(L"NeuralRendering", L"LibraryPath", L"", nrPathBuf, 512, path.c_str());
+        neuralRenderingLibraryPath = nrPathBuf;
+
         showPerfOverlay = GetPrivateProfileIntW(L"Overlay", L"ShowPerfOverlay", 0, path.c_str()) != 0;
         captureOverlayInComparison = GetPrivateProfileIntW(L"Overlay", L"CaptureOverlayInComparison", 0, path.c_str()) != 0;
         enableProfiler = GetPrivateProfileIntW(L"Overlay", L"EnableProfiler", 0, path.c_str()) != 0;
@@ -551,6 +556,10 @@ public:
         appendFloat("ReactiveStrength", "%.2f", gbufferReactiveMaskStrength);
         appendBool("GeometricSpecularAA", gbufferSpecularAaEnabled);
         appendFloat("SpecularAaStrength", "%.2f", gbufferSpecularAaStrength);
+
+        appendSection("NeuralRendering");
+        appendBool("Enabled", neuralRenderingEnabled);
+        appendWide("LibraryPath", neuralRenderingLibraryPath.c_str());
 
         appendSection("Optimizations");
         appendBool("OptimizedStations", optimizedStationsEnabled);
@@ -1196,6 +1205,8 @@ public:
     float gbufferReactiveMaskStrength = 0.65f;
     bool gbufferSpecularAaEnabled = false;
     float gbufferSpecularAaStrength = 0.25f;
+    bool neuralRenderingEnabled = false;
+    std::wstring neuralRenderingLibraryPath;
 
     bool showPerfOverlay = false;
     bool captureOverlayInComparison = false;

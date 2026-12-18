@@ -204,6 +204,7 @@ add_library(EDPE_CORE STATIC
     src/max_frame_latency.cpp
     src/motion_pass.cpp
     src/ngx_context.cpp
+    src/nvidia_dlss_nr_backend.cpp
     src/nvidia_sl_fg_backend.cpp
     src/nvapi_reflex_backend.cpp
     src/renderdoc_support.cpp
@@ -687,6 +688,11 @@ add_executable(specular_aa_pass_test tests/specular_aa_pass_test.cpp)
 target_compile_features(specular_aa_pass_test PRIVATE cxx_std_20)
 target_include_directories(specular_aa_pass_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_test(NAME specular_aa_pass COMMAND specular_aa_pass_test)
+
+add_executable(nvidia_dlss_nr_test tests/nvidia_dlss_nr_test.cpp src/nvidia_dlss_nr_backend.cpp)
+target_compile_features(nvidia_dlss_nr_test PRIVATE cxx_std_20)
+target_include_directories(nvidia_dlss_nr_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+add_test(NAME nvidia_dlss_nr COMMAND nvidia_dlss_nr_test)
 
 add_executable(xess_logic_test tests/xess_logic_test.cpp)
 target_link_libraries(xess_logic_test PRIVATE EDPE_CORE d3d11 dxgi)
