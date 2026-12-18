@@ -145,6 +145,8 @@ public:
 
     // Total number of CPU waits on allocator ring slots since initialize().
     uint64_t cpuWaitCount() const { return cpuWaitCount_; }
+    uint64_t waitGpuIdleExecutedCount() const { return waitGpuIdleExecutedCount_; }
+    uint64_t waitGpuIdleCoalescedCount() const { return waitGpuIdleCoalescedCount_; }
 
     // Overrides the active D3D12 command queue (e.g., with a Streamline-wrapped queue).
     // Passing nullptr restores the native queue created by initialize().
@@ -202,6 +204,10 @@ private:
     uint64_t d11ToD12Value_ = 0;
     uint64_t d12ToD11Value_ = 0;
     uint64_t cpuWaitCount_ = 0;
+    uint64_t lastIdleFenceValue_ = 0;
+    uint64_t waitGpuIdleExecutedCount_ = 0;
+    uint64_t waitGpuIdleCoalescedCount_ = 0;
+    bool hasPendingQueueWork_ = false;
     std::array<uint64_t, kAllocatorCount> allocatorFence_{};
     std::array<std::array<SlotExternalWait, 2>, kAllocatorCount> slotExternalWaits_{};
     uint32_t frameCounter_ = 0;

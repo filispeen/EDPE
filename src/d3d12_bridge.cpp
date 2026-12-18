@@ -431,6 +431,10 @@ void D3D11D3D12Bridge::shutdown() {
     d11ToD12Value_ = 0;
     d12ToD11Value_ = 0;
     cpuWaitCount_ = 0;
+    lastIdleFenceValue_ = 0;
+    waitGpuIdleExecutedCount_ = 0;
+    waitGpuIdleCoalescedCount_ = 0;
+    hasPendingQueueWork_ = false;
     frameCounter_ = 0;
     timestampFrequency_ = 0;
     lastSharedTextureDirection_ = SharedTextureDirection::None;
@@ -442,6 +446,7 @@ bool D3D11D3D12Bridge::setOverrideCommandQueue(ID3D12CommandQueue* overrideQueue
     if (!initialized_) return false;
     waitGpuIdle();
     overrideQueue_ = overrideQueue;
+    hasPendingQueueWork_ = true;
     timestampFrequency_ = 0;
     if (auto* q = activeQueue()) {
         q->GetTimestampFrequency(&timestampFrequency_);
@@ -667,6 +672,7 @@ ID3D12GraphicsCommandList* D3D11D3D12Bridge::beginCommandList(uint32_t& outSlot,
 
     if (FAILED(allocators_[slot]->Reset())) return nullptr;
     if (FAILED(cmdList_->Reset(allocators_[slot].Get(), nullptr))) return nullptr;
+    hasPendingQueueWork_ = true;
     ++frameCounter_;
     outSlot = slot;
     return cmdList_.Get();
@@ -701,6 +707,7 @@ uint64_t D3D11D3D12Bridge::submitAfterD3D11Signal(ID3D11DeviceContext4* ctx4,
     const uint64_t d12Done = ++d12ToD11Value_;
     if (FAILED(q->Signal(d12ToD11Fence12_.Get(), d12Done))) return 0;
     allocatorFence_[slot] = d12Done;
+    hasPendingQueueWork_ = true;
     return d12Done;
 }
 
@@ -709,6 +716,7 @@ uint64_t D3D11D3D12Bridge::signalD3D12Queue() {
     if (!initialized_ || !q || !d12ToD11Fence12_) return 0;
     const uint64_t val = ++d12ToD11Value_;
     if (FAILED(q->Signal(d12ToD11Fence12_.Get(), val))) return 0;
+    hasPendingQueueWork_ = true;
     return val;
 }
 
@@ -720,6 +728,7 @@ bool D3D11D3D12Bridge::waitOnD3D11(ID3D11DeviceContext4* ctx4, uint64_t d12DoneF
 void D3D11D3D12Bridge::recordSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) {
     if (!initialized_ || !fence || value == 0 || slot >= kAllocatorCount) return;
     if (fence->GetCompletedValue() >= value) return;
+    hasPendingQueueWork_ = true;
 
     auto& slotWaits = slotExternalWaits_[slot];
     for (auto& ext : slotWaits) {
@@ -795,20 +804,35 @@ void D3D11D3D12Bridge::waitGpuIdle() {
     // A removed device never completes the fence, so there is no work left to wait for. Skipping the wait keeps
     // teardown after a device loss from stalling for the full timeout below on every call.
     if (device12_ && FAILED(device12_->GetDeviceRemovedReason())) return;
+    bool anyPendingExternal = false;
     for (auto& slotWaits : slotExternalWaits_) {
         for (auto& ext : slotWaits) {
             if (ext.fence && ext.value > 0 && ext.fence->GetCompletedValue() < ext.value) {
                 q->Wait(ext.fence.Get(), ext.value);
+                anyPendingExternal = true;
             }
             ext = {};
         }
     }
+    // FG-01: Coalesce back-to-back waitGpuIdle() calls during ResizeBuffers/Alt-Tab/teardown bursts
+    // when no new D3D12 work or external fence wait has been submitted since the last completed drain.
+    if (!hasPendingQueueWork_ && !anyPendingExternal && lastIdleFenceValue_ > 0 &&
+        d12ToD11Value_ == lastIdleFenceValue_ &&
+        d12ToD11Fence12_->GetCompletedValue() >= lastIdleFenceValue_) {
+        ++waitGpuIdleCoalescedCount_;
+        return;
+    }
+    ++waitGpuIdleExecutedCount_;
     const uint64_t target = ++d12ToD11Value_;
     if (SUCCEEDED(q->Signal(d12ToD11Fence12_.Get(), target)) &&
         d12ToD11Fence12_->GetCompletedValue() < target) {
         if (SUCCEEDED(d12ToD11Fence12_->SetEventOnCompletion(target, fenceEvent_))) {
             WaitForSingleObject(fenceEvent_, 5000);
         }
+    }
+    if (d12ToD11Fence12_->GetCompletedValue() >= target) {
+        lastIdleFenceValue_ = target;
+        hasPendingQueueWork_ = false;
     }
 }
 

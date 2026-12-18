@@ -27,6 +27,7 @@ edpe::FgSceneSnapshot g_testSnap{};
 // Destroy-message constant of fg_integration.cpp, mirrored here (the .cpp keeps it file-local). The teardown
 // tests below drive FgRuntime::handleWindowMessage with it, mirroring how the game's hooked WndProc forwards it.
 constexpr UINT kWmEdpeFgDestroyChildForTest = WM_APP + 0x4E3;
+constexpr UINT kWmEdpeFgShowChildForTest = WM_APP + 0x4E4;
 
 LRESULT CALLBACK fgIntegrationTestWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     LRESULT fgRes = 0;
@@ -47,6 +48,19 @@ inline LRESULT CALLBACK fgDestroyHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPA
 // visibility is varied across scenarios to pin the handler's behavior in both states. Returns false on the
 // first failed check so the caller's REQUIRE() fails the process; a void helper would only print and exit 0.
 bool runDestroyOnceAndDuplicate(HWND parent, HWND child) {
+    // FG-01: Verify SW_HIDE/SW_SHOWNA reuse message keeps the child HWND alive without destroying it.
+    LRESULT hideRes = 0;
+    if (!edpe::FgRuntime::handleWindowMessage(
+            parent, kWmEdpeFgShowChildForTest, reinterpret_cast<WPARAM>(child), static_cast<LPARAM>(SW_HIDE), &hideRes) ||
+        hideRes != 1 || !IsWindow(child) || (GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE) != 0) {
+        return false;
+    }
+    LRESULT showRes = 0;
+    if (!edpe::FgRuntime::handleWindowMessage(
+            parent, kWmEdpeFgShowChildForTest, reinterpret_cast<WPARAM>(child), static_cast<LPARAM>(SW_SHOWNA), &showRes) ||
+        showRes != 1 || !IsWindow(child) || (GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE) == 0) {
+        return false;
+    }
     LRESULT res = 0;
     const bool handled = edpe::FgRuntime::handleWindowMessage(
         parent, kWmEdpeFgDestroyChildForTest, 0, reinterpret_cast<LPARAM>(child), &res);

@@ -942,6 +942,31 @@ int main() {
             fbBridge.shutdown();
             return 22;
         }
+        // FG-01: Consecutive waitGpuIdle() calls without new queue work must coalesce.
+        fbBridge.signalD3D12Queue();
+        const uint64_t execBefore = fbBridge.waitGpuIdleExecutedCount();
+        const uint64_t coalBefore = fbBridge.waitGpuIdleCoalescedCount();
+        fbBridge.waitGpuIdle();
+        fbBridge.waitGpuIdle();
+        fbBridge.waitGpuIdle();
+        if (fbBridge.waitGpuIdleExecutedCount() != execBefore + 1 ||
+            fbBridge.waitGpuIdleCoalescedCount() != coalBefore + 2) {
+            std::printf("FG-01 waitGpuIdle coalescing check failed (exec=%llu coal=%llu).\n",
+                        static_cast<unsigned long long>(fbBridge.waitGpuIdleExecutedCount()),
+                        static_cast<unsigned long long>(fbBridge.waitGpuIdleCoalescedCount()));
+            fbTex.reset();
+            fbBridge.shutdown();
+            return 23;
+        }
+        // Submitting new work must re-arm waitGpuIdle().
+        fbBridge.signalD3D12Queue();
+        fbBridge.waitGpuIdle();
+        if (fbBridge.waitGpuIdleExecutedCount() != execBefore + 2) {
+            std::printf("FG-01 waitGpuIdle failed to re-arm after new signal.\n");
+            fbTex.reset();
+            fbBridge.shutdown();
+            return 24;
+        }
         fbTex.reset();
         fbBridge.shutdown();
     }

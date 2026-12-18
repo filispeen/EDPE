@@ -168,6 +168,7 @@ private:
     ~FgRuntime();
 
     bool ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t height);
+    void hideOverlayWindow();
     void destroyOverlayWindow();
     void syncOverlayWindowSize(uint32_t fallbackWidth, uint32_t fallbackHeight);
 
@@ -209,6 +210,7 @@ private:
 
     IDXGISwapChain* trackedSwapChain_ = nullptr;
     HWND gameHwnd_ = nullptr;
+    HWND overlayParentHwnd_ = nullptr;
     HWND overlayHwnd_ = nullptr;
     ATOM overlayClassAtom_ = 0;
 
@@ -265,6 +267,10 @@ private:
     uint64_t missedSnapLogCount_ = 0;
     double lastCopyMs_ = 0.0;
     double lastPrepareMs_ = 0.0;
+    uint32_t profWindowFrames_ = 0u;
+    double profWindowPrepareMsSum_ = 0.0;
+    double profWindowCopyMsSum_ = 0.0;
+    uint64_t profWindowStartCpuWaits_ = 0u;
     bool hasLoggedDlssgInputs_ = false;
     bool lastLoggedDlssgDilated_ = false;
     float lastLoggedViewmodelNearScale_ = 1.0f;
