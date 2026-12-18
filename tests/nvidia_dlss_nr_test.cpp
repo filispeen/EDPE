@@ -363,6 +363,53 @@ void testConfigSanitizationAndClamping() {
     check(rt.passes == 1u, "Passes must remain clamped to 1");
 }
 
+void testLiveTuningAndDeactivateFeature() {
+    DlssNrRuntimeConfig base{};
+    base.enabled = true;
+    base.hookPoint = DlssNrHookPoint::Render;
+    base.preset = 0;
+    base.intensity = 1.0f;
+    base.style = DlssNrStyle::Default;
+    base.detailStability = DlssNrDetailStability::Always;
+
+    // Live per-frame slider/style changes must NOT trigger feature reinit.
+    DlssNrRuntimeConfig live = base;
+    live.intensity = 1.45f;
+    live.localStructureStrength = 0.75f;
+    live.localToneStrength = 1.25f;
+    live.style = DlssNrStyle::Cinematic;
+    live.detailStability = DlssNrDetailStability::Off;
+    check(base.tuningDiffersFrom(live), "live slider/style edits must be detected by tuningDiffersFrom");
+    check(!base.requiresReinitFrom(live), "live slider/style edits must NOT require NGX feature reinit");
+
+    // Structural changes (HookPoint, Preset, LibraryPath) MUST trigger reinit.
+    DlssNrRuntimeConfig hookChange = base;
+    hookChange.hookPoint = DlssNrHookPoint::Upscaled;
+    check(base.requiresReinitFrom(hookChange), "HookPoint change must require feature reinit");
+
+    DlssNrRuntimeConfig presetChange = base;
+    presetChange.preset = 1u;
+    check(base.requiresReinitFrom(presetChange), "Preset change must require feature reinit");
+
+    DlssNrRuntimeConfig pathChange = base;
+    pathChange.libraryPath = "custom_nvngx_dlssnr.dll";
+    check(base.requiresReinitFrom(pathChange), "LibraryPath change must require feature reinit");
+
+    // deactivateFeature() must release only the active feature without faulting.
+    g_mock = {};
+    NvidiaDlssNrBackend backend;
+    auto* dev = reinterpret_cast<ID3D12Device*>(0x1000);
+    auto* queue = reinterpret_cast<ID3D12CommandQueue*>(0x2000);
+    check(backend.initializeWithOps(dev, queue, 1280, 720, base, makeMockOps(), "mock"),
+          "mock init before deactivateFeature must succeed");
+    check(backend.isInitialized(), "backend must be initialized before deactivateFeature");
+    backend.deactivateFeature();
+    check(!backend.isInitialized(), "deactivateFeature must clear initialized state");
+    check(!backend.isFaulted(), "deactivateFeature must not mark backend faulted");
+    check(g_mock.releaseCalls == 1 && g_mock.unloadCalls == 1,
+          "deactivateFeature must release feature resources and unload feature context once");
+}
+
 int main() {
     testFailOpenWhenDisabledOrMissingDll();
     testFailOpenOnAbiMismatchAndWine();
@@ -370,6 +417,7 @@ int main() {
     testPartialInitCleanup();
     testAbandonForProcessExit();
     testConfigSanitizationAndClamping();
+    testLiveTuningAndDeactivateFeature();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "nvidia_dlss_nr_test: %d failure(s)\n", g_failures);

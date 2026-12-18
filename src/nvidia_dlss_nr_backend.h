@@ -73,11 +73,19 @@ struct DlssNrRuntimeConfig {
         return hookPoint == DlssNrHookPoint::Upscaled;
     }
 
-    bool tuningDiffersFrom(const DlssNrRuntimeConfig& o) const noexcept {
+    // Parameters that require recreating the NGX Feature 18 handle (stage/preset/DLL).
+    bool requiresReinitFrom(const DlssNrRuntimeConfig& o) const noexcept {
         return hookPoint != o.hookPoint ||
+               preset != o.preset ||
+               libraryPath != o.libraryPath;
+    }
+
+    // All tuning parameters (including per-frame EvaluateFeature sliders/style that update live
+    // without recreating the NGX feature or recompiling TensorRT engines).
+    bool tuningDiffersFrom(const DlssNrRuntimeConfig& o) const noexcept {
+        return requiresReinitFrom(o) ||
                detailStability != o.detailStability ||
                style != o.style ||
-               preset != o.preset ||
                intensity != o.intensity ||
                localStructureStrength != o.localStructureStrength ||
                localToneStrength != o.localToneStrength ||
@@ -260,6 +268,10 @@ public:
     bool probeUserStagedLibrary(const std::string& requestedPath,
                                 std::string* outResolvedPath = nullptr,
                                 std::string* outVersion = nullptr) const;
+
+    // Releases only the active NGX Feature 18 handle while keeping D3D11D3D12Bridge and global
+    // NGX device init alive so mid-session UI toggles never destroy/recreate ID3D12Device.
+    void deactivateFeature();
 
     // Releases feature resources and unloads the NR feature context ONLY.
     // Never calls global mid-session slShutdown(), NVSDK_NGX_D3D12_Shutdown1(), or FreeLibrary().

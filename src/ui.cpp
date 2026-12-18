@@ -4162,7 +4162,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 if (cfg.neuralRenderingEnabled) {
                                     edpe::NvidiaDlssNrBackend::instance().clearFaultAndRetry();
                                 } else {
-                                    edpe::NvidiaDlssNrBackend::instance().shutdown();
+                                    edpe::NvidiaDlssNrBackend::instance().deactivateFeature();
                                 }
                                 cfg.save();
                             }

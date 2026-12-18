@@ -341,6 +341,12 @@ struct DirectNgxBinding {
     DlssNrRuntimeConfig config{};
     HMODULE nvngxCoreMod = nullptr;
     HMODULE forwarderMod = nullptr;
+    // Cached per-device NGX init state so NVSDK_NGX_D3D12_Init_Ext and edpe_nr_fwd_init_ext
+    // are invoked at most once per ID3D12Device lifetime (prevents double-init / TDR).
+    ID3D12Device* initedDevice = nullptr;
+    void* capParams = nullptr;
+    bool forwarderInited = false;
+    std::wstring forwarderDllPath;
 };
 
 DirectNgxBinding& directNgxBinding() {
@@ -433,23 +439,32 @@ int32_t directNgxInitFeature(ID3D12Device* d3d12Device,
     ctx->dllDir = bind.dllDir;
     ctx->activeConfig = bind.config;
 
-    const wchar_t* searchPaths[1] = { ctx->dllDir.c_str() };
-    NgxFeatureCommonInfo commonInfo{};
-    commonInfo.pathListInfo.path = searchPaths;
-    commonInfo.pathListInfo.length = ctx->dllDir.empty() ? 0u : 1u;
+    if (bind.initedDevice == d3d12Device && bind.capParams != nullptr) {
+        ctx->ngxInited = true;
+        ctx->capParams = bind.capParams;
+    } else {
+        const wchar_t* searchPaths[1] = { ctx->dllDir.c_str() };
+        NgxFeatureCommonInfo commonInfo{};
+        commonInfo.pathListInfo.path = searchPaths;
+        commonInfo.pathListInfo.length = ctx->dllDir.empty() ? 0u : 1u;
 
-    const int initRc = ctx->initExt(kEdpeNgxNrAppId, L".", d3d12Device,
-                                    static_cast<int>(kDlssNrNgxSdkVersion), &commonInfo);
-    if (initRc != kNgxResultSuccess) {
-        delete ctx;
-        return initRc;
-    }
-    ctx->ngxInited = true;
+        const int initRc = ctx->initExt(kEdpeNgxNrAppId, L".", d3d12Device,
+                                        static_cast<int>(kDlssNrNgxSdkVersion), &commonInfo);
+        if (initRc != kNgxResultSuccess) {
+            delete ctx;
+            return initRc;
+        }
+        ctx->ngxInited = true;
 
-    const int capRc = ctx->getCapParams(&ctx->capParams);
-    if (capRc != kNgxResultSuccess || !ctx->capParams) {
-        delete ctx;
-        return (capRc != 0) ? capRc : -6;
+        const int capRc = ctx->getCapParams(&ctx->capParams);
+        if (capRc != kNgxResultSuccess || !ctx->capParams) {
+            delete ctx;
+            return (capRc != 0) ? capRc : -6;
+        }
+        bind.initedDevice = d3d12Device;
+        bind.capParams = ctx->capParams;
+        bind.forwarderInited = false;
+        bind.forwarderDllPath.clear();
     }
 
     // Prefer our open-source forwarder DLL (nvngx.dll_edpe_nr.dll) so nvngx_dlssnr.dll is
@@ -460,23 +475,27 @@ int32_t directNgxInitFeature(ID3D12Device* d3d12Device,
         auto pEval = reinterpret_cast<PFN_FwdEvaluate>(GetProcAddress(fwdMod, "edpe_nr_fwd_evaluate_feature"));
         auto pRel = reinterpret_cast<PFN_FwdRelease>(GetProcAddress(fwdMod, "edpe_nr_fwd_release_feature"));
         if (pInit && pCreate && pEval && pRel) {
-            const int fwdInitRc = pInit(ctx->dllPath.c_str(), kEdpeNgxNrAppId, L".",
-                                        d3d12Device, static_cast<int>(kDlssNrNgxSdkVersion),
-                                        ctx->capParams);
-            if (fwdInitRc != kNgxResultSuccess) {
-                wchar_t msg[256]{};
-                swprintf_s(msg, L"EDPE DLSS-NR: nvngx_dlssnr.dll Init_Ext via forwarder failed 0x%08X (%hs)",
-                           static_cast<unsigned int>(fwdInitRc), ngxResultName(fwdInitRc));
-                EdpeLog(msg);
-                delete ctx;
-                return fwdInitRc;
+            if (!bind.forwarderInited || bind.forwarderDllPath != ctx->dllPath) {
+                const int fwdInitRc = pInit(ctx->dllPath.c_str(), kEdpeNgxNrAppId, L".",
+                                            d3d12Device, static_cast<int>(kDlssNrNgxSdkVersion),
+                                            ctx->capParams);
+                if (fwdInitRc != kNgxResultSuccess) {
+                    wchar_t msg[256]{};
+                    swprintf_s(msg, L"EDPE DLSS-NR: nvngx_dlssnr.dll Init_Ext via forwarder failed 0x%08X (%hs)",
+                               static_cast<unsigned int>(fwdInitRc), ngxResultName(fwdInitRc));
+                    EdpeLog(msg);
+                    delete ctx;
+                    return fwdInitRc;
+                }
+                bind.forwarderInited = true;
+                bind.forwarderDllPath = ctx->dllPath;
+                EdpeLog(L"EDPE DLSS-NR: initialized nvngx_dlssnr.dll via nvngx.dll_edpe_nr.dll forwarder");
             }
             ctx->fwdInitExt = pInit;
             ctx->fwdCreate = pCreate;
             ctx->fwdEvaluate = pEval;
             ctx->fwdRelease = pRel;
             ctx->usingForwarder = true;
-            EdpeLog(L"EDPE DLSS-NR: initialized nvngx_dlssnr.dll via nvngx.dll_edpe_nr.dll forwarder");
         }
     }
 
@@ -579,6 +598,7 @@ int32_t directNgxEvaluate(void* context, const DlssNrEvalDesc* desc) {
     ctx->setFloat("DLSSNR.MVecScaleX", desc->mvScaleX);
     ctx->setFloat("DLSSNR.MVecScaleY", desc->mvScaleY);
 
+    ctx->activeConfig = directNgxBinding().config;
     ctx->setFloat("DLSSNR.Intensity", std::clamp(ctx->activeConfig.intensity, 0.0f, 2.0f));
     ctx->setUInt("DLSSNR.Style", static_cast<uint32_t>(ctx->activeConfig.style));
     ctx->setFloat("DLSSNR.LocalStructureStrength", std::clamp(ctx->activeConfig.localStructureStrength, 0.0f, 2.0f));
@@ -1100,7 +1120,15 @@ bool NvidiaDlssNrBackend::executeD3D11Pass(const DlssNrD3D11PassInputs& inputs,
     const bool needReinit = !isInitialized() ||
                             activeWidth_ != inputs.workWidth ||
                             activeHeight_ != inputs.workHeight ||
-                            config_.tuningDiffersFrom(config);
+                            config_.requiresReinitFrom(config);
+    if (!needReinit && config_.tuningDiffersFrom(config)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        config_ = config;
+        config_.passes = 1u;
+        if (usingDirectNgx_) {
+            directNgxBinding().config = config_;
+        }
+    }
     if (needReinit) {
         if (d3d11Host_->bridge.isInitialized()) {
             d3d11Host_->bridge.waitGpuIdle();
@@ -1295,6 +1323,26 @@ void NvidiaDlssNrBackend::clearFaultAndRetry() {
 #endif
 }
 
+void NvidiaDlssNrBackend::deactivateFeature() {
+    if (processExiting_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (processExiting_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+#ifdef _WIN32
+    if (d3d11Host_ && d3d11Host_->bridge.isInitialized()) {
+        d3d11Host_->bridge.waitGpuIdle();
+    }
+#endif
+    releaseActiveFeatureLocked();
+    pendingReset_.store(true, std::memory_order_release);
+    faulted_.store(false, std::memory_order_release);
+}
+
 void NvidiaDlssNrBackend::shutdown() {
     if (processExiting_.load(std::memory_order_acquire)) {
         return;
@@ -1305,6 +1353,11 @@ void NvidiaDlssNrBackend::shutdown() {
         return;
     }
 
+#ifdef _WIN32
+    if (d3d11Host_ && d3d11Host_->bridge.isInitialized()) {
+        d3d11Host_->bridge.waitGpuIdle();
+    }
+#endif
     releaseActiveFeatureLocked();
 #ifdef _WIN32
     if (d3d11Host_) {
