@@ -1,9 +1,9 @@
 # Shared Temporal Input Layer & Upscaler Backend Architecture
 
-**Updated:** 2026-11-28 (initial implementation: 2026-10-15)  
+**Updated:** 2026-12-18 (initial implementation: 2026-10-15)  
 **Scope:** Phase 7 & production multi-backend reconstruction ([`PLAN.md`](../PLAN.md), [`AGENTS.md`](../AGENTS.md))  
-**Implementation:** [`src/temporal_inputs.h`](../src/temporal_inputs.h), [`src/upscaler_backend.h`](../src/upscaler_backend.h), [`src/upscaler_backend.cpp`](../src/upscaler_backend.cpp), [`src/ngx_context.cpp`](../src/ngx_context.cpp), [`src/taa_pass.cpp`](../src/taa_pass.cpp), [`src/sharpen_pass.cpp`](../src/sharpen_pass.cpp), [`src/sampler_bias_manager.cpp`](../src/sampler_bias_manager.cpp)  
-**Status:** `VERIFIED IN-GAME` — All four D3D11 backends (`None`, `NvidiaDlss`, `AmdFsr`, `Taa`) implemented, unit-tested, and verified in Elite Dangerous Odyssey.
+**Implementation:** [`src/temporal_inputs.h`](../src/temporal_inputs.h), [`src/upscaler_backend.h`](../src/upscaler_backend.h), [`src/upscaler_backend.cpp`](../src/upscaler_backend.cpp), [`src/ngx_context.cpp`](../src/ngx_context.cpp), [`src/amd_fsr4_engine.cpp`](../src/amd_fsr4_engine.cpp), [`src/intel_xess_engine.cpp`](../src/intel_xess_engine.cpp), [`src/dittosr_pass.cpp`](../src/dittosr_pass.cpp), [`src/taa_pass.cpp`](../src/taa_pass.cpp), [`src/sharpen_pass.cpp`](../src/sharpen_pass.cpp), [`src/sampler_bias_manager.cpp`](../src/sampler_bias_manager.cpp)  
+**Status:** `VERIFIED IN-GAME` — All `IUpscalerBackend` paths (`None`, `NvidiaDlss`, `AmdFsr` 3.1.2 / 4.1.2, `Taa` / `BasicTaa`, `DittoSr` 0.7.0, `IntelXess` 3.0.2) implemented and unit-tested in Elite Dangerous Odyssey.
 
 ---
 
@@ -35,7 +35,7 @@ flowchart TD
 ## 2. Shared Structures (`src/temporal_inputs.h`)
 
 ### `UpscalerBackend` & `UpscaleMode`
-- `UpscalerBackend`: `None = 0`, `NvidiaDlss = 1`, `AmdFsr = 2` (FSR 3.1.2 D3D11 & FSR 4.1.2 D3D12 bridge), `Taa = 3` (Modded TAA / TAAv2), `BasicTaa = 4` (classic TAA), `DittoSr = 5` (native D3D11 SM 5.0 DittoSR; `edpe.ini` `Backend=6`). Phase 16A will add `IntelXess`.
+- `UpscalerBackend`: `None = 0`, `NvidiaDlss = 1`, `AmdFsr = 2` (FSR 3.1.2 D3D11 & FSR 4.1.2 D3D12 bridge; `edpe.ini` `Backend=2`/`5`), `Taa = 3` (Modded TAA / TAAv2), `BasicTaa = 4` (classic TAA), `DittoSr = 5` (native D3D11 SM 5.0 DittoSR 0.7.0; `edpe.ini` `Backend=6`), `IntelXess = 6` (Intel XeSS 3.0.2 over `D3D11D3D12Bridge`; `edpe.ini` `Backend=7`).
 - `UpscaleMode`: `Native (1.0×)`, `NativeAA (1.0×)`, `Quality (1.5×)`, `Balanced (1.7×)`, `Performance (2.0×)`, `UltraPerformance (3.0×)`.
 - `calculateRenderResolution()` computes even-aligned render dimensions capped to output dimensions.
 - `selectModeByRatio(renderWidth, outputWidth)` maps Cobra's actual `<SSAAMultiplier>` render ratio back to the matching `UpscaleMode` (`>=0.62` Quality, `>=0.54` Balanced, `>=0.42` Performance, else UltraPerformance).

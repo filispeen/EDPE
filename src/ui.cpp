@@ -3,9 +3,13 @@
 #include "context_census.h"
 #include "ui_layer.h"
 #include "upscaler_backend.h"
+#include "d3d11_flip_model.h"
+#include "d3d11_proxy.h"
 #include "fg_integration.h"
 #include "frame_limiter.h"
+#include "latency_manager.h"
 #include "loading_mesh.h"
+#include "max_frame_latency.h"
 #include "ngx_context.h"
 #include "capture_format.h"
 #include "config.h"
@@ -299,6 +303,15 @@ bool UiProcessInput(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
 
 namespace {
 LRESULT CALLBACK edpeWndProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_DISPLAYCHANGE || message == WM_DPICHANGED || message == WM_EXITSIZEMOVE) {
+        edpe::FrameLimiter::instance().invalidateDisplayRefresh();
+    }
+    if (message == WM_LBUTTONDOWN && !menu_visible.load(std::memory_order_acquire)) {
+        const auto& cfg = edpe::Config::instance();
+        if (cfg.devMode && cfg.latencyFlashIndicator) {
+            edpe::LatencyManager::instance().triggerFlashIndicator();
+        }
+    }
     LRESULT fgResult = 0;
     if (edpe::FgRuntime::handleWindowMessage(window, message, wparam, lparam, &fgResult)) {
         return fgResult;
@@ -1757,13 +1770,14 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool overlay_capture_pending = !ui.overlay_items.empty();
     const bool show_perf = cfg.showPerfOverlay || overlay_capture_pending;
     const bool show_debug_view = false;
+    const bool show_flash_box = cfg.devMode && cfg.latencyFlashIndicator;
 
     auto& updateChecker = edpe::UpdateChecker::instance();
     const bool depthFound = updateChecker.needsDepthCheck() && (ContextCensusSceneDepthCandidate() >= 0);
     updateChecker.tickOnPresent(depthFound);
     const bool show_update_popup = updateChecker.isPopupVisible() && !overlay_capture_pending;
 
-    if (!show_menu && !show_perf && !show_update_popup && !show_debug_view) {
+    if (!show_menu && !show_perf && !show_update_popup && !show_debug_view && !show_flash_box) {
         ui.blur_pass.releaseTargets();
         std::lock_guard lock(input_mutex);
         pending_input.clear();
@@ -2195,7 +2209,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if ((isDrawer || ui.active_tab == 0)) {
                 const bool showUpCard = matchesFilter("upscaler dlss dlaa fsr xess intel dittosr taa sharpening mip native ui cockpit");
                 const bool showFgCard = matchesFilter("frame generation fg dlss-g fsr reflex mfg");
-                const bool showLimCard = matchesFilter("fps limiter cap async timer presets");
+                const bool showLimCard = matchesFilter("fps limiter cap async timer presets latency reflex antilag flip vrr frame");
                 drawDrawerSection("UPSCALING & FPS", showUpCard || showFgCard || showLimCard);
 
                 if (!isDrawer && (showUpCard || showFgCard || showLimCard)) {
@@ -2920,15 +2934,24 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 auto renderLimiterCard = [&]() {
                     if (!showLimCard) return;
                     if (isDrawer) ++drawerMatchedCards;
+                    const auto pDec = edpe::LatencyManager::instance().lastDecision();
                     char limBadge[24]{};
-                    if (cfg.gameFpsLimit >= edpe::FrameLimiter::kMinTargetFps) {
+                    if (pDec.effectiveGameFpsCap >= edpe::FrameLimiter::kMinTargetFps) {
+                        if (pDec.vrrCapActive && cfg.gameFpsLimit < edpe::FrameLimiter::kMinTargetFps) {
+                            std::snprintf(limBadge, sizeof(limBadge), "VRR %.0f", pDec.effectiveGameFpsCap);
+                        } else {
+                            std::snprintf(limBadge, sizeof(limBadge), "%.0f FPS", pDec.effectiveGameFpsCap);
+                        }
+                    } else if (cfg.gameFpsLimit >= edpe::FrameLimiter::kMinTargetFps) {
                         std::snprintf(limBadge, sizeof(limBadge), "%.0f FPS", cfg.gameFpsLimit);
                     } else {
                         std::snprintf(limBadge, sizeof(limBadge), "Off");
                     }
+                    const bool badgeActive = (pDec.effectiveGameFpsCap >= edpe::FrameLimiter::kMinTargetFps) ||
+                                             (cfg.gameFpsLimit >= edpe::FrameLimiter::kMinTargetFps);
                     const char* idxPrefix = (mStyle.cardStyle == CardStyle::Wireframe) ? "03" : nullptr;
                     if (beginCard("card_fps_lim", "Game FPS Limiter", mStyle, uiScale, limBadge,
-                                  cfg.gameFpsLimit > 0.0f ? pal.statusGood : pal.textMuted, idxPrefix)) {
+                                  badgeActive ? pal.statusGood : pal.textMuted, idxPrefix)) {
                         auto& limiter = edpe::FrameLimiter::instance();
                         int fpsInt = (cfg.gameFpsLimit >= edpe::FrameLimiter::kMinTargetFps)
                             ? static_cast<int>(std::lround(cfg.gameFpsLimit))
@@ -2939,7 +2962,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 : static_cast<float>(std::clamp(fpsInt,
                                     static_cast<int>(edpe::FrameLimiter::kMinTargetFps),
                                     static_cast<int>(edpe::FrameLimiter::kMaxTargetFps)));
-                            limiter.configure(cfg.gameFpsLimit);
+                            if (!cfg.frameLimiterVrrAutoCap && cfg.latencyMode == 0 && cfg.frameGenBackend == 0) {
+                                limiter.configure(cfg.gameFpsLimit);
+                            }
                             edpe::PerfTracker::instance().updateCachedStats();
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
@@ -2971,15 +2996,37 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                             if (ImGui::SmallButton(btnLabel)) {
                                 cfg.gameFpsLimit = static_cast<float>(kFpsPresets[i]);
-                                limiter.configure(cfg.gameFpsLimit);
+                                if (!cfg.frameLimiterVrrAutoCap && cfg.latencyMode == 0 && cfg.frameGenBackend == 0) {
+                                    limiter.configure(cfg.gameFpsLimit);
+                                }
                                 cfg.save();
                                 edpe::PerfTracker::instance().updateCachedStats();
                             }
                             if (active) ImGui::PopStyleColor(3);
                         }
 
-                        if (cfg.gameFpsLimit > 0.0f) {
-                            const auto stats = limiter.getStats();
+                        auto& latMgr = edpe::LatencyManager::instance();
+                        const edpe::LatencyBackendKind latKind = latMgr.backendKind();
+                        const char* latVendorName = (latKind == edpe::LatencyBackendKind::NvidiaReflexD3D11)
+                            ? "NVIDIA Reflex"
+                            : (latKind == edpe::LatencyBackendKind::AmdAntiLag2D3D11 ? "AMD Anti-Lag 2" : "Low Latency");
+                        const auto stats = limiter.getStats();
+                        const auto fgNow = edpe::FgRuntime::instance().telemetry();
+                        if (pDec.standDown && (cfg.gameFpsLimit >= edpe::FrameLimiter::kMinTargetFps || cfg.frameLimiterVrrAutoCap)) {
+                            ImGui::TextColored(pal.statusWarn, "Stand-Down (Loading / Menu / Watchdog)");
+                        } else if (pDec.owner == edpe::PacingOwner::VendorD3D11Backend ||
+                                   pDec.owner == edpe::PacingOwner::StreamlineReflex) {
+                            if (pDec.effectiveGameFpsCap >= edpe::FrameLimiter::kMinTargetFps) {
+                                const char* pacingName = (pDec.owner == edpe::PacingOwner::StreamlineReflex)
+                                    ? "Streamline Reflex"
+                                    : latVendorName;
+                                ImGui::TextColored(pal.statusGood,
+                                    "Active: %.1f Game FPS (Paced by %s)",
+                                    pDec.effectiveGameFpsCap, pacingName);
+                            } else {
+                                TextDisabledWrapped("Off: game submits frames uncapped (subject to VSync / FG / driver caps).");
+                            }
+                        } else if (stats.enabled) {
                             if (stats.lastFrameOverrun) {
                                 ImGui::TextColored(pal.statusWarn,
                                     "Active: %.1f Game FPS | Below target (GPU/CPU bound)",
@@ -2990,16 +3037,159 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     stats.targetFps, stats.targetFrameTimeMs, stats.lastWaitMs,
                                     stats.highResTimer ? "High-Res" : "Standard");
                             }
-                            const auto fgNow = edpe::FgRuntime::instance().telemetry();
-                            if (fgNow.active && !fgNow.pausedForMenu && fgNow.generatedFramesThisCycle > 0) {
-                                const uint32_t mult = (fgNow.presentedFramesThisCycle > 0)
-                                                          ? fgNow.presentedFramesThisCycle
-                                                          : (1u + fgNow.generatedFramesThisCycle);
-                                ImGui::TextDisabled("Target Presented (+FG x%u): ~%.1f FPS",
-                                    mult, stats.targetFps * static_cast<float>(mult));
+                        } else if (cfg.gameFpsLimit <= 0.0f && !cfg.frameLimiterVrrAutoCap) {
+                            TextDisabledWrapped("Off: game submits frames uncapped (subject to VSync / FG / driver caps).");
+                        }
+                        const float shownCap = (pDec.effectiveGameFpsCap >= edpe::FrameLimiter::kMinTargetFps)
+                            ? pDec.effectiveGameFpsCap
+                            : stats.targetFps;
+                        if (!pDec.standDown && shownCap >= edpe::FrameLimiter::kMinTargetFps &&
+                            fgNow.active && !fgNow.pausedForMenu && fgNow.generatedFramesThisCycle > 0) {
+                            const uint32_t mult = (fgNow.presentedFramesThisCycle > 0)
+                                                      ? fgNow.presentedFramesThisCycle
+                                                      : (1u + fgNow.generatedFramesThisCycle);
+                            ImGui::TextDisabled("Target Presented (+FG x%u): ~%.1f FPS",
+                                mult, shownCap * static_cast<float>(mult));
+                        }
+
+                        ImGui::Spacing();
+                        ImGui::Separator();
+                        ImGui::Spacing();
+
+                        // --- VRR Auto-Cap & Stand-Down ---
+                        if (toggleSwitch("VRR Auto-Cap (Below Display Hz)", &cfg.frameLimiterVrrAutoCap, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                            edpe::PerfTracker::instance().updateCachedStats();
+                        }
+                        if (cfg.frameLimiterVrrAutoCap) {
+                            const float hz = limiter.cachedRefreshHz();
+                            const uint32_t mult = (fgNow.presentedFramesThisCycle > 0) ? fgNow.presentedFramesThisCycle : 1u;
+                            const auto vrrRes = edpe::FrameLimiter::computeEffectiveCap(
+                                cfg.gameFpsLimit, true, hz, fgNow.active, mult, cfg.frameGenDynamicMfg);
+                            if (vrrRes.vrrCapActive) {
+                                if (fgNow.active && !cfg.frameGenDynamicMfg && mult > 1u) {
+                                    ImGui::TextColored(pal.statusGood, "VRR Cap: %.0f Game -> %.0f FG @ %.0f Hz",
+                                        vrrRes.effectiveGameFps,
+                                        vrrRes.effectiveGameFps * static_cast<float>(mult),
+                                        hz);
+                                } else if (!fgNow.active &&
+                                           cfg.gameFpsLimit >= edpe::FrameLimiter::kMinTargetFps &&
+                                           cfg.gameFpsLimit < vrrRes.vrrPresentedCap) {
+                                    ImGui::TextColored(pal.statusGood, "VRR Cap: %.0f FPS (manual cap < %.0f VRR) @ %.0f Hz",
+                                        cfg.gameFpsLimit, vrrRes.vrrPresentedCap, hz);
+                                } else {
+                                    ImGui::TextColored(pal.statusGood, "VRR Cap: %.0f FPS @ %.0f Hz",
+                                        vrrRes.vrrPresentedCap, hz);
+                                }
+                            } else {
+                                ImGui::TextDisabled("VRR Auto-Cap: fallback to manual cap (refresh < 48 Hz or unknown)");
+                            }
+                        }
+                        if (toggleSwitch("Stand-Down Pacing on Loading / Menus", &cfg.frameLimiterStandDownOnLoading, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                        }
+
+                        ImGui::Spacing();
+                        ImGui::Separator();
+                        ImGui::Spacing();
+
+                        // --- Vendor Low Latency (NVIDIA Reflex / AMD Anti-Lag 2 / Intel XeLL D3D12) ---
+                        const bool latAvail = latMgr.isBackendAvailable();
+                        const bool anyLatAvail = latAvail || fgNow.amdAntiLag2Dx12Available || fgNow.intelXeLLAvailable;
+                        const char* displayLatVendor = latVendorName;
+                        if (!latAvail) {
+                            if (fgNow.amdAntiLag2Dx12Available) {
+                                displayLatVendor = "AMD Anti-Lag 2 DX12";
+                            } else if (fgNow.intelXeLLAvailable) {
+                                displayLatVendor = "Intel XeLL DX12";
+                            }
+                        }
+                        char latLabel[64]{};
+                        std::snprintf(latLabel, sizeof(latLabel), "Low Latency (%s)", displayLatVendor);
+                        const bool isTwoStateBackend = (latKind == edpe::LatencyBackendKind::AmdAntiLag2D3D11) ||
+                                                       (!latAvail && (fgNow.amdAntiLag2Dx12Available || fgNow.intelXeLLAvailable));
+                        if (!anyLatAvail) ImGui::BeginDisabled();
+                        if (isTwoStateBackend) {
+                            const char* amdModes[] = { "Off", "On" };
+                            int latModeIdx = (cfg.latencyMode > 0) ? 1 : 0;
+                            if (ImGui::Combo(latLabel, &latModeIdx, amdModes, IM_ARRAYSIZE(amdModes))) {
+                                cfg.latencyMode = latModeIdx;
+                                cfg.save();
+                                edpe::PerfTracker::instance().updateCachedStats();
                             }
                         } else {
-                            TextDisabledWrapped("Off: game submits frames uncapped (subject to VSync / FG / driver caps).");
+                            const char* latModes[] = { "Off", "On", "On + Boost" };
+                            int latModeIdx = std::clamp(cfg.latencyMode, 0, 2);
+                            if (ImGui::Combo(latLabel, &latModeIdx, latModes, IM_ARRAYSIZE(latModes))) {
+                                cfg.latencyMode = latModeIdx;
+                                if (cfg.latencyMode == 2 && !cfg.frameGenReflexBoost) {
+                                    cfg.frameGenReflexBoost = true;
+                                    edpe::FgRuntime::instance().applyConfig(
+                                        cfg.frameGenBackend, cfg.frameGenMultiplier,
+                                        cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
+                                        cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
+                                }
+                                cfg.save();
+                                edpe::PerfTracker::instance().updateCachedStats();
+                            }
+                        }
+                        if (!anyLatAvail) {
+                            ImGui::EndDisabled();
+                            char reasonUtf8[192]{};
+                            WideCharToMultiByte(CP_UTF8, 0, latMgr.backendUnavailableReason(), -1,
+                                reasonUtf8, sizeof(reasonUtf8), nullptr, nullptr);
+                            setItemTooltipAllowDisabled(reasonUtf8[0] ? reasonUtf8 : "Low Latency backend unavailable on this GPU/runtime.");
+                            TextDisabledWrapped(reasonUtf8[0] ? reasonUtf8 : "Low Latency unavailable.");
+                        } else if (fgNow.intelXeLLActive) {
+                            ImGui::TextColored(pal.statusGood, "Intel XeLL (D3D12): Active (FG-coupled)");
+                        } else if (fgNow.intelXeLLAvailable) {
+                            ImGui::TextDisabled("Intel XeLL (D3D12): Ready (requires Low Latency On + active D3D12 FG)");
+                        }
+
+                        // --- Windows-Only D3D11 Flip Model & Max Frame Latency ---
+                        const bool isWineRuntime = edpe::isRunningUnderWine();
+                        const bool rdocLoaded = (GetModuleHandleW(L"renderdoc.dll") != nullptr);
+                        const bool winOnlyBlocked = isWineRuntime || rdocLoaded;
+                        const bool flipSystemSupported = edpe::isCurrentSystemD3d11FlipSupported(isWineRuntime, rdocLoaded);
+                        if (!flipSystemSupported) ImGui::BeginDisabled();
+                        if (toggleSwitch("D3D11 Flip Model (Borderless) [Windows-Only]", &cfg.latencyD3d11FlipModel, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                        }
+                        if (cfg.latencyD3d11FlipModel && flipSystemSupported) {
+                            if (toggleSwitch("Waitable SwapChain (Borderless) [Windows-Only]", &cfg.latencyWaitableSwapChain, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Opt-in DXGI waitable object backpressure (requires restart). "
+                                "Borderless only: blocks Exclusive Fullscreen. Auto-stands down under FG, Reflex, Anti-Lag 2, XeLL, Wine, or RenderDoc.");
+                            const char* bufItems[] = { "2 Buffers (Lowest Latency)", "3 Buffers (Smoother)" };
+                            int bufIdx = (cfg.latencyFlipBufferCount >= 3u) ? 1 : 0;
+                            if (ImGui::Combo("Flip Buffers", &bufIdx, bufItems, IM_ARRAYSIZE(bufItems))) {
+                                cfg.latencyFlipBufferCount = (bufIdx == 1) ? 3u : 2u;
+                                cfg.save();
+                            }
+                        }
+                        if (flipSystemSupported) {
+                            ImGui::TextDisabled("Restart required for D3D11 Flip Model swapchain changes.");
+                        }
+                        if (!flipSystemSupported) {
+                            ImGui::EndDisabled();
+                            TextDisabledWrapped(winOnlyBlocked
+                                ? "D3D11 Flip Model bypassed under Wine/Proton or RenderDoc."
+                                : "D3D11 Flip Model requires Windows 10 1607 (build 14393) or newer.");
+                        }
+                        if (winOnlyBlocked) ImGui::BeginDisabled();
+                        const char* maxLatItems[] = { "Game Default", "1 (Min Queue)", "2", "3" };
+                        int maxLatIdx = static_cast<int>(std::clamp(cfg.latencyMaxFrameLatency, 0u, 3u));
+                        if (ImGui::Combo("Max Frame Latency [Windows-Only]", &maxLatIdx, maxLatItems, IM_ARRAYSIZE(maxLatItems))) {
+                            cfg.latencyMaxFrameLatency = static_cast<unsigned>(maxLatIdx);
+                            edpe::MaxFrameLatencyController::instance().setConfiguredLatency(cfg.latencyMaxFrameLatency);
+                            cfg.save();
+                            edpe::PerfTracker::instance().updateCachedStats();
+                        }
+                        if (winOnlyBlocked) {
+                            ImGui::EndDisabled();
+                            TextDisabledWrapped("Max Frame Latency bypassed under Wine/Proton or RenderDoc.");
                         }
                     }
                     endCard(mStyle, uiScale);
@@ -3894,6 +4084,29 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             edpe::Profiler::instance().setEnabled(cfg.enableProfiler);
                             cfg.save();
                         }
+                        if (cfg.devMode) {
+                            if (toggleSwitch("Reflex Flash Indicator (DEV)", &cfg.latencyFlashIndicator, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.save();
+                            }
+                            const auto pDec = edpe::LatencyManager::instance().lastDecision();
+                            const auto scInfo = GetObservedSwapChainPresentInfo();
+                            const auto platDiag = edpe::MaxFrameLatencyController::instance().diagnostics();
+                            ImGui::TextDisabled("Pacing Owner: %s | Present: %s (Buf=%u, Tear=%d)",
+                                edpe::pacingOwnerName(pDec.owner),
+                                (scInfo.flipUpgraded || scInfo.nativeFlipModel)
+                                    ? (scInfo.exclusiveFullscreen ? "Flip (FS)" : "Flip/MPO")
+                                    : "BitBlt",
+                                scInfo.bufferCount,
+                                scInfo.tearingEnabled ? 1 : 0);
+                            ImGui::TextDisabled("PLAT-03: attached=%d cobra=%u applied=%u suppressed=%d",
+                                platDiag.attached ? 1 : 0, platDiag.cobraLatency,
+                                platDiag.appliedLatency, platDiag.suppressed ? 1 : 0);
+                            const auto fgDbgTel = edpe::FgRuntime::instance().telemetry();
+                            ImGui::TextDisabled("D3D12 Bridge: cpuWaits=%llu | Copy=%.2f ms | Prepare=%.2f ms",
+                                static_cast<unsigned long long>(fgDbgTel.bridgeCpuWaitCount),
+                                fgDbgTel.d3d12CopyMs,
+                                fgDbgTel.d3d12PrepareMs);
+                        }
                         if (cfg.enableProfiler && (app.hud.hudLayout == HudLayout::Pill || app.hud.hudLayout == HudLayout::BarBottom)) {
                             TextDisabledWrapped("Profiler overlay is shown in Vertical, Split 2-Col, and Micro HUD layouts.");
                         }
@@ -4446,6 +4659,14 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
         ImDrawList* bgDl = ImGui::GetBackgroundDrawList();
         bgDl->AddCallback(runUiBlurCallback, &s_blurCbState);
         bgDl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+    }
+
+    if (show_flash_box) {
+        const ImVec2 disp = ImGui::GetIO().DisplaySize;
+        const float boxY = ((disp.y > 0.0f) ? disp.y * 0.5f : 540.0f) - 8.0f;
+        const bool flashOn = edpe::LatencyManager::instance().consumeFlashBoxActive();
+        const ImU32 col = flashOn ? IM_COL32(255, 255, 255, 255) : IM_COL32(0, 0, 0, 255);
+        ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(0.0f, boxY), ImVec2(16.0f, boxY + 16.0f), col);
     }
 
     ImGui::Render();

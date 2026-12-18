@@ -177,6 +177,9 @@ endif()
 
 # Shared core modules compiled once and linked by EDPE_DXGI and unit/integration tests.
 add_library(EDPE_CORE STATIC
+    src/amd_antilag2_backend.cpp
+    src/amd_antilag2_dx12_backend.cpp
+    src/intel_xell_backend.cpp
     src/amd_fsr4_engine.cpp
     src/amd_fsr_fg_backend.cpp
     src/crash_logger.cpp
@@ -191,12 +194,15 @@ add_library(EDPE_CORE STATIC
     src/frame_limiter.cpp
     src/hud_debug_pass.cpp
     src/intel_xess_engine.cpp
+    src/latency_manager.cpp
     src/linear_blit_pass.cpp
     src/loading_mesh.cpp
     src/log.cpp
+    src/max_frame_latency.cpp
     src/motion_pass.cpp
     src/ngx_context.cpp
     src/nvidia_sl_fg_backend.cpp
+    src/nvapi_reflex_backend.cpp
     src/renderdoc_support.cpp
     src/residual_flow_pass.cpp
     src/sampler_bias_manager.cpp
@@ -215,6 +221,7 @@ add_library(EDPE_CORE STATIC
 target_compile_features(EDPE_CORE PUBLIC cxx_std_20)
 target_compile_definitions(EDPE_CORE PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(EDPE_CORE PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(EDPE_CORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/external")
 if(MSVC AND NOT EDPE_ENABLE_ASAN)
     target_compile_options(EDPE_CORE PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Oi;/Ot;/Gw>)
 endif()
@@ -498,6 +505,42 @@ add_test(NAME shader_cache COMMAND shader_cache_test)
 add_executable(frame_limiter_test tests/frame_limiter_test.cpp)
 target_link_libraries(frame_limiter_test PRIVATE EDPE_CORE)
 add_test(NAME frame_limiter COMMAND frame_limiter_test)
+
+add_executable(pacing_arbitration_test tests/pacing_arbitration_test.cpp)
+target_link_libraries(pacing_arbitration_test PRIVATE EDPE_CORE)
+add_test(NAME pacing_arbitration COMMAND pacing_arbitration_test)
+
+add_executable(latency_backend_test tests/latency_backend_test.cpp)
+target_link_libraries(latency_backend_test PRIVATE EDPE_CORE d3d11)
+add_test(NAME latency_backend COMMAND latency_backend_test)
+
+add_executable(amd_antilag2_dx12_test tests/amd_antilag2_dx12_test.cpp)
+target_link_libraries(amd_antilag2_dx12_test PRIVATE EDPE_CORE d3d11)
+add_test(NAME amd_antilag2_dx12 COMMAND amd_antilag2_dx12_test)
+
+add_executable(sl_pcl_telemetry_test tests/sl_pcl_telemetry_test.cpp)
+target_link_libraries(sl_pcl_telemetry_test PRIVATE EDPE_CORE d3d11 dxgi)
+add_test(NAME sl_pcl_telemetry COMMAND sl_pcl_telemetry_test)
+
+add_executable(waitable_swapchain_test tests/waitable_swapchain_test.cpp)
+target_link_libraries(waitable_swapchain_test PRIVATE EDPE_CORE d3d11 dxgi)
+add_test(NAME waitable_swapchain COMMAND waitable_swapchain_test)
+
+add_executable(intel_xell_test tests/intel_xell_test.cpp)
+target_link_libraries(intel_xell_test PRIVATE EDPE_CORE d3d11)
+add_test(NAME intel_xell COMMAND intel_xell_test)
+
+add_executable(perf_overlay_metrics_test tests/perf_overlay_metrics_test.cpp)
+target_link_libraries(perf_overlay_metrics_test PRIVATE EDPE_CORE)
+add_test(NAME perf_overlay_metrics COMMAND perf_overlay_metrics_test)
+
+add_executable(d3d11_flip_model_test tests/d3d11_flip_model_test.cpp)
+target_link_libraries(d3d11_flip_model_test PRIVATE EDPE_CORE dxgi)
+add_test(NAME d3d11_flip_model COMMAND d3d11_flip_model_test)
+
+add_executable(max_frame_latency_test tests/max_frame_latency_test.cpp)
+target_link_libraries(max_frame_latency_test PRIVATE EDPE_CORE d3d11 dxgi)
+add_test(NAME max_frame_latency COMMAND max_frame_latency_test)
 add_executable(temporal_inputs_test tests/temporal_inputs.cpp)
 target_link_libraries(temporal_inputs_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME temporal_inputs COMMAND temporal_inputs_test)

@@ -145,6 +145,7 @@ BOOL WINAPI Hooked_GetCursorPos(LPPOINT lpPoint) {
         return TRUE;
     }
     s_hasSavedPos.store(false, std::memory_order_relaxed);
+    edpe::NotifyLatencyInputSample();
     return orig_GetCursorPos ? orig_GetCursorPos(lpPoint) : GetCursorPos(lpPoint);
 }
 

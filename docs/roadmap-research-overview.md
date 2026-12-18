@@ -1,9 +1,9 @@
 # Uncompleted Roadmap Phases (13–19): Technical Research Overview & Synthesis
 
-**Updated:** 2026-12-15 (initial research: 2026-11-14)
-**Scope:** Phases 13–19 ([README.md](https://github.com/filispeen/EDPE/blob/master/README.md#roadmap), [PLAN.md](../PLAN.md))
-**Target Baseline:** EDPE `v0.9.0` / `master` (`dxgi.dll` D3D11 proxy + `[Proxy] ChainDxgiDll`, `SceneCbLayout` 5360/5376B, `TemporalFrameInputs`, `IUpscalerBackend` with DLSS SR, FSR 3.1.2/4.1.2, DittoSR 0.7.0, XeSS 3.0.2, TAA/TAAv2, Compute `MotionPass` + `ResidualFlowPass`, `UiLayer`, `D3D11D3D12Bridge`, `D3D12ProxyPresenter`, `FgRuntime`, `FrameLimiter`, `SamplerBiasManager`)
-**Status:** Phases 13–16 `VERIFIED IN-GAME` (except Intel Arc XMX & Blackwell MFG hardware checks); Phase 17 `ARCHITECTURE DEFINED (17.1–17.5)`; Phase 18 `RESEARCH COMPLETE (18.1–18.3; DLSS-NR via user-staged community libs, DLSS-RR rejected)`; Phase 19 `PARTIAL (DXGI chaining shipped; 19.1–19.4 defined)`.
+**Updated:** 2026-12-18 (initial research: 2026-11-14)
+**Scope:** Phases 13–19 ([README.md](../README.md#roadmap), [PLAN.md](../PLAN.md))
+**Target Baseline:** EDPE `feat/phase-17` (`dxgi.dll` D3D11 proxy + `[Proxy] ChainDxgiDll`, `SceneCbLayout` 5360/5376B across Elite 4.5.x builds `337337`/`337574`/`337764`, `TemporalFrameInputs`, `IUpscalerBackend` with DLSS SR, FSR 3.1.2/4.1.2, DittoSR 0.7.0, XeSS 3.0.2, TAA/TAAv2, Compute `MotionPass` + `ResidualFlowPass`, `UiLayer`, `D3D11D3D12Bridge`, `D3D12ProxyPresenter`, `FgRuntime`, `LatencyManager` + `ILatencyBackend` + `FrameLimiter`, `SamplerBiasManager`)
+**Status:** Phases 13–16 `VERIFIED IN-GAME` (except Intel Arc XMX & Blackwell MFG hardware checks); Phase 17 `17.1–17.5 IMPLEMENTED & UNIT-TESTED`; Phase 18 `RESEARCH COMPLETE (18.1–18.3; DLSS-NR via user-staged community libs, DLSS-RR rejected)`; Phase 19 `PARTIAL (DXGI chaining shipped; 19.1–19.4 defined)`.
 
 ---
 
@@ -17,7 +17,7 @@ This document synthesizes comprehensive SDK, reverse-engineering, and open-sourc
 | **14** | AMD FSR Frame Generation (`AmdFsrFgBackend` + `FgUiPackPass` + `FgRuntime`) | [phase-14-amd-fsr-frame-generation-research.md](phase-14-amd-fsr-frame-generation-research.md) | `Verified in-game (v0.8.0)` |
 | **15** | NVIDIA Streamline / DLSS Frame Generation (`NvidiaStreamlineFgBackend`) | [phase-15-nvidia-streamline-dlssg-research.md](phase-15-nvidia-streamline-dlssg-research.md) | `Verified in-game (v0.8.2+, capability-gated; Blackwell MFG awaiting HW check)` |
 | **16** | Intel XeSS 3.0.2, AMD FSR 4.1.2 & DittoSR 0.7.0 | [phase-16-intel-xess-research.md](phase-16-intel-xess-research.md) | `Verified (FSR 4.1.2, DittoSR 0.7.0 & XeSS DP4a verified; Arc XMX awaiting HW check)` |
-| **17** | Low-Latency, Frame Pacing & Stability (`17.1`–`17.5`: Flip Model, queue control, VRR/stand-down, F7 telemetry, Reflex & Anti-Lag 2; `FrameLimiter` & Streamline `sl.reflex` shipped) | [phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) | `In Progress (17.1–17.5 architecture defined; FrameLimiter & sl.reflex shipped)` |
+| **17** | Low-Latency, Frame Pacing & Stability (`17.1`–`17.5`: Flip Model, opt-in Waitable SwapChain, `MaxFrameLatency`, `LatencyManager`, VRR/stand-down, F7 telemetry, NVAPI Reflex D3D11, Streamline `sl.reflex`/`sl.pcl` InputSample & telemetry, Anti-Lag 2 DX11/DX12, D3D12-only Intel XeLL) | [phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) | `Implemented & Unit-Tested (17.1–17.5; in-game HW checks pending)` |
 | **18** | Neural Rendering (`DLSS-NR`) & G-Buffer Reconstruction (`18.1`–`18.3`) | [phase-18-nvidia-dlss-rr-research.md](phase-18-nvidia-dlss-rr-research.md) | `Research (18.1–18.2 actionable; 18.3 DLSS-NR via user-staged community libs; DLSS-RR rejected)` |
 | **19** | Third-Party Mod & Ecosystem Compatibility (`19.1`–`19.4`: `[Proxy] ChainDxgiDll` shipped; cooperative `ChainD3D11Dll`, EDHM Tier-1/`VIS-04`, `ReShadeDisableLoadingCheck`, `nvapi64.dll` isolation, FG/Phase 17 & Linux/Proton coexistence) | [phase-19-mod-compatibility-research.md](phase-19-mod-compatibility-research.md) | `Partial (DXGI chaining implemented)` |
 
@@ -36,13 +36,13 @@ EDPE already satisfies the foundational prerequisites mandated by `AGENTS.md` be
 
 1. **`VERIFIED` Scene & Temporal Inputs (`src/temporal_inputs.h`, `src/context_census.cpp`):**
    * Reversed-Z scene depth `DSV #2` (`DXGI_FORMAT_R32G8X24_TYPELESS`, $B=0.025$, clear `0.0`).
-   * Primary 3D camera matrices parsed once per frame via `SceneCbLayout` from 5360-byte (Elite 4.5+ build 337337) or legacy 5376-byte (`<= 4.4`) `cb1` (`src/elite_camera.h`) with Halton `(2,3)` subpixel jitter injection.
+   * Primary 3D camera matrices parsed once per frame via `SceneCbLayout` from 5360-byte (Elite 4.5.x builds `337337` / `337574` / `337764`) or legacy 5376-byte (`<= 4.4`) `cb1` (`src/elite_camera.h`) with Halton `(2,3)` subpixel jitter injection.
    * Current-to-previous render-pixel motion vectors in `DXGI_FORMAT_R16G16_FLOAT` (`motionJittered = false`, `motionIsLowRes = true`), including analytical rotational skybox motion.
 2. **`VERIFIED` Native-Resolution HUD & World Separation (`src/ui_layer.h`, `src/ui_layer.cpp`):**
    * `s_clean_hdr_scene_texture` captures the pre-HUD linear world (`R11G11B10_FLOAT`) and `UiLayer` redirects cockpit HUD draws into `hdrLayerTex_` (`R16G16B16A16_FLOAT`), `ldrLayerTex_` (`R8G8B8A8_UNORM`), and `multLayerTex_` (`R8G8B8A8_UNORM`), compositing via `UiLayer::composite` / `UiLayer::compositeToRtv`.
    * **Strategic Implication:** Unlike middleware injectors such as `OptiScaler` that must heuristically guess where the HUD was drawn (`HUDFix`), EDPE **already owns a true HUD-less reconstructed world surface and separated UI overlay layers**, directly satisfying the hardest prerequisite for both AMD FSR FG (Phase 14) and NVIDIA DLSS-G (Phase 15).
 3. **`VERIFIED` Multi-Backend Upscaler Boundary (`src/upscaler_backend.h`):**
-   * `IUpscalerBackend` isolates NVIDIA NGX (`NvidiaUpscalerBackend`), AMD FSR 3.1.2 (`AmdUpscalerBackend`), and Native TAA (`TaaUpscalerBackend`) behind `UpscalerManager`, with fail-open fallback and async timestamp queries.
+   * `IUpscalerBackend` isolates NVIDIA NGX (`NvidiaUpscalerBackend`), AMD FSR 3.1.2 / 4.1.2 (`AmdUpscalerBackend` / `Fsr4Engine`), Intel XeSS 3.0.2 (`IntelXessEngine`), DittoSR 0.7.0 (`DittoSrPass`), and Native TAA / TAAv2 (`TaaUpscalerBackend`) behind `UpscalerManager`, with fail-open fallback and async timestamp queries.
 4. **`VERIFIED` Hooking & Input Safety (`src/dxgi_proxy.cpp`, `src/d3d11_proxy.cpp`, `src/vtable_hook.h`, `src/system_dll.h`, `src/dxgi_observer.cpp`, `src/input_hook.cpp`):**
    * EDPE runs as `dxgi.dll`, bypasses redirected `d3d11.dll` (e.g., EDHM/3Dmigoto) via `LoadSystemDll` (`src/system_dll.h#L9-L26`), `chooseSystemD3D11` (`src/vtable_hook.h#L45-L72`), and `resolveRealSystemD3D11` (`src/d3d11_proxy.cpp#L177-L193`), and isolates `WndProc` and `DirectInput8` when the Dear ImGui menu (`F5`) is active.
 
@@ -164,5 +164,5 @@ Per `AGENTS.md` ("Licensing: inspect the license, record provenance, do not redi
 | [`Siegfried-Origin/EDAA`](https://github.com/Siegfried-Origin/EDAA) | **MIT** | Open-source Elite Dangerous ReShade addon on GitHub with verified D3D11↔D3D12 XeSS bridge ([`addon/src/xess.cpp`](https://github.com/Siegfried-Origin/EDAA/blob/master/addon/src/xess.cpp)) and Elite HUD/shadow discoveries. Safe to study and adapt with MIT attribution. |
 | `optiscaler/fakenvapi` | **MIT** | Reference for NVAPI↔Anti-Lag 2 / XeLL / LatencyFlex marker mapping and FG frame-type swapchain private data. |
 | `optiscaler/OptiScaler` | **GPL-3.0** | **Reference study only — DO NOT copy source code verbatim** into a permissive/non-GPL target without relicensing the project under GPL-3.0. Study architectural behaviors (`Dx11wDx12SC`, `LoadReShade`, `ManualHooking` interactions, known driver pitfalls). |
-| `characterecho-sean/edvr-unofficial-patch` | **GPL-3.0** | Reference study only (`docs/third-party/EDVR-LICENSE.txt`). Already referenced for `LoadLibraryExW` EDHM recursive trap (`docs/troubleshooting.md`). |
+| `characterecho-sean/edvr-unofficial-patch` | **GPL-3.0** | Reference study only (`docs/third-party/EDVR-LICENSE.txt`). Already referenced for `LoadLibraryExW` EDHM recursive trap (`src/system_dll.h`, `docs/phase-19-mod-compatibility-research.md`). |
 | `crosire/reshade` & `bo3b/3Dmigoto` (`EDHM`) | BSD-3-Clause (ReShade), MIT/GPL-mixed (`3Dmigoto`) | Interoperate via documented environment variables (`RESHADE_DISABLE_LOADING_CHECK`), DLL proxy chaining, and shader/RTV state hygiene rather than binary coupling. |

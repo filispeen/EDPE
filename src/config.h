@@ -16,6 +16,7 @@
 #include <windows.h>
 #include "profiler.h"
 #include "atomic_file.h"
+#include "d3d11_flip_model.h"
 #include "renderdoc_support.h"
 
 namespace edpe {
@@ -162,6 +163,25 @@ public:
             gameFpsLimit = 0.0f;
         } else {
             gameFpsLimit = std::clamp(gameFpsLimit, 10.0f, 500.0f);
+        }
+        frameLimiterVrrAutoCap = GetPrivateProfileIntW(L"FrameLimiter", L"VrrAutoCap", 0, path.c_str()) != 0;
+        frameLimiterStandDownOnLoading = GetPrivateProfileIntW(L"FrameLimiter", L"StandDownOnLoading", 1, path.c_str()) != 0;
+
+        latencyMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Latency", L"Mode", 0, path.c_str())), 0, 2);
+        latencyD3d11FlipModel = GetPrivateProfileIntW(
+            L"Latency", L"D3D11FlipModel", defaultD3d11FlipModelEnabled() ? 1 : 0, path.c_str()) != 0;
+        latencyWaitableSwapChain = GetPrivateProfileIntW(
+            L"Latency", L"WaitableSwapChain", 0, path.c_str()) != 0;
+        const int flipBufVal = static_cast<int>(GetPrivateProfileIntW(L"Latency", L"FlipBufferCount", 2, path.c_str()));
+        latencyFlipBufferCount = static_cast<unsigned>(std::clamp(flipBufVal, 2, 3));
+        const int maxLatVal = static_cast<int>(GetPrivateProfileIntW(L"Latency", L"MaxFrameLatency", 0, path.c_str()));
+        latencyMaxFrameLatency = static_cast<unsigned>(std::clamp(maxLatVal, 0, 3));
+        latencyFlashIndicator = GetPrivateProfileIntW(L"Latency", L"FlashIndicator", 0, path.c_str()) != 0;
+
+        // Backward-compatibility migration: Mode=2 synchronizes ReflexBoost=1, while
+        // Mode=0 preserves an existing [FrameGeneration] ReflexBoost=1 setting.
+        if (latencyMode == 2) {
+            frameGenReflexBoost = true;
         }
 
         jitterEnabled = GetPrivateProfileIntW(L"Jitter", L"Enabled", 1, path.c_str()) != 0;
@@ -470,6 +490,16 @@ public:
 
         appendSection("FrameLimiter");
         appendFloat("GameFpsLimit", "%.1f", gameFpsLimit);
+        appendBool("VrrAutoCap", frameLimiterVrrAutoCap);
+        appendBool("StandDownOnLoading", frameLimiterStandDownOnLoading);
+
+        appendSection("Latency");
+        appendInt("Mode", latencyMode);
+        appendBool("D3D11FlipModel", latencyD3d11FlipModel);
+        appendBool("WaitableSwapChain", latencyWaitableSwapChain);
+        appendUInt("FlipBufferCount", latencyFlipBufferCount);
+        appendUInt("MaxFrameLatency", latencyMaxFrameLatency);
+        appendBool("FlashIndicator", latencyFlashIndicator);
 
         appendSection("Jitter");
         appendBool("Enabled", jitterEnabled);
@@ -1082,6 +1112,20 @@ public:
     int frameGenDlssgPreset = 3; // 1=Preset A (Standard), 2=Preset B (UI Recomposition), 3=Preset C (FG Lite - Default)
 
     float gameFpsLimit = 0.0f;
+    bool frameLimiterVrrAutoCap = false;
+    bool frameLimiterStandDownOnLoading = true;
+
+    static bool defaultD3d11FlipModelEnabled() {
+        return isCurrentSystemD3d11FlipSupported(
+            isRunningUnderWine(), GetModuleHandleW(L"renderdoc.dll") != nullptr);
+    }
+
+    int latencyMode = 0; // 0=Off, 1=On, 2=On+Boost
+    bool latencyD3d11FlipModel = defaultD3d11FlipModelEnabled();
+    bool latencyWaitableSwapChain = false;
+    unsigned latencyFlipBufferCount = 2;
+    unsigned latencyMaxFrameLatency = 0;
+    bool latencyFlashIndicator = false;
 
     static int parseJitterModeString(const wchar_t* s) {
         if (!s || !s[0]) return 0;

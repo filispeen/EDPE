@@ -30,6 +30,7 @@ bool ContextCensusIsObservedSwapChain(IDXGISwapChain* swap_chain);
 void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame, UINT flags);
 void ContextCensusAfterPresent(IDXGISwapChain* swap_chain, UINT flags);
 void ContextCensusAfterOverlay(IDXGISwapChain* swap_chain, UINT flags);
+bool ContextCensusSetInternalOmBypass(bool active);
 void ContextCensusHookDeferredContext(ID3D11DeviceContext* context);
 void ContextCensusHookContext(ID3D11DeviceContext* context);
 void ContextCensusRegisterDevice(ID3D11Device* device, ID3D11DeviceContext* immContext);
@@ -138,6 +139,13 @@ namespace edpe {
 struct FgSceneSnapshot;
 }
 bool ContextCensusGetFgSnapshot(edpe::FgSceneSnapshot* outSnapshot);
+
+struct ContextCensusPacingState {
+    bool hasPrimarySceneDepth = false;
+    bool isPauseOrModalMenu = false;
+    bool isLoadingHologram = false;
+};
+ContextCensusPacingState ContextCensusGetPacingState();
 
 // Cockpit HUD & UI Mask Debug View (Full-screen grayscale game scene + amber HUD & cyan UI mask pixels)
 void ContextCensusSetHudDebugView(bool enable);

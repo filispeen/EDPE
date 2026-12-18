@@ -1517,10 +1517,14 @@ private:
             return;
         }
 
-        m_lastWriteTime = attr.ftLastWriteTime;
-        m_consecReadFailures = 0u;
         buf[bytesRead] = '\0';
         const edpe::EliteStatusFlags parsed = edpe::parseEliteStatusJsonFlags(buf);
+        if (!parsed.valid) {
+            markReadFailure();
+            return;
+        }
+        m_lastWriteTime = attr.ftLastWriteTime;
+        m_consecReadFailures = 0u;
         uint32_t bits = 0u;
         if (parsed.mapGuiFocus) bits |= kBitMapOpen;
         if (parsed.onFoot)      bits |= kBitOnFoot;

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <imgui.h>
+#include "pacing_metrics.h"
 #include "ui_theme.h"
 
 namespace edpe {
@@ -74,6 +75,15 @@ struct CachedTelemetryStats {
     char fgInfoLine[96]{};
     bool fpsLimitActive = false;
     char fpsLimitInfoLine[96]{};
+    float zeroPointOnePercentLowFps = 0.0f;
+    float p99FrametimeMs = 0.0f;
+    float jitterMs = 0.0f;
+    bool hasPacingMetrics = false;
+    char pacingDetailLine[64]{};
+    bool hasLatencyChip = false;
+    char latencyChipLine[96]{};
+    bool hasDriverLatencyLine = false;
+    char driverLatencyLine[64]{};
     ReconStatusKind reconStatusKind = ReconStatusKind::Inactive;
 };
 
@@ -183,6 +193,7 @@ private:
     static constexpr size_t kFrametimeHistorySize = 360;
     static constexpr size_t kGraphSampleCount = 75;
     std::array<FrametimeSample, kFrametimeHistorySize> frametimeHistory_{};
+    PacingMetricsRing pacingRing_{};
     size_t historyIndex_ = 0;
     size_t historyCount_ = 0;
 

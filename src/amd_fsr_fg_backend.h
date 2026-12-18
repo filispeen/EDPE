@@ -6,6 +6,8 @@
 
 namespace edpe {
 
+class AmdAntiLag2D3D12Backend;
+
 // AMD FidelityFX Frame Generation (FSR 3.1 / 4.0) backend using official ffx_api v2.4+.
 // Dynamically loads amd_fidelityfx_loader_dx12.dll (fail-open when DLLs are absent).
 class AmdFsrFgBackend : public IFrameGenerationBackend {
@@ -43,6 +45,12 @@ public:
     bool queryGpuMemoryUsage(uint64_t* outFgTotalBytes, uint64_t* outSwapChainTotalBytes) const;
 
     const char* providerVersionString() const;
+
+    // Attaches/detaches FG-coupled AMD Anti-Lag 2 DX12 backend so AmdFsrFgBackend
+    // registers Context* via IID_IFfxAntiLag2Data private data and calls MarkEndOfFrameRendering
+    // right before ffxDispatch (without ever manually calling SetFrameGenFrameType).
+    void setAntiLag2Backend(AmdAntiLag2D3D12Backend* backend, bool enabled);
+    void abandonAntiLag2ForProcessExit();
 
 private:
     struct Impl;

@@ -5,6 +5,7 @@
 #include "dxbc_fanout.h"
 #include "input_hook.h"
 #include "log.h"
+#include "max_frame_latency.h"
 #include "sampler_bias_manager.h"
 #include "shader_probe.h"
 #include "system_dll.h"
@@ -476,6 +477,10 @@ void processDeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, UI
             static_cast<unsigned>(fl), devFlags, GetCurrentThreadId());
         EdpeLog(message);
         EdpeLog(L"EDPE: registered primary D3D11 device");
+        edpe::MaxFrameLatencyController::instance().attachPrimaryDevice(
+            device,
+            edpe::isRunningUnderWine(),
+            GetModuleHandleW(L"renderdoc.dll") != nullptr);
     } else {
         static std::atomic<uint32_t> s_extra_device_logs{0};
         const uint32_t extra = s_extra_device_logs.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -709,6 +714,15 @@ extern "C" HRESULT WINAPI EdpeD3D11CreateDeviceAndSwapChain(
 
     logDeviceCreationCall(L"D3D11CreateDeviceAndSwapChain", pAdapter, DriverType, Flags,
         pFeatureLevels, FeatureLevels, SDKVersion);
+
+    if (pAdapter != nullptr && pSwapChainDesc != nullptr) {
+        IDXGIFactory* parentFactory = nullptr;
+        if (SUCCEEDED(pAdapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&parentFactory))) &&
+            parentFactory) {
+            ObserveDxgiFactory(__uuidof(IDXGIFactory), parentFactory);
+            parentFactory->Release();
+        }
+    }
 
     ScopedD3D11Depth guard(t_d3d11CreateDepth);
     const HRESULT result = create_device_and_swap_chain(pAdapter, DriverType, Software, Flags,

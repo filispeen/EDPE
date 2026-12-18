@@ -6,6 +6,10 @@
 
 extern bool UiMenuVisible();
 
+namespace edpe {
+void NotifyLatencyInputSample();
+}
+
 template <typename TDevice, typename TObjectInstance, typename TDeviceInstance,
           typename TEffectInfo, typename TActionFormat, typename TImageInfoHeader,
           typename TEnumObjectsCallback, typename TEnumEffectsCallback, typename TEnumEffectsInFileCallback,
@@ -51,6 +55,9 @@ public:
 
     // --- IDirectInputDevice8 (Input isolation when ImGui overlay is open) ---
     HRESULT STDMETHODCALLTYPE GetDeviceState(DWORD cbData, LPVOID lpvData) override {
+        if (!UiMenuVisible()) {
+            edpe::NotifyLatencyInputSample();
+        }
         HRESULT hr = m_real->GetDeviceState(cbData, lpvData);
         if (UiMenuVisible()) {
             if (lpvData && cbData > 0) {
@@ -62,6 +69,9 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE GetDeviceData(DWORD cbObjectData, LPDIDEVICEOBJECTDATA rgdod, LPDWORD pdwInOut, DWORD dwFlags) override {
+        if (!UiMenuVisible()) {
+            edpe::NotifyLatencyInputSample();
+        }
         // When menu is visible, drain buffered events without DIGDD_PEEK so the hardware buffer won't overflow
         DWORD actualFlags = UiMenuVisible() ? (dwFlags & ~DIGDD_PEEK) : dwFlags;
         HRESULT hr = m_real->GetDeviceData(cbObjectData, rgdod, pdwInOut, actualFlags);

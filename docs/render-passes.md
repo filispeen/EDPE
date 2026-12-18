@@ -1,8 +1,8 @@
 # EDPE Render Passes & Pipeline Architecture
 
-**Updated:** 2026-11-28 (original census: 2026-10-19)  
+**Updated:** 2026-12-18 (original census: 2026-10-19)  
 **Target:** Elite Dangerous Odyssey (2D Direct3D 11 + D3D11↔D3D12 Interop)  
-**Status:** `VERIFIED` (Audited directly against `src/` on branch `feat/TAAv2`).
+**Status:** `VERIFIED` (Audited directly against `src/` on branch `feat/phase-17`).
 
 This document provides the complete reference of all render and compute passes in EDPE: how Cobra engine passes are observed and intercepted, and how EDPE's temporal reconstruction, native UI, Frame Generation, and diagnostic passes execute.
 
@@ -12,12 +12,12 @@ This document provides the complete reference of all render and compute passes i
 
 Each frame executes across two major stages:
 1. **Engine Pass Interception (`ID3D11DeviceContext` / `ID3D11Device` Hooks):** Observes constant-buffer uploads (`CbMapBounce` + camera extraction + Halton jitter), sampler creation/binding (`SamplerBiasManager`), G-buffer binding, deferred lighting, viewmodel/celestial/station draws (`WeaponMotionTracker`, `CelestialMotionTracker`, `StationMotionTracker`), loading-screen hologram replacement (`LoadingMeshReplacer`), and live native-resolution HUD draws (`UiLayer`).
-2. **EDPE Reconstruction & Presentation Pipeline (Inside `observedPresent`):** Executes compute motion vectors + optional residual optical flow, temporal reconstruction (NVIDIA DLSS/DLAA, AMD FSR 3.1.2, or Native D3D11 TAAv2), post-upscale sharpening, native 3-layer UI composition, optional debug views (`F8`/`F9`), optional D3D11↔D3D12 Frame Generation (`AMD FSR FG` / `NVIDIA DLSS-G`), Dear ImGui (`F5`/`F7`), `Present`, and asynchronous post-`Present` frame pacing (`FrameLimiter`).
+2. **EDPE Reconstruction & Presentation Pipeline (Inside `observedPresent`):** Executes compute motion vectors + optional residual optical flow, temporal reconstruction (NVIDIA DLSS/DLAA, AMD FSR 3.1.2 / 4.1.2, Intel XeSS 3.0.2, DittoSR 0.7.0, classic TAA, or Native D3D11 TAAv2), post-upscale sharpening & bloom dithering, native 3-layer UI composition, optional debug views (`DEV=1` via `F5 -> Debug -> Debug View` / `F9`), optional D3D11↔D3D12 Frame Generation (`AMD FSR FG` / `NVIDIA DLSS-G`), Dear ImGui (`F5`/`F7`), `Present` (with optional D3D11 Flip Model & `MaxFrameLatency`), and post-`Present` low-latency pacing (`LatencyManager` / `ILatencyBackend` / `FrameLimiter`).
 
 ```mermaid
 flowchart TD
     subgraph CobraEngine["Phase 1: Cobra Engine Rendering (Intercepted via D3D11 Hooks)"]
-        CBMap["CB0 Map/Unmap (5376B & 192/208B)<br/>CbMapBounce + Camera Latch + Halton Jitter<br/>(or Upstream CobraCameraInject)"]
+        CBMap["CB1/CB0 Map/Unmap (5360/5376B & 192/208B)<br/>CbMapBounce + Camera Latch + Halton Jitter<br/>(or Upstream CobraCameraInject)"]
         Samplers["PSSetSamplers<br/>SamplerBiasManager (MipLODBias + 16x Aniso)"]
         GBuffer["4-MRT G-Buffer + Reversed-Z DSV #2<br/>+ WeaponMotionTracker (SO 0x10)<br/>+ Celestial / Station Trackers"]
         Lighting["Deferred Lighting -> Clean Pre-HUD HDR (R11G11B10F)"]
@@ -27,14 +27,14 @@ flowchart TD
     subgraph EdpePresent["Phase 2: EDPE Reconstruction & Presentation (Inside observedPresent)"]
         MotionGen["Pass 1: Compute MotionPass<br/>OutMotion (R16G16F), OutDepth (R32F),<br/>OutClass (R8_UINT), OutReactive (R8_UNORM)"]
         RFlow["Pass 1b: ResidualFlowPass (Optional)<br/>5-Pass Sparse Coarse-to-Fine Optical Flow"]
-        UpscaleEval["Pass 2: Temporal Reconstruction<br/>DLSS / FSR 3.1.2 / TAAv2 (5-Pass Compute)"]
+        UpscaleEval["Pass 2: Temporal Reconstruction<br/>DLSS / FSR 3.1.2 & 4.1.2 / XeSS 3.0.2 / DittoSR 0.7.0 / TAA & TAAv2"]
         Sharpen["Pass 2b: SharpenPass (Optional)<br/>Post-Upscale HDR/LDR Sharpening"]
         UiComp["Pass 3: Native UI Composition<br/>UiLayer::composite / UiCompositePass"]
         DebugViews["Pass 4: Optional Debug Views (DEV=1)<br/>JitterDebugPass / HudDebugPass / MotionClassDebugPass"]
         FG["Pass 5: Optional Frame Generation (Phases 13-15)<br/>FgUiPackPass -> D3D11D3D12Bridge -> AMD FSR FG / NVIDIA DLSS-G<br/>-> D3D12ProxyPresenter"]
         ImGui["Pass 6: Dear ImGui (F5) & Perf HUD (F7)"]
         Present["IDXGISwapChain::Present"]
-        Limiter["Post-Present: FrameLimiter (Async CPU FPS Cap)"]
+        Limiter["Post-Present: LatencyManager & FrameLimiter<br/>(NVAPI Reflex / Anti-Lag 2 DX11 / VRR Cap / Stand-Down)"]
     end
 
     CBMap --> Samplers --> GBuffer --> Lighting --> HudRedirect --> MotionGen
@@ -101,8 +101,10 @@ Executed in sequence inside [`observedPresent`](../src/dxgi_observer.cpp):
 - **Modules:** [`src/upscaler_backend.h`](../src/upscaler_backend.h), [`src/upscaler_backend.cpp`](../src/upscaler_backend.cpp), [`src/ngx_context.cpp`](../src/ngx_context.cpp), [`src/taa_pass.cpp`](../src/taa_pass.cpp).
 - **Backends:**
   1. **NVIDIA DLSS / DLAA (`NvidiaUpscalerBackend`):** Official NGX `v310.9.16`, Presets `Auto` (`K`/`M`/`L` per mode)/`E`/`J`/`K`/`L`/`M` (with fail-safe fallback to `K` & DRS override detection).
-  2. **AMD FidelityFX FSR 3.1.2 (`AmdUpscalerBackend`):** Native D3D11 FidelityFX compute pipeline with `reactiveMask` and configurable `FsrVelocityFactor`.
-  3. **Native D3D11 TAAv2 (`TaaUpscalerBackend` / `TaaPass`):** 5-pass compute pipeline (`prepass`, `patch_div`, `resolve`, non-feedback `post_rcas`, `debug`). See [`taa-v2-architecture.md`](taa-v2-architecture.md).
+  2. **AMD FidelityFX FSR 3.1.2 & 4.1.2 (`AmdUpscalerBackend`, `Fsr4Engine`):** Native D3D11 FSR 3.1.2 compute pipeline (`reactiveMask`, configurable `FsrVelocityFactor`) and D3D11↔D3D12 bridged AMD FSR 4.1.2.
+  3. **Intel XeSS 3.0.2 (`IntelXessEngine`):** Dynamic `libxess.dll` over `D3D11D3D12Bridge` (XMX on Intel Arc, DP4a cross-vendor).
+  4. **DittoSR 0.7.0 (`DittoSrPass`):** Native D3D11 SM 5.0 4-pass compute temporal upscaler with fused motion and CAS/RCAS sharpening.
+  5. **Native D3D11 TAA & TAAv2 (`TaaUpscalerBackend` / `TaaPass`):** Classic single-pass TAA and 5-pass compute TAAv2 (`prepass`, `patch_div`, `resolve`, non-feedback `post_rcas`, `debug`). See [`taa-v2-architecture.md`](taa-v2-architecture.md).
 - **Post-Sharpening (`SharpenPass`):** Optional HDR/LDR post-upscale sharpening (`src/sharpen_pass.cpp`).
 - **Async GPU Timing:** Measured via non-blocking disjoint timestamp query ring (`timingRing_`).
 
@@ -110,7 +112,7 @@ Executed in sequence inside [`observedPresent`](../src/dxgi_observer.cpp):
 - **Modules:** [`src/ui_layer.cpp`](../src/ui_layer.cpp), [`src/ui_composite_pass.cpp`](../src/ui_composite_pass.cpp).
 - Composites the 3-layer native HUD (`hdrLayerTex_`, `ldrLayerTex_`, `multLayerTex_`), visor delta (`tVisorLdr - tCleanLdr`), and 2D menu overlays onto the reconstructed 3D world via `UiLayer::composite()` (CS UAV) or `UiLayer::compositeToRtv()` (direct PS RTV).
 
-### Pass 4: Diagnostic Debug Views (`DEV=1`, `F8` / `F9`)
+### Pass 4: Diagnostic Debug Views (`DEV=1`, `F5 -> Debug -> Debug View` / `F9`)
 - **Subpixel Jitter Debug View (`JitterDebugPass` + `JitterViewRecorder`):** Fullscreen subpixel jitter visualization + 5-second `F9` luminance/exposure correlation recorder (`jitter_view.log`).
 - **Cockpit HUD & UI Debug View (`HudDebugPass`):** 5 visual modes (`0`=Combined, `1`=Cockpit HUD Only, `2`=Menu Diff Only, `3`=Split Heatmap, `4`=Binary Mask).
 - **Motion Class Debug View (`MotionClassDebugPass`):** 8-class color overlay + GPU compute histogram (`MotionClassStats`).
@@ -120,9 +122,9 @@ Executed in sequence inside [`observedPresent`](../src/dxgi_observer.cpp):
 - **Modules:** [`src/fg_ui_pack_pass.cpp`](../src/fg_ui_pack_pass.cpp), [`src/d3d12_bridge.cpp`](../src/d3d12_bridge.cpp), [`src/d3d12_presenter.cpp`](../src/d3d12_presenter.cpp), [`src/fg_backend.cpp`](../src/fg_backend.cpp), [`src/amd_fsr_fg_backend.cpp`](../src/amd_fsr_fg_backend.cpp), [`src/nvidia_sl_fg_backend.cpp`](../src/nvidia_sl_fg_backend.cpp), [`src/fg_integration.cpp`](../src/fg_integration.cpp).
 - `FgUiPackPass` packs `UiLayer` into premultiplied UI; `D3D11D3D12Bridge` shares HUD-less color, canonical `R32_FLOAT` depth, `R16G16_FLOAT` MVs, and packed UI via NT handles + `ID3D11Fence`/`ID3D12Fence`; `AmdFsrFgBackend` (verified in-game 2×) or `NvidiaStreamlineFgBackend` (capability-gated) presents through `D3D12ProxyPresenter`.
 
-### Pass 6: Dear ImGui (`F5`), Performance HUD (`F7`), `Present` & `FrameLimiter`
-- **Modules:** [`src/ui.cpp`](../src/ui.cpp), [`src/perf_overlay.cpp`](../src/perf_overlay.cpp), [`src/frame_limiter.cpp`](../src/frame_limiter.cpp).
-- Renders the `F7` real-time frametime graph & telemetry HUD (66.66 ms rate-limited) and `F5` settings panel, calls original `IDXGISwapChain::Present`, and runs `FrameLimiter::waitForNextFrame()` at the tail of `Present` when `[FrameLimiter] GameFpsLimit > 0`.
+### Pass 6: Dear ImGui (`F5`), Performance HUD (`F7`), `Present` & Low-Latency Pacing
+- **Modules:** [`src/ui.cpp`](../src/ui.cpp), [`src/perf_overlay.cpp`](../src/perf_overlay.cpp), [`src/latency_manager.cpp`](../src/latency_manager.cpp), [`src/frame_limiter.cpp`](../src/frame_limiter.cpp), [`src/d3d11_flip_model.h`](../src/d3d11_flip_model.h), [`src/max_frame_latency.cpp`](../src/max_frame_latency.cpp).
+- Renders the `F7` real-time frametime graph & pacing/latency HUD (66.66 ms rate-limited, including 1% / 0.1% lows, jitter, Flip/MPO & vendor latency breakdown) and `F5` settings panel (plus optional `DEV=1` Reflex Flash Indicator), calls `IDXGISwapChain::Present` (with Flip Model `ALLOW_TEARING` when active), and executes single-owner post-`Present` pacing via `LatencyManager::onPostPresent` (NVAPI Reflex D3D11, AMD Anti-Lag 2 DX11, or `FrameLimiter` with VRR auto-cap and loading/watchdog stand-down).
 
 ---
 
@@ -139,9 +141,9 @@ Executed in sequence inside [`observedPresent`](../src/dxgi_observer.cpp):
 | **Temporal Upscaler** | `Present` (`tryTemporalUpscale`) | Vendor / Compute | `TemporalFrameInputs` | Reconstructed world | [`upscaler_backend.cpp`](../src/upscaler_backend.cpp), [`ngx_context.cpp`](../src/ngx_context.cpp), [`taa_pass.cpp`](../src/taa_pass.cpp) |
 | **Post-Upscale Sharpen** | `Present` (Optional) | VS/PS | Reconstructed world | Sharpened world | [`sharpen_pass.cpp`](../src/sharpen_pass.cpp) |
 | **Native UI Composite** | `Present` (`tryTemporalUpscale`) | CS / PS | Reconstructed world + 3-layer UI + Visor delta | Composited backbuffer | [`ui_layer.cpp`](../src/ui_layer.cpp), [`ui_composite_pass.cpp`](../src/ui_composite_pass.cpp) |
-| **Debug Views (`F8`/`F9`)** | `Present` (`DEV=1`) | VS/PS/CS | Color, History, MV, `OutClass`, HUD layers | Diagnostic backbuffer + logs/histograms | [`jitter_debug_pass.cpp`](../src/jitter_debug_pass.cpp), [`hud_debug_pass.cpp`](../src/hud_debug_pass.cpp), [`motion_class_debug_pass.cpp`](../src/motion_class_debug_pass.cpp) |
+| **Debug Views (`F5 Debug`/`F9`)** | `Present` (`DEV=1`) | VS/PS/CS | Color, History, MV, `OutClass`, HUD layers | Diagnostic backbuffer + logs/histograms | [`jitter_debug_pass.cpp`](../src/jitter_debug_pass.cpp), [`hud_debug_pass.cpp`](../src/hud_debug_pass.cpp), [`motion_class_debug_pass.cpp`](../src/motion_class_debug_pass.cpp) |
 | **Frame Generation** | `Present` (Phases 13–15) | D3D12 Interop | Shared HUD-less, Depth, MV, Packed UI | Interpolated D3D12 Flip Swapchain | [`fg_integration.cpp`](../src/fg_integration.cpp), [`amd_fsr_fg_backend.cpp`](../src/amd_fsr_fg_backend.cpp), [`nvidia_sl_fg_backend.cpp`](../src/nvidia_sl_fg_backend.cpp) |
-| **ImGui, Perf HUD & Limiter** | `Present` (`UiOnPresent` / tail) | DX11 / CPU | ImGui draw lists, telemetry | Final frame + paced next frame | [`ui.cpp`](../src/ui.cpp), [`perf_overlay.cpp`](../src/perf_overlay.cpp), [`frame_limiter.cpp`](../src/frame_limiter.cpp) |
+| **ImGui, Perf HUD & Latency Pacing** | `Present` (`UiOnPresent` / tail) | DX11 / CPU / Vendor | ImGui draw lists, telemetry, pacing state | Final frame + single-owner paced next frame | [`ui.cpp`](../src/ui.cpp), [`perf_overlay.cpp`](../src/perf_overlay.cpp), [`latency_manager.cpp`](../src/latency_manager.cpp), [`frame_limiter.cpp`](../src/frame_limiter.cpp) |
 
 ---
 

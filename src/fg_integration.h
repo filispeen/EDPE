@@ -16,6 +16,8 @@
 
 namespace edpe {
 
+class AmdAntiLag2D3D12Backend;
+class IntelXeLLBackend;
 struct MotionPassExternalOutputs;
 
 // Frame snapshot exported from ContextCensus to FgRuntime on Present().
@@ -69,6 +71,11 @@ struct FgRuntimeTelemetry {
     float fgGpuTimeMs = 0.0f;
     double d3d12CopyMs = 0.0;
     double d3d12PrepareMs = 0.0;
+    bool amdAntiLag2Dx12Available = false;
+    bool amdAntiLag2Dx12Active = false;
+    bool intelXeLLAvailable = false;
+    bool intelXeLLActive = false;
+    uint64_t bridgeCpuWaitCount = 0;
     wchar_t statusMessage[256] = L"Off";
 };
 
@@ -108,7 +115,8 @@ public:
                    UINT flags,
                    bool* outPresentedViaProxy,
                    bool overlayMenuVisible = false,
-                   HRESULT* outProxyPresentHr = nullptr);
+                   HRESULT* outProxyPresentHr = nullptr,
+                   bool standDownLatency = false);
 
     // Called from observedResizeBuffers before native ResizeBuffers executes.
     void onResize(IDXGISwapChain* gameSwapChain);
@@ -117,6 +125,7 @@ public:
     void onSwapChainRelease(IUnknown* object);
 
     void shutdown();
+    void onProcessExit();
 
     // Turns frame generation off (waiting for its GPU work) so it starts again on the next frame. Called before an
     // upscaler backend change, which can change the render size: frame generation must not have GPU work in flight
@@ -132,6 +141,8 @@ public:
     bool isCapabilitiesProbeInProgress() const;
 
     FgRuntimeTelemetry telemetry() const;
+    LatencyTelemetry streamlineLatencyTelemetry() const;
+    LatencyTelemetry intelXeLLTelemetry() const;
     bool isBackendAvailable(FrameGenerationBackend backend) const;
     void setFgDebugView(bool enabled);
     bool fgDebugView() const;
@@ -139,6 +150,7 @@ public:
 
     void setTelemetryTimingEnabled(bool enabled);
     void setFrameLimitFps(float maxFps);
+    void setDynamicTargetFpsOverride(float targetFps);
     bool isReflexFrameLimiterActive() const;
     void onMainSceneRenderStart();
 
@@ -206,6 +218,18 @@ private:
     HWND cachedScHwnd_ = nullptr;
 
     D3D12ProxyPresenter presenter_;
+    // Declared BEFORE manager_ so reverse member destruction destroys manager_
+    // (including AmdFsrFgBackend) before amdAntiLag2Dx12_, and amdAntiLag2Dx12_ before presenter_.
+    std::unique_ptr<AmdAntiLag2D3D12Backend> amdAntiLag2Dx12_;
+    bool amdAntiLag2Dx12InitAttempted_ = false;
+    ID3D12Device* amdAntiLag2Dx12Device_ = nullptr;
+    std::unique_ptr<IntelXeLLBackend> intelXeLL_;
+    bool intelXeLLInitAttempted_ = false;
+    ID3D12Device* intelXeLLDevice_ = nullptr;
+    std::atomic<bool> intelXeLLActiveAtomic_{false};
+    std::atomic<uint64_t> intelXeLLNextFrameId_{0};
+    uint64_t intelXeLLSimStartFrame_ = 0;
+    uint64_t intelXeLLRenderSubmitStartedFrame_ = 0;
     FrameGenerationManager manager_;
     FgUiPackPass uiPackPass_;
 
@@ -227,7 +251,11 @@ private:
     std::atomic<bool> fastOffReady_{true};
     std::atomic<bool> nvidiaFgActive_{false};
     std::atomic<bool> reflexLimiterActive_{false};
+    std::atomic<bool> processExiting_{false};
+    bool gpuIdleDrainedThisFrame_ = false;
+    bool slInputHandlerRegistered_ = false;
     std::atomic<float> frameLimitFps_{0.0f};
+    std::atomic<float> dynamicTargetFpsOverride_{0.0f};
 
     uint64_t monotonicFrameIndex_ = 0;
     uint32_t waitedSlotForFrame_ = UINT32_MAX;

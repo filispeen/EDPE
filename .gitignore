@@ -7,7 +7,9 @@
 !.github/
 !.github/**
 !.gitignore
-/external/
+/external/*
+!/external/ffx_antilag2_dx11.h
+!/external/ffx_antilag2_dx12.h
 CODER_PROMPT.md
 ngx_probe_log.txt
 *.patch

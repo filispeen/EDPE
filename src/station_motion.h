@@ -28,6 +28,7 @@ inline constexpr float kMinStationSpatialSpanM = 180.0f;
 inline constexpr float kMinStationRotDegPerFrame = 0.015f;
 inline constexpr uint32_t kMinStationConsecutiveFrames = 5u;
 inline constexpr uint32_t kMinStationSteadyLockFrames = 8u;
+inline constexpr uint32_t kMaxStationCoastFrames = 6u;
 inline constexpr float kMaxStationRotDegPerFrame = 0.5f;
 inline constexpr float kStationMinDepthZ = 8.0f;
 
@@ -110,7 +111,7 @@ struct StationMotionTemporalGate {
             const double axisDot = axisValid
                 ? (nx * prevAxis[0] + ny * prevAxis[1] + nz * prevAxis[2])
                 : -1.0;
-            const double rateTol = (std::max)(0.03, 0.50 * (std::max)(sol.rotationDeg, prevRotDeg));
+            const double rateTol = (std::max)(0.03, 0.60 * (std::max)(sol.rotationDeg, prevRotDeg));
             if (!axisValid || axisDot < 0.96 || std::fabs(sol.rotationDeg - prevRotDeg) > rateTol) {
                 consecutiveValidFrames = 0u;
                 steadyValidRun = 0u;
@@ -391,6 +392,65 @@ inline bool buildStationMotionRecord(
     *outRecord = rec;
     return true;
 }
+
+// Holds the last steady-locked station transform so transient multi-frame t33 skips,
+// pool re-allocations, or brief dt-jitter re-warmup can coast up to kMaxStationCoastFrames
+// using live camera reprojection without dropping StationMotion back to worldMv.
+struct StationMotionCoastState {
+    uint32_t steadyLockedFrames = 0u;
+    uint32_t coastFramesUsed = 0u;
+    bool hasModel = false;
+    double deltaR[9]{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    double deltaT[3]{0.0, 0.0, 0.0};
+    float bboxMin[3]{0.0f, 0.0f, 0.0f};
+    float bboxMax[3]{0.0f, 0.0f, 0.0f};
+    uint32_t inlierCount = 0u;
+    double rotationDeg = 0.0;
+
+    void reset() noexcept {
+        steadyLockedFrames = 0u;
+        coastFramesUsed = 0u;
+        hasModel = false;
+        inlierCount = 0u;
+        rotationDeg = 0.0;
+    }
+
+    void onLockedSolution(const StationMotionSolution& sol) noexcept {
+        for (int i = 0; i < 9; ++i) deltaR[i] = sol.deltaR[i];
+        for (int i = 0; i < 3; ++i) {
+            deltaT[i] = sol.deltaT[i];
+            bboxMin[i] = sol.bboxMin[i];
+            bboxMax[i] = sol.bboxMax[i];
+        }
+        inlierCount = sol.inlierCount;
+        rotationDeg = sol.rotationDeg;
+        hasModel = true;
+        coastFramesUsed = 0u;
+        if (steadyLockedFrames < 1000000u) {
+            ++steadyLockedFrames;
+        }
+    }
+
+    bool tryCoast(const CameraProjection& camNow,
+                  const CameraProjection& camPrev,
+                  uint32_t width,
+                  uint32_t height,
+                  CelestialRecord* outRecord) noexcept {
+        if (!outRecord || !hasModel ||
+            steadyLockedFrames < kMinStationSteadyLockFrames ||
+            coastFramesUsed >= kMaxStationCoastFrames) {
+            reset();
+            return false;
+        }
+        if (!buildStationMotionRecord(deltaR, deltaT, bboxMin, bboxMax,
+                                      camNow, camPrev, width, height, outRecord)) {
+            reset();
+            return false;
+        }
+        ++coastFramesUsed;
+        return true;
+    }
+};
 
 struct StationMotionScratch {
     struct SigEntry {
@@ -1252,17 +1312,24 @@ private:
     };
 
     static constexpr size_t kMaxLeases = 4;
+    static constexpr size_t kMaxTrackedPools = 4;
+
+    struct PoolSlot {
+        ID3D11Resource* resource = nullptr;
+        uint64_t curFrame = ~0ull;
+        uint64_t lastSeenFrame = 0;
+        std::vector<InstancePose> prevPoses;
+        std::vector<InstancePose> curPoses;
+    };
 
     std::mutex mutex_;
     std::atomic<uint32_t> activeLeaseCount_{0};
     std::array<BounceLease, kMaxLeases> leases_{};
     uint64_t nextToken_ = 1;
 
-    ID3D11Resource* prevPoolRes_ = nullptr;
-    ID3D11Resource* curPoolRes_ = nullptr;
-    uint64_t curSnapshotFrame_ = ~0ull;
-    std::vector<InstancePose> curPoses_;
-    std::vector<InstancePose> prevPoses_;
+    std::array<PoolSlot, kMaxTrackedPools> pools_{};
+    ID3D11Resource* lockedPoolRes_ = nullptr;
+    uint64_t solveSeq_ = 0;
     std::vector<InstancePose> scratchPoses_;
     StationMotionScratch solverScratch_;
 
@@ -1272,6 +1339,7 @@ private:
     bool active_ = false;
     bool loggedActive_ = false;
     StationMotionTemporalGate temporalGate_{};
+    StationMotionCoastState coast_{};
     uint32_t lastInlierCount_ = 0;
     double lastRotationDeg_ = 0.0;
     uint64_t diagFrameCounter_ = 0;
