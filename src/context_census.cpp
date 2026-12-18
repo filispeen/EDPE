@@ -281,6 +281,7 @@ inline size_t loadHookedTableCountSafe() {
     return raw;
 }
 static std::atomic<ID3D11DeviceContext*> s_primary_hook_ctx{nullptr};
+static std::atomic<size_t> s_primary_table_index{kMaxHookedTables};
 static std::atomic<void**> s_primary_live_table{nullptr};
 static std::atomic<edpe::VTableHook*> s_primary_vtable_hook{nullptr};
 static std::atomic<bool> s_primary_live_mode{false};
@@ -6482,7 +6483,7 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
 void replayGlassDraw(ID3D11DeviceContext* context, UINT index_count,
     UINT instance_count, UINT start_index, INT base_vertex, UINT start_instance) {
     const auto set_targets = resolveOriginalOM(context);
-    const auto draw = original_draw_indexed_instanced.load(std::memory_order_acquire);
+    const auto draw = resolveOriginalDrawIndexedInstanced(context);
     if (!set_targets || !draw || !motion_clean_color_target) {
         declineGlassReplay(L"draw hook or clean target unavailable");
         return;
@@ -8876,11 +8877,22 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
 
 template <typename Fn>
 inline Fn resolveContextOriginalSlot(ID3D11DeviceContext* context, size_t slot, void* observer,
+                                     Fn HookedTableEntry::* entryMember,
                                      const std::atomic<Fn>& fallback) {
     if (context) {
         if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
-            if (const Fn fast = fallback.load(std::memory_order_acquire)) {
-                return fast;
+            const size_t primaryIdx = s_primary_table_index.load(std::memory_order_acquire);
+            if (primaryIdx < kMaxHookedTables) {
+                const Fn recorded = s_hooked_tables[primaryIdx].*entryMember;
+                if (recorded && reinterpret_cast<void*>(recorded) != observer) {
+                    return recorded;
+                }
+                if (s_context_vtable_hooks[primaryIdx] && s_context_vtable_hooks[primaryIdx]->isInitialized()) {
+                    void* stub = s_context_vtable_hooks[primaryIdx]->liveStubForSlot(slot);
+                    if (stub && stub != observer) {
+                        return reinterpret_cast<Fn>(stub);
+                    }
+                }
             }
         }
         void** table = *reinterpret_cast<void***>(context);
@@ -8889,13 +8901,41 @@ inline Fn resolveContextOriginalSlot(ID3D11DeviceContext* context, size_t slot, 
             if (s_hooked_tables[i].context == context ||
                 s_hooked_tables[i].table == table ||
                 s_hooked_tables[i].original_table == table) {
+                const Fn recorded = s_hooked_tables[i].*entryMember;
+                if (recorded && reinterpret_cast<void*>(recorded) != observer) {
+                    return recorded;
+                }
                 if (s_context_vtable_hooks[i] && s_context_vtable_hooks[i]->isInitialized()) {
                     void* stub = s_context_vtable_hooks[i]->liveStubForSlot(slot);
                     if (stub && stub != observer) {
                         return reinterpret_cast<Fn>(stub);
                     }
                 }
-                break;
+            }
+        }
+    }
+    return fallback.load(std::memory_order_acquire);
+}
+
+template <typename Fn>
+inline Fn resolveOriginalForTable(void** table, size_t slot, void* observer,
+                                  Fn HookedTableEntry::* entryMember,
+                                  const std::atomic<Fn>& fallback) {
+    if (table) {
+        const size_t tblCount = loadHookedTableCountSafe();
+        for (size_t i = 0; i < tblCount; ++i) {
+            if (s_hooked_tables[i].table == table ||
+                s_hooked_tables[i].original_table == table) {
+                const Fn recorded = s_hooked_tables[i].*entryMember;
+                if (recorded && reinterpret_cast<void*>(recorded) != observer) {
+                    return recorded;
+                }
+                if (s_context_vtable_hooks[i] && s_context_vtable_hooks[i]->isInitialized()) {
+                    void* stub = s_context_vtable_hooks[i]->liveStubForSlot(slot);
+                    if (stub && stub != observer) {
+                        return reinterpret_cast<Fn>(stub);
+                    }
+                }
             }
         }
     }
@@ -8904,37 +8944,44 @@ inline Fn resolveContextOriginalSlot(ID3D11DeviceContext* context, size_t slot, 
 
 VSSetConstantBuffersFn resolveOriginalVSSetConstantBuffers(ID3D11DeviceContext* context) {
     return resolveContextOriginalSlot(context, kVSSetConstantBuffers,
-        reinterpret_cast<void*>(&observedVSSetConstantBuffers), original_vs_set_buffers);
+        reinterpret_cast<void*>(&observedVSSetConstantBuffers),
+        &HookedTableEntry::orig_vs_cb, original_vs_set_buffers);
 }
 
 DrawIndexedFn resolveOriginalDrawIndexed(ID3D11DeviceContext* context) {
     return resolveContextOriginalSlot(context, kDrawIndexed,
-        reinterpret_cast<void*>(&observedDrawIndexed), original_draw_indexed);
+        reinterpret_cast<void*>(&observedDrawIndexed),
+        &HookedTableEntry::orig_draw_indexed, original_draw_indexed);
 }
 
 DrawFn resolveOriginalDraw(ID3D11DeviceContext* context) {
     return resolveContextOriginalSlot(context, kDraw,
-        reinterpret_cast<void*>(&observedDraw), original_draw);
+        reinterpret_cast<void*>(&observedDraw),
+        &HookedTableEntry::orig_draw, original_draw);
 }
 
 DrawIndexedInstancedFn resolveOriginalDrawIndexedInstanced(ID3D11DeviceContext* context) {
     return resolveContextOriginalSlot(context, kDrawIndexedInstanced,
-        reinterpret_cast<void*>(&observedDrawIndexedInstanced), original_draw_indexed_instanced);
+        reinterpret_cast<void*>(&observedDrawIndexedInstanced),
+        &HookedTableEntry::orig_draw_indexed_instanced, original_draw_indexed_instanced);
 }
 
 DrawInstancedFn resolveOriginalDrawInstanced(ID3D11DeviceContext* context) {
     return resolveContextOriginalSlot(context, kDrawInstanced,
-        reinterpret_cast<void*>(&observedDrawInstanced), original_draw_instanced);
+        reinterpret_cast<void*>(&observedDrawInstanced),
+        &HookedTableEntry::orig_draw_instanced, original_draw_instanced);
 }
 
 MapFn resolveOriginalMap(ID3D11DeviceContext* context) {
     return resolveContextOriginalSlot(context, kMap,
-        reinterpret_cast<void*>(&observedMap), original_map);
+        reinterpret_cast<void*>(&observedMap),
+        &HookedTableEntry::orig_map, original_map);
 }
 
 UnmapFn resolveOriginalUnmap(ID3D11DeviceContext* context) {
     return resolveContextOriginalSlot(context, kUnmap,
-        reinterpret_cast<void*>(&observedUnmap), original_unmap);
+        reinterpret_cast<void*>(&observedUnmap),
+        &HookedTableEntry::orig_unmap, original_unmap);
 }
 
 void STDMETHODCALLTYPE observedUpdateSubresource(ID3D11DeviceContext* context,
@@ -8943,7 +8990,8 @@ void STDMETHODCALLTYPE observedUpdateSubresource(ID3D11DeviceContext* context,
 
 UpdateSubresourceFn resolveOriginalUpdateSubresource(ID3D11DeviceContext* context) {
     return resolveContextOriginalSlot(context, kUpdateSubresource,
-        reinterpret_cast<void*>(&observedUpdateSubresource), original_update_subresource);
+        reinterpret_cast<void*>(&observedUpdateSubresource),
+        &HookedTableEntry::orig_update_subresource, original_update_subresource);
 }
 
 static constexpr size_t kResourceCacheSets = 1024;
@@ -11177,7 +11225,9 @@ void STDMETHODCALLTYPE observedUpdateSubresource(ID3D11DeviceContext* context,
 
 void endDrawProbe() {
     if (!draw_probe_active.exchange(false, std::memory_order_acq_rel)) return;
-    auto* forward = reinterpret_cast<void*>(original_draw_indexed.load(std::memory_order_acquire));
+    auto* forward = reinterpret_cast<void*>(resolveOriginalForTable(
+        patched_table, kDrawIndexed, reinterpret_cast<void*>(&observedDrawIndexed),
+        &HookedTableEntry::orig_draw_indexed, original_draw_indexed));
     const bool restored = patched_table && patchSlot(patched_table, kDrawIndexed,
         reinterpret_cast<void*>(&observedDrawIndexed), forward);
     wchar_t message[256];
@@ -11194,17 +11244,23 @@ void endDrawProbe() {
     }
     const bool draw_restored = !draw_hook_active.exchange(false) || patchSlot(
         patched_table, kDraw, reinterpret_cast<void*>(&observedDraw),
-        reinterpret_cast<void*>(original_draw.load(std::memory_order_acquire)));
+        reinterpret_cast<void*>(resolveOriginalForTable(
+            patched_table, kDraw, reinterpret_cast<void*>(&observedDraw),
+            &HookedTableEntry::orig_draw, original_draw)));
     const bool indexed_instanced_restored =
         !draw_indexed_instanced_hook_active.exchange(false) ||
         keepPersistentDrawIndexedInstancedHook() ||
         patchSlot(
             patched_table, kDrawIndexedInstanced,
             reinterpret_cast<void*>(&observedDrawIndexedInstanced),
-            reinterpret_cast<void*>(original_draw_indexed_instanced.load(std::memory_order_acquire)));
+            reinterpret_cast<void*>(resolveOriginalForTable(
+                patched_table, kDrawIndexedInstanced, reinterpret_cast<void*>(&observedDrawIndexedInstanced),
+                &HookedTableEntry::orig_draw_indexed_instanced, original_draw_indexed_instanced)));
     const bool instanced_restored = !draw_instanced_hook_active.exchange(false) || patchSlot(
         patched_table, kDrawInstanced, reinterpret_cast<void*>(&observedDrawInstanced),
-        reinterpret_cast<void*>(original_draw_instanced.load(std::memory_order_acquire)));
+        reinterpret_cast<void*>(resolveOriginalForTable(
+            patched_table, kDrawInstanced, reinterpret_cast<void*>(&observedDrawInstanced),
+            &HookedTableEntry::orig_draw_instanced, original_draw_instanced)));
     swprintf_s(message,
         L"EDPE: scene draws Draw=%u/%u DrawIndexedInstanced=%u/%u DrawInstanced=%u/%u restored=%u%u%u bind=%u",
         draw_calls.load(std::memory_order_relaxed),
@@ -11252,7 +11308,9 @@ void beginDrawProbe() {
     if (!patched_table || !vs_buffer_probe_active.load(std::memory_order_acquire)) return;
     auto forward = reinterpret_cast<DrawIndexedFn>(patched_table[kDrawIndexed]);
     if (!forward || forward == &observedDrawIndexed) return;
-    original_draw_indexed.store(forward, std::memory_order_release);
+    if (!original_draw_indexed.load(std::memory_order_acquire)) {
+        original_draw_indexed.store(forward, std::memory_order_release);
+    }
     draw_indexed_calls.store(0, std::memory_order_relaxed);
     draw_indexed_scene_calls.store(0, std::memory_order_relaxed);
     draw_calls.store(0, std::memory_order_relaxed);
@@ -11290,12 +11348,19 @@ void beginDrawProbe() {
         auto indexed_instanced_forward = reinterpret_cast<DrawIndexedInstancedFn>(
             patched_table[kDrawIndexedInstanced]);
         auto instanced_forward = reinterpret_cast<DrawInstancedFn>(patched_table[kDrawInstanced]);
-        original_draw.store(draw_forward, std::memory_order_release);
-        if (indexed_instanced_forward && indexed_instanced_forward != &observedDrawIndexedInstanced) {
+        if (draw_forward && draw_forward != &observedDraw &&
+            !original_draw.load(std::memory_order_acquire)) {
+            original_draw.store(draw_forward, std::memory_order_release);
+        }
+        if (indexed_instanced_forward && indexed_instanced_forward != &observedDrawIndexedInstanced &&
+            !original_draw_indexed_instanced.load(std::memory_order_acquire)) {
             original_draw_indexed_instanced.store(indexed_instanced_forward,
                 std::memory_order_release);
         }
-        original_draw_instanced.store(instanced_forward, std::memory_order_release);
+        if (instanced_forward && instanced_forward != &observedDrawInstanced &&
+            !original_draw_instanced.load(std::memory_order_acquire)) {
+            original_draw_instanced.store(instanced_forward, std::memory_order_release);
+        }
         if (draw_forward && patchSlot(patched_table, kDraw,
                 reinterpret_cast<void*>(draw_forward), reinterpret_cast<void*>(&observedDraw)))
             draw_hook_active.store(true, std::memory_order_release);
@@ -11310,16 +11375,22 @@ void beginDrawProbe() {
             draw_instanced_hook_active.store(true, std::memory_order_release);
         if (!map_hook_active.load(std::memory_order_acquire)) {
             auto map_forward = reinterpret_cast<MapFn>(patched_table[kMap]);
-            if (map_forward) original_map.store(map_forward, std::memory_order_release);
-            if (map_forward && patchSlot(patched_table, kMap,
-                    reinterpret_cast<void*>(map_forward), reinterpret_cast<void*>(&observedMap)))
+            if (map_forward && map_forward != &observedMap &&
+                !original_map.load(std::memory_order_acquire)) {
+                original_map.store(map_forward, std::memory_order_release);
+            }
+            if (map_forward && (map_forward == &observedMap || patchSlot(patched_table, kMap,
+                    reinterpret_cast<void*>(map_forward), reinterpret_cast<void*>(&observedMap))))
                 map_hook_active.store(true, std::memory_order_release);
         }
         if (!unmap_hook_active.load(std::memory_order_acquire)) {
             auto unmap_forward = reinterpret_cast<UnmapFn>(patched_table[kUnmap]);
-            if (unmap_forward) original_unmap.store(unmap_forward, std::memory_order_release);
-            if (unmap_forward && patchSlot(patched_table, kUnmap,
-                    reinterpret_cast<void*>(unmap_forward), reinterpret_cast<void*>(&observedUnmap)))
+            if (unmap_forward && unmap_forward != &observedUnmap &&
+                !original_unmap.load(std::memory_order_acquire)) {
+                original_unmap.store(unmap_forward, std::memory_order_release);
+            }
+            if (unmap_forward && (unmap_forward == &observedUnmap || patchSlot(patched_table, kUnmap,
+                    reinterpret_cast<void*>(unmap_forward), reinterpret_cast<void*>(&observedUnmap))))
                 unmap_hook_active.store(true, std::memory_order_release);
         }
     } else
@@ -11335,7 +11406,10 @@ void endVSBufferProbe() {
     const bool restored = (liveCopyPrimary || !hud_draw_probe_active.load(std::memory_order_acquire)) &&
         patched_table && patchSlot(patched_table,
         kVSSetConstantBuffers, reinterpret_cast<void*>(&observedVSSetConstantBuffers),
-        reinterpret_cast<void*>(original_vs_set_buffers.load(std::memory_order_acquire)));
+        reinterpret_cast<void*>(resolveOriginalForTable(
+            patched_table, kVSSetConstantBuffers,
+            reinterpret_cast<void*>(&observedVSSetConstantBuffers),
+            &HookedTableEntry::orig_vs_cb, original_vs_set_buffers)));
     wchar_t message[256];
     swprintf_s(message,
         L"EDPE: depth-pass VS bindings calls=%u sceneBufferCalls=%u first=%p last=%p switches=%u slotRestored=%u bind=%u",
@@ -11357,7 +11431,8 @@ void beginVSBufferProbe(ID3D11DeviceContext* context, unsigned bind_ordinal) {
         EdpeLog(L"EDPE: depth-pass VS bindings unavailable (invalid forward)");
         return;
     }
-    if (forward != &observedVSSetConstantBuffers) {
+    if (forward != &observedVSSetConstantBuffers &&
+        !original_vs_set_buffers.load(std::memory_order_acquire)) {
         original_vs_set_buffers.store(forward, std::memory_order_release);
     }
     vs_buffer_calls.store(0, std::memory_order_relaxed);
@@ -16427,8 +16502,11 @@ void STDMETHODCALLTYPE observedPSSetSamplers(
 PSSetSamplersFn resolveOriginalPSSetSamplers(ID3D11DeviceContext* context) {
     if (!context) return original_ps_set_samplers.load(std::memory_order_acquire);
     if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
-        if (const auto fast = original_ps_set_samplers.load(std::memory_order_acquire)) {
-            return fast;
+        const size_t primaryIdx = s_primary_table_index.load(std::memory_order_acquire);
+        if (primaryIdx < kMaxHookedTables &&
+            s_hooked_tables[primaryIdx].orig_ps_samplers &&
+            s_hooked_tables[primaryIdx].orig_ps_samplers != &observedPSSetSamplers) {
+            return s_hooked_tables[primaryIdx].orig_ps_samplers;
         }
     }
     void** table = *reinterpret_cast<void***>(context);
@@ -16447,7 +16525,6 @@ PSSetSamplersFn resolveOriginalPSSetSamplers(ID3D11DeviceContext* context) {
                     return reinterpret_cast<PSSetSamplersFn>(stub);
                 }
             }
-            break;
         }
     }
     const bool is_deferred = (context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED);
@@ -16485,7 +16562,8 @@ static VSSetShaderFn resolveOriginalVSSetShader(ID3D11DeviceContext* context) {
         }
     }
     return resolveContextOriginalSlot(context, kVSSetShader,
-        reinterpret_cast<void*>(&observedVSSetShader), original_vs_set_shader);
+        reinterpret_cast<void*>(&observedVSSetShader),
+        &HookedTableEntry::orig_vs_set_shader, original_vs_set_shader);
 }
 
 static OMSetDepthStencilStateFn resolveOriginalOMSetDepthStencilState(ID3D11DeviceContext* context) {
@@ -16496,7 +16574,8 @@ static OMSetDepthStencilStateFn resolveOriginalOMSetDepthStencilState(ID3D11Devi
         }
     }
     return resolveContextOriginalSlot(context, kOMSetDepthStencilState,
-        reinterpret_cast<void*>(&observedOMSetDepthStencilState), original_om_set_ds);
+        reinterpret_cast<void*>(&observedOMSetDepthStencilState),
+        &HookedTableEntry::orig_om_set_ds, original_om_set_ds);
 }
 
 static ClearDepthStencilViewFn resolveOriginalClearDepthStencilView(ID3D11DeviceContext* context) {
@@ -16507,7 +16586,8 @@ static ClearDepthStencilViewFn resolveOriginalClearDepthStencilView(ID3D11Device
         }
     }
     return resolveContextOriginalSlot(context, kClearDepthStencilView,
-        reinterpret_cast<void*>(&observedClearDepthStencilView), original_clear_dsv);
+        reinterpret_cast<void*>(&observedClearDepthStencilView),
+        &HookedTableEntry::orig_clear_dsv, original_clear_dsv);
 }
 
 static ClearStateFn resolveOriginalClearState(ID3D11DeviceContext* context) {
@@ -16518,7 +16598,8 @@ static ClearStateFn resolveOriginalClearState(ID3D11DeviceContext* context) {
         }
     }
     return resolveContextOriginalSlot(context, kClearState,
-        reinterpret_cast<void*>(&observedClearState), original_clear_state);
+        reinterpret_cast<void*>(&observedClearState),
+        &HookedTableEntry::orig_clear_state, original_clear_state);
 }
 
 static SwapDeviceContextStateFn resolveOriginalSwapDeviceContextState(ID3D11DeviceContext* context) {
@@ -16529,7 +16610,8 @@ static SwapDeviceContextStateFn resolveOriginalSwapDeviceContextState(ID3D11Devi
         }
     }
     return resolveContextOriginalSlot(context, kSwapDeviceContextState,
-        reinterpret_cast<void*>(&observedSwapDeviceContextState), original_swap_ctx_state);
+        reinterpret_cast<void*>(&observedSwapDeviceContextState),
+        &HookedTableEntry::orig_swap_ctx_state, original_swap_ctx_state);
 }
 
 void STDMETHODCALLTYPE observedVSSetShader(
@@ -16635,7 +16717,11 @@ void STDMETHODCALLTYPE observedExecuteCommandList(
     ExecuteCommandListFn forward = nullptr;
     const size_t tblCount = loadHookedTableCountSafe();
     for (size_t i = 0; i < tblCount; ++i) {
-        if (s_hooked_tables[i].table == table) {
+        if ((s_hooked_tables[i].context == context ||
+             s_hooked_tables[i].table == table ||
+             s_hooked_tables[i].original_table == table) &&
+            s_hooked_tables[i].orig_exec &&
+            s_hooked_tables[i].orig_exec != &observedExecuteCommandList) {
             forward = s_hooked_tables[i].orig_exec;
             break;
         }
@@ -16663,7 +16749,11 @@ HRESULT STDMETHODCALLTYPE observedFinishCommandList(
     FinishCommandListFn forward = nullptr;
     const size_t tblCount = loadHookedTableCountSafe();
     for (size_t i = 0; i < tblCount; ++i) {
-        if (s_hooked_tables[i].table == table) {
+        if ((s_hooked_tables[i].context == context ||
+             s_hooked_tables[i].table == table ||
+             s_hooked_tables[i].original_table == table) &&
+            s_hooked_tables[i].orig_finish &&
+            s_hooked_tables[i].orig_finish != &observedFinishCommandList) {
             forward = s_hooked_tables[i].orig_finish;
             break;
         }
@@ -16868,20 +16958,29 @@ void rearmContextHooks() {
             entry.context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
             s_primary_shadow_state.invalidate();
         }
-        if (map_active && entry.orig_map &&
-            entry.table[kMap] != reinterpret_cast<void*>(&observedMap)) {
-            patchSlot(entry.table, kMap, entry.table[kMap],
-                reinterpret_cast<void*>(&observedMap));
+        auto rearmSlotWithHook = [&]<typename Fn>(size_t slot, void* observer, Fn& entryField) {
+            if (!entryField || entry.table[slot] == observer) return;
+            if (s_context_vtable_hooks[i] && s_context_vtable_hooks[i]->isInitialized()) {
+                void* fwd = nullptr;
+                if (s_context_vtable_hooks[i]->hook(entry.context, slot, observer, &fwd,
+                        s_context_vtable_hooks[i]->mode())) {
+                    if (fwd && fwd != observer) {
+                        entryField = reinterpret_cast<Fn>(fwd);
+                    }
+                    return;
+                }
+            }
+            patchSlot(entry.table, slot, entry.table[slot], observer);
+        };
+        if (map_active) {
+            rearmSlotWithHook(kMap, reinterpret_cast<void*>(&observedMap), entry.orig_map);
         }
-        if (unmap_active && entry.orig_unmap &&
-            entry.table[kUnmap] != reinterpret_cast<void*>(&observedUnmap)) {
-            patchSlot(entry.table, kUnmap, entry.table[kUnmap],
-                reinterpret_cast<void*>(&observedUnmap));
+        if (unmap_active) {
+            rearmSlotWithHook(kUnmap, reinterpret_cast<void*>(&observedUnmap), entry.orig_unmap);
         }
-        if (update_sub_active && entry.orig_update_subresource &&
-            entry.table[kUpdateSubresource] != reinterpret_cast<void*>(&observedUpdateSubresource)) {
-            patchSlot(entry.table, kUpdateSubresource, entry.table[kUpdateSubresource],
-                reinterpret_cast<void*>(&observedUpdateSubresource));
+        if (update_sub_active) {
+            rearmSlotWithHook(kUpdateSubresource, reinterpret_cast<void*>(&observedUpdateSubresource),
+                entry.orig_update_subresource);
         }
     }
 }
@@ -17192,23 +17291,69 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         }
         EdpeLog(L"EDPE: OMSetRenderTargets DSV census armed");
 
-        auto map_forward = reinterpret_cast<MapFn>(table[kMap]);
-        auto unmap_forward = reinterpret_cast<UnmapFn>(table[kUnmap]);
-        auto update_sub_forward = reinterpret_cast<UpdateSubresourceFn>(table[kUpdateSubresource]);
-        if (map_forward && map_forward != &observedMap) original_map.store(map_forward, std::memory_order_release);
-        if (unmap_forward && unmap_forward != &observedUnmap) original_unmap.store(unmap_forward, std::memory_order_release);
-        if (update_sub_forward && update_sub_forward != &observedUpdateSubresource) {
-            original_update_subresource.store(update_sub_forward, std::memory_order_release);
-        }
+        auto armSlotOnAllImmediate = [&]<typename Fn>(size_t slot, void* observer,
+                                                      Fn HookedTableEntry::* entryMember,
+                                                      std::atomic<Fn>& globalOriginal) -> bool {
+            bool anyOk = false;
+            bool currentTableArmed = false;
+            const size_t tblCount = loadHookedTableCountSafe();
+            for (size_t i = 0; i < tblCount; ++i) {
+                auto& entry = s_hooked_tables[i];
+                if (!entry.is_immediate || !entry.table) continue;
+                bool ok = false;
+                if (s_context_vtable_hooks[i] && s_context_vtable_hooks[i]->isInitialized()) {
+                    void* fwd = nullptr;
+                    if (s_context_vtable_hooks[i]->hook(entry.context, slot, observer, &fwd,
+                            s_context_vtable_hooks[i]->mode())) {
+                        if (fwd && fwd != observer) {
+                            entry.*entryMember = reinterpret_cast<Fn>(fwd);
+                            if (!globalOriginal.load(std::memory_order_acquire)) {
+                                globalOriginal.store(reinterpret_cast<Fn>(fwd), std::memory_order_release);
+                            }
+                        }
+                        ok = true;
+                    }
+                }
+                if (!ok) {
+                    void* cur = entry.table[slot];
+                    if (cur == observer) {
+                        ok = true;
+                    } else if (cur && patchSlot(entry.table, slot, cur, observer)) {
+                        entry.*entryMember = reinterpret_cast<Fn>(cur);
+                        if (!globalOriginal.load(std::memory_order_acquire)) {
+                            globalOriginal.store(reinterpret_cast<Fn>(cur), std::memory_order_release);
+                        }
+                        ok = true;
+                    }
+                }
+                if (ok) {
+                    anyOk = true;
+                    if (entry.table == table || entry.original_table == table) {
+                        currentTableArmed = true;
+                    }
+                }
+            }
+            if (!currentTableArmed && table) {
+                void* cur = table[slot];
+                if (cur == observer) {
+                    anyOk = true;
+                } else if (cur && patchSlot(table, slot, cur, observer)) {
+                    if (!globalOriginal.load(std::memory_order_acquire)) {
+                        globalOriginal.store(reinterpret_cast<Fn>(cur), std::memory_order_release);
+                    }
+                    anyOk = true;
+                }
+            }
+            return anyOk;
+        };
 
-        bool map_ok = map_forward && (map_forward == &observedMap || patchSlot(table, kMap,
-            reinterpret_cast<void*>(map_forward), reinterpret_cast<void*>(&observedMap)));
-        bool unmap_ok = unmap_forward && (unmap_forward == &observedUnmap || patchSlot(table, kUnmap,
-            reinterpret_cast<void*>(unmap_forward), reinterpret_cast<void*>(&observedUnmap)));
-        bool update_sub_ok = update_sub_forward && (update_sub_forward == &observedUpdateSubresource ||
-            patchSlot(table, kUpdateSubresource,
-                reinterpret_cast<void*>(update_sub_forward),
-                reinterpret_cast<void*>(&observedUpdateSubresource)));
+        const bool map_ok = armSlotOnAllImmediate(kMap, reinterpret_cast<void*>(&observedMap),
+            &HookedTableEntry::orig_map, original_map);
+        const bool unmap_ok = armSlotOnAllImmediate(kUnmap, reinterpret_cast<void*>(&observedUnmap),
+            &HookedTableEntry::orig_unmap, original_unmap);
+        const bool update_sub_ok = armSlotOnAllImmediate(kUpdateSubresource,
+            reinterpret_cast<void*>(&observedUpdateSubresource),
+            &HookedTableEntry::orig_update_subresource, original_update_subresource);
         map_hook_active.store(map_ok, std::memory_order_release);
         unmap_hook_active.store(unmap_ok, std::memory_order_release);
         update_subresource_hook_active.store(update_sub_ok, std::memory_order_release);
@@ -18459,17 +18604,23 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         if (map_hook_active.exchange(false, std::memory_order_acq_rel)) {
             patchSlot(patched_table, kMap,
                 reinterpret_cast<void*>(&observedMap),
-                reinterpret_cast<void*>(original_map.load(std::memory_order_acquire)));
+                reinterpret_cast<void*>(resolveOriginalForTable(
+                    patched_table, kMap, reinterpret_cast<void*>(&observedMap),
+                    &HookedTableEntry::orig_map, original_map)));
         }
         if (unmap_hook_active.exchange(false, std::memory_order_acq_rel)) {
             patchSlot(patched_table, kUnmap,
                 reinterpret_cast<void*>(&observedUnmap),
-                reinterpret_cast<void*>(original_unmap.load(std::memory_order_acquire)));
+                reinterpret_cast<void*>(resolveOriginalForTable(
+                    patched_table, kUnmap, reinterpret_cast<void*>(&observedUnmap),
+                    &HookedTableEntry::orig_unmap, original_unmap)));
         }
         if (update_subresource_hook_active.exchange(false, std::memory_order_acq_rel)) {
             patchSlot(patched_table, kUpdateSubresource,
                 reinterpret_cast<void*>(&observedUpdateSubresource),
-                reinterpret_cast<void*>(original_update_subresource.load(std::memory_order_acquire)));
+                reinterpret_cast<void*>(resolveOriginalForTable(
+                    patched_table, kUpdateSubresource, reinterpret_cast<void*>(&observedUpdateSubresource),
+                    &HookedTableEntry::orig_update_subresource, original_update_subresource)));
         }
     }
     {
@@ -18484,6 +18635,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         }
     }
     s_primary_hook_ctx.store(nullptr, std::memory_order_release);
+    s_primary_table_index.store(kMaxHookedTables, std::memory_order_release);
     s_primary_live_table.store(nullptr, std::memory_order_release);
     s_primary_vtable_hook.store(nullptr, std::memory_order_release);
     s_primary_live_mode.store(false, std::memory_order_release);
@@ -19035,13 +19187,16 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
     entry.table = vtHook->activeTable();
     entry.is_immediate = is_immediate;
 
+    const bool is_primary_candidate = is_immediate &&
+        (s_primary_hook_ctx.load(std::memory_order_acquire) == nullptr);
+
     void* fwdOm = nullptr;
     vtHook->hook(context, kOMSetRenderTargets,
         reinterpret_cast<void*>(&observedOMSetRenderTargets), &fwdOm, mode);
     entry.orig_om = reinterpret_cast<OMSetRenderTargetsFn>(fwdOm);
-    if (is_immediate || !original.load(std::memory_order_relaxed)) {
+    if (is_primary_candidate || !original.load(std::memory_order_relaxed)) {
         original.store(entry.orig_om, std::memory_order_release);
-    } else {
+    } else if (!is_immediate && !original_deferred_om.load(std::memory_order_relaxed)) {
         original_deferred_om.store(entry.orig_om, std::memory_order_release);
     }
 
@@ -19049,9 +19204,9 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
     vtHook->hook(context, kOMSetRenderTargetsAndUnorderedAccessViews,
         reinterpret_cast<void*>(&observedOMSetRenderTargetsAndUnorderedAccessViews), &fwdOmUav, mode);
     entry.orig_om_uav = reinterpret_cast<OMSetRenderTargetsAndUnorderedAccessViewsFn>(fwdOmUav);
-    if (is_immediate || !original_om_uav.load(std::memory_order_relaxed)) {
+    if (is_primary_candidate || !original_om_uav.load(std::memory_order_relaxed)) {
         original_om_uav.store(entry.orig_om_uav, std::memory_order_release);
-    } else {
+    } else if (!is_immediate && !original_deferred_om_uav.load(std::memory_order_relaxed)) {
         original_deferred_om_uav.store(entry.orig_om_uav, std::memory_order_release);
     }
 
@@ -19059,9 +19214,9 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
     vtHook->hook(context, kExecuteCommandList,
         reinterpret_cast<void*>(&observedExecuteCommandList), &fwdExec, mode);
     entry.orig_exec = reinterpret_cast<ExecuteCommandListFn>(fwdExec);
-    if (is_immediate || !original_execute_command_list.load(std::memory_order_relaxed)) {
+    if (is_primary_candidate || !original_execute_command_list.load(std::memory_order_relaxed)) {
         original_execute_command_list.store(entry.orig_exec, std::memory_order_release);
-    } else {
+    } else if (!is_immediate && !original_deferred_execute_command_list.load(std::memory_order_relaxed)) {
         original_deferred_execute_command_list.store(entry.orig_exec, std::memory_order_release);
     }
 
@@ -19069,9 +19224,9 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
     vtHook->hook(context, kFinishCommandList,
         reinterpret_cast<void*>(&observedFinishCommandList), &fwdFinish, mode);
     entry.orig_finish = reinterpret_cast<FinishCommandListFn>(fwdFinish);
-    if (is_immediate || !original_finish_command_list.load(std::memory_order_relaxed)) {
+    if (is_primary_candidate || !original_finish_command_list.load(std::memory_order_relaxed)) {
         original_finish_command_list.store(entry.orig_finish, std::memory_order_release);
-    } else {
+    } else if (!is_immediate && !original_deferred_finish_command_list.load(std::memory_order_relaxed)) {
         original_deferred_finish_command_list.store(entry.orig_finish, std::memory_order_release);
     }
 
@@ -19079,9 +19234,9 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
     vtHook->hook(context, kPSSetSamplers,
         reinterpret_cast<void*>(&observedPSSetSamplers), &fwdPsSamplers, mode);
     entry.orig_ps_samplers = reinterpret_cast<PSSetSamplersFn>(fwdPsSamplers);
-    if (is_immediate || !original_ps_set_samplers.load(std::memory_order_relaxed)) {
+    if (is_primary_candidate || !original_ps_set_samplers.load(std::memory_order_relaxed)) {
         original_ps_set_samplers.store(entry.orig_ps_samplers, std::memory_order_release);
-    } else {
+    } else if (!is_immediate && !original_deferred_ps_set_samplers.load(std::memory_order_relaxed)) {
         original_deferred_ps_set_samplers.store(entry.orig_ps_samplers, std::memory_order_release);
     }
 
@@ -19214,6 +19369,7 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
         s_primary_orig_swap_ctx_state.store(entry.orig_swap_ctx_state, std::memory_order_release);
         s_primary_shadow_state.invalidate();
         s_primary_ctx_data.store(getOrCreateContextData(context), std::memory_order_release);
+        s_primary_table_index.store(count, std::memory_order_release);
         s_primary_hook_ctx.store(context, std::memory_order_release);
     }
     s_hooked_table_count_guard.count.store(count + 1, std::memory_order_release);
