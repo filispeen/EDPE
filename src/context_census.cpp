@@ -36,6 +36,7 @@
 #include "gbuffer_tracker.h"
 #include "gbuffer_debug_pass.h"
 #include "gbuffer_reactive_pass.h"
+#include "specular_aa_pass.h"
 #include "linear_blit_pass.h"
 #include "jitter_view_recorder.h"
 #include "profiler.h"
@@ -2262,6 +2263,10 @@ static edpe::GBufferTracker s_gbuffer_tracker;
 static std::unique_ptr<edpe::GBufferReactivePass> s_gbuffer_reactive_pass;
 static ID3D11Device* s_gbuffer_reactive_device = nullptr;
 static bool s_gbuffer_reactive_init_failed = false;
+static std::unique_ptr<edpe::SpecularAaPass> s_specular_aa_pass;
+static ID3D11Device* s_specular_aa_device = nullptr;
+static bool s_specular_aa_init_failed = false;
+static unsigned long long s_specular_aa_last_frame = ~0ull;
 static Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_gbuffer_debug_backbuffer_rtv;
 static ID3D11Texture2D* s_gbuffer_debug_cached_backbuffer = nullptr;
 edpe::MotionClassStats s_motion_class_stats{};
@@ -11887,17 +11892,51 @@ static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context, unsigned long
     const bool wantDebugView = cfg.devMode && s_gbuffer_debug_view.load(std::memory_order_relaxed);
     const bool wantReactive = cfg.gbufferReactiveMaskEnabled &&
                               edpe::UpscalerManager::instance().isReconstructionActive();
-    if (!wantDebugView && !wantReactive) return;
+    const bool wantSpecularAa = cfg.gbufferSpecularAaEnabled;
+    if (!wantDebugView && !wantReactive && !wantSpecularAa) return;
     edpe::GBufferEncodingProfile prof{};
     prof.normalEncoding = static_cast<edpe::GBufferNormalEncoding>(
         std::clamp(s_gbuffer_normal_encoding.load(std::memory_order_relaxed), 0, 2));
     s_gbuffer_tracker.setEncodingProfile(prof);
-    s_gbuffer_tracker.latchAtPass10Exit(
+    const bool latched = s_gbuffer_tracker.latchAtPass10Exit(
         context, current_frame,
         /*captureAlbedo=*/wantDebugView,
-        /*captureNormalsMaterial=*/wantDebugView || wantReactive,
+        /*captureNormalsMaterial=*/wantDebugView || wantReactive || wantSpecularAa,
         s_emissive_rtv3_tex.Get(), s_emissive_rtv3_srv.Get(),
         motion_pass ? motion_pass->canonicalDepth() : nullptr);
+    if (latched && wantSpecularAa && s_specular_aa_last_frame != current_frame && context) {
+        s_specular_aa_last_frame = current_frame;
+        ID3D11Texture2D* liveRtv2 = s_gbuffer_tracker.liveRtv2Texture(current_frame);
+        if (liveRtv2) {
+            Microsoft::WRL::ComPtr<ID3D11Device> dev;
+            context->GetDevice(&dev);
+            if (dev) {
+                if (s_specular_aa_device != dev.Get()) {
+                    s_specular_aa_pass.reset();
+                    s_specular_aa_device = dev.Get();
+                    s_specular_aa_init_failed = false;
+                }
+                if (!s_specular_aa_pass && !s_specular_aa_init_failed) {
+                    auto pass = std::make_unique<edpe::SpecularAaPass>();
+                    if (pass->initialize(dev.Get(), context)) {
+                        s_specular_aa_pass = std::move(pass);
+                    } else {
+                        s_specular_aa_init_failed = true;
+                    }
+                }
+                if (s_specular_aa_pass) {
+                    const auto gb = s_gbuffer_tracker.currentInputs(current_frame);
+                    edpe::SpecularAaParams saaParams{};
+                    saaParams.enabled = cfg.gbufferSpecularAaEnabled;
+                    saaParams.varianceScale = cfg.gbufferSpecularAaStrength;
+                    const bool isLoadingOrMenu = isPauseOrModalMenuActive(current_frame);
+                    edpe::ScopedRenderDocEvent rdocSaa(context, L"EDPE: GeometricSpecularAA");
+                    s_specular_aa_pass->dispatch(
+                        context, gb, current_frame, liveRtv2, isLoadingOrMenu, saaParams);
+                }
+            }
+        }
+    }
 }
 
 static void captureEmissiveRtv3ForReactive(ID3D11DeviceContext* context, unsigned long long current_frame) {
@@ -18243,6 +18282,8 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     s_gbuffer_debug_cached_backbuffer = nullptr;
     s_gbuffer_tracker.onResize();
     if (s_gbuffer_reactive_pass) s_gbuffer_reactive_pass->onResize();
+    if (s_specular_aa_pass) s_specular_aa_pass->onResize();
+    s_specular_aa_last_frame = ~0ull;
     s_swapchain_backbuffer.store(nullptr, std::memory_order_relaxed);
     resetTemporalPathDebounce();
     resetSharedBackbufferBridge();
@@ -18396,6 +18437,13 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         }
         s_gbuffer_reactive_device = nullptr;
         s_gbuffer_reactive_init_failed = false;
+        if (s_specular_aa_pass) {
+            s_specular_aa_pass->shutdown();
+            s_specular_aa_pass.reset();
+        }
+        s_specular_aa_device = nullptr;
+        s_specular_aa_init_failed = false;
+        s_specular_aa_last_frame = ~0ull;
         s_gbuffer_debug_backbuffer_rtv.Reset();
         s_gbuffer_debug_cached_backbuffer = nullptr;
         s_observed_scene_width.store(0, std::memory_order_relaxed);

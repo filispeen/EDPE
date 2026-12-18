@@ -3985,6 +3985,16 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
                         if (!cfg.gbufferReactiveMaskEnabled) ImGui::EndDisabled();
 
+                        if (toggleSwitch("Geometric Specular AA (Pre-Lighting, Opt-In)", &cfg.gbufferSpecularAaEnabled, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                        }
+                        if (!cfg.gbufferSpecularAaEnabled) ImGui::BeginDisabled();
+                        if (sliderFloat("Specular AA Strength (sigma^2)", &cfg.gbufferSpecularAaStrength, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
+                            cfg.gbufferSpecularAaStrength = std::clamp(cfg.gbufferSpecularAaStrength, 0.0f, 1.0f);
+                        }
+                        if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                        if (!cfg.gbufferSpecularAaEnabled) ImGui::EndDisabled();
+
                         bool flowRan = false, rtv3Active = false;
                         uint32_t celCount = 0;
                         ContextCensusGetMotionEnhancementStatus(&flowRan, &rtv3Active, &celCount);

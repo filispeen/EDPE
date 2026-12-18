@@ -211,6 +211,7 @@ add_library(EDPE_CORE STATIC
     src/sampler_bias_manager.cpp
     src/shader_cache.cpp
     src/sharpen_pass.cpp
+    src/specular_aa_pass.cpp
     src/station_opt.cpp
     src/station_opt_hooks.cpp
     src/system_info.cpp
@@ -681,6 +682,11 @@ add_executable(gbuffer_reactive_pass_test tests/gbuffer_reactive_pass_test.cpp)
 target_compile_features(gbuffer_reactive_pass_test PRIVATE cxx_std_20)
 target_include_directories(gbuffer_reactive_pass_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_test(NAME gbuffer_reactive_pass COMMAND gbuffer_reactive_pass_test)
+
+add_executable(specular_aa_pass_test tests/specular_aa_pass_test.cpp)
+target_compile_features(specular_aa_pass_test PRIVATE cxx_std_20)
+target_include_directories(specular_aa_pass_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+add_test(NAME specular_aa_pass COMMAND specular_aa_pass_test)
 
 add_executable(xess_logic_test tests/xess_logic_test.cpp)
 target_link_libraries(xess_logic_test PRIVATE EDPE_CORE d3d11 dxgi)

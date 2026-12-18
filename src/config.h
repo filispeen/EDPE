@@ -248,6 +248,12 @@ public:
         if (!std::isfinite(gbufferReactiveMaskStrength) || gbufferReactiveMaskStrength < 0.0f || gbufferReactiveMaskStrength > 1.0f) {
             gbufferReactiveMaskStrength = 0.65f;
         }
+        gbufferSpecularAaEnabled = GetPrivateProfileIntW(L"GBuffer", L"GeometricSpecularAA", 0, path.c_str()) != 0;
+        GetPrivateProfileStringW(L"GBuffer", L"SpecularAaStrength", L"0.25", buf, 64, path.c_str());
+        gbufferSpecularAaStrength = static_cast<float>(_wtof(buf));
+        if (!std::isfinite(gbufferSpecularAaStrength) || gbufferSpecularAaStrength < 0.0f || gbufferSpecularAaStrength > 1.0f) {
+            gbufferSpecularAaStrength = 0.25f;
+        }
 
         showPerfOverlay = GetPrivateProfileIntW(L"Overlay", L"ShowPerfOverlay", 0, path.c_str()) != 0;
         captureOverlayInComparison = GetPrivateProfileIntW(L"Overlay", L"CaptureOverlayInComparison", 0, path.c_str()) != 0;
@@ -543,6 +549,8 @@ public:
         appendSection("GBuffer");
         appendBool("ReactiveMask", gbufferReactiveMaskEnabled);
         appendFloat("ReactiveStrength", "%.2f", gbufferReactiveMaskStrength);
+        appendBool("GeometricSpecularAA", gbufferSpecularAaEnabled);
+        appendFloat("SpecularAaStrength", "%.2f", gbufferSpecularAaStrength);
 
         appendSection("Optimizations");
         appendBool("OptimizedStations", optimizedStationsEnabled);
@@ -1186,6 +1194,8 @@ public:
     float emissiveReactiveScale = 0.85f;
     bool gbufferReactiveMaskEnabled = true;
     float gbufferReactiveMaskStrength = 0.65f;
+    bool gbufferSpecularAaEnabled = false;
+    float gbufferSpecularAaStrength = 0.25f;
 
     bool showPerfOverlay = false;
     bool captureOverlayInComparison = false;
