@@ -35,6 +35,7 @@
 #include "hud_debug_pass.h"
 #include "gbuffer_tracker.h"
 #include "gbuffer_debug_pass.h"
+#include "gbuffer_reactive_pass.h"
 #include "linear_blit_pass.h"
 #include "jitter_view_recorder.h"
 #include "profiler.h"
@@ -2258,6 +2259,9 @@ std::atomic<bool> s_gbuffer_debug_view{false};
 std::atomic<int> s_gbuffer_debug_mode{1};
 std::atomic<int> s_gbuffer_normal_encoding{0};
 static edpe::GBufferTracker s_gbuffer_tracker;
+static std::unique_ptr<edpe::GBufferReactivePass> s_gbuffer_reactive_pass;
+static ID3D11Device* s_gbuffer_reactive_device = nullptr;
+static bool s_gbuffer_reactive_init_failed = false;
 static Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_gbuffer_debug_backbuffer_rtv;
 static ID3D11Texture2D* s_gbuffer_debug_cached_backbuffer = nullptr;
 edpe::MotionClassStats s_motion_class_stats{};
@@ -11879,8 +11883,11 @@ void queueMotionColor(ID3D11DeviceContext* context, unsigned long long frame) {
 }
 
 static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context, unsigned long long current_frame) {
-    const bool wantDebugView = edpe::Config::instance().devMode && s_gbuffer_debug_view.load(std::memory_order_relaxed);
-    if (!wantDebugView) return;
+    const auto& cfg = edpe::Config::instance();
+    const bool wantDebugView = cfg.devMode && s_gbuffer_debug_view.load(std::memory_order_relaxed);
+    const bool wantReactive = cfg.gbufferReactiveMaskEnabled &&
+                              edpe::UpscalerManager::instance().isReconstructionActive();
+    if (!wantDebugView && !wantReactive) return;
     edpe::GBufferEncodingProfile prof{};
     prof.normalEncoding = static_cast<edpe::GBufferNormalEncoding>(
         std::clamp(s_gbuffer_normal_encoding.load(std::memory_order_relaxed), 0, 2));
@@ -11888,7 +11895,7 @@ static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context, unsigned long
     s_gbuffer_tracker.latchAtPass10Exit(
         context, current_frame,
         /*captureAlbedo=*/wantDebugView,
-        /*captureNormalsMaterial=*/wantDebugView,
+        /*captureNormalsMaterial=*/wantDebugView || wantReactive,
         s_emissive_rtv3_tex.Get(), s_emissive_rtv3_srv.Get(),
         motion_pass ? motion_pass->canonicalDepth() : nullptr);
 }
@@ -14150,6 +14157,40 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         motion_pass && need_motion) {
         inputs.reactiveMask = motion_pass->reactiveMaskTexture();
         inputs.reactiveMaskSrv = motion_pass->reactiveMask();
+    }
+    {
+        auto gb = s_gbuffer_tracker.currentInputs(rendered, depthDesc.Width, depthDesc.Height);
+        if (!gb.depthSrv && activeDepthSrv) {
+            gb.depthSrv = activeDepthSrv.Get();
+        }
+        inputs.gbuffer = gb;
+        const auto& cfg = edpe::Config::instance();
+        if (cfg.gbufferReactiveMaskEnabled && gb.isValidForFrame(rendered, depthDesc.Width, depthDesc.Height)) {
+            if (s_gbuffer_reactive_device != device.Get()) {
+                s_gbuffer_reactive_pass.reset();
+                s_gbuffer_reactive_device = device.Get();
+                s_gbuffer_reactive_init_failed = false;
+            }
+            if (!s_gbuffer_reactive_pass && !s_gbuffer_reactive_init_failed) {
+                auto pass = std::make_unique<edpe::GBufferReactivePass>();
+                if (pass->initialize(device.Get(), context)) {
+                    s_gbuffer_reactive_pass = std::move(pass);
+                } else {
+                    s_gbuffer_reactive_init_failed = true;
+                }
+            }
+            if (s_gbuffer_reactive_pass) {
+                edpe::GBufferReactiveParams rParams{};
+                rParams.enabled = cfg.gbufferReactiveMaskEnabled;
+                rParams.strength = cfg.gbufferReactiveMaskStrength;
+                edpe::ScopedRenderDocEvent rdocReactive(context, L"EDPE: GBufferReactiveMask");
+                if (s_gbuffer_reactive_pass->dispatch(
+                        context, gb, rendered, inputs.reactiveMaskSrv, rParams)) {
+                    inputs.reactiveMask = s_gbuffer_reactive_pass->outputTexture();
+                    inputs.reactiveMaskSrv = s_gbuffer_reactive_pass->outputSrv();
+                }
+            }
+        }
     }
     if (activeBackend == edpe::UpscalerBackend::Taa && motion_pass && need_motion) {
         inputs.motionClass = motion_pass->pixelClassTexture();
@@ -18201,6 +18242,7 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     s_gbuffer_debug_backbuffer_rtv.Reset();
     s_gbuffer_debug_cached_backbuffer = nullptr;
     s_gbuffer_tracker.onResize();
+    if (s_gbuffer_reactive_pass) s_gbuffer_reactive_pass->onResize();
     s_swapchain_backbuffer.store(nullptr, std::memory_order_relaxed);
     resetTemporalPathDebounce();
     resetSharedBackbufferBridge();
@@ -18348,6 +18390,12 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_cut_rejection_streak = 0;
         s_gbuffer_resources = {};
         s_gbuffer_tracker.shutdown();
+        if (s_gbuffer_reactive_pass) {
+            s_gbuffer_reactive_pass->shutdown();
+            s_gbuffer_reactive_pass.reset();
+        }
+        s_gbuffer_reactive_device = nullptr;
+        s_gbuffer_reactive_init_failed = false;
         s_gbuffer_debug_backbuffer_rtv.Reset();
         s_gbuffer_debug_cached_backbuffer = nullptr;
         s_observed_scene_width.store(0, std::memory_order_relaxed);

@@ -242,6 +242,13 @@ public:
             emissiveReactiveScale = 0.85f;
         }
 
+        gbufferReactiveMaskEnabled = GetPrivateProfileIntW(L"GBuffer", L"ReactiveMask", 1, path.c_str()) != 0;
+        GetPrivateProfileStringW(L"GBuffer", L"ReactiveStrength", L"0.65", buf, 64, path.c_str());
+        gbufferReactiveMaskStrength = static_cast<float>(_wtof(buf));
+        if (!std::isfinite(gbufferReactiveMaskStrength) || gbufferReactiveMaskStrength < 0.0f || gbufferReactiveMaskStrength > 1.0f) {
+            gbufferReactiveMaskStrength = 0.65f;
+        }
+
         showPerfOverlay = GetPrivateProfileIntW(L"Overlay", L"ShowPerfOverlay", 0, path.c_str()) != 0;
         captureOverlayInComparison = GetPrivateProfileIntW(L"Overlay", L"CaptureOverlayInComparison", 0, path.c_str()) != 0;
         enableProfiler = GetPrivateProfileIntW(L"Overlay", L"EnableProfiler", 0, path.c_str()) != 0;
@@ -532,6 +539,10 @@ public:
         appendBool("StationMotion", stationMotionEnabled);
         appendBool("EmissiveReactive", emissiveReactiveEnabled);
         appendFloat("EmissiveReactiveScale", "%.2f", emissiveReactiveScale);
+
+        appendSection("GBuffer");
+        appendBool("ReactiveMask", gbufferReactiveMaskEnabled);
+        appendFloat("ReactiveStrength", "%.2f", gbufferReactiveMaskStrength);
 
         appendSection("Optimizations");
         appendBool("OptimizedStations", optimizedStationsEnabled);
@@ -1173,6 +1184,8 @@ public:
     bool optimizedStationSunShadowsEnabled = true;
     bool emissiveReactiveEnabled = true;
     float emissiveReactiveScale = 0.85f;
+    bool gbufferReactiveMaskEnabled = true;
+    float gbufferReactiveMaskStrength = 0.65f;
 
     bool showPerfOverlay = false;
     bool captureOverlayInComparison = false;

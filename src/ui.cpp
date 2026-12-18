@@ -3975,6 +3975,16 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
                         if (!rtv3_en) ImGui::EndDisabled();
 
+                        if (toggleSwitch("G-Buffer Specular Reactive Mask (All Upscalers)", &cfg.gbufferReactiveMaskEnabled, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                        }
+                        if (!cfg.gbufferReactiveMaskEnabled) ImGui::BeginDisabled();
+                        if (sliderFloat("G-Buffer Reactive Strength", &cfg.gbufferReactiveMaskStrength, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
+                            cfg.gbufferReactiveMaskStrength = std::clamp(cfg.gbufferReactiveMaskStrength, 0.0f, 1.0f);
+                        }
+                        if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                        if (!cfg.gbufferReactiveMaskEnabled) ImGui::EndDisabled();
+
                         bool flowRan = false, rtv3Active = false;
                         uint32_t celCount = 0;
                         ContextCensusGetMotionEnhancementStatus(&flowRan, &rtv3Active, &celCount);

@@ -78,6 +78,7 @@ VKD3D_TARGETS: list[tuple[str, str, str, str, list[str]]] = [
     ("src/linear_blit_pass.cpp", "kLinearBlitShader", "ps_main", "ps_5_0", []),
     ("src/gbuffer_debug_shader.h", "kGBufferDebugShader", "vs_main", "vs_5_0", []),
     ("src/gbuffer_debug_shader.h", "kGBufferDebugShader", "ps_main", "ps_5_0", []),
+    ("src/gbuffer_reactive_shader.h", "kGBufferReactiveMaskShader", "cs_main", "cs_5_0", []),
 ]
 
 
