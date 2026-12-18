@@ -31,6 +31,12 @@ struct MockState {
     int unloadCalls = 0;
     bool lastManualHooking = false;
     uint64_t lastFrameIndex = 0;
+    bool lastReset = false;
+    DlssNrHookPoint lastHookPoint = DlssNrHookPoint::Render;
+    uint32_t lastWidth = 0;
+    uint32_t lastHeight = 0;
+    uint32_t lastGuideWidth = 0;
+    uint32_t lastGuideHeight = 0;
 };
 
 MockState g_mock{};
@@ -60,8 +66,10 @@ int32_t mockInitFeature(ID3D12Device*, ID3D12CommandQueue*, bool manualHooking, 
     return 0;
 }
 
-int32_t mockAllocResources(void* ctx, uint32_t, uint32_t) {
+int32_t mockAllocResources(void* ctx, uint32_t w, uint32_t h) {
     ++g_mock.allocCalls;
+    g_mock.lastWidth = w;
+    g_mock.lastHeight = h;
     if (!ctx) return -1;
     return g_mock.allocRc;
 }
@@ -70,6 +78,10 @@ int32_t mockEvaluate(void* ctx, const DlssNrEvalDesc* desc) {
     ++g_mock.evalCalls;
     if (!ctx || !desc) return -1;
     g_mock.lastFrameIndex = desc->frameIndex;
+    g_mock.lastReset = desc->reset;
+    g_mock.lastHookPoint = desc->hookPoint;
+    g_mock.lastGuideWidth = desc->effectiveGuideWidth();
+    g_mock.lastGuideHeight = desc->effectiveGuideHeight();
     return g_mock.evalRc;
 }
 
@@ -93,11 +105,18 @@ DlssNrOps makeMockOps() {
     return ops;
 }
 
-DlssNrEvalDesc makeValidDesc(uint64_t frameIdx, uint32_t w, uint32_t h) {
+DlssNrEvalDesc makeValidDesc(uint64_t frameIdx, uint32_t workW, uint32_t workH,
+                             uint32_t guideW = 0, uint32_t guideH = 0,
+                             DlssNrHookPoint hookPoint = DlssNrHookPoint::Render) {
+    const uint32_t gw = guideW != 0 ? guideW : workW;
+    const uint32_t gh = guideH != 0 ? guideH : workH;
     DlssNrEvalDesc desc{};
     desc.frameIndex = frameIdx;
-    desc.renderWidth = w;
-    desc.renderHeight = h;
+    desc.renderWidth = workW;
+    desc.renderHeight = workH;
+    desc.guideWidth = gw;
+    desc.guideHeight = gh;
+    desc.hookPoint = hookPoint;
     desc.hasCleanHdrColor = true;
     desc.hasMotionVectors = true;
     desc.hasDepth = true;
@@ -105,8 +124,8 @@ DlssNrEvalDesc makeValidDesc(uint64_t frameIdx, uint32_t w, uint32_t h) {
     desc.gbuffer.packedNormalsTex = kDummyTex1;
     desc.gbuffer.materialTex = kDummyTex2;
     desc.gbuffer.depthTex = kDummyTex3;
-    desc.gbuffer.width = w;
-    desc.gbuffer.height = h;
+    desc.gbuffer.width = gw;
+    desc.gbuffer.height = gh;
     desc.gbuffer.frameIndex = frameIdx;
     desc.gbuffer.validForCurrentFrame = true;
     return desc;
@@ -121,11 +140,17 @@ void testFailOpenWhenDisabledOrMissingDll() {
     check(!backend.isInitialized(), "disabled backend must not be initialized");
 
     cfg.enabled = true;
-    cfg.libraryPath = "/nonexistent/path/sl.dlss_nr.dll";
+    cfg.libraryPath = "/nonexistent/path/nvngx_dlssnr.dll";
     check(!backend.initialize(kDummyDevice, kDummyQueue, 1920, 1080, cfg),
           "missing user-staged DLL must fail open");
     check(std::strlen(backend.unavailableReason()) > 0,
           "missing DLL must populate unavailableReason");
+
+    std::string probedPath;
+    std::string probedVersion;
+    check(!backend.probeUserStagedLibrary(cfg.libraryPath, &probedPath, &probedVersion),
+          "probeUserStagedLibrary must return false for missing DLL");
+    check(!probedPath.empty(), "probeUserStagedLibrary must report attempted path");
 
     check(!backend.initializeWithOps(nullptr, kDummyQueue, 1920, 1080, cfg, makeMockOps()),
           "null D3D12 device must fail open");
@@ -157,54 +182,107 @@ void testFailOpenOnAbiMismatchAndWine() {
           "Wine/Proton failure should report clear reason");
 }
 
-void testMockHappyPathAndInvalidGBufferRejection() {
+void testMockHappyPathRenderAndUpscaledHookPoints() {
     g_mock = {};
     NvidiaDlssNrBackend backend;
     DlssNrRuntimeConfig cfg{};
     cfg.enabled = true;
     cfg.useManualHooking = true;
+    cfg.hookPoint = DlssNrHookPoint::Render;
+    cfg.detailStability = DlssNrDetailStability::Always;
 
-    check(backend.initializeWithOps(kDummyDevice, kDummyQueue, 2560, 1440, cfg, makeMockOps()),
-          "mock happy path initializeWithOps should succeed");
+    check(cfg.effectiveDetailStabilityActive(), "DetailStability::Always must be active on Render");
+    cfg.detailStability = DlssNrDetailStability::Auto;
+    check(!cfg.effectiveDetailStabilityActive(), "DetailStability::Auto must be off on Render");
+    cfg.hookPoint = DlssNrHookPoint::Upscaled;
+    check(cfg.effectiveDetailStabilityActive(), "DetailStability::Auto must be active on Upscaled");
+    cfg.detailStability = DlssNrDetailStability::Off;
+    check(!cfg.effectiveDetailStabilityActive(), "DetailStability::Off must be off on Upscaled");
+
+    // 1. Render hook point at 1706x960.
+    cfg.hookPoint = DlssNrHookPoint::Render;
+    check(backend.initializeWithOps(kDummyDevice, kDummyQueue, 1706, 960, cfg, makeMockOps()),
+          "Render hook point initializeWithOps should succeed");
     check(backend.isInitialized(), "backend should be initialized");
     check(g_mock.lastManualHooking, "manual hooking flag must be forwarded");
 
-    // Valid frame evaluates cleanly.
-    const auto validDesc = makeValidDesc(10, 2560, 1440);
-    check(backend.evaluate(validDesc), "valid GBufferFrameInputs should evaluate");
-    check(g_mock.evalCalls == 1 && g_mock.lastFrameIndex == 10,
-          "evaluate should invoke ops.evaluate once with frame 10");
+    // First frame after init must carry reset=true automatically.
+    const auto renderDesc = makeValidDesc(10, 1706, 960, 1706, 960, DlssNrHookPoint::Render);
+    check(backend.evaluate(renderDesc), "valid Render GBufferFrameInputs should evaluate");
+    check(g_mock.evalCalls == 1 && g_mock.lastFrameIndex == 10 && g_mock.lastReset,
+          "first frame after init must force reset=true");
+
+    // Second frame should clear reset latch.
+    check(backend.evaluate(makeValidDesc(11, 1706, 960, 1706, 960, DlssNrHookPoint::Render)),
+          "second Render frame should evaluate");
+    check(!g_mock.lastReset, "second frame should have reset=false");
+
+    // Pause/menu stand-down must skip evaluation and arm pendingReset_ for next valid frame.
+    auto menuDesc = makeValidDesc(12, 1706, 960);
+    menuDesc.pauseOrMenuActive = true;
+    check(!backend.evaluate(menuDesc), "pauseOrMenuActive must stand down (fail open)");
+    check(g_mock.evalCalls == 2, "pauseOrMenuActive must not invoke ops.evaluate");
+    check(backend.evaluate(makeValidDesc(13, 1706, 960)),
+          "frame after pause/menu resume should evaluate");
+    check(g_mock.lastReset, "frame after pause/menu stand-down must trigger history reset");
 
     // Stale frameIndex in GBufferFrameInputs must fail open without calling ops.evaluate.
-    auto staleDesc = validDesc;
+    auto staleDesc = renderDesc;
     staleDesc.gbuffer.frameIndex = 9;
     check(!backend.evaluate(staleDesc), "stale GBuffer frameIndex must fail open");
-    check(g_mock.evalCalls == 1, "stale GBuffer must not invoke ops.evaluate");
+    check(g_mock.evalCalls == 3, "stale GBuffer must not invoke ops.evaluate");
 
     // Unisolated UiLayer must fail open (zero HUD contamination invariant).
-    auto hudDesc = validDesc;
+    auto hudDesc = renderDesc;
     hudDesc.uiLayerIsolated = false;
     check(!backend.evaluate(hudDesc), "non-isolated UiLayer must fail open");
-    check(g_mock.evalCalls == 1, "non-isolated UiLayer must not invoke ops.evaluate");
+    check(g_mock.evalCalls == 3, "non-isolated UiLayer must not invoke ops.evaluate");
 
     // Resolution mismatch must fail open.
-    auto mismatchDesc = makeValidDesc(11, 1920, 1080);
+    auto mismatchDesc = makeValidDesc(14, 1920, 1080);
     check(!backend.evaluate(mismatchDesc), "resolution mismatch must fail open");
 
-    const auto snap = backend.statusSnapshot();
-    check(snap.evaluatedFrames == 1, "evaluatedFrames should be 1");
-    check(snap.skippedInvalidFrames == 3, "skippedInvalidFrames should be 3");
+    // 2. Resize & switch to Upscaled hook point (2560x1440 work, 1706x960 guide).
+    backend.onResize();
+    check(!backend.isInitialized(), "onResize must release active feature cleanly");
+    check(g_mock.releaseCalls == 1 && g_mock.unloadCalls == 1,
+          "onResize must release resources and unload feature once");
+
+    DlssNrRuntimeConfig upCfg = cfg;
+    upCfg.hookPoint = DlssNrHookPoint::Upscaled;
+    check(cfg.tuningDiffersFrom(upCfg), "tuningDiffersFrom must detect HookPoint change");
+    check(backend.initializeWithOps(kDummyDevice, kDummyQueue, 2560, 1440, upCfg, makeMockOps()),
+          "Upscaled hook point re-init should succeed");
+    check(backend.evaluate(makeValidDesc(15, 2560, 1440, 1706, 960, DlssNrHookPoint::Upscaled)),
+          "Upscaled hook point with separate guide resolution should evaluate");
+    check(g_mock.lastHookPoint == DlssNrHookPoint::Upscaled &&
+              g_mock.lastGuideWidth == 1706 && g_mock.lastGuideHeight == 960 && g_mock.lastReset,
+          "Upscaled hook point must forward guide dimensions and reset after resize");
 
     // Runtime evaluate error latches faulted_ and fails open on subsequent frames.
     g_mock.evalRc = -5;
-    check(!backend.evaluate(makeValidDesc(12, 2560, 1440)), "evaluate error must return false");
+    check(!backend.evaluate(makeValidDesc(16, 2560, 1440, 1706, 960, DlssNrHookPoint::Upscaled)),
+          "evaluate error must return false");
     check(backend.isFaulted(), "evaluate error must latch faulted_");
-    check(!backend.evaluate(makeValidDesc(13, 2560, 1440)), "faulted backend must fail open");
-    check(g_mock.evalCalls == 2, "faulted backend must not invoke ops.evaluate again");
+    check(!backend.evaluate(makeValidDesc(17, 2560, 1440, 1706, 960, DlssNrHookPoint::Upscaled)),
+          "faulted backend must fail open");
+    check(g_mock.evalCalls == 5, "faulted backend must not invoke ops.evaluate again");
+
+    // clearFaultAndRetry unlatches fault and arms reset.
+    g_mock.evalRc = 0;
+    backend.clearFaultAndRetry();
+    check(!backend.isFaulted(), "clearFaultAndRetry must clear faulted_");
+    check(backend.evaluate(makeValidDesc(18, 2560, 1440, 1706, 960, DlssNrHookPoint::Upscaled)),
+          "evaluate should succeed after clearFaultAndRetry");
+    check(g_mock.lastReset, "first frame after clearFaultAndRetry must reset history");
+
+    const auto snap = backend.statusSnapshot();
+    check(snap.evaluatedFrames == 5, "evaluatedFrames should be 5");
+    check(snap.skippedInvalidFrames == 4, "skippedInvalidFrames should be 4");
 
     backend.shutdown();
     check(!backend.isInitialized(), "shutdown should clear initialized_");
-    check(g_mock.releaseCalls == 1 && g_mock.unloadCalls == 1,
+    check(g_mock.releaseCalls == 2 && g_mock.unloadCalls == 2,
           "shutdown must release resources and unload feature once without global slShutdown");
 }
 
@@ -254,7 +332,7 @@ void testAbandonForProcessExit() {
 int main() {
     testFailOpenWhenDisabledOrMissingDll();
     testFailOpenOnAbiMismatchAndWine();
-    testMockHappyPathAndInvalidGBufferRejection();
+    testMockHappyPathRenderAndUpscaledHookPoints();
     testPartialInitCleanup();
     testAbandonForProcessExit();
 

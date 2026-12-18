@@ -94,11 +94,15 @@ struct NeuralRenderingBridgeSlots {
         hasGBufferGuides = false;
     }
 
-    bool isCoreReady(uint32_t w, uint32_t h, uint32_t gw, uint32_t gh) const {
+    bool isCoreReady(uint32_t w, uint32_t h, uint32_t gw, uint32_t gh,
+                     DXGI_FORMAT colorFmt = DXGI_FORMAT_UNKNOWN) const {
+        const bool fmtOk = (colorFmt == DXGI_FORMAT_UNKNOWN) ||
+                           (sceneColorIn.format == colorFmt && sceneColorOut.format == colorFmt);
         return sceneColorIn.isValid() && sceneColorOut.isValid() &&
                depthGuide.isValid() && motionGuide.isValid() &&
                workWidth == w && workHeight == h &&
-               guideWidth == gw && guideHeight == gh;
+               guideWidth == gw && guideHeight == gh &&
+               fmtOk;
     }
 
     bool isGBufferReady() const {
@@ -144,7 +148,8 @@ public:
     // Lazily allocates/resizes shared D3D11/D3D12 slots for Neural Rendering (zero cost when NR is off).
     bool ensureNeuralRenderingSlots(uint32_t workWidth, uint32_t workHeight,
                                     uint32_t guideWidth, uint32_t guideHeight,
-                                    bool allocateGBufferGuides);
+                                    bool allocateGBufferGuides,
+                                    DXGI_FORMAT colorFormat = DXGI_FORMAT_R16G16B16A16_FLOAT);
     void releaseNeuralRenderingSlots();
     const NeuralRenderingBridgeSlots& neuralRenderingSlots() const { return nrSlots_; }
 

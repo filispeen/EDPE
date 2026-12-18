@@ -8,6 +8,7 @@
 #include "config.h"
 #include "fsr4_logic.h"
 #include "gpu_vendor.h"
+#include "nvidia_dlss_nr_backend.h"
 
 std::atomic<bool> g_is_evaluating_upscaler{false};
 std::atomic<int> g_evaluating_upscaler_depth{0};
@@ -1431,6 +1432,7 @@ void UpscalerManager::shutdown() {
     dittoSrBackend_.shutdown();
     intelBackend_.shutdown();
     sharpenPass_.shutdown();
+    NvidiaDlssNrBackend::instance().shutdown();
 
     for (auto& slot : timingRing_) {
         slot = {};
@@ -1697,11 +1699,105 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
     if (collectTiming) {
         t0 = std::chrono::high_resolution_clock::now();
     }
+    // Phase 18.3b: User-staged NVIDIA DLSS 5 Neural Rendering (strictly opt-in & fail-open).
+    // Zero allocations and zero extra GPU copies when [NeuralRendering] Enabled=0.
+    const auto& cfg = Config::instance();
+    DlssNrRuntimeConfig nrCfg{};
+    if (cfg.neuralRenderingEnabled) {
+        nrCfg.enabled = true;
+        nrCfg.isWineOrProton = isRunningUnderWine();
+        if (!cfg.neuralRenderingLibraryPath.empty()) {
+            const int needed = WideCharToMultiByte(
+                CP_UTF8, 0, cfg.neuralRenderingLibraryPath.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            if (needed > 1) {
+                nrCfg.libraryPath.resize(static_cast<size_t>(needed - 1));
+                WideCharToMultiByte(
+                    CP_UTF8, 0, cfg.neuralRenderingLibraryPath.c_str(), -1,
+                    nrCfg.libraryPath.data(), needed, nullptr, nullptr);
+            }
+        }
+    }
+
     bool evalSuccess = false;
     {
         EvaluatingUpscalerGuard evalGuard;
+        TemporalFrameInputs activeInputs = inputs;
+
+        // HookPoint::Render — run DLSS 5 NR at render resolution BEFORE upscaler & strictly before UiLayer.
+        if (nrCfg.enabled && nrCfg.hookPoint == DlssNrHookPoint::Render &&
+            device_ && context && inputs.color && inputs.depth && inputs.motionVectors) {
+            DlssNrD3D11PassInputs nrIn{};
+            nrIn.device = device_;
+            nrIn.context = context;
+            nrIn.colorIn = inputs.color;
+            nrIn.depthIn = inputs.depth;
+            nrIn.motionIn = inputs.motionVectors;
+            nrIn.frameIndex = inputs.gbuffer.frameIndex;
+            nrIn.workWidth = inputs.renderWidth;
+            nrIn.workHeight = inputs.renderHeight;
+            nrIn.guideWidth = inputs.renderWidth;
+            nrIn.guideHeight = inputs.renderHeight;
+            nrIn.mvScaleX = inputs.motionScaleX;
+            nrIn.mvScaleY = inputs.motionScaleY;
+            nrIn.depthInverted = inputs.depthInverted;
+            nrIn.reset = diagnostics_.reset;
+            nrIn.pauseOrMenuActive = false;
+            nrIn.uiLayerIsolated = true;
+            std::memcpy(nrIn.worldFromView, inputs.cameraNow.worldFromView, sizeof(nrIn.worldFromView));
+            nrIn.gbuffer = inputs.gbuffer;
+
+            ID3D11Texture2D* nrColorTex = nullptr;
+            ID3D11ShaderResourceView* nrColorSrv = nullptr;
+            if (NvidiaDlssNrBackend::instance().executeD3D11Pass(nrIn, nrCfg, &nrColorTex, &nrColorSrv) &&
+                nrColorTex != nullptr && nrColorSrv != nullptr) {
+                activeInputs.color = nrColorTex;
+                activeInputs.colorSrv = nrColorSrv;
+            }
+        }
+
         dittoSrBackend_.setCallerRestoresState(callerRestoresState);
-        evalSuccess = backend->evaluate(context, inputs, destinationRtv, destinationTexture);
+        evalSuccess = backend->evaluate(context, activeInputs, destinationRtv, destinationTexture);
+
+        // HookPoint::Upscaled — run DLSS 5 NR at output resolution AFTER upscaler & strictly before UiLayer.
+        if (evalSuccess && nrCfg.enabled && nrCfg.hookPoint == DlssNrHookPoint::Upscaled &&
+            device_ && context && inputs.depth && inputs.motionVectors) {
+            ID3D11Texture2D* upscaledTarget = destinationTexture ? destinationTexture : inputs.color;
+            if (upscaledTarget) {
+                DlssNrD3D11PassInputs nrIn{};
+                nrIn.device = device_;
+                nrIn.context = context;
+                nrIn.colorIn = upscaledTarget;
+                nrIn.depthIn = inputs.depth;
+                nrIn.motionIn = inputs.motionVectors;
+                nrIn.frameIndex = inputs.gbuffer.frameIndex;
+                nrIn.workWidth = inputs.outputWidth;
+                nrIn.workHeight = inputs.outputHeight;
+                nrIn.guideWidth = inputs.renderWidth;
+                nrIn.guideHeight = inputs.renderHeight;
+                const float scaleX = inputs.renderWidth > 0
+                    ? static_cast<float>(inputs.outputWidth) / static_cast<float>(inputs.renderWidth)
+                    : 1.0f;
+                const float scaleY = inputs.renderHeight > 0
+                    ? static_cast<float>(inputs.outputHeight) / static_cast<float>(inputs.renderHeight)
+                    : 1.0f;
+                nrIn.mvScaleX = inputs.motionScaleX * scaleX;
+                nrIn.mvScaleY = inputs.motionScaleY * scaleY;
+                nrIn.depthInverted = inputs.depthInverted;
+                nrIn.reset = diagnostics_.reset;
+                nrIn.pauseOrMenuActive = false;
+                nrIn.uiLayerIsolated = true;
+                std::memcpy(nrIn.worldFromView, inputs.cameraNow.worldFromView, sizeof(nrIn.worldFromView));
+                nrIn.gbuffer = inputs.gbuffer;
+
+                ID3D11Texture2D* nrColorTex = nullptr;
+                ID3D11ShaderResourceView* nrColorSrv = nullptr;
+                if (NvidiaDlssNrBackend::instance().executeD3D11Pass(nrIn, nrCfg, &nrColorTex, &nrColorSrv) &&
+                    nrColorTex != nullptr) {
+                    context->CopyResource(upscaledTarget, nrColorTex);
+                }
+            }
+        }
+
         if (evalSuccess && inputs.sharpness > 0.0f &&
             currentBackendType_ != UpscalerBackend::Taa &&
             currentBackendType_ != UpscalerBackend::DittoSr) {

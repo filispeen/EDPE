@@ -759,13 +759,22 @@ bool D3D11D3D12Bridge::ensureNeuralRenderingSlots(uint32_t workWidth,
                                                   uint32_t workHeight,
                                                   uint32_t guideWidth,
                                                   uint32_t guideHeight,
-                                                  bool allocateGBufferGuides) {
+                                                  bool allocateGBufferGuides,
+                                                  DXGI_FORMAT colorFormat) {
     if (!initialized_ || !device11_5_ || !device12_ ||
         workWidth == 0 || workHeight == 0 || guideWidth == 0 || guideHeight == 0) {
         return false;
     }
 
-    const bool coreOk = nrSlots_.isCoreReady(workWidth, workHeight, guideWidth, guideHeight);
+    if (colorFormat == DXGI_FORMAT_UNKNOWN) {
+        colorFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    } else if (colorFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+        colorFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    } else if (colorFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        colorFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+    }
+
+    const bool coreOk = nrSlots_.isCoreReady(workWidth, workHeight, guideWidth, guideHeight, colorFormat);
     const bool gbufOk = !allocateGBufferGuides || nrSlots_.isGBufferReady();
     if (coreOk && gbufOk) {
         return true;
@@ -776,8 +785,8 @@ bool D3D11D3D12Bridge::ensureNeuralRenderingSlots(uint32_t workWidth,
     constexpr UINT kSrvUav = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
     constexpr UINT kSrvOnly = D3D11_BIND_SHADER_RESOURCE;
 
-    if (!createSharedTexture(workWidth, workHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, kSrvUav, nrSlots_.sceneColorIn) ||
-        !createSharedTexture(workWidth, workHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, kSrvUav, nrSlots_.sceneColorOut) ||
+    if (!createSharedTexture(workWidth, workHeight, colorFormat, kSrvUav, nrSlots_.sceneColorIn) ||
+        !createSharedTexture(workWidth, workHeight, colorFormat, kSrvUav, nrSlots_.sceneColorOut) ||
         !createSharedTexture(guideWidth, guideHeight, DXGI_FORMAT_R32_FLOAT, kSrvOnly, nrSlots_.depthGuide) ||
         !createSharedTexture(guideWidth, guideHeight, DXGI_FORMAT_R16G16_FLOAT, kSrvOnly, nrSlots_.motionGuide)) {
         nrSlots_.reset();
