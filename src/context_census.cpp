@@ -13,6 +13,7 @@
 #include "residual_flow_pass.h"
 #include "weapon_motion.h"
 #include "context_state_shadow.h"
+#include "gpu_pass_profiler.h"
 #include "celestial_motion.h"
 #include "station_motion.h"
 #include "station_opt.h"
@@ -79,6 +80,8 @@ constexpr size_t kOMSetRenderTargets = 33;
 constexpr size_t kOMSetRenderTargetsAndUnorderedAccessViews = 34;
 constexpr size_t kOMSetBlendState = 35;
 constexpr size_t kOMSetDepthStencilState = 36;
+constexpr size_t kDispatch = 41;
+constexpr size_t kDispatchIndirect = 42;
 constexpr size_t kRSSetState = 43;
 constexpr size_t kUpdateSubresource = 48;
 constexpr size_t kClearDepthStencilView = 53;
@@ -112,6 +115,8 @@ using OMSetDepthStencilStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,
     ID3D11DepthStencilState*, UINT);
 using RSSetStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,
     ID3D11RasterizerState*);
+using DispatchFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT);
+using DispatchIndirectFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
 using ClearDepthStencilViewFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,
     ID3D11DepthStencilView*, UINT, FLOAT, UINT8);
 using ClearStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*);
@@ -147,6 +152,10 @@ void STDMETHODCALLTYPE observedOMSetBlendState(
     const FLOAT BlendFactor[4], UINT SampleMask);
 void STDMETHODCALLTYPE observedRSSetState(
     ID3D11DeviceContext* context, ID3D11RasterizerState* pRasterizerState);
+void STDMETHODCALLTYPE observedDispatch(
+    ID3D11DeviceContext* context, UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ);
+void STDMETHODCALLTYPE observedDispatchIndirect(
+    ID3D11DeviceContext* context, ID3D11Buffer* pBufferForArgs, UINT AlignedByteOffsetForArgs);
 void STDMETHODCALLTYPE observedOMSetDepthStencilState(
     ID3D11DeviceContext* context, ID3D11DepthStencilState* pDepthStencilState, UINT StencilRef);
 void STDMETHODCALLTYPE observedClearDepthStencilView(ID3D11DeviceContext* context,
@@ -183,6 +192,10 @@ std::atomic<OMSetBlendStateFn> original_om_set_blend{nullptr};
 std::atomic<OMSetBlendStateFn> s_primary_orig_om_blend{nullptr};
 std::atomic<RSSetStateFn> original_rs_set_state{nullptr};
 std::atomic<RSSetStateFn> s_primary_orig_rs_state{nullptr};
+std::atomic<DispatchFn> original_dispatch{nullptr};
+std::atomic<DispatchFn> s_primary_orig_dispatch{nullptr};
+std::atomic<DispatchIndirectFn> original_dispatch_indirect{nullptr};
+std::atomic<DispatchIndirectFn> s_primary_orig_dispatch_indirect{nullptr};
 std::atomic<OMSetDepthStencilStateFn> original_om_set_ds{nullptr};
 std::atomic<OMSetDepthStencilStateFn> s_primary_orig_om_ds{nullptr};
 std::atomic<ClearDepthStencilViewFn> original_clear_dsv{nullptr};
@@ -263,6 +276,8 @@ struct HookedTableEntry {
     OMSetBlendStateFn orig_om_set_blend = nullptr;
     OMSetDepthStencilStateFn orig_om_set_ds = nullptr;
     RSSetStateFn orig_rs_set_state = nullptr;
+    DispatchFn orig_dispatch = nullptr;
+    DispatchIndirectFn orig_dispatch_indirect = nullptr;
     ClearDepthStencilViewFn orig_clear_dsv = nullptr;
     ClearStateFn orig_clear_state = nullptr;
     SwapDeviceContextStateFn orig_swap_ctx_state = nullptr;
@@ -1702,6 +1717,388 @@ struct GpuPassTimer {
     }
 };
 static GpuPassTimer s_gpu_pass_timer;
+static std::atomic<bool> s_gpu01_timer_active{false};
+
+struct Gpu01HardwareTimer {
+    static constexpr uint32_t kRingSize = 4u;
+    static constexpr uint16_t kMaxTimestamps = 256u;
+    static constexpr uint16_t kMaxSpans = 128u;
+
+    struct Span {
+        edpe::Gpu01Bucket bucket = edpe::Gpu01Bucket::OtherRaster;
+        edpe::Gpu01PassSignature sig{};
+        uint16_t startIdx = 0u;
+        uint16_t endIdx = 0u;
+    };
+
+    struct FrameSlot {
+        Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
+        Microsoft::WRL::ComPtr<ID3D11Query> ts[kMaxTimestamps];
+        Span spans[kMaxSpans]{};
+        uint16_t tsCursor = 0u;
+        uint16_t spanCount = 0u;
+        uint16_t frameEndIdx = 0u;
+        bool open = false;
+        bool submitted = false;
+        bool hasOpenRaster = false;
+        edpe::Gpu01Bucket openBucket = edpe::Gpu01Bucket::OtherRaster;
+        edpe::Gpu01PassSignature openSig{};
+        uint16_t openStartIdx = 0u;
+    };
+
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* activeContext = nullptr;
+    FrameSlot ring[kRingSize]{};
+    uint32_t writeIdx = 0u;
+    uint32_t readIdx = 0u;
+    uint32_t inFlight = 0u;
+    uint32_t windowFrames = 0u;
+    edpe::Gpu01WindowAggregator aggregator{};
+
+    void reset() {
+        for (auto& slot : ring) {
+            slot.disjoint.Reset();
+            for (uint16_t i = 0; i < kMaxTimestamps; ++i) {
+                slot.ts[i].Reset();
+            }
+            slot.tsCursor = 0u;
+            slot.spanCount = 0u;
+            slot.frameEndIdx = 0u;
+            slot.open = false;
+            slot.submitted = false;
+            slot.hasOpenRaster = false;
+        }
+        device = nullptr;
+        activeContext = nullptr;
+        writeIdx = readIdx = inFlight = 0u;
+        windowFrames = 0u;
+        aggregator.reset();
+    }
+
+    bool ensureInit(ID3D11Device* dev) {
+        if (!dev) return false;
+        if (device != dev) {
+            reset();
+            D3D11_QUERY_DESC dq{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+            D3D11_QUERY_DESC tq{D3D11_QUERY_TIMESTAMP, 0};
+            for (auto& slot : ring) {
+                if (FAILED(dev->CreateQuery(&dq, &slot.disjoint))) {
+                    reset();
+                    return false;
+                }
+                for (uint16_t i = 0; i < kMaxTimestamps; ++i) {
+                    if (FAILED(dev->CreateQuery(&tq, &slot.ts[i]))) {
+                        reset();
+                        return false;
+                    }
+                }
+            }
+            device = dev;
+        }
+        return true;
+    }
+
+    static bool queryTex2DInfo(ID3D11View* view, uint32_t& outW, uint32_t& outH, uint16_t& outFmt,
+                               uint16_t fallbackFmt) noexcept {
+        outW = 0u;
+        outH = 0u;
+        outFmt = fallbackFmt;
+        if (!view) return false;
+        Microsoft::WRL::ComPtr<ID3D11Resource> res;
+        view->GetResource(&res);
+        if (!res) return false;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+        if (FAILED(res.As(&tex)) || !tex) return false;
+        D3D11_TEXTURE2D_DESC td{};
+        tex->GetDesc(&td);
+        outW = td.Width;
+        outH = td.Height;
+        if (outFmt == 0u) outFmt = static_cast<uint16_t>(td.Format);
+        return true;
+    }
+
+    void harvest(ID3D11DeviceContext* ctx) {
+        if (!ctx) return;
+        while (inFlight > 0u) {
+            auto& slot = ring[readIdx];
+            if (!slot.submitted || !slot.disjoint) break;
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dData{};
+            if (ctx->GetData(slot.disjoint.Get(), &dData, sizeof(dData), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+                break;
+            }
+            if (!dData.Disjoint && dData.Frequency > 0 && slot.frameEndIdx > 0u && slot.frameEndIdx < kMaxTimestamps) {
+                UINT64 tsVals[kMaxTimestamps]{};
+                bool allReady = true;
+                const uint16_t needed = static_cast<uint16_t>(slot.frameEndIdx + 1u);
+                for (uint16_t i = 0; i < needed; ++i) {
+                    if (ctx->GetData(slot.ts[i].Get(), &tsVals[i], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+                        allReady = false;
+                        break;
+                    }
+                }
+                if (!allReady) break;
+                const double toMs = 1000.0 / static_cast<double>(dData.Frequency);
+                const double frameMs = (tsVals[slot.frameEndIdx] >= tsVals[0])
+                    ? static_cast<double>(tsVals[slot.frameEndIdx] - tsVals[0]) * toMs
+                    : 0.0;
+                aggregator.beginFrameSample(frameMs, slot.spanCount);
+                for (uint16_t s = 0; s < slot.spanCount; ++s) {
+                    const auto& sp = slot.spans[s];
+                    if (sp.startIdx < needed && sp.endIdx < needed && tsVals[sp.endIdx] >= tsVals[sp.startIdx]) {
+                        const double ms = static_cast<double>(tsVals[sp.endIdx] - tsVals[sp.startIdx]) * toMs;
+                        aggregator.addSpan(sp.bucket, sp.sig, ms);
+                    }
+                }
+            }
+            slot.submitted = false;
+            slot.open = false;
+            slot.hasOpenRaster = false;
+            slot.tsCursor = 0u;
+            slot.spanCount = 0u;
+            slot.frameEndIdx = 0u;
+            readIdx = (readIdx + 1u) % kRingSize;
+            --inFlight;
+        }
+    }
+
+    bool ensureFrameOpen(ID3D11DeviceContext* ctx) {
+        if (!ctx) return false;
+        Microsoft::WRL::ComPtr<ID3D11Device> dev;
+        ctx->GetDevice(&dev);
+        if (!dev || !ensureInit(dev.Get())) return false;
+        harvest(ctx);
+        auto& slot = ring[writeIdx];
+        if (!slot.open) {
+            if (slot.submitted || inFlight >= kRingSize) return false;
+            slot.tsCursor = 0u;
+            slot.spanCount = 0u;
+            slot.frameEndIdx = 0u;
+            slot.hasOpenRaster = false;
+            slot.open = true;
+            activeContext = ctx;
+            ctx->Begin(slot.disjoint.Get());
+            ctx->End(slot.ts[0].Get());
+            slot.tsCursor = 1u;
+            return true;
+        }
+        return activeContext == ctx;
+    }
+
+    void closeOpenRaster(ID3D11DeviceContext* ctx, FrameSlot& slot) {
+        if (!slot.hasOpenRaster) return;
+        slot.hasOpenRaster = false;
+        if (slot.tsCursor + 1u < kMaxTimestamps && slot.spanCount < kMaxSpans) {
+            const uint16_t endIdx = slot.tsCursor++;
+            ctx->End(slot.ts[endIdx].Get());
+            slot.spans[slot.spanCount++] = {slot.openBucket, slot.openSig, slot.openStartIdx, endIdx};
+        }
+    }
+
+    void onRasterBind(ID3D11DeviceContext* ctx, UINT numRtvs,
+                      ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv,
+                      uint32_t sceneW, uint32_t sceneH, uint32_t swapW, uint32_t swapH) {
+        if (!s_gpu01_timer_active.load(std::memory_order_relaxed)) return;
+        if (!ctx || ctx != s_primary_hook_ctx.load(std::memory_order_acquire)) return;
+        if (g_is_evaluating_upscaler.load(std::memory_order_relaxed) ||
+            s_in_edpe_present.load(std::memory_order_relaxed)) {
+            return;
+        }
+        if (!ensureFrameOpen(ctx)) return;
+        auto& slot = ring[writeIdx];
+
+        uint32_t rtvCount = 0u;
+        ID3D11RenderTargetView* firstRtv = nullptr;
+        if (rtvs && numRtvs > 0u) {
+            const uint32_t capped = numRtvs > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT
+                ? D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT : numRtvs;
+            for (uint32_t i = 0u; i < capped; ++i) {
+                if (rtvs[i]) {
+                    if (!firstRtv) firstRtv = rtvs[i];
+                    ++rtvCount;
+                }
+            }
+        }
+        uint32_t rtv0W = 0u, rtv0H = 0u;
+        uint16_t rtv0Fmt = 0u;
+        if (firstRtv) {
+            D3D11_RENDER_TARGET_VIEW_DESC rd{};
+            firstRtv->GetDesc(&rd);
+            queryTex2DInfo(firstRtv, rtv0W, rtv0H, rtv0Fmt, static_cast<uint16_t>(rd.Format));
+        }
+        uint32_t dsvW = 0u, dsvH = 0u;
+        uint16_t dsvFmt = 0u;
+        if (dsv) {
+            D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
+            dsv->GetDesc(&dd);
+            queryTex2DInfo(dsv, dsvW, dsvH, dsvFmt, static_cast<uint16_t>(dd.Format));
+        }
+
+        if (rtvCount == 0u && !dsv) {
+            closeOpenRaster(ctx, slot);
+            return;
+        }
+
+        const uint32_t effSceneW = sceneW > 0u ? sceneW : swapW;
+        const uint32_t effSceneH = sceneH > 0u ? sceneH : swapH;
+        const auto bucket = edpe::classifyRasterPass(
+            rtvCount, rtv0W, rtv0H, rtv0Fmt,
+            dsv != nullptr, dsvW, dsvH, dsvFmt,
+            effSceneW, effSceneH, swapW, swapH);
+
+        edpe::Gpu01PassSignature sig{};
+        if (rtvCount > 0u) {
+            sig.kind = edpe::Gpu01PassKind::Rtv;
+            sig.rtvCount = static_cast<uint8_t>(rtvCount);
+            sig.width = static_cast<uint16_t>(rtv0W > 65535u ? 65535u : rtv0W);
+            sig.height = static_cast<uint16_t>(rtv0H > 65535u ? 65535u : rtv0H);
+            sig.format = rtv0Fmt;
+        } else {
+            sig.kind = edpe::Gpu01PassKind::Dsv;
+            sig.rtvCount = 0u;
+            sig.width = static_cast<uint16_t>(dsvW > 65535u ? 65535u : dsvW);
+            sig.height = static_cast<uint16_t>(dsvH > 65535u ? 65535u : dsvH);
+            sig.format = dsvFmt;
+        }
+
+        // Coalesce consecutive OMSetRenderTargets calls targeting the same pass bucket & signature.
+        if (slot.hasOpenRaster && slot.openBucket == bucket && slot.openSig == sig) {
+            return;
+        }
+        closeOpenRaster(ctx, slot);
+        if (slot.tsCursor + 3u <= kMaxTimestamps && slot.spanCount < kMaxSpans) {
+            slot.openStartIdx = slot.tsCursor++;
+            slot.openBucket = bucket;
+            slot.openSig = sig;
+            slot.hasOpenRaster = true;
+            ctx->End(slot.ts[slot.openStartIdx].Get());
+        }
+    }
+
+    struct ComputeScope {
+        bool active = false;
+        uint16_t startIdx = 0u;
+        edpe::Gpu01Bucket bucket = edpe::Gpu01Bucket::OtherCompute;
+        edpe::Gpu01PassSignature sig{};
+    };
+
+    ComputeScope beginCompute(ID3D11DeviceContext* ctx, uint32_t sceneW, uint32_t sceneH,
+                              uint32_t swapW, uint32_t swapH) {
+        ComputeScope sc{};
+        if (!s_gpu01_timer_active.load(std::memory_order_relaxed)) return sc;
+        if (!ctx || ctx != s_primary_hook_ctx.load(std::memory_order_acquire)) return sc;
+        if (g_is_evaluating_upscaler.load(std::memory_order_relaxed) ||
+            s_in_edpe_present.load(std::memory_order_relaxed)) {
+            return sc;
+        }
+        if (!ensureFrameOpen(ctx)) return sc;
+        auto& slot = ring[writeIdx];
+        closeOpenRaster(ctx, slot);
+        if (slot.tsCursor + 3u > kMaxTimestamps || slot.spanCount >= kMaxSpans) return sc;
+
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav0;
+        ctx->CSGetUnorderedAccessViews(0u, 1u, &uav0);
+        uint32_t uavW = 0u, uavH = 0u;
+        uint16_t uavFmt = 0u;
+        if (uav0) {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+            uav0->GetDesc(&ud);
+            queryTex2DInfo(uav0.Get(), uavW, uavH, uavFmt, static_cast<uint16_t>(ud.Format));
+        }
+
+        const uint32_t effSceneW = sceneW > 0u ? sceneW : swapW;
+        const uint32_t effSceneH = sceneH > 0u ? sceneH : swapH;
+        sc.bucket = edpe::classifyComputePass(uavW, uavH, uavFmt, effSceneW, effSceneH);
+        sc.sig.kind = edpe::Gpu01PassKind::Cs;
+        sc.sig.rtvCount = 0u;
+        sc.sig.width = static_cast<uint16_t>(uavW > 65535u ? 65535u : uavW);
+        sc.sig.height = static_cast<uint16_t>(uavH > 65535u ? 65535u : uavH);
+        sc.sig.format = uavFmt;
+        sc.startIdx = slot.tsCursor++;
+        sc.active = true;
+        ctx->End(slot.ts[sc.startIdx].Get());
+        return sc;
+    }
+
+    void endCompute(ID3D11DeviceContext* ctx, const ComputeScope& sc) {
+        if (!sc.active || !ctx) return;
+        auto& slot = ring[writeIdx];
+        if (!slot.open || activeContext != ctx) return;
+        if (slot.tsCursor + 1u < kMaxTimestamps && slot.spanCount < kMaxSpans) {
+            const uint16_t endIdx = slot.tsCursor++;
+            ctx->End(slot.ts[endIdx].Get());
+            slot.spans[slot.spanCount++] = {sc.bucket, sc.sig, sc.startIdx, endIdx};
+        }
+    }
+
+    void onFrameEnd(ID3D11DeviceContext* ctx, unsigned long long frame) {
+        const bool active = edpe::Config::instance().devMode && edpe::Profiler::instance().isEnabled();
+        s_gpu01_timer_active.store(active, std::memory_order_relaxed);
+        auto& slot = ring[writeIdx];
+        if (slot.open && activeContext) {
+            closeOpenRaster(activeContext, slot);
+            if (slot.tsCursor < kMaxTimestamps) {
+                slot.frameEndIdx = slot.tsCursor++;
+                activeContext->End(slot.ts[slot.frameEndIdx].Get());
+            }
+            activeContext->End(slot.disjoint.Get());
+            slot.open = false;
+            slot.submitted = true;
+            activeContext = nullptr;
+            writeIdx = (writeIdx + 1u) % kRingSize;
+            ++inFlight;
+        }
+        if (ctx && inFlight > 0u) {
+            harvest(ctx);
+        }
+        if (!active) {
+            if (windowFrames > 0u) {
+                windowFrames = 0u;
+                aggregator.reset();
+            }
+            return;
+        }
+        ++windowFrames;
+        if (windowFrames >= 300u) {
+            windowFrames = 0u;
+            const auto sum = aggregator.takeSummary();
+            if (sum.sampleFrames > 0u) {
+                auto b = [&](edpe::Gpu01Bucket k) { return sum.bucketMs[static_cast<size_t>(k)]; };
+                wchar_t msg[512];
+                swprintf_s(msg,
+                    L"EDPE PROFILE_SUB (300f GPU-01) frame=%llu samples=%u spans=%.1f | frame=%.2fms | DirShd=%.2f SpotShd=%.2f ShdFilt=%.2f GBuf=%.2f SSAO=%.2f DefLight=%.2f Bloom=%.2f EnvRad=%.2f Tone=%.2f OthCS=%.2f OthRas=%.2f",
+                    frame, sum.sampleFrames, sum.avgSpansPerFrame, sum.frameTotalMs,
+                    b(edpe::Gpu01Bucket::DirShadow), b(edpe::Gpu01Bucket::SpotShadow),
+                    b(edpe::Gpu01Bucket::ShadowFilter), b(edpe::Gpu01Bucket::GBuffer),
+                    b(edpe::Gpu01Bucket::Ssao), b(edpe::Gpu01Bucket::DeferredLight),
+                    b(edpe::Gpu01Bucket::Bloom), b(edpe::Gpu01Bucket::EnvProbeRadar),
+                    b(edpe::Gpu01Bucket::Tonemap), b(edpe::Gpu01Bucket::OtherCompute),
+                    b(edpe::Gpu01Bucket::OtherRaster));
+                EdpeLog(msg);
+
+                if (sum.topSigCount > 0u) {
+                    wchar_t topMsg[512];
+                    int pos = swprintf_s(topMsg, L"EDPE PROFILE_SUB (300f GPU-01 TOP) frame=%llu |", frame);
+                    for (size_t i = 0; i < sum.topSigCount && pos > 0 && pos < 470; ++i) {
+                        const auto& e = sum.topSigs[i];
+                        const wchar_t* kindStr = (e.sig.kind == edpe::Gpu01PassKind::Cs) ? L"CS"
+                            : (e.sig.kind == edpe::Gpu01PassKind::Dsv ? L"DSV" : L"RTV");
+                        const int written = swprintf_s(
+                            topMsg + pos, static_cast<size_t>(512 - pos),
+                            L" #%zu:%ls(%ux%u f=%u r=%u)=%.2fms(%.1f)",
+                            i + 1u, kindStr,
+                            static_cast<unsigned>(e.sig.width), static_cast<unsigned>(e.sig.height),
+                            static_cast<unsigned>(e.sig.format), static_cast<unsigned>(e.sig.rtvCount),
+                            e.avgMs, e.avgSpans);
+                        if (written <= 0) break;
+                        pos += written;
+                    }
+                    EdpeLog(topMsg);
+                }
+            }
+        }
+    }
+};
+static Gpu01HardwareTimer s_gpu01_pass_timer;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_early_color_snapshot;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_depth_snapshot;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_hud_mask_snapshot;
@@ -8664,6 +9061,14 @@ static inline bool areDrawAndOmHooksIntact(void** tbl, bool checkVsCb) {
         tbl[kRSSetState] != reinterpret_cast<void*>(&observedRSSetState)) {
         return false;
     }
+    if (s_primary_orig_dispatch.load(std::memory_order_relaxed) &&
+        tbl[kDispatch] != reinterpret_cast<void*>(&observedDispatch)) {
+        return false;
+    }
+    if (s_primary_orig_dispatch_indirect.load(std::memory_order_relaxed) &&
+        tbl[kDispatchIndirect] != reinterpret_cast<void*>(&observedDispatchIndirect)) {
+        return false;
+    }
     if (s_primary_orig_clear_dsv.load(std::memory_order_relaxed) &&
         tbl[kClearDepthStencilView] != reinterpret_cast<void*>(&observedClearDepthStencilView)) {
         return false;
@@ -8794,6 +9199,12 @@ void rearmHudDrawProbe(ID3D11DeviceContext* activeCtx) {
         if (s_hooked_tables[i].orig_rs_set_state) {
             checkShadowRepatch(kRSSetState, reinterpret_cast<void*>(&observedRSSetState));
             rearmSlotOnEntry(i, kRSSetState, reinterpret_cast<void*>(&observedRSSetState), 0);
+        }
+        if (s_hooked_tables[i].orig_dispatch) {
+            rearmSlotOnEntry(i, kDispatch, reinterpret_cast<void*>(&observedDispatch), 0);
+        }
+        if (s_hooked_tables[i].orig_dispatch_indirect) {
+            rearmSlotOnEntry(i, kDispatchIndirect, reinterpret_cast<void*>(&observedDispatchIndirect), 0);
         }
         if (s_hooked_tables[i].orig_om_set_ds) {
             checkShadowRepatch(kOMSetDepthStencilState, reinterpret_cast<void*>(&observedOMSetDepthStencilState));
@@ -13378,6 +13789,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         edpe::UiLayer::instance().shutdown();
         resetHudMaskResources(nullptr);
         s_gpu_pass_timer.reset();
+        s_gpu01_pass_timer.reset();
         s_cam_trace.releaseGpuResources();
         s_temporal_resources_device = device.Get();
     }
@@ -16393,6 +16805,12 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
     if (immediate && edpe::station_opt::isConcourseDiagActive()) {
         s_station_opt_shadow_tracker.onOMSetRenderTargets(count, targets, dsv);
     }
+    if (immediate && s_gpu01_timer_active.load(std::memory_order_relaxed)) {
+        s_gpu01_pass_timer.onRasterBind(context, count, targets, dsv,
+            motion_depth_snapshot_width, motion_depth_snapshot_height,
+            s_swapchain_width.load(std::memory_order_relaxed),
+            s_swapchain_height.load(std::memory_order_relaxed));
+    }
     observeDepthStencilView(context, count, targets, dsv, immediate, ctxData);
 }
 
@@ -16458,6 +16876,12 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
             rearmHudDrawProbeFast(context);
         }
         return;
+    }
+    if (immediate && s_gpu01_timer_active.load(std::memory_order_relaxed)) {
+        s_gpu01_pass_timer.onRasterBind(context, numRTVs, targets, dsv,
+            motion_depth_snapshot_width, motion_depth_snapshot_height,
+            s_swapchain_width.load(std::memory_order_relaxed),
+            s_swapchain_height.load(std::memory_order_relaxed));
     }
     observeDepthStencilView(context, numRTVs, targets, dsv, immediate, ctxData);
 }
@@ -16573,6 +16997,60 @@ static RSSetStateFn resolveOriginalRSSetState(ID3D11DeviceContext* context) {
     }
     return resolveContextOriginalSlot(context, kRSSetState,
         reinterpret_cast<void*>(&observedRSSetState), original_rs_set_state);
+}
+
+static DispatchFn resolveOriginalDispatch(ID3D11DeviceContext* context) {
+    if (!context) return original_dispatch.load(std::memory_order_acquire);
+    if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        if (const auto fast = s_primary_orig_dispatch.load(std::memory_order_acquire)) {
+            return fast;
+        }
+    }
+    return resolveContextOriginalSlot(context, kDispatch,
+        reinterpret_cast<void*>(&observedDispatch), original_dispatch);
+}
+
+static DispatchIndirectFn resolveOriginalDispatchIndirect(ID3D11DeviceContext* context) {
+    if (!context) return original_dispatch_indirect.load(std::memory_order_acquire);
+    if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        if (const auto fast = s_primary_orig_dispatch_indirect.load(std::memory_order_acquire)) {
+            return fast;
+        }
+    }
+    return resolveContextOriginalSlot(context, kDispatchIndirect,
+        reinterpret_cast<void*>(&observedDispatchIndirect), original_dispatch_indirect);
+}
+
+void STDMETHODCALLTYPE observedDispatch(
+    ID3D11DeviceContext* context, UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) {
+    const DispatchFn forward = resolveOriginalDispatch(context);
+    if (!forward) return;
+    if (!s_gpu01_timer_active.load(std::memory_order_relaxed)) {
+        forward(context, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+        return;
+    }
+    const auto sc = s_gpu01_pass_timer.beginCompute(
+        context, motion_depth_snapshot_width, motion_depth_snapshot_height,
+        s_swapchain_width.load(std::memory_order_relaxed),
+        s_swapchain_height.load(std::memory_order_relaxed));
+    forward(context, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+    s_gpu01_pass_timer.endCompute(context, sc);
+}
+
+void STDMETHODCALLTYPE observedDispatchIndirect(
+    ID3D11DeviceContext* context, ID3D11Buffer* pBufferForArgs, UINT AlignedByteOffsetForArgs) {
+    const DispatchIndirectFn forward = resolveOriginalDispatchIndirect(context);
+    if (!forward) return;
+    if (!s_gpu01_timer_active.load(std::memory_order_relaxed)) {
+        forward(context, pBufferForArgs, AlignedByteOffsetForArgs);
+        return;
+    }
+    const auto sc = s_gpu01_pass_timer.beginCompute(
+        context, motion_depth_snapshot_width, motion_depth_snapshot_height,
+        s_swapchain_width.load(std::memory_order_relaxed),
+        s_swapchain_height.load(std::memory_order_relaxed));
+    forward(context, pBufferForArgs, AlignedByteOffsetForArgs);
+    s_gpu01_pass_timer.endCompute(context, sc);
 }
 
 static VSSetShaderFn resolveOriginalVSSetShader(ID3D11DeviceContext* context) {
@@ -17002,6 +17480,16 @@ void rearmContextHooks() {
             patchSlot(entry.table, kRSSetState, entry.table[kRSSetState],
                 reinterpret_cast<void*>(&observedRSSetState));
             shadowRepatched = true;
+        }
+        if (entry.orig_dispatch &&
+            entry.table[kDispatch] != reinterpret_cast<void*>(&observedDispatch)) {
+            patchSlot(entry.table, kDispatch, entry.table[kDispatch],
+                reinterpret_cast<void*>(&observedDispatch));
+        }
+        if (entry.orig_dispatch_indirect &&
+            entry.table[kDispatchIndirect] != reinterpret_cast<void*>(&observedDispatchIndirect)) {
+            patchSlot(entry.table, kDispatchIndirect, entry.table[kDispatchIndirect],
+                reinterpret_cast<void*>(&observedDispatchIndirect));
         }
         if (entry.orig_vs_set_shader &&
             entry.table[kVSSetShader] != reinterpret_cast<void*>(&observedVSSetShader)) {
@@ -17976,6 +18464,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
     }
     if (!(flags & DXGI_PRESENT_TEST) && observed_swap_chain == swap_chain) {
         s_gpu_pass_timer.endFrame();
+        s_gpu01_pass_timer.onFrameEnd(observed_context.load(std::memory_order_acquire), frame);
         auto& prof = edpe::Profiler::instance();
         if (prof.onFrameEnd()) {
             const float cpuMap = prof.getAvgMs(edpe::ProfileZone::MapUnmap);
@@ -18647,6 +19136,16 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
                     reinterpret_cast<void*>(&observedRSSetState),
                     reinterpret_cast<void*>(entry.orig_rs_set_state));
             }
+            if (entry.orig_dispatch) {
+                patchSlot(entry.table, kDispatch,
+                    reinterpret_cast<void*>(&observedDispatch),
+                    reinterpret_cast<void*>(entry.orig_dispatch));
+            }
+            if (entry.orig_dispatch_indirect) {
+                patchSlot(entry.table, kDispatchIndirect,
+                    reinterpret_cast<void*>(&observedDispatchIndirect),
+                    reinterpret_cast<void*>(entry.orig_dispatch_indirect));
+            }
             if (entry.orig_om_set_ds) {
                 patchSlot(entry.table, kOMSetDepthStencilState,
                     reinterpret_cast<void*>(&observedOMSetDepthStencilState),
@@ -18723,6 +19222,8 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     s_primary_orig_om_blend.store(nullptr, std::memory_order_release);
     s_primary_orig_om_ds.store(nullptr, std::memory_order_release);
     s_primary_orig_rs_state.store(nullptr, std::memory_order_release);
+    s_primary_orig_dispatch.store(nullptr, std::memory_order_release);
+    s_primary_orig_dispatch_indirect.store(nullptr, std::memory_order_release);
     s_primary_orig_clear_dsv.store(nullptr, std::memory_order_release);
     s_primary_orig_clear_state.store(nullptr, std::memory_order_release);
     s_primary_orig_swap_ctx_state.store(nullptr, std::memory_order_release);
@@ -18731,6 +19232,10 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     original_om_set_blend.store(nullptr, std::memory_order_release);
     original_om_set_ds.store(nullptr, std::memory_order_release);
     original_rs_set_state.store(nullptr, std::memory_order_release);
+    original_dispatch.store(nullptr, std::memory_order_release);
+    original_dispatch_indirect.store(nullptr, std::memory_order_release);
+    s_gpu01_timer_active.store(false, std::memory_order_release);
+    s_gpu01_pass_timer.reset();
     original_clear_dsv.store(nullptr, std::memory_order_release);
     original_clear_state.store(nullptr, std::memory_order_release);
     s_station_opt_write_mask.reset();
@@ -19350,6 +19855,22 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
                 original_rs_set_state.store(entry.orig_rs_set_state, std::memory_order_release);
             }
         }
+        void* fwdDispatch = nullptr;
+        if (vtHook->hook(context, kDispatch,
+                reinterpret_cast<void*>(&observedDispatch), &fwdDispatch, mode)) {
+            entry.orig_dispatch = reinterpret_cast<DispatchFn>(fwdDispatch);
+            if (!original_dispatch.load(std::memory_order_relaxed)) {
+                original_dispatch.store(entry.orig_dispatch, std::memory_order_release);
+            }
+        }
+        void* fwdDispatchIndirect = nullptr;
+        if (vtHook->hook(context, kDispatchIndirect,
+                reinterpret_cast<void*>(&observedDispatchIndirect), &fwdDispatchIndirect, mode)) {
+            entry.orig_dispatch_indirect = reinterpret_cast<DispatchIndirectFn>(fwdDispatchIndirect);
+            if (!original_dispatch_indirect.load(std::memory_order_relaxed)) {
+                original_dispatch_indirect.store(entry.orig_dispatch_indirect, std::memory_order_release);
+            }
+        }
         void* fwdVsShader = nullptr;
         if (vtHook->hook(context, kVSSetShader,
                 reinterpret_cast<void*>(&observedVSSetShader), &fwdVsShader, mode)) {
@@ -19476,6 +19997,8 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
         s_primary_orig_om_blend.store(entry.orig_om_set_blend, std::memory_order_release);
         s_primary_orig_om_ds.store(entry.orig_om_set_ds, std::memory_order_release);
         s_primary_orig_rs_state.store(entry.orig_rs_set_state, std::memory_order_release);
+        s_primary_orig_dispatch.store(entry.orig_dispatch, std::memory_order_release);
+        s_primary_orig_dispatch_indirect.store(entry.orig_dispatch_indirect, std::memory_order_release);
         s_primary_orig_clear_dsv.store(entry.orig_clear_dsv, std::memory_order_release);
         s_primary_orig_clear_state.store(entry.orig_clear_state, std::memory_order_release);
         s_primary_orig_swap_ctx_state.store(entry.orig_swap_ctx_state, std::memory_order_release);

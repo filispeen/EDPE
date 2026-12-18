@@ -452,7 +452,7 @@ Use this checklist on a live Windows 10/11 machine running *Elite Dangerous: Ody
 
 1. **EDPE config (`edpe.ini`):** set `[Overlay] EnableProfiler=1`, `[Overlay] DEV=1`, `[FrameGeneration] Backend=0` (FG Off), and desired upscaler (`Native` or `DLAA/FSR` at `1440p Ultra`).
 2. **Scene B position:** stand in a powered Odyssey surface settlement at night or dusk with active floodlights/spotlights and patrolling NPCs; hold camera steady for `>= 300` frames (`~5 s` at 60 FPS) so `EDPE PROFILE_SUB (300f GPU-02)` flushes to `edpe.log`.
-3. **PIX / RGP GPU capture:** take a single-frame GPU capture (`PIX for Windows` or `AMD RGP`) from the same Scene B camera angle (note: do **not** keep `renderdoc.dll` loaded during D3D12/FG runs).
+3. **Built-in `GPU-01` hardware timer (no PIX/Nsight required):** with `DEV=1` and `EnableProfiler=1`, EDPE automatically runs an `ID3D11Query` (`D3D11_QUERY_TIMESTAMP`) pass profiler over 300-frame windows and logs `EDPE PROFILE_SUB (300f GPU-01)` (named Cobra buckets) plus `EDPE PROFILE_SUB (300f GPU-01 TOP)` (top 6 heaviest `CS`/`RTV`/`DSV` pass signatures in ms) directly to `edpe.log`.
 4. **Record hardware GPU ms per pass and `GPU-02` bind percentages below:**
 
 | Target Pass / Sub-Flag | Cobra Pass Range | Measured GPU ms | Gate (`>= 0.5 ms`) | Verdict (`GO` / `NO-GO`) |
