@@ -4,19 +4,66 @@
 
 #include <cstdint>
 
+struct ID3D11BlendState;
 struct ID3D11DepthStencilState;
+struct ID3D11PixelShader;
+struct ID3D11RasterizerState;
+struct ID3D11SamplerState;
 struct ID3D11VertexShader;
 
 namespace edpe {
 
-// POD + non-owning VS shadow state tracked on the primary immediate D3D11 context.
+struct StateBindCounter {
+    uint64_t total = 0u;
+    uint64_t redundant = 0u;
+
+    double redundantPercent() const noexcept {
+        return total > 0u ? (static_cast<double>(redundant) * 100.0) / static_cast<double>(total) : 0.0;
+    }
+};
+
+struct StateBindStats {
+    StateBindCounter ps{};
+    StateBindCounter rs{};
+    StateBindCounter bs{};
+    StateBindCounter psSamplers{};
+
+    void reset() noexcept {
+        ps = {};
+        rs = {};
+        bs = {};
+        psSamplers = {};
+    }
+};
+
+// POD + non-owning shadow state tracked on the primary immediate D3D11 context.
 // Never store or dereference raw ID3D11DepthStencilState* pointers (avoids ABA/dangling pointers).
+// Non-owning PS/RS/BS/Sampler pointers are strictly guarded by atomic creation epochs (ABA-safe)
+// and are used solely for DEV=1 / EnableProfiler=1 duplicate-bind telemetry (GPU-02 Phase 1).
 struct ContextShadowState {
+    static constexpr uint32_t kMaxPsSamplers = 16u;
+
     bool vsValid = false;
     ID3D11VertexShader* vs = nullptr;
     bool dsValid = false;
     bool dsNonNull = false;
     uint32_t stencilRef = 0u;
+
+    bool psValid = false;
+    ID3D11PixelShader* ps = nullptr;
+
+    bool rsValid = false;
+    ID3D11RasterizerState* rs = nullptr;
+
+    bool bsValid = false;
+    ID3D11BlendState* bs = nullptr;
+    float bsBlendFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    uint32_t bsSampleMask = 0xFFFFFFFFu;
+
+    uint16_t psSamplerValidMask = 0u;
+    ID3D11SamplerState* psSamplers[kMaxPsSamplers]{};
+
+    StateBindStats bindStats{};
 
     void onVSSetShader(ID3D11VertexShader* shader) noexcept {
         vs = shader;
@@ -29,6 +76,97 @@ struct ContextShadowState {
         dsValid = true;
     }
 
+    bool onPSSetShader(ID3D11PixelShader* shader, uint32_t numClassInstances, bool recordStats = true) noexcept {
+        if (recordStats) {
+            ++bindStats.ps.total;
+        }
+        if (numClassInstances > 0u) {
+            invalidatePs();
+            return false;
+        }
+        if (psValid && ps == shader) {
+            if (recordStats) {
+                ++bindStats.ps.redundant;
+            }
+            return true;
+        }
+        ps = shader;
+        psValid = true;
+        return false;
+    }
+
+    bool onRSSetState(ID3D11RasterizerState* state, bool recordStats = true) noexcept {
+        if (recordStats) {
+            ++bindStats.rs.total;
+        }
+        if (rsValid && rs == state) {
+            if (recordStats) {
+                ++bindStats.rs.redundant;
+            }
+            return true;
+        }
+        rs = state;
+        rsValid = true;
+        return false;
+    }
+
+    bool onOMSetBlendState(ID3D11BlendState* state, const float* blendFactor, uint32_t sampleMask,
+                           bool recordStats = true) noexcept {
+        if (recordStats) {
+            ++bindStats.bs.total;
+        }
+        const float f0 = blendFactor ? blendFactor[0] : 1.0f;
+        const float f1 = blendFactor ? blendFactor[1] : 1.0f;
+        const float f2 = blendFactor ? blendFactor[2] : 1.0f;
+        const float f3 = blendFactor ? blendFactor[3] : 1.0f;
+        if (bsValid && bs == state && bsSampleMask == sampleMask &&
+            bsBlendFactor[0] == f0 && bsBlendFactor[1] == f1 &&
+            bsBlendFactor[2] == f2 && bsBlendFactor[3] == f3) {
+            if (recordStats) {
+                ++bindStats.bs.redundant;
+            }
+            return true;
+        }
+        bs = state;
+        bsBlendFactor[0] = f0;
+        bsBlendFactor[1] = f1;
+        bsBlendFactor[2] = f2;
+        bsBlendFactor[3] = f3;
+        bsSampleMask = sampleMask;
+        bsValid = true;
+        return false;
+    }
+
+    bool onPSSetSamplers(uint32_t startSlot, uint32_t numSamplers,
+                         ID3D11SamplerState* const* samplers, bool recordStats = true) noexcept {
+        if (numSamplers == 0u || startSlot >= kMaxPsSamplers) {
+            return false;
+        }
+        if (recordStats) {
+            ++bindStats.psSamplers.total;
+        }
+        const uint32_t endSlot = (startSlot + numSamplers > kMaxPsSamplers)
+            ? kMaxPsSamplers
+            : (startSlot + numSamplers);
+        bool allMatch = true;
+        for (uint32_t slot = startSlot; slot < endSlot; ++slot) {
+            const uint16_t bit = static_cast<uint16_t>(1u << slot);
+            ID3D11SamplerState* incoming = samplers ? samplers[slot - startSlot] : nullptr;
+            if ((psSamplerValidMask & bit) == 0u || psSamplers[slot] != incoming) {
+                allMatch = false;
+                psSamplers[slot] = incoming;
+                psSamplerValidMask = static_cast<uint16_t>(psSamplerValidMask | bit);
+            }
+        }
+        if (allMatch) {
+            if (recordStats) {
+                ++bindStats.psSamplers.redundant;
+            }
+            return true;
+        }
+        return false;
+    }
+
     void onClearState() noexcept {
         invalidate();
     }
@@ -39,12 +177,49 @@ struct ContextShadowState {
         }
     }
 
+    void invalidatePs() noexcept {
+        psValid = false;
+        ps = nullptr;
+    }
+
+    void invalidateRs() noexcept {
+        rsValid = false;
+        rs = nullptr;
+    }
+
+    void invalidateBs() noexcept {
+        bsValid = false;
+        bs = nullptr;
+        bsBlendFactor[0] = 1.0f;
+        bsBlendFactor[1] = 1.0f;
+        bsBlendFactor[2] = 1.0f;
+        bsBlendFactor[3] = 1.0f;
+        bsSampleMask = 0xFFFFFFFFu;
+    }
+
+    void invalidatePsSamplers() noexcept {
+        psSamplerValidMask = 0u;
+        for (uint32_t i = 0u; i < kMaxPsSamplers; ++i) {
+            psSamplers[i] = nullptr;
+        }
+    }
+
     void invalidate() noexcept {
         vsValid = false;
         vs = nullptr;
         dsValid = false;
         dsNonNull = false;
         stencilRef = 0u;
+        invalidatePs();
+        invalidateRs();
+        invalidateBs();
+        invalidatePsSamplers();
+    }
+
+    StateBindStats takeBindStats() noexcept {
+        const StateBindStats out = bindStats;
+        bindStats.reset();
+        return out;
     }
 
     WeaponCaptureShadowHint snapshot() const noexcept {

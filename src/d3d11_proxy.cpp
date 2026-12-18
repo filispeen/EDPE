@@ -39,12 +39,18 @@ using CreatePixelShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const voi
     SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
 using CreateSamplerStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
     const D3D11_SAMPLER_DESC*, ID3D11SamplerState**);
+using CreateBlendStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
+    const D3D11_BLEND_DESC*, ID3D11BlendState**);
+using CreateRasterizerStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
+    const D3D11_RASTERIZER_DESC*, ID3D11RasterizerState**);
 std::atomic<CreateBufferFn> original_create_buffer{nullptr};
 std::atomic<CreateTexture2DFn> original_create_texture2d{nullptr};
 std::atomic<CreateVertexShaderFn> original_create_vertex_shader{nullptr};
 std::atomic<CreatePixelShaderFn> original_create_pixel_shader{nullptr};
 using CreateDeferredContextFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, UINT, ID3D11DeviceContext**);
 std::atomic<CreateSamplerStateFn> original_create_sampler_state{nullptr};
+std::atomic<CreateBlendStateFn> original_create_blend_state{nullptr};
+std::atomic<CreateRasterizerStateFn> original_create_rasterizer_state{nullptr};
 std::atomic<CreateDeferredContextFn> original_create_deferred_context{nullptr};
 
 HRESULT STDMETHODCALLTYPE observedCreateBuffer(ID3D11Device* device,
@@ -123,6 +129,9 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
             (*shader)->SetPrivateData(kEdpePsFrostedBackdropGuid, sizeof(frostedBackdrop), &frostedBackdrop);
         }
     }
+    if (SUCCEEDED(result) && shader && *shader) {
+        ContextCensusOnPixelShaderCreated();
+    }
     return result;
 }
 
@@ -153,6 +162,27 @@ HRESULT STDMETHODCALLTYPE observedCreateSamplerState(ID3D11Device* device,
     const HRESULT result = forward ? forward(device, desc, sampler) : E_FAIL;
     if (SUCCEEDED(result) && sampler && *sampler) {
         edpe::SamplerBiasManager::instance().registerSampler(device, *desc, *sampler);
+        ContextCensusOnSamplerStateCreated();
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE observedCreateBlendState(ID3D11Device* device,
+    const D3D11_BLEND_DESC* desc, ID3D11BlendState** state) {
+    const auto forward = original_create_blend_state.load(std::memory_order_acquire);
+    const HRESULT result = forward ? forward(device, desc, state) : E_FAIL;
+    if (SUCCEEDED(result) && state && *state) {
+        ContextCensusOnBlendStateCreated();
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE observedCreateRasterizerState(ID3D11Device* device,
+    const D3D11_RASTERIZER_DESC* desc, ID3D11RasterizerState** state) {
+    const auto forward = original_create_rasterizer_state.load(std::memory_order_acquire);
+    const HRESULT result = forward ? forward(device, desc, state) : E_FAIL;
+    if (SUCCEEDED(result) && state && *state) {
+        ContextCensusOnRasterizerStateCreated();
     }
     return result;
 }
@@ -335,6 +365,30 @@ void hookShaderCreation(ID3D11Device* device) {
                     reinterpret_cast<void*>(pixel_forward));
                 VirtualProtect(table + pixel_slot, sizeof(void*), old_protection, &ignored);
                 pixel_hooked = replaced == reinterpret_cast<void*>(pixel_forward);
+            }
+        }
+        constexpr size_t blend_slot = 20;
+        auto blend_forward = reinterpret_cast<CreateBlendStateFn>(table[blend_slot]);
+        if (blend_forward && blend_forward != &observedCreateBlendState) {
+            original_create_blend_state.store(blend_forward, std::memory_order_release);
+            if (VirtualProtect(table + blend_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
+                InterlockedCompareExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(table + blend_slot),
+                    reinterpret_cast<void*>(&observedCreateBlendState),
+                    reinterpret_cast<void*>(blend_forward));
+                VirtualProtect(table + blend_slot, sizeof(void*), old_protection, &ignored);
+            }
+        }
+        constexpr size_t rasterizer_slot = 22;
+        auto rasterizer_forward = reinterpret_cast<CreateRasterizerStateFn>(table[rasterizer_slot]);
+        if (rasterizer_forward && rasterizer_forward != &observedCreateRasterizerState) {
+            original_create_rasterizer_state.store(rasterizer_forward, std::memory_order_release);
+            if (VirtualProtect(table + rasterizer_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
+                InterlockedCompareExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(table + rasterizer_slot),
+                    reinterpret_cast<void*>(&observedCreateRasterizerState),
+                    reinterpret_cast<void*>(rasterizer_forward));
+                VirtualProtect(table + rasterizer_slot, sizeof(void*), old_protection, &ignored);
             }
         }
         constexpr size_t sampler_slot = 23;
