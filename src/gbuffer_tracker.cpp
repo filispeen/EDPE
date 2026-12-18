@@ -11,14 +11,19 @@ namespace {
 
 bool extractTexture2DFromRtv(ID3D11RenderTargetView* rtv,
                              Microsoft::WRL::ComPtr<ID3D11Texture2D>& outTex,
-                             D3D11_TEXTURE2D_DESC& outDesc) {
+                             D3D11_TEXTURE2D_DESC& outDesc,
+                             DXGI_FORMAT& outViewFmt) {
     outTex.Reset();
+    outViewFmt = DXGI_FORMAT_UNKNOWN;
     if (!rtv) return false;
+    D3D11_RENDER_TARGET_VIEW_DESC vdesc{};
+    rtv->GetDesc(&vdesc);
     Microsoft::WRL::ComPtr<ID3D11Resource> res;
     rtv->GetResource(&res);
     if (!res) return false;
     if (FAILED(res.As(&outTex)) || !outTex) return false;
     outTex->GetDesc(&outDesc);
+    outViewFmt = (vdesc.Format != DXGI_FORMAT_UNKNOWN) ? vdesc.Format : outDesc.Format;
     return true;
 }
 
@@ -43,10 +48,14 @@ void GBufferTracker::observePrimaryMrtBind(ID3D11RenderTargetView* const* target
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> rtv0, rtv1, rtv2, rtv3;
     D3D11_TEXTURE2D_DESC d0{}, d1{}, d2{}, d3{};
-    if (!extractTexture2DFromRtv(targets[0], rtv0, d0) ||
-        !extractTexture2DFromRtv(targets[1], rtv1, d1) ||
-        !extractTexture2DFromRtv(targets[2], rtv2, d2) ||
-        !extractTexture2DFromRtv(targets[3], rtv3, d3)) {
+    DXGI_FORMAT vf0 = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT vf1 = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT vf2 = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT vf3 = DXGI_FORMAT_UNKNOWN;
+    if (!extractTexture2DFromRtv(targets[0], rtv0, d0, vf0) ||
+        !extractTexture2DFromRtv(targets[1], rtv1, d1, vf1) ||
+        !extractTexture2DFromRtv(targets[2], rtv2, d2, vf2) ||
+        !extractTexture2DFromRtv(targets[3], rtv3, d3, vf3)) {
         return;
     }
 
@@ -56,9 +65,11 @@ void GBufferTracker::observePrimaryMrtBind(ID3D11RenderTargetView* const* target
         d0.SampleDesc.Count != 1 || d1.SampleDesc.Count != 1 || d2.SampleDesc.Count != 1) {
         return;
     }
-    if (d0.Format != DXGI_FORMAT_R10G10B10A2_UNORM ||
-        d1.Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
-        d2.Format != DXGI_FORMAT_R8G8B8A8_UNORM) {
+    // Validate RTV view formats rather than raw texture formats because Cobra allocates
+    // G-Buffer textures as *_TYPELESS (e.g., R10G10B10A2_TYPELESS / R8G8B8A8_TYPELESS).
+    if (vf0 != DXGI_FORMAT_R10G10B10A2_UNORM ||
+        vf1 != DXGI_FORMAT_R8G8B8A8_UNORM ||
+        vf2 != DXGI_FORMAT_R8G8B8A8_UNORM) {
         return;
     }
 
@@ -66,6 +77,10 @@ void GBufferTracker::observePrimaryMrtBind(ID3D11RenderTargetView* const* target
     observedRtv1_ = rtv1;
     observedRtv2_ = rtv2;
     observedRtv3_ = rtv3;
+    observedRtv0ViewFmt_ = vf0;
+    observedRtv1ViewFmt_ = vf1;
+    observedRtv2ViewFmt_ = vf2;
+    observedRtv3ViewFmt_ = vf3;
     observedDepth_ = depthTex;
     observedDepthSrv_ = depthSrv;
     observedFrame_ = frameIndex;
@@ -74,15 +89,20 @@ void GBufferTracker::observePrimaryMrtBind(ID3D11RenderTargetView* const* target
 
 bool GBufferTracker::ensureCopyTarget(ID3D11Device* device,
                                       const D3D11_TEXTURE2D_DESC& srcDesc,
+                                      DXGI_FORMAT srvFormat,
                                       Microsoft::WRL::ComPtr<ID3D11Texture2D>& dstTex,
                                       Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& dstSrv,
                                       const char* debugName) {
     if (!device || srcDesc.Width == 0 || srcDesc.Height == 0) return false;
+    const DXGI_FORMAT resolvedSrvFmt = (srvFormat != DXGI_FORMAT_UNKNOWN) ? srvFormat : srcDesc.Format;
     if (dstTex && dstSrv) {
         D3D11_TEXTURE2D_DESC cur{};
         dstTex->GetDesc(&cur);
+        D3D11_SHADER_RESOURCE_VIEW_DESC curSrv{};
+        dstSrv->GetDesc(&curSrv);
         if (cur.Width == srcDesc.Width && cur.Height == srcDesc.Height &&
-            cur.Format == srcDesc.Format && sameDevice(dstTex.Get(), device)) {
+            cur.Format == srcDesc.Format && curSrv.Format == resolvedSrvFmt &&
+            sameDevice(dstTex.Get(), device)) {
             return true;
         }
     }
@@ -99,8 +119,15 @@ bool GBufferTracker::ensureCopyTarget(ID3D11Device* device,
     copyDesc.CPUAccessFlags = 0;
     copyDesc.MiscFlags = 0;
 
+    // Explicit SRV desc is mandatory when Cobra allocates *_TYPELESS G-Buffer textures.
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = resolvedSrvFmt;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MostDetailedMip = 0;
+    srvDesc.Texture2D.MipLevels = 1;
+
     if (FAILED(device->CreateTexture2D(&copyDesc, nullptr, &dstTex)) ||
-        FAILED(device->CreateShaderResourceView(dstTex.Get(), nullptr, &dstSrv))) {
+        FAILED(device->CreateShaderResourceView(dstTex.Get(), &srvDesc, &dstSrv))) {
         dstTex.Reset();
         dstSrv.Reset();
         return false;
@@ -170,15 +197,15 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
 
     if (captureAlbedo) {
         if (!sameDevice(observedRtv0_.Get(), device.Get()) ||
-            !ensureCopyTarget(device.Get(), d0, albedoCopyTex_, albedoCopySrv_, "EDPE_GBuffer_RTV0_Albedo")) {
+            !ensureCopyTarget(device.Get(), d0, observedRtv0ViewFmt_, albedoCopyTex_, albedoCopySrv_, "EDPE_GBuffer_RTV0_Albedo")) {
             return false;
         }
         context->CopyResource(albedoCopyTex_.Get(), observedRtv0_.Get());
     }
 
     if (captureNormalsMaterial) {
-        if (!ensureCopyTarget(device.Get(), d1, normalsCopyTex_, normalsCopySrv_, "EDPE_GBuffer_RTV1_Normals") ||
-            !ensureCopyTarget(device.Get(), d2, materialCopyTex_, materialCopySrv_, "EDPE_GBuffer_RTV2_Material")) {
+        if (!ensureCopyTarget(device.Get(), d1, observedRtv1ViewFmt_, normalsCopyTex_, normalsCopySrv_, "EDPE_GBuffer_RTV1_Normals") ||
+            !ensureCopyTarget(device.Get(), d2, observedRtv2ViewFmt_, materialCopyTex_, materialCopySrv_, "EDPE_GBuffer_RTV2_Material")) {
             return false;
         }
         context->CopyResource(normalsCopyTex_.Get(), observedRtv1_.Get());
@@ -194,10 +221,10 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
     return state_.recordLatch(
         frameIndex,
         d0.Width, d0.Height,
-        static_cast<uint32_t>(d0.Format),
-        static_cast<uint32_t>(d1.Format),
-        static_cast<uint32_t>(d2.Format),
-        static_cast<uint32_t>(d3.Format),
+        static_cast<uint32_t>(observedRtv0ViewFmt_ != DXGI_FORMAT_UNKNOWN ? observedRtv0ViewFmt_ : d0.Format),
+        static_cast<uint32_t>(observedRtv1ViewFmt_ != DXGI_FORMAT_UNKNOWN ? observedRtv1ViewFmt_ : d1.Format),
+        static_cast<uint32_t>(observedRtv2ViewFmt_ != DXGI_FORMAT_UNKNOWN ? observedRtv2ViewFmt_ : d2.Format),
+        static_cast<uint32_t>(observedRtv3ViewFmt_ != DXGI_FORMAT_UNKNOWN ? observedRtv3ViewFmt_ : d3.Format),
         rtv2Uav);
 }
 

@@ -15492,6 +15492,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
         s_hud_debug_view.load(std::memory_order_relaxed) ||
         (edpe::Config::instance().devMode && s_motion_class_debug_view.load(std::memory_order_relaxed)) ||
         (edpe::Config::instance().devMode && s_gbuffer_debug_view.load(std::memory_order_relaxed)) ||
+        edpe::Config::instance().gbufferSpecularAaEnabled ||
         edpe::FgRuntime::instance().isMotionNeeded();
     const auto current_frame = last_present_frame.load(std::memory_order_relaxed);
     bool is_scene_device_ctx = true;

@@ -62,6 +62,7 @@ public:
 private:
     bool ensureCopyTarget(ID3D11Device* device,
                           const D3D11_TEXTURE2D_DESC& srcDesc,
+                          DXGI_FORMAT srvFormat,
                           Microsoft::WRL::ComPtr<ID3D11Texture2D>& dstTex,
                           Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& dstSrv,
                           const char* debugName);
@@ -76,6 +77,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> observedRtv1_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> observedRtv2_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> observedRtv3_;
+    DXGI_FORMAT observedRtv0ViewFmt_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT observedRtv1ViewFmt_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT observedRtv2ViewFmt_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT observedRtv3ViewFmt_ = DXGI_FORMAT_UNKNOWN;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> observedDepth_;
     ID3D11ShaderResourceView* observedDepthSrv_ = nullptr; // Non-owning
     ID3D11Texture2D* observedEmissiveTex_ = nullptr;       // Non-owning

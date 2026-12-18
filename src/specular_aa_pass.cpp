@@ -138,14 +138,21 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
     liveRtv2Tex->GetDesc(&rtv2Desc);
     if (rtv2Desc.SampleDesc.Count != 1) return false;
 
+    // Cobra allocates RTV2 as R8G8B8A8_TYPELESS; CopyResource between R8G8B8A8_UNORM and
+    // R8G8B8A8_TYPELESS is valid in D3D11 because both belong to the same typeless family.
+    const DXGI_FORMAT effectiveRtv2Format =
+        (rtv2Desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS)
+            ? DXGI_FORMAT_R8G8B8A8_UNORM
+            : rtv2Desc.Format;
+
     const auto gate = evaluateSpecularAaGate(
         gbuffer, expectedFrame, rtv2Desc.Width, rtv2Desc.Height,
-        true, static_cast<uint32_t>(rtv2Desc.Format), isLoadingOrMenu, params);
+        true, static_cast<uint32_t>(effectiveRtv2Format), isLoadingOrMenu, params);
     if (!gate.shouldRun) {
         return false;
     }
 
-    if (!ensureScratch(rtv2Desc.Width, rtv2Desc.Height, rtv2Desc.Format)) {
+    if (!ensureScratch(rtv2Desc.Width, rtv2Desc.Height, effectiveRtv2Format)) {
         return false;
     }
 
