@@ -68,7 +68,7 @@ inline float computeGBufferReactiveValue(
     const float rough = clamp01Finite(perceptualRoughness, 1.0f);
     const float metal = clamp01Finite(metallic, 0.0f);
     const float nGrad = (isFiniteFloat(normalGradient) && normalGradient > 0.0f)
-        ? std::min(normalGradient, 4.0f)
+        ? (std::min)(normalGradient, 4.0f)
         : 0.0f;
 
     const float roughThresh = std::clamp(
@@ -85,7 +85,7 @@ inline float computeGBufferReactiveValue(
     }
 
     // Normal gradient / glint edge factor (suppresses flat matte surfaces).
-    const float edgeGrad = std::clamp((nGrad - gradThresh) / std::max(1.0f - gradThresh, 0.1f), 0.0f, 1.0f);
+    const float edgeGrad = std::clamp((nGrad - gradThresh) / (std::max)(1.0f - gradThresh, 0.1f), 0.0f, 1.0f);
 
     // Metallic surfaces with low roughness get a moderate baseline specular reactivity
     // (hangar SSR floors, ship hulls), boosted sharply on grazing normal discontinuities (Coriolis trusses).
@@ -99,7 +99,7 @@ inline float computeGBufferReactiveValue(
     const float strength = std::clamp(params.strength, 0.0f, 1.0f);
     const float gbufferReactive = std::clamp(rawSignal * strength, 0.0f, cap);
 
-    return std::max(baseReactive, gbufferReactive);
+    return (std::max)(baseReactive, gbufferReactive);
 }
 
 } // namespace edpe

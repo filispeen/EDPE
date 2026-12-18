@@ -172,4 +172,3 @@ int ContextCensusGetGBufferDebugMode();
 void ContextCensusSetGBufferNormalEncoding(int encoding);
 int ContextCensusGetGBufferNormalEncoding();
 bool ContextCensusGetGBufferDiagnostics(edpe::GBufferTrackerDiagnostics* outDiag);
-

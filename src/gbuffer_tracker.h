@@ -2,6 +2,12 @@
 
 #include "gbuffer_inputs.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <cstdint>

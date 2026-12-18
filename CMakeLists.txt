@@ -676,21 +676,25 @@ add_test(NAME dittosr_pass COMMAND dittosr_pass_test)
 # Intel XeSS logic & fail-open lifecycle unit test (no libxess.dll required).
 add_executable(gbuffer_inputs_test tests/gbuffer_inputs_test.cpp)
 target_compile_features(gbuffer_inputs_test PRIVATE cxx_std_20)
+target_compile_definitions(gbuffer_inputs_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(gbuffer_inputs_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_test(NAME gbuffer_inputs COMMAND gbuffer_inputs_test)
 
 add_executable(gbuffer_reactive_pass_test tests/gbuffer_reactive_pass_test.cpp)
 target_compile_features(gbuffer_reactive_pass_test PRIVATE cxx_std_20)
+target_compile_definitions(gbuffer_reactive_pass_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(gbuffer_reactive_pass_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_test(NAME gbuffer_reactive_pass COMMAND gbuffer_reactive_pass_test)
 
 add_executable(specular_aa_pass_test tests/specular_aa_pass_test.cpp)
 target_compile_features(specular_aa_pass_test PRIVATE cxx_std_20)
+target_compile_definitions(specular_aa_pass_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(specular_aa_pass_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_test(NAME specular_aa_pass COMMAND specular_aa_pass_test)
 
 add_executable(nvidia_dlss_nr_test tests/nvidia_dlss_nr_test.cpp src/nvidia_dlss_nr_backend.cpp)
 target_compile_features(nvidia_dlss_nr_test PRIVATE cxx_std_20)
+target_compile_definitions(nvidia_dlss_nr_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(nvidia_dlss_nr_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_test(NAME nvidia_dlss_nr COMMAND nvidia_dlss_nr_test)
 

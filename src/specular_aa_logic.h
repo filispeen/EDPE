@@ -73,11 +73,11 @@ inline float filterRoughnessTokuyoshiKaplanyan(
         isFiniteFloat(maxKernelVariance) ? maxKernelVariance : 0.18f,
         0.0f, 1.0f);
     const float sigma2 = std::clamp(varianceScale, 0.0f, 1.0f);
-    const float traceSigma = std::min(normalDerivSq, 8.0f);
-    const float kernelVar = std::min(2.0f * sigma2 * traceSigma, kappa);
+    const float traceSigma = (std::min)(normalDerivSq, 8.0f);
+    const float kernelVar = (std::min)(2.0f * sigma2 * traceSigma, kappa);
     const float filteredSq = std::clamp(r * r + kernelVar, 0.0f, 1.0f);
     const float filtered = std::sqrt(filteredSq);
-    return std::clamp(std::max(r, filtered), 0.0f, 1.0f);
+    return std::clamp((std::max)(r, filtered), 0.0f, 1.0f);
 }
 
 } // namespace edpe
