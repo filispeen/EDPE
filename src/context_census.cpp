@@ -1914,11 +1914,36 @@ static bool isPauseOrModalMenuActive(unsigned long long frame) {
 }
 static std::atomic<unsigned long long> s_last_offscreen_upscale_frame{~0ull};
 
+static std::atomic<ID3D11Device*> s_wrapped_device_wrapper{nullptr};
+static std::atomic<ID3D11Device*> s_wrapped_device_native{nullptr};
+
+static void registerWrappedDeviceAlias(ID3D11Device* wrapper, ID3D11Device* native) {
+    if (!wrapper || !native || wrapper == native) return;
+    if (s_wrapped_device_wrapper.load(std::memory_order_acquire) == wrapper &&
+        s_wrapped_device_native.load(std::memory_order_acquire) == native) {
+        return;
+    }
+    s_wrapped_device_native.store(native, std::memory_order_release);
+    s_wrapped_device_wrapper.store(wrapper, std::memory_order_release);
+    wchar_t msg[192]{};
+    swprintf_s(msg, L"EDPE: detected wrapped D3D11 device alias (wrapper=%p -> native=%p)",
+        wrapper, native);
+    EdpeLog(msg);
+}
+
+static bool areEquivalentD3D11Devices(ID3D11Device* a, ID3D11Device* b) noexcept {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    ID3D11Device* const w = s_wrapped_device_wrapper.load(std::memory_order_acquire);
+    ID3D11Device* const n = s_wrapped_device_native.load(std::memory_order_acquire);
+    return (w && n) && ((a == w && b == n) || (a == n && b == w));
+}
+
 static bool sameD3D11Device(ID3D11DeviceChild* child, ID3D11Device* expectedDevice) {
     if (!child || !expectedDevice) return false;
     Microsoft::WRL::ComPtr<ID3D11Device> dev;
     child->GetDevice(&dev);
-    return dev && dev.Get() == expectedDevice;
+    return dev && areEquivalentD3D11Devices(dev.Get(), expectedDevice);
 }
 
 bool isLdrSceneColorFormat(DXGI_FORMAT fmt);
@@ -13054,7 +13079,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             s_last_reconstructed_output->GetDevice(&lastDev);
             Microsoft::WRL::ComPtr<ID3D11Device> pbDev;
             presentBackbuffer->GetDevice(&pbDev);
-            if (lastDev && pbDev && lastDev.Get() == pbDev.Get()) {
+            if (lastDev && pbDev && areEquivalentD3D11Devices(lastDev.Get(), pbDev.Get())) {
                 D3D11_TEXTURE2D_DESC curDesc{}, pbDesc{};
                 s_last_reconstructed_output->GetDesc(&curDesc);
                 presentBackbuffer->GetDesc(&pbDesc);
@@ -13150,7 +13175,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     if (ldrCandidate) {
         Microsoft::WRL::ComPtr<ID3D11Device> ldrDev;
         ldrCandidate->GetDevice(&ldrDev);
-        if (!ldrDev || ldrDev.Get() != sceneDevice.Get()) {
+        if (!ldrDev || !areEquivalentD3D11Devices(ldrDev.Get(), sceneDevice.Get())) {
             ldrCandidate = nullptr;
         }
     }
@@ -13234,7 +13259,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             s_debounced_offscreen_color->GetDevice(&debDev);
             D3D11_TEXTURE2D_DESC debDesc{};
             s_debounced_offscreen_color->GetDesc(&debDesc);
-            validDebounced = (debDev.Get() == sceneDevice.Get() &&
+            validDebounced = (areEquivalentD3D11Devices(debDev.Get(), sceneDevice.Get()) &&
                               debDesc.Width == depthDesc.Width &&
                               debDesc.Height == depthDesc.Height);
         }
@@ -13290,7 +13315,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         Microsoft::WRL::ComPtr<ID3D11Device> colorDev;
         chosenColor->GetDevice(&colorDev);
         chosenColor->GetDesc(&srcColorDesc);
-        if (!colorDev || colorDev.Get() != sceneDevice.Get() ||
+        if (!colorDev || !areEquivalentD3D11Devices(colorDev.Get(), sceneDevice.Get()) ||
             srcColorDesc.Width != depthDesc.Width || srcColorDesc.Height != depthDesc.Height) {
             resetTemporalPathDebounce();
             if (!isSubNative && !dimsDifferFromBb) {
@@ -13314,7 +13339,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     // (ESC menu, Main Menu, cursor) are preserved regardless of s_preserve_native_ui.
     const bool needBackbufferIn = true;
 
-    const bool crossDevice = (sceneDevice.Get() != presentDevice.Get());
+    const bool crossDevice = !areEquivalentD3D11Devices(sceneDevice.Get(), presentDevice.Get());
     if (crossDevice && edpe::isSmoothMotionDetected()) {
         static bool s_logged_sm_skip = false;
         if (!s_logged_sm_skip) {
@@ -13337,6 +13362,13 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         if (!sceneBridgeLock.acquire()) return;
         context = sceneCtxHolder.Get();
         backbuffer = s_shared_bb_scene.Get();
+    } else if (sceneDevice.Get() != presentDevice.Get()) {
+        // Wrapped proxy context (e.g. EDHM / 3Dmigoto HackerContext) backed by the same native
+        // D3D11 device: unwrap to the native immediate context for direct zero-copy evaluation.
+        sceneDevice->GetImmediateContext(&sceneCtxHolder);
+        if (sceneCtxHolder) {
+            context = sceneCtxHolder.Get();
+        }
     }
 
     ID3D11Texture2D* colorSource = chosenIsBackbuffer ? backbuffer : chosenColor;
@@ -15481,7 +15513,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
             Microsoft::WRL::ComPtr<ID3D11Device> ctxDev, sceneDev;
             context->GetDevice(&ctxDev);
             motion_color_source->GetDevice(&sceneDev);
-            if (ctxDev && sceneDev && ctxDev.Get() != sceneDev.Get()) {
+            if (ctxDev && sceneDev && !areEquivalentD3D11Devices(ctxDev.Get(), sceneDev.Get())) {
                 is_scene_device_ctx = false;
             }
         }
@@ -15706,7 +15738,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                     s_hud_mask_texture &&
                     swapW > 0 && swapH > 0 &&
                     s_hud_mask_width == swapW && s_hud_mask_height == swapH &&
-                    s_hud_mask_device == s_scene_device.load(std::memory_order_relaxed);
+                    areEquivalentD3D11Devices(s_hud_mask_device, s_scene_device.load(std::memory_order_relaxed));
                 if (!hudMaskReady) {
                     Microsoft::WRL::ComPtr<ID3D11Device> dev;
                     context->GetDevice(&dev);
@@ -15966,6 +15998,13 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
             ID3D11Device* sceneDevice = nullptr;
             context->GetDevice(&sceneDevice);
             if (sceneDevice) {
+                if (dsv) {
+                    Microsoft::WRL::ComPtr<ID3D11Device> dsvDevice;
+                    dsv->GetDevice(&dsvDevice);
+                    if (dsvDevice && dsvDevice.Get() != sceneDevice) {
+                        registerWrappedDeviceAlias(sceneDevice, dsvDevice.Get());
+                    }
+                }
                 s_scene_device.store(sceneDevice, std::memory_order_release);
                 SetPrimaryD3D11Device(sceneDevice, context);
             }
@@ -18636,6 +18675,8 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     }
     s_primary_hook_ctx.store(nullptr, std::memory_order_release);
     s_primary_table_index.store(kMaxHookedTables, std::memory_order_release);
+    s_wrapped_device_wrapper.store(nullptr, std::memory_order_release);
+    s_wrapped_device_native.store(nullptr, std::memory_order_release);
     s_primary_live_table.store(nullptr, std::memory_order_release);
     s_primary_vtable_hook.store(nullptr, std::memory_order_release);
     s_primary_live_mode.store(false, std::memory_order_release);
