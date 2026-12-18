@@ -463,12 +463,12 @@ Use this checklist on a live Windows 10/11 machine running *Elite Dangerous: Ody
 | `Clustered Deferred Lighting` | `Pass 23-24` | _pending PIX_ | `>= 0.50 ms` | _pending_ |
 | `SpotShadowAtlasScale` (Spot-Shadow Atlas) | Local Spot Shadows | _pending PIX_ | `>= 0.50 ms` | _pending_ |
 
-| `GPU-02` State-Bind Slot (`300f` window in `edpe.log`) | Redundant / Total | Redundant % | Gate (`>= 15%`) | Phase 2 Filtering Verdict |
+| `GPU-02` State-Bind Slot (`300f` window in `edpe.log`, RTX 3060 1440p concourse) | Redundant / Total | Redundant % | Gate (`>= 15%`) | Phase 2 Filtering Verdict |
 | :--- | :--- | :--- | :--- | :--- |
-| `PSSetShader` | _pending_ | _pending_ | `>= 15.0%` | _pending_ |
-| `RSSetState` | _pending_ | _pending_ | `>= 15.0%` | _pending_ |
-| `OMSetBlendState` | _pending_ | _pending_ | `>= 15.0%` | _pending_ |
-| `PSSetSamplers` (post-remap) | _pending_ | _pending_ | `>= 15.0%` | _pending_ |
+| `PSSetShader` | `0 / 412,959–562,630` | `0.0%` | `>= 15.0%` | `NO-GO` (Cobra already filters) |
+| `RSSetState` | `0 / 25,130–36,185` | `0.0%` | `>= 15.0%` | `NO-GO` (Cobra already filters) |
+| `OMSetBlendState` | `0 / 63,711–81,838` | `0.0%` | `>= 15.0%` | `NO-GO` (Cobra already filters) |
+| `PSSetSamplers` (post-remap) | `315,072–413,245 / 336,898–438,781` | `93.5%–94.7%` | `>= 15.0%` | **`GO`** (`[Optimizations] StateFilter=1`, ~1,170–1,380 calls/frame) |
 
 ## 8. Rejected, low-ROI, and out-of-scope approaches (kill-list)
 

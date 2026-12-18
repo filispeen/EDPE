@@ -310,6 +310,14 @@ static std::atomic<edpe::VTableHook*> s_primary_vtable_hook{nullptr};
 static std::atomic<bool> s_primary_live_mode{false};
 static edpe::ContextShadowState s_primary_shadow_state{};
 static std::atomic<bool> s_state_bind_stats_active{false};
+static std::atomic<bool> s_state_filter_active{false};
+static std::atomic<bool> s_state_filter_overlay_warned{false};
+static bool detectThirdPartyD3d11Overlay() noexcept {
+    if (!edpe::Config::instance().chainDxgiDll.empty()) return true;
+    return GetModuleHandleW(L"ReShade64.dll") != nullptr ||
+           GetModuleHandleW(L"dxgi_reshade.dll") != nullptr ||
+           GetModuleHandleW(L"RTSSHooks64.dll") != nullptr;
+}
 static uint32_t s_state_bind_stats_frames = 0u;
 static std::atomic<uint64_t> s_shadow_vs_epoch{1u};
 static uint64_t s_seen_shadow_vs_epoch = 0u;
@@ -16510,14 +16518,26 @@ void STDMETHODCALLTYPE observedPSSetSamplers(
             boundSamplers = remapped;
         }
     }
-    forward(context, StartSlot, NumSamplers, boundSamplers);
-    if (!s_state_bind_stats_active.load(std::memory_order_relaxed)) return;
-    if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+    const bool filterActive = s_state_filter_active.load(std::memory_order_relaxed);
+    const bool statsActive = s_state_bind_stats_active.load(std::memory_order_relaxed);
+    const bool isPrimary = context && context == s_primary_hook_ctx.load(std::memory_order_acquire);
+    const bool inEdpe = g_is_evaluating_upscaler.load(std::memory_order_relaxed) ||
+                        s_in_edpe_present.load(std::memory_order_relaxed);
+    if (filterActive && isPrimary) {
         syncPrimaryShadowEpoch();
-        if (g_is_evaluating_upscaler.load(std::memory_order_relaxed)) {
+        if (inEdpe) {
+            s_primary_shadow_state.invalidatePsSamplers();
+        } else if (s_primary_shadow_state.onPSSetSamplers(StartSlot, NumSamplers, boundSamplers, statsActive)) {
+            return;
+        }
+    }
+    forward(context, StartSlot, NumSamplers, boundSamplers);
+    if (!filterActive && statsActive && isPrimary) {
+        syncPrimaryShadowEpoch();
+        if (inEdpe) {
             s_primary_shadow_state.invalidate();
         } else {
-            s_primary_shadow_state.onPSSetSamplers(StartSlot, NumSamplers, boundSamplers);
+            s_primary_shadow_state.onPSSetSamplers(StartSlot, NumSamplers, boundSamplers, true);
         }
     }
 }
@@ -17379,15 +17399,23 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         s_primary_shadow_state.invalidate();
         const bool bindStatsActive = edpe::Config::instance().devMode || edpe::Profiler::instance().isEnabled();
         s_state_bind_stats_active.store(bindStatsActive, std::memory_order_relaxed);
+        bool stateFilterActive = edpe::Config::instance().stateFilterEnabled;
+        if (stateFilterActive && detectThirdPartyD3d11Overlay()) {
+            stateFilterActive = false;
+            if (!s_state_filter_overlay_warned.exchange(true, std::memory_order_relaxed)) {
+                EdpeLog(L"EDPE: GPU-02 StateFilter auto-disabled (third-party overlay or chained DXGI proxy detected)");
+            }
+        }
+        s_state_filter_active.store(stateFilterActive, std::memory_order_relaxed);
         if (bindStatsActive) {
             ++s_state_bind_stats_frames;
             if (s_state_bind_stats_frames >= 300u) {
                 const auto bs = s_primary_shadow_state.takeBindStats();
                 s_state_bind_stats_frames = 0u;
-                wchar_t bindMsg[320];
+                wchar_t bindMsg[352];
                 swprintf_s(bindMsg,
-                    L"EDPE PROFILE_SUB (300f GPU-02) frame=%llu | PS=%llu/%llu (%.1f%%) RS=%llu/%llu (%.1f%%) BS=%llu/%llu (%.1f%%) PSSamp=%llu/%llu (%.1f%%)",
-                    frame,
+                    L"EDPE PROFILE_SUB (300f GPU-02) frame=%llu filter=%u | PS=%llu/%llu (%.1f%%) RS=%llu/%llu (%.1f%%) BS=%llu/%llu (%.1f%%) PSSamp=%llu/%llu (%.1f%%)",
+                    frame, stateFilterActive ? 1u : 0u,
                     static_cast<unsigned long long>(bs.ps.redundant), static_cast<unsigned long long>(bs.ps.total), bs.ps.redundantPercent(),
                     static_cast<unsigned long long>(bs.rs.redundant), static_cast<unsigned long long>(bs.rs.total), bs.rs.redundantPercent(),
                     static_cast<unsigned long long>(bs.bs.redundant), static_cast<unsigned long long>(bs.bs.total), bs.bs.redundantPercent(),
@@ -18710,6 +18738,8 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     original_swap_ctx_state.store(nullptr, std::memory_order_release);
     s_primary_shadow_state.invalidate();
     s_state_bind_stats_active.store(false, std::memory_order_release);
+    s_state_filter_active.store(false, std::memory_order_release);
+    s_state_filter_overlay_warned.store(false, std::memory_order_release);
     s_state_bind_stats_frames = 0u;
     (void)s_primary_shadow_state.takeBindStats();
     s_primary_ctx_data.store(nullptr, std::memory_order_release);

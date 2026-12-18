@@ -38,8 +38,9 @@ struct StateBindStats {
 
 // POD + non-owning shadow state tracked on the primary immediate D3D11 context.
 // Never store or dereference raw ID3D11DepthStencilState* pointers (avoids ABA/dangling pointers).
-// Non-owning PS/RS/BS/Sampler pointers are strictly guarded by atomic creation epochs (ABA-safe)
-// and are used solely for DEV=1 / EnableProfiler=1 duplicate-bind telemetry (GPU-02 Phase 1).
+// Non-owning PS/RS/BS/Sampler pointers are strictly guarded by atomic creation epochs (ABA-safe).
+// PS/RS/BS are telemetry-only (0.0% redundant in live Cobra concourse captures); PSSetSamplers
+// (~94% redundant post-remap) supports opt-in active filtering via [Optimizations] StateFilter=1.
 struct ContextShadowState {
     static constexpr uint32_t kMaxPsSamplers = 16u;
 
