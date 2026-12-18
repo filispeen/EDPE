@@ -1,6 +1,7 @@
 #pragma once
 
 #include "temporal_math.h"
+#include "gbuffer_inputs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -138,6 +139,9 @@ struct TemporalFrameInputs {
 
     ID3D11Texture2D* exposure = nullptr;
     ID3D11ShaderResourceView* exposureSrv = nullptr;
+
+    // Optional vendor-neutral G-Buffer handles latched at Pass 10 exit (Phase 18.1).
+    GBufferFrameInputs gbuffer{};
 
     // Dimensions.
     uint32_t renderWidth = 0;

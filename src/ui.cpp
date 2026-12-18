@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "log.h"
 #include "context_census.h"
+#include "gbuffer_inputs.h"
 #include "ui_layer.h"
 #include "upscaler_backend.h"
 #include "d3d11_flip_model.h"
@@ -4023,7 +4024,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             fg_debug_label = "DLSS-G Debug View (DEV)";
                         }
                         const char* debug_view_items_dev[] = {
-                            "None", "Subpixel Jitter", "Motion Class (DEV)", fg_debug_label
+                            "None", "Subpixel Jitter", "Motion Class (DEV)", fg_debug_label,
+                            "G-Buffer Albedo (RTV0) (DEV)",
+                            "G-Buffer Normals (RTV1) (DEV)",
+                            "G-Buffer Roughness/Metal (RTV2) (DEV)",
+                            "G-Buffer Normal |N| Error (RTV1) (DEV)"
                         };
                         const char* debug_view_items_user[] = {
                             "None", "Subpixel Jitter"
@@ -4032,6 +4037,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         if (ContextCensusGetJitterDebugView()) current_debug_view = 1;
                         else if (cfg.devMode && ContextCensusGetMotionClassDebugView()) current_debug_view = 2;
                         else if (cfg.devMode && edpe::FgRuntime::instance().fgDebugView()) current_debug_view = 3;
+                        else if (cfg.devMode && ContextCensusGetGBufferDebugView()) {
+                            current_debug_view = 3 + std::clamp(ContextCensusGetGBufferDebugMode(), 1, 4);
+                        }
 
                         const char* const* items = cfg.devMode ? debug_view_items_dev : debug_view_items_user;
                         const int item_count = cfg.devMode ? IM_ARRAYSIZE(debug_view_items_dev) : IM_ARRAYSIZE(debug_view_items_user);
@@ -4039,9 +4047,14 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             const bool enable_jitter_debug = (current_debug_view == 1);
                             const bool enable_mc_debug = cfg.devMode && (current_debug_view == 2);
                             const bool enable_fg_debug = cfg.devMode && (current_debug_view == 3);
+                            const bool enable_gb_debug = cfg.devMode && (current_debug_view >= 4 && current_debug_view <= 7);
                             ContextCensusSetHudDebugView(false);
                             ContextCensusSetJitterDebugView(enable_jitter_debug);
                             ContextCensusSetMotionClassDebugView(enable_mc_debug);
+                            ContextCensusSetGBufferDebugView(enable_gb_debug);
+                            if (enable_gb_debug) {
+                                ContextCensusSetGBufferDebugMode(current_debug_view - 3);
+                            }
                             edpe::FgRuntime::instance().setFgDebugView(enable_fg_debug);
                         }
                         if (cfg.devMode && edpe::FgRuntime::instance().fgDebugView()) {
@@ -4067,6 +4080,22 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 }
                                 const uint32_t refusals = counts[2] + counts[3] + counts[7];
                                 ImGui::TextDisabled("Refusals (CockpitStatic+Disoccluded+Reset): %.1f%%", refusals * inv);
+                            }
+                        } else if (cfg.devMode && ContextCensusGetGBufferDebugView()) {
+                            TextDisabledWrapped("Phase 18.1 G-Buffer Audit (captured at Pass 10 exit before Pass 23 lighting / Pass 35 UiLayer). Normal |N| Error highlights |N| in [0.99, 1.01] in green and out-of-range in red.");
+                            static const char* const kNormalEncItems[] = { "Biased RGB (n*2-1)", "Octahedral RG", "Stereographic RG" };
+                            int encIdx = ContextCensusGetGBufferNormalEncoding();
+                            if (ImGui::Combo("RTV1 Normal Unpack (DEV)", &encIdx, kNormalEncItems, IM_ARRAYSIZE(kNormalEncItems))) {
+                                ContextCensusSetGBufferNormalEncoding(encIdx);
+                            }
+                            edpe::GBufferTrackerDiagnostics gbDiag{};
+                            if (ContextCensusGetGBufferDiagnostics(&gbDiag)) {
+                                ImGui::TextDisabled("G-Buffer: %ux%u | RTV0=%u RTV1=%u RTV2=%u (UAV=%d) | Latches=%llu",
+                                    gbDiag.width, gbDiag.height, gbDiag.rtv0Format, gbDiag.rtv1Format,
+                                    gbDiag.rtv2Format, gbDiag.rtv2SupportsUav ? 1 : 0,
+                                    static_cast<unsigned long long>(gbDiag.latchCount));
+                            } else {
+                                ImGui::TextDisabled("G-Buffer: waiting for primary 4-MRT Pass 10 exit latch...");
                             }
                         } else if (current_debug_view == 1) {
                             TextDisabledWrapped("Dims and desaturates the game view while highlighting subpixel jitter pixels in green.");

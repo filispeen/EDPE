@@ -33,6 +33,8 @@
 #include "jitter_debug_pass.h"
 #include "motion_class_debug_pass.h"
 #include "hud_debug_pass.h"
+#include "gbuffer_tracker.h"
+#include "gbuffer_debug_pass.h"
 #include "linear_blit_pass.h"
 #include "jitter_view_recorder.h"
 #include "profiler.h"
@@ -2252,6 +2254,12 @@ std::atomic<float> s_sharpness{0.0f};
 
 std::atomic<bool> s_jitter_debug_view{false};
 std::atomic<bool> s_motion_class_debug_view{false};
+std::atomic<bool> s_gbuffer_debug_view{false};
+std::atomic<int> s_gbuffer_debug_mode{1};
+std::atomic<int> s_gbuffer_normal_encoding{0};
+static edpe::GBufferTracker s_gbuffer_tracker;
+static Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_gbuffer_debug_backbuffer_rtv;
+static ID3D11Texture2D* s_gbuffer_debug_cached_backbuffer = nullptr;
 edpe::MotionClassStats s_motion_class_stats{};
 std::atomic<float> s_jitter_debug_sensitivity{1.5f};
 std::atomic<float> s_jitter_debug_threshold{0.02f};
@@ -2347,6 +2355,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 void renderJitterDebugView(ID3D11DeviceContext* context, unsigned long long rendered, ID3D11Texture2D* backbuffer);
 void renderHudDebugView(ID3D11DeviceContext* context, unsigned long long rendered, ID3D11Texture2D* backbuffer);
 void renderMotionClassDebugView(ID3D11DeviceContext* context, unsigned long long rendered, ID3D11Texture2D* backbuffer);
+void renderGBufferDebugView(ID3D11DeviceContext* context, unsigned long long rendered, ID3D11Texture2D* backbuffer);
 void rearmContextHooks();
 
 static ID3D11RenderTargetView* s_cached_hdr_rtv0 = nullptr;
@@ -11869,6 +11878,21 @@ void queueMotionColor(ID3D11DeviceContext* context, unsigned long long frame) {
     EdpeLog(message);
 }
 
+static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context, unsigned long long current_frame) {
+    const bool wantDebugView = edpe::Config::instance().devMode && s_gbuffer_debug_view.load(std::memory_order_relaxed);
+    if (!wantDebugView) return;
+    edpe::GBufferEncodingProfile prof{};
+    prof.normalEncoding = static_cast<edpe::GBufferNormalEncoding>(
+        std::clamp(s_gbuffer_normal_encoding.load(std::memory_order_relaxed), 0, 2));
+    s_gbuffer_tracker.setEncodingProfile(prof);
+    s_gbuffer_tracker.latchAtPass10Exit(
+        context, current_frame,
+        /*captureAlbedo=*/wantDebugView,
+        /*captureNormalsMaterial=*/wantDebugView,
+        s_emissive_rtv3_tex.Get(), s_emissive_rtv3_srv.Get(),
+        motion_pass ? motion_pass->canonicalDepth() : nullptr);
+}
+
 static void captureEmissiveRtv3ForReactive(ID3D11DeviceContext* context, unsigned long long current_frame) {
     if (!s_emissive_reactive_enabled.load(std::memory_order_relaxed)) return;
     if (!context || !motion_color_source || motion_color_frame != current_frame) return;
@@ -15279,6 +15303,49 @@ void renderHudDebugView(ID3D11DeviceContext* context, unsigned long long rendere
     }
 }
 
+void renderGBufferDebugView(ID3D11DeviceContext* context, unsigned long long rendered, ID3D11Texture2D* backbuffer) {
+    if (!context || !backbuffer || !edpe::Config::instance().devMode) return;
+    if (!s_gbuffer_debug_view.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::recursive_mutex> sceneLock(g_scene_ctx_mutex);
+    const UINT sceneW = s_observed_scene_width.load(std::memory_order_relaxed);
+    const UINT sceneH = s_observed_scene_height.load(std::memory_order_relaxed);
+    edpe::GBufferFrameInputs gb = s_gbuffer_tracker.currentInputs(rendered, sceneW, sceneH);
+    if (!gb.isValid()) return;
+    if (!gb.depthSrv && motion_pass) {
+        gb.depthSrv = motion_pass->canonicalDepth();
+    }
+    D3D11_TEXTURE2D_DESC bbDesc{};
+    backbuffer->GetDesc(&bbDesc);
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    backbuffer->GetDevice(&device);
+    if (!device || (gb.packedNormalsTex && !sameD3D11Device(gb.packedNormalsTex, device.Get()))) return;
+    static ID3D11Device* s_gb_dbg_device = nullptr;
+    static std::unique_ptr<edpe::GBufferDebugPass> s_gb_dbg_pass;
+    if (s_gb_dbg_device != device.Get()) {
+        s_gbuffer_debug_backbuffer_rtv.Reset();
+        s_gbuffer_debug_cached_backbuffer = nullptr;
+        s_gb_dbg_pass.reset();
+        s_gb_dbg_device = device.Get();
+    }
+    if (s_gbuffer_debug_cached_backbuffer != backbuffer || !s_gbuffer_debug_backbuffer_rtv) {
+        s_gbuffer_debug_cached_backbuffer = backbuffer;
+        s_gbuffer_debug_backbuffer_rtv.Reset();
+        if (FAILED(device->CreateRenderTargetView(backbuffer, nullptr, &s_gbuffer_debug_backbuffer_rtv))) {
+            return;
+        }
+    }
+    if (!s_gb_dbg_pass) {
+        auto pass = std::make_unique<edpe::GBufferDebugPass>();
+        if (!pass->initialize(device.Get(), context)) return;
+        s_gb_dbg_pass = std::move(pass);
+    }
+    const int modeInt = std::clamp(s_gbuffer_debug_mode.load(std::memory_order_relaxed), 1, 4);
+    s_gb_dbg_pass->render(context, gb, s_gbuffer_debug_backbuffer_rtv.Get(),
+                          bbDesc.Width, bbDesc.Height,
+                          static_cast<edpe::GBufferDebugMode>(modeInt));
+    rearmContextHooks();
+}
+
 void logSnapshotColorTarget(size_t depth_index, unsigned bind_ordinal, UINT count,
     ID3D11RenderTargetView* const* targets) {
     wchar_t message[192];
@@ -15344,6 +15411,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
         s_jitter_debug_view.load(std::memory_order_relaxed) ||
         s_hud_debug_view.load(std::memory_order_relaxed) ||
         (edpe::Config::instance().devMode && s_motion_class_debug_view.load(std::memory_order_relaxed)) ||
+        (edpe::Config::instance().devMode && s_gbuffer_debug_view.load(std::memory_order_relaxed)) ||
         edpe::FgRuntime::instance().isMotionNeeded();
     const auto current_frame = last_present_frame.load(std::memory_order_relaxed);
     bool is_scene_device_ctx = true;
@@ -15518,6 +15586,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
             s_visor_separation_active_pass = false;
             s_holo_motion_mask_pass = false;
             captureEmissiveRtv3ForReactive(context, current_frame);
+            latchGBufferAtPass10Exit(context, current_frame);
             if (motion_pair_active && !motion_color_first_exit_logged) {
                 motion_color_first_exit_logged = true;
                 wchar_t message[160];
@@ -15531,6 +15600,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
         } else if (is_hdr_slot0) {
             if (motion_color_bound) {
                 captureEmissiveRtv3ForReactive(context, current_frame);
+                latchGBufferAtPass10Exit(context, current_frame);
             }
             // Transitioned from 4-MRT G-buffer (Binds 1-3) to RTV0 deferred lighting/HUD (Binds 4-7)
             s_inside_main_scene.store(false, std::memory_order_release);
@@ -15868,6 +15938,9 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                 s_gbuffer_resources[slot] = gbRes;
                 if (gbRes) gbRes->Release();
             }
+            s_gbuffer_tracker.observePrimaryMrtBind(
+                targets, count, scene_depth_source.Get(), nullptr,
+                current_frame, s_scene_cb_bytes.load(std::memory_order_relaxed));
             scene_ldr_source.Reset();
             scene_ldr_frame = ~0ull;
 
@@ -17205,6 +17278,9 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                 if (edpe::Config::instance().devMode && s_motion_class_debug_view.load(std::memory_order_relaxed)) {
                     renderMotionClassDebugView(context, rendered_frame, backbuffer.Get());
                 }
+                if (edpe::Config::instance().devMode && s_gbuffer_debug_view.load(std::memory_order_relaxed)) {
+                    renderGBufferDebugView(context, rendered_frame, backbuffer.Get());
+                }
                 s_hud_mask_latest_draws.store(s_hud_draws_replayed_frame, std::memory_order_relaxed);
                 if (s_hud_draws_replayed_frame == 0) {
                     s_hud_mask_latest_coverage.store(0.0f, std::memory_order_relaxed);
@@ -18122,6 +18198,9 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     s_debug_cached_backbuffer = nullptr;
     s_hud_debug_backbuffer_rtv.Reset();
     s_hud_debug_cached_backbuffer = nullptr;
+    s_gbuffer_debug_backbuffer_rtv.Reset();
+    s_gbuffer_debug_cached_backbuffer = nullptr;
+    s_gbuffer_tracker.onResize();
     s_swapchain_backbuffer.store(nullptr, std::memory_order_relaxed);
     resetTemporalPathDebounce();
     resetSharedBackbufferBridge();
@@ -18268,6 +18347,9 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_teleport_hold_state.reset();
         s_cut_rejection_streak = 0;
         s_gbuffer_resources = {};
+        s_gbuffer_tracker.shutdown();
+        s_gbuffer_debug_backbuffer_rtv.Reset();
+        s_gbuffer_debug_cached_backbuffer = nullptr;
         s_observed_scene_width.store(0, std::memory_order_relaxed);
         s_observed_scene_height.store(0, std::memory_order_relaxed);
         s_observed_scene_frame = ~0ull;
@@ -18837,6 +18919,7 @@ ID3D11RenderTargetView* ContextCensusGetBackbufferCopyRtv() {
 void ContextCensusSetJitterDebugView(bool enable) {
     if (enable) {
         s_motion_class_debug_view.store(false, std::memory_order_relaxed);
+        s_gbuffer_debug_view.store(false, std::memory_order_relaxed);
         edpe::FgRuntime::instance().setFgDebugView(false);
     }
     s_jitter_debug_view.store(enable, std::memory_order_relaxed);
@@ -18845,6 +18928,37 @@ void ContextCensusSetJitterDebugView(bool enable) {
 
 void ContextCensusSetMotionClassDebugView(bool enable) {
     s_motion_class_debug_view.store(enable, std::memory_order_relaxed);
+}
+
+void ContextCensusSetGBufferDebugView(bool enable) {
+    s_gbuffer_debug_view.store(enable, std::memory_order_relaxed);
+}
+
+bool ContextCensusGetGBufferDebugView() {
+    return s_gbuffer_debug_view.load(std::memory_order_relaxed);
+}
+
+void ContextCensusSetGBufferDebugMode(int mode) {
+    s_gbuffer_debug_mode.store(std::clamp(mode, 1, 4), std::memory_order_relaxed);
+}
+
+int ContextCensusGetGBufferDebugMode() {
+    return s_gbuffer_debug_mode.load(std::memory_order_relaxed);
+}
+
+void ContextCensusSetGBufferNormalEncoding(int encoding) {
+    s_gbuffer_normal_encoding.store(std::clamp(encoding, 0, 2), std::memory_order_relaxed);
+}
+
+int ContextCensusGetGBufferNormalEncoding() {
+    return s_gbuffer_normal_encoding.load(std::memory_order_relaxed);
+}
+
+bool ContextCensusGetGBufferDiagnostics(edpe::GBufferTrackerDiagnostics* outDiag) {
+    if (!outDiag) return false;
+    std::lock_guard<std::recursive_mutex> sceneLock(g_scene_ctx_mutex);
+    *outDiag = s_gbuffer_tracker.diagnostics();
+    return outDiag->hasValidLatch;
 }
 
 bool ContextCensusGetMotionClassDebugView() {

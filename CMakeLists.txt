@@ -192,6 +192,8 @@ add_library(EDPE_CORE STATIC
     src/fg_integration.cpp
     src/fg_ui_pack_pass.cpp
     src/frame_limiter.cpp
+    src/gbuffer_debug_pass.cpp
+    src/gbuffer_tracker.cpp
     src/hud_debug_pass.cpp
     src/intel_xess_engine.cpp
     src/latency_manager.cpp
@@ -669,6 +671,11 @@ target_link_libraries(dittosr_pass_test PRIVATE EDPE_CORE d3d11 dxgi)
 add_test(NAME dittosr_pass COMMAND dittosr_pass_test)
 
 # Intel XeSS logic & fail-open lifecycle unit test (no libxess.dll required).
+add_executable(gbuffer_inputs_test tests/gbuffer_inputs_test.cpp)
+target_compile_features(gbuffer_inputs_test PRIVATE cxx_std_20)
+target_include_directories(gbuffer_inputs_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+add_test(NAME gbuffer_inputs COMMAND gbuffer_inputs_test)
+
 add_executable(xess_logic_test tests/xess_logic_test.cpp)
 target_link_libraries(xess_logic_test PRIVATE EDPE_CORE d3d11 dxgi)
 add_test(NAME xess_logic COMMAND xess_logic_test)

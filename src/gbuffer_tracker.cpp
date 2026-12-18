@@ -1,0 +1,276 @@
+#include "gbuffer_tracker.h"
+
+#include "log.h"
+#include "renderdoc_support.h"
+
+#include <cstdio>
+
+namespace edpe {
+
+namespace {
+
+bool extractTexture2DFromRtv(ID3D11RenderTargetView* rtv,
+                             Microsoft::WRL::ComPtr<ID3D11Texture2D>& outTex,
+                             D3D11_TEXTURE2D_DESC& outDesc) {
+    outTex.Reset();
+    if (!rtv) return false;
+    Microsoft::WRL::ComPtr<ID3D11Resource> res;
+    rtv->GetResource(&res);
+    if (!res) return false;
+    if (FAILED(res.As(&outTex)) || !outTex) return false;
+    outTex->GetDesc(&outDesc);
+    return true;
+}
+
+bool sameDevice(ID3D11Resource* resource, ID3D11Device* device) {
+    if (!resource || !device) return false;
+    Microsoft::WRL::ComPtr<ID3D11Device> resDev;
+    resource->GetDevice(&resDev);
+    return resDev.Get() == device;
+}
+
+} // namespace
+
+void GBufferTracker::observePrimaryMrtBind(ID3D11RenderTargetView* const* targets,
+                                           UINT count,
+                                           ID3D11Texture2D* depthTex,
+                                           ID3D11ShaderResourceView* depthSrv,
+                                           uint64_t frameIndex,
+                                           uint32_t sceneCbByteWidth) {
+    if (!targets || count < 4 || !targets[0] || !targets[1] || !targets[2] || !targets[3] || !depthTex) {
+        return;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> rtv0, rtv1, rtv2, rtv3;
+    D3D11_TEXTURE2D_DESC d0{}, d1{}, d2{}, d3{};
+    if (!extractTexture2DFromRtv(targets[0], rtv0, d0) ||
+        !extractTexture2DFromRtv(targets[1], rtv1, d1) ||
+        !extractTexture2DFromRtv(targets[2], rtv2, d2) ||
+        !extractTexture2DFromRtv(targets[3], rtv3, d3)) {
+        return;
+    }
+
+    if (d0.Width == 0 || d0.Height == 0 ||
+        d1.Width != d0.Width || d1.Height != d0.Height ||
+        d2.Width != d0.Width || d2.Height != d0.Height ||
+        d0.SampleDesc.Count != 1 || d1.SampleDesc.Count != 1 || d2.SampleDesc.Count != 1) {
+        return;
+    }
+    if (d0.Format != DXGI_FORMAT_R10G10B10A2_UNORM ||
+        d1.Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+        d2.Format != DXGI_FORMAT_R8G8B8A8_UNORM) {
+        return;
+    }
+
+    observedRtv0_ = rtv0;
+    observedRtv1_ = rtv1;
+    observedRtv2_ = rtv2;
+    observedRtv3_ = rtv3;
+    observedDepth_ = depthTex;
+    observedDepthSrv_ = depthSrv;
+    observedFrame_ = frameIndex;
+    observedSceneCbBytes_ = sceneCbByteWidth;
+}
+
+bool GBufferTracker::ensureCopyTarget(ID3D11Device* device,
+                                      const D3D11_TEXTURE2D_DESC& srcDesc,
+                                      Microsoft::WRL::ComPtr<ID3D11Texture2D>& dstTex,
+                                      Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& dstSrv,
+                                      const char* debugName) {
+    if (!device || srcDesc.Width == 0 || srcDesc.Height == 0) return false;
+    if (dstTex && dstSrv) {
+        D3D11_TEXTURE2D_DESC cur{};
+        dstTex->GetDesc(&cur);
+        if (cur.Width == srcDesc.Width && cur.Height == srcDesc.Height &&
+            cur.Format == srcDesc.Format && sameDevice(dstTex.Get(), device)) {
+            return true;
+        }
+    }
+    dstTex.Reset();
+    dstSrv.Reset();
+
+    D3D11_TEXTURE2D_DESC copyDesc = srcDesc;
+    copyDesc.MipLevels = 1;
+    copyDesc.ArraySize = 1;
+    copyDesc.SampleDesc.Count = 1;
+    copyDesc.SampleDesc.Quality = 0;
+    copyDesc.Usage = D3D11_USAGE_DEFAULT;
+    copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    copyDesc.CPUAccessFlags = 0;
+    copyDesc.MiscFlags = 0;
+
+    if (FAILED(device->CreateTexture2D(&copyDesc, nullptr, &dstTex)) ||
+        FAILED(device->CreateShaderResourceView(dstTex.Get(), nullptr, &dstSrv))) {
+        dstTex.Reset();
+        dstSrv.Reset();
+        return false;
+    }
+    edpe::SetD3D11DebugName(dstTex.Get(), debugName);
+    return true;
+}
+
+bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
+                                       uint64_t frameIndex,
+                                       bool captureAlbedo,
+                                       bool captureNormalsMaterial,
+                                       ID3D11Texture2D* emissiveTex,
+                                       ID3D11ShaderResourceView* emissiveSrv,
+                                       ID3D11ShaderResourceView* depthSrvOverride) {
+    if (!context || observedFrame_ != frameIndex ||
+        !observedRtv0_ || !observedRtv1_ || !observedRtv2_ || !observedDepth_) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC d0{}, d1{}, d2{}, d3{};
+    observedRtv0_->GetDesc(&d0);
+    observedRtv1_->GetDesc(&d1);
+    observedRtv2_->GetDesc(&d2);
+    if (observedRtv3_) observedRtv3_->GetDesc(&d3);
+
+    const bool rtv2Uav = (d2.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0;
+
+    if (!loggedAuditSummary_ || loggedWidth_ != d0.Width || loggedHeight_ != d0.Height) {
+        loggedAuditSummary_ = true;
+        loggedWidth_ = d0.Width;
+        loggedHeight_ = d0.Height;
+        wchar_t msg[256];
+        swprintf_s(msg,
+            L"EDPE: G-Buffer audit latch %ux%u RTV0=%u(bind=0x%X) RTV1=%u(bind=0x%X) RTV2=%u(bind=0x%X,uav=%u) RTV3=%u cb1=%uB",
+            d0.Width, d0.Height,
+            static_cast<unsigned>(d0.Format), d0.BindFlags,
+            static_cast<unsigned>(d1.Format), d1.BindFlags,
+            static_cast<unsigned>(d2.Format), d2.BindFlags, rtv2Uav ? 1u : 0u,
+            static_cast<unsigned>(d3.Format), observedSceneCbBytes_);
+        EdpeLog(msg);
+    }
+
+    if (!captureAlbedo && !captureNormalsMaterial) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    if (!device ||
+        !sameDevice(observedRtv1_.Get(), device.Get()) ||
+        !sameDevice(observedRtv2_.Get(), device.Get())) {
+        return false;
+    }
+
+    if (copyDevice_ != device.Get() || copyWidth_ != d0.Width || copyHeight_ != d0.Height) {
+        albedoCopyTex_.Reset();
+        albedoCopySrv_.Reset();
+        normalsCopyTex_.Reset();
+        normalsCopySrv_.Reset();
+        materialCopyTex_.Reset();
+        materialCopySrv_.Reset();
+        copyDevice_ = device.Get();
+        copyWidth_ = d0.Width;
+        copyHeight_ = d0.Height;
+    }
+
+    if (captureAlbedo) {
+        if (!sameDevice(observedRtv0_.Get(), device.Get()) ||
+            !ensureCopyTarget(device.Get(), d0, albedoCopyTex_, albedoCopySrv_, "EDPE_GBuffer_RTV0_Albedo")) {
+            return false;
+        }
+        context->CopyResource(albedoCopyTex_.Get(), observedRtv0_.Get());
+    }
+
+    if (captureNormalsMaterial) {
+        if (!ensureCopyTarget(device.Get(), d1, normalsCopyTex_, normalsCopySrv_, "EDPE_GBuffer_RTV1_Normals") ||
+            !ensureCopyTarget(device.Get(), d2, materialCopyTex_, materialCopySrv_, "EDPE_GBuffer_RTV2_Material")) {
+            return false;
+        }
+        context->CopyResource(normalsCopyTex_.Get(), observedRtv1_.Get());
+        context->CopyResource(materialCopyTex_.Get(), observedRtv2_.Get());
+    }
+
+    observedEmissiveTex_ = emissiveTex;
+    observedEmissiveSrv_ = emissiveSrv;
+    if (depthSrvOverride) {
+        observedDepthSrv_ = depthSrvOverride;
+    }
+
+    return state_.recordLatch(
+        frameIndex,
+        d0.Width, d0.Height,
+        static_cast<uint32_t>(d0.Format),
+        static_cast<uint32_t>(d1.Format),
+        static_cast<uint32_t>(d2.Format),
+        static_cast<uint32_t>(d3.Format),
+        rtv2Uav);
+}
+
+GBufferFrameInputs GBufferTracker::currentInputs(uint64_t frameIndex,
+                                                 uint32_t expectedRenderW,
+                                                 uint32_t expectedRenderH) const {
+    GBufferFrameInputs out{};
+    if (!state_.isCurrentFor(frameIndex, expectedRenderW, expectedRenderH)) {
+        return out;
+    }
+    const auto diag = state_.diagnostics();
+    out.albedoTex = albedoCopyTex_.Get();
+    out.albedoSrv = albedoCopySrv_.Get();
+    out.packedNormalsTex = normalsCopyTex_.Get();
+    out.packedNormalsSrv = normalsCopySrv_.Get();
+    out.materialTex = materialCopyTex_.Get();
+    out.materialSrv = materialCopySrv_.Get();
+    out.emissiveTex = observedEmissiveTex_;
+    out.emissiveSrv = observedEmissiveSrv_;
+    out.depthTex = observedDepth_.Get();
+    out.depthSrv = observedDepthSrv_;
+
+    out.width = diag.width;
+    out.height = diag.height;
+    out.renderWidth = expectedRenderW ? expectedRenderW : diag.width;
+    out.renderHeight = expectedRenderH ? expectedRenderH : diag.height;
+    out.frameIndex = frameIndex;
+    out.rtv0Format = diag.rtv0Format;
+    out.rtv1Format = diag.rtv1Format;
+    out.rtv2Format = diag.rtv2Format;
+    out.rtv3Format = diag.rtv3Format;
+    out.sceneCbByteWidth = observedSceneCbBytes_;
+    out.rtv2SupportsUav = diag.rtv2SupportsUav;
+    out.uiContaminationGuard = true;
+    out.encoding = encoding_;
+    out.validForCurrentFrame = out.hasCoreResources();
+    return out;
+}
+
+void GBufferTracker::onResize() {
+    state_.onResize();
+    observedFrame_ = ~0ull;
+    observedRtv0_.Reset();
+    observedRtv1_.Reset();
+    observedRtv2_.Reset();
+    observedRtv3_.Reset();
+    observedDepth_.Reset();
+    observedDepthSrv_ = nullptr;
+    observedEmissiveTex_ = nullptr;
+    observedEmissiveSrv_ = nullptr;
+    albedoCopyTex_.Reset();
+    albedoCopySrv_.Reset();
+    normalsCopyTex_.Reset();
+    normalsCopySrv_.Reset();
+    materialCopyTex_.Reset();
+    materialCopySrv_.Reset();
+    copyWidth_ = 0;
+    copyHeight_ = 0;
+}
+
+void GBufferTracker::onLoadingOrMenu() {
+    state_.onLoadingOrMenu();
+    observedFrame_ = ~0ull;
+    observedEmissiveTex_ = nullptr;
+    observedEmissiveSrv_ = nullptr;
+}
+
+void GBufferTracker::shutdown() {
+    onResize();
+    copyDevice_ = nullptr;
+    loggedAuditSummary_ = false;
+    loggedWidth_ = 0;
+    loggedHeight_ = 0;
+}
+
+} // namespace edpe

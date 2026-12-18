@@ -137,6 +137,7 @@ int ContextCensusGetJitterDebugMode();
 
 namespace edpe {
 struct FgSceneSnapshot;
+struct GBufferTrackerDiagnostics;
 }
 bool ContextCensusGetFgSnapshot(edpe::FgSceneSnapshot* outSnapshot);
 
@@ -162,4 +163,13 @@ void ContextCensusSetHudDebugMode(int mode);
 int ContextCensusGetHudDebugMode();
 float ContextCensusGetHudMaskCoverage();
 unsigned ContextCensusGetHudDrawsReplayed();
+
+// Phase 18.1: DEV=1 G-Buffer Audit Debug View
+void ContextCensusSetGBufferDebugView(bool enable);
+bool ContextCensusGetGBufferDebugView();
+void ContextCensusSetGBufferDebugMode(int mode);
+int ContextCensusGetGBufferDebugMode();
+void ContextCensusSetGBufferNormalEncoding(int encoding);
+int ContextCensusGetGBufferNormalEncoding();
+bool ContextCensusGetGBufferDiagnostics(edpe::GBufferTrackerDiagnostics* outDiag);
 
