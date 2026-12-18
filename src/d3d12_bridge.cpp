@@ -401,6 +401,7 @@ void D3D11D3D12Bridge::shutdown() {
     if (initialized_) {
         waitGpuIdle();
     }
+    nrSlots_.reset();
     initialized_ = false;
     if (fenceEvent_) {
         CloseHandle(fenceEvent_);
@@ -744,6 +745,88 @@ HRESULT D3D11D3D12Bridge::serializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC
         GetProcAddress(mod, "D3D12SerializeRootSignature"));
     return fn ? fn(desc, version, blob, errorBlob)
               : HRESULT_FROM_WIN32(GetLastError());
+}
+
+
+void D3D11D3D12Bridge::releaseNeuralRenderingSlots() {
+    if (initialized_) {
+        waitGpuIdle();
+    }
+    nrSlots_.reset();
+}
+
+bool D3D11D3D12Bridge::ensureNeuralRenderingSlots(uint32_t workWidth,
+                                                  uint32_t workHeight,
+                                                  uint32_t guideWidth,
+                                                  uint32_t guideHeight,
+                                                  bool allocateGBufferGuides) {
+    if (!initialized_ || !device11_5_ || !device12_ ||
+        workWidth == 0 || workHeight == 0 || guideWidth == 0 || guideHeight == 0) {
+        return false;
+    }
+
+    const bool coreOk = nrSlots_.isCoreReady(workWidth, workHeight, guideWidth, guideHeight);
+    const bool gbufOk = !allocateGBufferGuides || nrSlots_.isGBufferReady();
+    if (coreOk && gbufOk) {
+        return true;
+    }
+
+    releaseNeuralRenderingSlots();
+
+    constexpr UINT kSrvUav = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    constexpr UINT kSrvOnly = D3D11_BIND_SHADER_RESOURCE;
+
+    if (!createSharedTexture(workWidth, workHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, kSrvUav, nrSlots_.sceneColorIn) ||
+        !createSharedTexture(workWidth, workHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, kSrvUav, nrSlots_.sceneColorOut) ||
+        !createSharedTexture(guideWidth, guideHeight, DXGI_FORMAT_R32_FLOAT, kSrvOnly, nrSlots_.depthGuide) ||
+        !createSharedTexture(guideWidth, guideHeight, DXGI_FORMAT_R16G16_FLOAT, kSrvOnly, nrSlots_.motionGuide)) {
+        nrSlots_.reset();
+        return false;
+    }
+
+    if (FAILED(device11_5_->CreateShaderResourceView(nrSlots_.sceneColorOut.d3d11.Get(), nullptr,
+                                                     &nrSlots_.sceneColorOutSrv))) {
+        nrSlots_.reset();
+        return false;
+    }
+
+    SetD3D12DebugName(nrSlots_.sceneColorIn.d3d12.Get(), "EDPE_NR_SceneColorIn");
+    SetD3D12DebugName(nrSlots_.sceneColorOut.d3d12.Get(), "EDPE_NR_SceneColorOut");
+    SetD3D12DebugName(nrSlots_.depthGuide.d3d12.Get(), "EDPE_NR_DepthGuide");
+    SetD3D12DebugName(nrSlots_.motionGuide.d3d12.Get(), "EDPE_NR_MotionGuide");
+
+    if (allocateGBufferGuides) {
+        if (!createSharedTexture(guideWidth, guideHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, kSrvUav,
+                                 nrSlots_.unpackedNormalRough) ||
+            !createSharedTexture(guideWidth, guideHeight, DXGI_FORMAT_R8G8B8A8_UNORM, kSrvUav,
+                                 nrSlots_.unpackedAlbedo) ||
+            !createSharedTexture(guideWidth, guideHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, kSrvUav,
+                                 nrSlots_.unpackedMaterial)) {
+            nrSlots_.reset();
+            return false;
+        }
+
+        if (FAILED(device11_5_->CreateUnorderedAccessView(nrSlots_.unpackedNormalRough.d3d11.Get(), nullptr,
+                                                          &nrSlots_.unpackedNormalRoughUav)) ||
+            FAILED(device11_5_->CreateUnorderedAccessView(nrSlots_.unpackedAlbedo.d3d11.Get(), nullptr,
+                                                          &nrSlots_.unpackedAlbedoUav)) ||
+            FAILED(device11_5_->CreateUnorderedAccessView(nrSlots_.unpackedMaterial.d3d11.Get(), nullptr,
+                                                          &nrSlots_.unpackedMaterialUav))) {
+            nrSlots_.reset();
+            return false;
+        }
+
+        SetD3D12DebugName(nrSlots_.unpackedNormalRough.d3d12.Get(), "EDPE_NR_UnpackedNormalRough");
+        SetD3D12DebugName(nrSlots_.unpackedAlbedo.d3d12.Get(), "EDPE_NR_UnpackedAlbedo");
+        SetD3D12DebugName(nrSlots_.unpackedMaterial.d3d12.Get(), "EDPE_NR_UnpackedMaterial");
+        nrSlots_.hasGBufferGuides = true;
+    }
+
+    nrSlots_.workWidth = workWidth;
+    nrSlots_.workHeight = workHeight;
+    nrSlots_.guideWidth = guideWidth;
+    nrSlots_.guideHeight = guideHeight;
+    return true;
 }
 
 } // namespace edpe

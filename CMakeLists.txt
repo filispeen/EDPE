@@ -195,6 +195,7 @@ add_library(EDPE_CORE STATIC
     src/gbuffer_debug_pass.cpp
     src/gbuffer_reactive_pass.cpp
     src/gbuffer_tracker.cpp
+    src/gbuffer_unpack_pass.cpp
     src/hud_debug_pass.cpp
     src/intel_xess_engine.cpp
     src/latency_manager.cpp
@@ -685,6 +686,12 @@ target_compile_features(gbuffer_reactive_pass_test PRIVATE cxx_std_20)
 target_compile_definitions(gbuffer_reactive_pass_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(gbuffer_reactive_pass_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_test(NAME gbuffer_reactive_pass COMMAND gbuffer_reactive_pass_test)
+
+add_executable(gbuffer_unpack_pass_test tests/gbuffer_unpack_pass_test.cpp)
+target_compile_features(gbuffer_unpack_pass_test PRIVATE cxx_std_20)
+target_compile_definitions(gbuffer_unpack_pass_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(gbuffer_unpack_pass_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+add_test(NAME gbuffer_unpack_pass COMMAND gbuffer_unpack_pass_test)
 
 add_executable(specular_aa_pass_test tests/specular_aa_pass_test.cpp)
 target_compile_features(specular_aa_pass_test PRIVATE cxx_std_20)

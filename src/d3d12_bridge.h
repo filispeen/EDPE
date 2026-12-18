@@ -1,5 +1,11 @@
 #pragma once
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <d3d11_4.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -47,6 +53,62 @@ struct SharedBridgeTexture {
     bool isValid() const { return d3d11 != nullptr && d3d12 != nullptr; }
 };
 
+// Lazily-allocated shared D3D11/D3D12 texture slots for Phase 18.3b Neural Rendering (DLSS 5 NR).
+// Allocated ONLY when [NeuralRendering] Enabled=1 and NR is active; zero VRAM overhead when off.
+struct NeuralRenderingBridgeSlots {
+    SharedBridgeTexture sceneColorIn;        // R16G16B16A16_FLOAT (workWidth x workHeight, pre-HUD)
+    SharedBridgeTexture sceneColorOut;       // R16G16B16A16_FLOAT (workWidth x workHeight, NR UAV output)
+    SharedBridgeTexture depthGuide;          // R32_FLOAT (guideWidth x guideHeight, reversed-Z)
+    SharedBridgeTexture motionGuide;         // R16G16_FLOAT (guideWidth x guideHeight)
+    SharedBridgeTexture unpackedNormalRough; // R16G16B16A16_FLOAT (guideWidth x guideHeight, optional G-Buffer guide)
+    SharedBridgeTexture unpackedAlbedo;      // R8G8B8A8_UNORM (guideWidth x guideHeight, optional G-Buffer guide)
+    SharedBridgeTexture unpackedMaterial;    // R16G16B16A16_FLOAT (guideWidth x guideHeight, optional G-Buffer guide)
+
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sceneColorOutSrv;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> unpackedNormalRoughUav;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> unpackedAlbedoUav;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> unpackedMaterialUav;
+
+    uint32_t workWidth = 0;
+    uint32_t workHeight = 0;
+    uint32_t guideWidth = 0;
+    uint32_t guideHeight = 0;
+    bool hasGBufferGuides = false;
+
+    void reset() {
+        sceneColorOutSrv.Reset();
+        unpackedNormalRoughUav.Reset();
+        unpackedAlbedoUav.Reset();
+        unpackedMaterialUav.Reset();
+        sceneColorIn.reset();
+        sceneColorOut.reset();
+        depthGuide.reset();
+        motionGuide.reset();
+        unpackedNormalRough.reset();
+        unpackedAlbedo.reset();
+        unpackedMaterial.reset();
+        workWidth = 0;
+        workHeight = 0;
+        guideWidth = 0;
+        guideHeight = 0;
+        hasGBufferGuides = false;
+    }
+
+    bool isCoreReady(uint32_t w, uint32_t h, uint32_t gw, uint32_t gh) const {
+        return sceneColorIn.isValid() && sceneColorOut.isValid() &&
+               depthGuide.isValid() && motionGuide.isValid() &&
+               workWidth == w && workHeight == h &&
+               guideWidth == gw && guideHeight == gh;
+    }
+
+    bool isGBufferReady() const {
+        return hasGBufferGuides &&
+               unpackedNormalRough.isValid() && unpackedNormalRoughUav != nullptr &&
+               unpackedAlbedo.isValid() && unpackedAlbedoUav != nullptr &&
+               unpackedMaterial.isValid() && unpackedMaterialUav != nullptr;
+    }
+};
+
 // Isolated D3D11 <-> D3D12 interop bridge using shared NT handles and shared timeline fences.
 // Keeps Elite's native D3D11 device untouched while allowing secondary D3D12 compute/FG work.
 class D3D11D3D12Bridge {
@@ -78,6 +140,13 @@ public:
     void shutdown();
 
     bool isInitialized() const { return initialized_; }
+
+    // Lazily allocates/resizes shared D3D11/D3D12 slots for Neural Rendering (zero cost when NR is off).
+    bool ensureNeuralRenderingSlots(uint32_t workWidth, uint32_t workHeight,
+                                    uint32_t guideWidth, uint32_t guideHeight,
+                                    bool allocateGBufferGuides);
+    void releaseNeuralRenderingSlots();
+    const NeuralRenderingBridgeSlots& neuralRenderingSlots() const { return nrSlots_; }
 
     // Allocates a D3D11 texture with SHARED_NTHANDLE and opens the matching ID3D12Resource.
     bool createSharedTexture(uint32_t width, uint32_t height, DXGI_FORMAT format,
@@ -196,6 +265,7 @@ private:
     std::array<std::array<SlotExternalWait, 2>, kAllocatorCount> slotExternalWaits_{};
     uint32_t frameCounter_ = 0;
     uint64_t timestampFrequency_ = 0;
+    NeuralRenderingBridgeSlots nrSlots_;
 };
 
 } // namespace edpe
