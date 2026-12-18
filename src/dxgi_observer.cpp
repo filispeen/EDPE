@@ -719,7 +719,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         fgRt.setDynamicTargetFpsOverride(
             (cfg.frameGenDynamicMfg && preCap.vrrCapActive) ? preCap.dynamicMfgTargetFps : 0.0f);
     }
-    fgRt.onPresent(swap_chain, sync_interval, flags, &presentedViaFgProxy, UiMenuVisible(), &fgPresentHr);
+    fgRt.onPresent(swap_chain, sync_interval, flags, &presentedViaFgProxy, UiMenuVisible(), &fgPresentHr, loadingPreStandDown);
     HRESULT result = S_OK;
     if (presentedViaFgProxy) {
         result = fgPresentHr;
@@ -821,6 +821,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     pCtx.dynamicMfg = cfg.frameGenDynamicMfg;
     pCtx.requestedLatencyMode = cfg.latencyMode;
     pCtx.vendorBackendAvailable = edpe::LatencyManager::instance().isBackendAvailable();
+    pCtx.fgAntiLag2Dx12Available = fgTelNow.amdAntiLag2Dx12Available;
     pCtx.manualGameFpsLimit = cfg.gameFpsLimit;
     pCtx.vrrAutoCap = cfg.frameLimiterVrrAutoCap;
     pCtx.displayRefreshHz = refreshHz;

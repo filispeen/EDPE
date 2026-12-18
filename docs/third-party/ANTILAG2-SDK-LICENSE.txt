@@ -1,6 +1,6 @@
-AMD Anti-Lag 2.0 SDK (ffx_antilag2_dx11.h)
+AMD Anti-Lag 2.0 SDK (ffx_antilag2_dx11.h, ffx_antilag2_dx12.h)
 Source: https://github.com/GPUOpen-LibrariesAndSDKs/AntiLag2-SDK
-File: external/ffx_antilag2_dx11.h
+Files: external/ffx_antilag2_dx11.h, external/ffx_antilag2_dx12.h
 
 MIT License
 

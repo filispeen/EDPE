@@ -1,8 +1,11 @@
 #include "fg_integration.h"
 
+#include "amd_antilag2_dx12_backend.h"
 #include "amd_fsr_fg_backend.h"
 #include "amd_fsr_fg_logic.h"
+#include "config.h"
 #include "context_census.h"
+#include "latency_manager.h"
 #include "log.h"
 #include "motion_pass.h"
 #include "nvidia_sl_fg_backend.h"
@@ -188,6 +191,9 @@ FgRuntime::FgRuntime() {
 }
 
 FgRuntime::~FgRuntime() {
+    if (processExiting_.load(std::memory_order_acquire)) {
+        return;
+    }
     shutdown();
 }
 
@@ -781,11 +787,26 @@ void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
     nvidiaFgActive_.store(false, std::memory_order_relaxed);
     reflexLimiterActive_.store(false, std::memory_order_relaxed);
     presenter_.setPrePresentCallback(nullptr, nullptr);
+    if (auto* b = manager_.getBackend(FrameGenerationBackend::AmdFsrFg)) {
+        static_cast<AmdFsrFgBackend*>(b)->setAntiLag2Backend(nullptr, false);
+    }
+    if (amdAntiLag2Dx12_) {
+        amdAntiLag2Dx12_->configure(LatencyMode::Off, 0.0f, false);
+    }
     if (presenter_.isInitialized()) {
         presenter_.setSuppressPlainSwapChainRestore(true);
         presenter_.waitAllGpuIdle();
     }
     manager_.shutdown();
+    if (amdAntiLag2Dx12_ && !keepBridge) {
+        // Destroy Anti-Lag 2 DX12 context AFTER manager_.shutdown() tears down FSR's
+        // FrameInterpolationSwapChain (preventing UAF on Context*), and BEFORE
+        // presenter_.shutdown(false) destroys the ID3D12Device.
+        amdAntiLag2Dx12_->shutdown();
+        amdAntiLag2Dx12_.reset();
+        amdAntiLag2Dx12InitAttempted_ = false;
+        amdAntiLag2Dx12Device_ = nullptr;
+    }
     releaseBridgeResources();
     presenter_.shutdown(keepBridge);
     destroyOverlayWindow();
@@ -813,12 +834,28 @@ void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
     telemetry_.renderedFps = 0.0f;
     telemetry_.presentedFps = 0.0f;
     telemetry_.fgGpuTimeMs = 0.0f;
+    telemetry_.amdAntiLag2Dx12Available = (amdAntiLag2Dx12_ != nullptr && amdAntiLag2Dx12_->isAvailable());
+    telemetry_.amdAntiLag2Dx12Active = false;
 }
 
 void FgRuntime::shutdown() {
+    if (processExiting_.load(std::memory_order_acquire)) {
+        return;
+    }
     joinProbeThread();
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     shutdownLocked(false, L"shutdown");
+}
+
+void FgRuntime::onProcessExit() {
+    processExiting_.store(true, std::memory_order_release);
+    if (auto* b = manager_.getBackend(FrameGenerationBackend::AmdFsrFg)) {
+        static_cast<AmdFsrFgBackend*>(b)->abandonAntiLag2ForProcessExit();
+    }
+    std::unique_lock<std::recursive_mutex> lock(mutex_, std::try_to_lock);
+    if (amdAntiLag2Dx12_) {
+        amdAntiLag2Dx12_->abandonForProcessExit();
+    }
 }
 
 void FgRuntime::restartForUpscalerChange() {
@@ -986,7 +1023,8 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
                           UINT flags,
                           bool* outPresentedViaProxy,
                           bool overlayMenuVisible,
-                          HRESULT* outProxyPresentHr) {
+                          HRESULT* outProxyPresentHr,
+                          bool standDownLatency) {
     if (outPresentedViaProxy) *outPresentedViaProxy = false;
     if (outProxyPresentHr) *outProxyPresentHr = S_OK;
     if (!gameSwapChain || (flags & DXGI_PRESENT_TEST)) return;
@@ -1061,6 +1099,13 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     }
 
     if (IsIconic(scHwnd)) {
+        if (amdAntiLag2Dx12_) {
+            amdAntiLag2Dx12_->configure(LatencyMode::Off, 0.0f, false);
+            if (auto* b = manager_.getBackend(FrameGenerationBackend::AmdFsrFg)) {
+                static_cast<AmdFsrFgBackend*>(b)->setAntiLag2Backend(amdAntiLag2Dx12_.get(), false);
+            }
+            telemetry_.amdAntiLag2Dx12Active = false;
+        }
         if (presenter_.isInitialized()) {
             if (outPresentedViaProxy) *outPresentedViaProxy = true;
             if (outProxyPresentHr) *outProxyPresentHr = DXGI_STATUS_OCCLUDED;
@@ -1402,6 +1447,50 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         }
     }
 
+    const bool isAmdFsrFg = (manager_.selectedBackend() == FrameGenerationBackend::AmdFsrFg);
+    bool wantAntiLag2Dx12 = false;
+    const int configuredLatencyMode = Config::instance().latencyMode;
+    if (isAmdFsrFg) {
+        ID3D12Device* dev12 = presenter_.bridge().d3d12Device();
+        if (dev12 && (!amdAntiLag2Dx12InitAttempted_ || amdAntiLag2Dx12Device_ != dev12)) {
+            if (amdAntiLag2Dx12_) {
+                if (auto* b = manager_.getBackend(FrameGenerationBackend::AmdFsrFg)) {
+                    static_cast<AmdFsrFgBackend*>(b)->setAntiLag2Backend(nullptr, false);
+                }
+                amdAntiLag2Dx12_->shutdown();
+                amdAntiLag2Dx12_.reset();
+            }
+            amdAntiLag2Dx12InitAttempted_ = true;
+            amdAntiLag2Dx12Device_ = dev12;
+            auto candidate = std::make_unique<AmdAntiLag2D3D12Backend>();
+            if (candidate->initialize(dev11.Get(), dev12)) {
+                amdAntiLag2Dx12_ = std::move(candidate);
+            }
+        }
+        wantAntiLag2Dx12 = (configuredLatencyMode > 0) &&
+                           !in.isPauseOrMenu &&
+                           !standDownLatency &&
+                           !LatencyManager::instance().isWatchdogTriggered() &&
+                           amdAntiLag2Dx12_ != nullptr &&
+                           amdAntiLag2Dx12_->isAvailable();
+        if (wantAntiLag2Dx12) {
+            // Stand down standalone DX11 backend BEFORE activating DX12 Anti-Lag 2.
+            LatencyManager::instance().standDownStandaloneForFg();
+            const LatencyMode alMode = (configuredLatencyMode == 2) ? LatencyMode::OnBoost : LatencyMode::On;
+            amdAntiLag2Dx12_->configure(alMode, 0.0f, /*fgActive=*/true);
+        } else if (amdAntiLag2Dx12_) {
+            amdAntiLag2Dx12_->configure(LatencyMode::Off, 0.0f, /*fgActive=*/false);
+        }
+        if (auto* b = manager_.getBackend(FrameGenerationBackend::AmdFsrFg)) {
+            static_cast<AmdFsrFgBackend*>(b)->setAntiLag2Backend(amdAntiLag2Dx12_.get(), wantAntiLag2Dx12);
+        }
+    } else if (amdAntiLag2Dx12_) {
+        amdAntiLag2Dx12_->configure(LatencyMode::Off, 0.0f, /*fgActive=*/false);
+        if (auto* b = manager_.getBackend(FrameGenerationBackend::AmdFsrFg)) {
+            static_cast<AmdFsrFgBackend*>(b)->setAntiLag2Backend(nullptr, false);
+        }
+    }
+
     presenter_.setPrePresentCallback(&prePresentFgCallback, &evalCtx);
     HRESULT presentHr = E_FAIL;
     double copyMs = 0.0;
@@ -1409,6 +1498,17 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     const bool presentedOk = presenter_.presentFromD3D11Texture(
         ctx4.Get(), gameBackbuffer.Get(), syncInterval, flags, &presentHr, &copyMs, slotAlreadyWaited, &prepareMs);
     presenter_.setPrePresentCallback(nullptr, nullptr);
+
+    if (isAmdFsrFg && amdAntiLag2Dx12_) {
+        if (presentedOk && presentHr != DXGI_STATUS_OCCLUDED && wantAntiLag2Dx12 &&
+            amdAntiLag2Dx12_->isAvailable()) {
+            // Execute Anti-Lag 2 DX12 sleep immediately after FG present and BEFORE FrameLimiter.
+            // AntiLag2-SDK#3: maxFPS is always 0 inside AmdAntiLag2D3D12Backend::sleep().
+            amdAntiLag2Dx12_->sleep(monotonicFrameIndex_ + 1);
+        } else {
+            amdAntiLag2Dx12_->configure(LatencyMode::Off, 0.0f, /*fgActive=*/false);
+        }
+    }
 
     if (borrowedUpscalerSlot) {
         auto& um = UpscalerManager::instance();
@@ -1449,6 +1549,9 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     telemetry_.fgGpuTimeMs = mgrDiag.fgGpuTimeMs;
     telemetry_.d3d12CopyMs = lastCopyMs_;
     telemetry_.d3d12PrepareMs = lastPrepareMs_;
+    telemetry_.amdAntiLag2Dx12Available = (amdAntiLag2Dx12_ != nullptr && amdAntiLag2Dx12_->isAvailable());
+    telemetry_.amdAntiLag2Dx12Active = (isAmdFsrFg && presentedOk && presentHr != DXGI_STATUS_OCCLUDED &&
+                                        amdAntiLag2Dx12_ != nullptr && amdAntiLag2Dx12_->isActive());
     if (const auto* activeB = manager_.activeBackend()) {
         telemetry_.maxFramesToGenerate = activeB->maxFramesToGenerate();
         telemetry_.dynamicMfgSupported = activeB->isDynamicMfgSupported();

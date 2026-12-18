@@ -98,6 +98,7 @@ struct PacingFrameContext {
 
     int requestedLatencyMode = 0; // 0=Off, 1=On, 2=On+Boost
     bool vendorBackendAvailable = false;
+    bool fgAntiLag2Dx12Available = false;
 
     float manualGameFpsLimit = 0.0f;
     bool vrrAutoCap = false;
@@ -109,6 +110,7 @@ struct PacingDecision {
     bool standDown = false;
     bool runCpuFrameLimiter = false;
     bool runVendorSleep = false;
+    bool runFgAntiLag2Dx12Sleep = false;
     bool suppressStandaloneVendor = true;
     bool suppressPlat03 = false;
     bool vrrCapActive = false;
@@ -157,6 +159,10 @@ public:
     void triggerFlashIndicator();
     bool consumeFlashBoxActive();
 
+    // Immediately stands down any active standalone D3D11 backend (e.g. Anti-Lag 2 DX11)
+    // before an FG-coupled D3D12 backend (Anti-Lag 2 DX12 / Streamline Reflex) activates.
+    void standDownStandaloneForFg();
+
     void onResizeOrFgTransition();
     PacingDecision lastDecision() const;
     LatencyTelemetry queryTelemetry() const;
@@ -193,6 +199,7 @@ private:
     std::atomic<float> lastEffectiveCap_{0.0f};
     std::atomic<float> lastVrrPresentedCap_{0.0f};
     std::atomic<bool> lastSuppressPlat03_{false};
+    std::atomic<bool> lastRunFgAntiLag2Dx12Sleep_{false};
     std::atomic<int> lastRequestedMode_{0};
 };
 

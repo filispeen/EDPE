@@ -417,12 +417,17 @@ void PerfTracker::updateCachedStats() {
         if (fgTel.active && fgTel.activeBackend == FrameGenerationBackend::NvidiaDlssG) {
             pos += snprintf(chipBuf + pos, sizeof(chipBuf) - static_cast<size_t>(pos),
                 Config::instance().frameGenReflexBoost ? " | Reflex+Boost" : " | Reflex");
+        } else if (fgTel.active && fgTel.activeBackend == FrameGenerationBackend::AmdFsrFg &&
+                   fgTel.amdAntiLag2Dx12Active) {
+            pos += snprintf(chipBuf + pos, sizeof(chipBuf) - static_cast<size_t>(pos), " | Anti-Lag 2 (DX12)");
         } else if (latTel.active) {
             const char* latTag = "LowLat";
             if (latTel.activeBackend == LatencyBackendKind::NvidiaReflexD3D11) {
                 latTag = (latTel.activeMode == LatencyMode::OnBoost) ? "Reflex+Boost" : "Reflex";
             } else if (latTel.activeBackend == LatencyBackendKind::AmdAntiLag2D3D11) {
                 latTag = "Anti-Lag 2";
+            } else if (latTel.activeBackend == LatencyBackendKind::AmdAntiLag2D3D12) {
+                latTag = "Anti-Lag 2 (DX12)";
             }
             pos += snprintf(chipBuf + pos, sizeof(chipBuf) - static_cast<size_t>(pos), " | %s", latTag);
         }

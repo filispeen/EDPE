@@ -17,8 +17,12 @@ void assertSingleOwnerInvariant(const edpe::PacingDecision& d, int code) {
         std::fprintf(stderr, "DOUBLE SLEEP INVARIANT VIOLATED at %d\n", code);
         std::exit(code);
     }
-    if (d.owner == edpe::PacingOwner::StreamlineReflex && (d.runCpuFrameLimiter || d.runVendorSleep)) {
+    if (d.owner == edpe::PacingOwner::StreamlineReflex && (d.runCpuFrameLimiter || d.runVendorSleep || d.runFgAntiLag2Dx12Sleep)) {
         std::fprintf(stderr, "STREAMLINE DOUBLE SLEEP VIOLATED at %d\n", code);
+        std::exit(code);
+    }
+    if (d.runVendorSleep && d.runFgAntiLag2Dx12Sleep) {
+        std::fprintf(stderr, "DX11+DX12 DOUBLE SLEEP VIOLATED at %d\n", code);
         std::exit(code);
     }
 }
@@ -134,7 +138,7 @@ int main() {
         }
     }
 
-    // 3. FSR-FG Active branch: CPU FrameLimiter owns cap; standalone & PLAT-03 suppressed.
+    // 3. FSR-FG Active branch: Anti-Lag 2 DX12 owns sleep (maxFPS=0), CPU FrameLimiter owns cap; standalone & PLAT-03 suppressed.
     {
         PacingFrameContext ctx{};
         ctx.presentedViaFgProxy = true;
@@ -142,15 +146,24 @@ int main() {
         ctx.fgMultiplier = 2;
         ctx.requestedLatencyMode = 1;
         ctx.vendorBackendAvailable = true;
+        ctx.fgAntiLag2Dx12Available = true;
         ctx.manualGameFpsLimit = 60.0f;
 
         const auto d = LatencyManager::arbitrate(ctx);
         assertSingleOwnerInvariant(d, 20);
         if (d.owner != PacingOwner::FsrFgFrameLimiter ||
-            !d.runCpuFrameLimiter || d.runVendorSleep ||
+            !d.runCpuFrameLimiter || d.runVendorSleep || !d.runFgAntiLag2Dx12Sleep ||
             !d.suppressStandaloneVendor || !d.suppressPlat03 ||
             std::fabs(d.effectiveGameFpsCap - 60.0f) > 0.01f) {
-            return fail(20, "FSR-FG branch failed");
+            return fail(20, "FSR-FG branch with Anti-Lag 2 DX12 failed");
+        }
+
+        // Stand-down must suppress Anti-Lag 2 DX12 sleep too.
+        auto ctxTest = ctx;
+        ctxTest.isPresentTest = true;
+        const auto dTest = LatencyManager::arbitrate(ctxTest);
+        if (dTest.runFgAntiLag2Dx12Sleep || dTest.runCpuFrameLimiter || !dTest.standDown) {
+            return fail(21, "DXGI_PRESENT_TEST must suppress Anti-Lag 2 DX12 sleep");
         }
     }
 

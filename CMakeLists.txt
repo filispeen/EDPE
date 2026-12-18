@@ -178,6 +178,7 @@ endif()
 # Shared core modules compiled once and linked by EDPE_DXGI and unit/integration tests.
 add_library(EDPE_CORE STATIC
     src/amd_antilag2_backend.cpp
+    src/amd_antilag2_dx12_backend.cpp
     src/amd_fsr4_engine.cpp
     src/amd_fsr_fg_backend.cpp
     src/crash_logger.cpp
@@ -512,6 +513,10 @@ add_test(NAME pacing_arbitration COMMAND pacing_arbitration_test)
 add_executable(latency_backend_test tests/latency_backend_test.cpp)
 target_link_libraries(latency_backend_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME latency_backend COMMAND latency_backend_test)
+
+add_executable(amd_antilag2_dx12_test tests/amd_antilag2_dx12_test.cpp)
+target_link_libraries(amd_antilag2_dx12_test PRIVATE EDPE_CORE d3d11)
+add_test(NAME amd_antilag2_dx12 COMMAND amd_antilag2_dx12_test)
 
 add_executable(perf_overlay_metrics_test tests/perf_overlay_metrics_test.cpp)
 target_link_libraries(perf_overlay_metrics_test PRIVATE EDPE_CORE)

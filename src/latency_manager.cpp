@@ -206,12 +206,14 @@ PacingDecision LatencyManager::arbitrate(const PacingFrameContext& ctx) {
         return out;
     }
 
-    // 3. FSR-FG Active: CPU FrameLimiter owns FPS cap (AntiLag2-SDK#3 ignores maxFPS).
+    // 3. FSR-FG Active: AmdAntiLag2D3D12 owns sleep (maxFPS=0 per AntiLag2-SDK#3),
+    //    and CPU FrameLimiter retains FPS-cap ownership.
     if (ctx.presentedViaFgProxy && ctx.activeFgBackend == FrameGenerationBackend::AmdFsrFg) {
         out.owner = PacingOwner::FsrFgFrameLimiter;
         out.standDown = false;
         out.runCpuFrameLimiter = (cap.effectiveGameFps >= FrameLimiter::kMinTargetFps);
         out.runVendorSleep = false;
+        out.runFgAntiLag2Dx12Sleep = (ctx.requestedLatencyMode > 0 && ctx.fgAntiLag2Dx12Available);
         out.suppressStandaloneVendor = true;
         out.suppressPlat03 = true;
         return out;
@@ -390,6 +392,7 @@ PacingDecision LatencyManager::onPostPresent(const PacingFrameContext& ctx, floa
     lastEffectiveCap_.store(dec.effectiveGameFpsCap, std::memory_order_release);
     lastVrrPresentedCap_.store(dec.vrrPresentedCap, std::memory_order_release);
     lastSuppressPlat03_.store(dec.suppressPlat03, std::memory_order_release);
+    lastRunFgAntiLag2Dx12Sleep_.store(dec.runFgAntiLag2Dx12Sleep, std::memory_order_release);
 
     MaxFrameLatencyController::instance().setSuppressed(dec.suppressPlat03);
 
@@ -405,6 +408,22 @@ PacingDecision LatencyManager::onPostPresent(const PacingFrameContext& ctx, floa
     }
 
     return dec;
+}
+
+void LatencyManager::standDownStandaloneForFg() {
+    inFlightInputMarkers_.fetch_add(1, std::memory_order_seq_cst);
+    if (!shuttingDown_.load(std::memory_order_seq_cst)) {
+        publishedFrameId_.store(0, std::memory_order_release);
+        activeFrameId_ = 0;
+        ILatencyBackend* backend = activeBackendPtr_.load(std::memory_order_acquire);
+        if (backend && backend->isAvailable()) {
+            backend->configure(LatencyMode::Off, 0.0f, /*fgActive=*/true);
+            if (!backend->isAvailable()) {
+                activeBackendPtr_.store(nullptr, std::memory_order_release);
+            }
+        }
+    }
+    inFlightInputMarkers_.fetch_sub(1, std::memory_order_release);
 }
 
 void LatencyManager::onResizeOrFgTransition() {
@@ -424,6 +443,7 @@ PacingDecision LatencyManager::lastDecision() const {
     d.runCpuFrameLimiter = (d.owner == PacingOwner::CpuFrameLimiter || d.owner == PacingOwner::FsrFgFrameLimiter) &&
                            (d.effectiveGameFpsCap >= FrameLimiter::kMinTargetFps);
     d.runVendorSleep = (d.owner == PacingOwner::VendorD3D11Backend);
+    d.runFgAntiLag2Dx12Sleep = lastRunFgAntiLag2Dx12Sleep_.load(std::memory_order_acquire);
     d.suppressStandaloneVendor = !d.runVendorSleep;
     return d;
 }
