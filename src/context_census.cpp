@@ -4272,10 +4272,14 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
         ? s_injected_jitter.pixelX : 0.0f;
     const float sceneJy = (s_jitter_injected_frame == motion_color_frame && ContextCensusIsJitterActive())
         ? s_injected_jitter.pixelY : 0.0f;
+    const bool edhmHoloGuard = edpe::edhm_hud::isEdhmTier1Armed(
+        static_cast<edpe::mod_compat::EdhmCompatMode>(edpe::Config::instance().edhmCompatMode),
+        edpe::mod_compat::isEdhmDetectedFast());
     bool holoRemapped = false;
-    if (isHoloBillboard ||
-        s_current_hud_ps_hash == 0x0146ABCC53240479ull ||
-        s_current_hud_ps_hash == 0x72B92CF7CB0182D0ull) {
+    if (!edhmHoloGuard &&
+        (isHoloBillboard ||
+         s_current_hud_ps_hash == 0x0146ABCC53240479ull ||
+         s_current_hud_ps_hash == 0x72B92CF7CB0182D0ull)) {
         holoRemapped = edpe::UiLayer::instance().beginHoloRemap(
             context, s_current_hud_ps_hash, srcW, srcH, sceneJx, sceneJy, s_last_cb1_row120_z);
     }
@@ -4332,7 +4336,7 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
 
 static bool ensureHoloMotionMaskResources(ID3D11Device* device, UINT width, UINT height) {
     if (!device || !width || !height) return false;
-    if (!s_holo_motion_mask_blend || s_holo_motion_mask_device != device) {
+    if (!s_holo_motion_mask_blend || !areEquivalentD3D11Devices(s_holo_motion_mask_device, device)) {
         s_holo_motion_mask_blend.Reset();
         D3D11_BLEND_DESC bd{};
         bd.RenderTarget[0].BlendEnable = TRUE;
@@ -4348,7 +4352,7 @@ static bool ensureHoloMotionMaskResources(ID3D11Device* device, UINT width, UINT
         }
     }
     if (s_holo_motion_mask_tex && s_holo_motion_mask_rtv && s_holo_motion_mask_srv &&
-        s_holo_motion_mask_device == device && s_holo_motion_mask_w == width && s_holo_motion_mask_h == height) {
+        areEquivalentD3D11Devices(s_holo_motion_mask_device, device) && s_holo_motion_mask_w == width && s_holo_motion_mask_h == height) {
         return true;
     }
     s_holo_motion_mask_tex.Reset();
@@ -4707,6 +4711,18 @@ HudDrawResult observeHudDrawImpl(ID3D11DeviceContext* context, char kind, UINT i
             if (!cockpit_hud_active) {
                 return HudDrawResult::None;
             }
+        }
+        if (s_hud_mask_active_pass &&
+            edpe::edhm_hud::shouldPreserveHoloBillboardInScene(
+                vs_hash,
+                static_cast<edpe::mod_compat::EdhmCompatMode>(edpe::Config::instance().edhmCompatMode),
+                edpe::mod_compat::isEdhmDetectedFast())) {
+            static std::atomic<bool> s_logged_edhm_holo_scene{false};
+            if (!s_logged_edhm_holo_scene.load(std::memory_order_relaxed) &&
+                !s_logged_edhm_holo_scene.exchange(true, std::memory_order_acq_rel)) {
+                EdpeLog(L"EDPE: EDHM active - keeping 3D ship/target holograms in scene + HoloMotionMask to preserve EDHM colors and stability");
+            }
+            return HudDrawResult::HoloMotionMask;
         }
         s_current_hud_vs_hash = vs_hash;
         s_current_hud_ps_hash = ps_hash;
@@ -13944,14 +13960,19 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                      sameD3D11Device(s_emissive_rtv3_tex.Get(), device.Get()))
                     ? s_emissive_rtv3_srv.Get()
                     : nullptr;
+                const bool holoMaskAllowed =
+                    !isCockpitHudPreservationActive() ||
+                    edpe::edhm_hud::isEdhmTier1Armed(
+                        static_cast<edpe::mod_compat::EdhmCompatMode>(edpe::Config::instance().edhmCompatMode),
+                        edpe::mod_compat::isEdhmDetectedFast());
                 ID3D11ShaderResourceView* holoMaskSrv =
-                    (!isCockpitHudPreservationActive() &&
+                    (holoMaskAllowed &&
                      s_holo_motion_mask_srv &&
                      s_holo_motion_mask_frame == rendered &&
                      s_holo_motion_mask_draws > 0u &&
                      s_holo_motion_mask_w == depthDesc.Width &&
                      s_holo_motion_mask_h == depthDesc.Height &&
-                     s_holo_motion_mask_device == device.Get())
+                     areEquivalentD3D11Devices(s_holo_motion_mask_device, device.Get()))
                         ? s_holo_motion_mask_srv.Get()
                         : nullptr;
                 s_last_emissive_reactive_active.store(emissiveSrv != nullptr, std::memory_order_relaxed);

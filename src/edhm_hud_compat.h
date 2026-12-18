@@ -271,6 +271,24 @@ inline constexpr bool isEdhmTier1Armed(mod_compat::EdhmCompatMode mode, bool edh
     }
 }
 
+// 3D schematic ship & target hologram billboards (Pass 35).
+// Diverting them to the native-res UI layer requires DXBC-patching the PS and
+// binding HoloRemapParams to PS cb13, which breaks 3Dmigoto/EDHM [ShaderOverride]
+// hash matching and cb13 IniParams. When EDHM compatibility is armed, keep them
+// in Pass 35 scene rendering with HoloMotionMask so EDHM colors and DLSS/FSR
+// de-jittering both work cleanly.
+inline constexpr bool isHoloBillboardVs(uint64_t vsHash) noexcept {
+    return vsHash == 0x5559BD94B6852E83ull ||
+           vsHash == 0x8F0406C30FE7F2DCull;
+}
+
+inline constexpr bool shouldPreserveHoloBillboardInScene(
+    uint64_t vsHash,
+    mod_compat::EdhmCompatMode mode,
+    bool edhmDetected) noexcept {
+    return isHoloBillboardVs(vsHash) && isEdhmTier1Armed(mode, edhmDetected);
+}
+
 inline HudMatchKind evaluateHudDrawCompat(uint64_t vsHash,
                                           uint64_t psHash,
                                           const HudCompatEvalContext& ctx) noexcept {

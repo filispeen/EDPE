@@ -180,6 +180,19 @@ int main() {
         EXPECT_TRUE(evaluateHudDrawCompat(0x1989B75BF034ECC3ull, kMutatedEdhmPs, offStruct) == HudMatchKind::None);
     }
 
+    // 10. 3D ship/target hologram billboards: preserve in scene + HoloMotionMask when EDHM is armed
+    {
+        EXPECT_TRUE(isHoloBillboardVs(0x5559BD94B6852E83ull));
+        EXPECT_TRUE(isHoloBillboardVs(0x8F0406C30FE7F2DCull));
+        EXPECT_FALSE(isHoloBillboardVs(0x81216C77F90DEDD6ull));
+        EXPECT_TRUE(shouldPreserveHoloBillboardInScene(0x5559BD94B6852E83ull, EdhmCompatMode::Auto, true));
+        EXPECT_TRUE(shouldPreserveHoloBillboardInScene(0x8F0406C30FE7F2DCull, EdhmCompatMode::Auto, true));
+        EXPECT_FALSE(shouldPreserveHoloBillboardInScene(0x5559BD94B6852E83ull, EdhmCompatMode::Auto, false));
+        EXPECT_TRUE(shouldPreserveHoloBillboardInScene(0x5559BD94B6852E83ull, EdhmCompatMode::Force, false));
+        EXPECT_FALSE(shouldPreserveHoloBillboardInScene(0x5559BD94B6852E83ull, EdhmCompatMode::Off, true));
+        EXPECT_FALSE(shouldPreserveHoloBillboardInScene(0x81216C77F90DEDD6ull, EdhmCompatMode::Auto, true));
+    }
+
     std::cout << "All edhm_hud_compat_test checks passed successfully\n";
     return 0;
 }
