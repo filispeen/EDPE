@@ -179,6 +179,7 @@ endif()
 add_library(EDPE_CORE STATIC
     src/amd_antilag2_backend.cpp
     src/amd_antilag2_dx12_backend.cpp
+    src/intel_xell_backend.cpp
     src/amd_fsr4_engine.cpp
     src/amd_fsr_fg_backend.cpp
     src/crash_logger.cpp
@@ -525,6 +526,10 @@ add_test(NAME sl_pcl_telemetry COMMAND sl_pcl_telemetry_test)
 add_executable(waitable_swapchain_test tests/waitable_swapchain_test.cpp)
 target_link_libraries(waitable_swapchain_test PRIVATE EDPE_CORE d3d11 dxgi)
 add_test(NAME waitable_swapchain COMMAND waitable_swapchain_test)
+
+add_executable(intel_xell_test tests/intel_xell_test.cpp)
+target_link_libraries(intel_xell_test PRIVATE EDPE_CORE d3d11)
+add_test(NAME intel_xell COMMAND intel_xell_test)
 
 add_executable(perf_overlay_metrics_test tests/perf_overlay_metrics_test.cpp)
 target_link_libraries(perf_overlay_metrics_test PRIVATE EDPE_CORE)

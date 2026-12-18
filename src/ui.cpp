@@ -3096,13 +3096,23 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         ImGui::Separator();
                         ImGui::Spacing();
 
-                        // --- Vendor Low Latency (NVIDIA Reflex / AMD Anti-Lag 2) ---
+                        // --- Vendor Low Latency (NVIDIA Reflex / AMD Anti-Lag 2 / Intel XeLL D3D12) ---
                         const bool latAvail = latMgr.isBackendAvailable();
+                        const bool anyLatAvail = latAvail || fgNow.amdAntiLag2Dx12Available || fgNow.intelXeLLAvailable;
+                        const char* displayLatVendor = latVendorName;
+                        if (!latAvail) {
+                            if (fgNow.amdAntiLag2Dx12Available) {
+                                displayLatVendor = "AMD Anti-Lag 2 DX12";
+                            } else if (fgNow.intelXeLLAvailable) {
+                                displayLatVendor = "Intel XeLL DX12";
+                            }
+                        }
                         char latLabel[64]{};
-                        std::snprintf(latLabel, sizeof(latLabel), "Low Latency (%s)", latVendorName);
-                        const bool isAmdAntiLag2 = (latKind == edpe::LatencyBackendKind::AmdAntiLag2D3D11);
-                        if (!latAvail) ImGui::BeginDisabled();
-                        if (isAmdAntiLag2) {
+                        std::snprintf(latLabel, sizeof(latLabel), "Low Latency (%s)", displayLatVendor);
+                        const bool isTwoStateBackend = (latKind == edpe::LatencyBackendKind::AmdAntiLag2D3D11) ||
+                                                       (!latAvail && (fgNow.amdAntiLag2Dx12Available || fgNow.intelXeLLAvailable));
+                        if (!anyLatAvail) ImGui::BeginDisabled();
+                        if (isTwoStateBackend) {
                             const char* amdModes[] = { "Off", "On" };
                             int latModeIdx = (cfg.latencyMode > 0) ? 1 : 0;
                             if (ImGui::Combo(latLabel, &latModeIdx, amdModes, IM_ARRAYSIZE(amdModes))) {
@@ -3126,13 +3136,17 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 edpe::PerfTracker::instance().updateCachedStats();
                             }
                         }
-                        if (!latAvail) {
+                        if (!anyLatAvail) {
                             ImGui::EndDisabled();
                             char reasonUtf8[192]{};
                             WideCharToMultiByte(CP_UTF8, 0, latMgr.backendUnavailableReason(), -1,
                                 reasonUtf8, sizeof(reasonUtf8), nullptr, nullptr);
                             setItemTooltipAllowDisabled(reasonUtf8[0] ? reasonUtf8 : "Low Latency backend unavailable on this GPU/runtime.");
                             TextDisabledWrapped(reasonUtf8[0] ? reasonUtf8 : "Low Latency unavailable.");
+                        } else if (fgNow.intelXeLLActive) {
+                            ImGui::TextColored(pal.statusGood, "Intel XeLL (D3D12): Active (FG-coupled)");
+                        } else if (fgNow.intelXeLLAvailable) {
+                            ImGui::TextDisabled("Intel XeLL (D3D12): Ready (requires Low Latency On + active D3D12 FG)");
                         }
 
                         // --- Windows-Only D3D11 Flip Model & Max Frame Latency ---
@@ -3150,7 +3164,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                             setItemTooltipAllowDisabled(
                                 "Opt-in DXGI waitable object backpressure (requires restart). "
-                                "Borderless only: blocks Exclusive Fullscreen. Auto-stands down under FG, Reflex, Anti-Lag 2, Wine, or RenderDoc.");
+                                "Borderless only: blocks Exclusive Fullscreen. Auto-stands down under FG, Reflex, Anti-Lag 2, XeLL, Wine, or RenderDoc.");
                             const char* bufItems[] = { "2 Buffers (Lowest Latency)", "3 Buffers (Smoother)" };
                             int bufIdx = (cfg.latencyFlipBufferCount >= 3u) ? 1 : 0;
                             if (ImGui::Combo("Flip Buffers", &bufIdx, bufItems, IM_ARRAYSIZE(bufItems))) {

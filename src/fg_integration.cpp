@@ -1,6 +1,7 @@
 #include "fg_integration.h"
 
 #include "amd_antilag2_dx12_backend.h"
+#include "intel_xell_backend.h"
 #include "amd_fsr_fg_backend.h"
 #include "amd_fsr_fg_logic.h"
 #include "config.h"
@@ -322,12 +323,23 @@ bool FgRuntime::isReflexFrameLimiterActive() const {
 }
 
 void FgRuntime::onMainSceneRenderStart() {
-    if (!nvidiaFgActive_.load(std::memory_order_relaxed)) return;
+    const bool nvActive = nvidiaFgActive_.load(std::memory_order_relaxed);
+    const bool xlActive = intelXeLLActiveAtomic_.load(std::memory_order_relaxed);
+    if (!nvActive && !xlActive) return;
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (manager_.selectedBackend() != FrameGenerationBackend::NvidiaDlssG) return;
-    if (auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
-        static_cast<NvidiaStreamlineFgBackend*>(const_cast<IFrameGenerationBackend*>(b))
-            ->markRenderSubmitStart();
+    if (nvActive && manager_.selectedBackend() == FrameGenerationBackend::NvidiaDlssG) {
+        if (auto* b = manager_.getBackend(FrameGenerationBackend::NvidiaDlssG)) {
+            static_cast<NvidiaStreamlineFgBackend*>(const_cast<IFrameGenerationBackend*>(b))
+                ->markRenderSubmitStart();
+        }
+    }
+    if (xlActive && intelXeLL_ && intelXeLL_->isActive()) {
+        const uint64_t fid = intelXeLLNextFrameId_.load(std::memory_order_relaxed);
+        if (fid != 0 && intelXeLLRenderSubmitStartedFrame_ != fid) {
+            intelXeLL_->setMarker(LatencyMarker::SimulationEnd, fid);
+            intelXeLL_->setMarker(LatencyMarker::RenderSubmitStart, fid);
+            intelXeLLRenderSubmitStartedFrame_ = fid;
+        }
     }
 }
 
@@ -809,6 +821,13 @@ void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
     if (amdAntiLag2Dx12_) {
         amdAntiLag2Dx12_->configure(LatencyMode::Off, 0.0f, false);
     }
+    intelXeLLActiveAtomic_.store(false, std::memory_order_release);
+    intelXeLLNextFrameId_.store(0, std::memory_order_release);
+    intelXeLLSimStartFrame_ = 0;
+    intelXeLLRenderSubmitStartedFrame_ = 0;
+    if (intelXeLL_) {
+        intelXeLL_->configure(LatencyMode::Off, 0.0f, false);
+    }
     if (presenter_.isInitialized()) {
         presenter_.setSuppressPlainSwapChainRestore(true);
         presenter_.waitAllGpuIdle();
@@ -822,6 +841,12 @@ void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
         amdAntiLag2Dx12_.reset();
         amdAntiLag2Dx12InitAttempted_ = false;
         amdAntiLag2Dx12Device_ = nullptr;
+    }
+    if (intelXeLL_ && !keepBridge) {
+        intelXeLL_->shutdown();
+        intelXeLL_.reset();
+        intelXeLLInitAttempted_ = false;
+        intelXeLLDevice_ = nullptr;
     }
     releaseBridgeResources();
     presenter_.shutdown(keepBridge);
@@ -852,6 +877,8 @@ void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
     telemetry_.fgGpuTimeMs = 0.0f;
     telemetry_.amdAntiLag2Dx12Available = (amdAntiLag2Dx12_ != nullptr && amdAntiLag2Dx12_->isAvailable());
     telemetry_.amdAntiLag2Dx12Active = false;
+    telemetry_.intelXeLLAvailable = (intelXeLL_ != nullptr && intelXeLL_->isAvailable());
+    telemetry_.intelXeLLActive = false;
 }
 
 void FgRuntime::shutdown() {
@@ -875,6 +902,11 @@ void FgRuntime::onProcessExit() {
     std::unique_lock<std::recursive_mutex> lock(mutex_, std::try_to_lock);
     if (amdAntiLag2Dx12_) {
         amdAntiLag2Dx12_->abandonForProcessExit();
+    }
+    intelXeLLActiveAtomic_.store(false, std::memory_order_release);
+    intelXeLLNextFrameId_.store(0, std::memory_order_release);
+    if (intelXeLL_) {
+        intelXeLL_->abandonForProcessExit();
     }
 }
 
@@ -1130,6 +1162,14 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
                 static_cast<AmdFsrFgBackend*>(b)->setAntiLag2Backend(amdAntiLag2Dx12_.get(), false);
             }
             telemetry_.amdAntiLag2Dx12Active = false;
+        }
+        intelXeLLActiveAtomic_.store(false, std::memory_order_release);
+        intelXeLLNextFrameId_.store(0, std::memory_order_release);
+        intelXeLLSimStartFrame_ = 0;
+        intelXeLLRenderSubmitStartedFrame_ = 0;
+        if (intelXeLL_) {
+            intelXeLL_->configure(LatencyMode::Off, 0.0f, false);
+            telemetry_.intelXeLLActive = false;
         }
         if (presenter_.isInitialized()) {
             if (outPresentedViaProxy) *outPresentedViaProxy = true;
@@ -1536,6 +1576,62 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         }
     }
 
+    bool wantIntelXeLL = false;
+    if (!isNvidiaDlssG && !wantAntiLag2Dx12) {
+        ID3D12Device* dev12 = presenter_.bridge().d3d12Device();
+        const bool al2Available = (amdAntiLag2Dx12_ != nullptr && amdAntiLag2Dx12_->isAvailable());
+        if (dev12 && !al2Available && (!intelXeLLInitAttempted_ || intelXeLLDevice_ != dev12)) {
+            if (intelXeLL_) {
+                intelXeLL_->shutdown();
+                intelXeLL_.reset();
+            }
+            intelXeLLInitAttempted_ = true;
+            intelXeLLDevice_ = dev12;
+            auto candidate = std::make_unique<IntelXeLLBackend>();
+            if (candidate->initialize(dev11.Get(), dev12)) {
+                intelXeLL_ = std::move(candidate);
+            }
+        }
+        wantIntelXeLL = !al2Available &&
+                        (configuredLatencyMode > 0) &&
+                        !in.isPauseOrMenu &&
+                        !standDownLatency &&
+                        !LatencyManager::instance().isWatchdogTriggered() &&
+                        intelXeLL_ != nullptr &&
+                        intelXeLL_->isAvailable();
+        if (wantIntelXeLL) {
+            LatencyManager::instance().standDownStandaloneForFg();
+            // XeLL SDK currently treats Boost as unsupported; use LatencyMode::On and maxFpsCap = 0
+            // so FrameLimiter retains FPS-cap ownership under FG.
+            intelXeLL_->configure(LatencyMode::On, 0.0f, /*fgActive=*/true);
+            // Emit all required XeLL markers (xell.h): ensure SimStart/SimEnd/RenderSubmitStart
+            // are present even on the first active frame or if onMainSceneRenderStart was skipped.
+            if (intelXeLLSimStartFrame_ != monotonicFrameIndex_) {
+                intelXeLL_->setMarker(LatencyMarker::SimulationStart, monotonicFrameIndex_);
+                intelXeLLSimStartFrame_ = monotonicFrameIndex_;
+            }
+            if (intelXeLLRenderSubmitStartedFrame_ != monotonicFrameIndex_) {
+                intelXeLL_->setMarker(LatencyMarker::SimulationEnd, monotonicFrameIndex_);
+                intelXeLL_->setMarker(LatencyMarker::RenderSubmitStart, monotonicFrameIndex_);
+                intelXeLLRenderSubmitStartedFrame_ = monotonicFrameIndex_;
+            }
+            intelXeLL_->setMarker(LatencyMarker::RenderSubmitEnd, monotonicFrameIndex_);
+            intelXeLL_->setMarker(LatencyMarker::PresentStart, monotonicFrameIndex_);
+        } else if (intelXeLL_) {
+            intelXeLLActiveAtomic_.store(false, std::memory_order_release);
+            intelXeLLNextFrameId_.store(0, std::memory_order_release);
+            intelXeLLSimStartFrame_ = 0;
+            intelXeLLRenderSubmitStartedFrame_ = 0;
+            intelXeLL_->configure(LatencyMode::Off, 0.0f, /*fgActive=*/false);
+        }
+    } else if (intelXeLL_) {
+        intelXeLLActiveAtomic_.store(false, std::memory_order_release);
+        intelXeLLNextFrameId_.store(0, std::memory_order_release);
+        intelXeLLSimStartFrame_ = 0;
+        intelXeLLRenderSubmitStartedFrame_ = 0;
+        intelXeLL_->configure(LatencyMode::Off, 0.0f, /*fgActive=*/false);
+    }
+
     presenter_.setPrePresentCallback(&prePresentFgCallback, &evalCtx);
     HRESULT presentHr = E_FAIL;
     double copyMs = 0.0;
@@ -1552,6 +1648,23 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
             amdAntiLag2Dx12_->sleep(monotonicFrameIndex_ + 1);
         } else {
             amdAntiLag2Dx12_->configure(LatencyMode::Off, 0.0f, /*fgActive=*/false);
+        }
+    }
+    if (wantIntelXeLL && intelXeLL_) {
+        if (presentedOk && presentHr != DXGI_STATUS_OCCLUDED) {
+            const uint64_t nextFid = monotonicFrameIndex_ + 1ULL;
+            intelXeLL_->setMarker(LatencyMarker::PresentEnd, monotonicFrameIndex_);
+            intelXeLL_->sleep(nextFid);
+            intelXeLL_->setMarker(LatencyMarker::SimulationStart, nextFid);
+            intelXeLLSimStartFrame_ = nextFid;
+            intelXeLLNextFrameId_.store(nextFid, std::memory_order_release);
+            intelXeLLActiveAtomic_.store(true, std::memory_order_release);
+        } else {
+            intelXeLLActiveAtomic_.store(false, std::memory_order_release);
+            intelXeLLNextFrameId_.store(0, std::memory_order_release);
+            intelXeLLSimStartFrame_ = 0;
+            intelXeLLRenderSubmitStartedFrame_ = 0;
+            intelXeLL_->configure(LatencyMode::Off, 0.0f, /*fgActive=*/false);
         }
     }
 
@@ -1598,6 +1711,9 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     telemetry_.amdAntiLag2Dx12Available = (amdAntiLag2Dx12_ != nullptr && amdAntiLag2Dx12_->isAvailable());
     telemetry_.amdAntiLag2Dx12Active = (isAmdFsrFg && presentedOk && presentHr != DXGI_STATUS_OCCLUDED &&
                                         amdAntiLag2Dx12_ != nullptr && amdAntiLag2Dx12_->isActive());
+    telemetry_.intelXeLLAvailable = (intelXeLL_ != nullptr && intelXeLL_->isAvailable());
+    telemetry_.intelXeLLActive = (wantIntelXeLL && presentedOk && presentHr != DXGI_STATUS_OCCLUDED &&
+                                  intelXeLL_ != nullptr && intelXeLL_->isActive());
     if (const auto* activeB = manager_.activeBackend()) {
         telemetry_.maxFramesToGenerate = activeB->maxFramesToGenerate();
         telemetry_.dynamicMfgSupported = activeB->isDynamicMfgSupported();
@@ -1672,6 +1788,17 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         shutdownLocked(false, L"proxy present failed");
         if (outPresentedViaProxy) *outPresentedViaProxy = false;
     }
+}
+
+LatencyTelemetry FgRuntime::intelXeLLTelemetry() const {
+    if (processExiting_.load(std::memory_order_acquire)) {
+        return {};
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (intelXeLL_) {
+        return intelXeLL_->queryTelemetry();
+    }
+    return {};
 }
 
 LatencyTelemetry FgRuntime::streamlineLatencyTelemetry() const {

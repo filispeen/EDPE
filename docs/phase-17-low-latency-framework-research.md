@@ -3,9 +3,9 @@
 **Updated:** 2026-12-18 (initial architecture: 2026-12-15)
 **Branch / Baseline:** `feat/phase-17` (based on `v0.9.0`)
 **Scope:** Phase 17 ([PLAN.md](../PLAN.md) §4, `AGENTS.md` Low Latency & Fail-Open Invariants, and [elite_dangerous_optimization_roadmap.md](elite_dangerous_optimization_roadmap.md) `PRES-01`, `PRES-02`, `PLAT-03`)
-**Status:** `17.1–17.3 IMPLEMENTED & UNIT-TESTED; 17.4–17.5 PLANNED`
+**Status:** `17.1–17.5 IMPLEMENTED & UNIT-TESTED (in-game hardware verification pending)`
 - **Already Verified & Shipped Foundations:** Post-`Present` hybrid CPU Game FPS limiter (`src/frame_limiter.h` / `src/frame_limiter.cpp`, `[FrameLimiter] GameFpsLimit`), Streamline `sl.reflex` + `sl.pcl` coupled to DLSS-G (`src/nvidia_sl_fg_backend.cpp`, `[FrameGeneration] ReflexBoost`), Flip-model D3D12 proxy presenter with `ALLOW_TEARING` (`src/d3d12_presenter.h` / `src/d3d12_presenter.cpp`), and 360-sample 1% Low FPS telemetry in F7 HUD (`src/perf_overlay.h` / `src/perf_overlay.cpp`).
-- **Implemented & Unit-Tested (`17.1`–`17.3`) / Planned (`17.4`–`17.5`):** Native D3D11 Flip Model (`PRES-01`), `IDXGIDevice1::SetMaximumFrameLatency` queue cap (`PLAT-03`), VRR-aware auto-cap & loading/menu stand-down, F7 0.1% Low / p99 / jitter / queue telemetry, standalone vendor-neutral `ILatencyBackend` (NVAPI Reflex D3D11 + AMD Anti-Lag 2 DX11, `PRES-02`), plus planned FG-coupled Anti-Lag 2 DX12, Streamline `InputSample`/telemetry unification, and P2 Intel XeLL D3D12 research.
+- **Implemented & Unit-Tested (`17.1`–`17.5`):** Native D3D11 Flip Model (`PRES-01`), opt-in borderless Waitable SwapChain (`WaitableSwapChain=0`), `IDXGIDevice1::SetMaximumFrameLatency` queue cap (`PLAT-03`), VRR-aware auto-cap & loading/menu stand-down, F7 0.1% Low / p99 / jitter / queue telemetry, vendor-neutral `ILatencyBackend` (NVAPI Reflex D3D11, Streamline `sl.reflex`/`sl.pcl` InputSample & live telemetry, AMD Anti-Lag 2 DX11 & FG-coupled DX12, and D3D12-only Intel XeLL via dynamic `libxell.dll`).
 
 ---
 
@@ -305,7 +305,7 @@ public:
 
 ### 4.2 Configuration Schema (`edpe.ini` — `src/config.h`, Fail-Open Defaults)
 
-Existing keys `[FrameGeneration] ReflexBoost` and `[FrameLimiter] GameFpsLimit` (`src/config.h`) remain 100% backward-compatible. Keys implemented in `feat/phase-17` (`17.1`–`17.3`) plus planned `17.4` opt-in (`WaitableSwapChain`):
+Existing keys `[FrameGeneration] ReflexBoost` and `[FrameLimiter] GameFpsLimit` (`src/config.h`) remain 100% backward-compatible. Keys implemented in `feat/phase-17` (`17.1`–`17.5`):
 
 ```ini
 [Latency]
@@ -317,8 +317,8 @@ D3D11FlipModel=1
 FlipBufferCount=2
 ; Fallback IDXGIDevice1::SetMaximumFrameLatency when Reflex/Anti-Lag 2/FG are Off (0 = game default, 1..3; Windows-only)
 MaxFrameLatency=0
-; Planned (Phase 17.4 / P1, not yet in src/config.h): Opt-in Borderless-only Waitable SwapChain (0 = Off, 1 = On; blocks Exclusive Fullscreen)
-; WaitableSwapChain=0
+; Implemented (Phase 17.4c / P1): Opt-in Borderless-only Waitable SwapChain (0 = Off, 1 = On; blocks Exclusive Fullscreen)
+WaitableSwapChain=0
 ; Reflex Analyzer / FLM 16x16 white flash box on mouse click (DEV=1 only, 0 = Off, 1 = On)
 FlashIndicator=0
 
@@ -333,28 +333,28 @@ StandDownOnLoading=1
 
 *Migration note:* When `[Latency] Mode` is `0` and `[FrameGeneration] ReflexBoost=1`, DLSS-G continues to honor `ReflexBoost=1` so existing user configs do not regress. Setting `[Latency] Mode=2` synchronizes `ReflexBoost=1` automatically.
 
-### 4.3 F5 Menu & F7 HUD Surface (`17.2`–`17.3` Implemented)
+### 4.3 F5 Menu & F7 HUD Surface (`17.2`–`17.5` Implemented)
 
 - **F5 Menu (`Upscaling & FPS` tab, `src/ui.cpp`):**
   - `Low Latency` combo (`Off`, `On`, `On + Boost`) with auto-detected vendor label (`NVIDIA Reflex`, `AMD Anti-Lag 2`, or greyed out with `unavailableReason()` on unsupported GPU/driver/Wine).
-  - `D3D11 Flip Model (Borderless)` toggle + `Max Frame Latency` selector (`Game Default`, `1`, `2`, `3`), both capability-gated (`[Windows-Only]`, disabled notice under Wine/Proton or RenderDoc).
+  - `D3D11 Flip Model (Borderless)` toggle + opt-in `Waitable SwapChain (Borderless)` toggle + `Max Frame Latency` selector (`Game Default`, `1`, `2`, `3`), capability-gated (`[Windows-Only]`, disabled notice under Wine/Proton or RenderDoc).
   - `VRR Auto-Cap` checkbox next to existing `Game FPS Limiter` slider, showing live computed cap (e.g., `138 FPS @ 144 Hz` or `69 Game -> 138 FG`).
   - `DEV=1` `Debug` tab: `Reflex Flash Indicator` toggle, live `Pacing Owner` readout, `D3D11D3D12Bridge::cpuWaitCount()`, and `PresentMode` / `cobraLatency_` diagnostics.
 - **F7 Performance HUD (`src/perf_overlay.cpp`):**
   - Add `0.1% Low`, `p99` / `Jitter (ms)` alongside existing `FPS` and `1% Low`.
-  - Add compact status chip (`Reflex`, `Reflex+Boost`, `Anti-Lag 2`, `Flip/MPO`, `MaxLat=1`, `VRR Cap`) and optional `Queue / Sim / GPU (ms)` line when vendor latency telemetry is available.
+  - Add compact status chip (`Reflex`, `Reflex+Boost`, `Anti-Lag 2`, `Anti-Lag 2 (DX12)`, `XeLL (DX12)`, `Flip/MPO`, `MaxLat=1`, `VRR Cap`) and optional `Queue / Sim / GPU (ms)` line when vendor latency telemetry (NVAPI Reflex, Streamline `slReflexGetState`, or Intel XeLL) is available.
 
 ---
 
-### 4.4 File & `Config` Manifest (`17.1`–`17.3` Implemented; `17.4`–`17.5` Planned)
+### 4.4 File & `Config` Manifest (`17.1`–`17.5` Implemented)
 
 | Subphase | Status | Files (`src/` & `tests/`) | Modified Existing Files | `edpe::Config` Fields (`src/config.h`) |
 | :---: | :---: | :--- | :--- | :--- |
 | **17.1** | `Implemented` | `src/d3d11_flip_model.h`, `src/max_frame_latency.h/.cpp`; `tests/d3d11_flip_model_test.cpp`, `tests/max_frame_latency_test.cpp` | `src/dxgi_observer.cpp`, `src/d3d11_proxy.cpp`, `src/config.h`, `CMakeLists.txt` | `latencyD3d11FlipModel` (`bool`, `defaultD3d11FlipModelEnabled()`), `latencyFlipBufferCount` (`unsigned`, `2`), `latencyMaxFrameLatency` (`unsigned`, `0`) |
 | **17.2** | `Implemented` | `src/latency_manager.h/.cpp`, `src/pacing_metrics.h`; `tests/pacing_arbitration_test.cpp`, `tests/perf_overlay_metrics_test.cpp` | `src/frame_limiter.h/.cpp`, `src/perf_overlay.h/.cpp`, `src/dxgi_observer.cpp`, `src/config.h`, `tests/frame_limiter_test.cpp`, `CMakeLists.txt` | `frameLimiterVrrAutoCap` (`bool`, `false`), `frameLimiterStandDownOnLoading` (`bool`, `true`) |
 | **17.3** | `Implemented` | `src/latency_backend.h`, `src/nvapi_reflex_backend.h/.cpp`, `src/amd_antilag2_backend.h/.cpp`; vendored MIT `ffx_antilag2_dx11.h` (in `external/`); `tests/latency_backend_test.cpp` | `src/dxgi_observer.cpp`, `src/dinput_proxy.h`, `src/input_hook.cpp`, `src/context_census.cpp`, `src/ui.cpp`, `src/config.h`, `CMakeLists.txt` | `latencyMode` (`int`, `0`), `latencyFlashIndicator` (`bool`, `false`) |
-| **17.4** | `Planned` | Vendored MIT `ffx_antilag2_dx12.h` (in `external/`); `tests/amd_antilag2_dx12_test.cpp`, `tests/sl_pcl_telemetry_test.cpp`, `tests/waitable_swapchain_test.cpp` | `src/amd_fsr_fg_backend.cpp`, `src/nvidia_sl_fg_backend.cpp`, `src/fg_integration.cpp`, `src/d3d12_presenter.cpp`, `src/dxgi_observer.cpp`, `src/config.h`, `CMakeLists.txt` | `latencyWaitableSwapChain` (`bool`, `false`, planned) |
-| **17.5** | `Planned` | `src/intel_xell_backend.cpp`; `tests/intel_xell_test.cpp` | `src/ui.cpp`, `CMakeLists.txt` | *(uses existing `latencyMode` + D3D12 capability gate)* |
+| **17.4** | `Implemented` | `external/ffx_antilag2_dx12.h`, `src/amd_antilag2_dx12_backend.h/.cpp`, `src/sl_reflex_telemetry.h`; `tests/amd_antilag2_dx12_test.cpp`, `tests/sl_pcl_telemetry_test.cpp`, `tests/waitable_swapchain_test.cpp` | `src/amd_fsr_fg_backend.h/.cpp`, `src/nvidia_sl_fg_backend.h/.cpp`, `src/fg_integration.h/.cpp`, `src/latency_manager.h/.cpp`, `src/d3d11_flip_model.h`, `src/dxgi_observer.cpp`, `src/perf_overlay.cpp`, `src/ui.cpp`, `src/config.h`, `CMakeLists.txt` | `latencyWaitableSwapChain` (`bool`, `false`) |
+| **17.5** | `Implemented` | `src/intel_xell_backend.h/.cpp`; `tests/intel_xell_test.cpp` | `src/fg_integration.h/.cpp`, `src/perf_overlay.cpp`, `src/ui.cpp`, `CMakeLists.txt` | *(uses existing `latencyMode` + D3D12 capability gate)* |
 
 ---
 

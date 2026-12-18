@@ -420,6 +420,8 @@ void PerfTracker::updateCachedStats() {
         } else if (fgTel.active && fgTel.activeBackend == FrameGenerationBackend::AmdFsrFg &&
                    fgTel.amdAntiLag2Dx12Active) {
             pos += snprintf(chipBuf + pos, sizeof(chipBuf) - static_cast<size_t>(pos), " | Anti-Lag 2 (DX12)");
+        } else if (fgTel.active && fgTel.intelXeLLActive) {
+            pos += snprintf(chipBuf + pos, sizeof(chipBuf) - static_cast<size_t>(pos), " | XeLL (DX12)");
         } else if (latTel.active) {
             const char* latTag = "LowLat";
             if (latTel.activeBackend == LatencyBackendKind::NvidiaReflexD3D11) {
@@ -428,6 +430,8 @@ void PerfTracker::updateCachedStats() {
                 latTag = "Anti-Lag 2";
             } else if (latTel.activeBackend == LatencyBackendKind::AmdAntiLag2D3D12) {
                 latTag = "Anti-Lag 2 (DX12)";
+            } else if (latTel.activeBackend == LatencyBackendKind::IntelXeLLD3D12) {
+                latTag = "XeLL (DX12)";
             }
             pos += snprintf(chipBuf + pos, sizeof(chipBuf) - static_cast<size_t>(pos), " | %s", latTag);
         }
@@ -454,6 +458,12 @@ void PerfTracker::updateCachedStats() {
         const LatencyTelemetry slTel = fgRt.streamlineLatencyTelemetry();
         if (slTel.hasDriverTimingBreakdown) {
             effectiveLatTel = slTel;
+        }
+    }
+    if (!effectiveLatTel.hasDriverTimingBreakdown && fgTel.active && fgTel.intelXeLLActive) {
+        const LatencyTelemetry xlTel = fgRt.intelXeLLTelemetry();
+        if (xlTel.hasDriverTimingBreakdown) {
+            effectiveLatTel = xlTel;
         }
     }
 

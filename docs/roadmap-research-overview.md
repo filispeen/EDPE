@@ -3,7 +3,7 @@
 **Updated:** 2026-12-18 (initial research: 2026-11-14)
 **Scope:** Phases 13–19 ([README.md](../README.md#roadmap), [PLAN.md](../PLAN.md))
 **Target Baseline:** EDPE `feat/phase-17` (`dxgi.dll` D3D11 proxy + `[Proxy] ChainDxgiDll`, `SceneCbLayout` 5360/5376B across Elite 4.5.x builds `337337`/`337574`/`337764`, `TemporalFrameInputs`, `IUpscalerBackend` with DLSS SR, FSR 3.1.2/4.1.2, DittoSR 0.7.0, XeSS 3.0.2, TAA/TAAv2, Compute `MotionPass` + `ResidualFlowPass`, `UiLayer`, `D3D11D3D12Bridge`, `D3D12ProxyPresenter`, `FgRuntime`, `LatencyManager` + `ILatencyBackend` + `FrameLimiter`, `SamplerBiasManager`)
-**Status:** Phases 13–16 `VERIFIED IN-GAME` (except Intel Arc XMX & Blackwell MFG hardware checks); Phase 17 `17.1–17.3 IMPLEMENTED & UNIT-TESTED; 17.4–17.5 PLANNED`; Phase 18 `RESEARCH COMPLETE (18.1–18.3; DLSS-NR via user-staged community libs, DLSS-RR rejected)`; Phase 19 `PARTIAL (DXGI chaining shipped; 19.1–19.4 defined)`.
+**Status:** Phases 13–16 `VERIFIED IN-GAME` (except Intel Arc XMX & Blackwell MFG hardware checks); Phase 17 `17.1–17.5 IMPLEMENTED & UNIT-TESTED`; Phase 18 `RESEARCH COMPLETE (18.1–18.3; DLSS-NR via user-staged community libs, DLSS-RR rejected)`; Phase 19 `PARTIAL (DXGI chaining shipped; 19.1–19.4 defined)`.
 
 ---
 
@@ -17,7 +17,7 @@ This document synthesizes comprehensive SDK, reverse-engineering, and open-sourc
 | **14** | AMD FSR Frame Generation (`AmdFsrFgBackend` + `FgUiPackPass` + `FgRuntime`) | [phase-14-amd-fsr-frame-generation-research.md](phase-14-amd-fsr-frame-generation-research.md) | `Verified in-game (v0.8.0)` |
 | **15** | NVIDIA Streamline / DLSS Frame Generation (`NvidiaStreamlineFgBackend`) | [phase-15-nvidia-streamline-dlssg-research.md](phase-15-nvidia-streamline-dlssg-research.md) | `Verified in-game (v0.8.2+, capability-gated; Blackwell MFG awaiting HW check)` |
 | **16** | Intel XeSS 3.0.2, AMD FSR 4.1.2 & DittoSR 0.7.0 | [phase-16-intel-xess-research.md](phase-16-intel-xess-research.md) | `Verified (FSR 4.1.2, DittoSR 0.7.0 & XeSS DP4a verified; Arc XMX awaiting HW check)` |
-| **17** | Low-Latency, Frame Pacing & Stability (`17.1`–`17.3`: Flip Model, `MaxFrameLatency`, `LatencyManager`, VRR/stand-down, F7 telemetry, NVAPI Reflex D3D11 & Anti-Lag 2 DX11; `17.4`–`17.5` planned) | [phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) | `In Progress (17.1–17.3 implemented & unit-tested; 17.4–17.5 planned)` |
+| **17** | Low-Latency, Frame Pacing & Stability (`17.1`–`17.5`: Flip Model, opt-in Waitable SwapChain, `MaxFrameLatency`, `LatencyManager`, VRR/stand-down, F7 telemetry, NVAPI Reflex D3D11, Streamline `sl.reflex`/`sl.pcl` InputSample & telemetry, Anti-Lag 2 DX11/DX12, D3D12-only Intel XeLL) | [phase-17-low-latency-framework-research.md](phase-17-low-latency-framework-research.md) | `Implemented & Unit-Tested (17.1–17.5; in-game HW checks pending)` |
 | **18** | Neural Rendering (`DLSS-NR`) & G-Buffer Reconstruction (`18.1`–`18.3`) | [phase-18-nvidia-dlss-rr-research.md](phase-18-nvidia-dlss-rr-research.md) | `Research (18.1–18.2 actionable; 18.3 DLSS-NR via user-staged community libs; DLSS-RR rejected)` |
 | **19** | Third-Party Mod & Ecosystem Compatibility (`19.1`–`19.4`: `[Proxy] ChainDxgiDll` shipped; cooperative `ChainD3D11Dll`, EDHM Tier-1/`VIS-04`, `ReShadeDisableLoadingCheck`, `nvapi64.dll` isolation, FG/Phase 17 & Linux/Proton coexistence) | [phase-19-mod-compatibility-research.md](phase-19-mod-compatibility-research.md) | `Partial (DXGI chaining implemented)` |
 

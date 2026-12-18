@@ -17,6 +17,7 @@
 namespace edpe {
 
 class AmdAntiLag2D3D12Backend;
+class IntelXeLLBackend;
 struct MotionPassExternalOutputs;
 
 // Frame snapshot exported from ContextCensus to FgRuntime on Present().
@@ -72,6 +73,8 @@ struct FgRuntimeTelemetry {
     double d3d12PrepareMs = 0.0;
     bool amdAntiLag2Dx12Available = false;
     bool amdAntiLag2Dx12Active = false;
+    bool intelXeLLAvailable = false;
+    bool intelXeLLActive = false;
     uint64_t bridgeCpuWaitCount = 0;
     wchar_t statusMessage[256] = L"Off";
 };
@@ -139,6 +142,7 @@ public:
 
     FgRuntimeTelemetry telemetry() const;
     LatencyTelemetry streamlineLatencyTelemetry() const;
+    LatencyTelemetry intelXeLLTelemetry() const;
     bool isBackendAvailable(FrameGenerationBackend backend) const;
     void setFgDebugView(bool enabled);
     bool fgDebugView() const;
@@ -219,6 +223,13 @@ private:
     std::unique_ptr<AmdAntiLag2D3D12Backend> amdAntiLag2Dx12_;
     bool amdAntiLag2Dx12InitAttempted_ = false;
     ID3D12Device* amdAntiLag2Dx12Device_ = nullptr;
+    std::unique_ptr<IntelXeLLBackend> intelXeLL_;
+    bool intelXeLLInitAttempted_ = false;
+    ID3D12Device* intelXeLLDevice_ = nullptr;
+    std::atomic<bool> intelXeLLActiveAtomic_{false};
+    std::atomic<uint64_t> intelXeLLNextFrameId_{0};
+    uint64_t intelXeLLSimStartFrame_ = 0;
+    uint64_t intelXeLLRenderSubmitStartedFrame_ = 0;
     FrameGenerationManager manager_;
     FgUiPackPass uiPackPass_;
 
