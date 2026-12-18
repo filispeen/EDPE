@@ -151,6 +151,11 @@ public:
     // so the WS_CHILD overlay HWND is created/resized/destroyed on the owning thread.
     static bool handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT* outResult);
 
+    // Forwards keyboard and mouse messages from gameHwnd to the active FG overlay child HWND
+    // when a chained DXGI overlay (such as ReShade) is loaded, so it can receive input without
+    // stealing window focus from the game.
+    static void forwardInputToOverlay(HWND parentHwnd, UINT msg, WPARAM wp, LPARAM lp);
+
 private:
     FgRuntime();
     ~FgRuntime();

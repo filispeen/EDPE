@@ -312,6 +312,7 @@ LRESULT CALLBACK edpeWndProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         }
         return 0;
     }
+    edpe::FgRuntime::forwardInputToOverlay(window, message, wparam, lparam);
     return ui.original_wndproc ? CallWindowProcW(ui.original_wndproc, window, message, wparam, lparam)
                                : DefWindowProcW(window, message, wparam, lparam);
 }

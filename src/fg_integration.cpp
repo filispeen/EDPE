@@ -4,6 +4,7 @@
 #include "amd_fsr_fg_logic.h"
 #include "context_census.h"
 #include "log.h"
+#include "mod_compat.h"
 #include "motion_pass.h"
 #include "nvidia_sl_fg_backend.h"
 #include "renderdoc_support.h"
@@ -26,6 +27,46 @@ namespace {
 constexpr UINT kWmEdpeFgCreateChild = WM_APP + 0x4E1;
 constexpr UINT kWmEdpeFgResizeChild = WM_APP + 0x4E2;
 constexpr UINT kWmEdpeFgDestroyChild = WM_APP + 0x4E3;
+
+std::atomic<HWND> g_fgOverlayHwnd{nullptr};
+std::atomic<bool> g_fgOverlayForwardInput{false};
+
+bool isForwardableOverlayInputMessage(UINT msg) noexcept {
+    switch (msg) {
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+    case WM_CHAR:
+    case WM_SYSCHAR:
+    case WM_DEADCHAR:
+    case WM_SYSDEADCHAR:
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_MBUTTONDBLCLK:
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP:
+    case WM_XBUTTONDBLCLK:
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool shouldForwardOverlayInput() {
+    if (mod_compat::getSnapshot().dxgiChained) return true;
+    return GetModuleHandleW(L"reshade.dll") != nullptr ||
+           GetModuleHandleW(L"ReShade64.dll") != nullptr;
+}
 
 // KNOWN ISSUE (RX 7900 XTX, FSR 4): toggling frame generation can leave the game window in a state with a
 // persistent metronome judder below the display rate. Evidence (2026-11-30, same machine and scene): the judder
@@ -315,7 +356,7 @@ bool FgRuntime::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
                 WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY | WS_EX_NOACTIVATE,
                 p->className,
                 L"EDPE_FgOverlay",
-                WS_CHILD | WS_VISIBLE | WS_DISABLED,
+                WS_CHILD | WS_VISIBLE,
                 0, 0, static_cast<int>(p->width), static_cast<int>(p->height),
                 p->parent, nullptr, p->hInstance, nullptr);
             if (p->outHwnd) {
@@ -340,6 +381,10 @@ bool FgRuntime::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
     }
     if (msg == kWmEdpeFgDestroyChild) {
         HWND child = reinterpret_cast<HWND>(lp);
+        if (child && g_fgOverlayHwnd.load(std::memory_order_acquire) == child) {
+            g_fgOverlayForwardInput.store(false, std::memory_order_release);
+            g_fgOverlayHwnd.store(nullptr, std::memory_order_release);
+        }
         if (child && IsWindow(child)) {
             DestroyWindow(child);
         }
@@ -347,6 +392,15 @@ bool FgRuntime::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
         return true;
     }
     return false;
+}
+
+void FgRuntime::forwardInputToOverlay(HWND parentHwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (!g_fgOverlayForwardInput.load(std::memory_order_acquire)) return;
+    if (!isForwardableOverlayInputMessage(msg)) return;
+    HWND overlay = g_fgOverlayHwnd.load(std::memory_order_acquire);
+    if (!overlay || overlay == parentHwnd || !IsWindow(overlay)) return;
+    if (GetParent(overlay) != parentHwnd) return;
+    PostMessageW(overlay, msg, wp, lp);
 }
 
 bool FgRuntime::ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t height) {
@@ -398,7 +452,7 @@ bool FgRuntime::ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t he
                 WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY | WS_EX_NOACTIVATE,
                 kOverlayClass,
                 L"EDPE_FgOverlay",
-                WS_CHILD | WS_VISIBLE | WS_DISABLED,
+                WS_CHILD | WS_VISIBLE,
                 0, 0, static_cast<int>(clientW), static_cast<int>(clientH),
                 parentHwnd, nullptr, hInst, nullptr);
         }
@@ -406,6 +460,15 @@ bool FgRuntime::ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t he
 
     overlayHwnd_ = params.outHwnd;
     gameHwnd_ = parentHwnd;
+    const bool forwardInput = overlayHwnd_ != nullptr && shouldForwardOverlayInput();
+    g_fgOverlayForwardInput.store(forwardInput, std::memory_order_release);
+    g_fgOverlayHwnd.store(overlayHwnd_, std::memory_order_release);
+    if (forwardInput) {
+        wchar_t msg[160]{};
+        swprintf_s(msg, L"EDPE: FG overlay input forwarding enabled for chained DXGI/ReShade (hwnd=0x%p)",
+                   overlayHwnd_);
+        EdpeLog(msg);
+    }
     return overlayHwnd_ != nullptr;
 }
 
@@ -450,6 +513,8 @@ void FgRuntime::destroyOverlayWindow() {
     HWND child = overlayHwnd_;
     HWND parent = gameHwnd_;
     overlayHwnd_ = nullptr;
+    g_fgOverlayForwardInput.store(false, std::memory_order_release);
+    g_fgOverlayHwnd.store(nullptr, std::memory_order_release);
     if (IsWindow(child)) {
         const DWORD ownerTid = GetWindowThreadProcessId(child, nullptr);
         if (ownerTid == GetCurrentThreadId()) {
