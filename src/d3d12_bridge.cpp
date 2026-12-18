@@ -529,12 +529,10 @@ bool D3D11D3D12Bridge::createSharedTexture(uint32_t width,
         if ((d3d11BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0u) {
             flags12 |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         } else {
-            // D3D12 requires ALLOW_SIMULTANEOUS_ACCESS on shared non-depth Texture2D resources
-            // (mutually exclusive with ALLOW_DEPTH_STENCIL).
-            flags12 |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
-        }
-        if ((d3d11BindFlags & D3D11_BIND_RENDER_TARGET) != 0u) {
-            flags12 |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            // Windows D3D11 OpenSharedResource1 requires both ALLOW_RENDER_TARGET and
+            // ALLOW_SIMULTANEOUS_ACCESS on shared non-depth Texture2D resources exported from D3D12.
+            flags12 |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                       D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
         }
         if ((d3d11BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0u) {
             flags12 |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
