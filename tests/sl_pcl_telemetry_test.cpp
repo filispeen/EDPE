@@ -16,7 +16,7 @@ int fail(int code, const char* msg) {
     return code;
 }
 
-bool near(float a, float b, float eps = 0.02f) {
+bool approxEq(float a, float b, float eps = 0.02f) {
     return std::fabs(a - b) <= eps;
 }
 
@@ -96,11 +96,11 @@ int main() {
             return fail(5, "Valid ring buffer failed to parse");
         }
         if (!tel.hasDriverTimingBreakdown ||
-            !near(tel.simulationMs, 2.5f) ||
-            !near(tel.renderSubmitMs, 1.5f) ||
-            !near(tel.driverQueueMs, 1.2f) ||
-            !near(tel.gpuRenderMs, 6.5f) ||
-            !near(tel.totalPipelineLatencyMs, 11.7f)) {
+            !approxEq(tel.simulationMs, 2.5f) ||
+            !approxEq(tel.renderSubmitMs, 1.5f) ||
+            !approxEq(tel.driverQueueMs, 1.2f) ||
+            !approxEq(tel.gpuRenderMs, 6.5f) ||
+            !approxEq(tel.totalPipelineLatencyMs, 11.7f)) {
             return fail(6, "Parsed Reflex telemetry breakdown values mismatch");
         }
     }
@@ -121,8 +121,8 @@ int main() {
         if (!parseStreamlineReflexTelemetry(&r, 1, true, tel)) {
             return fail(7, "Fallback timing parse failed");
         }
-        if (!near(tel.driverQueueMs, 1.8f) || !near(tel.gpuRenderMs, 4.2f) ||
-            !near(tel.totalPipelineLatencyMs, 8.0f)) {
+        if (!approxEq(tel.driverQueueMs, 1.8f) || !approxEq(tel.gpuRenderMs, 4.2f) ||
+            !approxEq(tel.totalPipelineLatencyMs, 8.0f)) {
             return fail(8, "Fallback driverQueueMs/gpuRenderMs mismatch");
         }
     }

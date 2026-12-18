@@ -79,12 +79,12 @@ inline bool isD3d11FlipCompatibleFormat(DXGI_FORMAT fmt) {
 
 struct D3d11FlipEnv {
     bool flipOptIn = false;
-    bool waitableOptIn = false;
     unsigned bufferCount = 2;
     bool isWine = false;
     bool renderDocLoaded = false;
     bool tearingSupported = false;
     bool osSupported = true;
+    bool waitableOptIn = false;
 };
 
 struct D3d11FlipUpgradeResult {
