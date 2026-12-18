@@ -117,6 +117,21 @@ std::filesystem::path getExecutableDirectory() {
     return std::filesystem::current_path();
 }
 
+std::filesystem::path getCurrentModuleDirectory() {
+    HMODULE selfMod = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&getCurrentModuleDirectory),
+                           &selfMod) && selfMod) {
+        wchar_t modPath[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameW(selfMod, modPath, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            return std::filesystem::path(modPath).parent_path();
+        }
+    }
+    return getExecutableDirectory();
+}
+
 std::wstring resolveUserStagedNrDllPath(const std::string& requestedPath) {
     if (!requestedPath.empty()) {
         return utf8ToWide(requestedPath);
@@ -340,8 +355,8 @@ HMODULE loadNrForwarderModule(const std::wstring& snippetDir) {
     constexpr const wchar_t* kFwdName = L"nvngx.dll_edpe_nr.dll";
     std::error_code ec;
     const std::filesystem::path candidates[] = {
-        std::filesystem::path(getCurrentModuleDir()) / kFwdName,
-        std::filesystem::path(getExecutableDir()) / kFwdName,
+        getCurrentModuleDirectory() / kFwdName,
+        getExecutableDirectory() / kFwdName,
         snippetDir.empty() ? std::filesystem::path() : (std::filesystem::path(snippetDir) / kFwdName),
     };
     for (const auto& cand : candidates) {
