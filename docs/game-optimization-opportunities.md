@@ -446,6 +446,30 @@ No `[HYPOTHESIS]` candidate moves into implementation without empirical validati
 - Verdict: `GO` / `NO-GO` (reason)
 ```
 
+### 7.4 Scene B PIX Gate (`GPU-01`) & `GPU-02` Counter Capture Protocol
+
+Use this checklist on a live Windows 10/11 machine running *Elite Dangerous: Odyssey* (`4.5.x`) to establish the empirical `GO / NO-GO` gates for `GPU-01` (`>= 0.5 ms` hardware GPU pass time) and `GPU-02` Phase 2 (`>= 15%` redundant bind rate):
+
+1. **EDPE config (`edpe.ini`):** set `[Overlay] EnableProfiler=1`, `[Overlay] DEV=1`, `[FrameGeneration] Backend=0` (FG Off), and desired upscaler (`Native` or `DLAA/FSR` at `1440p Ultra`).
+2. **Scene B position:** stand in a powered Odyssey surface settlement at night or dusk with active floodlights/spotlights and patrolling NPCs; hold camera steady for `>= 300` frames (`~5 s` at 60 FPS) so `EDPE PROFILE_SUB (300f GPU-02)` flushes to `edpe.log`.
+3. **PIX / RGP GPU capture:** take a single-frame GPU capture (`PIX for Windows` or `AMD RGP`) from the same Scene B camera angle (note: do **not** keep `renderdoc.dll` loaded during D3D12/FG runs).
+4. **Record hardware GPU ms per pass and `GPU-02` bind percentages below:**
+
+| Target Pass / Sub-Flag | Cobra Pass Range | Measured GPU ms | Gate (`>= 0.5 ms`) | Verdict (`GO` / `NO-GO`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `FastBloom` (Kawase Bloom) | `Pass 36-45` | _pending PIX_ | `>= 0.50 ms` | _pending_ |
+| `FastSsao` (SSAO) | `Pass 14-16` | _pending PIX_ | `>= 0.50 ms` | _pending_ |
+| `FastShadowFilter` (Shadow Filter) | `Pass 07-08` | _pending PIX_ | `>= 0.50 ms` | _pending_ |
+| `Clustered Deferred Lighting` | `Pass 23-24` | _pending PIX_ | `>= 0.50 ms` | _pending_ |
+| `SpotShadowAtlasScale` (Spot-Shadow Atlas) | Local Spot Shadows | _pending PIX_ | `>= 0.50 ms` | _pending_ |
+
+| `GPU-02` State-Bind Slot (`300f` window in `edpe.log`) | Redundant / Total | Redundant % | Gate (`>= 15%`) | Phase 2 Filtering Verdict |
+| :--- | :--- | :--- | :--- | :--- |
+| `PSSetShader` | _pending_ | _pending_ | `>= 15.0%` | _pending_ |
+| `RSSetState` | _pending_ | _pending_ | `>= 15.0%` | _pending_ |
+| `OMSetBlendState` | _pending_ | _pending_ | `>= 15.0%` | _pending_ |
+| `PSSetSamplers` (post-remap) | _pending_ | _pending_ | `>= 15.0%` | _pending_ |
+
 ## 8. Rejected, low-ROI, and out-of-scope approaches (kill-list)
 
 These approaches were evaluated and ruled out so engineering effort is not repeated on them:
