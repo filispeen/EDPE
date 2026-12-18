@@ -177,9 +177,11 @@ int main() {
         std::atomic<bool> tornDown{false};
         std::atomic<bool> dispatchAfterTeardown{false};
 
+        std::atomic<int> readyReaders{0};
         std::vector<std::thread> readers;
         for (int t = 0; t < 4; ++t) {
             readers.emplace_back([&]() {
+                readyReaders.fetch_add(1, std::memory_order_release);
                 while (!stopReaders.load(std::memory_order_acquire)) {
                     gate.dispatchOncePerFrame([&](void* tok, uint64_t fid) {
                         if (tornDown.load(std::memory_order_acquire)) {
@@ -193,6 +195,9 @@ int main() {
             });
         }
 
+        while (readyReaders.load(std::memory_order_acquire) < 4) {
+            std::this_thread::yield();
+        }
         for (uint64_t fid = 20; fid < 220; ++fid) {
             gate.publishToken(&dummyTok1, fid);
             std::this_thread::yield();

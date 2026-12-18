@@ -455,13 +455,13 @@ void PerfTracker::updateCachedStats() {
     if (!effectiveLatTel.hasDriverTimingBreakdown &&
         (pDec.owner == PacingOwner::StreamlineReflex ||
          (fgTel.active && fgTel.activeBackend == FrameGenerationBackend::NvidiaDlssG))) {
-        const LatencyTelemetry slTel = fgRt.streamlineLatencyTelemetry();
+        const LatencyTelemetry slTel = FgRuntime::instance().streamlineLatencyTelemetry();
         if (slTel.hasDriverTimingBreakdown) {
             effectiveLatTel = slTel;
         }
     }
     if (!effectiveLatTel.hasDriverTimingBreakdown && fgTel.active && fgTel.intelXeLLActive) {
-        const LatencyTelemetry xlTel = fgRt.intelXeLLTelemetry();
+        const LatencyTelemetry xlTel = FgRuntime::instance().intelXeLLTelemetry();
         if (xlTel.hasDriverTimingBreakdown) {
             effectiveLatTel = xlTel;
         }
