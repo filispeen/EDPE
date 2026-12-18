@@ -39,18 +39,49 @@ using CreatePixelShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const voi
     SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
 using CreateSamplerStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
     const D3D11_SAMPLER_DESC*, ID3D11SamplerState**);
-std::atomic<CreateBufferFn> original_create_buffer{nullptr};
-std::atomic<CreateTexture2DFn> original_create_texture2d{nullptr};
-std::atomic<CreateVertexShaderFn> original_create_vertex_shader{nullptr};
-std::atomic<CreatePixelShaderFn> original_create_pixel_shader{nullptr};
 using CreateDeferredContextFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, UINT, ID3D11DeviceContext**);
-std::atomic<CreateSamplerStateFn> original_create_sampler_state{nullptr};
-std::atomic<CreateDeferredContextFn> original_create_deferred_context{nullptr};
+
+// Per-vtable original method table so wrapped devices (e.g. EDHM/3Dmigoto HackerDevice)
+// and underlying native System32 ID3D11Device never overwrite each other's original pointers.
+struct DeviceVTableEntry {
+    void** vtable = nullptr;
+    std::atomic<CreateBufferFn> create_buffer{nullptr};
+    std::atomic<CreateTexture2DFn> create_texture2d{nullptr};
+    std::atomic<CreateVertexShaderFn> create_vertex_shader{nullptr};
+    std::atomic<CreatePixelShaderFn> create_pixel_shader{nullptr};
+    std::atomic<CreateSamplerStateFn> create_sampler_state{nullptr};
+    std::atomic<CreateDeferredContextFn> create_deferred_context{nullptr};
+};
+
+constexpr size_t kMaxDeviceVTables = 16;
+std::mutex s_device_vtable_mutex;
+DeviceVTableEntry s_device_vtables[kMaxDeviceVTables];
+std::atomic<size_t> s_device_vtable_count{0};
+
+const DeviceVTableEntry* findDeviceVTableEntry(ID3D11Device* device) noexcept {
+    if (!device) return nullptr;
+    void** vt = *reinterpret_cast<void***>(device);
+    const size_t count = s_device_vtable_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count; ++i) {
+        if (s_device_vtables[i].vtable == vt) {
+            return &s_device_vtables[i];
+        }
+    }
+    return (count > 0) ? &s_device_vtables[0] : nullptr;
+}
+
+HRESULT STDMETHODCALLTYPE invokeOriginalCreateSamplerState(ID3D11Device* device,
+    const D3D11_SAMPLER_DESC* desc, ID3D11SamplerState** sampler) {
+    const auto* entry = findDeviceVTableEntry(device);
+    const auto forward = entry ? entry->create_sampler_state.load(std::memory_order_acquire) : nullptr;
+    return forward ? forward(device, desc, sampler) : E_FAIL;
+}
 
 HRESULT STDMETHODCALLTYPE observedCreateBuffer(ID3D11Device* device,
     const D3D11_BUFFER_DESC* desc, const D3D11_SUBRESOURCE_DATA* initialData,
     ID3D11Buffer** buffer) {
-    const auto forward = original_create_buffer.load(std::memory_order_acquire);
+    const auto* entry = findDeviceVTableEntry(device);
+    const auto forward = entry ? entry->create_buffer.load(std::memory_order_acquire) : nullptr;
     const HRESULT result = forward ? forward(device, desc, initialData, buffer) : E_FAIL;
     if (SUCCEEDED(result) && buffer && *buffer) {
         ContextCensusOnResourceCreated(*buffer);
@@ -61,7 +92,8 @@ HRESULT STDMETHODCALLTYPE observedCreateBuffer(ID3D11Device* device,
 HRESULT STDMETHODCALLTYPE observedCreateTexture2D(ID3D11Device* device,
     const D3D11_TEXTURE2D_DESC* desc, const D3D11_SUBRESOURCE_DATA* initialData,
     ID3D11Texture2D** texture) {
-    const auto forward = original_create_texture2d.load(std::memory_order_acquire);
+    const auto* entry = findDeviceVTableEntry(device);
+    const auto forward = entry ? entry->create_texture2d.load(std::memory_order_acquire) : nullptr;
     const HRESULT result = forward ? forward(device, desc, initialData, texture) : E_FAIL;
     if (SUCCEEDED(result) && texture && *texture) {
         ContextCensusOnResourceCreated(*texture);
@@ -75,8 +107,10 @@ std::atomic<bool> s_smooth_motion_detected{false};
 HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
     const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
     ID3D11VertexShader** shader) {
-    const HRESULT result = original_create_vertex_shader.load(std::memory_order_acquire)(
-        device, bytecode, size, linkage, shader);
+    const auto* entry = findDeviceVTableEntry(device);
+    const auto forward = entry ? entry->create_vertex_shader.load(std::memory_order_acquire) : nullptr;
+    if (!forward) return E_FAIL;
+    const HRESULT result = forward(device, bytecode, size, linkage, shader);
     if (SUCCEEDED(result) && shader && *shader && bytecode && size) {
         if (size >= 20 && std::memcmp(bytecode, "DXBC", 4) == 0) {
             (*shader)->SetPrivateData(
@@ -104,8 +138,10 @@ HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
 HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
     const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
     ID3D11PixelShader** shader) {
-    const HRESULT result = original_create_pixel_shader.load(std::memory_order_acquire)(
-        device, bytecode, size, linkage, shader);
+    const auto* entry = findDeviceVTableEntry(device);
+    const auto forward = entry ? entry->create_pixel_shader.load(std::memory_order_acquire) : nullptr;
+    if (!forward) return E_FAIL;
+    const HRESULT result = forward(device, bytecode, size, linkage, shader);
     if (SUCCEEDED(result) && shader && *shader && bytecode && size) {
         if (size >= 20 && std::memcmp(bytecode, "DXBC", 4) == 0) {
             (*shader)->SetPrivateData(
@@ -128,7 +164,8 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
 
 HRESULT STDMETHODCALLTYPE observedCreateSamplerState(ID3D11Device* device,
     const D3D11_SAMPLER_DESC* desc, ID3D11SamplerState** sampler) {
-    const auto forward = original_create_sampler_state.load(std::memory_order_acquire);
+    const auto* entry = findDeviceVTableEntry(device);
+    const auto forward = entry ? entry->create_sampler_state.load(std::memory_order_acquire) : nullptr;
     if (!desc) {
         return forward ? forward(device, desc, sampler) : E_FAIL;
     }
@@ -159,7 +196,8 @@ HRESULT STDMETHODCALLTYPE observedCreateSamplerState(ID3D11Device* device,
 
 HRESULT STDMETHODCALLTYPE observedCreateDeferredContext(ID3D11Device* device,
     UINT ContextFlags, ID3D11DeviceContext** ppDeferredContext) {
-    auto forward = original_create_deferred_context.load(std::memory_order_acquire);
+    const auto* entry = findDeviceVTableEntry(device);
+    auto forward = entry ? entry->create_deferred_context.load(std::memory_order_acquire) : nullptr;
     const HRESULT result = forward ? forward(device, ContextFlags, ppDeferredContext) : E_FAIL;
     if (SUCCEEDED(result) && ppDeferredContext && *ppDeferredContext) {
         ContextCensusHookDeferredContext(*ppDeferredContext);
@@ -283,6 +321,7 @@ void ResetPrimaryD3D11Device() {
 void hookShaderCreation(ID3D11Device* device) {
     if (!device) return;
     void** table = *reinterpret_cast<void***>(device);
+    if (!table) return;
     if (!retain_vertex_bytecode.load(std::memory_order_relaxed) && armShaderProbe()) {
         retain_vertex_bytecode.store(true, std::memory_order_relaxed);
     }
@@ -293,126 +332,128 @@ void hookShaderCreation(ID3D11Device* device) {
         EdpeLog(L"EDPE: shader signatures unavailable (proxy lifetime cannot be pinned)");
         return;
     }
+
+    std::lock_guard lock(s_device_vtable_mutex);
+    DeviceVTableEntry* entry = nullptr;
+    const size_t curCount = s_device_vtable_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < curCount; ++i) {
+        if (s_device_vtables[i].vtable == table) {
+            entry = &s_device_vtables[i];
+            break;
+        }
+    }
+    bool isNewEntry = false;
+    if (!entry) {
+        if (curCount >= kMaxDeviceVTables) {
+            EdpeLog(L"EDPE: device vtable table full; skipping additional device hook");
+            return;
+        }
+        entry = &s_device_vtables[curCount];
+        entry->vtable = table;
+        isNewEntry = true;
+    }
+
+    constexpr size_t buffer_slot = 3;
+    constexpr size_t tex2d_slot = 5;
     constexpr size_t slot = 12;
     constexpr size_t pixel_slot = 15;
-    auto forward = reinterpret_cast<CreateVertexShaderFn>(table[slot]);
-    if (!forward || forward == &observedCreateVertexShader) {
-        constexpr size_t deferred_slot = 27;
-        auto deferred_forward = reinterpret_cast<CreateDeferredContextFn>(table[deferred_slot]);
+    constexpr size_t sampler_slot = 23;
+    constexpr size_t deferred_slot = 27;
+
+    auto buffer_forward = reinterpret_cast<CreateBufferFn>(table[buffer_slot]);
+    auto tex2d_forward = reinterpret_cast<CreateTexture2DFn>(table[tex2d_slot]);
+    auto vs_forward = reinterpret_cast<CreateVertexShaderFn>(table[slot]);
+    auto pixel_forward = reinterpret_cast<CreatePixelShaderFn>(table[pixel_slot]);
+    auto sampler_forward = reinterpret_cast<CreateSamplerStateFn>(table[sampler_slot]);
+    auto deferred_forward = reinterpret_cast<CreateDeferredContextFn>(table[deferred_slot]);
+
+    // Store original pointers and publish entry BEFORE patching any vtable slot so
+    // concurrent threads entering observedCreate* immediately resolve this vtable.
+    if (buffer_forward && buffer_forward != &observedCreateBuffer &&
+        !entry->create_buffer.load(std::memory_order_relaxed)) {
+        entry->create_buffer.store(buffer_forward, std::memory_order_release);
+    }
+    if (tex2d_forward && tex2d_forward != &observedCreateTexture2D &&
+        !entry->create_texture2d.load(std::memory_order_relaxed)) {
+        entry->create_texture2d.store(tex2d_forward, std::memory_order_release);
+    }
+    if (vs_forward && vs_forward != &observedCreateVertexShader &&
+        !entry->create_vertex_shader.load(std::memory_order_relaxed)) {
+        entry->create_vertex_shader.store(vs_forward, std::memory_order_release);
+    }
+    if (pixel_forward && pixel_forward != &observedCreatePixelShader &&
+        !entry->create_pixel_shader.load(std::memory_order_relaxed)) {
+        entry->create_pixel_shader.store(pixel_forward, std::memory_order_release);
+    }
+    if (sampler_forward && sampler_forward != &observedCreateSamplerState &&
+        !entry->create_sampler_state.load(std::memory_order_relaxed)) {
+        entry->create_sampler_state.store(sampler_forward, std::memory_order_release);
+    }
+    if (deferred_forward && deferred_forward != &observedCreateDeferredContext &&
+        !entry->create_deferred_context.load(std::memory_order_relaxed)) {
+        entry->create_deferred_context.store(deferred_forward, std::memory_order_release);
+    }
+    if (isNewEntry) {
+        s_device_vtable_count.store(curCount + 1, std::memory_order_release);
+    }
+
+    auto patchSlot = [&](size_t sIdx, void* hookFn, void* expectedOrig) -> bool {
+        if (!expectedOrig || expectedOrig == hookFn) {
+            return expectedOrig == hookFn;
+        }
+        DWORD old_prot = 0;
+        if (!VirtualProtect(table + sIdx, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+            return false;
+        }
+        void* replaced = InterlockedCompareExchangePointer(
+            reinterpret_cast<PVOID volatile*>(table + sIdx), hookFn, expectedOrig);
+        DWORD ignored = 0;
+        VirtualProtect(table + sIdx, sizeof(void*), old_prot, &ignored);
+        return (replaced == expectedOrig);
+    };
+
+    if (!vs_forward || vs_forward == &observedCreateVertexShader) {
         if (deferred_forward && deferred_forward != &observedCreateDeferredContext) {
-            original_create_deferred_context.store(deferred_forward, std::memory_order_release);
-            DWORD old_prot = 0;
-            if (VirtualProtect(table + deferred_slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
-                InterlockedCompareExchangePointer(
-                    reinterpret_cast<PVOID volatile*>(table + deferred_slot),
-                    reinterpret_cast<void*>(&observedCreateDeferredContext),
-                    reinterpret_cast<void*>(deferred_forward));
-                DWORD ignored = 0;
-                VirtualProtect(table + deferred_slot, sizeof(void*), old_prot, &ignored);
-            }
+            patchSlot(deferred_slot, reinterpret_cast<void*>(&observedCreateDeferredContext),
+                      reinterpret_cast<void*>(deferred_forward));
         }
         return;
     }
-    original_create_vertex_shader.store(forward, std::memory_order_release);
-    DWORD old_protection = 0;
-    if (!VirtualProtect(table + slot, sizeof(void*), PAGE_READWRITE, &old_protection)) return;
-    void* replaced = InterlockedCompareExchangePointer(
-        reinterpret_cast<PVOID volatile*>(table + slot),
-        reinterpret_cast<void*>(&observedCreateVertexShader),
-        reinterpret_cast<void*>(forward));
-    DWORD ignored = 0;
-    VirtualProtect(table + slot, sizeof(void*), old_protection, &ignored);
-    if (replaced == reinterpret_cast<void*>(forward)) {
-        hooked_device_table.store(table, std::memory_order_release);
-        bool pixel_hooked = false;
-        auto pixel_forward = reinterpret_cast<CreatePixelShaderFn>(table[pixel_slot]);
-        if (pixel_forward && pixel_forward != &observedCreatePixelShader) {
-            original_create_pixel_shader.store(pixel_forward, std::memory_order_release);
-            if (VirtualProtect(table + pixel_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
-                replaced = InterlockedCompareExchangePointer(
-                    reinterpret_cast<PVOID volatile*>(table + pixel_slot),
-                    reinterpret_cast<void*>(&observedCreatePixelShader),
-                    reinterpret_cast<void*>(pixel_forward));
-                VirtualProtect(table + pixel_slot, sizeof(void*), old_protection, &ignored);
-                pixel_hooked = replaced == reinterpret_cast<void*>(pixel_forward);
-            }
+
+    if (patchSlot(slot, reinterpret_cast<void*>(&observedCreateVertexShader), reinterpret_cast<void*>(vs_forward))) {
+        if (!hooked_device_table.load(std::memory_order_relaxed)) {
+            hooked_device_table.store(table, std::memory_order_release);
         }
-        constexpr size_t sampler_slot = 23;
-        bool sampler_hooked = false;
-        auto sampler_forward = reinterpret_cast<CreateSamplerStateFn>(table[sampler_slot]);
-        if (sampler_forward && sampler_forward != &observedCreateSamplerState) {
-            original_create_sampler_state.store(sampler_forward, std::memory_order_release);
-            edpe::SamplerBiasManager::instance().setOriginalCreateSampler(sampler_forward);
-            if (VirtualProtect(table + sampler_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
-                replaced = InterlockedCompareExchangePointer(
-                    reinterpret_cast<PVOID volatile*>(table + sampler_slot),
-                    reinterpret_cast<void*>(&observedCreateSamplerState),
-                    reinterpret_cast<void*>(sampler_forward));
-                VirtualProtect(table + sampler_slot, sizeof(void*), old_protection, &ignored);
-                sampler_hooked = replaced == reinterpret_cast<void*>(sampler_forward);
-            }
+        const bool pixel_hooked = patchSlot(
+            pixel_slot, reinterpret_cast<void*>(&observedCreatePixelShader), reinterpret_cast<void*>(pixel_forward));
+        const bool sampler_hooked = patchSlot(
+            sampler_slot, reinterpret_cast<void*>(&observedCreateSamplerState), reinterpret_cast<void*>(sampler_forward));
+        if (sampler_hooked) {
+            edpe::SamplerBiasManager::instance().setOriginalCreateSampler(&invokeOriginalCreateSamplerState);
         }
-        constexpr size_t deferred_slot = 27;
-        bool deferred_hooked = false;
-        auto deferred_forward = reinterpret_cast<CreateDeferredContextFn>(table[deferred_slot]);
-        if (deferred_forward && deferred_forward != &observedCreateDeferredContext) {
-            original_create_deferred_context.store(deferred_forward, std::memory_order_release);
-            if (VirtualProtect(table + deferred_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
-                replaced = InterlockedCompareExchangePointer(
-                    reinterpret_cast<PVOID volatile*>(table + deferred_slot),
-                    reinterpret_cast<void*>(&observedCreateDeferredContext),
-                    reinterpret_cast<void*>(deferred_forward));
-                VirtualProtect(table + deferred_slot, sizeof(void*), old_protection, &ignored);
-                deferred_hooked = (replaced == reinterpret_cast<void*>(deferred_forward));
-            }
-        }
+        const bool deferred_hooked = patchSlot(
+            deferred_slot, reinterpret_cast<void*>(&observedCreateDeferredContext), reinterpret_cast<void*>(deferred_forward));
+        const bool buffer_hooked = patchSlot(
+            buffer_slot, reinterpret_cast<void*>(&observedCreateBuffer), reinterpret_cast<void*>(buffer_forward));
+        const bool tex2d_hooked = patchSlot(
+            tex2d_slot, reinterpret_cast<void*>(&observedCreateTexture2D), reinterpret_cast<void*>(tex2d_forward));
+
         EdpeLog(deferred_hooked
             ? L"EDPE: deferred context hook available"
             : L"EDPE: deferred context hook unavailable");
-
         EdpeLog(pixel_hooked
             ? L"EDPE: vertex/pixel shader signatures available"
             : L"EDPE: vertex shader signatures available; pixel shader hook unavailable");
-        constexpr size_t buffer_slot = 3;
-        constexpr size_t tex2d_slot = 5;
-        bool buffer_hooked = false;
-        bool tex2d_hooked = false;
-        auto buffer_forward = reinterpret_cast<CreateBufferFn>(table[buffer_slot]);
-        if (buffer_forward && buffer_forward != &observedCreateBuffer) {
-            original_create_buffer.store(buffer_forward, std::memory_order_release);
-            if (VirtualProtect(table + buffer_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
-                replaced = InterlockedCompareExchangePointer(
-                    reinterpret_cast<PVOID volatile*>(table + buffer_slot),
-                    reinterpret_cast<void*>(&observedCreateBuffer),
-                    reinterpret_cast<void*>(buffer_forward));
-                VirtualProtect(table + buffer_slot, sizeof(void*), old_protection, &ignored);
-                buffer_hooked = (replaced == reinterpret_cast<void*>(buffer_forward));
-            }
-        } else if (buffer_forward == &observedCreateBuffer) {
-            buffer_hooked = true;
-        }
-        auto tex2d_forward = reinterpret_cast<CreateTexture2DFn>(table[tex2d_slot]);
-        if (tex2d_forward && tex2d_forward != &observedCreateTexture2D) {
-            original_create_texture2d.store(tex2d_forward, std::memory_order_release);
-            if (VirtualProtect(table + tex2d_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
-                replaced = InterlockedCompareExchangePointer(
-                    reinterpret_cast<PVOID volatile*>(table + tex2d_slot),
-                    reinterpret_cast<void*>(&observedCreateTexture2D),
-                    reinterpret_cast<void*>(tex2d_forward));
-                VirtualProtect(table + tex2d_slot, sizeof(void*), old_protection, &ignored);
-                tex2d_hooked = (replaced == reinterpret_cast<void*>(tex2d_forward));
-            }
-        } else if (tex2d_forward == &observedCreateTexture2D) {
-            tex2d_hooked = true;
-        }
         ContextCensusSetResourceCreateHooksActive(buffer_hooked && tex2d_hooked);
-
         EdpeLog(sampler_hooked
             ? L"EDPE: sampler state hook available"
             : L"EDPE: sampler state hook unavailable");
-        if (retain_vertex_bytecode.load(std::memory_order_relaxed))
+        if (retain_vertex_bytecode.load(std::memory_order_relaxed)) {
             EdpeLog(L"EDPE: one-run vertex shader bytecode probe armed");
-    } else EdpeLog(L"EDPE: vertex shader bytecode probe unavailable (slot changed)");
+        }
+    } else {
+        EdpeLog(L"EDPE: vertex shader bytecode probe unavailable (slot changed)");
+    }
 }
 
 void processDeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, UINT flags, D3D_FEATURE_LEVEL featureLevel) {

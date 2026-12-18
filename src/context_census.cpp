@@ -146,6 +146,7 @@ HRESULT STDMETHODCALLTYPE observedFinishCommandList(
 static std::atomic<unsigned long long> s_rendered_scene_frame_id{0};
 
 std::atomic<OMSetRenderTargetsFn> original{nullptr};
+OMSetRenderTargetsFn resolveOriginalOM(ID3D11DeviceContext* context);
 std::atomic<OMSetRenderTargetsFn> original_deferred_om{nullptr};
 std::atomic<OMSetRenderTargetsFn> s_primary_orig_om{nullptr};
 OMSetRenderTargetsFn resolveOriginalOM(ID3D11DeviceContext* context);
@@ -5281,7 +5282,7 @@ bool issueAndStabilizeAdditiveFlareDraw(ID3D11DeviceContext* context,
                                         FlareColorHistorySlot& slot,
                                         unsigned long long current_frame,
                                         DrawFn&& issueDraw) {
-    const auto set_targets = original.load(std::memory_order_acquire);
+    const auto set_targets = resolveOriginalOM(context);
     const auto raw_draw = resolveOriginalDraw(context);
     if (!context || !set_targets || !raw_draw) return false;
 
@@ -5726,7 +5727,7 @@ static bool issueDitheredTonemapDrawIfEnabled(ID3D11DeviceContext* context,
         !context || !curRtv || sceneW == 0 || sceneH == 0) {
         return false;
     }
-    const auto set_targets = original.load(std::memory_order_acquire);
+    const auto set_targets = resolveOriginalOM(context);
     const auto raw_draw = resolveOriginalDraw(context);
     if (!set_targets || !raw_draw) {
         return false;
@@ -6480,7 +6481,7 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
 
 void replayGlassDraw(ID3D11DeviceContext* context, UINT index_count,
     UINT instance_count, UINT start_index, INT base_vertex, UINT start_instance) {
-    const auto set_targets = original.load(std::memory_order_acquire);
+    const auto set_targets = resolveOriginalOM(context);
     const auto draw = original_draw_indexed_instanced.load(std::memory_order_acquire);
     if (!set_targets || !draw || !motion_clean_color_target) {
         declineGlassReplay(L"draw hook or clean target unavailable");
