@@ -16,7 +16,7 @@ For exact verification, take two RenderDoc captures with Frame Generation turned
 
 ## 1. Scene constant buffer layout (`cb1`)
 
-In RenderDoc, check the `ByteWidth` of the main scene constant buffer `cb1` (5376 bytes or 336 `float4` rows in `<= 4.4`; 5360 bytes or 335 `float4` rows in 4.5.0.0 build 337337). Check the `cb1` row indices for the projection matrix, render origin, rotation matrix, and viewport size.
+In RenderDoc, check the `ByteWidth` of the main scene constant buffer `cb1` (5376 bytes or 336 `float4` rows in `<= 4.4`; 5360 bytes or 335 `float4` rows in 4.5.x builds `337337` / `337574` / `337764`). Check the `cb1` row indices for the projection matrix, render origin, rotation matrix, and viewport size.
 
 | `SceneCbLayout` field | Index in `<= 4.4` (5376 B) | Index in `4.5+` (5360 B) | Purpose |
 | --- | --- | --- | --- |
@@ -39,7 +39,7 @@ If the `cb1` size or offsets changed, update these files:
 
 ## 2. Cobra camera hook (`EliteDangerous64.exe`)
 
-To inject subpixel jitter, EDPE hooks the view-constant refresh function in `EliteDangerous64.exe`. In `<= 4.4`, that entry sat at RVA `0x05921F0` (camera pointer in `RCX`); in 4.5.0.0 build 337337, it moved to RVA `0x0594B10` (camera pointer in `R8`).
+To inject subpixel jitter, EDPE hooks the view-constant refresh function in `EliteDangerous64.exe`. In `<= 4.4`, that entry sat at RVA `0x05921F0` (camera pointer in `RCX`); in 4.5.x (camera pointer in `R8`), it moved to `0x0594B10` (build `337337`), `0x0594BB0` (build `337574`), and `0x0594B70` (build `337764`, current primary).
 
 All candidate addresses and checks live in `src/cobra_camera_inject.h`. After a game update, verify four things in Ghidra:
 
@@ -63,15 +63,15 @@ Any shift in `cb1` forces the game's shader compiler to recompile every shader t
 | `src/shader_probe.h`, `src/d3d11_proxy.cpp` | `EdpeClassifyLoadingHoloVs()`, `EdpeIsLoadingHoloPs()` | 16-byte DXBC digests for loading-screen hologram VS and PS |
 | `src/loading_mesh.cpp`, `src/loading_mesh.h` | `LoadingMeshReplacer::tryReplaceDrawIndexedInstanced()` | `kLoadingScreenHoloIndexCount` (231870 for Commander), `kLoadingScreenTurntableScale` (0.8f), secondary submesh suppression for ship holograms |
 
-The `issue/32` branch also adds FNV-1a-64 VS/PS hash tables for station light flares and glare. Once merged, update those tables along with the rest of the shader hashes.
+Station light flare and glare FNV-1a-64 VS/PS hash tables live in `src/flare_stab.h` — update those tables along with the rest of the shader hashes when a game patch recompiles shaders.
 
-## 4. Engine hooks for Optimized Stations (`feat/optimizations`)
+## 4. Engine hooks for Optimized Stations (`src/station_opt_hooks.h`)
 
 The `edpe::station_opt` subsystem hooks Cobra's internal culling functions directly and reads engine structs. If an address or byte witness fails verification, the subsystem stands down automatically without affecting the rest of the mod.
 
 All build-specific constants live in `src/station_opt_hooks.h` (used in `src/station_opt_hooks.cpp`). After each `EliteDangerous64.exe` update, check these in Ghidra:
 
-- function RVAs: `kStoreHookRva` (`0x439F860` in build 337337), `kRigVetoHookRva` (`0x43A8840`), the four `kPadReaderRvas`, and the two `kProducerBVetoRvas`;
+- per-build RVA profiles (`kBuildProfiles` in `src/station_opt_hooks.h`, currently supporting builds `337764`, `337574`, and `337337`): `storeHookRva`, `rigVetoHookRva`, the four `padReaderRvas`, and the two `producerBVetoRvas`;
 - byte witness offsets inside `kStoreHookRva`: `kStoreWitnessArg5Off`, `kStoreWitnessNode18Off`, `kStoreWitnessAdmitted234Off`, `kStoreWitnessViewMask208Off`;
 - argument ABI (in build 337337, `0x439F860` receives `record` as the 5th argument at `[RSP+0x28]`, while `a2` is a 64-bit `viewMask`);
 - struct field offsets: `kNodeNameOffset` (`+0x00`), `kNodeMeshDescOffset` (`+0x08`), `kMeshDescLocalSphereOff` (`+0x20`), `kRecordNodeOffset` (`+0x18`), `kRecordLocalXformOffset` (`+0x190`), `kLocalXformParentPtrOff` (`+0x50`), `kRecordViewMaskOffset` (`+0x208`), `kRecordAdmittedOffset` (`+0x234`), `kRecordGroupCenterOffset` (`+0x240`), `kRecordGroupRadiusOffset` (`+0x280`), `kRecordAuxChildCountOff` (`+0x290`), `kRecordChildCountOff` (`+0x2B0`), `kRigOffscreenStateOff` (`+0x3A8`), `kRigDataPtrOffset` (`+0x370`), `kRigDataVisibleFlagOff` (`+0x629`), `kTraversalRenderCtxOff` (`+0x00`), `kRenderCtxView0OriginOff` (`+0x00`).
@@ -92,7 +92,7 @@ Pay close attention to the tests that directly validate version-dependent layout
 - `dxbc_fanout`: DXBC patching for the new `cb1` slots and `kHoloPrograms`;
 - `motion_gpu` (`tests/motion_gpu.cpp`): skinned NPC VS hash assertions;
 - `loading_mesh` (`tests/loading_mesh_test.cpp`): loading hologram DXBC digest classification and multi-submesh replacement;
-- `station_opt` (on `feat/optimizations`): hook gating and struct layout invariants;
+- `station_opt` (`tests/station_opt_test.cpp`): hook gating and struct layout invariants;
 - `proxy_smoke` and `proxy_shader_probe`: `dxgi.dll` load and baseline shader probe.
 
 Before releasing, test five scenarios in-game and confirm `edpe.log` has no hook rejections or shader tag mismatches:
