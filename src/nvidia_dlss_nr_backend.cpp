@@ -381,6 +381,8 @@ struct DirectNgxBinding {
     // are invoked at most once per ID3D12Device lifetime (prevents double-init / TDR).
     ID3D12Device* initedDevice = nullptr;
     void* capParams = nullptr;
+    int floatSetSlot = -1;
+    int floatGetSlot = 14;
     bool forwarderInited = false;
     std::wstring forwarderDllPath;
 };
@@ -478,6 +480,8 @@ int32_t directNgxInitFeature(ID3D12Device* d3d12Device,
     if (bind.initedDevice == d3d12Device && bind.capParams != nullptr) {
         ctx->ngxInited = true;
         ctx->capParams = bind.capParams;
+        ctx->floatSlot = bind.floatSetSlot;
+        ctx->getFloatSlotIndex = bind.floatGetSlot;
     } else {
         const wchar_t* searchPaths[1] = { ctx->dllDir.c_str() };
         NgxFeatureCommonInfo commonInfo{};
@@ -499,8 +503,16 @@ int32_t directNgxInitFeature(ID3D12Device* d3d12Device,
         }
         bind.initedDevice = d3d12Device;
         bind.capParams = ctx->capParams;
+        bind.floatSetSlot = -1;
+        bind.floatGetSlot = 14;
         bind.forwarderInited = false;
         bind.forwarderDllPath.clear();
+    }
+
+    if (bind.floatSetSlot < 0) {
+        ctx->discoverFloatSlot();
+        bind.floatSetSlot = ctx->floatSlot;
+        bind.floatGetSlot = ctx->getFloatSlotIndex;
     }
 
     // Prefer our open-source forwarder DLL (nvngx.dll_edpe_nr.dll) so nvngx_dlssnr.dll is
