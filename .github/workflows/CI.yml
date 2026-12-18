@@ -105,8 +105,11 @@ jobs:
       - name: Run CI Script & Linux Shader Compat Tests
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python .github/scripts/test_experimental_issue_status.py
           python .github/scripts/test_parse_issue_logs.py
+          python .github/scripts/test_prepare_release.py
+          python .github/scripts/test_publish_nexus.py
           python tests/test_compile_motion_shaders.py
           python tests/check_linux_shaders.py
 
