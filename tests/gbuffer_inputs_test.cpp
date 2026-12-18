@@ -31,6 +31,9 @@ void testGBufferFrameInputsValidation() {
 
     edpe::GBufferFrameInputs g{};
     expectTrue(!g.isValid(), "default GBufferFrameInputs must be invalid");
+    expectTrue(g.encoding.normalEncoding == edpe::GBufferNormalEncoding::LambertAzimuthalGb,
+               "default normal encoding must be DXBC-verified LambertAzimuthalGb");
+    expectTrue(g.encoding.dxbcVerified, "default GBufferEncodingProfile must be dxbcVerified=true");
 
     g.validForCurrentFrame = true;
     g.width = 1920;
@@ -65,15 +68,15 @@ void testGBufferTrackerStateLifecycle() {
         edpe::kDxgiFormatR8G8B8A8Unorm,
         edpe::kDxgiFormatR8G8B8A8Unorm,
         edpe::kDxgiFormatR11G11B10Float,
-        true);
+        true, true);
     expectTrue(ok, "valid 4-MRT latch must succeed");
     expectTrue(tracker.isCurrentFor(10, 2560, 1440), "latched frame must be current");
     expectTrue(!tracker.isCurrentFor(11, 2560, 1440), "different frame must not be current");
     expectTrue(!tracker.isCurrentFor(10, 1920, 1080), "different resolution must not be current");
 
     auto diag = tracker.diagnostics();
-    expectTrue(diag.hasValidLatch && diag.rtv2SupportsUav && diag.latchCount == 1,
-               "diagnostics should reflect valid latch");
+    expectTrue(diag.hasValidLatch && diag.rtv0SupportsUav && diag.rtv2SupportsUav && diag.latchCount == 1,
+               "diagnostics should reflect valid latch with RTV0 & RTV2 UAV flags");
 
     tracker.onResize();
     expectTrue(!tracker.isCurrentFor(10, 2560, 1440), "onResize must clear latch");
@@ -86,7 +89,7 @@ void testGBufferTrackerStateLifecycle() {
         edpe::kDxgiFormatR8G8B8A8Unorm,
         edpe::kDxgiFormatR8G8B8A8Unorm,
         edpe::kDxgiFormatR11G11B10Float,
-        false);
+        false, false);
     expectTrue(!badFmt, "wrong RTV0 format must be rejected");
     expectTrue(!tracker.isCurrentFor(12), "failed latch must remain invalid");
 
@@ -97,22 +100,52 @@ void testGBufferTrackerStateLifecycle() {
         edpe::kDxgiFormatR8G8B8A8Unorm,
         edpe::kDxgiFormatR8G8B8A8Unorm,
         edpe::kDxgiFormatR11G11B10Float,
-        false), "re-latch after resize must succeed");
+        false, true), "re-latch after resize must succeed");
     tracker.onLoadingOrMenu();
     expectTrue(!tracker.isCurrentFor(15, 1920, 1080), "onLoadingOrMenu must clear latch");
 }
 
 void testNormalAndMaterialDecoding() {
-    // Biased RGB unit +Z: (0.5, 0.5, 1.0) -> (0, 0, 1), rawLength = 1.0
-    const auto nZ = edpe::decodeNormalRtv1(0.5f, 0.5f, 1.0f, 1.0f, edpe::GBufferNormalEncoding::BiasedRgb);
+    // 1. DXBC-verified Lambert Azimuthal GB on real captured Elite 4.5.x Hangar pixels:
+    //    Wall pixel (480, 180): RTV0 = (0.554, 0.542, 0.413, 0.0)
+    //    Floor pixel (480, 360): RTV0 = (0.445, 0.502, 0.789, 0.0)
+    //    Metallic pixel (960, 180): RTV0 = (0.317, 0.719, 0.437, 0.0)
+    const auto nWall = edpe::decodeNormalRtv0(
+        0.554f, 0.542f, 0.413f, 0.0f, edpe::GBufferNormalEncoding::LambertAzimuthalGb);
+    expectTrue(nWall.valid, "LambertAzimuthalGb hangar wall must be valid");
+    expectTrue(edpe::isNormalLengthInSpec(nWall.rawLength),
+               "LambertAzimuthalGb hangar wall |N| must be in [0.99, 1.01]");
+
+    const auto nFloor = edpe::decodeNormalRtv0(
+        0.445f, 0.502f, 0.789f, 0.0f, edpe::GBufferNormalEncoding::LambertAzimuthalGb);
+    expectTrue(nFloor.valid, "LambertAzimuthalGb hangar floor must be valid");
+    expectTrue(edpe::isNormalLengthInSpec(nFloor.rawLength),
+               "LambertAzimuthalGb hangar floor |N| must be in [0.99, 1.01]");
+
+    const auto nCenter = edpe::decodeNormalRtv0(
+        0.5f, 0.5f, 0.5f, 0.0f, edpe::GBufferNormalEncoding::LambertAzimuthalGb);
+    expectTrue(nCenter.valid, "LambertAzimuthalGb center (0.5, 0.5) must be valid");
+    expectNear(nCenter.x, 0.0f, 1e-5f, "LambertAzimuthalGb center x");
+    expectNear(nCenter.y, 0.0f, 1e-5f, "LambertAzimuthalGb center y");
+    expectNear(nCenter.z, -1.0f, 1e-5f, "LambertAzimuthalGb center z = -1");
+    expectTrue(edpe::isNormalLengthInSpec(nCenter.rawLength), "LambertAzimuthalGb center |N| in spec");
+
+    // Out-of-disk corner (gb = 0, 0 -> f = 8.0 > 4.0) must report |N| > 1.01 (flagged RED in debug view)
+    const auto nOutOfDisk = edpe::decodeNormalRtv0(
+        0.5f, 0.0f, 0.0f, 0.0f, edpe::GBufferNormalEncoding::LambertAzimuthalGb);
+    expectTrue(!edpe::isNormalLengthInSpec(nOutOfDisk.rawLength),
+               "LambertAzimuthalGb corner outside disk must report |N| out of spec");
+
+    // 2. Biased RGB unit +Z: (0.5, 0.5, 1.0) -> (0, 0, 1), rawLength = 1.0
+    const auto nZ = edpe::decodeNormalRtv0(0.5f, 0.5f, 1.0f, 1.0f, edpe::GBufferNormalEncoding::BiasedRgb);
     expectTrue(nZ.valid, "BiasedRgb +Z must be valid");
     expectNear(nZ.x, 0.0f, 1e-5f, "BiasedRgb +Z x");
     expectNear(nZ.y, 0.0f, 1e-5f, "BiasedRgb +Z y");
     expectNear(nZ.z, 1.0f, 1e-5f, "BiasedRgb +Z z");
     expectTrue(edpe::isNormalLengthInSpec(nZ.rawLength), "BiasedRgb +Z rawLength in [0.99, 1.01]");
 
-    // Zero vector (0.5, 0.5, 0.5) -> safe fallback, invalid, no NaN/Inf
-    const auto nZero = edpe::decodeNormalRtv1(0.5f, 0.5f, 0.5f, 1.0f, edpe::GBufferNormalEncoding::BiasedRgb);
+    // Zero vector (0.5, 0.5, 0.5) in BiasedRgb -> safe fallback, invalid, no NaN/Inf
+    const auto nZero = edpe::decodeNormalRtv0(0.5f, 0.5f, 0.5f, 1.0f, edpe::GBufferNormalEncoding::BiasedRgb);
     expectTrue(!nZero.valid, "zero vector must be flagged invalid");
     expectTrue(std::isfinite(nZero.x) && std::isfinite(nZero.y) && std::isfinite(nZero.z),
                "zero vector must not produce NaN/Inf");
@@ -121,44 +154,45 @@ void testNormalAndMaterialDecoding() {
     // NaN / Inf inputs must not produce NaN/Inf
     const float nanVal = std::numeric_limits<float>::quiet_NaN();
     const float infVal = std::numeric_limits<float>::infinity();
-    const auto nNan = edpe::decodeNormalRtv1(nanVal, 0.5f, 1.0f, 1.0f, edpe::GBufferNormalEncoding::BiasedRgb);
+    const auto nNan = edpe::decodeNormalRtv0(nanVal, 0.5f, 1.0f, 1.0f, edpe::GBufferNormalEncoding::LambertAzimuthalGb);
     expectTrue(!nNan.valid && std::isfinite(nNan.x) && std::isfinite(nNan.z), "NaN normal must fail safely");
-    const auto nInf = edpe::decodeNormalRtv1(infVal, 0.5f, 1.0f, 1.0f, edpe::GBufferNormalEncoding::OctahedralRg);
+    const auto nInf = edpe::decodeNormalRtv0(infVal, 0.5f, 1.0f, 1.0f, edpe::GBufferNormalEncoding::OctahedralRg);
     expectTrue(!nInf.valid && std::isfinite(nInf.z), "Inf normal must fail safely");
 
     // Octahedral (0.5, 0.5) -> (0, 0, 1)
-    const auto nOct = edpe::decodeNormalRtv1(0.5f, 0.5f, 0.0f, 1.0f, edpe::GBufferNormalEncoding::OctahedralRg);
+    const auto nOct = edpe::decodeNormalRtv0(0.5f, 0.5f, 0.0f, 1.0f, edpe::GBufferNormalEncoding::OctahedralRg);
     expectTrue(nOct.valid, "Octahedral center must be valid");
     expectNear(nOct.z, 1.0f, 1e-5f, "Octahedral center z");
     expectTrue(edpe::isNormalLengthInSpec(nOct.rawLength), "Octahedral center rawLength in spec");
 
     // Stereographic (0.5, 0.5) -> (0, 0, 1)
-    const auto nStereo = edpe::decodeNormalRtv1(0.5f, 0.5f, 0.0f, 1.0f, edpe::GBufferNormalEncoding::StereographicRg);
+    const auto nStereo = edpe::decodeNormalRtv0(0.5f, 0.5f, 0.0f, 1.0f, edpe::GBufferNormalEncoding::StereographicRg);
     expectTrue(nStereo.valid, "Stereographic center must be valid");
     expectNear(nStereo.z, 1.0f, 1e-5f, "Stereographic center z");
     expectTrue(edpe::isNormalLengthInSpec(nStereo.rawLength), "Stereographic center rawLength in spec");
 
-    // Material decoding (perceptual vs linear roughness + boundary 0.0 / 1.0 / NaN)
-    edpe::GBufferMaterialEncoding enc{};
-    enc.roughnessChannel = 0;
-    enc.metallicChannel = 1;
-    enc.aoChannel = 2;
-    enc.roughnessIsPerceptual = true;
-    const auto mPercept = edpe::decodeMaterialRtv2(0.5f, 0.8f, 0.9f, 1.0f, enc);
-    expectNear(mPercept.perceptualRoughness, 0.5f, 1e-5f, "perceptual roughness");
-    expectNear(mPercept.linearRoughness, 0.25f, 1e-5f, "linear roughness = r^2");
-    expectNear(mPercept.metallic, 0.8f, 1e-5f, "metallic");
-    expectNear(mPercept.ao, 0.9f, 1e-5f, "ao");
+    // 3. DXBC-verified Cobra 4.5.x material decoding (RTV0.r roughness + RTV2.rgb F0 + RTV2.a AO)
+    //    Dielectric wall: RTV0.r = 0.554, RTV2 = (0.039, 0.039, 0.039, 1.0)
+    const auto mDiel = edpe::decodeMaterialCobra(0.554f, 0.039f, 0.039f, 0.039f, 1.0f);
+    expectNear(mDiel.perceptualRoughness, 0.554f, 1e-5f, "dielectric perceptual roughness");
+    expectNear(mDiel.linearRoughness, 0.554f * 0.554f, 1e-5f, "dielectric linear roughness alpha=r^2");
+    expectNear(mDiel.specularF0, 0.039f, 1e-5f, "dielectric F0");
+    expectNear(mDiel.metallic, 0.0f, 1e-5f, "dielectric metallic proxy == 0");
+    expectNear(mDiel.ao, 1.0f, 1e-5f, "dielectric AO");
 
-    enc.roughnessIsPerceptual = false;
-    const auto mLin = edpe::decodeMaterialRtv2(0.25f, 0.0f, 1.0f, 1.0f, enc);
-    expectNear(mLin.linearRoughness, 0.25f, 1e-5f, "direct linear roughness");
-    expectNear(mLin.perceptualRoughness, 0.5f, 1e-5f, "perceptual = sqrt(alpha)");
+    //    Metallic surface: RTV0.r = 0.317, RTV2 = (0.573, 0.573, 0.573, 0.847)
+    const auto mMetal = edpe::decodeMaterialCobra(0.317f, 0.573f, 0.573f, 0.573f, 0.847f);
+    expectNear(mMetal.perceptualRoughness, 0.317f, 1e-5f, "metal perceptual roughness");
+    expectNear(mMetal.specularF0, 0.573f, 1e-5f, "metal F0");
+    expectTrue(mMetal.metallic > 0.5f && mMetal.metallic < 0.6f, "metal F0=0.573 yields elevated metallic proxy");
+    expectNear(mMetal.ao, 0.847f, 1e-5f, "metal AO");
 
-    const auto mBoundary = edpe::decodeMaterialRtv2(nanVal, 1.5f, -0.2f, 1.0f, enc);
-    expectNear(mBoundary.linearRoughness, 0.0f, 1e-5f, "NaN roughness clamped to 0");
-    expectNear(mBoundary.metallic, 1.0f, 1e-5f, "metallic clamped to 1");
-    expectNear(mBoundary.ao, 0.0f, 1e-5f, "ao clamped to 0");
+    //    Lower roughness clamp at 0.05 (DXBC `max r4.w, r5.x, l(0.05)`) & NaN safety
+    const auto mClamp = edpe::decodeMaterialCobra(0.0f, nanVal, 1.5f, -0.2f, nanVal);
+    expectNear(mClamp.perceptualRoughness, 0.05f, 1e-5f, "roughness clamped to >= 0.05");
+    expectNear(mClamp.specularF0, 1.0f, 1e-5f, "F0 clamped to 1.0");
+    expectNear(mClamp.metallic, 1.0f, 1e-5f, "metallic clamped to 1.0");
+    expectNear(mClamp.ao, 1.0f, 1e-5f, "NaN AO falls back to 1.0");
 }
 
 } // namespace

@@ -96,7 +96,7 @@ void SpecularAaPass::shutdown() {
 }
 
 bool SpecularAaPass::ensureScratch(uint32_t width, uint32_t height, DXGI_FORMAT format) {
-    if (!device_ || width == 0 || height == 0 || format != DXGI_FORMAT_R8G8B8A8_UNORM) {
+    if (!device_ || width == 0 || height == 0 || format != DXGI_FORMAT_R10G10B10A2_UNORM) {
         return false;
     }
     if (scratchTex_ && scratchUav_ && width_ == width && height_ == height && format_ == format) {
@@ -119,7 +119,7 @@ bool SpecularAaPass::ensureScratch(uint32_t width, uint32_t height, DXGI_FORMAT 
         onResize();
         return false;
     }
-    edpe::SetD3D11DebugName(scratchTex_.Get(), "EDPE_SpecularAA_ScratchRTV2");
+    edpe::SetD3D11DebugName(scratchTex_.Get(), "EDPE_SpecularAA_ScratchRTV0");
     width_ = width;
     height_ = height;
     format_ = format;
@@ -129,30 +129,30 @@ bool SpecularAaPass::ensureScratch(uint32_t width, uint32_t height, DXGI_FORMAT 
 bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
                               const GBufferFrameInputs& gbuffer,
                               uint64_t expectedFrame,
-                              ID3D11Texture2D* liveRtv2Tex,
+                              ID3D11Texture2D* liveRtv0Tex,
                               bool isLoadingOrMenu,
                               const SpecularAaParams& params) {
-    if (!device_ || !context || !computeShader_ || !liveRtv2Tex) return false;
+    if (!device_ || !context || !computeShader_ || !liveRtv0Tex) return false;
 
-    D3D11_TEXTURE2D_DESC rtv2Desc{};
-    liveRtv2Tex->GetDesc(&rtv2Desc);
-    if (rtv2Desc.SampleDesc.Count != 1) return false;
+    D3D11_TEXTURE2D_DESC rtv0Desc{};
+    liveRtv0Tex->GetDesc(&rtv0Desc);
+    if (rtv0Desc.SampleDesc.Count != 1) return false;
 
-    // Cobra allocates RTV2 as R8G8B8A8_TYPELESS; CopyResource between R8G8B8A8_UNORM and
-    // R8G8B8A8_TYPELESS is valid in D3D11 because both belong to the same typeless family.
-    const DXGI_FORMAT effectiveRtv2Format =
-        (rtv2Desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS)
-            ? DXGI_FORMAT_R8G8B8A8_UNORM
-            : rtv2Desc.Format;
+    // Cobra allocates RTV0 as R10G10B10A2_TYPELESS; CopyResource between R10G10B10A2_UNORM and
+    // R10G10B10A2_TYPELESS is valid in D3D11 because both belong to the same typeless family.
+    const DXGI_FORMAT effectiveRtv0Format =
+        (rtv0Desc.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS)
+            ? DXGI_FORMAT_R10G10B10A2_UNORM
+            : rtv0Desc.Format;
 
     const auto gate = evaluateSpecularAaGate(
-        gbuffer, expectedFrame, rtv2Desc.Width, rtv2Desc.Height,
-        true, static_cast<uint32_t>(effectiveRtv2Format), isLoadingOrMenu, params);
+        gbuffer, expectedFrame, rtv0Desc.Width, rtv0Desc.Height,
+        true, static_cast<uint32_t>(effectiveRtv0Format), isLoadingOrMenu, params);
     if (!gate.shouldRun) {
         return false;
     }
 
-    if (!ensureScratch(rtv2Desc.Width, rtv2Desc.Height, effectiveRtv2Format)) {
+    if (!ensureScratch(rtv0Desc.Width, rtv0Desc.Height, effectiveRtv0Format)) {
         return false;
     }
 
@@ -160,13 +160,12 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
         loggedResearchGate_ = true;
         wchar_t msg[256];
         swprintf_s(msg,
-            L"EDPE: Phase 18.2b Geometric Specular AA active (opt-in Research Gate) %ux%u RTV2 fmt=%u uav=%u dxbcVerified=%u normalEnc=%u roughCh=%u",
-            rtv2Desc.Width, rtv2Desc.Height,
-            static_cast<unsigned>(rtv2Desc.Format),
-            gbuffer.rtv2SupportsUav ? 1u : 0u,
+            L"EDPE: Phase 18.2b Geometric Specular AA active (DXBC-verified RTV0.r GGX r^4) %ux%u RTV0 fmt=%u uav=%u dxbcVerified=%u normalEnc=%u",
+            rtv0Desc.Width, rtv0Desc.Height,
+            static_cast<unsigned>(rtv0Desc.Format),
+            gbuffer.rtv0SupportsUav ? 1u : 0u,
             gbuffer.encoding.dxbcVerified ? 1u : 0u,
-            static_cast<unsigned>(gbuffer.encoding.normalEncoding),
-            static_cast<unsigned>(gbuffer.encoding.material.roughnessChannel));
+            static_cast<unsigned>(gbuffer.encoding.normalEncoding));
         EdpeLog(msg);
     }
 
@@ -175,10 +174,10 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
         float params[4];
     };
     SpecAaCb cb{};
-    cb.dims[0] = rtv2Desc.Width;
-    cb.dims[1] = rtv2Desc.Height;
+    cb.dims[0] = rtv0Desc.Width;
+    cb.dims[1] = rtv0Desc.Height;
     cb.dims[2] = static_cast<uint32_t>(gbuffer.encoding.normalEncoding);
-    cb.dims[3] = gbuffer.encoding.material.roughnessChannel & 3u;
+    cb.dims[3] = 0u;
     cb.params[0] = std::clamp(params.varianceScale, 0.0f, 1.0f);
     cb.params[1] = std::clamp(params.maxKernelVariance, 0.0f, 1.0f);
     cb.params[2] = (gbuffer.depthSrv != nullptr) ? 1.0f : 0.0f;
@@ -196,32 +195,32 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
     }
 
     ID3D11Buffer* cbs[1] = {constants_.Get()};
-    ID3D11ShaderResourceView* srvs[3] = {
+    ID3D11ShaderResourceView* srvs[2] = {
         gbuffer.packedNormalsSrv,
-        gbuffer.materialSrv,
         gbuffer.depthSrv ? gbuffer.depthSrv : dummyDepthSrv_.Get(),
     };
     ID3D11UnorderedAccessView* uavs[1] = {scratchUav_.Get()};
 
     context_->CSSetShader(computeShader_.Get(), nullptr, 0);
     context_->CSSetConstantBuffers(0, 1, cbs);
-    context_->CSSetShaderResources(0, 3, srvs);
+    context_->CSSetShaderResources(0, 2, srvs);
     context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
 
-    const UINT gx = (rtv2Desc.Width + 7u) / 8u;
-    const UINT gy = (rtv2Desc.Height + 7u) / 8u;
+    const UINT gx = (rtv0Desc.Width + 7u) / 8u;
+    const UINT gy = (rtv0Desc.Height + 7u) / 8u;
     context_->Dispatch(gx, gy, 1u);
 
     ID3D11UnorderedAccessView* nullUav[1] = {nullptr};
-    ID3D11ShaderResourceView* nullSrvs[3] = {nullptr, nullptr, nullptr};
+    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
     ID3D11Buffer* nullCb[1] = {nullptr};
     context_->CSSetUnorderedAccessViews(0, 1, nullUav, nullptr);
-    context_->CSSetShaderResources(0, 3, nullSrvs);
+    context_->CSSetShaderResources(0, 2, nullSrvs);
     context_->CSSetConstantBuffers(0, 1, nullCb);
     context_->CSSetShader(nullptr, nullptr, 0);
 
-    // Copy filtered RTV2 back into Cobra's live RTV2 before Pass 23 deferred lighting reads it.
-    context_->CopyResource(liveRtv2Tex, scratchTex_.Get());
+    // Copy filtered RTV0 (roughness .r filtered, normals .gba preserved) back into Cobra's live RTV0
+    // before Pass 23 deferred lighting reads it.
+    context_->CopyResource(liveRtv0Tex, scratchTex_.Get());
 
     context_->SwapDeviceContextState(prior.Get(), nullptr);
     return true;

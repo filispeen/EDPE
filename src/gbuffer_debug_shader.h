@@ -3,21 +3,26 @@
 namespace edpe {
 
 // HLSL shader for DEV=1 G-Buffer Audit Debug View (Phase 18.1).
+// DXBC-verified Cobra 4.5.x layout:
+//   t0 (RTV1, R8G8B8A8_UNORM)    = Diffuse Albedo (RGB) + Material Flags (A)
+//   t1 (RTV0, R10G10B10A2_UNORM) = Perceptual Roughness (R) + Lambert Azimuthal View-Space Normal (GB)
+//   t2 (RTV2, R8G8B8A8_UNORM)    = Specular Reflectance F0 (RGB) + AO/Cavity (A)
+//   t3 (DSV #2, R32_FLOAT)       = Reversed-Z Depth
 // Modes:
-//   1 = G-Buffer Albedo (RTV0 RGB)
-//   2 = G-Buffer Normals (RTV1 decoded -> 0.5*N + 0.5)
-//   3 = G-Buffer Roughness/Metal (RTV2 -> R=roughness, G=metallic, B=AO)
+//   1 = G-Buffer Albedo (RTV1 RGB)
+//   2 = G-Buffer Normals (RTV0 GB decoded -> 0.5*N + 0.5)
+//   3 = G-Buffer Rough/F0/AO (R=RTV0.r roughness, G=max(RTV2.rgb) F0, B=RTV2.a AO)
 //   4 = G-Buffer Normal |N| Error (Green if |N| in [0.99, 1.01], Red if out of bounds, Blue on sky)
 // Linux/Proton (vkd3d-shader) compliant: no isfinite/isnan/isinf, no [unroll] on SV_GroupIndex, no TGSM.
 inline constexpr char kGBufferDebugShader[] = R"(
 cbuffer GBufferDebugConstants : register(b0) {
-    float4 params;  // x: mode (1..4), y: normalEncoding (0=BiasedRgb, 1=OctahedralRg, 2=StereographicRg), z: roughChannel (0..3), w: metalChannel (0..3)
-    float4 params2; // x: aoChannel (0..3), y: roughIsPerceptual (0|1), z: hasDepth (0|1), w: reserved
+    float4 params;  // x: mode (1..4), y: normalEncoding (0=LambertAzimuthalGb, 1=BiasedRgb, 2=OctahedralRg, 3=StereographicRg), z: roughChannel, w: metalChannel
+    float4 params2; // x: aoChannel, y: roughIsPerceptual (0|1), z: hasDepth (0|1), w: reserved
 };
 
-Texture2D<float4> gAlbedo   : register(t0); // RTV0 (R10G10B10A2_UNORM)
-Texture2D<float4> gNormals  : register(t1); // RTV1 (R8G8B8A8_UNORM)
-Texture2D<float4> gMaterial : register(t2); // RTV2 (R8G8B8A8_UNORM)
+Texture2D<float4> gAlbedo   : register(t0); // RTV1 (R8G8B8A8_UNORM)
+Texture2D<float4> gNormals  : register(t1); // RTV0 (R10G10B10A2_UNORM: R=Roughness, GB=Lambert Azimuthal Normal)
+Texture2D<float4> gMaterial : register(t2); // RTV2 (R8G8B8A8_UNORM: RGB=Specular F0, A=AO)
 Texture2D<float>  gDepth    : register(t3); // DSV #2 (R32_FLOAT reversed-Z)
 
 SamplerState pointSampler : register(s0);
@@ -35,17 +40,16 @@ VSOutput vs_main(uint id : SV_VertexID) {
     return o;
 }
 
-float pickChannel(float4 v, int ch) {
-    if (ch == 0) return v.r;
-    if (ch == 1) return v.g;
-    if (ch == 2) return v.b;
-    return v.a;
-}
-
 float3 decodeNormalRaw(float4 texel, int enc) {
     if (enc == 0) {
-        return texel.rgb * 2.0 - 1.0;
+        // DXBC-verified Cobra 4.5.x Lambert Azimuthal Equal-Area (Spheremap) transform on RTV0.gb.
+        float2 fenc = texel.gb * 4.0 - 2.0;
+        float f = dot(fenc, fenc);
+        float g = sqrt(max(1.0 - f * 0.25, 0.0));
+        return float3(fenc * g, f * 0.5 - 1.0);
     } else if (enc == 1) {
+        return texel.rgb * 2.0 - 1.0;
+    } else if (enc == 2) {
         float2 e = texel.rg * 2.0 - 1.0;
         float3 n = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
         if (n.z < 0.0) {
@@ -65,10 +69,6 @@ float3 decodeNormalRaw(float4 texel, int enc) {
 float4 ps_main(VSOutput pin) : SV_Target {
     int mode = int(params.x + 0.5);
     int normalEnc = int(params.y + 0.5);
-    int roughCh = int(params.z + 0.5);
-    int metalCh = int(params.w + 0.5);
-    int aoCh = int(params2.x + 0.5);
-    bool roughPerceptual = (params2.y > 0.5);
     bool hasDepth = (params2.z > 0.5);
 
     if (mode == 1) {
@@ -85,12 +85,12 @@ float4 ps_main(VSOutput pin) : SV_Target {
     }
 
     if (mode == 3) {
+        float4 nTex = gNormals.SampleLevel(pointSampler, pin.uv, 0);
         float4 mTex = gMaterial.SampleLevel(pointSampler, pin.uv, 0);
-        float rVal = saturate(pickChannel(mTex, roughCh));
-        float rough = roughPerceptual ? rVal : sqrt(rVal);
-        float metal = saturate(pickChannel(mTex, metalCh));
-        float ao = saturate(pickChannel(mTex, aoCh));
-        return float4(rough, metal, ao, 1.0);
+        float rough = clamp(saturate(nTex.r), 0.05, 1.0);
+        float f0 = saturate(max(mTex.r, max(mTex.g, mTex.b)));
+        float ao = saturate(mTex.a);
+        return float4(rough, f0, ao, 1.0);
     }
 
     // Mode 4: Normal length audit |N| in [0.99, 1.01] -> Green, out of range -> Red, Sky -> Dark Blue.

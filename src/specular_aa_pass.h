@@ -9,8 +9,9 @@
 namespace edpe {
 
 // Pre-Lighting Geometric Specular AA pass (Phase 18.2b, Tokuyoshi & Kaplanyan).
-// Executes between Pass 10 exit and Pass 23 deferred lighting, filtering RTV2 roughness
-// via a cached scratch UAV texture and CopyResource back to live RTV2 (zero RTV<->UAV hazard).
+// Executes between Pass 10 exit and Pass 23 deferred lighting, filtering RTV0.r perceptual
+// roughness (R10G10B10A2_TYPELESS / UNORM) in GGX alpha^2 = r^4 space via a cached scratch
+// UAV texture and CopyResource back to live RTV0 while preserving RTV0.gba normals verbatim.
 class SpecularAaPass {
 public:
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context);
@@ -20,7 +21,7 @@ public:
     bool dispatch(ID3D11DeviceContext* context,
                   const GBufferFrameInputs& gbuffer,
                   uint64_t expectedFrame,
-                  ID3D11Texture2D* liveRtv2Tex,
+                  ID3D11Texture2D* liveRtv0Tex,
                   bool isLoadingOrMenu,
                   const SpecularAaParams& params);
 

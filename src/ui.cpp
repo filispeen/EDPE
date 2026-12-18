@@ -4048,7 +4048,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             "None", "Subpixel Jitter", "Motion Class (DEV)", fg_debug_label,
                             "G-Buffer Albedo (RTV1) (DEV)",
                             "G-Buffer Normals (RTV0) (DEV)",
-                            "G-Buffer Roughness/Metal (RTV2) (DEV)",
+                            "G-Buffer Rough/F0/AO (RTV0.r + RTV2) (DEV)",
                             "G-Buffer Normal |N| Error (RTV0) (DEV)"
                         };
                         const char* debug_view_items_user[] = {
@@ -4104,15 +4104,17 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                         } else if (cfg.devMode && ContextCensusGetGBufferDebugView()) {
                             TextDisabledWrapped("Phase 18.1 G-Buffer Audit (captured at Pass 10 exit before Pass 23 lighting / Pass 35 UiLayer). Normal |N| Error highlights |N| in [0.99, 1.01] in green and out-of-range in red.");
-                            static const char* const kNormalEncItems[] = { "Biased RGB (n*2-1)", "Octahedral RG", "Stereographic RG" };
+                            static const char* const kNormalEncItems[] = { "Lambert Azimuthal GB (DXBC Verified)", "Biased RGB (n*2-1)", "Octahedral RG", "Stereographic RG" };
                             int encIdx = ContextCensusGetGBufferNormalEncoding();
                             if (ImGui::Combo("RTV0 Normal Unpack (DEV)", &encIdx, kNormalEncItems, IM_ARRAYSIZE(kNormalEncItems))) {
                                 ContextCensusSetGBufferNormalEncoding(encIdx);
                             }
                             edpe::GBufferTrackerDiagnostics gbDiag{};
                             if (ContextCensusGetGBufferDiagnostics(&gbDiag)) {
-                                ImGui::TextDisabled("G-Buffer: %ux%u | RTV0=%u RTV1=%u RTV2=%u (UAV=%d) | Latches=%llu",
-                                    gbDiag.width, gbDiag.height, gbDiag.rtv0Format, gbDiag.rtv1Format,
+                                ImGui::TextDisabled("G-Buffer: %ux%u | RTV0=%u(UAV=%d) RTV1=%u RTV2=%u(UAV=%d) | Latches=%llu",
+                                    gbDiag.width, gbDiag.height,
+                                    gbDiag.rtv0Format, gbDiag.rtv0SupportsUav ? 1 : 0,
+                                    gbDiag.rtv1Format,
                                     gbDiag.rtv2Format, gbDiag.rtv2SupportsUav ? 1 : 0,
                                     static_cast<unsigned long long>(gbDiag.latchCount));
                             } else {

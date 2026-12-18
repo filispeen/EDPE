@@ -11896,7 +11896,7 @@ static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context, unsigned long
     if (!wantDebugView && !wantReactive && !wantSpecularAa) return;
     edpe::GBufferEncodingProfile prof{};
     prof.normalEncoding = static_cast<edpe::GBufferNormalEncoding>(
-        std::clamp(s_gbuffer_normal_encoding.load(std::memory_order_relaxed), 0, 2));
+        std::clamp(s_gbuffer_normal_encoding.load(std::memory_order_relaxed), 0, 3));
     s_gbuffer_tracker.setEncodingProfile(prof);
     const bool latched = s_gbuffer_tracker.latchAtPass10Exit(
         context, current_frame,
@@ -11906,8 +11906,8 @@ static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context, unsigned long
         motion_pass ? motion_pass->canonicalDepth() : nullptr);
     if (latched && wantSpecularAa && s_specular_aa_last_frame != current_frame && context) {
         s_specular_aa_last_frame = current_frame;
-        ID3D11Texture2D* liveRtv2 = s_gbuffer_tracker.liveRtv2Texture(current_frame);
-        if (liveRtv2) {
+        ID3D11Texture2D* liveRtv0 = s_gbuffer_tracker.liveRtv0Texture(current_frame);
+        if (liveRtv0) {
             Microsoft::WRL::ComPtr<ID3D11Device> dev;
             context->GetDevice(&dev);
             if (dev) {
@@ -11932,7 +11932,7 @@ static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context, unsigned long
                     const bool isLoadingOrMenu = isPauseOrModalMenuActive(current_frame);
                     edpe::ScopedRenderDocEvent rdocSaa(context, L"EDPE: GeometricSpecularAA");
                     s_specular_aa_pass->dispatch(
-                        context, gb, current_frame, liveRtv2, isLoadingOrMenu, saaParams);
+                        context, gb, current_frame, liveRtv0, isLoadingOrMenu, saaParams);
                 }
             }
         }
@@ -19044,7 +19044,7 @@ int ContextCensusGetGBufferDebugMode() {
 }
 
 void ContextCensusSetGBufferNormalEncoding(int encoding) {
-    s_gbuffer_normal_encoding.store(std::clamp(encoding, 0, 2), std::memory_order_relaxed);
+    s_gbuffer_normal_encoding.store(std::clamp(encoding, 0, 3), std::memory_order_relaxed);
 }
 
 int ContextCensusGetGBufferNormalEncoding() {

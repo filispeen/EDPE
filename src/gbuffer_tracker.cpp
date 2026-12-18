@@ -154,6 +154,7 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
     observedRtv2_->GetDesc(&d2);
     if (observedRtv3_) observedRtv3_->GetDesc(&d3);
 
+    const bool rtv0Uav = (d0.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0;
     const bool rtv2Uav = (d2.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0;
 
     if (!loggedAuditSummary_ || loggedWidth_ != d0.Width || loggedHeight_ != d0.Height) {
@@ -162,9 +163,9 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
         loggedHeight_ = d0.Height;
         wchar_t msg[256];
         swprintf_s(msg,
-            L"EDPE: G-Buffer audit latch %ux%u RTV0=%u(bind=0x%X) RTV1=%u(bind=0x%X) RTV2=%u(bind=0x%X,uav=%u) RTV3=%u cb1=%uB",
+            L"EDPE: G-Buffer audit latch %ux%u RTV0=%u(bind=0x%X,uav=%u) RTV1=%u(bind=0x%X) RTV2=%u(bind=0x%X,uav=%u) RTV3=%u cb1=%uB",
             d0.Width, d0.Height,
-            static_cast<unsigned>(d0.Format), d0.BindFlags,
+            static_cast<unsigned>(d0.Format), d0.BindFlags, rtv0Uav ? 1u : 0u,
             static_cast<unsigned>(d1.Format), d1.BindFlags,
             static_cast<unsigned>(d2.Format), d2.BindFlags, rtv2Uav ? 1u : 0u,
             static_cast<unsigned>(d3.Format), observedSceneCbBytes_);
@@ -195,10 +196,10 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
         copyHeight_ = d0.Height;
     }
 
-    // Live Cobra 4.5.x G-Buffer audit confirmed:
-    //   RTV0 (R10G10B10A2_TYPELESS / UNORM) = World-Space Normals
-    //   RTV1 (R8G8B8A8_TYPELESS / UNORM)    = Albedo (Base Color)
-    //   RTV2 (R8G8B8A8_TYPELESS / UNORM)    = Roughness / Metal / Material (UAV=1)
+    // DXBC-verified Cobra 4.5.x G-Buffer layout (Pass 23-24 shaders):
+    //   RTV0 (R10G10B10A2_TYPELESS / UNORM, UAV=1) = R: Perceptual Roughness, GB: Lambert Azimuthal View-Space Normal
+    //   RTV1 (R8G8B8A8_TYPELESS / UNORM)           = RGB: Diffuse Albedo, A: Material Flags
+    //   RTV2 (R8G8B8A8_TYPELESS / UNORM, UAV=1)    = RGB: Specular Reflectance F0, A: AO / Cavity
     if (captureAlbedo) {
         if (!sameDevice(observedRtv1_.Get(), device.Get()) ||
             !ensureCopyTarget(device.Get(), d1, observedRtv1ViewFmt_, albedoCopyTex_, albedoCopySrv_, "EDPE_GBuffer_RTV1_Albedo")) {
@@ -208,8 +209,8 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
     }
 
     if (captureNormalsMaterial) {
-        if (!ensureCopyTarget(device.Get(), d0, observedRtv0ViewFmt_, normalsCopyTex_, normalsCopySrv_, "EDPE_GBuffer_RTV0_Normals") ||
-            !ensureCopyTarget(device.Get(), d2, observedRtv2ViewFmt_, materialCopyTex_, materialCopySrv_, "EDPE_GBuffer_RTV2_Material")) {
+        if (!ensureCopyTarget(device.Get(), d0, observedRtv0ViewFmt_, normalsCopyTex_, normalsCopySrv_, "EDPE_GBuffer_RTV0_RoughNorm") ||
+            !ensureCopyTarget(device.Get(), d2, observedRtv2ViewFmt_, materialCopyTex_, materialCopySrv_, "EDPE_GBuffer_RTV2_F0AO")) {
             return false;
         }
         context->CopyResource(normalsCopyTex_.Get(), observedRtv0_.Get());
@@ -229,7 +230,8 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
         static_cast<uint32_t>(observedRtv1ViewFmt_ != DXGI_FORMAT_UNKNOWN ? observedRtv1ViewFmt_ : d1.Format),
         static_cast<uint32_t>(observedRtv2ViewFmt_ != DXGI_FORMAT_UNKNOWN ? observedRtv2ViewFmt_ : d2.Format),
         static_cast<uint32_t>(observedRtv3ViewFmt_ != DXGI_FORMAT_UNKNOWN ? observedRtv3ViewFmt_ : d3.Format),
-        rtv2Uav);
+        rtv2Uav,
+        rtv0Uav);
 }
 
 GBufferFrameInputs GBufferTracker::currentInputs(uint64_t frameIndex,
@@ -261,6 +263,7 @@ GBufferFrameInputs GBufferTracker::currentInputs(uint64_t frameIndex,
     out.rtv2Format = diag.rtv2Format;
     out.rtv3Format = diag.rtv3Format;
     out.sceneCbByteWidth = observedSceneCbBytes_;
+    out.rtv0SupportsUav = diag.rtv0SupportsUav;
     out.rtv2SupportsUav = diag.rtv2SupportsUav;
     out.uiContaminationGuard = true;
     out.encoding = encoding_;

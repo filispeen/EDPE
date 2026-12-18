@@ -46,8 +46,17 @@ inline GBufferReactiveGateResult evaluateGBufferReactiveGate(
     return {true, "ok"};
 }
 
+// Converts DXBC-verified Cobra RTV2.rgb Specular F0 into a [0, 1] metallic proxy
+// (dielectrics cluster at F0 ~= 0.04 -> 0.0; conductive metals F0 > 0.5 -> elevated weight).
+inline float metallicProxyFromSpecularF0(float f0R, float f0G, float f0B) {
+    const float f0 = (std::max)(clamp01Finite(f0R, 0.04f),
+                                (std::max)(clamp01Finite(f0G, 0.04f), clamp01Finite(f0B, 0.04f)));
+    return std::clamp((f0 - 0.04f) / 0.96f, 0.0f, 1.0f);
+}
+
 // Pure CPU reference matching src/gbuffer_reactive_shader.h (Phase 18.2a).
-// Computes bounded specular/thin-geometry reactivity from verified G-Buffer attributes
+// Computes bounded specular/thin-geometry reactivity from DXBC-verified G-Buffer attributes
+// (RTV0.r perceptual roughness, RTV0.gb Lambert Azimuthal normal gradient, RTV2.rgb F0 metallic proxy)
 // and merges with existingReactive via max() so HoloMotionMask / existing flags are preserved.
 inline float computeGBufferReactiveValue(
     float existingReactive,
@@ -65,7 +74,7 @@ inline float computeGBufferReactiveValue(
         return baseReactive;
     }
 
-    const float rough = clamp01Finite(perceptualRoughness, 1.0f);
+    const float rough = std::clamp(clamp01Finite(perceptualRoughness, 1.0f), 0.05f, 1.0f);
     const float metal = clamp01Finite(metallic, 0.0f);
     const float nGrad = (isFiniteFloat(normalGradient) && normalGradient > 0.0f)
         ? (std::min)(normalGradient, 4.0f)

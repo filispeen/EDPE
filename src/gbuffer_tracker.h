@@ -45,7 +45,13 @@ public:
                                      uint32_t expectedRenderW = 0,
                                      uint32_t expectedRenderH = 0) const;
 
-    // Live non-owning pointer to the observed Cobra RTV2 texture for pre-lighting Specular AA (18.2b).
+    // Live non-owning pointer to the observed Cobra RTV0 texture (R=Roughness, GB=Lambert Azimuthal Normal)
+    // for pre-lighting Geometric Specular AA (Phase 18.2b).
+    ID3D11Texture2D* liveRtv0Texture(uint64_t frameIndex) const {
+        return (observedFrame_ == frameIndex) ? observedRtv0_.Get() : nullptr;
+    }
+
+    // Live non-owning pointer to the observed Cobra RTV2 texture (RGB=Specular F0, A=AO).
     ID3D11Texture2D* liveRtv2Texture(uint64_t frameIndex) const {
         return (observedFrame_ == frameIndex) ? observedRtv2_.Get() : nullptr;
     }

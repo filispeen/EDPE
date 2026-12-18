@@ -40,9 +40,11 @@ void testTokuyoshiKaplanyanFormula() {
         prev = out;
     }
 
-    // 3. Kappa upper bound check: sqrt(0.2^2 + 0.18) = sqrt(0.22) ~= 0.4690416
+    // 3. Kappa upper bound check in Cobra DXBC GGX alpha^2 = r^4 space:
+    //    r_bar = sqrt(sqrt(0.2^4 + 0.18)) = (0.0016 + 0.18)^0.25
     const float capped = edpe::filterRoughnessTokuyoshiKaplanyan(0.20f, 50.0f, 1.0f, 0.18f);
-    expectNear(capped, std::sqrt(0.04f + 0.18f), 1e-5f, "variance must be clamped by kappa");
+    expectNear(capped, std::sqrt(std::sqrt(0.0016f + 0.18f)), 1e-5f,
+               "variance must be clamped by kappa in GGX r^4 space");
 
     // 4. NaN / Inf resilience
     const float nanVal = std::numeric_limits<float>::quiet_NaN();
@@ -76,33 +78,33 @@ void testSpecularAaResearchGate() {
     edpe::SpecularAaParams params{};
     expectTrue(!params.enabled, "SpecularAaParams must default to enabled=false");
     auto r = edpe::evaluateSpecularAaGate(
-        gb, 77, 2560, 1440, true, edpe::kDxgiFormatR8G8B8A8Unorm, false, params);
+        gb, 77, 2560, 1440, true, edpe::kDxgiFormatR10G10B10A2Unorm, false, params);
     expectTrue(!r.shouldRun, "default disabled gate must not run");
 
-    // Opt-in enabled happy path
+    // Opt-in enabled happy path on DXBC-verified RTV0 (R10G10B10A2_UNORM)
     params.enabled = true;
     r = edpe::evaluateSpecularAaGate(
-        gb, 77, 2560, 1440, true, edpe::kDxgiFormatR8G8B8A8Unorm, false, params);
-    expectTrue(r.shouldRun, "enabled gate with valid RTV2 must run");
-
-    // Fail-open on null live RTV2
-    r = edpe::evaluateSpecularAaGate(
-        gb, 77, 2560, 1440, false, edpe::kDxgiFormatR8G8B8A8Unorm, false, params);
-    expectTrue(!r.shouldRun, "null live RTV2 must fail open");
-
-    // Fail-open on unsupported RTV2 format
-    r = edpe::evaluateSpecularAaGate(
         gb, 77, 2560, 1440, true, edpe::kDxgiFormatR10G10B10A2Unorm, false, params);
-    expectTrue(!r.shouldRun, "unsupported RTV2 format must fail open");
+    expectTrue(r.shouldRun, "enabled gate with valid RTV0 (R10G10B10A2_UNORM) must run");
+
+    // Fail-open on null live RTV0
+    r = edpe::evaluateSpecularAaGate(
+        gb, 77, 2560, 1440, false, edpe::kDxgiFormatR10G10B10A2Unorm, false, params);
+    expectTrue(!r.shouldRun, "null live RTV0 must fail open");
+
+    // Fail-open on unsupported RTV0 format (e.g. R8G8B8A8_UNORM)
+    r = edpe::evaluateSpecularAaGate(
+        gb, 77, 2560, 1440, true, edpe::kDxgiFormatR8G8B8A8Unorm, false, params);
+    expectTrue(!r.shouldRun, "unsupported RTV0 format must fail open");
 
     // Fail-open during loading/menu
     r = edpe::evaluateSpecularAaGate(
-        gb, 77, 2560, 1440, true, edpe::kDxgiFormatR8G8B8A8Unorm, true, params);
+        gb, 77, 2560, 1440, true, edpe::kDxgiFormatR10G10B10A2Unorm, true, params);
     expectTrue(!r.shouldRun, "loading/menu must stand down");
 
     // Fail-open on resize mismatch
     r = edpe::evaluateSpecularAaGate(
-        gb, 77, 1920, 1080, true, edpe::kDxgiFormatR8G8B8A8Unorm, false, params);
+        gb, 77, 1920, 1080, true, edpe::kDxgiFormatR10G10B10A2Unorm, false, params);
     expectTrue(!r.shouldRun, "resolution mismatch must fail open");
 }
 

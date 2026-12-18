@@ -3,19 +3,22 @@
 namespace edpe {
 
 // Cross-vendor D3D11 Compute Shader for Phase 18.2a: G-Buffer Reactive & Specular Masking.
-// Reads verified RTV1 (normals), RTV2 (roughness/metallic), DSV #2 (reversed-Z depth), and optional
-// existing OutReactive (preserving HoloMotionMask / emissive flags via max()).
+// Reads DXBC-verified Cobra 4.5.x G-Buffer:
+//   t0 (RTV0, R10G10B10A2_UNORM) = Perceptual Roughness (.r, clamped [0.05, 1.0]) + Lambert Azimuthal Normal (.gb)
+//   t1 (RTV2, R8G8B8A8_UNORM)    = Specular Reflectance F0 (.rgb) + AO (.a)
+//   t2 (DSV #2, R32_FLOAT)       = Reversed-Z depth
+//   t3 (optional R8_UNORM)       = Existing MotionPass OutReactive (preserved via max())
 // Linux/Proton (vkd3d-shader) compliant: zero isfinite/isnan/isinf (uses abs(x) <= 3.402823e38),
 // zero [unroll] on SV_GroupIndex, zero TGSM, single-pass [numthreads(8, 8, 1)].
 inline constexpr char kGBufferReactiveMaskShader[] = R"(
 cbuffer GBufferReactiveConstants : register(b0) {
-    uint4 dims;      // x: width, y: height, z: normalEncoding (0..2), w: hasExistingReactive (0|1)
+    uint4 dims;      // x: width, y: height, z: normalEncoding (0=LambertAzimuthalGb, 1..3 fallbacks), w: hasExistingReactive (0|1)
     float4 params;   // x: strength, y: maxContribution, z: roughnessThreshold, w: normalGradientThreshold
     uint4 matLayout; // x: roughCh, y: metalCh, z: roughIsPerceptual (0|1), w: hasDepth (0|1)
 };
 
-Texture2D<float4> gNormals          : register(t0); // RTV1 (R8G8B8A8_UNORM)
-Texture2D<float4> gMaterial         : register(t1); // RTV2 (R8G8B8A8_UNORM)
+Texture2D<float4> gNormals          : register(t0); // RTV0 (R10G10B10A2_UNORM: R=Roughness, GB=Lambert Azimuthal Normal)
+Texture2D<float4> gMaterial         : register(t1); // RTV2 (R8G8B8A8_UNORM: RGB=Specular F0, A=AO)
 Texture2D<float>  gDepth            : register(t2); // DSV #2 / OutDepth (R32_FLOAT reversed-Z)
 Texture2D<float>  gExistingReactive : register(t3); // Optional MotionPass OutReactive (R8_UNORM)
 
@@ -25,18 +28,17 @@ float safeSat(float x) {
     return (abs(x) <= 3.402823e38) ? saturate(x) : 0.0;
 }
 
-float pickChannel(float4 v, uint ch) {
-    if (ch == 0u) return v.r;
-    if (ch == 1u) return v.g;
-    if (ch == 2u) return v.b;
-    return v.a;
-}
-
 float3 decodeUnitNormal(float4 texel, uint enc) {
     float3 rawN;
     if (enc == 0u) {
-        rawN = texel.rgb * 2.0 - 1.0;
+        // DXBC-verified Cobra 4.5.x Lambert Azimuthal Equal-Area transform on RTV0.gb.
+        float2 fenc = texel.gb * 4.0 - 2.0;
+        float f = dot(fenc, fenc);
+        float g = sqrt(max(1.0 - f * 0.25, 0.0));
+        rawN = float3(fenc * g, f * 0.5 - 1.0);
     } else if (enc == 1u) {
+        rawN = texel.rgb * 2.0 - 1.0;
+    } else if (enc == 2u) {
         float2 e = texel.rg * 2.0 - 1.0;
         rawN = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
         if (rawN.z < 0.0) {
@@ -72,10 +74,12 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
+    float4 nTexC = gNormals.Load(int3(p, 0));
+    float rough = clamp(safeSat(nTexC.r), 0.05, 1.0);
+
     float4 matTex = gMaterial.Load(int3(p, 0));
-    float rawRough = safeSat(pickChannel(matTex, matLayout.x));
-    float rough = (matLayout.z != 0u) ? rawRough : sqrt(rawRough);
-    float metal = safeSat(pickChannel(matTex, matLayout.y));
+    float f0 = safeSat(max(matTex.r, max(matTex.g, matTex.b)));
+    float metal = saturate((f0 - 0.04) / 0.96);
 
     float roughThresh = clamp(params.z, 0.05, 0.95);
     float gloss = saturate((roughThresh - rough) / roughThresh);
@@ -84,7 +88,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    float3 nC = decodeUnitNormal(gNormals.Load(int3(p, 0)), dims.z);
+    float3 nC = decodeUnitNormal(nTexC, dims.z);
     int2 pR = min(p + int2(1, 0), maxP);
     int2 pD = min(p + int2(0, 1), maxP);
 

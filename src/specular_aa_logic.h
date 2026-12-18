@@ -9,8 +9,8 @@
 namespace edpe {
 
 struct SpecularAaParams {
-    bool enabled = false;           // Opt-in Research Gate (default OFF until live Pass 23-24 DXBC confirmation)
-    float varianceScale = 0.25f;    // sigma^2 scaling factor [0, 1]
+    bool enabled = false;            // Opt-in Research Gate (default OFF; safe fail-open)
+    float varianceScale = 0.25f;     // sigma^2 scaling factor [0, 1]
     float maxKernelVariance = 0.18f; // kappa upper bound (Tokuyoshi & Kaplanyan 2019/2021)
 };
 
@@ -19,13 +19,16 @@ struct SpecularAaGateResult {
     const char* reason = "unknown";
 };
 
+// Evaluates whether Phase 18.2b Pre-Lighting Geometric Specular AA may execute on Cobra's
+// live RTV0 texture (R10G10B10A2_TYPELESS / R10G10B10A2_UNORM), which stores perceptual
+// roughness in .r and Lambert Azimuthal view-space normals in .gb.
 inline SpecularAaGateResult evaluateSpecularAaGate(
     const GBufferFrameInputs& gbuffer,
     uint64_t expectedFrame,
     uint32_t expectedWidth,
     uint32_t expectedHeight,
-    bool hasLiveRtv2,
-    uint32_t liveRtv2Format,
+    bool hasLiveRtv0,
+    uint32_t liveRtv0Format,
     bool isLoadingOrMenu,
     const SpecularAaParams& params) {
     if (!params.enabled) {
@@ -37,34 +40,36 @@ inline SpecularAaGateResult evaluateSpecularAaGate(
     if (isLoadingOrMenu) {
         return {false, "loading_or_menu_standdown"};
     }
-    if (!hasLiveRtv2) {
-        return {false, "missing_live_rtv2"};
+    if (!hasLiveRtv0) {
+        return {false, "missing_live_rtv0"};
     }
-    if (liveRtv2Format != kDxgiFormatR8G8B8A8Unorm) {
-        return {false, "unsupported_rtv2_format"};
+    if (liveRtv0Format != kDxgiFormatR10G10B10A2Unorm) {
+        return {false, "unsupported_rtv0_format"};
     }
     if (!gbuffer.isValidForFrame(expectedFrame, expectedWidth, expectedHeight)) {
         return {false, "invalid_or_stale_gbuffer"};
     }
-    if (!gbuffer.packedNormalsSrv || !gbuffer.materialSrv) {
-        return {false, "missing_gbuffer_srvs"};
+    if (!gbuffer.packedNormalsSrv) {
+        return {false, "missing_rtv0_srv"};
     }
     return {true, "ok"};
 }
 
-// Tokuyoshi & Kaplanyan (I3D 2019 / JCGT 2021) geometric specular AA roughness variance filter:
-//   roughness' = sqrt(clamp(roughness^2 + min(2 * varianceScale * normalDerivSq, kappa), 0, 1))
+// Tokuyoshi & Kaplanyan (I3D 2019 / JCGT 2021) geometric specular AA roughness variance filter
+// calibrated to Cobra 4.5.x DXBC GGX parameterization (alpha = r^2, alpha^2 = r^4):
+//   alpha_bar^2 = clamp(r^4 + min(2 * varianceScale * normalDerivSq, kappa), 0, 1)
+//   r_bar = sqrt(sqrt(alpha_bar^2))
 // Guarantees:
-//   - monotonicity: roughness' >= roughness
-//   - range: roughness' in [0, 1]
-//   - identity on flat surfaces: normalDerivSq == 0 => roughness' == roughness
+//   - monotonicity: r_bar >= r
+//   - range: r_bar in [0, 1]
+//   - identity on flat surfaces: normalDerivSq == 0 => r_bar == r
 //   - full NaN/Inf safety
 inline float filterRoughnessTokuyoshiKaplanyan(
-    float roughness,
+    float perceptualRoughness,
     float normalDerivSq,
     float varianceScale,
     float maxKernelVariance = 0.18f) {
-    const float r = clamp01Finite(roughness, 0.0f);
+    const float r = clamp01Finite(perceptualRoughness, 0.0f);
     if (!isFiniteFloat(normalDerivSq) || normalDerivSq <= 0.0f ||
         !isFiniteFloat(varianceScale) || varianceScale <= 0.0f) {
         return r;
@@ -75,8 +80,10 @@ inline float filterRoughnessTokuyoshiKaplanyan(
     const float sigma2 = std::clamp(varianceScale, 0.0f, 1.0f);
     const float traceSigma = (std::min)(normalDerivSq, 8.0f);
     const float kernelVar = (std::min)(2.0f * sigma2 * traceSigma, kappa);
-    const float filteredSq = std::clamp(r * r + kernelVar, 0.0f, 1.0f);
-    const float filtered = std::sqrt(filteredSq);
+    const float alpha = r * r;
+    const float alpha2 = alpha * alpha;
+    const float filteredAlpha2 = std::clamp(alpha2 + kernelVar, 0.0f, 1.0f);
+    const float filtered = std::sqrt(std::sqrt(filteredAlpha2));
     return std::clamp((std::max)(r, filtered), 0.0f, 1.0f);
 }
 

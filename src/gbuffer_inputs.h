@@ -26,33 +26,41 @@ inline constexpr uint32_t kDxgiFormatR11G11B10Float = 26u;
 inline constexpr uint32_t kDxgiFormatR8G8B8A8Unorm = 28u;
 inline constexpr uint32_t kDxgiFormatR32G8X24Typeless = 19u;
 
-// Cobra RTV1 normal encoding hypotheses (to be locked after live Pass 23-24 DXBC verification).
+// Cobra RTV0 normal encoding modes.
+// Default (0 = LambertAzimuthalGb) is DXBC-verified from live Elite Dangerous 4.5.x
+// Pass 23-24 deferred lighting shaders (eid_1281_CS .. eid_1461_CS).
 enum class GBufferNormalEncoding : uint32_t {
-    BiasedRgb = 0,       // Standard UNORM RGB -> n = rgb * 2 - 1
-    OctahedralRg = 1,    // Octahedral 2-channel RG -> unit 3D vector
-    StereographicRg = 2, // Stereographic 2-channel RG -> unit 3D vector
+    LambertAzimuthalGb = 0, // DXBC-verified Cobra 4.5.x: RTV0.gb Lambert Azimuthal Equal-Area (view-space)
+    BiasedRgb = 1,          // Fallback diagnostic: UNORM RGB -> n = rgb * 2 - 1
+    OctahedralRg = 2,       // Fallback diagnostic: Octahedral 2-channel RG
+    StereographicRg = 3,    // Fallback diagnostic: Stereographic 2-channel RG
 };
 
-// Cobra RTV2 material channel mapping (EXPERIMENTAL until live Pass 23-24 DXBC confirmation).
+// Cobra G-Buffer material channel mapping (DXBC-verified on Elite Dangerous 4.5.x):
+//   RTV0.r   (R10G10B10A2_UNORM) = Perceptual Roughness, clamped to [0.05, 1.0]; alpha = r^2, alpha^2 = r^4
+//   RTV2.rgb (R8G8B8A8_UNORM)    = Specular Reflectance F0 (dielectrics ~0.04, metals up to 0.57+)
+//   RTV2.a   (R8G8B8A8_UNORM)    = Ambient Occlusion / Cavity
 struct GBufferMaterialEncoding {
-    uint8_t roughnessChannel = 0; // 0=R, 1=G, 2=B, 3=A
-    uint8_t metallicChannel = 1;  // 0=R, 1=G, 2=B, 3=A
-    uint8_t aoChannel = 2;        // 0=R, 1=G, 2=B, 3=A
-    bool roughnessIsPerceptual = true; // true: linear alpha = r^2; false: stored directly as alpha
+    uint8_t roughnessChannel = 0;      // RTV0.r (10-bit UNORM)
+    uint8_t metallicChannel = 0;       // Legacy index (unused when specularF0InRtv2Rgb == true)
+    uint8_t aoChannel = 3;             // RTV2.a
+    bool roughnessIsPerceptual = true; // true: linear alpha = r^2, GGX alpha^2 = r^4
+    bool roughnessInRtv0R = true;      // DXBC-verified Cobra 4.5.x layout
+    bool specularF0InRtv2Rgb = true;   // DXBC-verified Cobra 4.5.x layout
 };
 
 struct GBufferEncodingProfile {
-    GBufferNormalEncoding normalEncoding = GBufferNormalEncoding::BiasedRgb;
+    GBufferNormalEncoding normalEncoding = GBufferNormalEncoding::LambertAzimuthalGb;
     GBufferMaterialEncoding material{};
-    bool dxbcVerified = false; // False until confirmed against live Pass 23-24 DXBC
+    bool dxbcVerified = true; // Verified against live Pass 23-24 DXBC disassembly (Elite 4.5.x)
 };
 
 // DEV=1 Debug View modes for G-Buffer inspection (F5 -> Debug -> Debug View).
 enum class GBufferDebugMode : uint32_t {
     Off = 0,
-    Albedo = 1,            // RTV0 RGB
-    Normals = 2,           // RTV1 unpacked normal mapped to 0.5*N + 0.5
-    RoughnessMetal = 3,    // RTV2 decoded (R=roughness, G=metallic, B=AO)
+    Albedo = 1,            // RTV1 RGB (Diffuse Albedo)
+    Normals = 2,           // RTV0 GB Lambert Azimuthal unpacked view-space normal -> 0.5*N + 0.5
+    RoughnessMetal = 3,    // R=RTV0.r perceptual roughness, G=RTV2.rgb max F0, B=RTV2.a AO
     NormalLengthError = 4, // Green if |N| in [0.99, 1.01], Red if out of bounds, Blue on sky
 };
 
@@ -65,10 +73,11 @@ struct DecodedGBufferNormal {
 };
 
 struct DecodedGBufferMaterial {
-    float perceptualRoughness = 1.0f; // r in [0, 1]
-    float linearRoughness = 1.0f;     // alpha = r^2 in [0, 1]
-    float metallic = 0.0f;            // [0, 1]
-    float ao = 1.0f;                  // [0, 1]
+    float perceptualRoughness = 1.0f; // r in [0.05, 1.0]
+    float linearRoughness = 1.0f;     // alpha = r^2 in [0.0025, 1.0]
+    float specularF0 = 0.04f;         // max(RTV2.rgb) in [0, 1]
+    float metallic = 0.0f;            // Derived proxy saturate((F0 - 0.04) / 0.96) in [0, 1]
+    float ao = 1.0f;                  // RTV2.a in [0, 1]
 };
 
 inline bool isFiniteFloat(float v) {
@@ -85,9 +94,9 @@ inline bool isNormalLengthInSpec(float rawLen) {
     return isFiniteFloat(rawLen) && rawLen >= 0.99f && rawLen <= 1.01f;
 }
 
-// Decodes a packed RTV1 texel into a unit normal and reports the raw unnormalized length.
-// Safe against NaN/Inf and zero-length vectors.
-inline DecodedGBufferNormal decodeNormalRtv1(
+// Decodes a packed RTV0 texel into a unit normal and reports the raw unnormalized length.
+// Safe against NaN/Inf, out-of-disk Lambert Azimuthal values, and zero-length vectors.
+inline DecodedGBufferNormal decodeNormalRtv0(
     float r, float g, float b, float /*a*/,
     GBufferNormalEncoding encoding) {
     DecodedGBufferNormal out{};
@@ -99,7 +108,19 @@ inline DecodedGBufferNormal decodeNormalRtv1(
     float ny = 0.0f;
     float nz = 0.0f;
 
-    if (encoding == GBufferNormalEncoding::BiasedRgb) {
+    if (encoding == GBufferNormalEncoding::LambertAzimuthalGb) {
+        // Exact DXBC formula from Pass 23-24 shaders (mad fenc, g/b, 4, -2; dp2 f; sqrt(max(1 - f*0.25, 0))).
+        const float fx = g * 4.0f - 2.0f;
+        const float fy = b * 4.0f - 2.0f;
+        const float f = fx * fx + fy * fy;
+        if (!isFiniteFloat(f)) {
+            return out;
+        }
+        const float gTerm = std::sqrt((std::max)(1.0f - f * 0.25f, 0.0f));
+        nx = fx * gTerm;
+        ny = fy * gTerm;
+        nz = f * 0.5f - 1.0f;
+    } else if (encoding == GBufferNormalEncoding::BiasedRgb) {
         nx = r * 2.0f - 1.0f;
         ny = g * 2.0f - 1.0f;
         nz = b * 2.0f - 1.0f;
@@ -150,6 +171,35 @@ inline DecodedGBufferNormal decodeNormalRtv1(
     return out;
 }
 
+// Backwards-compatible alias kept for callers/tests referencing the earlier helper name.
+inline DecodedGBufferNormal decodeNormalRtv1(
+    float r, float g, float b, float a,
+    GBufferNormalEncoding encoding) {
+    return decodeNormalRtv0(r, g, b, a, encoding);
+}
+
+// DXBC-verified Cobra 4.5.x material decoder:
+//   RTV0.r   -> perceptual roughness clamped to [0.05, 1.0], linear alpha = r^2
+//   RTV2.rgb -> specular reflectance F0 (metallic proxy = saturate((F0 - 0.04) / 0.96))
+//   RTV2.a   -> ambient occlusion / cavity
+inline DecodedGBufferMaterial decodeMaterialCobra(
+    float rtv0R,
+    float rtv2R, float rtv2G, float rtv2B, float rtv2A) {
+    DecodedGBufferMaterial out{};
+    const float r = std::clamp(clamp01Finite(rtv0R, 1.0f), 0.05f, 1.0f);
+    const float f0R = clamp01Finite(rtv2R, 0.04f);
+    const float f0G = clamp01Finite(rtv2G, 0.04f);
+    const float f0B = clamp01Finite(rtv2B, 0.04f);
+    const float f0 = (std::max)(f0R, (std::max)(f0G, f0B));
+
+    out.perceptualRoughness = r;
+    out.linearRoughness = std::clamp(r * r, 0.0f, 1.0f);
+    out.specularF0 = f0;
+    out.metallic = std::clamp((f0 - 0.04f) / 0.96f, 0.0f, 1.0f);
+    out.ao = clamp01Finite(rtv2A, 1.0f);
+    return out;
+}
+
 inline DecodedGBufferMaterial decodeMaterialRtv2(
     float r, float g, float b, float a,
     const GBufferMaterialEncoding& enc) {
@@ -171,6 +221,7 @@ inline DecodedGBufferMaterial decodeMaterialRtv2(
         out.linearRoughness = rawRough;
         out.perceptualRoughness = std::clamp(std::sqrt(rawRough), 0.0f, 1.0f);
     }
+    out.specularF0 = (std::max)(ch[0], (std::max)(ch[1], ch[2]));
     out.metallic = rawMetal;
     out.ao = rawAo;
     return out;
@@ -179,11 +230,11 @@ inline DecodedGBufferMaterial decodeMaterialRtv2(
 // Vendor-neutral G-Buffer surface handles latched from Cobra Passes 09-10 (Phase 18.1).
 // All D3D11 pointers are non-owning per-frame views; consumers MUST check isValid() and fail open.
 struct GBufferFrameInputs {
-    ID3D11Texture2D* albedoTex = nullptr;               // Cobra MRT RTV1 (R8G8B8A8_TYPELESS / UNORM, live-verified)
+    ID3D11Texture2D* albedoTex = nullptr;               // Cobra MRT RTV1 (R8G8B8A8_TYPELESS / UNORM: RGB=Albedo, A=Flags)
     ID3D11ShaderResourceView* albedoSrv = nullptr;
-    ID3D11Texture2D* packedNormalsTex = nullptr;        // Cobra MRT RTV0 (R10G10B10A2_TYPELESS / UNORM, live-verified)
+    ID3D11Texture2D* packedNormalsTex = nullptr;        // Cobra MRT RTV0 (R10G10B10A2_TYPELESS / UNORM: R=Roughness, GB=Lambert Azimuthal Normal)
     ID3D11ShaderResourceView* packedNormalsSrv = nullptr;
-    ID3D11Texture2D* materialTex = nullptr;             // Cobra MRT RTV2 (R8G8B8A8_UNORM)
+    ID3D11Texture2D* materialTex = nullptr;             // Cobra MRT RTV2 (R8G8B8A8_TYPELESS / UNORM: RGB=Specular F0, A=AO)
     ID3D11ShaderResourceView* materialSrv = nullptr;
     ID3D11Texture2D* emissiveTex = nullptr;             // Cobra MRT RTV3 first-exit (R11G11B10_FLOAT)
     ID3D11ShaderResourceView* emissiveSrv = nullptr;
@@ -204,6 +255,7 @@ struct GBufferFrameInputs {
 
     bool validForCurrentFrame = false; // True only when latched on primary 3D scene pass (Pass 10 exit)
     bool normalsUnpacked = false;
+    bool rtv0SupportsUav = false;      // Observed D3D11_BIND_UNORDERED_ACCESS capability on live RTV0
     bool rtv2SupportsUav = false;      // Observed D3D11_BIND_UNORDERED_ACCESS capability on live RTV2
     bool uiContaminationGuard = false; // True when captured strictly before Pass 23 lighting & Pass 35 UiLayer
     GBufferEncodingProfile encoding{};
@@ -250,6 +302,7 @@ struct GBufferTrackerDiagnostics {
     uint32_t rtv1Format = kDxgiFormatUnknown;
     uint32_t rtv2Format = kDxgiFormatUnknown;
     uint32_t rtv3Format = kDxgiFormatUnknown;
+    bool rtv0SupportsUav = false;
     bool rtv2SupportsUav = false;
     bool hasValidLatch = false;
 };
@@ -265,6 +318,7 @@ public:
         rtv1Format_ = kDxgiFormatUnknown;
         rtv2Format_ = kDxgiFormatUnknown;
         rtv3Format_ = kDxgiFormatUnknown;
+        rtv0SupportsUav_ = false;
         rtv2SupportsUav_ = false;
         ++resetCount_;
     }
@@ -278,7 +332,8 @@ public:
                      uint32_t width, uint32_t height,
                      uint32_t rtv0Fmt, uint32_t rtv1Fmt,
                      uint32_t rtv2Fmt, uint32_t rtv3Fmt,
-                     bool rtv2SupportsUav) {
+                     bool rtv2SupportsUav,
+                     bool rtv0SupportsUav = false) {
         if (width == 0 || height == 0 ||
             rtv0Fmt != kDxgiFormatR10G10B10A2Unorm ||
             rtv1Fmt != kDxgiFormatR8G8B8A8Unorm ||
@@ -299,6 +354,7 @@ public:
         rtv1Format_ = rtv1Fmt;
         rtv2Format_ = rtv2Fmt;
         rtv3Format_ = rtv3Fmt;
+        rtv0SupportsUav_ = rtv0SupportsUav;
         rtv2SupportsUav_ = rtv2SupportsUav;
         ++latchCount_;
         return true;
@@ -323,6 +379,7 @@ public:
         d.rtv1Format = rtv1Format_;
         d.rtv2Format = rtv2Format_;
         d.rtv3Format = rtv3Format_;
+        d.rtv0SupportsUav = rtv0SupportsUav_;
         d.rtv2SupportsUav = rtv2SupportsUav_;
         d.hasValidLatch = latched_;
         return d;
@@ -339,6 +396,7 @@ private:
     uint32_t rtv1Format_ = kDxgiFormatUnknown;
     uint32_t rtv2Format_ = kDxgiFormatUnknown;
     uint32_t rtv3Format_ = kDxgiFormatUnknown;
+    bool rtv0SupportsUav_ = false;
     bool rtv2SupportsUav_ = false;
 };
 

@@ -3,21 +3,23 @@
 namespace edpe {
 
 // Pre-Lighting Geometric Specular AA Compute Shader (Phase 18.2b, Tokuyoshi & Kaplanyan 2019/2021).
-// Filters only the roughness channel of RTV2 between Pass 10 exit and Pass 23 deferred lighting
-// while preserving all other channels of RTV2 verbatim.
+// DXBC-verified Cobra 4.5.x layout:
+//   RTV0 (R10G10B10A2_UNORM) packs perceptual roughness in .r (alpha = r^2, alpha^2 = r^4)
+//   and Lambert Azimuthal view-space normals in .gb.
+// Filters ONLY RTV0.r between Pass 10 exit and Pass 23 deferred lighting while preserving
+// RTV0.gba (normals + 2-bit alpha) verbatim.
 // Linux/Proton (vkd3d-shader) compliant: zero isfinite/isnan/isinf (uses abs(x) <= 3.402823e38),
 // zero [unroll] on SV_GroupIndex, zero TGSM, single-pass [numthreads(8, 8, 1)].
 inline constexpr char kSpecularAaShader[] = R"(
 cbuffer SpecularAaConstants : register(b0) {
-    uint4 dims;    // x: width, y: height, z: normalEncoding (0..2), w: roughChannel (0..3)
+    uint4 dims;    // x: width, y: height, z: normalEncoding (0=LambertAzimuthalGb, 1..3 fallbacks), w: reserved
     float4 params; // x: varianceScale (sigma^2), y: maxKernelVariance (kappa), z: hasDepth (0|1), w: reserved
 };
 
-Texture2D<float4> gNormals    : register(t0); // RTV1 Pass 10 snapshot
-Texture2D<float4> gMaterialIn : register(t1); // RTV2 Pass 10 snapshot
-Texture2D<float>  gDepth      : register(t2); // Optional DSV #2 reversed-Z depth
+Texture2D<float4> gRtv0In : register(t0); // RTV0 Pass 10 snapshot (R10G10B10A2_UNORM: R=Roughness, GB=Normal)
+Texture2D<float>  gDepth  : register(t1); // Optional DSV #2 reversed-Z depth
 
-RWTexture2D<unorm float4> gMaterialOut : register(u0); // Filtered RTV2 scratch UAV
+RWTexture2D<unorm float4> gRtv0Out : register(u0); // Filtered RTV0 scratch UAV (R10G10B10A2_UNORM)
 
 float safeSat(float x) {
     return (abs(x) <= 3.402823e38) ? saturate(x) : 0.0;
@@ -26,8 +28,14 @@ float safeSat(float x) {
 float3 decodeUnitNormal(float4 texel, uint enc) {
     float3 rawN;
     if (enc == 0u) {
-        rawN = texel.rgb * 2.0 - 1.0;
+        // DXBC-verified Cobra 4.5.x Lambert Azimuthal Equal-Area transform on RTV0.gb.
+        float2 fenc = texel.gb * 4.0 - 2.0;
+        float f = dot(fenc, fenc);
+        float g = sqrt(max(1.0 - f * 0.25, 0.0));
+        rawN = float3(fenc * g, f * 0.5 - 1.0);
     } else if (enc == 1u) {
+        rawN = texel.rgb * 2.0 - 1.0;
+    } else if (enc == 2u) {
         float2 e = texel.rg * 2.0 - 1.0;
         rawN = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
         if (rawN.z < 0.0) {
@@ -48,40 +56,26 @@ float3 decodeUnitNormal(float4 texel, uint enc) {
     return float3(0.0, 0.0, 1.0);
 }
 
-float pickChannel(float4 v, uint ch) {
-    if (ch == 0u) return v.r;
-    if (ch == 1u) return v.g;
-    if (ch == 2u) return v.b;
-    return v.a;
-}
-
-float4 replaceChannel(float4 v, uint ch, float val) {
-    if (ch == 0u) return float4(val, v.g, v.b, v.a);
-    if (ch == 1u) return float4(v.r, val, v.b, v.a);
-    if (ch == 2u) return float4(v.r, v.g, val, v.a);
-    return float4(v.r, v.g, v.b, val);
-}
-
 [numthreads(8, 8, 1)]
 void cs_main(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= dims.x || tid.y >= dims.y) return;
 
     int2 p = int2(tid.xy);
     int2 maxP = int2(int(dims.x) - 1, int(dims.y) - 1);
-    float4 matIn = gMaterialIn.Load(int3(p, 0));
+    float4 rtv0In = gRtv0In.Load(int3(p, 0));
 
     bool hasDepth = (params.z > 0.5);
     float depthC = hasDepth ? gDepth.Load(int3(p, 0)) : 1.0;
     if (hasDepth && (!(abs(depthC) <= 3.402823e38) || depthC <= 1e-6)) {
-        gMaterialOut[tid.xy] = matIn;
+        gRtv0Out[tid.xy] = rtv0In;
         return;
     }
 
-    float3 nC = decodeUnitNormal(gNormals.Load(int3(p, 0)), dims.z);
+    float3 nC = decodeUnitNormal(rtv0In, dims.z);
     int2 pR = min(p + int2(1, 0), maxP);
     int2 pD = min(p + int2(0, 1), maxP);
-    float3 nR = decodeUnitNormal(gNormals.Load(int3(pR, 0)), dims.z);
-    float3 nD = decodeUnitNormal(gNormals.Load(int3(pD, 0)), dims.z);
+    float3 nR = decodeUnitNormal(gRtv0In.Load(int3(pR, 0)), dims.z);
+    float3 nD = decodeUnitNormal(gRtv0In.Load(int3(pD, 0)), dims.z);
 
     float wR = 1.0;
     float wD = 1.0;
@@ -98,14 +92,17 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float3 dv = (nD - nC) * wD;
     float derivSq = min(dot(du, du) + dot(dv, dv), 8.0);
 
-    float rough = safeSat(pickChannel(matIn, dims.w));
+    float rough = safeSat(rtv0In.r);
     float sigma2 = safeSat(params.x);
     float kappa = safeSat(params.y);
     float kernelVar = min(2.0 * sigma2 * derivSq, kappa);
-    float filtered = sqrt(saturate(rough * rough + kernelVar));
+    float alpha = rough * rough;
+    float alpha2 = alpha * alpha;
+    float filtered = sqrt(sqrt(saturate(alpha2 + kernelVar)));
     filtered = max(rough, safeSat(filtered));
 
-    gMaterialOut[tid.xy] = replaceChannel(matIn, dims.w, filtered);
+    // Preserve RTV0.gba (packed Lambert Azimuthal normal + 2-bit alpha) verbatim.
+    gRtv0Out[tid.xy] = float4(filtered, rtv0In.g, rtv0In.b, rtv0In.a);
 }
 )";
 

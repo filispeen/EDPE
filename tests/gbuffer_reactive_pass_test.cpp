@@ -32,6 +32,13 @@ void testReactiveMathAndThresholds() {
     params.roughnessThreshold = 0.45f;
     params.normalGradientThreshold = 0.12f;
 
+    // 0. Metallic proxy from DXBC-verified RTV2.rgb Specular F0
+    expectNear(edpe::metallicProxyFromSpecularF0(0.039f, 0.039f, 0.039f), 0.0f, 1e-5f,
+               "dielectric F0=0.039 must map to metallic proxy 0.0");
+    const float metalProxy = edpe::metallicProxyFromSpecularF0(0.573f, 0.573f, 0.573f);
+    expectTrue(metalProxy > 0.55f && metalProxy < 0.56f,
+               "hangar metal F0=0.573 must map to ~0.555 metallic proxy");
+
     // 1. Matte diffuse surface (roughness=0.85, metallic=0.0, high gradient) -> ~0 boost
     const float matte = edpe::computeGBufferReactiveValue(0.0f, 0.85f, 0.0f, 0.9f, 0.5f, params);
     expectNear(matte, 0.0f, 1e-5f, "matte diffuse surface should produce ~0 reactivity");
