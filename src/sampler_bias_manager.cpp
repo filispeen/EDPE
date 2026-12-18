@@ -7,6 +7,24 @@
 
 namespace edpe {
 
+namespace {
+thread_local bool t_creatingInternalVariant = false;
+
+struct ScopedInternalVariantFlag {
+    bool prev;
+    ScopedInternalVariantFlag() noexcept : prev(t_creatingInternalVariant) {
+        t_creatingInternalVariant = true;
+    }
+    ~ScopedInternalVariantFlag() noexcept {
+        t_creatingInternalVariant = prev;
+    }
+};
+} // namespace
+
+bool SamplerBiasManager::isCreatingInternalVariant() noexcept {
+    return t_creatingInternalVariant;
+}
+
 SamplerBiasManager& SamplerBiasManager::instance() {
     // Heap-allocate intentionally so shutdown never releases D3D11 COM objects under LoaderLock.
     static auto* s_instance = new SamplerBiasManager();
@@ -56,7 +74,7 @@ void SamplerBiasManager::setOriginalCreateSampler(CreateSamplerFn fn) {
 
 void SamplerBiasManager::registerSampler(
     ID3D11Device* device, const D3D11_SAMPLER_DESC& origDesc, ID3D11SamplerState* origSampler) {
-    if (!device || !origSampler || !isEligibleDesc(origDesc)) return;
+    if (t_creatingInternalVariant || !device || !origSampler || !isEligibleDesc(origDesc)) return;
 
     std::lock_guard<std::mutex> lock(mutex_);
     const uint32_t n = count_.load(std::memory_order_relaxed);
@@ -144,7 +162,7 @@ ID3D11SamplerState* SamplerBiasManager::getOrCreateVariantLocked(
     const uint64_t key = makeVariantKey(biasQ, forceAniso16x, nativeBiasGuard);
     if (entryIdx >= kMaxTrackedSamplers || key == 0ull) return nullptr;
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     if (entryIdx >= count_.load(std::memory_order_relaxed)) return nullptr;
 
     Entry& entry = entries_[entryIdx];
@@ -155,15 +173,16 @@ ID3D11SamplerState* SamplerBiasManager::getOrCreateVariantLocked(
     }
 
     auto it = entry.variants.find(key);
-    if (it != entry.variants.end() && it->second) {
-        ID3D11SamplerState* cached = it->second.Get();
+    if (it != entry.variants.end()) {
+        ID3D11SamplerState* cached = it->second ? it->second.Get() : entry.origSampler;
         entry.activeSampler.store(cached, std::memory_order_release);
         entry.activeKey.store(key, std::memory_order_release);
         return cached;
     }
 
     const CreateSamplerFn createFn = origCreateSampler_.load(std::memory_order_acquire);
-    if (!entry.device || !createFn) return nullptr;
+    ID3D11Device* const targetDevice = entry.device;
+    if (!targetDevice || !createFn) return nullptr;
 
     D3D11_SAMPLER_DESC modDesc = entry.origDesc;
     if (forceAniso16x &&
@@ -190,16 +209,38 @@ ID3D11SamplerState* SamplerBiasManager::getOrCreateVariantLocked(
         return entry.origSampler;
     }
 
+    // Release mutex_ and mark thread-local reentrancy before calling CreateSamplerState:
+    // wrappers like EDHM/3Dmigoto HackerDevice forward CreateSamplerState to the underlying
+    // System32 ID3D11Device, which re-enters observedCreateSamplerState -> registerSampler.
+    lock.unlock();
     ID3D11SamplerState* createdRaw = nullptr;
-    if (FAILED(createFn(entry.device, &modDesc, &createdRaw)) || !createdRaw) {
+    HRESULT createHr = E_FAIL;
+    {
+        ScopedInternalVariantFlag creatingGuard;
+        createHr = createFn(targetDevice, &modDesc, &createdRaw);
+    }
+    if (FAILED(createHr) || !createdRaw) {
         return nullptr;
     }
 
     Microsoft::WRL::ComPtr<ID3D11SamplerState> holder;
     holder.Attach(createdRaw);
-    entry.variants.emplace(key, holder);
-    entry.activeSampler.store(holder.Get(), std::memory_order_release);
-    entry.activeKey.store(key, std::memory_order_release);
+
+    lock.lock();
+    if (entryIdx >= count_.load(std::memory_order_relaxed) || entries_[entryIdx].device != targetDevice) {
+        return nullptr;
+    }
+    Entry& lockedEntry = entries_[entryIdx];
+    auto existingIt = lockedEntry.variants.find(key);
+    if (existingIt != lockedEntry.variants.end() && existingIt->second) {
+        ID3D11SamplerState* cached = existingIt->second.Get();
+        lockedEntry.activeSampler.store(cached, std::memory_order_release);
+        lockedEntry.activeKey.store(key, std::memory_order_release);
+        return cached;
+    }
+    lockedEntry.variants.emplace(key, holder);
+    lockedEntry.activeSampler.store(holder.Get(), std::memory_order_release);
+    lockedEntry.activeKey.store(key, std::memory_order_release);
     return holder.Get();
 }
 

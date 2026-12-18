@@ -166,7 +166,7 @@ HRESULT STDMETHODCALLTYPE observedCreateSamplerState(ID3D11Device* device,
     const D3D11_SAMPLER_DESC* desc, ID3D11SamplerState** sampler) {
     const auto* entry = findDeviceVTableEntry(device);
     const auto forward = entry ? entry->create_sampler_state.load(std::memory_order_acquire) : nullptr;
-    if (!desc) {
+    if (!desc || edpe::SamplerBiasManager::isCreatingInternalVariant()) {
         return forward ? forward(device, desc, sampler) : E_FAIL;
     }
 

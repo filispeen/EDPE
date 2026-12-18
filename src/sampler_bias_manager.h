@@ -29,6 +29,7 @@ public:
     static float computeLiveMipLodBias(
         int backend, int mode, uint32_t renderWidth, uint32_t outputWidth, float userOffset);
     static int quantizeBias(float bias);
+    static bool isCreatingInternalVariant() noexcept;
 
     void setOriginalCreateSampler(CreateSamplerFn fn);
     void registerSampler(
