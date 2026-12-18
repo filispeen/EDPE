@@ -179,9 +179,9 @@ inline DecodedGBufferMaterial decodeMaterialRtv2(
 // Vendor-neutral G-Buffer surface handles latched from Cobra Passes 09-10 (Phase 18.1).
 // All D3D11 pointers are non-owning per-frame views; consumers MUST check isValid() and fail open.
 struct GBufferFrameInputs {
-    ID3D11Texture2D* albedoTex = nullptr;               // Cobra MRT RTV0 (R10G10B10A2_UNORM)
+    ID3D11Texture2D* albedoTex = nullptr;               // Cobra MRT RTV1 (R8G8B8A8_TYPELESS / UNORM, live-verified)
     ID3D11ShaderResourceView* albedoSrv = nullptr;
-    ID3D11Texture2D* packedNormalsTex = nullptr;        // Cobra MRT RTV1 (R8G8B8A8_UNORM)
+    ID3D11Texture2D* packedNormalsTex = nullptr;        // Cobra MRT RTV0 (R10G10B10A2_TYPELESS / UNORM, live-verified)
     ID3D11ShaderResourceView* packedNormalsSrv = nullptr;
     ID3D11Texture2D* materialTex = nullptr;             // Cobra MRT RTV2 (R8G8B8A8_UNORM)
     ID3D11ShaderResourceView* materialSrv = nullptr;

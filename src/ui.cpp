@@ -4046,10 +4046,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
                         const char* debug_view_items_dev[] = {
                             "None", "Subpixel Jitter", "Motion Class (DEV)", fg_debug_label,
-                            "G-Buffer Albedo (RTV0) (DEV)",
-                            "G-Buffer Normals (RTV1) (DEV)",
+                            "G-Buffer Albedo (RTV1) (DEV)",
+                            "G-Buffer Normals (RTV0) (DEV)",
                             "G-Buffer Roughness/Metal (RTV2) (DEV)",
-                            "G-Buffer Normal |N| Error (RTV1) (DEV)"
+                            "G-Buffer Normal |N| Error (RTV0) (DEV)"
                         };
                         const char* debug_view_items_user[] = {
                             "None", "Subpixel Jitter"
@@ -4106,7 +4106,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             TextDisabledWrapped("Phase 18.1 G-Buffer Audit (captured at Pass 10 exit before Pass 23 lighting / Pass 35 UiLayer). Normal |N| Error highlights |N| in [0.99, 1.01] in green and out-of-range in red.");
                             static const char* const kNormalEncItems[] = { "Biased RGB (n*2-1)", "Octahedral RG", "Stereographic RG" };
                             int encIdx = ContextCensusGetGBufferNormalEncoding();
-                            if (ImGui::Combo("RTV1 Normal Unpack (DEV)", &encIdx, kNormalEncItems, IM_ARRAYSIZE(kNormalEncItems))) {
+                            if (ImGui::Combo("RTV0 Normal Unpack (DEV)", &encIdx, kNormalEncItems, IM_ARRAYSIZE(kNormalEncItems))) {
                                 ContextCensusSetGBufferNormalEncoding(encIdx);
                             }
                             edpe::GBufferTrackerDiagnostics gbDiag{};

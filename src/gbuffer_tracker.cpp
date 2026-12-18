@@ -178,7 +178,7 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
     Microsoft::WRL::ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
     if (!device ||
-        !sameDevice(observedRtv1_.Get(), device.Get()) ||
+        !sameDevice(observedRtv0_.Get(), device.Get()) ||
         !sameDevice(observedRtv2_.Get(), device.Get())) {
         return false;
     }
@@ -195,20 +195,24 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
         copyHeight_ = d0.Height;
     }
 
+    // Live Cobra 4.5.x G-Buffer audit confirmed:
+    //   RTV0 (R10G10B10A2_TYPELESS / UNORM) = World-Space Normals
+    //   RTV1 (R8G8B8A8_TYPELESS / UNORM)    = Albedo (Base Color)
+    //   RTV2 (R8G8B8A8_TYPELESS / UNORM)    = Roughness / Metal / Material (UAV=1)
     if (captureAlbedo) {
-        if (!sameDevice(observedRtv0_.Get(), device.Get()) ||
-            !ensureCopyTarget(device.Get(), d0, observedRtv0ViewFmt_, albedoCopyTex_, albedoCopySrv_, "EDPE_GBuffer_RTV0_Albedo")) {
+        if (!sameDevice(observedRtv1_.Get(), device.Get()) ||
+            !ensureCopyTarget(device.Get(), d1, observedRtv1ViewFmt_, albedoCopyTex_, albedoCopySrv_, "EDPE_GBuffer_RTV1_Albedo")) {
             return false;
         }
-        context->CopyResource(albedoCopyTex_.Get(), observedRtv0_.Get());
+        context->CopyResource(albedoCopyTex_.Get(), observedRtv1_.Get());
     }
 
     if (captureNormalsMaterial) {
-        if (!ensureCopyTarget(device.Get(), d1, observedRtv1ViewFmt_, normalsCopyTex_, normalsCopySrv_, "EDPE_GBuffer_RTV1_Normals") ||
+        if (!ensureCopyTarget(device.Get(), d0, observedRtv0ViewFmt_, normalsCopyTex_, normalsCopySrv_, "EDPE_GBuffer_RTV0_Normals") ||
             !ensureCopyTarget(device.Get(), d2, observedRtv2ViewFmt_, materialCopyTex_, materialCopySrv_, "EDPE_GBuffer_RTV2_Material")) {
             return false;
         }
-        context->CopyResource(normalsCopyTex_.Get(), observedRtv1_.Get());
+        context->CopyResource(normalsCopyTex_.Get(), observedRtv0_.Get());
         context->CopyResource(materialCopyTex_.Get(), observedRtv2_.Get());
     }
 

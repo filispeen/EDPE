@@ -255,3 +255,5 @@ struct GBufferFrameInputs {
   - Modules: `src/nvidia_dlss_nr_backend.h/.cpp` (dynamic `LoadLibraryExW` loader, mockable `DlssNrOps` C-ABI table, ABI version check, `cleanupPartialInit()`, zero mid-session `slShutdown()`, `abandonForProcessExit()` wired in `FgRuntime::onProcessExit()`, Wine/Proton & missing-DLL fail-open, `DEV=1` diagnostics in `F5 -> Debug`). Zero bundled NR binaries; zero NVIDIA DLSS-RR code.
   - Config (`edpe.ini` `[NeuralRendering]`): `Enabled=0` (default OFF), `LibraryPath=` (empty -> user-staged `sl.dlss_nr.dll` next to `EliteDangerous64.exe`).
   - Unit test: `nvidia_dlss_nr` (`tests/nvidia_dlss_nr_test.cpp`).
+
+- **Live Audit Correction (Elite 4.5.x Hangar, `2026-12-18`):** Live `DEV=1` G-Buffer inspection confirmed that Cobra binds **World Normals on `RTV0`** (`DXGI_FORMAT_R10G10B10A2_TYPELESS`, view `UNORM`, `bind=0xA8`), **Albedo on `RTV1`** (`DXGI_FORMAT_R8G8B8A8_TYPELESS`, view `UNORM`, `bind=0xA8`), and **Roughness/Metal on `RTV2`** (`DXGI_FORMAT_R8G8B8A8_TYPELESS`, view `UNORM`, `bind=0xA8`, `UAV=1`) — correcting the earlier swapped `RTV0`/`RTV1` assumption from `docs/renderdoc-pipeline-analysis.md`.
