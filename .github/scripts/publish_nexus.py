@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from xml.sax.saxutils import escape as xml_escape
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -256,11 +257,6 @@ def validate_metadata(
     size_bytes = archive_path.stat().st_size
     if size_bytes == 0:
         raise ValueError(f"Archive file is empty: {archive_path}")
-    if size_bytes > MAX_SINGLE_PART_UPLOAD_BYTES:
-        raise ValueError(
-            f"Archive file ({size_bytes} bytes) exceeds the 100 MiB Nexus v3 single-part upload limit "
-            f"({MAX_SINGLE_PART_UPLOAD_BYTES} bytes)"
-        )
 
 
 def compute_md5(path: Path) -> Tuple[str, str]:
@@ -305,6 +301,7 @@ class NexusV3Client:
         backoff_base: float = 1.0,
         poll_interval: float = 2.0,
         max_poll_attempts: int = 60,
+        single_part_limit: int = MAX_SINGLE_PART_UPLOAD_BYTES,
         transport: TransportFn = urllib_transport,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -319,6 +316,7 @@ class NexusV3Client:
         self._backoff_base = backoff_base
         self._poll_interval = poll_interval
         self._max_poll_attempts = max(1, max_poll_attempts)
+        self._single_part_limit = single_part_limit
         self._transport = transport
         self._sleep = sleep_fn
 
@@ -424,8 +422,18 @@ class NexusV3Client:
         return versions
 
     def upload_archive(self, archive_path: Path) -> str:
-        """Upload archive via single-part v3 flow (POST /uploads -> PUT -> finalise -> poll)."""
+        """Upload archive via single-part (<=100 MiB) or multipart (>100 MiB) v3 flow."""
         size_bytes = archive_path.stat().st_size
+        if size_bytes <= self._single_part_limit:
+            upload_id = self._upload_single_part(archive_path, size_bytes)
+        else:
+            upload_id = self._upload_multipart(archive_path, size_bytes)
+
+        self._api_json("POST", f"/uploads/{upload_id}/finalise")
+        self._poll_upload_available(upload_id)
+        return upload_id
+
+    def _upload_single_part(self, archive_path: Path, size_bytes: int) -> str:
         md5_hex, md5_b64 = compute_md5(archive_path)
 
         create_resp = self._api_json(
@@ -458,9 +466,83 @@ class NexusV3Client:
             body=file_bytes,
             timeout=self._upload_timeout,
         )
+        return upload_id
 
-        self._api_json("POST", f"/uploads/{upload_id}/finalise")
-        self._poll_upload_available(upload_id)
+    @staticmethod
+    def _build_complete_multipart_xml(parts: Sequence[Tuple[int, str]]) -> bytes:
+        lines = ["<CompleteMultipartUpload>"]
+        for part_num, etag in parts:
+            lines.append("  <Part>")
+            lines.append(f"    <PartNumber>{part_num}</PartNumber>")
+            lines.append(f"    <ETag>{xml_escape(etag)}</ETag>")
+            lines.append("  </Part>")
+        lines.append("</CompleteMultipartUpload>")
+        return "\n".join(lines).encode("utf-8")
+
+    def _upload_multipart(self, archive_path: Path, size_bytes: int) -> str:
+        create_resp = self._api_json(
+            "POST",
+            "/uploads/multipart",
+            payload={
+                "size_bytes": size_bytes,
+                "filename": archive_path.name,
+            },
+        )
+        data = create_resp.get("data", {})
+        upload_id = str(data.get("id") or "")
+        part_size = int(data.get("part_size_bytes") or 0)
+        part_urls = data.get("part_presigned_urls") or []
+        complete_url = str(data.get("complete_presigned_url") or "")
+        if not upload_id or part_size <= 0 or not isinstance(part_urls, list) or not part_urls or not complete_url:
+            raise NexusApiError(
+                "POST /uploads/multipart response missing id, part_size_bytes, part_presigned_urls, or complete_presigned_url"
+            )
+
+        uploaded_parts: List[Tuple[int, str]] = []
+        total_parts = len(part_urls)
+        with archive_path.open("rb") as f:
+            for part_number, part_url in enumerate(part_urls, start=1):
+                chunk = f.read(part_size)
+                if not chunk:
+                    raise NexusApiError(
+                        f"Unexpected EOF reading part {part_number}/{total_parts} of {archive_path.name}"
+                    )
+                print(f"[nexus] Uploading multipart chunk {part_number}/{total_parts} ({len(chunk)} bytes)")
+                resp = self._request(
+                    "PUT",
+                    str(part_url),
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": str(len(chunk)),
+                        "User-Agent": self._user_agent,
+                    },
+                    body=chunk,
+                    timeout=self._upload_timeout,
+                )
+                etag = resp.headers.get("etag", "").strip().strip('"')
+                if not etag:
+                    raise NexusApiError(
+                        f"No ETag header returned for multipart upload part {part_number}/{total_parts}"
+                    )
+                uploaded_parts.append((part_number, etag))
+
+            if f.read(1):
+                raise NexusApiError(
+                    f"Archive {archive_path.name} has unread trailing bytes after {total_parts} parts"
+                )
+
+        complete_xml = self._build_complete_multipart_xml(uploaded_parts)
+        self._request(
+            "POST",
+            complete_url,
+            headers={
+                "Content-Type": "application/xml",
+                "Content-Length": str(len(complete_xml)),
+                "User-Agent": self._user_agent,
+            },
+            body=complete_xml,
+            timeout=self._upload_timeout,
+        )
         return upload_id
 
     def _poll_upload_available(self, upload_id: str) -> None:

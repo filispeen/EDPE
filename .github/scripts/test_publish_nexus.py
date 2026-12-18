@@ -363,5 +363,106 @@ class TestPublishWorkflowHttp(unittest.TestCase):
             self.assertEqual(rc, 1)
 
 
+    def test_multipart_upload_flow_above_single_part_limit(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            archive = tmp / "EDPE(v0.10.0).zip"
+            payload_bytes = b"0123456789abcdefghijXYZ12"  # 25 bytes -> 10 + 10 + 5
+            archive.write_bytes(payload_bytes)
+
+            transport = MockTransport(
+                [
+                    (
+                        "POST",
+                        "/uploads/multipart",
+                        _json_resp(
+                            201,
+                            {
+                                "data": {
+                                    "id": "mp-1",
+                                    "state": "created",
+                                    "part_size_bytes": 10,
+                                    "part_presigned_urls": [
+                                        "https://storage.example/part/1?sig=s1",
+                                        "https://storage.example/part/2?sig=s2",
+                                        "https://storage.example/part/3?sig=s3",
+                                    ],
+                                    "complete_presigned_url": "https://storage.example/complete?sig=sc",
+                                }
+                            },
+                        ),
+                    ),
+                    ("PUT", "https://storage.example/part/1", pn.HttpResponse(200, {"etag": '"etag1"'}, b"")),
+                    ("PUT", "https://storage.example/part/2", pn.HttpResponse(200, {"etag": '"etag2"'}, b"")),
+                    ("PUT", "https://storage.example/part/3", pn.HttpResponse(200, {"etag": '"etag3"'}, b"")),
+                    ("POST", "https://storage.example/complete", pn.HttpResponse(200, {}, b"<CompleteMultipartUploadResult/>")),
+                    ("POST", "/uploads/mp-1/finalise", _json_resp(200, {"data": {"id": "mp-1", "state": "created"}})),
+                    ("GET", "/uploads/mp-1", _json_resp(200, {"data": {"id": "mp-1", "state": "available"}})),
+                ]
+            )
+            client = pn.NexusV3Client(
+                api_key="SECRET_MP_KEY",
+                single_part_limit=10,
+                transport=transport,
+                sleep_fn=lambda _: None,
+            )
+
+            upload_id = client.upload_archive(archive)
+            self.assertEqual(upload_id, "mp-1")
+
+            put_calls = [c for c in transport.calls if c["method"] == "PUT"]
+            self.assertEqual([c["body"] for c in put_calls], [b"0123456789", b"abcdefghij", b"XYZ12"])
+            for c in put_calls:
+                self.assertNotIn("apikey", c["headers"])
+
+            complete_call = [c for c in transport.calls if c["method"] == "POST" and "/complete" in c["url"]][0]
+            self.assertNotIn("apikey", complete_call["headers"])
+            self.assertEqual(complete_call["headers"].get("Content-Type"), "application/xml")
+            xml_text = complete_call["body"].decode("utf-8")
+            self.assertIn("<PartNumber>1</PartNumber>", xml_text)
+            self.assertIn("<ETag>etag1</ETag>", xml_text)
+            self.assertIn("<PartNumber>3</PartNumber>", xml_text)
+            self.assertIn("<ETag>etag3</ETag>", xml_text)
+
+    def test_multipart_upload_fails_when_etag_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            archive = tmp / "EDPE(v0.10.0).zip"
+            archive.write_bytes(b"0123456789abcde")
+
+            transport = MockTransport(
+                [
+                    (
+                        "POST",
+                        "/uploads/multipart",
+                        _json_resp(
+                            201,
+                            {
+                                "data": {
+                                    "id": "mp-2",
+                                    "state": "created",
+                                    "part_size_bytes": 10,
+                                    "part_presigned_urls": [
+                                        "https://storage.example/part/1",
+                                        "https://storage.example/part/2",
+                                    ],
+                                    "complete_presigned_url": "https://storage.example/complete",
+                                }
+                            },
+                        ),
+                    ),
+                    ("PUT", "https://storage.example/part/1", pn.HttpResponse(200, {}, b"")),
+                ]
+            )
+            client = pn.NexusV3Client(
+                api_key="KEY",
+                single_part_limit=10,
+                transport=transport,
+                sleep_fn=lambda _: None,
+            )
+            with self.assertRaises(pn.NexusApiError) as ctx:
+                client.upload_archive(archive)
+            self.assertIn("ETag", str(ctx.exception))
+
 if __name__ == "__main__":
     unittest.main()
