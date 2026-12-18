@@ -116,6 +116,8 @@ public:
         }
         devMode = (devVal > 0);
         debugViewActive = GetPrivateProfileIntW(L"Pipeline", L"DebugView", 0, path.c_str()) != 0;
+        const int vramHeadroom = static_cast<int>(GetPrivateProfileIntW(L"Linux", L"VramHeadroomMB", 0, path.c_str()));
+        linuxVramHeadroomMB = static_cast<uint32_t>(vramHeadroom > 0 ? (vramHeadroom > 65536 ? 65536 : vramHeadroom) : 0);
     }
 
     void save() {
@@ -178,6 +180,7 @@ public:
         WritePrivateProfileStringW(L"Overlay", L"MenuHeight", buf, path.c_str());
         WritePrivateProfileStringW(L"Overlay", L"DEV", devMode ? L"1" : L"0", path.c_str());
         WritePrivateProfileStringW(L"Pipeline", L"DebugView", debugViewActive ? L"1" : L"0", path.c_str());
+        WritePrivateProfileStringW(L"Linux", L"VramHeadroomMB", std::to_wstring(linuxVramHeadroomMB).c_str(), path.c_str());
     }
 
     static float getTargetSsaaMultiplier(int backend, int mode) {
@@ -298,6 +301,7 @@ public:
     float menuHeight = -1.0f;
     bool devMode = false;
     bool debugViewActive = false;
+    uint32_t linuxVramHeadroomMB = 0u;
 };
 
 } // namespace edpe

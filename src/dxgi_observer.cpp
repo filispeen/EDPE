@@ -1,6 +1,7 @@
 #include "d3d11_proxy.h"
 #include "d3d11_flip_model.h"
 #include "config.h"
+#include "gpu_vendor.h"
 #include "crash_logger.h"
 #include "log.h"
 #include "max_frame_latency.h"
@@ -58,6 +59,101 @@ std::atomic<bool> s_observedFlipUpgraded{false};
 std::atomic<bool> s_observedNativeFlipModel{false};
 std::atomic<bool> s_observedTearingEnabled{false};
 std::atomic<UINT> s_observedFlipBufferCount{0};
+
+// PLAT-01: Wine/Proton-only direct COM vtable hook on IDXGIAdapter3::QueryVideoMemoryInfo (slot 14).
+// Never wraps IDXGIAdapter* (preserves EDHM/3Dmigoto compatibility) and is strictly a no-op on native Windows.
+constexpr size_t kQueryVideoMemoryInfoSlot = 14;
+using QueryVideoMemoryInfoFn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGIAdapter3*, UINT, DXGI_MEMORY_SEGMENT_GROUP, DXGI_QUERY_VIDEO_MEMORY_INFO*);
+std::atomic<QueryVideoMemoryInfoFn> s_orig_query_vram_info{nullptr};
+std::atomic<bool> s_plat01_hook_attempted{false};
+std::atomic<uint64_t> s_plat01_vram_query_count{0};
+std::atomic<uint64_t> s_plat01_last_budget_bytes{0};
+std::atomic<uint64_t> s_plat01_last_usage_bytes{0};
+std::atomic<uint64_t> s_plat01_last_adjusted_budget_bytes{0};
+
+HRESULT STDMETHODCALLTYPE observedQueryVideoMemoryInfo(
+    IDXGIAdapter3* adapter, UINT nodeIndex, DXGI_MEMORY_SEGMENT_GROUP segmentGroup,
+    DXGI_QUERY_VIDEO_MEMORY_INFO* pVideoMemoryInfo) {
+    const auto orig = s_orig_query_vram_info.load(std::memory_order_acquire);
+    const HRESULT hr = orig ? orig(adapter, nodeIndex, segmentGroup, pVideoMemoryInfo) : E_FAIL;
+    if (edpe::isInsideInternalVramQuery() || FAILED(hr) || !pVideoMemoryInfo ||
+        segmentGroup != DXGI_MEMORY_SEGMENT_GROUP_LOCAL) {
+        return hr;
+    }
+    s_plat01_vram_query_count.fetch_add(1u, std::memory_order_relaxed);
+    s_plat01_last_budget_bytes.store(pVideoMemoryInfo->Budget, std::memory_order_relaxed);
+    s_plat01_last_usage_bytes.store(pVideoMemoryInfo->CurrentUsage, std::memory_order_relaxed);
+    const uint32_t headroomMB = edpe::Config::instance().linuxVramHeadroomMB;
+    if (headroomMB > 0u) {
+        pVideoMemoryInfo->Budget = edpe::applyLinuxVramHeadroomBytes(pVideoMemoryInfo->Budget, headroomMB);
+    }
+    s_plat01_last_adjusted_budget_bytes.store(pVideoMemoryInfo->Budget, std::memory_order_relaxed);
+    return hr;
+}
+
+bool hasLocalDxvkConf() {
+    wchar_t exePath[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (!len || len >= MAX_PATH) return false;
+    wchar_t* slash = wcsrchr(exePath, L'\\');
+    if (!slash) return false;
+    const size_t prefix = static_cast<size_t>((slash + 1) - exePath);
+    if (prefix + sizeof(L"dxvk.conf") / sizeof(wchar_t) > MAX_PATH) return false;
+    wcscpy_s(slash + 1, MAX_PATH - prefix, L"dxvk.conf");
+    return GetFileAttributesW(exePath) != INVALID_FILE_ATTRIBUTES;
+}
+
+void tryInstallWineVramObserver(ID3D11Device* device) {
+    if (!edpe::isRunningUnderWine() || !device) return;
+    if (s_plat01_hook_attempted.exchange(true, std::memory_order_acq_rel)) return;
+    IDXGIDevice* dxgiDev = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev))) || !dxgiDev) return;
+    IDXGIAdapter* adapter = nullptr;
+    if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter) {
+        DXGI_ADAPTER_DESC desc{};
+        if (SUCCEEDED(adapter->GetDesc(&desc))) {
+            const uint64_t vramMB = static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ULL * 1024ULL);
+            if (vramMB > 0u && vramMB <= 8192u && !hasLocalDxvkConf()) {
+                wchar_t warnMsg[320];
+                swprintf_s(warnMsg,
+                    L"EDPE: [PLAT-01] Wine/Proton <= 8 GB GPU (%llu MB) without local dxvk.conf; "
+                    L"set [Linux] VramHeadroomMB in edpe.ini or add dxvk.conf if experiencing VRAM oversubscription.",
+                    static_cast<unsigned long long>(vramMB));
+                EdpeLog(warnMsg);
+            }
+        }
+        IDXGIAdapter3* adapter3 = nullptr;
+        if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))) && adapter3) {
+            void** vtable = *reinterpret_cast<void***>(adapter3);
+            if (vtable) {
+                auto orig = reinterpret_cast<QueryVideoMemoryInfoFn>(vtable[kQueryVideoMemoryInfoSlot]);
+                if (orig && orig != &observedQueryVideoMemoryInfo) {
+                    s_orig_query_vram_info.store(orig, std::memory_order_release);
+                    DWORD oldProt = 0;
+                    if (VirtualProtect(vtable + kQueryVideoMemoryInfoSlot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
+                        void* prev = InterlockedCompareExchangePointer(
+                            reinterpret_cast<PVOID volatile*>(vtable + kQueryVideoMemoryInfoSlot),
+                            reinterpret_cast<void*>(&observedQueryVideoMemoryInfo),
+                            reinterpret_cast<void*>(orig));
+                        DWORD ignored = 0;
+                        VirtualProtect(vtable + kQueryVideoMemoryInfoSlot, sizeof(void*), oldProt, &ignored);
+                        if (prev == reinterpret_cast<void*>(orig)) {
+                            wchar_t okMsg[192];
+                            swprintf_s(okMsg,
+                                L"EDPE: [PLAT-01] IDXGIAdapter3::QueryVideoMemoryInfo hook active (VramHeadroomMB=%u)",
+                                edpe::Config::instance().linuxVramHeadroomMB);
+                            EdpeLog(okMsg);
+                        }
+                    }
+                }
+            }
+            adapter3->Release();
+        }
+        adapter->Release();
+    }
+    dxgiDev->Release();
+}
 std::atomic<bool> s_observedExclusiveFullscreen{false};
 std::atomic<bool> s_resetPacingQpc{true};
 
@@ -592,6 +688,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
             ID3D11Device* presentDevice = nullptr;
             if (SUCCEEDED(swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&presentDevice))) && presentDevice) {
                 processDeviceCreated(presentDevice, nullptr, 0, static_cast<D3D_FEATURE_LEVEL>(0));
+                tryInstallWineVramObserver(presentDevice);
                 ContextCensusLogPresentDevice(swap_chain, presentDevice);
                 presentDevice->Release();
             }
@@ -658,6 +755,22 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     }
     edpe::PerfTracker::instance().onPresentStart(swap_chain);
     ContextCensusOnPresent(swap_chain, frame, flags);
+    if (edpe::isRunningUnderWine() && edpe::Config::instance().devMode && (frame % 300) == 0) {
+        const uint64_t queries = s_plat01_vram_query_count.exchange(0u, std::memory_order_relaxed);
+        const uint64_t rawBudgetMB = s_plat01_last_budget_bytes.load(std::memory_order_relaxed) / (1024ULL * 1024ULL);
+        const uint64_t adjBudgetMB = s_plat01_last_adjusted_budget_bytes.load(std::memory_order_relaxed) / (1024ULL * 1024ULL);
+        const uint64_t usageMB = s_plat01_last_usage_bytes.load(std::memory_order_relaxed) / (1024ULL * 1024ULL);
+        wchar_t vramMsg[256];
+        swprintf_s(vramMsg,
+            L"EDPE PROFILE_SUB (300f PLAT-01 VRAM) frame=%llu | queries=%llu usage=%lluMB budget=%lluMB adjBudget=%lluMB headroom=%uMB",
+            frame,
+            static_cast<unsigned long long>(queries),
+            static_cast<unsigned long long>(usageMB),
+            static_cast<unsigned long long>(rawBudgetMB),
+            static_cast<unsigned long long>(adjBudgetMB),
+            edpe::Config::instance().linuxVramHeadroomMB);
+        EdpeLog(vramMsg);
+    }
     if (edpe::isRunningInEliteProcess() && (frame == 1 || (frame % 60) == 0)) {
         const auto& cfg = edpe::Config::instance();
         const auto& upscaler = edpe::UpscalerManager::instance();

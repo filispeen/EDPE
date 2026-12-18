@@ -13,6 +13,7 @@
 #include "ngx_context.h"
 #include "capture_format.h"
 #include "config.h"
+#include "system_info.h"
 #include "discord_rpc.h"
 #include "update_checker.h"
 #include "station_opt.h"
@@ -2409,6 +2410,15 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             const wchar_t* fsr4_reason = upscaler.getFsr4UnavailableReason();
                             if ((!fsr4_available || (upscaler.isFsr4Selected() && !upscaler.isFsr4Running())) && fsr4_reason[0]) {
                                 ImGui::TextDisabled("AMD FSR 4.1.2 reason: %ls", fsr4_reason);
+                            }
+                            if (upscaler.isFsr4Selected() && edpe::getSystemInfo().dxvkAmdVendorSpoofed) {
+                                static std::atomic<bool> s_loggedFsr4DxvkSpoof{false};
+                                if (!s_loggedFsr4DxvkSpoof.exchange(true, std::memory_order_acq_rel)) {
+                                    EdpeLog(L"EDPE: [PLAT-04] AMD FSR 4.1.2 selected under Wine/Proton with DXVK AMD vendor spoof (0x10DE). "
+                                            L"Set launch option: DXVK_CONFIG=\"dxgi.customVendorId=-1;dxgi.hideAmdGpu=False\"");
+                                }
+                                ImGui::TextColored(pal.statusWarn, "DXVK AMD vendor spoof detected (0x10DE) - FSR 4 requires real AMD vendor ID.");
+                                TextDisabledWrapped("Launch option: DXVK_CONFIG=\"dxgi.customVendorId=-1;dxgi.hideAmdGpu=False\"");
                             }
                         }
                         if (!intel_available) {

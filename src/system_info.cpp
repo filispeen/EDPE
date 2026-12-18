@@ -420,6 +420,8 @@ void updateSystemGpuInfoFromDevice(ID3D11Device* device) {
                 else if (desc.VendorId == 0x8086u) rawPciVendor = GpuVendor::Intel;
                 s_info.vendorSpoofed = (vendor != GpuVendor::Unknown && vendor != GpuVendor::Other &&
                                         rawPciVendor != GpuVendor::Other && vendor != rawPciVendor);
+                s_info.dxvkAmdVendorSpoofed = isDxvkAmdVendorSpoofed(
+                    desc.VendorId, desc.DeviceId, desc.Description, s_info.isWine);
             }
 
             LARGE_INTEGER drvVer{};

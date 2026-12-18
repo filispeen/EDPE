@@ -1,4 +1,5 @@
 #include "perf_overlay.h"
+#include "gpu_vendor.h"
 #include "upscaler_backend.h"
 #include "d3d11_proxy.h"
 #include "fg_integration.h"
@@ -710,7 +711,12 @@ void PerfTracker::updateTelemetry(IDXGISwapChain* swapChain) {
     // 2. Video Memory (VRAM) Usage via cached IDXGIAdapter3
     if (cachedAdapter3_ && !adapter3Unavailable_) {
         DXGI_QUERY_VIDEO_MEMORY_INFO memInfo{};
-        if (SUCCEEDED(cachedAdapter3_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memInfo))) {
+        HRESULT vramHr = E_FAIL;
+        {
+            edpe::ScopedInternalVramQueryGuard internalVramGuard;
+            vramHr = cachedAdapter3_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memInfo);
+        }
+        if (SUCCEEDED(vramHr)) {
             telemetry_.vramUsedBytes = memInfo.CurrentUsage;
             // Under Wine/DXVK without VK_EXT_memory_budget, Budget is reported as
             // DedicatedVideoMemory (synthetic); treat it as unavailable rather than misleading.

@@ -433,6 +433,8 @@ void D3D11D3D12Bridge::shutdown() {
     cpuWaitCount_ = 0;
     frameCounter_ = 0;
     timestampFrequency_ = 0;
+    lastSharedTextureDirection_ = SharedTextureDirection::None;
+    loggedSharedTextureDirection_ = false;
     d3d12Module_ = nullptr;
 }
 
@@ -447,56 +449,139 @@ bool D3D11D3D12Bridge::setOverrideCommandQueue(ID3D12CommandQueue* overrideQueue
     return true;
 }
 
+namespace {
+struct ScopedWinHandle {
+    HANDLE h = nullptr;
+    ScopedWinHandle() = default;
+    explicit ScopedWinHandle(HANDLE handle) : h(handle) {}
+    ~ScopedWinHandle() {
+        if (h) CloseHandle(h);
+    }
+    ScopedWinHandle(const ScopedWinHandle&) = delete;
+    ScopedWinHandle& operator=(const ScopedWinHandle&) = delete;
+};
+} // namespace
+
 bool D3D11D3D12Bridge::createSharedTexture(uint32_t width,
                                            uint32_t height,
                                            DXGI_FORMAT format,
                                            UINT d3d11BindFlags,
                                            SharedBridgeTexture& out) const {
     out.reset();
+    lastSharedTextureDirection_ = SharedTextureDirection::None;
     if (!initialized_ || !device11_5_ || !device12_ || !width || !height ||
         format == DXGI_FORMAT_UNKNOWN) {
         return false;
     }
 
-    D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = width;
-    desc.Height = height;
-    desc.MipLevels = 1;
-    desc.ArraySize = 1;
-    desc.Format = format;
-    desc.SampleDesc.Count = 1;
-    desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = d3d11BindFlags;
-    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+    auto tryD3D11ToD3D12 = [&]() -> bool {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = d3d11BindFlags;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
 
-    HRESULT hr = device11_5_->CreateTexture2D(&desc, nullptr, &out.d3d11);
-    if (FAILED(hr)) {
-        logBridgeFailure(L"CreateTexture2D(shared)", hr);
-        return false;
-    }
+        HRESULT hr = device11_5_->CreateTexture2D(&desc, nullptr, &out.d3d11);
+        if (FAILED(hr)) {
+            logBridgeFailure(L"CreateTexture2D(shared)", hr);
+            out.reset();
+            return false;
+        }
 
-    Microsoft::WRL::ComPtr<IDXGIResource1> res1;
-    hr = out.d3d11.As(&res1);
-    if (FAILED(hr)) {
-        logBridgeFailure(L"As(IDXGIResource1)", hr);
-        out.reset();
-        return false;
-    }
+        Microsoft::WRL::ComPtr<IDXGIResource1> res1;
+        hr = out.d3d11.As(&res1);
+        if (FAILED(hr)) {
+            logBridgeFailure(L"As(IDXGIResource1)", hr);
+            out.reset();
+            return false;
+        }
 
-    HANDLE ntHandle = nullptr;
-    hr = res1->CreateSharedHandle(
-        nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &ntHandle);
-    if (FAILED(hr) || !ntHandle) {
-        if (ntHandle) CloseHandle(ntHandle);
-        logBridgeFailure(L"CreateSharedHandle(texture)", hr);
-        out.reset();
-        return false;
-    }
+        ScopedWinHandle ntHandle;
+        hr = res1->CreateSharedHandle(
+            nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &ntHandle.h);
+        if (FAILED(hr) || !ntHandle.h) {
+            logBridgeFailure(L"CreateSharedHandle(texture)", hr);
+            out.reset();
+            return false;
+        }
 
-    const HRESULT openHr = device12_->OpenSharedHandle(ntHandle, IID_PPV_ARGS(&out.d3d12));
-    CloseHandle(ntHandle);
-    if (FAILED(openHr)) {
-        logBridgeFailure(L"OpenSharedHandle(texture)", openHr);
+        const HRESULT openHr = device12_->OpenSharedHandle(ntHandle.h, IID_PPV_ARGS(&out.d3d12));
+        if (FAILED(openHr)) {
+            logBridgeFailure(L"OpenSharedHandle(texture)", openHr);
+            out.reset();
+            return false;
+        }
+        return true;
+    };
+
+    auto tryD3D12ToD3D11Fallback = [&]() -> bool {
+        D3D12_RESOURCE_FLAGS flags12 = D3D12_RESOURCE_FLAG_NONE;
+        if ((d3d11BindFlags & D3D11_BIND_RENDER_TARGET) != 0u) {
+            flags12 |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        }
+        if ((d3d11BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0u) {
+            flags12 |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        }
+        if ((d3d11BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0u) {
+            flags12 |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        }
+        D3D12_HEAP_PROPERTIES heapProps{};
+        heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC resDesc{};
+        resDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        resDesc.Width = width;
+        resDesc.Height = height;
+        resDesc.DepthOrArraySize = 1;
+        resDesc.MipLevels = 1;
+        resDesc.Format = format;
+        resDesc.SampleDesc.Count = 1;
+        resDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        resDesc.Flags = flags12;
+
+        HRESULT hr = device12_->CreateCommittedResource(
+            &heapProps, D3D12_HEAP_FLAG_SHARED, &resDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out.d3d12));
+        if (FAILED(hr)) {
+            logBridgeFailure(L"CreateCommittedResource(shared fallback)", hr);
+            out.reset();
+            return false;
+        }
+
+        ScopedWinHandle ntHandle;
+        hr = device12_->CreateSharedHandle(out.d3d12.Get(), nullptr, GENERIC_ALL, nullptr, &ntHandle.h);
+        if (FAILED(hr) || !ntHandle.h) {
+            logBridgeFailure(L"CreateSharedHandle(d3d12 texture fallback)", hr);
+            out.reset();
+            return false;
+        }
+
+        hr = device11_5_->OpenSharedResource1(ntHandle.h, IID_PPV_ARGS(&out.d3d11));
+        if (FAILED(hr)) {
+            logBridgeFailure(L"OpenSharedResource1(texture fallback)", hr);
+            out.reset();
+            return false;
+        }
+        return true;
+    };
+
+    if (!forceD3D12SharedTexFallback_ && tryD3D11ToD3D12()) {
+        lastSharedTextureDirection_ = SharedTextureDirection::D3D11ToD3D12;
+        if (!loggedSharedTextureDirection_) {
+            loggedSharedTextureDirection_ = true;
+            EdpeLog(L"EDPE: [D3D12Bridge] shared texture direction: D3D11 -> D3D12");
+        }
+    } else if (tryD3D12ToD3D11Fallback()) {
+        lastSharedTextureDirection_ = SharedTextureDirection::D3D12ToD3D11;
+        if (!loggedSharedTextureDirection_) {
+            loggedSharedTextureDirection_ = true;
+            EdpeLog(L"EDPE: [D3D12Bridge] shared texture direction: D3D12 -> D3D11 fallback (OpenSharedResource1)");
+        }
+    } else {
         out.reset();
         return false;
     }

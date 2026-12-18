@@ -78,6 +78,68 @@ int main() {
         return fail(16, "Word 'Architecture' should not falsely match Intel Arc");
     }
 
+    // 9. PLAT-04: isDxvkAmdVendorSpoofed matrix.
+    if (!isDxvkAmdVendorSpoofed(0x10DEu, 0x1586u, L"NVIDIA GeForce RTX 4090", true)) {
+        return fail(17, "AMD spoofed 0x10DE/0x1586 under Wine must report spoofed");
+    }
+    if (!isDxvkAmdVendorSpoofed(0x10DEu, 0x744Cu, L"AMD Radeon RX 7900 XTX", true)) {
+        return fail(18, "AMD Radeon with 0x10DE under Wine must report spoofed");
+    }
+    if (isDxvkAmdVendorSpoofed(0x10DEu, 0x2684u, L"NVIDIA GeForce RTX 4090", true)) {
+        return fail(19, "Real NVIDIA under Wine must not report AMD spoofed");
+    }
+    if (isDxvkAmdVendorSpoofed(0x1002u, 0x744Cu, L"AMD Radeon RX 7900 XTX", true)) {
+        return fail(20, "Unspoofed AMD (0x1002) under Wine must not report spoofed");
+    }
+    if (isDxvkAmdVendorSpoofed(0x10DEu, 0x744Cu, L"AMD Radeon RX 7900 XTX", false)) {
+        return fail(21, "Native Windows must never report DXVK AMD spoofed");
+    }
+
+    // 10. PLAT-01: VramHeadroomMB calculation & underflow floor.
+    constexpr uint64_t k8GiB = 8192ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t k512MiB = 512ULL * 1024ULL * 1024ULL;
+    if (applyLinuxVramHeadroomBytes(k8GiB, 0u) != k8GiB) {
+        return fail(22, "VramHeadroomMB=0 must be an exact no-op");
+    }
+    if (applyLinuxVramHeadroomBytes(k8GiB, 512u) != (k8GiB - k512MiB)) {
+        return fail(23, "VramHeadroomMB=512 should subtract exactly 512 MiB");
+    }
+    if (applyLinuxVramHeadroomBytes(k8GiB, 8192u) != kMinVramBudgetFloorBytes) {
+        return fail(24, "Oversized VramHeadroomMB must clamp to kMinVramBudgetFloorBytes");
+    }
+    if (applyLinuxVramHeadroomBytes(k8GiB, 16384u) != kMinVramBudgetFloorBytes) {
+        return fail(25, "VramHeadroomMB > Budget must not underflow");
+    }
+    if (applyLinuxVramHeadroomBytes(128ULL * 1024ULL * 1024ULL, 64u) != 128ULL * 1024ULL * 1024ULL) {
+        return fail(26, "Budget below floor must clamp to original budget rather than increasing");
+    }
+    if (applyLinuxVramHeadroomBytes(0u, 512u) != 0u) {
+        return fail(27, "Zero budget must stay zero");
+    }
+
+    // 11. PLAT-01: TLS re-entrancy guard for internal EDPE VRAM queries.
+    if (isInsideInternalVramQuery()) {
+        return fail(28, "Internal VRAM query guard should start false");
+    }
+    {
+        ScopedInternalVramQueryGuard outer;
+        if (!isInsideInternalVramQuery()) {
+            return fail(29, "Outer ScopedInternalVramQueryGuard should set guard true");
+        }
+        {
+            ScopedInternalVramQueryGuard inner;
+            if (!isInsideInternalVramQuery()) {
+                return fail(30, "Nested ScopedInternalVramQueryGuard should keep guard true");
+            }
+        }
+        if (!isInsideInternalVramQuery()) {
+            return fail(31, "After inner guard exits, outer guard should keep flag true");
+        }
+    }
+    if (isInsideInternalVramQuery()) {
+        return fail(32, "After all guards exit, flag must return false");
+    }
+
     std::printf("gpu_vendor_test PASSED\n");
     return 0;
 }
