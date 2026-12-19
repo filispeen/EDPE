@@ -29,6 +29,30 @@ enum class Gpu01PassKind : uint8_t {
     Cs = 3
 };
 
+struct SceneSize2D {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+
+    constexpr bool operator==(const SceneSize2D& o) const noexcept {
+        return width == o.width && height == o.height;
+    }
+};
+
+constexpr SceneSize2D resolveEffectiveSceneSize(
+    uint32_t observedW, uint32_t observedH,
+    uint32_t snapshotW, uint32_t snapshotH,
+    uint32_t swapW, uint32_t swapH) noexcept {
+    if (observedW > 0u && observedH > 0u &&
+        (swapW == 0u || swapH == 0u || (observedW <= swapW && observedH <= swapH))) {
+        return {observedW, observedH};
+    }
+    if (snapshotW > 0u && snapshotH > 0u &&
+        (swapW == 0u || swapH == 0u || (snapshotW <= swapW && snapshotH <= swapH))) {
+        return {snapshotW, snapshotH};
+    }
+    return {swapW, swapH};
+}
+
 struct Gpu01PassSignature {
     Gpu01PassKind kind = Gpu01PassKind::None;
     uint8_t rtvCount = 0u;
@@ -36,7 +60,7 @@ struct Gpu01PassSignature {
     uint16_t height = 0u;
     uint16_t format = 0u; // DXGI_FORMAT numeric value
 
-    bool operator==(const Gpu01PassSignature& o) const noexcept {
+    constexpr bool operator==(const Gpu01PassSignature& o) const noexcept {
         return kind == o.kind && rtvCount == o.rtvCount &&
                width == o.width && height == o.height && format == o.format;
     }
@@ -226,9 +250,10 @@ struct Gpu01ShaderKey {
     Gpu01Bucket bucket = Gpu01Bucket::OtherRaster;
     Gpu01PassKind kind = Gpu01PassKind::None;
     uint64_t hash = 0u;
+    Gpu01PassSignature sig{};
 
-    bool operator==(const Gpu01ShaderKey& o) const noexcept {
-        return bucket == o.bucket && kind == o.kind && hash == o.hash;
+    constexpr bool operator==(const Gpu01ShaderKey& o) const noexcept {
+        return bucket == o.bucket && kind == o.kind && hash == o.hash && sig == o.sig;
     }
 };
 
@@ -238,16 +263,37 @@ struct Gpu01TopShaderEntry {
     double avgSpans = 0.0;
 };
 
+constexpr bool shouldTrackGpu01RasterShader(
+    Gpu01Bucket bucket, const Gpu01PassSignature& sig) noexcept {
+    if (bucket == Gpu01Bucket::DeferredLight) {
+        return true;
+    }
+    return bucket == Gpu01Bucket::OtherRaster &&
+           sig.kind == Gpu01PassKind::Rtv &&
+           detail::isHdrColorFormat(sig.format);
+}
+
 constexpr bool shouldTrackGpu01ShaderBucket(Gpu01Bucket bucket) noexcept {
     return bucket == Gpu01Bucket::DeferredLight ||
            bucket == Gpu01Bucket::Ssao ||
            bucket == Gpu01Bucket::OtherCompute;
 }
 
+constexpr bool shouldTrackGpu01Shader(
+    Gpu01Bucket bucket, const Gpu01PassSignature& sig) noexcept {
+    if (sig.kind == Gpu01PassKind::Cs) {
+        return shouldTrackGpu01ShaderBucket(bucket);
+    }
+    if (sig.kind == Gpu01PassKind::Rtv || sig.kind == Gpu01PassKind::Dsv) {
+        return shouldTrackGpu01RasterShader(bucket, sig);
+    }
+    return false;
+}
+
 struct Gpu01WindowSummary {
     static constexpr size_t kBucketCount = static_cast<size_t>(Gpu01Bucket::Count);
     static constexpr size_t kTopCount = 6u;
-    static constexpr size_t kTopShaderCount = 12u;
+    static constexpr size_t kTopShaderCount = 16u;
 
     uint32_t sampleFrames = 0u;
     double frameTotalMs = 0.0;
@@ -265,7 +311,7 @@ class Gpu01WindowAggregator {
 public:
     static constexpr size_t kBucketCount = static_cast<size_t>(Gpu01Bucket::Count);
     static constexpr size_t kMaxSignatures = 48u;
-    static constexpr size_t kMaxShaders = 256u;
+    static constexpr size_t kMaxShaders = 384u;
 
     struct SigAccum {
         Gpu01PassSignature sig{};
@@ -319,8 +365,8 @@ public:
             }
         }
         if (shaderHash != 0u && sig.kind != Gpu01PassKind::None &&
-            shouldTrackGpu01ShaderBucket(bucket)) {
-            const Gpu01ShaderKey key{bucket, sig.kind, shaderHash};
+            shouldTrackGpu01Shader(bucket, sig)) {
+            const Gpu01ShaderKey key{bucket, sig.kind, shaderHash, sig};
             bool foundShader = false;
             for (size_t i = 0; i < shaderCount_; ++i) {
                 if (shaders_[i].key == key) {

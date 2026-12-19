@@ -126,10 +126,12 @@ int main() {
     EXPECT_TRUE(shSum.topShaders[0].key.bucket == Gpu01Bucket::DeferredLight);
     EXPECT_TRUE(shSum.topShaders[0].key.kind == Gpu01PassKind::Rtv);
     EXPECT_TRUE(shSum.topShaders[0].key.hash == 0x1111222233334444ull);
+    EXPECT_TRUE(shSum.topShaders[0].key.sig == sigDefLightPs);
     EXPECT_NEAR(shSum.topShaders[0].avgMs, 4.5, 1e-6);
     EXPECT_TRUE(shSum.topShaders[1].key.bucket == Gpu01Bucket::DeferredLight);
     EXPECT_TRUE(shSum.topShaders[1].key.kind == Gpu01PassKind::Cs);
     EXPECT_TRUE(shSum.topShaders[1].key.hash == 0x5555666677778888ull);
+    EXPECT_TRUE(shSum.topShaders[1].key.sig == sigDefLightCs);
     EXPECT_NEAR(shSum.topShaders[1].avgMs, 1.7, 1e-6);
     EXPECT_TRUE(shSum.topShaders[2].key.bucket == Gpu01Bucket::OtherCompute);
     EXPECT_TRUE(shSum.topShaders[2].key.hash == 0x9999AAAABBBBCCCCull);
@@ -138,7 +140,7 @@ int main() {
     EXPECT_TRUE(shSum.topShaders[3].key.hash == 0xDDDDEEEEFFFF0001ull);
     EXPECT_NEAR(shSum.topShaders[3].avgMs, 0.8, 1e-6);
 
-    // 11. Dropped-span accounting and top-12 shader tracking beyond 64 unique shaders.
+    // 11. Dropped-span accounting and top-16 shader tracking beyond 64 unique shaders.
     agg.beginFrameSample(20.0, 1024, 10);
     for (uint64_t i = 1; i <= 80; ++i) {
         agg.addSpan(Gpu01Bucket::DeferredLight, sigDefLightPs, static_cast<double>(i) * 0.01, 0x1000000000000000ull + i);
@@ -149,11 +151,101 @@ int main() {
     }
     const auto capSum = agg.takeSummary();
     EXPECT_NEAR(capSum.avgDroppedSpansPerFrame, 12.0, 1e-6);
-    EXPECT_TRUE(capSum.topShaderCount == 12u);
+    EXPECT_TRUE(capSum.topShaderCount == Gpu01WindowSummary::kTopShaderCount);
+    EXPECT_TRUE(capSum.topShaderCount == 16u);
     EXPECT_TRUE(capSum.topShaders[0].key.hash == 0x1000000000000000ull + 80u);
     EXPECT_NEAR(capSum.topShaders[0].avgMs, 0.80, 1e-6);
-    EXPECT_TRUE(capSum.topShaders[11].key.hash == 0x1000000000000000ull + 69u);
-    EXPECT_NEAR(capSum.topShaders[11].avgMs, 0.69, 1e-6);
+    EXPECT_TRUE(capSum.topShaders[15].key.hash == 0x1000000000000000ull + 65u);
+    EXPECT_NEAR(capSum.topShaders[15].avgMs, 0.65, 1e-6);
+
+    // 12. resolveEffectiveSceneSize: native, DLSS Performance, fallbacks, and invalid-size guard.
+    EXPECT_TRUE((resolveEffectiveSceneSize(2560, 1440, 2560, 1440, 2560, 1440) == SceneSize2D{2560, 1440}));
+    EXPECT_TRUE((resolveEffectiveSceneSize(1280, 720, 2560, 1440, 2560, 1440) == SceneSize2D{1280, 720}));
+    EXPECT_TRUE((resolveEffectiveSceneSize(0, 0, 1920, 1080, 2560, 1440) == SceneSize2D{1920, 1080}));
+    EXPECT_TRUE((resolveEffectiveSceneSize(0, 0, 0, 0, 2560, 1440) == SceneSize2D{2560, 1440}));
+    EXPECT_TRUE((resolveEffectiveSceneSize(3840, 2160, 1280, 720, 2560, 1440) == SceneSize2D{1280, 720}));
+    EXPECT_TRUE((resolveEffectiveSceneSize(3840, 2160, 3840, 2160, 2560, 1440) == SceneSize2D{2560, 1440}));
+    EXPECT_TRUE((resolveEffectiveSceneSize(1280, 720, 0, 0, 0, 0) == SceneSize2D{1280, 720}));
+
+    // 13. classifyRasterPass under DLSS Performance (scene=1280x720, swap=2560x1440).
+    constexpr uint32_t kDlssW = 1280u;
+    constexpr uint32_t kDlssH = 720u;
+    EXPECT_TRUE(classifyRasterPass(4, kDlssW, kDlssH, 24, true, kDlssW, kDlssH, 20, kDlssW, kDlssH, kSceneW, kSceneH)
+        == Gpu01Bucket::GBuffer);
+    EXPECT_TRUE(classifyRasterPass(1, kDlssW, kDlssH, 26, true, kDlssW, kDlssH, 20, kDlssW, kDlssH, kSceneW, kSceneH)
+        == Gpu01Bucket::DeferredLight);
+    EXPECT_TRUE(classifyRasterPass(1, kDlssW, kDlssH, 10, true, kDlssW, kDlssH, 20, kDlssW, kDlssH, kSceneW, kSceneH)
+        == Gpu01Bucket::DeferredLight);
+    EXPECT_TRUE(classifyRasterPass(3, 320, 180, 10, false, 0, 0, 0, kDlssW, kDlssH, kSceneW, kSceneH)
+        == Gpu01Bucket::OtherRaster);
+    EXPECT_TRUE(classifyRasterPass(1, kSceneW, kSceneH, 28, false, 0, 0, 0, kDlssW, kDlssH, kSceneW, kSceneH)
+        == Gpu01Bucket::Tonemap);
+
+    // 14. shouldTrackGpu01RasterShader and shouldTrackGpu01Shader filtering.
+    const Gpu01PassSignature sigRingVol{Gpu01PassKind::Rtv, 3, 320, 180, 10};
+    const Gpu01PassSignature sigRingAlt{Gpu01PassKind::Rtv, 2, 640, 360, 26};
+    const Gpu01PassSignature sigLdrRgba{Gpu01PassKind::Rtv, 1, 1280, 720, 28};
+    const Gpu01PassSignature sigLdrSrgb{Gpu01PassKind::Rtv, 1, 1280, 720, 29};
+    const Gpu01PassSignature sigLdrBgra{Gpu01PassKind::Rtv, 1, 1280, 720, 87};
+    const Gpu01PassSignature sigDsvHdrFmt{Gpu01PassKind::Dsv, 0, 320, 180, 10};
+
+    EXPECT_TRUE(shouldTrackGpu01RasterShader(Gpu01Bucket::DeferredLight, sigDefLightPs));
+    EXPECT_TRUE(shouldTrackGpu01RasterShader(Gpu01Bucket::OtherRaster, sigRingVol));
+    EXPECT_TRUE(shouldTrackGpu01RasterShader(Gpu01Bucket::OtherRaster, sigRingAlt));
+    EXPECT_TRUE(!shouldTrackGpu01RasterShader(Gpu01Bucket::OtherRaster, sigLdrRgba));
+    EXPECT_TRUE(!shouldTrackGpu01RasterShader(Gpu01Bucket::OtherRaster, sigLdrSrgb));
+    EXPECT_TRUE(!shouldTrackGpu01RasterShader(Gpu01Bucket::OtherRaster, sigLdrBgra));
+    EXPECT_TRUE(!shouldTrackGpu01RasterShader(Gpu01Bucket::OtherRaster, sigDsvHdrFmt));
+    EXPECT_TRUE(!shouldTrackGpu01RasterShader(Gpu01Bucket::GBuffer, sigRingVol));
+    EXPECT_TRUE(!shouldTrackGpu01RasterShader(Gpu01Bucket::Tonemap, sigLdrRgba));
+    EXPECT_TRUE(!shouldTrackGpu01RasterShader(Gpu01Bucket::DirShadow, sigSpot));
+    EXPECT_TRUE(!shouldTrackGpu01RasterShader(Gpu01Bucket::Bloom, sigBloom));
+    EXPECT_TRUE(shouldTrackGpu01Shader(Gpu01Bucket::OtherRaster, sigRingVol));
+    EXPECT_TRUE(!shouldTrackGpu01Shader(Gpu01Bucket::OtherRaster, sigLdrRgba));
+    EXPECT_TRUE(shouldTrackGpu01Shader(Gpu01Bucket::Ssao, sigSsao));
+    EXPECT_TRUE(!shouldTrackGpu01Shader(Gpu01Bucket::DeferredLight, Gpu01PassSignature{}));
+
+    // 15. OtherRaster HDR PS aggregation with distinct RTV signatures (including same hash on two RTVs).
+    constexpr uint64_t kSharedRingHash = 0xABCDEF0123456789ull;
+    constexpr uint64_t kLdrUiHash = 0x0011223344556677ull;
+    const Gpu01PassSignature sigRingFull{Gpu01PassKind::Rtv, 1, kDlssW, kDlssH, 10};
+
+    agg.beginFrameSample(12.0, 5);
+    agg.addSpan(Gpu01Bucket::OtherRaster, sigRingVol, 0.50, kSharedRingHash);
+    agg.addSpan(Gpu01Bucket::OtherRaster, sigRingAlt, 0.30, kSharedRingHash);
+    agg.addSpan(Gpu01Bucket::DeferredLight, sigRingFull, 0.40, 0xFEDCBA9876543210ull);
+    agg.addSpan(Gpu01Bucket::OtherRaster, sigLdrRgba, 2.50, kLdrUiHash);
+
+    agg.beginFrameSample(14.0, 5);
+    agg.addSpan(Gpu01Bucket::OtherRaster, sigRingVol, 0.70, kSharedRingHash);
+    agg.addSpan(Gpu01Bucket::OtherRaster, sigRingAlt, 0.10, kSharedRingHash);
+    agg.addSpan(Gpu01Bucket::DeferredLight, sigRingFull, 0.60, 0xFEDCBA9876543210ull);
+    agg.addSpan(Gpu01Bucket::OtherRaster, sigLdrRgba, 2.50, kLdrUiHash);
+
+    const auto ringSum = agg.takeSummary();
+    EXPECT_TRUE(ringSum.topShaderCount == 3u);
+    EXPECT_TRUE(ringSum.topShaders[0].key.bucket == Gpu01Bucket::OtherRaster);
+    EXPECT_TRUE(ringSum.topShaders[0].key.hash == kSharedRingHash);
+    EXPECT_TRUE(ringSum.topShaders[0].key.sig == sigRingVol);
+    EXPECT_NEAR(ringSum.topShaders[0].avgMs, 0.60, 1e-6);
+    EXPECT_NEAR(ringSum.topShaders[0].avgSpans, 1.0, 1e-6);
+
+    EXPECT_TRUE(ringSum.topShaders[1].key.bucket == Gpu01Bucket::DeferredLight);
+    EXPECT_TRUE(ringSum.topShaders[1].key.hash == 0xFEDCBA9876543210ull);
+    EXPECT_TRUE(ringSum.topShaders[1].key.sig == sigRingFull);
+    EXPECT_NEAR(ringSum.topShaders[1].avgMs, 0.50, 1e-6);
+
+    EXPECT_TRUE(ringSum.topShaders[2].key.bucket == Gpu01Bucket::OtherRaster);
+    EXPECT_TRUE(ringSum.topShaders[2].key.hash == kSharedRingHash);
+    EXPECT_TRUE(ringSum.topShaders[2].key.sig == sigRingAlt);
+    EXPECT_NEAR(ringSum.topShaders[2].avgMs, 0.20, 1e-6);
+
+    // Verify reset() after takeSummary() leaves aggregator clean.
+    EXPECT_TRUE(agg.sampleFrames() == 0u);
+    const auto emptySum = agg.takeSummary();
+    EXPECT_TRUE(emptySum.sampleFrames == 0u);
+    EXPECT_TRUE(emptySum.topShaderCount == 0u);
+    EXPECT_TRUE(emptySum.topSigCount == 0u);
 
     std::cout << "All gpu_pass_profiler checks passed successfully\n";
     return 0;
