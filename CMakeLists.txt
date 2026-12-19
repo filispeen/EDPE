@@ -523,6 +523,12 @@ target_compile_definitions(shadow_cascade_amortize_test PRIVATE WIN32_LEAN_AND_M
 target_include_directories(shadow_cascade_amortize_test PRIVATE src)
 add_test(NAME shadow_cascade_amortize COMMAND shadow_cascade_amortize_test)
 
+add_executable(stutter_probe_test tests/stutter_probe_test.cpp)
+target_compile_features(stutter_probe_test PRIVATE cxx_std_20)
+target_compile_definitions(stutter_probe_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(stutter_probe_test PRIVATE src)
+add_test(NAME stutter_probe COMMAND stutter_probe_test)
+
 add_executable(shadow_atlas_upgrade_test tests/shadow_atlas_upgrade_test.cpp)
 target_compile_features(shadow_atlas_upgrade_test PRIVATE cxx_std_20)
 target_compile_definitions(shadow_atlas_upgrade_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
