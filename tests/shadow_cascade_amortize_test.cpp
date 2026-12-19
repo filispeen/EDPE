@@ -130,12 +130,12 @@ int main() {
         ctrl.onFrameEnd();
     }
 
-    // 3. Full Half_1of2 cycle (slow movement): Full+Save -> Restore+Skip -> Full+Save.
+    // 3. Full Half_1of2 cycle (micro-drift): Full+Save -> Restore+Skip -> Full+Save.
     {
         ShadowCascadeAmortizeController ctrl;
         ctrl.setEnabled(true);
         const auto atlas = makeValidAtlas();
-        const auto slowCam = makeCamera(0.10f, 0.01f); // >= 0.04 deg, < 0.35 deg -> Half_1of2
+        const auto slowCam = makeCamera(0.004f, 0.001f); // >= 0.002 deg, < 0.008 deg -> Half_1of2
 
         // Frame 0: full render + save.
         runFullFrameAndSave(ctrl, atlas, slowCam, 4);
@@ -173,7 +173,7 @@ int main() {
         ShadowCascadeAmortizeController ctrl;
         ctrl.setEnabled(true);
         const auto atlas = makeValidAtlas();
-        const auto staticCam = makeCamera(0.01f, 0.01f); // < 0.04 deg and < 0.05 dist -> Quarter_1of4
+        const auto staticCam = makeCamera(0.001f, 0.001f); // < 0.002 deg and < 0.003 dist -> Quarter_1of4
 
         // Frame 0: full + save.
         runFullFrameAndSave(ctrl, atlas, staticCam, 5);
@@ -202,7 +202,9 @@ int main() {
         CHECK(sum.saves == 2u);
     }
 
-    // 5. Adaptive fast motion reaction: rotDeg >= 0.35 or moveDist >= 0.80 -> immediate Full_1of1.
+    // 5. Strict motion reaction & settle cooldown: any rotation >= 0.008 deg or
+    //    translation >= 0.015 m immediately invalidates cache, forces Full_1of1
+    //    with zero SaveC2ToCache overhead, and requires 6 calm frames to settle.
     {
         ShadowCascadeAmortizeController ctrl;
         ctrl.setEnabled(true);
@@ -212,20 +214,52 @@ int main() {
         runFullFrameAndSave(ctrl, atlas, makeCamera(0.0f, 0.0f), 3);
         CHECK(ctrl.isCacheValid());
 
-        // Fast rotation -> immediate Full_1of1 (no skip).
-        ctrl.onCameraSample(makeCamera(0.35f, 0.0f));
+        // Small pitch/yaw turn (0.02 deg) -> immediate cache invalidation & Full_1of1, no save.
+        ctrl.onCameraSample(makeCamera(0.02f, 0.0f));
+        CHECK(!ctrl.isCacheValid());
+        CHECK(ctrl.settleCooldownRemaining() == 6u);
         CHECK(ctrl.onSunShadowClear(atlas, true, true, false) == ClearDecision::None);
         CHECK(ctrl.lastTargetCadence() == C2CadenceTier::Full_1of1);
+        CHECK(!ctrl.shouldSkipDraw(ShadowCascadeBucket::C2));
+        CHECK(ctrl.onLeaveSunShadow() == SaveDecision::None);
+        ctrl.onFrameEnd();
+
+        // Small translation (0.02 m) -> resets cooldown to 6, stays Full_1of1, no save.
+        ctrl.onCameraSample(makeCamera(0.0f, 0.02f));
+        CHECK(ctrl.settleCooldownRemaining() == 6u);
+        CHECK(ctrl.onSunShadowClear(atlas, true, true, false) == ClearDecision::None);
+        CHECK(ctrl.lastTargetCadence() == C2CadenceTier::Full_1of1);
+        CHECK(!ctrl.shouldSkipDraw(ShadowCascadeBucket::C2));
+        CHECK(ctrl.onLeaveSunShadow() == SaveDecision::None);
+        ctrl.onFrameEnd();
+
+        // First 5 calm frames still remain in Full_1of1 settle cooldown (cooldown 5..1).
+        for (int f = 0; f < 5; ++f) {
+            ctrl.onCameraSample(makeCamera(0.0f, 0.0f));
+            CHECK(ctrl.settleCooldownRemaining() == static_cast<uint32_t>(5 - f));
+            CHECK(ctrl.onSunShadowClear(atlas, true, true, false) == ClearDecision::None);
+            CHECK(ctrl.lastTargetCadence() == C2CadenceTier::Full_1of1);
+            CHECK(!ctrl.shouldSkipDraw(ShadowCascadeBucket::C2));
+            CHECK(ctrl.onLeaveSunShadow() == SaveDecision::None);
+            ctrl.onFrameEnd();
+        }
+
+        // 6th calm frame completes cooldown (0) -> re-enters Quarter_1of4, renders full + saves cache.
+        ctrl.onCameraSample(makeCamera(0.0f, 0.0f));
+        CHECK(ctrl.settleCooldownRemaining() == 0u);
+        CHECK(ctrl.onSunShadowClear(atlas, true, true, false) == ClearDecision::None);
+        CHECK(ctrl.lastTargetCadence() == C2CadenceTier::Quarter_1of4);
         CHECK(!ctrl.shouldSkipDraw(ShadowCascadeBucket::C2));
         CHECK(ctrl.onLeaveSunShadow() == SaveDecision::SaveC2ToCache);
         ctrl.confirmSaveSucceeded(atlas);
         ctrl.onFrameEnd();
+        CHECK(ctrl.isCacheValid());
 
-        // Fast translation -> immediate Full_1of1 (no skip).
-        ctrl.onCameraSample(makeCamera(0.0f, 0.80f));
-        CHECK(ctrl.onSunShadowClear(atlas, true, true, false) == ClearDecision::None);
-        CHECK(ctrl.lastTargetCadence() == C2CadenceTier::Full_1of1);
-        CHECK(!ctrl.shouldSkipDraw(ShadowCascadeBucket::C2));
+        // Next calm frame restores and skips C2.
+        ctrl.onCameraSample(makeCamera(0.0f, 0.0f));
+        CHECK(ctrl.onSunShadowClear(atlas, true, true, false) == ClearDecision::RestoreC2FromCache);
+        ctrl.confirmRestoreSucceeded();
+        CHECK(ctrl.shouldSkipDraw(ShadowCascadeBucket::C2));
         ctrl.onFrameEnd();
     }
 
@@ -408,13 +442,13 @@ int main() {
         ctrl.setEnabled(true);
         const auto atlas = makeValidAtlas();
 
-        // 100 frames fast (1/1), 100 frames slow (1/2), 100 frames static (1/4).
+        // 100 frames moving (1/1) + 5 settle frames (1/1) + 95 micro-drift (1/2) + 100 static (1/4).
         for (int f = 0; f < 300; ++f) {
             CameraMotionSample cam{};
             if (f < 100) {
-                cam = makeCamera(1.0f, 0.0f);
-            } else if (f < 200) {
                 cam = makeCamera(0.10f, 0.0f);
+            } else if (f < 200) {
+                cam = makeCamera(0.004f, 0.0f);
             } else {
                 cam = makeCamera(0.0f, 0.0f);
             }
@@ -436,14 +470,14 @@ int main() {
         const auto s = ctrl.takeSummary();
         CHECK(s.totalFrames == 300u);
         CHECK(s.skippedFrames + s.fullFrames == 300u);
-        CHECK(s.cadenceFullFrames == 100u);
-        CHECK(s.cadenceHalfFrames == 100u);
+        CHECK(s.cadenceFullFrames == 105u);   // 100 moving + 5 settle cooldown frames
+        CHECK(s.cadenceHalfFrames == 95u);
         CHECK(s.cadenceQuarterFrames == 100u);
         CHECK(s.c2DrawsSkipped == s.skippedFrames);
         CHECK(s.c2DrawsRendered == s.fullFrames);
         CHECK(s.restores == s.skippedFrames);
-        CHECK(s.saves == s.fullFrames);
-        CHECK(s.skippedFrames > 100u); // ~50 from Half + ~75 from Quarter = ~125
+        CHECK(s.saves == s.fullFrames - s.cadenceFullFrames); // no CopyResource saves during 1/1
+        CHECK(s.skippedFrames > 100u); // ~47 from Half + ~75 from Quarter = ~122
 
         // Window must be cleared after takeSummary().
         CHECK(ctrl.windowFrameCount() == 0u);

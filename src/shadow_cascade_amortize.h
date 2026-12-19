@@ -72,11 +72,18 @@ enum class SaveDecision : uint8_t {
 };
 
 struct ShadowCascadeAmortizeConfig {
-    float fastRotDeg = 0.35f;
-    float fastMoveDist = 0.80f;
-    float slowRotDeg = 0.04f;
-    float slowMoveDist = 0.05f;
+    // Cobra tightly refits Pass 06 Cascade 2's orthographic LightVP_C2 to the
+    // camera frustum on every rotation or translation. Reusing a cached C2
+    // tile while LightVP_C2 changes causes deferred lighting to sample stale
+    // shadow depth with the new frame's matrix (terrain shadow flashing).
+    // Gate amortization strictly to near-stationary camera windows plus a
+    // calm settle cooldown after any motion.
+    float fastRotDeg = 0.008f;
+    float fastMoveDist = 0.015f;
+    float slowRotDeg = 0.002f;
+    float slowMoveDist = 0.003f;
     uint32_t maxStaleCameraFrames = 2u;
+    uint32_t settleFramesAfterMotion = 6u;
 };
 
 struct ShadowCascadeAmortizeSummary {
@@ -176,14 +183,28 @@ public:
                                sample.moveDist < 0.0f;
         if (badMotion) {
             lastCameraValid_ = false;
+            settleCooldownRemaining_ = config_.settleFramesAfterMotion;
             invalidateCache();
         } else {
             lastCameraValid_ = true;
+            if (sample.rotDeg >= config_.fastRotDeg ||
+                sample.moveDist >= config_.fastMoveDist) {
+                settleCooldownRemaining_ = config_.settleFramesAfterMotion;
+                invalidateCache();
+            } else if (settleCooldownRemaining_ > 0u) {
+                --settleCooldownRemaining_;
+            }
         }
     }
 
+    uint32_t settleCooldownRemaining() const noexcept {
+        return settleCooldownRemaining_;
+    }
+
     C2CadenceTier computeTargetCadence() const noexcept {
-        if (!lastCameraValid_ || staleCameraFrames_ >= config_.maxStaleCameraFrames) {
+        if (!lastCameraValid_ ||
+            staleCameraFrames_ >= config_.maxStaleCameraFrames ||
+            settleCooldownRemaining_ > 0u) {
             return C2CadenceTier::Full_1of1;
         }
         if (lastCamera_.rotDeg >= config_.fastRotDeg ||
@@ -288,6 +309,7 @@ public:
         if (enabled_ &&
             !skipActiveThisFrame_ &&
             clearSeenThisFrame_ &&
+            targetCadenceThisFrame_ != C2CadenceTier::Full_1of1 &&
             c2DrawsThisFrame_ > 0u &&
             currentFrameAtlas_.isValidHorizontalStrip() &&
             !saveCompletedThisFrame_) {
@@ -342,6 +364,7 @@ public:
             ++staleCameraFrames_;
             if (staleCameraFrames_ >= config_.maxStaleCameraFrames) {
                 lastCameraValid_ = false;
+                settleCooldownRemaining_ = config_.settleFramesAfterMotion;
                 invalidateCache();
             }
         }
@@ -384,6 +407,7 @@ public:
         lastCamera_ = {};
         lastCameraValid_ = false;
         staleCameraFrames_ = 0u;
+        settleCooldownRemaining_ = 0u;
 
         sunShadowSeenThisFrame_ = false;
         clearSeenThisFrame_ = false;
@@ -423,6 +447,7 @@ private:
     CameraMotionSample lastCamera_{};
     bool lastCameraValid_ = false;
     uint32_t staleCameraFrames_ = 0u;
+    uint32_t settleCooldownRemaining_ = 0u;
 
     bool sunShadowSeenThisFrame_ = false;
     bool clearSeenThisFrame_ = false;
