@@ -762,6 +762,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         }
     }
 
+)HLSL"
+R"HLSL(
     // 2. Planet atmospheric bounce
     float3 diffIrrad = diffAccum * cb1[26].w;
     if (asuint(cb2[0].x) != 0u && globalWeight >= 0.001f) {
