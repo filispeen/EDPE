@@ -1808,6 +1808,242 @@ void testStage2OwnPadGateCooldownRateRecoveryAndDedup() {
     }
 }
 
+
+std::vector<std::string> g_stage3CapturedLogs;
+void stage3LogSink(const char* line) {
+    if (line) g_stage3CapturedLogs.emplace_back(line);
+}
+
+void testStage3WorldCellRefreshCockpitProtectionAndIssue60Timeline() {
+    // 1. m_localCell / m_worldCell refreshes on r1: 0 -> 1 elevator descent
+    {
+        auto coord = std::make_unique<Coordinator>();
+        coord->setEnabled(true);
+        constexpr uintptr_t kPadObj = 0x810000;
+        uint64_t t = 10000;
+
+        auto pushR = [&](int r0, int r1) {
+            PadOwnerFields f{};
+            coord->padTable().recordReader(kPadObj, 0, r0, t, f);
+            coord->padTable().recordReader(kPadObj, 1, r1, t, f);
+        };
+
+        ShellCandidate shell{0x820000u, {{0.0f, 0.0f, 0.0f}, {}, true}, {75.0f, 15.0f, 75.0f},
+                             PadSize::kLarge, false, true};
+        PadCandidate padSurface{0x830000u, {0.0f, 20.0f, 0.0f}, PadSize::kLarge, 'A', true};
+
+        // Surface (r1 = 0): cell anchored around surface y = 20
+        for (int i = 0; i < 5; ++i) {
+            t += 16;
+            pushR(1, 0);
+            SyntheticFrameInput in{};
+            in.nowMs = t;
+            in.docked = true;
+            in.aboard = true;
+            in.hasCamera = true;
+            in.cameraPos = {0.0f, 23.0f, 0.0f};
+            in.pads = &padSurface;
+            in.padCount = 1;
+            in.shells = &shell;
+            in.shellCount = 1;
+            in.totalRecords = 400;
+            coord->stepFrame(in);
+        }
+        CHECK(!coord->sealState().sealed);
+        CHECK(coord->worldCell().valid);
+        CHECK(std::fabs(coord->worldCell().center.y - 20.0f) < 0.5f);
+
+        // Descend into hangar (r1: 0 -> 1, pad descends to y = -25 in same shell)
+        PadCandidate padHangar{0x830000u, {0.0f, -25.0f, 0.0f}, PadSize::kLarge, 'A', true};
+        for (uint32_t i = 0; i < SealState::kCamEnterFrames; ++i) {
+            t += 16;
+            pushR(1, 1);
+            SyntheticFrameInput in{};
+            in.nowMs = t;
+            in.docked = true;
+            in.aboard = true;
+            in.hasCamera = true;
+            in.cameraPos = {0.0f, -22.0f, 0.0f};
+            in.pads = &padHangar;
+            in.padCount = 1;
+            in.shells = &shell;
+            in.shellCount = 1;
+            in.totalRecords = 400;
+            coord->stepFrame(in);
+        }
+        CHECK(coord->sealState().sealed);
+        CHECK(std::fabs(coord->worldCell().center.y - (-25.0f)) < 0.5f);
+    }
+
+    // 2. Cockpit / near-camera geometry & rigVeto protection (even without ownShipPrefix)
+    {
+        CHECK(isNearCamera(true, {0.0f, -22.0f, 0.0f}, {{2.0f, -21.0f, 3.0f}, 2.0f}));
+        CHECK(!isNearCamera(true, {0.0f, -22.0f, 0.0f}, {{200.0f, 0.0f, 0.0f}, 5.0f}));
+        CHECK(!isNearCamera(false, {0.0f, -22.0f, 0.0f}, {{0.0f, -22.0f, 0.0f}, 1.0f}));
+
+        auto coord = std::make_unique<Coordinator>();
+        coord->setEnabled(true);
+        constexpr uintptr_t kPadObj = 0x840000;
+        constexpr uintptr_t kCockpitRig = 0x850001;
+        constexpr uintptr_t kFarRig = 0x850002;
+        uint64_t t = 20000;
+
+        PadCandidate pad{0x860000u, {0.0f, 0.0f, 0.0f}, PadSize::kLarge, 'A', true};
+        ShellCandidate shell{0x870000u, {{0.0f, 0.0f, 0.0f}, {}, true}, {75.0f, 15.0f, 75.0f},
+                             PadSize::kLarge, false, true};
+
+        // Cockpit rig sits near camera (even near edge of box), isProtected=false, no ShipWatch prefix
+        coord->recordRigObservation(kCockpitRig, 0, {{0.0f, 24.0f, 1.0f}, 1.5f}, "Cockpit_Canopy", false);
+        // Far exterior rig well outside box and camera
+        coord->recordRigObservation(kFarRig, 0, {{500.0f, 0.0f, 0.0f}, 5.0f}, "Station_Spire", false);
+
+        auto stepRig = [&](int r1, const Vec3& cam) {
+            PadOwnerFields f{};
+            coord->padTable().recordReader(kPadObj, 0, 1, t, f);
+            coord->padTable().recordReader(kPadObj, 1, r1, t, f);
+            SyntheticFrameInput in{};
+            in.nowMs = t;
+            in.docked = true;
+            in.aboard = true;
+            in.hasCamera = true;
+            in.cameraPos = cam;
+            in.pads = &pad;
+            in.padCount = 1;
+            in.shells = &shell;
+            in.shellCount = 1;
+            in.totalRecords = 300;
+            coord->stepFrame(in);
+        };
+
+        for (uint32_t i = 0; i < SealState::kCamEnterFrames; ++i) {
+            t += 16;
+            stepRig(1, {0.0f, 22.0f, 0.0f});
+        }
+        CHECK(coord->sealState().sealed);
+        using RigRes = RigPubTable<4096, 32>::LookupResult;
+        // Cockpit rig near camera MUST NOT be vetoed even if near/past box Y boundary
+        CHECK(coord->rigTable().queryAndStep(kCockpitRig) == RigRes::kAllow);
+        CHECK(coord->rigTable().queryAndStep(kFarRig) == RigRes::kVeto);
+
+        // Release -> re-seal cycle: cockpit rig remains protected
+        t += 16;
+        stepRig(0, {0.0f, 22.0f, 0.0f});
+        CHECK(!coord->sealState().sealed);
+        CHECK(coord->rigTable().queryAndStep(kCockpitRig) != RigRes::kVeto);
+
+        for (uint32_t i = 0; i < SealState::kCamEnterFrames; ++i) {
+            t += 16;
+            stepRig(1, {0.0f, 22.0f, 0.0f});
+        }
+        CHECK(coord->sealState().sealed);
+        CHECK(coord->rigTable().queryAndStep(kCockpitRig) == RigRes::kAllow);
+        CHECK(coord->rigTable().queryAndStep(kFarRig) == RigRes::kVeto);
+    }
+
+    // 3. Full Issue #60 timeline simulation:
+    //    Surface (pads=9, shells=3, r1=0) -> descent (r1=1, pads=3, shells=1, old surface pad gone)
+    //    -> stable seal in hangar with ZERO pad_missing loops & informative waiting log.
+    {
+        g_stage3CapturedLogs.clear();
+        auto coord = std::make_unique<Coordinator>();
+        coord->setEnabled(true);
+        coord->setSunShadowsEnabled(true);
+        coord->setLogSink(&stage3LogSink);
+
+        constexpr uintptr_t kPadObj = 0x880000;
+        uint64_t t = 100000;
+        auto pushR = [&](int r0, int r1) {
+            PadOwnerFields f{};
+            coord->padTable().recordReader(kPadObj, 0, r0, t, f);
+            coord->padTable().recordReader(kPadObj, 1, r1, t, f);
+        };
+
+        PadCandidate surfacePads[9]{};
+        for (size_t i = 0; i < 9; ++i) {
+            surfacePads[i] = {0x90000u + i * 0x100u, {static_cast<float>(i) * 45.0f, 20.0f, 0.0f},
+                              PadSize::kLarge, 'A', true};
+        }
+        ShellCandidate surfaceShells[3]{
+            {0x95000u, {{0.0f, 0.0f, 0.0f}, {}, true}, {75.0f, 30.0f, 75.0f}, PadSize::kLarge, false, true},
+            {0x95100u, {{180.0f, 0.0f, 0.0f}, {}, true}, {75.0f, 30.0f, 75.0f}, PadSize::kLarge, false, true},
+            {0x95200u, {{360.0f, 0.0f, 0.0f}, {}, true}, {75.0f, 30.0f, 75.0f}, PadSize::kLarge, false, true},
+        };
+
+        // Phase A: On surface (r1=0, pads=9, shells=3) for 30 frames
+        for (int i = 0; i < 30; ++i) {
+            t += 8;
+            pushR(1, 0);
+            SyntheticFrameInput in{};
+            in.nowMs = t;
+            in.docked = true;
+            in.aboard = true;
+            in.hasCamera = true;
+            in.cameraPos = {0.0f, 24.0f, 0.0f};
+            in.pads = surfacePads;
+            in.padCount = 9;
+            in.shells = surfaceShells;
+            in.shellCount = 3;
+            in.totalRecords = 1556;
+            coord->stepFrame(in);
+        }
+        CHECK(!coord->sealState().sealed);
+        CHECK(coord->debugStatus(true).ownPadAddr == 0x90000u);
+
+        // Phase B: Descent into hangar (r1=1, pads=3, shells=1, surface pad 0x90000 disappears)
+        PadCandidate hangarPads[3]{
+            {0x9A000u, {0.0f, -25.0f, 0.0f}, PadSize::kLarge, 'A', true},
+            {0x9A100u, {90.0f, -25.0f, 0.0f}, PadSize::kLarge, 'A', true},
+            {0x9A200u, {180.0f, -25.0f, 0.0f}, PadSize::kLarge, 'A', true},
+        };
+        ShellCandidate hangarShell[1]{surfaceShells[0]};
+
+        int padMissingReleases = 0;
+        int sealCount = 0;
+        for (int i = 0; i < 200; ++i) {
+            t += 8;
+            pushR(1, 1);
+            SyntheticFrameInput in{};
+            in.nowMs = t;
+            in.docked = true;
+            in.aboard = true;
+            in.hasCamera = true;
+            in.cameraPos = {0.0f, -21.0f, 0.0f};
+            in.pads = hangarPads;
+            in.padCount = 3;
+            in.shells = hangarShell;
+            in.shellCount = 1;
+            in.totalRecords = 1556;
+            coord->stepFrame(in);
+            if (coord->sealState().enteredSealThisStep) ++sealCount;
+            if (coord->sealState().releasedThisStep &&
+                coord->sealState().lastReleaseReason == ReleaseReason::kPadMissing) {
+                ++padMissingReleases;
+            }
+        }
+
+        CHECK(coord->sealState().sealed);
+        CHECK(padMissingReleases == 0);
+        CHECK(sealCount == 1);
+        CHECK(!coord->rateGuard().blocked);
+        CHECK(coord->debugStatus(true).ownPadAddr == 0x9A000u);
+        CHECK(std::fabs(coord->worldCell().center.y - (-25.0f)) < 0.5f);
+
+        // Verify diagnostic waiting log included the compact flags
+        bool sawDiagFlags = false;
+        for (const auto& line : g_stage3CapturedLogs) {
+            if (line.find("waiting (") != std::string::npos &&
+                line.find("own=") != std::string::npos &&
+                line.find("cell=") != std::string::npos &&
+                line.find("inBay=") != std::string::npos &&
+                line.find("rl=") != std::string::npos &&
+                line.find("hold=") != std::string::npos) {
+                sawDiagFlags = true;
+            }
+        }
+        CHECK(sawDiagFlags);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1828,6 +2064,7 @@ int main() {
     testRigVetoProtectionAndRedockReset();
     testConcourseSunShadowCascadeSkip();
     testStage2OwnPadGateCooldownRateRecoveryAndDedup();
+    testStage3WorldCellRefreshCockpitProtectionAndIssue60Timeline();
 #ifdef _WIN32
     testD3D11WriteMaskAndSunShadowWarp();
 #endif

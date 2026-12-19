@@ -444,6 +444,24 @@ inline KeepWhy keepNamedCell(
     return KeepWhy::kCull;
 }
 
+// Unconditional fail-open protection for geometry/rigs near the active camera
+// (cockpit, canopy, pilot, dashboard, interior rigs) even before ShipWatch confirms
+// ownShipPrefix or if a node uses a non-hull prefix.
+inline constexpr float kCameraNearProtectMeters = 16.0f;
+
+inline bool isNearCamera(
+    bool hasCamera,
+    const Vec3& cameraPos,
+    const WorldSphere& sphere,
+    float protectRadius = kCameraNearProtectMeters) noexcept {
+    if (!hasCamera || !isFinite(cameraPos) ||
+        !isFinite(sphere.center) || !std::isfinite(sphere.radius)) {
+        return false;
+    }
+    const float r = std::max(0.0f, sphere.radius) + std::max(0.0f, protectRadius);
+    return lenSq(sphere.center - cameraPos) <= (r * r);
+}
+
 // ============================================================================
 // Pad & Shell Selection (Sticky)
 // ============================================================================

@@ -19,6 +19,8 @@ struct RuntimeSnapshot {
     bool sealed = false;
     bool fullPass = false;
     bool pendingEngage = false;
+    bool hasCamera = false;
+    Vec3 cameraPos{};
     WorldBox worldBox{};
     char ownShipPrefix[32]{};
 };
@@ -90,6 +92,7 @@ public:
     const HangarWatch& hangarWatch() const noexcept { return m_hangarWatch; }
     const SealRateGuard& rateGuard() const noexcept { return m_rateGuard; }
     const CamHold& camHold() const noexcept { return m_camHold; }
+    const WorldBox& worldCell() const noexcept { return m_worldCell; }
     const SehFaultGuard& faultGuard() const noexcept { return m_faultGuard; }
     bool isFaultTripped() const noexcept { return m_faultGuard.tripped; }
 
@@ -171,6 +174,8 @@ private:
     WorldBox m_worldCell{};
     WorldTransform m_lastShellXform{};
     uintptr_t m_activeShellAddr = 0;
+    uintptr_t m_cellPadAddr = 0;
+    Vec3 m_cellPadLocalPos{};
     uint32_t m_padMissingStreak = 0;
     uint32_t m_waitingStableTicks = 0;
     bool m_loggedWaiting = false;
