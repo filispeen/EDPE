@@ -16980,6 +16980,7 @@ OMSetRenderTargetsAndUnorderedAccessViewsFn resolveOriginalOMUav(ID3D11DeviceCon
 
 
 
+static RSSetStateFn resolveOriginalRSSetState(ID3D11DeviceContext* context);
 static bool s_vis02_rs_swapped = false;
 static Microsoft::WRL::ComPtr<ID3D11RasterizerState> s_vis02_saved_orig_rs;
 

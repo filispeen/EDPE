@@ -216,6 +216,7 @@ private:
     struct CompanionRsEntry {
         void* companionRs = nullptr;
         uint64_t generation = 0u;
+        bool ownsComRef = false;
     };
 
     struct CoreState {
@@ -279,11 +280,12 @@ public:
         return state_->promotedCount.load(std::memory_order_acquire);
     }
 
-    uint64_t registerCompanionRsKey(uintptr_t origRsKey, void* companionRs) {
+    uint64_t registerCompanionRsKey(uintptr_t origRsKey, void* companionRs, bool ownsComRef = false) {
         if (origRsKey == 0u || companionRs == nullptr) {
             return 0u;
         }
         void* replacedCompanion = nullptr;
+        bool replacedOwnsComRef = false;
         uint64_t gen = 0u;
         {
             std::lock_guard<std::mutex> lock(state_->mutex);
@@ -291,13 +293,14 @@ public:
             auto it = state_->companionRs.find(origRsKey);
             if (it != state_->companionRs.end()) {
                 replacedCompanion = it->second.companionRs;
-                it->second = CompanionRsEntry{companionRs, gen};
+                replacedOwnsComRef = it->second.ownsComRef;
+                it->second = CompanionRsEntry{companionRs, gen, ownsComRef};
             } else {
-                state_->companionRs.emplace(origRsKey, CompanionRsEntry{companionRs, gen});
+                state_->companionRs.emplace(origRsKey, CompanionRsEntry{companionRs, gen, ownsComRef});
             }
             state_->companionRsCount.store(state_->companionRs.size(), std::memory_order_release);
         }
-        releaseCompanionRaw(replacedCompanion);
+        releaseCompanionRaw(replacedCompanion, replacedOwnsComRef);
         return gen;
     }
 
@@ -333,23 +336,23 @@ public:
     }
 
     void reset() {
-        std::vector<void*> toRelease;
+        std::vector<std::pair<void*, bool>> toRelease;
         {
             std::lock_guard<std::mutex> lock(state_->mutex);
             state_->promotedTextures.clear();
             state_->promotedCount.store(0u, std::memory_order_release);
             toRelease.reserve(state_->companionRs.size());
             for (const auto& kv : state_->companionRs) {
-                if (kv.second.companionRs) {
-                    toRelease.push_back(kv.second.companionRs);
+                if (kv.second.companionRs && kv.second.ownsComRef) {
+                    toRelease.emplace_back(kv.second.companionRs, true);
                 }
             }
             state_->companionRs.clear();
             state_->companionRsCount.store(0u, std::memory_order_release);
             state_->copyMismatchDetected.store(false, std::memory_order_release);
         }
-        for (void* ptr : toRelease) {
-            releaseCompanionRaw(ptr);
+        for (const auto& item : toRelease) {
+            releaseCompanionRaw(item.first, item.second);
         }
     }
 
@@ -452,7 +455,7 @@ public:
         if (!origRs || !companionRs) return;
         companionRs->AddRef();
         const uintptr_t key = reinterpret_cast<uintptr_t>(origRs);
-        const uint64_t gen = registerCompanionRsKey(key, static_cast<void*>(companionRs));
+        const uint64_t gen = registerCompanionRsKey(key, static_cast<void*>(companionRs), /*ownsComRef=*/true);
         if (gen == 0u) {
             companionRs->Release();
             return;
@@ -485,13 +488,14 @@ public:
 #endif
 
 private:
-    static void releaseCompanionRaw(void* ptr) noexcept {
+    static void releaseCompanionRaw(void* ptr, bool ownsComRef) noexcept {
 #ifdef _WIN32
-        if (ptr) {
+        if (ptr && ownsComRef) {
             static_cast<ID3D11RasterizerState*>(ptr)->Release();
         }
 #else
         (void)ptr;
+        (void)ownsComRef;
 #endif
     }
 
@@ -506,16 +510,18 @@ private:
 
     static void eraseCompanionRs(CoreState& s, uintptr_t key, uint64_t gen) noexcept {
         void* toRelease = nullptr;
+        bool ownsComRef = false;
         {
             std::lock_guard<std::mutex> lock(s.mutex);
             auto it = s.companionRs.find(key);
             if (it != s.companionRs.end() && it->second.generation == gen) {
                 toRelease = it->second.companionRs;
+                ownsComRef = it->second.ownsComRef;
                 s.companionRs.erase(it);
                 s.companionRsCount.store(s.companionRs.size(), std::memory_order_release);
             }
         }
-        releaseCompanionRaw(toRelease);
+        releaseCompanionRaw(toRelease, ownsComRef);
     }
 
 #ifdef _WIN32
