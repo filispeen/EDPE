@@ -43,7 +43,7 @@ This table lists open items (`CANDIDATE` and `RESEARCH_GATE`). Already-implement
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `GPU-03` | Temporal amortization of `Pass 28-29` (Env Probe / cubemap) and `Pass 25-26` (Radar) | Culling / GPU | `0.04–0.08 ms` in concourse; `0.04–0.14 ms` steady in flight & daytime planetary port (`PID 16732`, zero 1 Hz spikes) | `D3D11` | Negligible (`< 0.15 ms`, gate `>= 0.50 ms` / `>= 2.0 ms` spike not met) `[VERIFIED]` | Medium | Medium | Win + Proton | `[VERIFIED: PID 16732 edpe.log]` | `NO-GO` (verified 2026-12-19) |
 | `GPU-05` | Dynamic amortization of the far shadow cascade (`Pass 06` Cascade 2) | GPU Shadows / CPU | `C2 = 196.7–213.0` draws/f (`38.6%` med.), `0.31–0.47 ms` (`53.6%` med. of `DirShd`) in `3072x1024` atlas (`PID 3308`, 43/43 windows) | `D3D11` | `-0.21` to `-0.30 ms` GPU & ~75% C2 draw reduction when stationary; `0 ms` copy overhead in flight `[VERIFIED]` | Med-High | Medium | Win + Proton | `[VERIFIED: PID 3308 / PID 4504 / PID 15640 edpe.log]` | `IMPLEMENTED` (`GO`, live-verified 2026-12-20; opt-in) |
-| `MEM-01` | Audit and mitigation of `Create*` / `Map(READ)` / `UpdateSubresource*` hitches (`GPU-04` + streaming) | Memory / Stutters | 15-60 ms spikes on supercruise drops and planet/settlement approach | `D3D11` | Med-High (better 1% and 0.1% lows) `[HYPOTHESIS]` | Med-High | Medium | Win + Proton | `[VERIFIED]` (hooks exist) / `[HYPOTHESIS]` (stall breakdown) | `CANDIDATE` (Tier 2) |
+| `MEM-01` | Audit and mitigation of `Create*` / `Map(READ)` / `UpdateSubresource*` hitches (`GPU-04` + streaming) | Memory / Stutters | 15-60 ms spikes on supercruise drops and planet/settlement approach | `D3D11` | Med-High (better 1% and 0.1% lows) `[HYPOTHESIS]` | Med-High | Medium | Win + Proton | `[VERIFIED: src/stutter_probe.h, src/d3d11_proxy.cpp, src/context_census.cpp]` (Phase 1 probe) / `[HYPOTHESIS]` (Scene E stall breakdown) | `IN PROGRESS` (Phase 1 `DEV=1` Stutter & `GPU-04` Probe implemented; awaiting Scene E live telemetry) |
 | `GPU-06` | Targeted DXBC patching for asteroid ring volumetrics, transparent overdraw (`Pass 27`), and cockpit glass | GPU Shading | Ring dust raymarching, pixel overdraw (glass, particles), and atmosphere raymarching | `DXBC` | `-1.54 ms` (`-72%`) at 1440p Native DLAA / `-0.80 ms` (`-73%`) at 720p in asteroid rings `[VERIFIED]` | High | Med-High | Win + Proton | `[VERIFIED]` (Ring Volumetrics GO; Sprites NO-GO; Cockpit Glass marginal) | `IMPLEMENTED` (Phase 2 Ring Volumetrics + Glass) |
 | `CULL-01` | Extending `edpe::station_opt` to Station Concourse, Odyssey settlement interiors, and planetary bases | Scene Culling | Exterior geometry and lights rendered behind interior walls | `Cobra` | Very high in Concourse and settlement interiors `[HYPOTHESIS]` | High | High | Win + Proton | `[VERIFIED]` (`station_opt`) / `[HYPOTHESIS]` (portals/zones) | `RESEARCH_GATE` (Tier 3) |
 | `CULL-02` | Instancing and LOD pipeline audit for asteroid rings and planetary scatter | Scene Culling / GPU | High draw/shadow cost for small scatter and ring LOD popping | `D3D11` / `Cobra` | Medium in RES rings and on planetary surfaces `[HYPOTHESIS]` | High | High | Win + Proton | `[HYPOTHESIS]` | `RESEARCH_GATE` (Tier 3) |
@@ -265,8 +265,8 @@ This table preserves backward compatibility with the `2026-11-15` version of `do
 
 ### `MEM-01`: Audit and mitigation of resource/shader creation hitches and synchronous CPU-GPU stalls (includes `GPU-04`)
 
-- Domain: Memory, streaming, shader creation, and frame-time stutters | Layer: `D3D11` | Status: `CANDIDATE`
-- Evidence: `[VERIFIED: src/d3d11_proxy.cpp]` (`CreateBuffer`, `CreateTexture2D`, `CreateVertexShader`, `CreatePixelShader`, and `CreateSamplerState` are already hooked) / `[HYPOTHESIS: needs profiling]` (exact breakdown of 15-60 ms spikes during supercruise drops, planet approach, and settlement approach)
+- Domain: Memory, streaming, shader creation, and frame-time stutters | Layer: `D3D11` | Status: `IN PROGRESS` (Phase 1 `DEV=1` Stutter & `GPU-04` Probe implemented; awaiting Scene E live telemetry)
+- Evidence: `[VERIFIED: src/stutter_probe.h, src/d3d11_proxy.cpp, src/context_census.cpp, tests/stutter_probe_test.cpp]` (read-only `DEV=1` QPC probe wired into `CreateVS/PS/CS`, `CreateTexture2D`, `CreateBuffer`, `Map(READ)`, `UpdateSubresource`, `CopyResource`, `CopySubresourceRegion`, with COM-ABA-safe cache and 300-frame `GPU-04` zero-collision audit) / `[HYPOTHESIS: needs Scene E live capture]` (exact breakdown of 15-60 ms spikes during supercruise drops, planet approach, and settlement approach)
 - Bottleneck: Instance transitions, orbital glides, and settlement approaches produce 15-60 ms frametime spikes (0.1% low drops). Likely D3D11-level causes are synchronous `CreateVertexShader`/`CreatePixelShader` driver or DXVK compiles on the render thread, `CreateTexture2D` and staging `CopyResource` stalls, blocking `Map(D3D11_MAP_READ)` calls without `DO_NOT_WAIT`, and heavy `UpdateSubresource*` traffic on `D3D11_USAGE_DEFAULT` buffers `[INFERRED: D3D11 architecture + docs/elite_dangerous_optimization_roadmap.md §4.2 GPU-04]`.
 - Mechanism (two-phase, strictly driven by profiling data):
   - Phase 1 (Stutter Telemetry, `DEV=1`): add lightweight `QueryPerformanceCounter` timing to `CreateVertexShader`, `CreatePixelShader`, `CreateTexture2D`, `CreateBuffer`, `Map(READ)`, `UpdateSubresource`/`UpdateSubresource1`, and `STAGING` `Copy*` hooks. Log only calls taking `>= 1.0 ms`, grouped by `(ByteWidth/WidthxHeight, Format, BindFlags, MiscFlags)` and whether creation happened after `CreateSwapChain`.
@@ -276,11 +276,21 @@ This table preserves backward compatibility with the `2026-11-15` version of `do
 - EDPE pipeline compatibility: Compatible with all EDPE subsystems. Never alters `Map(READ)` semantics or returns fake data.
 - Platform compatibility: Windows (D3D11) and Linux/Proton (DXVK, where surfacing `UpdateSubresource` and shader-compile stalls is particularly useful).
 - Fail-open strategy: Phase 1 is read-only telemetry (`DEV=1`). Phase 2 is opt-in (`Default=0`); if an unexpected `pDstBox != nullptr`, deferred context, or `Copy*` hits a promoted buffer, fall back to a CPU shadow re-upload or log and auto-disable in `edpe.ini`.
-- Verification protocol:
-  - Scene: Scene E (supercruise to orbital glide to settlement landing, 3 runs).
-  - Tools: PresentMon / CapFrameX (0.1% low, count of spikes `> 25 ms`), ETW/WPA (Thread/Wait analysis), `DEV=1` Stutter Telemetry, D3D11 Debug Layer.
-  - Metrics: breakdown of `>= 1 ms` spikes by API call, 1% and 0.1% low FPS.
-  - `GO / NO-GO`: `GO` for Phase 2 only if profiling confirms `>= 50` full-buffer `UpdateSubresource*` calls/frame or recurring `>= 1.0 ms` stalls, and mitigation improves 0.1% low by `>= 10%` with 0 D3D11 Debug Layer errors. Otherwise keep Phase 1 as a diagnostic tool (`NO-GO` on descriptor mutation).
+- Phase 1 `DEV=1` log formats (`edpe.log`, zero overhead when `DEV=0`):
+  - Immediate spike line (token-bucket rate-limited: burst 64, +16 per 300-frame window, fires on `>= 1.0 ms` calls):
+    - `EDPE MEM-01 SPIKE frame=<N> kind=<CreateVS|CreatePS|CreateCS|CreateTex2D|CreateBuffer|MapRead|UpdateSub|CopyStaging> ms=<D> dim=<AxB> fmt=<F> bind=0x<X> usage=<U> misc=0x<X> postSC=<0|1> rThr=<0|1> edpe=<0|1>`
+  - 300-frame spike summary:
+    - `EDPE PROFILE_SUB (300f MEM-01 SPIKES) frame=<N> frames=300 spikes=<K> max=<M>ms | VS=.. PS=.. CS=.. Tex=.. Buf=.. MapR=.. Upd=.. CpyStg=.. | mapR=<tot>(blk=<blk>) cpyStg=<tot> updDef=<tot>(full=<full>) ovf=<sp>/<g4> sup=<S> | <top-8 buckets>`
+  - 300-frame `GPU-04` `USAGE_DEFAULT` buffer audit (top 8 buckets by call count):
+    - `EDPE PROFILE_SUB (300f MEM-01 GPU04) frame=<N> buckets=<B> | sz=<bytes> b=0x<bind> m=0x<misc> c=<tot>(f=<full>/p=<part>/d=<def>/cp=<copyDst>) pSC=<0|1> leg=<0|1> elig=<0|1> <tot>/<max>ms ...`
+- Verification protocol & Scene E `GO / NO-GO` checklist for Phase 2:
+  - Scene: Scene E (supercruise drop -> orbital glide -> planetary settlement approach & landing, `DEV=1` in `edpe.ini`).
+  - Tools: `DEV=1` `edpe.log` (`EDPE MEM-01 SPIKE` + `300f MEM-01 SPIKES/GPU04`), PresentMon / CapFrameX (1% / 0.1% low, spikes `> 25 ms`), ETW/WPA, D3D11 Debug Layer.
+  - Checklist for Phase 2 `GPU-04` (`USAGE_DEFAULT -> USAGE_DYNAMIC` opt-in promotion):
+    1. Volume/cost gate: `updDef` reaches `>= 50` full-buffer `UpdateSubresource` calls/frame (`>= 15,000` per 300-frame window) OR recurring `>= 1.0 ms` `UpdateSub` stalls on Cobra (`edpe=0`) buffers.
+    2. Zero-collision gate across ALL Scene E windows: candidate `(sz, b, m)` bucket reports `elig=1` (`p=0`, `d=0`, `cp=0`, `pSC=1`, `leg=1`) in every window with zero collisions.
+    3. Dominant-cause check: if `MEM-01 SPIKES` shows `CreateVS/PS/CS`, `CreateTex2D`, `MapRead(blk)`, or `edpe=1` allocations dominate over `UpdateSub`, route Phase 2 to that actual bottleneck instead of `GPU-04`.
+  - `GO / NO-GO`: `GO` for Phase 2 only if Scene E telemetry meets the volume/stall gate and zero-collision gate (and Phase 2 mitigation improves 0.1% low by `>= 10%` with 0 D3D11 Debug Layer errors). Otherwise keep Phase 1 as a diagnostic tool (`NO-GO` on descriptor mutation).
 
 ### `FG-01`: Reducing D3D11/D3D12 bridge overhead and sync waits (Frame Generation and D3D12 SR)
 
