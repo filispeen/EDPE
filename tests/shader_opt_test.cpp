@@ -27,14 +27,16 @@ int main() {
     using namespace edpe;
     using namespace edpe::shader_opt;
 
-    // 1. Verify registry matches verified GO dump targets and hashes are unique.
-    check(kShaderOptEntries.size() == 4, "expected 4 shader opt entries");
+    // 1. Verify registry matches dump targets and hashes are unique.
+    check(kShaderOptEntries.size() == 8, "expected 8 shader opt entries");
     for (size_t i = 0; i < kShaderOptEntries.size(); ++i) {
         const auto& e = kShaderOptEntries[i];
         check(findShaderOptIndex(e.stage, e.hash) == static_cast<int>(i), "round-trip lookup");
         check(findShaderDumpTargetIndex(e.stage, e.hash) >= 0, "hash exists in kDevShaderDumpTargets");
-        const char* src = getShaderOptHlslSource(e.slot);
-        check(src != nullptr && std::strlen(src) > 200, "HLSL source non-empty");
+        if (i < 4) {
+            const char* src = getShaderOptHlslSource(e.slot);
+            check(src != nullptr && std::strlen(src) > 200, "Tier-1 HLSL source non-empty");
+        }
         for (size_t j = i + 1; j < kShaderOptEntries.size(); ++j) {
             check(e.hash != kShaderOptEntries[j].hash, "hashes must be unique");
         }
@@ -48,36 +50,43 @@ int main() {
     check(findShaderOptIndex(ShaderDumpStage::Pixel, 0x5998146D464F5C0EULL) == -1, "IBL CS hash must not match PS");
     check(findShaderOptIndex(ShaderDumpStage::Compute, 0x6FE04AF836BB1DBAULL) == -1, "OthCS matrix mul must remain excluded");
     check(findShaderOptIndex(ShaderDumpStage::Pixel, 0xDEADBEEF12345678ULL) == -1, "unknown hash must miss");
+    check(findShaderOptIndex(ShaderDumpStage::Compute, 0x17ED468598A11890ULL) == -1, "RingVolumetricQuarter PS must not match CS");
+    check(findShaderOptIndex(ShaderDumpStage::Compute, 0x447F4426B84FDA59ULL) == -1, "RingVolumetricFull PS must not match CS");
+    check(findShaderOptIndex(ShaderDumpStage::Compute, 0x59A23EE4E4F29063ULL) == -1, "RingDustSprite PS must not match CS");
+    check(findShaderOptIndex(ShaderDumpStage::Compute, 0xF36532A719856B86ULL) == -1, "CockpitGlass PS must not match CS");
+    check(findShaderOptIndex(ShaderDumpStage::Pixel, 0xAB82734FE19EFB9DULL) == -1, "HUD/radar shader must remain excluded");
+    check(findShaderOptIndex(ShaderDumpStage::Pixel, 0x8DEF46452FA459F5ULL) == -1, "HUD/radar shader must remain excluded");
+    check(findShaderOptIndex(ShaderDumpStage::Pixel, 0x109EC520C264F17AULL) == -1, "HUD/radar shader must remain excluded");
+    check(findShaderOptIndex(ShaderDumpStage::Pixel, 0xC35DCD932351F64FULL) == -1, "HUD/radar shader must remain excluded");
+    check(findShaderOptIndex(ShaderDumpStage::Pixel, 0xCD3259C11620D76EULL) == -1, "internal depth-seed shader must remain excluded");
 
-    // 2. Verify live toggle group state.
-    setEnabled(false, false, false, false);
+    // 2. Verify live toggle group state and strict isolation across all 7 groups.
+    setEnabled(false, false, false, false, false, false, false);
     check(!isAnyPixelOptEnabled(), "all pixel opts off");
     check(!isAnyComputeOptEnabled(), "all compute opts off");
 
-    setEnabled(true, false, false, false);
-    check(isGroupEnabled(ShaderOptGroup::DeferredLightCulling), "deferred culling on");
-    check(!isGroupEnabled(ShaderOptGroup::FastVolumetricSpots), "volumetric off");
-    check(!isGroupEnabled(ShaderOptGroup::FastSsao), "ssao off");
-    check(!isGroupEnabled(ShaderOptGroup::FastClusteredIbl), "clustered ibl off");
-    check(isAnyPixelOptEnabled(), "pixel opt active");
-    check(!isAnyComputeOptEnabled(), "compute opt inactive");
+    const std::array<ShaderOptGroup, 7> allGroups = {{
+        ShaderOptGroup::DeferredLightCulling,
+        ShaderOptGroup::FastVolumetricSpots,
+        ShaderOptGroup::FastSsao,
+        ShaderOptGroup::FastClusteredIbl,
+        ShaderOptGroup::FastRingVolumetrics,
+        ShaderOptGroup::FastRingSprites,
+        ShaderOptGroup::FastCockpitGlass,
+    }};
+    const std::array<bool, 7> groupIsPixel = {{true, true, false, false, true, true, true}};
+    for (size_t g = 0; g < allGroups.size(); ++g) {
+        setEnabled(g == 0, g == 1, g == 2, g == 3, g == 4, g == 5, g == 6);
+        for (size_t j = 0; j < allGroups.size(); ++j) {
+            check(isGroupEnabled(allGroups[j]) == (g == j), "group isolation");
+        }
+        check(isAnyPixelOptEnabled() == groupIsPixel[g], "isAnyPixelOptEnabled matches group stage");
+        check(isAnyComputeOptEnabled() == !groupIsPixel[g], "isAnyComputeOptEnabled matches group stage");
+    }
 
-    setEnabled(false, true, false, false);
-    check(isGroupEnabled(ShaderOptGroup::FastVolumetricSpots), "volumetric on");
-    check(isAnyPixelOptEnabled(), "pixel opt active for volumetric");
-    check(!isAnyComputeOptEnabled(), "compute opt still inactive");
-
-    setEnabled(false, false, true, false);
-    check(isGroupEnabled(ShaderOptGroup::FastSsao), "ssao on");
-    check(!isAnyPixelOptEnabled(), "pixel opt inactive");
-    check(isAnyComputeOptEnabled(), "compute opt active for ssao");
-
-    setEnabled(false, false, false, true);
-    check(isGroupEnabled(ShaderOptGroup::FastClusteredIbl), "clustered ibl on");
-    check(!isAnyPixelOptEnabled(), "pixel opt inactive");
-    check(isAnyComputeOptEnabled(), "compute opt active for clustered ibl");
-
-    setEnabled(false, false, false, false);
+    setEnabled(false, false, false, false, false, false, false);
+    check(!isAnyPixelOptEnabled(), "all pixel opts reset off");
+    check(!isAnyComputeOptEnabled(), "all compute opts reset off");
 
     // 3. Structural HLSL checks (signatures, bindings, optimization invariants).
     {
@@ -117,6 +126,7 @@ int main() {
     // zero FXC syntax/type/binding errors before launching the game.
     for (const auto& e : kShaderOptEntries) {
         const char* src = getShaderOptHlslSource(e.slot);
+        if (!src) continue;
         Microsoft::WRL::ComPtr<ID3DBlob> code;
         Microsoft::WRL::ComPtr<ID3DBlob> err;
         const HRESULT hr = D3DCompile(

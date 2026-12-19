@@ -18361,7 +18361,10 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             cfg.deferredLightCullingEnabled,
             cfg.fastVolumetricSpotsEnabled,
             cfg.fastSsaoEnabled,
-            cfg.fastClusteredIblEnabled);
+            cfg.fastClusteredIblEnabled,
+            cfg.fastRingVolumetricsEnabled,
+            cfg.fastRingSpritesEnabled,
+            cfg.fastCockpitGlassEnabled);
     }
     s_inside_main_scene.store(false, std::memory_order_release);
     if (!(flags & DXGI_PRESENT_TEST)) {

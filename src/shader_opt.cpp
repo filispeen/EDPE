@@ -21,6 +21,9 @@ std::atomic<bool> s_deferred_light_culling{false};
 std::atomic<bool> s_fast_volumetric_spots{false};
 std::atomic<bool> s_fast_ssao{false};
 std::atomic<bool> s_fast_clustered_ibl{false};
+std::atomic<bool> s_fast_ring_volumetrics{false};
+std::atomic<bool> s_fast_ring_sprites{false};
+std::atomic<bool> s_fast_cockpit_glass{false};
 
 std::atomic<uint32_t> s_compiled_mask{0};
 std::atomic<uint32_t> s_failed_mask{0};
@@ -957,11 +960,15 @@ const char* getShaderOptHlslSource(ShaderOptSlot slot) noexcept {
     }
 }
 
-void setEnabled(bool deferredLightCulling, bool fastVolumetricSpots, bool fastSsao, bool fastClusteredIbl) noexcept {
+void setEnabled(bool deferredLightCulling, bool fastVolumetricSpots, bool fastSsao, bool fastClusteredIbl,
+    bool fastRingVolumetrics, bool fastRingSprites, bool fastCockpitGlass) noexcept {
     s_deferred_light_culling.store(deferredLightCulling, std::memory_order_relaxed);
     s_fast_volumetric_spots.store(fastVolumetricSpots, std::memory_order_relaxed);
     s_fast_ssao.store(fastSsao, std::memory_order_relaxed);
     s_fast_clustered_ibl.store(fastClusteredIbl, std::memory_order_relaxed);
+    s_fast_ring_volumetrics.store(fastRingVolumetrics, std::memory_order_relaxed);
+    s_fast_ring_sprites.store(fastRingSprites, std::memory_order_relaxed);
+    s_fast_cockpit_glass.store(fastCockpitGlass, std::memory_order_relaxed);
 }
 
 bool isGroupEnabled(ShaderOptGroup group) noexcept {
@@ -974,13 +981,22 @@ bool isGroupEnabled(ShaderOptGroup group) noexcept {
             return s_fast_ssao.load(std::memory_order_relaxed);
         case ShaderOptGroup::FastClusteredIbl:
             return s_fast_clustered_ibl.load(std::memory_order_relaxed);
+        case ShaderOptGroup::FastRingVolumetrics:
+            return s_fast_ring_volumetrics.load(std::memory_order_relaxed);
+        case ShaderOptGroup::FastRingSprites:
+            return s_fast_ring_sprites.load(std::memory_order_relaxed);
+        case ShaderOptGroup::FastCockpitGlass:
+            return s_fast_cockpit_glass.load(std::memory_order_relaxed);
     }
     return false;
 }
 
 bool isAnyPixelOptEnabled() noexcept {
     return s_deferred_light_culling.load(std::memory_order_relaxed) ||
-           s_fast_volumetric_spots.load(std::memory_order_relaxed);
+           s_fast_volumetric_spots.load(std::memory_order_relaxed) ||
+           s_fast_ring_volumetrics.load(std::memory_order_relaxed) ||
+           s_fast_ring_sprites.load(std::memory_order_relaxed) ||
+           s_fast_cockpit_glass.load(std::memory_order_relaxed);
 }
 
 bool isAnyComputeOptEnabled() noexcept {

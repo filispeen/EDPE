@@ -22,13 +22,17 @@ struct ShaderDumpTarget {
     const char* label;
 };
 
-// Verified GO optimization shaders (RTX 3060 1440p Native DLAA, -1.01 ms DefLight+SSAO).
+// Optimization target shaders (Tier-1 verified GO + GPU-06 Phase 2 asteroid ring & cockpit glass).
 // Used to give descriptive filename prefixes when dumping shaders in DEV mode.
-inline constexpr std::array<ShaderDumpTarget, 4> kDevShaderDumpTargets = {{
+inline constexpr std::array<ShaderDumpTarget, 8> kDevShaderDumpTargets = {{
     {ShaderDumpStage::Compute, 0x5998146D464F5C0EULL, "DefLight_CS"},
     {ShaderDumpStage::Pixel,   0x2DB678B6B558B604ULL, "DefLight_PS"},
     {ShaderDumpStage::Pixel,   0xA06033D8A3015744ULL, "DefLight_PS"},
     {ShaderDumpStage::Compute, 0x9347F8FC2DCE0248ULL, "SSAO_CS"},
+    {ShaderDumpStage::Pixel,   0x17ED468598A11890ULL, "OthRas_PS"},
+    {ShaderDumpStage::Pixel,   0x447F4426B84FDA59ULL, "DefLight_PS"},
+    {ShaderDumpStage::Pixel,   0x59A23EE4E4F29063ULL, "DefLight_PS"},
+    {ShaderDumpStage::Pixel,   0xF36532A719856B86ULL, "DefLight_PS"},
 }};
 
 inline constexpr const char* shaderDumpStageLabel(ShaderDumpStage stage) noexcept {
@@ -124,7 +128,7 @@ inline std::string toLowerAscii(std::string_view s) {
 //   "ps" / "pixel"                      : dump all Pixel shaders
 //   "cs" / "compute"                    : dump all Compute shaders
 //   "vs" / "vertex"                     : dump all Vertex shaders
-//   "targets" / "known"                 : dump the 4 verified GO optimization targets
+//   "targets" / "known"                 : dump the 8 known optimization targets
 //   <hex hash> (with or without 0x)     : dump specific shader hash(es)
 inline ShaderDumpFilter parseShaderDumpFilter(std::string_view spec) {
     ShaderDumpFilter filter{};

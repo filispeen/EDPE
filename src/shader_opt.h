@@ -17,7 +17,11 @@ enum class ShaderOptSlot : uint8_t {
     VolumetricSpotPs = 1,
     DeinterleavedSsaoCs = 2,
     ClusteredIblCs = 3,
-    Count = 4,
+    RingVolumetricQuarterPs = 4,
+    RingVolumetricFullPs = 5,
+    RingDustSpritePs = 6,
+    CockpitGlassPs = 7,
+    Count = 8,
 };
 
 enum class ShaderOptGroup : uint8_t {
@@ -25,6 +29,9 @@ enum class ShaderOptGroup : uint8_t {
     FastVolumetricSpots = 1,
     FastSsao = 2,
     FastClusteredIbl = 3,
+    FastRingVolumetrics = 4,
+    FastRingSprites = 5,
+    FastCockpitGlass = 6,
 };
 
 struct ShaderOptEntry {
@@ -38,10 +45,14 @@ struct ShaderOptEntry {
 };
 
 inline constexpr std::array<ShaderOptEntry, static_cast<size_t>(ShaderOptSlot::Count)> kShaderOptEntries = {{
-    {ShaderOptSlot::TubeLightPs,         ShaderDumpStage::Pixel,   ShaderOptGroup::DeferredLightCulling, 0x2DB678B6B558B604ULL, "DefLight_TubeLight_HorizonCull", "ps_5_0", "main"},
-    {ShaderOptSlot::VolumetricSpotPs,    ShaderDumpStage::Pixel,   ShaderOptGroup::FastVolumetricSpots,  0xA06033D8A3015744ULL, "DefLight_VolumetricSpot_4Step",  "ps_5_0", "main"},
-    {ShaderOptSlot::DeinterleavedSsaoCs, ShaderDumpStage::Compute, ShaderOptGroup::FastSsao,             0x9347F8FC2DCE0248ULL, "SSAO_Deinterleaved_12Tap",       "cs_5_0", "main"},
-    {ShaderOptSlot::ClusteredIblCs,      ShaderDumpStage::Compute, ShaderOptGroup::FastClusteredIbl,     0x5998146D464F5C0EULL, "DefLight_ClusteredIbl_TetraSH",  "cs_5_0", "main"},
+    {ShaderOptSlot::TubeLightPs,             ShaderDumpStage::Pixel,   ShaderOptGroup::DeferredLightCulling, 0x2DB678B6B558B604ULL, "DefLight_TubeLight_HorizonCull",       "ps_5_0", "main"},
+    {ShaderOptSlot::VolumetricSpotPs,        ShaderDumpStage::Pixel,   ShaderOptGroup::FastVolumetricSpots,  0xA06033D8A3015744ULL, "DefLight_VolumetricSpot_4Step",        "ps_5_0", "main"},
+    {ShaderOptSlot::DeinterleavedSsaoCs,     ShaderDumpStage::Compute, ShaderOptGroup::FastSsao,             0x9347F8FC2DCE0248ULL, "SSAO_Deinterleaved_12Tap",             "cs_5_0", "main"},
+    {ShaderOptSlot::ClusteredIblCs,          ShaderDumpStage::Compute, ShaderOptGroup::FastClusteredIbl,     0x5998146D464F5C0EULL, "DefLight_ClusteredIbl_TetraSH",        "cs_5_0", "main"},
+    {ShaderOptSlot::RingVolumetricQuarterPs, ShaderDumpStage::Pixel,   ShaderOptGroup::FastRingVolumetrics,  0x17ED468598A11890ULL, "OthRas_RingVolumetric_Quarter",        "ps_5_0", "main"},
+    {ShaderOptSlot::RingVolumetricFullPs,    ShaderDumpStage::Pixel,   ShaderOptGroup::FastRingVolumetrics,  0x447F4426B84FDA59ULL, "DefLight_RingVolumetric_Full",         "ps_5_0", "main"},
+    {ShaderOptSlot::RingDustSpritePs,        ShaderDumpStage::Pixel,   ShaderOptGroup::FastRingSprites,      0x59A23EE4E4F29063ULL, "DefLight_RingDustSprite_EarlyDiscard", "ps_5_0", "main"},
+    {ShaderOptSlot::CockpitGlassPs,          ShaderDumpStage::Pixel,   ShaderOptGroup::FastCockpitGlass,     0xF36532A719856B86ULL, "DefLight_CockpitGlass_BilinearMsm",    "ps_5_0", "main"},
 }};
 
 inline constexpr int findShaderOptIndex(ShaderDumpStage stage, uint64_t hash) noexcept {
@@ -61,7 +72,8 @@ struct ShaderOptStats {
     std::array<uint64_t, static_cast<size_t>(ShaderOptSlot::Count)> swaps{};
 };
 
-void setEnabled(bool deferredLightCulling, bool fastVolumetricSpots, bool fastSsao, bool fastClusteredIbl) noexcept;
+void setEnabled(bool deferredLightCulling, bool fastVolumetricSpots, bool fastSsao, bool fastClusteredIbl,
+    bool fastRingVolumetrics = false, bool fastRingSprites = false, bool fastCockpitGlass = false) noexcept;
 bool isGroupEnabled(ShaderOptGroup group) noexcept;
 bool isAnyPixelOptEnabled() noexcept;
 bool isAnyComputeOptEnabled() noexcept;
