@@ -511,6 +511,12 @@ target_compile_definitions(shadow_atlas_probe_test PRIVATE WIN32_LEAN_AND_MEAN N
 target_include_directories(shadow_atlas_probe_test PRIVATE src)
 add_test(NAME shadow_atlas_probe COMMAND shadow_atlas_probe_test)
 
+add_executable(shadow_cascade_probe_test tests/shadow_cascade_probe_test.cpp)
+target_compile_features(shadow_cascade_probe_test PRIVATE cxx_std_20)
+target_compile_definitions(shadow_cascade_probe_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(shadow_cascade_probe_test PRIVATE src)
+add_test(NAME shadow_cascade_probe COMMAND shadow_cascade_probe_test)
+
 add_executable(shadow_atlas_upgrade_test tests/shadow_atlas_upgrade_test.cpp)
 target_compile_features(shadow_atlas_upgrade_test PRIVATE cxx_std_20)
 target_compile_definitions(shadow_atlas_upgrade_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
