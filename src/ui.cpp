@@ -2743,7 +2743,6 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     cfg.fastSsaoEnabled,
                                     cfg.fastClusteredIblEnabled,
                                     cfg.fastRingVolumetricsEnabled,
-                                    cfg.fastRingSpritesEnabled,
                                     cfg.fastCockpitGlassEnabled);
                                 cfg.save();
                             };
@@ -2787,14 +2786,6 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                             setItemTooltipAllowDisabled(
                                 "Optimizes quarter-res and full-res asteroid ring volumetric dust raymarchers with ray-miss early-out, zero-density shadow skip, 4-gather bilinear MSM, transmittance early termination, and a static Halton5 LUT.");
-
-                            bool fastRingSprites = cfg.fastRingSpritesEnabled;
-                            if (toggleSwitch("Fast Ring Sprites", &fastRingSprites, mStyle.useSwitches, mStyle, uiScale)) {
-                                cfg.fastRingSpritesEnabled = fastRingSprites;
-                                syncShaderOpt();
-                            }
-                            setItemTooltipAllowDisabled(
-                                "Lossless early-discard hoisting for asteroid ring dust sprites, testing the alpha mask before sampling secondary dust and environment textures.");
 
                             bool fastCockpitGlass = cfg.fastCockpitGlassEnabled;
                             if (toggleSwitch("Fast Cockpit Glass", &fastCockpitGlass, mStyle.useSwitches, mStyle, uiScale)) {
@@ -2842,11 +2833,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     static_cast<unsigned long long>(st.swaps[2]),
                                     static_cast<unsigned long long>(st.swaps[3]));
                                 ImGui::TextDisabled(
-                                    "  Phase2 swaps=[ringQ=%llu ringF=%llu sprite=%llu glass=%llu]",
+                                    "  Phase2 swaps=[ringQ=%llu ringF=%llu glass=%llu]",
                                     static_cast<unsigned long long>(st.swaps[4]),
                                     static_cast<unsigned long long>(st.swaps[5]),
-                                    static_cast<unsigned long long>(st.swaps[6]),
-                                    static_cast<unsigned long long>(st.swaps[7]));
+                                    static_cast<unsigned long long>(st.swaps[6]));
                                 const auto& visReg = edpe::vis02::ShadowAtlasUpgradeRegistry::instance();
                                 ImGui::TextDisabled(
                                     "ShadowAtlas: active=%s promoted=%zu companionRS=%zu copyMismatch=%d",

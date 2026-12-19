@@ -28,7 +28,7 @@ int main() {
     using namespace edpe::shader_opt;
 
     // 1. Verify registry matches dump targets and hashes are unique.
-    check(kShaderOptEntries.size() == 8, "expected 8 shader opt entries");
+    check(kShaderOptEntries.size() == 7, "expected 7 shader opt entries");
     for (size_t i = 0; i < kShaderOptEntries.size(); ++i) {
         const auto& e = kShaderOptEntries[i];
         check(findShaderOptIndex(e.stage, e.hash) == static_cast<int>(i), "round-trip lookup");
@@ -50,7 +50,7 @@ int main() {
     check(findShaderOptIndex(ShaderDumpStage::Pixel, 0xDEADBEEF12345678ULL) == -1, "unknown hash must miss");
     check(findShaderOptIndex(ShaderDumpStage::Compute, 0x17ED468598A11890ULL) == -1, "RingVolumetricQuarter PS must not match CS");
     check(findShaderOptIndex(ShaderDumpStage::Compute, 0x447F4426B84FDA59ULL) == -1, "RingVolumetricFull PS must not match CS");
-    check(findShaderOptIndex(ShaderDumpStage::Compute, 0x59A23EE4E4F29063ULL) == -1, "RingDustSprite PS must not match CS");
+    check(findShaderOptIndex(ShaderDumpStage::Pixel, 0x59A23EE4E4F29063ULL) == -1, "RingDustSprite NO-GO must be excluded");
     check(findShaderOptIndex(ShaderDumpStage::Compute, 0xF36532A719856B86ULL) == -1, "CockpitGlass PS must not match CS");
     check(findShaderOptIndex(ShaderDumpStage::Pixel, 0xAB82734FE19EFB9DULL) == -1, "HUD/radar shader must remain excluded");
     check(findShaderOptIndex(ShaderDumpStage::Pixel, 0x8DEF46452FA459F5ULL) == -1, "HUD/radar shader must remain excluded");
@@ -58,23 +58,22 @@ int main() {
     check(findShaderOptIndex(ShaderDumpStage::Pixel, 0xC35DCD932351F64FULL) == -1, "HUD/radar shader must remain excluded");
     check(findShaderOptIndex(ShaderDumpStage::Pixel, 0xCD3259C11620D76EULL) == -1, "internal depth-seed shader must remain excluded");
 
-    // 2. Verify live toggle group state and strict isolation across all 7 groups.
-    setEnabled(false, false, false, false, false, false, false);
+    // 2. Verify live toggle group state and strict isolation across all 6 groups.
+    setEnabled(false, false, false, false, false, false);
     check(!isAnyPixelOptEnabled(), "all pixel opts off");
     check(!isAnyComputeOptEnabled(), "all compute opts off");
 
-    const std::array<ShaderOptGroup, 7> allGroups = {{
+    const std::array<ShaderOptGroup, 6> allGroups = {{
         ShaderOptGroup::DeferredLightCulling,
         ShaderOptGroup::FastVolumetricSpots,
         ShaderOptGroup::FastSsao,
         ShaderOptGroup::FastClusteredIbl,
         ShaderOptGroup::FastRingVolumetrics,
-        ShaderOptGroup::FastRingSprites,
         ShaderOptGroup::FastCockpitGlass,
     }};
-    const std::array<bool, 7> groupIsPixel = {{true, true, false, false, true, true, true}};
+    const std::array<bool, 6> groupIsPixel = {{true, true, false, false, true, true}};
     for (size_t g = 0; g < allGroups.size(); ++g) {
-        setEnabled(g == 0, g == 1, g == 2, g == 3, g == 4, g == 5, g == 6);
+        setEnabled(g == 0, g == 1, g == 2, g == 3, g == 4, g == 5);
         for (size_t j = 0; j < allGroups.size(); ++j) {
             check(isGroupEnabled(allGroups[j]) == (g == j), "group isolation");
         }
@@ -82,7 +81,7 @@ int main() {
         check(isAnyComputeOptEnabled() == !groupIsPixel[g], "isAnyComputeOptEnabled matches group stage");
     }
 
-    setEnabled(false, false, false, false, false, false, false);
+    setEnabled(false, false, false, false, false, false);
     check(!isAnyPixelOptEnabled(), "all pixel opts reset off");
     check(!isAnyComputeOptEnabled(), "all compute opts reset off");
 
@@ -156,27 +155,6 @@ int main() {
               "RingVolumetricFullPs bindings + 4 optimizations");
     }
     {
-        std::string_view sp(getShaderOptHlslSource(ShaderOptSlot::RingDustSpritePs));
-        const size_t posT2 = sp.find("t2.Sample");
-        const size_t posDiscard = sp.find("discard;");
-        const size_t posT1 = sp.find("t1.Sample");
-        const size_t posT0 = sp.find("t0.Sample");
-        const size_t posT3 = sp.find("t3.Sample");
-        check(sp.find("register(b1)") != std::string_view::npos &&
-              sp.find("register(b2)") != std::string_view::npos &&
-              sp.find("TEXCOORD7") != std::string_view::npos &&
-              posT2 != std::string_view::npos &&
-              posDiscard != std::string_view::npos &&
-              posT1 != std::string_view::npos &&
-              posT0 != std::string_view::npos &&
-              posT3 != std::string_view::npos &&
-              posT2 < posDiscard &&
-              posDiscard < posT1 &&
-              posDiscard < posT0 &&
-              posDiscard < posT3,
-              "RingDustSpritePs early discard hoisted before t1/t0/t3");
-    }
-    {
         std::string_view cg(getShaderOptHlslSource(ShaderOptSlot::CockpitGlassPs));
         check(cg.find("ByteAddressBuffer t0 : register(t0)") != std::string_view::npos &&
               cg.find("__USER_KEY_COCKPITGLASSMASKS") != std::string_view::npos &&
@@ -189,7 +167,7 @@ int main() {
     }
 
 #ifdef _WIN32
-    // 4. On Windows, compile all 8 HLSL shaders via D3DCompile (SM 5.0) to guarantee
+    // 4. On Windows, compile all 7 HLSL shaders via D3DCompile (SM 5.0) to guarantee
     // zero FXC syntax/type/binding errors before launching the game.
     for (const auto& e : kShaderOptEntries) {
         const char* src = getShaderOptHlslSource(e.slot);

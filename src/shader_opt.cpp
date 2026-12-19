@@ -22,7 +22,6 @@ std::atomic<bool> s_fast_volumetric_spots{false};
 std::atomic<bool> s_fast_ssao{false};
 std::atomic<bool> s_fast_clustered_ibl{false};
 std::atomic<bool> s_fast_ring_volumetrics{false};
-std::atomic<bool> s_fast_ring_sprites{false};
 std::atomic<bool> s_fast_cockpit_glass{false};
 
 std::atomic<uint32_t> s_compiled_mask{0};
@@ -1561,73 +1560,8 @@ float4 main(PsIn input) : SV_TARGET0 {
 }
 )HLSL";
 
-
 // -----------------------------------------------------------------------------
-// 7. DefLight_PS_59A23EE4E4F29063 — Alpha-Tested Ring Dust / Particle Sprites
-//    Zero-visual-loss optimization: hoists alpha mask lookup (t2.w) and both
-//    discard tests ahead of t1, conditional t0, and t3 texture fetches.
-// -----------------------------------------------------------------------------
-const char kRingDustSpritePsHlsl[] = R"HLSL(
-cbuffer CB1 : register(b1) {
-    float4 cb1[332];
-};
-
-cbuffer CB2 : register(b2) {
-    float4 cb2[5];
-};
-
-SamplerState s0 : register(s0);
-SamplerState s1 : register(s1);
-
-Texture2D<float4> t0 : register(t0);
-Texture2D<float4> t1 : register(t1);
-Texture2D<float4> t2 : register(t2);
-Texture2D<float4> t3 : register(t3);
-
-struct PsIn {
-    float4 tc0 : TEXCOORD0;
-    float2 tc7 : TEXCOORD7;
-    float4 pos : SV_POSITION;
-};
-
-float4 main(PsIn input) : SV_TARGET0 {
-    float maskA = t2.Sample(s0, input.tc7).w;
-    float alphaBase = maskA - cb2[0].w;
-    if (alphaBase < 0.0f) {
-        discard;
-    }
-    alphaBase = saturate(alphaBase);
-
-    float outAlpha = saturate((alphaBase * cb2[3].w) * cb2[1].x);
-    if (outAlpha - 0.000010f < 0.0f) {
-        discard;
-    }
-
-    float s1Val = t1.Sample(s0, input.tc0.xy).y;
-    float3 envColor = float3(0.0f, 0.0f, 0.0f);
-    if (asuint(cb1[49].x) != 0u) {
-        float2 screenUv = input.pos.xy * cb1[331].zw;
-        envColor = t0.Sample(s1, screenUv).xyz * cb1[90].z;
-    }
-    float s3Val = t3.Sample(s0, input.tc0.zw).w;
-
-    float3 cEnv = envColor * cb2[4].xyz;
-    float3 cSprite = (s3Val * cb2[4].xyz) * cb2[4].w;
-    float mod1 = s1Val * cb2[1].z + 1.0f;
-    float3 col = mod1 * cSprite;
-    col = cEnv * cb2[1].y + col;
-    col = col * alphaBase;
-    col = col * cb2[1].x;
-    col = col * cb1[61].y;
-    col = col * cb1[84].w;
-
-    float3 finalRgb = col.x * cb1[85].xyz + col.y * cb1[86].xyz + col.z * cb1[87].xyz;
-    return float4(finalRgb * cb1[90].y, outAlpha);
-}
-)HLSL";
-
-// -----------------------------------------------------------------------------
-// 8. DefLight_PS_F36532A719856B86 — Cockpit Canopy Glass (GGX + 2-Cascade MSM)
+// 7. DefLight_PS_F36532A719856B86 — Cockpit Canopy Glass (GGX + 2-Cascade MSM)
 //    Optimization: replaces duplicated 16x Gather* 4x4 bicubic B-spline MSM
 //    blocks (up to 32 Gather* across 2 cascades) with a shared 4x Gather*
 //    bilinear MSM helper on the original shadow sampler (t1, s1), preserving
@@ -1907,20 +1841,18 @@ const char* getShaderOptHlslSource(ShaderOptSlot slot) noexcept {
         case ShaderOptSlot::ClusteredIblCs:          return kClusteredIblCsHlsl;
         case ShaderOptSlot::RingVolumetricQuarterPs: return kRingVolumetricQuarterPsHlsl;
         case ShaderOptSlot::RingVolumetricFullPs:    return kRingVolumetricFullPsHlsl;
-        case ShaderOptSlot::RingDustSpritePs:        return kRingDustSpritePsHlsl;
         case ShaderOptSlot::CockpitGlassPs:          return kCockpitGlassPsHlsl;
         default:                                     return nullptr;
     }
 }
 
 void setEnabled(bool deferredLightCulling, bool fastVolumetricSpots, bool fastSsao, bool fastClusteredIbl,
-    bool fastRingVolumetrics, bool fastRingSprites, bool fastCockpitGlass) noexcept {
+    bool fastRingVolumetrics, bool fastCockpitGlass) noexcept {
     s_deferred_light_culling.store(deferredLightCulling, std::memory_order_relaxed);
     s_fast_volumetric_spots.store(fastVolumetricSpots, std::memory_order_relaxed);
     s_fast_ssao.store(fastSsao, std::memory_order_relaxed);
     s_fast_clustered_ibl.store(fastClusteredIbl, std::memory_order_relaxed);
     s_fast_ring_volumetrics.store(fastRingVolumetrics, std::memory_order_relaxed);
-    s_fast_ring_sprites.store(fastRingSprites, std::memory_order_relaxed);
     s_fast_cockpit_glass.store(fastCockpitGlass, std::memory_order_relaxed);
 }
 
@@ -1936,8 +1868,6 @@ bool isGroupEnabled(ShaderOptGroup group) noexcept {
             return s_fast_clustered_ibl.load(std::memory_order_relaxed);
         case ShaderOptGroup::FastRingVolumetrics:
             return s_fast_ring_volumetrics.load(std::memory_order_relaxed);
-        case ShaderOptGroup::FastRingSprites:
-            return s_fast_ring_sprites.load(std::memory_order_relaxed);
         case ShaderOptGroup::FastCockpitGlass:
             return s_fast_cockpit_glass.load(std::memory_order_relaxed);
     }
@@ -1948,7 +1878,6 @@ bool isAnyPixelOptEnabled() noexcept {
     return s_deferred_light_culling.load(std::memory_order_relaxed) ||
            s_fast_volumetric_spots.load(std::memory_order_relaxed) ||
            s_fast_ring_volumetrics.load(std::memory_order_relaxed) ||
-           s_fast_ring_sprites.load(std::memory_order_relaxed) ||
            s_fast_cockpit_glass.load(std::memory_order_relaxed);
 }
 

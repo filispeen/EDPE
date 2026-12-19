@@ -24,14 +24,13 @@ struct ShaderDumpTarget {
 
 // Optimization target shaders (Tier-1 verified GO + GPU-06 Phase 2 asteroid ring & cockpit glass).
 // Used to give descriptive filename prefixes when dumping shaders in DEV mode.
-inline constexpr std::array<ShaderDumpTarget, 8> kDevShaderDumpTargets = {{
+inline constexpr std::array<ShaderDumpTarget, 7> kDevShaderDumpTargets = {{
     {ShaderDumpStage::Compute, 0x5998146D464F5C0EULL, "DefLight_CS"},
     {ShaderDumpStage::Pixel,   0x2DB678B6B558B604ULL, "DefLight_PS"},
     {ShaderDumpStage::Pixel,   0xA06033D8A3015744ULL, "DefLight_PS"},
     {ShaderDumpStage::Compute, 0x9347F8FC2DCE0248ULL, "SSAO_CS"},
     {ShaderDumpStage::Pixel,   0x17ED468598A11890ULL, "OthRas_PS"},
     {ShaderDumpStage::Pixel,   0x447F4426B84FDA59ULL, "DefLight_PS"},
-    {ShaderDumpStage::Pixel,   0x59A23EE4E4F29063ULL, "DefLight_PS"},
     {ShaderDumpStage::Pixel,   0xF36532A719856B86ULL, "DefLight_PS"},
 }};
 

@@ -19,9 +19,8 @@ enum class ShaderOptSlot : uint8_t {
     ClusteredIblCs = 3,
     RingVolumetricQuarterPs = 4,
     RingVolumetricFullPs = 5,
-    RingDustSpritePs = 6,
-    CockpitGlassPs = 7,
-    Count = 8,
+    CockpitGlassPs = 6,
+    Count = 7,
 };
 
 enum class ShaderOptGroup : uint8_t {
@@ -30,8 +29,7 @@ enum class ShaderOptGroup : uint8_t {
     FastSsao = 2,
     FastClusteredIbl = 3,
     FastRingVolumetrics = 4,
-    FastRingSprites = 5,
-    FastCockpitGlass = 6,
+    FastCockpitGlass = 5,
 };
 
 struct ShaderOptEntry {
@@ -51,7 +49,6 @@ inline constexpr std::array<ShaderOptEntry, static_cast<size_t>(ShaderOptSlot::C
     {ShaderOptSlot::ClusteredIblCs,          ShaderDumpStage::Compute, ShaderOptGroup::FastClusteredIbl,     0x5998146D464F5C0EULL, "DefLight_ClusteredIbl_TetraSH",        "cs_5_0", "main"},
     {ShaderOptSlot::RingVolumetricQuarterPs, ShaderDumpStage::Pixel,   ShaderOptGroup::FastRingVolumetrics,  0x17ED468598A11890ULL, "OthRas_RingVolumetric_Quarter",        "ps_5_0", "main"},
     {ShaderOptSlot::RingVolumetricFullPs,    ShaderDumpStage::Pixel,   ShaderOptGroup::FastRingVolumetrics,  0x447F4426B84FDA59ULL, "DefLight_RingVolumetric_Full",         "ps_5_0", "main"},
-    {ShaderOptSlot::RingDustSpritePs,        ShaderDumpStage::Pixel,   ShaderOptGroup::FastRingSprites,      0x59A23EE4E4F29063ULL, "DefLight_RingDustSprite_EarlyDiscard", "ps_5_0", "main"},
     {ShaderOptSlot::CockpitGlassPs,          ShaderDumpStage::Pixel,   ShaderOptGroup::FastCockpitGlass,     0xF36532A719856B86ULL, "DefLight_CockpitGlass_BilinearMsm",    "ps_5_0", "main"},
 }};
 
@@ -73,7 +70,7 @@ struct ShaderOptStats {
 };
 
 void setEnabled(bool deferredLightCulling, bool fastVolumetricSpots, bool fastSsao, bool fastClusteredIbl,
-    bool fastRingVolumetrics, bool fastRingSprites, bool fastCockpitGlass) noexcept;
+    bool fastRingVolumetrics, bool fastCockpitGlass) noexcept;
 bool isGroupEnabled(ShaderOptGroup group) noexcept;
 bool isAnyPixelOptEnabled() noexcept;
 bool isAnyComputeOptEnabled() noexcept;
