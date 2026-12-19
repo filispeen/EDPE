@@ -505,6 +505,12 @@ target_compile_definitions(shader_dump_targets_test PRIVATE WIN32_LEAN_AND_MEAN 
 target_include_directories(shader_dump_targets_test PRIVATE src)
 add_test(NAME shader_dump_targets COMMAND shader_dump_targets_test)
 
+add_executable(shadow_atlas_probe_test tests/shadow_atlas_probe_test.cpp)
+target_compile_features(shadow_atlas_probe_test PRIVATE cxx_std_20)
+target_compile_definitions(shadow_atlas_probe_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(shadow_atlas_probe_test PRIVATE src)
+add_test(NAME shadow_atlas_probe COMMAND shadow_atlas_probe_test)
+
 add_executable(shader_opt_test tests/shader_opt_test.cpp)
 target_link_libraries(shader_opt_test PRIVATE EDPE_CORE d3dcompiler)
 add_test(NAME shader_opt COMMAND shader_opt_test)

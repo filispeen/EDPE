@@ -10,6 +10,7 @@
 #include "shader_dump_targets.h"
 #include "shader_opt.h"
 #include "shader_probe.h"
+#include "shadow_atlas_probe.h"
 #include "system_dll.h"
 #include "vtable_hook.h"
 
@@ -77,6 +78,38 @@ HRESULT STDMETHODCALLTYPE observedCreateTexture2D(ID3D11Device* device,
     const HRESULT result = forward ? forward(device, desc, initialData, texture) : E_FAIL;
     if (SUCCEEDED(result) && texture && *texture) {
         ContextCensusOnResourceCreated(*texture);
+        if (edpe::Config::instance().devMode && desc) {
+            const edpe::vis02::Texture2DProbeDesc probeDesc{
+                desc->Width,
+                desc->Height,
+                desc->MipLevels,
+                desc->ArraySize,
+                static_cast<uint32_t>(desc->Format),
+                desc->SampleDesc.Count,
+                static_cast<uint32_t>(desc->Usage),
+                desc->BindFlags,
+                desc->MiscFlags,
+            };
+            const auto texPtr = reinterpret_cast<uintptr_t>(*texture);
+            auto& probe = edpe::vis02::ShadowAtlasProbeState::instance();
+            if (edpe::vis02::isProbeD16DepthTexture(probeDesc)) {
+                if (probe.recordCreateTexture2D(texPtr, probeDesc)) {
+                    const unsigned isSunSize = edpe::station_opt::isSunShadowAtlasSize(
+                        desc->Width, desc->Height) ? 1u : 0u;
+                    wchar_t msg[320];
+                    swprintf_s(msg,
+                        L"VIS-02 PROBE CreateTexture2D: ptr=0x%p size=%ux%u mips=%u arr=%u fmt=%u bind=0x%X usage=%u misc=0x%X samples=%u isSunSize=%u",
+                        static_cast<void*>(*texture),
+                        desc->Width, desc->Height, desc->MipLevels, desc->ArraySize,
+                        static_cast<unsigned>(desc->Format), desc->BindFlags,
+                        static_cast<unsigned>(desc->Usage), desc->MiscFlags,
+                        desc->SampleDesc.Count, isSunSize);
+                    EdpeLog(msg);
+                }
+            } else {
+                probe.forgetTexture(texPtr);
+            }
+        }
     }
     return result;
 }
@@ -457,6 +490,7 @@ void SetPrimaryD3D11Device(ID3D11Device* device, ID3D11DeviceContext* context) {
 }
 
 void ResetPrimaryD3D11Device() {
+    edpe::vis02::ShadowAtlasProbeState::instance().reset();
     std::lock_guard lock(s_device_track_mutex);
     s_primary_device.store(nullptr, std::memory_order_release);
     s_primary_context.store(nullptr, std::memory_order_release);

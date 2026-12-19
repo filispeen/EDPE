@@ -20,6 +20,7 @@
 #include "station_opt.h"
 #include "station_opt_draw_mask.h"
 #include "shader_probe.h"
+#include "shadow_atlas_probe.h"
 #include "temporal_math.h"
 #include "upscaler_backend.h"
 #include "fg_integration.h"
@@ -84,6 +85,8 @@ constexpr size_t kOMSetDepthStencilState = 36;
 constexpr size_t kDispatch = 41;
 constexpr size_t kDispatchIndirect = 42;
 constexpr size_t kRSSetState = 43;
+constexpr size_t kCopySubresourceRegion = 46;
+constexpr size_t kCopyResource = 47;
 constexpr size_t kUpdateSubresource = 48;
 constexpr size_t kClearDepthStencilView = 53;
 constexpr size_t kExecuteCommandList = 58;
@@ -116,6 +119,10 @@ using OMSetDepthStencilStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,
     ID3D11DepthStencilState*, UINT);
 using RSSetStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,
     ID3D11RasterizerState*);
+using CopySubresourceRegionFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,
+    ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*, UINT, const D3D11_BOX*);
+using CopyResourceFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,
+    ID3D11Resource*, ID3D11Resource*);
 using DispatchFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT);
 using DispatchIndirectFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
 using ClearDepthStencilViewFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,
@@ -153,6 +160,12 @@ void STDMETHODCALLTYPE observedOMSetBlendState(
     const FLOAT BlendFactor[4], UINT SampleMask);
 void STDMETHODCALLTYPE observedRSSetState(
     ID3D11DeviceContext* context, ID3D11RasterizerState* pRasterizerState);
+void STDMETHODCALLTYPE observedCopySubresourceRegion(
+    ID3D11DeviceContext* context, ID3D11Resource* pDstResource, UINT DstSubresource,
+    UINT DstX, UINT DstY, UINT DstZ, ID3D11Resource* pSrcResource, UINT SrcSubresource,
+    const D3D11_BOX* pSrcBox);
+void STDMETHODCALLTYPE observedCopyResource(
+    ID3D11DeviceContext* context, ID3D11Resource* pDstResource, ID3D11Resource* pSrcResource);
 void STDMETHODCALLTYPE observedDispatch(
     ID3D11DeviceContext* context, UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ);
 void STDMETHODCALLTYPE observedDispatchIndirect(
@@ -193,6 +206,10 @@ std::atomic<OMSetBlendStateFn> original_om_set_blend{nullptr};
 std::atomic<OMSetBlendStateFn> s_primary_orig_om_blend{nullptr};
 std::atomic<RSSetStateFn> original_rs_set_state{nullptr};
 std::atomic<RSSetStateFn> s_primary_orig_rs_state{nullptr};
+std::atomic<CopySubresourceRegionFn> original_copy_subresource_region{nullptr};
+std::atomic<CopySubresourceRegionFn> s_primary_orig_copy_subresource_region{nullptr};
+std::atomic<CopyResourceFn> original_copy_resource{nullptr};
+std::atomic<CopyResourceFn> s_primary_orig_copy_resource{nullptr};
 std::atomic<DispatchFn> original_dispatch{nullptr};
 std::atomic<DispatchFn> s_primary_orig_dispatch{nullptr};
 std::atomic<DispatchIndirectFn> original_dispatch_indirect{nullptr};
@@ -277,6 +294,8 @@ struct HookedTableEntry {
     OMSetBlendStateFn orig_om_set_blend = nullptr;
     OMSetDepthStencilStateFn orig_om_set_ds = nullptr;
     RSSetStateFn orig_rs_set_state = nullptr;
+    CopySubresourceRegionFn orig_copy_subresource_region = nullptr;
+    CopyResourceFn orig_copy_resource = nullptr;
     DispatchFn orig_dispatch = nullptr;
     DispatchIndirectFn orig_dispatch_indirect = nullptr;
     ClearDepthStencilViewFn orig_clear_dsv = nullptr;
@@ -9165,6 +9184,14 @@ static inline bool areDrawAndOmHooksIntact(void** tbl, bool checkVsCb) {
         tbl[kRSSetState] != reinterpret_cast<void*>(&observedRSSetState)) {
         return false;
     }
+    if (s_primary_orig_copy_subresource_region.load(std::memory_order_relaxed) &&
+        tbl[kCopySubresourceRegion] != reinterpret_cast<void*>(&observedCopySubresourceRegion)) {
+        return false;
+    }
+    if (s_primary_orig_copy_resource.load(std::memory_order_relaxed) &&
+        tbl[kCopyResource] != reinterpret_cast<void*>(&observedCopyResource)) {
+        return false;
+    }
     if (s_primary_orig_dispatch.load(std::memory_order_relaxed) &&
         tbl[kDispatch] != reinterpret_cast<void*>(&observedDispatch)) {
         return false;
@@ -9303,6 +9330,14 @@ void rearmHudDrawProbe(ID3D11DeviceContext* activeCtx) {
         if (s_hooked_tables[i].orig_rs_set_state) {
             checkShadowRepatch(kRSSetState, reinterpret_cast<void*>(&observedRSSetState));
             rearmSlotOnEntry(i, kRSSetState, reinterpret_cast<void*>(&observedRSSetState), 0);
+        }
+        if (s_hooked_tables[i].orig_copy_subresource_region) {
+            rearmSlotOnEntry(i, kCopySubresourceRegion,
+                reinterpret_cast<void*>(&observedCopySubresourceRegion), 0);
+        }
+        if (s_hooked_tables[i].orig_copy_resource) {
+            rearmSlotOnEntry(i, kCopyResource,
+                reinterpret_cast<void*>(&observedCopyResource), 0);
         }
         if (s_hooked_tables[i].orig_dispatch) {
             rearmSlotOnEntry(i, kDispatch, reinterpret_cast<void*>(&observedDispatch), 0);
@@ -16944,6 +16979,117 @@ OMSetRenderTargetsAndUnorderedAccessViewsFn resolveOriginalOMUav(ID3D11DeviceCon
 
 
 
+static void probeVis02SunShadowRs(ID3D11RasterizerState* rs) {
+    auto& probe = edpe::vis02::ShadowAtlasProbeState::instance();
+    const auto rsPtr = reinterpret_cast<uintptr_t>(rs);
+    if (!probe.recordSunShadowRs(rsPtr)) {
+        return;
+    }
+    if (!rs) {
+        EdpeLog(L"VIS-02 PROBE SunShadowRS: rs=0x0 depthBias=0 slopeBias=0.0000 clamp=0.0000 cull=3 fill=3 depthClip=1 scissor=0");
+        return;
+    }
+    D3D11_RASTERIZER_DESC rsDesc{};
+    rs->GetDesc(&rsDesc);
+    wchar_t msg[256];
+    swprintf_s(msg,
+        L"VIS-02 PROBE SunShadowRS: rs=0x%p depthBias=%d slopeBias=%.4f clamp=%.4f cull=%u fill=%u depthClip=%d scissor=%d",
+        static_cast<void*>(rs),
+        rsDesc.DepthBias,
+        static_cast<double>(rsDesc.SlopeScaledDepthBias),
+        static_cast<double>(rsDesc.DepthBiasClamp),
+        static_cast<unsigned>(rsDesc.CullMode),
+        static_cast<unsigned>(rsDesc.FillMode),
+        rsDesc.DepthClipEnable ? 1 : 0,
+        rsDesc.ScissorEnable ? 1 : 0);
+    EdpeLog(msg);
+}
+
+static void probeVis02SunShadowBind(ID3D11DeviceContext* context, ID3D11DepthStencilView* dsv) {
+    if (!context || !dsv) return;
+    if (s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() !=
+        static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow)) {
+        return;
+    }
+    auto& probe = edpe::vis02::ShadowAtlasProbeState::instance();
+    Microsoft::WRL::ComPtr<ID3D11Resource> res;
+    dsv->GetResource(res.GetAddressOf());
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+    if (res) {
+        (void)res.As(&tex);
+    }
+    bool seenInCreateTex2D = false;
+    if (probe.recordSunShadowDsv(
+            reinterpret_cast<uintptr_t>(dsv),
+            reinterpret_cast<uintptr_t>(tex.Get()),
+            seenInCreateTex2D)) {
+        D3D11_TEXTURE2D_DESC texDesc{};
+        if (tex) {
+            tex->GetDesc(&texDesc);
+        }
+        D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+        dsv->GetDesc(&dsvDesc);
+        wchar_t msg[320];
+        swprintf_s(msg,
+            L"VIS-02 PROBE SunShadowDSV: dsv=0x%p tex=0x%p seenInCreateTex2D=%u size=%ux%u fmt=%u dsvFmt=%u bind=0x%X mips=%u arr=%u samples=%u",
+            static_cast<void*>(dsv),
+            static_cast<void*>(tex.Get()),
+            seenInCreateTex2D ? 1u : 0u,
+            texDesc.Width, texDesc.Height,
+            static_cast<unsigned>(texDesc.Format),
+            static_cast<unsigned>(dsvDesc.Format),
+            texDesc.BindFlags,
+            texDesc.MipLevels,
+            texDesc.ArraySize,
+            texDesc.SampleDesc.Count);
+        EdpeLog(msg);
+    }
+    if (probe.canLogMoreRs()) {
+        Microsoft::WRL::ComPtr<ID3D11RasterizerState> curRs;
+        context->RSGetState(curRs.GetAddressOf());
+        probeVis02SunShadowRs(curRs.Get());
+    }
+}
+
+static void probeVis02SunShadowCopy(
+    const wchar_t* opName,
+    ID3D11Resource* dst,
+    ID3D11Resource* src,
+    bool isSubresourceRegion) {
+    auto& probe = edpe::vis02::ShadowAtlasProbeState::instance();
+    if (!probe.recordSunShadowCopyIfRelevant(
+            reinterpret_cast<uintptr_t>(dst),
+            reinterpret_cast<uintptr_t>(src),
+            isSubresourceRegion)) {
+        return;
+    }
+    D3D11_TEXTURE2D_DESC dstDesc{};
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    if (dst) {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> dstTex;
+        if (SUCCEEDED(dst->QueryInterface(__uuidof(ID3D11Texture2D),
+                reinterpret_cast<void**>(dstTex.GetAddressOf()))) && dstTex) {
+            dstTex->GetDesc(&dstDesc);
+        }
+    }
+    if (src) {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> srcTex;
+        if (SUCCEEDED(src->QueryInterface(__uuidof(ID3D11Texture2D),
+                reinterpret_cast<void**>(srcTex.GetAddressOf()))) && srcTex) {
+            srcTex->GetDesc(&srcDesc);
+        }
+    }
+    wchar_t msg[320];
+    swprintf_s(msg,
+        L"VIS-02 PROBE SunShadowCopy: op=%ls dst=0x%p src=0x%p dstSize=%ux%u dstFmt=%u srcSize=%ux%u srcFmt=%u",
+        opName,
+        static_cast<void*>(dst),
+        static_cast<void*>(src),
+        dstDesc.Width, dstDesc.Height, static_cast<unsigned>(dstDesc.Format),
+        srcDesc.Width, srcDesc.Height, static_cast<unsigned>(srcDesc.Format));
+    EdpeLog(msg);
+}
+
 void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, UINT count,
     ID3D11RenderTargetView* const* targets, ID3D11DepthStencilView* dsv) {
     OMSetRenderTargetsFn forward = resolveOriginalOM(context);
@@ -16993,8 +17139,12 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
     }
     if (forward) forward(context, count, targets, dsv);
 
-    if (immediate && edpe::station_opt::isConcourseDiagActive()) {
+    const bool vis02DevMode = edpe::Config::instance().devMode;
+    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode)) {
         s_station_opt_shadow_tracker.onOMSetRenderTargets(count, targets, dsv);
+        if (vis02DevMode) {
+            probeVis02SunShadowBind(context, dsv);
+        }
     }
     if (immediate && s_gpu01_timer_active.load(std::memory_order_relaxed)) {
         s_gpu01_pass_timer.onRasterBind(context, count, targets, dsv,
@@ -17067,6 +17217,13 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
             rearmHudDrawProbeFast(context);
         }
         return;
+    }
+    const bool vis02DevMode = edpe::Config::instance().devMode;
+    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode)) {
+        s_station_opt_shadow_tracker.onOMSetRenderTargets(numRTVs, targets, dsv);
+        if (vis02DevMode) {
+            probeVis02SunShadowBind(context, dsv);
+        }
     }
     if (immediate && s_gpu01_timer_active.load(std::memory_order_relaxed)) {
         s_gpu01_pass_timer.onRasterBind(context, numRTVs, targets, dsv,
@@ -17188,6 +17345,28 @@ static RSSetStateFn resolveOriginalRSSetState(ID3D11DeviceContext* context) {
     }
     return resolveContextOriginalSlot(context, kRSSetState,
         reinterpret_cast<void*>(&observedRSSetState), original_rs_set_state);
+}
+
+static CopySubresourceRegionFn resolveOriginalCopySubresourceRegion(ID3D11DeviceContext* context) {
+    if (!context) return original_copy_subresource_region.load(std::memory_order_acquire);
+    if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        if (const auto fast = s_primary_orig_copy_subresource_region.load(std::memory_order_acquire)) {
+            return fast;
+        }
+    }
+    return resolveContextOriginalSlot(context, kCopySubresourceRegion,
+        reinterpret_cast<void*>(&observedCopySubresourceRegion), original_copy_subresource_region);
+}
+
+static CopyResourceFn resolveOriginalCopyResource(ID3D11DeviceContext* context) {
+    if (!context) return original_copy_resource.load(std::memory_order_acquire);
+    if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        if (const auto fast = s_primary_orig_copy_resource.load(std::memory_order_acquire)) {
+            return fast;
+        }
+    }
+    return resolveContextOriginalSlot(context, kCopyResource,
+        reinterpret_cast<void*>(&observedCopyResource), original_copy_resource);
 }
 
 static DispatchFn resolveOriginalDispatch(ID3D11DeviceContext* context) {
@@ -17376,15 +17555,69 @@ void STDMETHODCALLTYPE observedRSSetState(
     if (forward) {
         forward(context, pRasterizerState);
     }
-    if (!s_state_bind_stats_active.load(std::memory_order_relaxed)) return;
+    const bool devMode = edpe::Config::instance().devMode;
+    const bool statsActive = s_state_bind_stats_active.load(std::memory_order_relaxed);
+    if (!statsActive && !devMode) return;
     if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
-        syncPrimaryShadowEpoch();
-        if (g_is_evaluating_upscaler.load(std::memory_order_relaxed)) {
-            s_primary_shadow_state.invalidate();
-        } else {
-            s_primary_shadow_state.onRSSetState(pRasterizerState);
+        if (statsActive) {
+            syncPrimaryShadowEpoch();
+            if (g_is_evaluating_upscaler.load(std::memory_order_relaxed)) {
+                s_primary_shadow_state.invalidate();
+            } else {
+                s_primary_shadow_state.onRSSetState(pRasterizerState);
+            }
+        }
+        if (devMode &&
+            !s_in_edpe_present.load(std::memory_order_acquire) &&
+            !g_is_evaluating_upscaler.load(std::memory_order_acquire) &&
+            s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
+                static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow)) {
+            probeVis02SunShadowRs(pRasterizerState);
         }
     }
+}
+
+void STDMETHODCALLTYPE observedCopySubresourceRegion(
+    ID3D11DeviceContext* context,
+    ID3D11Resource* pDstResource,
+    UINT DstSubresource,
+    UINT DstX,
+    UINT DstY,
+    UINT DstZ,
+    ID3D11Resource* pSrcResource,
+    UINT SrcSubresource,
+    const D3D11_BOX* pSrcBox) {
+    const CopySubresourceRegionFn forward = resolveOriginalCopySubresourceRegion(context);
+    if (forward) {
+        forward(context, pDstResource, DstSubresource, DstX, DstY, DstZ,
+            pSrcResource, SrcSubresource, pSrcBox);
+    }
+    if (!edpe::Config::instance().devMode) return;
+    if (!context || context != s_primary_hook_ctx.load(std::memory_order_acquire)) return;
+    if (s_in_edpe_present.load(std::memory_order_acquire) ||
+        g_is_evaluating_upscaler.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!edpe::vis02::ShadowAtlasProbeState::instance().hasKnownSunShadowTextures()) return;
+    probeVis02SunShadowCopy(L"CopySubresourceRegion", pDstResource, pSrcResource, true);
+}
+
+void STDMETHODCALLTYPE observedCopyResource(
+    ID3D11DeviceContext* context,
+    ID3D11Resource* pDstResource,
+    ID3D11Resource* pSrcResource) {
+    const CopyResourceFn forward = resolveOriginalCopyResource(context);
+    if (forward) {
+        forward(context, pDstResource, pSrcResource);
+    }
+    if (!edpe::Config::instance().devMode) return;
+    if (!context || context != s_primary_hook_ctx.load(std::memory_order_acquire)) return;
+    if (s_in_edpe_present.load(std::memory_order_acquire) ||
+        g_is_evaluating_upscaler.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!edpe::vis02::ShadowAtlasProbeState::instance().hasKnownSunShadowTextures()) return;
+    probeVis02SunShadowCopy(L"CopyResource", pDstResource, pSrcResource, false);
 }
 
 void STDMETHODCALLTYPE observedVSSetShader(
@@ -17457,6 +17690,10 @@ void STDMETHODCALLTYPE observedClearState(ID3D11DeviceContext* context) {
     const ClearStateFn forward = resolveOriginalClearState(context);
     if (forward) {
         forward(context);
+    }
+    if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire) &&
+        edpe::Config::instance().devMode) {
+        s_station_opt_shadow_tracker.onOMSetRenderTargets(0u, nullptr, nullptr);
     }
     invalidatePrimaryShadowIfCtx(context);
 }
@@ -17701,6 +17938,16 @@ void rearmContextHooks() {
             patchSlot(entry.table, kRSSetState, entry.table[kRSSetState],
                 reinterpret_cast<void*>(&observedRSSetState));
             shadowRepatched = true;
+        }
+        if (entry.orig_copy_subresource_region &&
+            entry.table[kCopySubresourceRegion] != reinterpret_cast<void*>(&observedCopySubresourceRegion)) {
+            patchSlot(entry.table, kCopySubresourceRegion, entry.table[kCopySubresourceRegion],
+                reinterpret_cast<void*>(&observedCopySubresourceRegion));
+        }
+        if (entry.orig_copy_resource &&
+            entry.table[kCopyResource] != reinterpret_cast<void*>(&observedCopyResource)) {
+            patchSlot(entry.table, kCopyResource, entry.table[kCopyResource],
+                reinterpret_cast<void*>(&observedCopyResource));
         }
         if (entry.orig_dispatch &&
             entry.table[kDispatch] != reinterpret_cast<void*>(&observedDispatch)) {
@@ -19362,6 +19609,16 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
                     reinterpret_cast<void*>(&observedRSSetState),
                     reinterpret_cast<void*>(entry.orig_rs_set_state));
             }
+            if (entry.orig_copy_subresource_region) {
+                patchSlot(entry.table, kCopySubresourceRegion,
+                    reinterpret_cast<void*>(&observedCopySubresourceRegion),
+                    reinterpret_cast<void*>(entry.orig_copy_subresource_region));
+            }
+            if (entry.orig_copy_resource) {
+                patchSlot(entry.table, kCopyResource,
+                    reinterpret_cast<void*>(&observedCopyResource),
+                    reinterpret_cast<void*>(entry.orig_copy_resource));
+            }
             if (entry.orig_dispatch) {
                 patchSlot(entry.table, kDispatch,
                     reinterpret_cast<void*>(&observedDispatch),
@@ -19448,6 +19705,8 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     s_primary_orig_om_blend.store(nullptr, std::memory_order_release);
     s_primary_orig_om_ds.store(nullptr, std::memory_order_release);
     s_primary_orig_rs_state.store(nullptr, std::memory_order_release);
+    s_primary_orig_copy_subresource_region.store(nullptr, std::memory_order_release);
+    s_primary_orig_copy_resource.store(nullptr, std::memory_order_release);
     s_primary_orig_dispatch.store(nullptr, std::memory_order_release);
     s_primary_orig_dispatch_indirect.store(nullptr, std::memory_order_release);
     s_primary_orig_clear_dsv.store(nullptr, std::memory_order_release);
@@ -19458,6 +19717,8 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     original_om_set_blend.store(nullptr, std::memory_order_release);
     original_om_set_ds.store(nullptr, std::memory_order_release);
     original_rs_set_state.store(nullptr, std::memory_order_release);
+    original_copy_subresource_region.store(nullptr, std::memory_order_release);
+    original_copy_resource.store(nullptr, std::memory_order_release);
     original_dispatch.store(nullptr, std::memory_order_release);
     original_dispatch_indirect.store(nullptr, std::memory_order_release);
     s_gpu01_timer_active.store(false, std::memory_order_release);
@@ -19466,6 +19727,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     original_clear_state.store(nullptr, std::memory_order_release);
     s_station_opt_write_mask.reset();
     s_station_opt_shadow_tracker.reset();
+    edpe::vis02::ShadowAtlasProbeState::instance().reset();
     original_swap_ctx_state.store(nullptr, std::memory_order_release);
     s_primary_shadow_state.invalidate();
     s_state_bind_stats_active.store(false, std::memory_order_release);
@@ -20081,6 +20343,24 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
                 original_rs_set_state.store(entry.orig_rs_set_state, std::memory_order_release);
             }
         }
+        if (edpe::Config::instance().devMode) {
+            void* fwdCopySubres = nullptr;
+            if (vtHook->hook(context, kCopySubresourceRegion,
+                    reinterpret_cast<void*>(&observedCopySubresourceRegion), &fwdCopySubres, mode)) {
+                entry.orig_copy_subresource_region = reinterpret_cast<CopySubresourceRegionFn>(fwdCopySubres);
+                if (!original_copy_subresource_region.load(std::memory_order_relaxed)) {
+                    original_copy_subresource_region.store(entry.orig_copy_subresource_region, std::memory_order_release);
+                }
+            }
+            void* fwdCopyRes = nullptr;
+            if (vtHook->hook(context, kCopyResource,
+                    reinterpret_cast<void*>(&observedCopyResource), &fwdCopyRes, mode)) {
+                entry.orig_copy_resource = reinterpret_cast<CopyResourceFn>(fwdCopyRes);
+                if (!original_copy_resource.load(std::memory_order_relaxed)) {
+                    original_copy_resource.store(entry.orig_copy_resource, std::memory_order_release);
+                }
+            }
+        }
         void* fwdDispatch = nullptr;
         if (vtHook->hook(context, kDispatch,
                 reinterpret_cast<void*>(&observedDispatch), &fwdDispatch, mode)) {
@@ -20223,6 +20503,8 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
         s_primary_orig_om_blend.store(entry.orig_om_set_blend, std::memory_order_release);
         s_primary_orig_om_ds.store(entry.orig_om_set_ds, std::memory_order_release);
         s_primary_orig_rs_state.store(entry.orig_rs_set_state, std::memory_order_release);
+        s_primary_orig_copy_subresource_region.store(entry.orig_copy_subresource_region, std::memory_order_release);
+        s_primary_orig_copy_resource.store(entry.orig_copy_resource, std::memory_order_release);
         s_primary_orig_dispatch.store(entry.orig_dispatch, std::memory_order_release);
         s_primary_orig_dispatch_indirect.store(entry.orig_dispatch_indirect, std::memory_order_release);
         s_primary_orig_clear_dsv.store(entry.orig_clear_dsv, std::memory_order_release);
