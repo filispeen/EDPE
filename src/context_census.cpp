@@ -2864,14 +2864,6 @@ static Gpu05ShadowCascadeAmortizer s_gpu05_amortizer;
 static void gpu05AmortizerOnCameraSample(const edpe::gpu05::CameraMotionSample& sample) {
     s_gpu05_amortizer.onCameraSample(sample);
 }
-
-void ContextCensusSetAmortizeSunShadowC2(bool enabled) {
-    s_gpu05_amortize_enabled.store(enabled, std::memory_order_release);
-}
-
-bool ContextCensusGetAmortizeSunShadowC2() {
-    return s_gpu05_amortize_enabled.load(std::memory_order_acquire);
-}
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_early_color_snapshot;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_depth_snapshot;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_hud_mask_snapshot;
@@ -21138,6 +21130,14 @@ float ContextCensusGetHudMaskCoverage() {
 unsigned ContextCensusGetHudDrawsReplayed() {
     const unsigned subs = s_clean_camera_substitutions.load(std::memory_order_relaxed);
     return subs > 0 ? subs : s_hud_mask_latest_draws.load(std::memory_order_relaxed);
+}
+
+void ContextCensusSetAmortizeSunShadowC2(bool enabled) {
+    s_gpu05_amortize_enabled.store(enabled, std::memory_order_release);
+}
+
+bool ContextCensusGetAmortizeSunShadowC2() {
+    return s_gpu05_amortize_enabled.load(std::memory_order_acquire);
 }
 
 
