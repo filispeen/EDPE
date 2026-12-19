@@ -10,12 +10,15 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 COMMENT_MARKER = "<!-- edpe-log-summary -->"
 MAX_DOWNLOAD_BYTES = 128 * 1024
 MAX_ATTACHMENTS = 6
+CRASH_SCAN_WINDOW = 250
+SESSION_SCAN_WINDOW = 300
+GPU_SCAN_WINDOW = 30
 
 ATTACHMENT_LINK_RE = re.compile(
     r"\[([^\]]+)\]\((https://github\.com/(?:user-attachments/files/[^\s)]+|[^/\s]+/[^/\s]+/files/[^\s)]+))\)",
@@ -26,6 +29,12 @@ BARE_ATTACHMENT_RE = re.compile(
     re.IGNORECASE,
 )
 LOG_EXT_RE = re.compile(r"\.(?:log|txt)$", re.IGNORECASE)
+LINE_NUMBER_PREFIX_RE = re.compile(r"^\s*\d{1,7}\s*:(?!\d)\s?")
+
+INLINE_LOG_FOOTNOTE = (
+    "> ℹ️ *Parsed from an inline log excerpt — if possible, please attach the full "
+    "`edpe.log` (and `edpe.ini`) in a comment via the GitHub web UI.*"
+)
 
 
 @dataclass
@@ -72,6 +81,23 @@ def _clean_value(val: str) -> str:
     return val.strip().replace("\r", "")
 
 
+def _normalize_log_line(raw_line: str) -> str:
+    """Strip optional line-number prefixes (e.g. '   2: ') without corrupting timestamps."""
+    return LINE_NUMBER_PREFIX_RE.sub("", raw_line, count=1).strip()
+
+
+def _pick_field(current: str, candidate: str) -> str:
+    if not candidate:
+        return current
+    if not current or ("Pending" in current and "Pending" not in candidate):
+        return candidate
+    return current
+
+
+def _is_inline_source(source: str) -> bool:
+    return source == "issue description" or source == "inline log" or source.startswith("comment #")
+
+
 def _escape_md_code(val: str) -> str:
     cleaned = " ".join(val.replace("\r", " ").replace("\n", " ").split())
     cleaned = cleaned.replace("|", "\\|").replace("`", "'")
@@ -108,114 +134,145 @@ def extract_log_urls(markdown_text: str) -> list[tuple[str, str]]:
     return found
 
 
+def _parse_crash_window(norm_lines: list[str], start: int, info: ParsedLogInfo) -> None:
+    in_section = ""
+    for offset, line in enumerate(norm_lines[start : start + CRASH_SCAN_WINDOW]):
+        if not line:
+            continue
+        if offset > 0 and (line.startswith("```") or line.strip("= ") == "EDPE CRASH REPORT"):
+            break
+        if line.startswith("---") and line.endswith("---"):
+            in_section = line
+            continue
+
+        if line.startswith("EDPE Version:"):
+            info.edpe_build = _pick_field(info.edpe_build, _clean_value(line.split(":", 1)[1]))
+        elif line.startswith("Process:"):
+            info.process = _pick_field(info.process, _clean_value(line.split(":", 1)[1]))
+        elif line.startswith("OS Version:"):
+            info.os_version = _pick_field(info.os_version, _clean_value(line.split(":", 1)[1]))
+        elif line.startswith("Runtime:"):
+            info.runtime = _pick_field(info.runtime, _clean_value(line.split(":", 1)[1]))
+        elif line.startswith("Proton Env:"):
+            info.proton_env = _pick_field(info.proton_env, _clean_value(line.split(":", 1)[1]))
+        elif line.startswith("CPU:"):
+            info.cpu = _pick_field(info.cpu, _clean_value(line.split(":", 1)[1]))
+        elif line.startswith("RAM:"):
+            info.ram = _pick_field(info.ram, _clean_value(line.split(":", 1)[1]))
+        elif line.startswith("GPU:"):
+            info.gpu = _pick_field(info.gpu, _clean_value(line.split(":", 1)[1]))
+        elif line.startswith("Driver Version:"):
+            info.driver = _pick_field(info.driver, _clean_value(line.split(":", 1)[1]))
+        elif line.startswith("D3D11:"):
+            info.d3d11 = _pick_field(info.d3d11, _clean_value(line.split(":", 1)[1]))
+        elif in_section == "--- Exception Details ---":
+            if line.startswith("Exception Code:"):
+                info.exception_code = _pick_field(info.exception_code, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("Exception Address:"):
+                info.exception_address = _pick_field(info.exception_address, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("Access Violation:"):
+                info.access_violation = _pick_field(info.access_violation, _clean_value(line.split(":", 1)[1]))
+        elif in_section == "--- Graphics State ---":
+            if line.startswith("Last D3D11 HRESULT:"):
+                info.last_hresult = _pick_field(info.last_hresult, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("Upscaler Backend:"):
+                info.upscaler_backend = _pick_field(info.upscaler_backend, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("Upscaler Mode:"):
+                info.upscaler_mode = _pick_field(info.upscaler_mode, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("Resolution:"):
+                info.resolution = _pick_field(info.resolution, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("Frame Number:"):
+                info.frame_number = _pick_field(info.frame_number, _clean_value(line.split(":", 1)[1]))
+
+
+def _parse_session_window(norm_lines: list[str], start: int, info: ParsedLogInfo) -> None:
+    in_session_banner = False
+    in_gpu_block = False
+    for line in norm_lines[start : start + SESSION_SCAN_WINDOW]:
+        if not line:
+            continue
+        if line.startswith("```"):
+            in_session_banner = False
+            in_gpu_block = False
+            continue
+        if line.startswith("EDPE Session Start"):
+            in_session_banner = True
+            in_gpu_block = False
+            continue
+        if in_session_banner and line.startswith("========"):
+            in_session_banner = False
+            continue
+        if line == "--- GPU & Driver ---":
+            in_session_banner = False
+            in_gpu_block = True
+            continue
+        if in_gpu_block and line.startswith("--------"):
+            in_gpu_block = False
+            continue
+
+        if in_session_banner:
+            if line.startswith("Build:"):
+                info.edpe_build = _pick_field(info.edpe_build, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("Process:"):
+                info.process = _pick_field(info.process, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("OS:"):
+                info.os_version = _pick_field(info.os_version, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("Runtime:"):
+                info.runtime = _pick_field(info.runtime, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("Env:"):
+                info.proton_env = _pick_field(info.proton_env, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("CPU:"):
+                info.cpu = _pick_field(info.cpu, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("RAM:"):
+                info.ram = _pick_field(info.ram, _clean_value(line.split(":", 1)[1]))
+        elif in_gpu_block:
+            if line.startswith("GPU:"):
+                info.gpu = _pick_field(info.gpu, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("Driver:"):
+                info.driver = _pick_field(info.driver, _clean_value(line.split(":", 1)[1]))
+            elif line.startswith("D3D11:"):
+                info.d3d11 = _pick_field(info.d3d11, _clean_value(line.split(":", 1)[1]))
+
+
+def _parse_gpu_window(norm_lines: list[str], start: int, info: ParsedLogInfo) -> None:
+    for line in norm_lines[start + 1 : start + GPU_SCAN_WINDOW]:
+        if not line:
+            continue
+        if line.startswith("--------") or line.startswith("```") or line.startswith("EDPE Session Start"):
+            break
+        if line.startswith("GPU:"):
+            info.gpu = _pick_field(info.gpu, _clean_value(line.split(":", 1)[1]))
+        elif line.startswith("Driver:"):
+            info.driver = _pick_field(info.driver, _clean_value(line.split(":", 1)[1]))
+        elif line.startswith("D3D11:"):
+            info.d3d11 = _pick_field(info.d3d11, _clean_value(line.split(":", 1)[1]))
+
+
 def parse_log_text(text: str, source_name: str = "inline log") -> ParsedLogInfo | None:
-    """Parse EDPE session header (edpe.log) and/or crash report (crash_*.log)."""
+    """Parse EDPE session header (edpe.log) and/or crash report (crash_*.log) anywhere in text."""
     if not text:
         return None
 
-    lines = text.splitlines()
-    info = ParsedLogInfo(source_name=source_name)
+    norm_lines = [_normalize_log_line(raw) for raw in text.splitlines()]
 
-    is_crash = any("EDPE CRASH REPORT" in line for line in lines[:25])
-    is_session = any("EDPE Session Start" in line for line in lines[:40]) or any(
-        "--- GPU & Driver ---" in line for line in lines[:120]
-    )
+    crash_starts = [i for i, line in enumerate(norm_lines) if line.strip("= ") == "EDPE CRASH REPORT"]
+    session_starts = [i for i, line in enumerate(norm_lines) if line.startswith("EDPE Session Start")]
+    gpu_starts = [i for i, line in enumerate(norm_lines) if line == "--- GPU & Driver ---"]
 
-    if not is_crash and not is_session:
+    if not crash_starts and not session_starts and not gpu_starts:
         return None
 
-    info.log_kind = "crash" if is_crash else "session"
+    info = ParsedLogInfo(source_name=source_name)
+    info.log_kind = "crash" if crash_starts else "session"
 
-    if is_crash:
-        in_section = ""
-        for raw_line in lines[:250]:
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith("---") and line.endswith("---"):
-                in_section = line
-                continue
+    for start in crash_starts:
+        _parse_crash_window(norm_lines, start, info)
 
-            if line.startswith("EDPE Version:") and not info.edpe_build:
-                info.edpe_build = _clean_value(line.split(":", 1)[1])
-            elif line.startswith("Process:") and not info.process:
-                info.process = _clean_value(line.split(":", 1)[1])
-            elif line.startswith("OS Version:") and not info.os_version:
-                info.os_version = _clean_value(line.split(":", 1)[1])
-            elif line.startswith("Runtime:") and not info.runtime:
-                info.runtime = _clean_value(line.split(":", 1)[1])
-            elif line.startswith("Proton Env:") and not info.proton_env:
-                info.proton_env = _clean_value(line.split(":", 1)[1])
-            elif line.startswith("CPU:") and not info.cpu:
-                info.cpu = _clean_value(line.split(":", 1)[1])
-            elif line.startswith("RAM:") and not info.ram:
-                info.ram = _clean_value(line.split(":", 1)[1])
-            elif line.startswith("GPU:") and not info.gpu:
-                info.gpu = _clean_value(line.split(":", 1)[1])
-            elif line.startswith("Driver Version:") and not info.driver:
-                info.driver = _clean_value(line.split(":", 1)[1])
-            elif line.startswith("D3D11:") and not info.d3d11:
-                info.d3d11 = _clean_value(line.split(":", 1)[1])
-            elif in_section == "--- Exception Details ---":
-                if line.startswith("Exception Code:") and not info.exception_code:
-                    info.exception_code = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("Exception Address:") and not info.exception_address:
-                    info.exception_address = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("Access Violation:") and not info.access_violation:
-                    info.access_violation = _clean_value(line.split(":", 1)[1])
-            elif in_section == "--- Graphics State ---":
-                if line.startswith("Last D3D11 HRESULT:") and not info.last_hresult:
-                    info.last_hresult = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("Upscaler Backend:") and not info.upscaler_backend:
-                    info.upscaler_backend = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("Upscaler Mode:") and not info.upscaler_mode:
-                    info.upscaler_mode = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("Resolution:") and not info.resolution:
-                    info.resolution = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("Frame Number:") and not info.frame_number:
-                    info.frame_number = _clean_value(line.split(":", 1)[1])
-    else:
-        in_session_banner = False
-        in_gpu_block = False
-        for raw_line in lines[:300]:
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith("EDPE Session Start"):
-                in_session_banner = True
-                continue
-            if in_session_banner and line.startswith("========"):
-                in_session_banner = False
-                continue
-            if line == "--- GPU & Driver ---":
-                in_gpu_block = True
-                continue
-            if in_gpu_block and line.startswith("--------"):
-                in_gpu_block = False
-                continue
+    for start in session_starts:
+        _parse_session_window(norm_lines, start, info)
 
-            if in_session_banner:
-                if line.startswith("Build:") and not info.edpe_build:
-                    info.edpe_build = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("Process:") and not info.process:
-                    info.process = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("OS:") and not info.os_version:
-                    info.os_version = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("Runtime:") and not info.runtime:
-                    info.runtime = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("Env:") and not info.proton_env:
-                    info.proton_env = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("CPU:") and not info.cpu:
-                    info.cpu = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("RAM:") and not info.ram:
-                    info.ram = _clean_value(line.split(":", 1)[1])
-            elif in_gpu_block:
-                if line.startswith("GPU:") and not info.gpu:
-                    info.gpu = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("Driver:") and not info.driver:
-                    info.driver = _clean_value(line.split(":", 1)[1])
-                elif line.startswith("D3D11:") and not info.d3d11:
-                    info.d3d11 = _clean_value(line.split(":", 1)[1])
+    for start in gpu_starts:
+        _parse_gpu_window(norm_lines, start, info)
 
     if not info.has_env_data() and not info.has_crash_data():
         return None
@@ -230,41 +287,39 @@ def merge_parsed_logs(logs: list[ParsedLogInfo]) -> tuple[ParsedLogInfo | None, 
     merged = ParsedLogInfo()
     sources: list[str] = []
 
-    def pick(current: str, candidate: str) -> str:
-        if not candidate:
-            return current
-        if not current or ("Pending" in current and "Pending" not in candidate):
-            return candidate
-        return current
-
     for item in logs:
         if item.source_name and item.source_name not in sources:
             sources.append(item.source_name)
-        merged.edpe_build = pick(merged.edpe_build, item.edpe_build)
-        merged.process = pick(merged.process, item.process)
-        merged.os_version = pick(merged.os_version, item.os_version)
-        merged.runtime = pick(merged.runtime, item.runtime)
-        merged.proton_env = pick(merged.proton_env, item.proton_env)
-        merged.cpu = pick(merged.cpu, item.cpu)
-        merged.ram = pick(merged.ram, item.ram)
-        merged.gpu = pick(merged.gpu, item.gpu)
-        merged.driver = pick(merged.driver, item.driver)
-        merged.d3d11 = pick(merged.d3d11, item.d3d11)
-        merged.exception_code = pick(merged.exception_code, item.exception_code)
-        merged.exception_address = pick(merged.exception_address, item.exception_address)
-        merged.access_violation = pick(merged.access_violation, item.access_violation)
-        merged.last_hresult = pick(merged.last_hresult, item.last_hresult)
-        merged.upscaler_backend = pick(merged.upscaler_backend, item.upscaler_backend)
-        merged.upscaler_mode = pick(merged.upscaler_mode, item.upscaler_mode)
-        merged.resolution = pick(merged.resolution, item.resolution)
-        merged.frame_number = pick(merged.frame_number, item.frame_number)
+        merged.edpe_build = _pick_field(merged.edpe_build, item.edpe_build)
+        merged.process = _pick_field(merged.process, item.process)
+        merged.os_version = _pick_field(merged.os_version, item.os_version)
+        merged.runtime = _pick_field(merged.runtime, item.runtime)
+        merged.proton_env = _pick_field(merged.proton_env, item.proton_env)
+        merged.cpu = _pick_field(merged.cpu, item.cpu)
+        merged.ram = _pick_field(merged.ram, item.ram)
+        merged.gpu = _pick_field(merged.gpu, item.gpu)
+        merged.driver = _pick_field(merged.driver, item.driver)
+        merged.d3d11 = _pick_field(merged.d3d11, item.d3d11)
+        merged.exception_code = _pick_field(merged.exception_code, item.exception_code)
+        merged.exception_address = _pick_field(merged.exception_address, item.exception_address)
+        merged.access_violation = _pick_field(merged.access_violation, item.access_violation)
+        merged.last_hresult = _pick_field(merged.last_hresult, item.last_hresult)
+        merged.upscaler_backend = _pick_field(merged.upscaler_backend, item.upscaler_backend)
+        merged.upscaler_mode = _pick_field(merged.upscaler_mode, item.upscaler_mode)
+        merged.resolution = _pick_field(merged.resolution, item.resolution)
+        merged.frame_number = _pick_field(merged.frame_number, item.frame_number)
 
     if not merged.has_env_data() and not merged.has_crash_data():
         return None, []
     return merged, sources
 
 
-def render_summary_comment(info: ParsedLogInfo, sources: list[str]) -> str:
+def render_summary_comment(
+    info: ParsedLogInfo,
+    sources: list[str],
+    *,
+    has_attached_log: bool | None = None,
+) -> str:
     source_label = ", ".join(_escape_md_code(s) for s in sources) if sources else "`attached log`"
     lines = [
         COMMENT_MARKER,
@@ -312,6 +367,14 @@ def render_summary_comment(info: ParsedLogInfo, sources: list[str]) -> str:
         for label, val in crash_rows:
             if val:
                 lines.append(f"| **{label}** | {_escape_md_code(val)} |")
+
+    inline_only = (
+        bool(sources) and all(_is_inline_source(s) for s in sources)
+        if has_attached_log is None
+        else not has_attached_log
+    )
+    if inline_only:
+        lines.extend(["", INLINE_LOG_FOOTNOTE])
 
     return "\n".join(lines) + "\n"
 
@@ -423,7 +486,7 @@ def main() -> int:
         print(f"No EDPE log headers found in issue #{issue_num}.")
         return 0
 
-    rendered = render_summary_comment(merged, sources)
+    rendered = render_summary_comment(merged, sources, has_attached_log=bool(downloaded_urls))
     if existing_comment_id is not None:
         if rendered.strip() == existing_comment_body.strip():
             print(f"Summary comment {existing_comment_id} on issue #{issue_num} is already up to date.")
