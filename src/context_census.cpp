@@ -22,6 +22,7 @@
 #include "shader_probe.h"
 #include "shadow_atlas_probe.h"
 #include "shadow_cascade_probe.h"
+#include "stutter_probe.h"
 #include "shadow_cascade_amortize.h"
 #include "shadow_atlas_upgrade.h"
 #include "temporal_math.h"
@@ -2586,6 +2587,397 @@ struct Gpu05ShadowCascadeProbe {
     }
 };
 static Gpu05ShadowCascadeProbe s_gpu05_probe;
+
+// -----------------------------------------------------------------------------
+// MEM-01 Phase 1: Read-Only DEV=1 stutter telemetry & GPU-04 audit probe
+// -----------------------------------------------------------------------------
+struct Mem01ResourceCacheEntry {
+    ID3D11Resource* ptr = nullptr;
+    bool isBuffer = false;
+    uint32_t dimA = 0u;
+    uint32_t dimB = 0u;
+    uint32_t format = 0u;
+    uint32_t bindFlags = 0u;
+    uint32_t usage = 0xFFFFFFFFu;
+    uint32_t miscFlags = 0u;
+};
+
+static constexpr size_t kMem01ResCacheSize = 2048u;
+static std::atomic<bool> s_mem01_post_swap_chain{false};
+static std::atomic<DWORD> s_mem01_render_thread_id{0u};
+static std::mutex s_mem01_mutex;
+static edpe::mem01::StutterProbeAggregator s_mem01_probe;
+static std::mutex s_mem01_res_cache_mutex;
+static std::array<Mem01ResourceCacheEntry, kMem01ResCacheSize> s_mem01_res_cache{};
+
+inline double mem01ElapsedMs(LARGE_INTEGER t0, LARGE_INTEGER t1) noexcept {
+    static std::atomic<int64_t> s_freq{0};
+    int64_t freq = s_freq.load(std::memory_order_relaxed);
+    if (freq <= 0) {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        freq = (f.QuadPart > 0) ? f.QuadPart : 1;
+        s_freq.store(freq, std::memory_order_relaxed);
+    }
+    const int64_t delta = t1.QuadPart - t0.QuadPart;
+    return (delta > 0) ? (static_cast<double>(delta) * 1000.0 / static_cast<double>(freq)) : 0.0;
+}
+
+inline size_t mem01ResCacheSlot(ID3D11Resource* res) noexcept {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(res);
+    return static_cast<size_t>(((p >> 4) ^ (p >> 15)) & (kMem01ResCacheSize - 1u));
+}
+
+inline bool mem01IsEdpeInternal() noexcept {
+    return s_in_edpe_present.load(std::memory_order_relaxed) ||
+           g_is_evaluating_upscaler.load(std::memory_order_relaxed);
+}
+
+inline bool mem01IsRenderThread() noexcept {
+    const DWORD rtid = s_mem01_render_thread_id.load(std::memory_order_relaxed);
+    return rtid != 0u && GetCurrentThreadId() == rtid;
+}
+
+static void mem01EmitImmediateSpikeLog(const edpe::mem01::SpikeKey& key, double ms) {
+    const unsigned long long frame = last_present_frame.load(std::memory_order_relaxed);
+    wchar_t msg[320];
+    swprintf_s(msg,
+        L"EDPE MEM-01 SPIKE frame=%llu kind=%hs ms=%.2f dim=%ux%u fmt=%u bind=0x%X usage=%u misc=0x%X postSC=%u rThr=%u edpe=%u",
+        frame,
+        edpe::mem01::stutterCallKindName(key.kind),
+        ms,
+        static_cast<unsigned>(key.dimA),
+        static_cast<unsigned>(key.dimB),
+        static_cast<unsigned>(key.format),
+        static_cast<unsigned>(key.bindFlags),
+        static_cast<unsigned>(key.usage),
+        static_cast<unsigned>(key.miscFlags),
+        key.postSwapChain ? 1u : 0u,
+        key.renderThread ? 1u : 0u,
+        key.edpeInternal ? 1u : 0u);
+    EdpeLog(msg);
+}
+
+static bool mem01LookupOrProbeResource(ID3D11Resource* res, Mem01ResourceCacheEntry& out) {
+    if (!res) return false;
+    const size_t slot = mem01ResCacheSlot(res);
+    {
+        std::lock_guard<std::mutex> lock(s_mem01_res_cache_mutex);
+        const Mem01ResourceCacheEntry& e = s_mem01_res_cache[slot];
+        if (e.ptr == res) {
+            out = e;
+            return true;
+        }
+    }
+
+    Mem01ResourceCacheEntry probed{};
+    probed.ptr = res;
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    res->GetType(&dim);
+    if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        ID3D11Buffer* buf = nullptr;
+        if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Buffer), reinterpret_cast<void**>(&buf))) && buf) {
+            D3D11_BUFFER_DESC bd{};
+            buf->GetDesc(&bd);
+            buf->Release();
+            probed.isBuffer = true;
+            probed.dimA = bd.ByteWidth;
+            probed.dimB = 0u;
+            probed.format = 0u;
+            probed.bindFlags = bd.BindFlags;
+            probed.usage = static_cast<uint32_t>(bd.Usage);
+            probed.miscFlags = bd.MiscFlags;
+        }
+    } else if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+        ID3D11Texture2D* tex = nullptr;
+        if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
+            D3D11_TEXTURE2D_DESC td{};
+            tex->GetDesc(&td);
+            tex->Release();
+            probed.isBuffer = false;
+            probed.dimA = td.Width;
+            probed.dimB = td.Height;
+            probed.format = static_cast<uint32_t>(td.Format);
+            probed.bindFlags = td.BindFlags;
+            probed.usage = static_cast<uint32_t>(td.Usage);
+            probed.miscFlags = td.MiscFlags;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(s_mem01_res_cache_mutex);
+        s_mem01_res_cache[slot] = probed;
+    }
+    out = probed;
+    return true;
+}
+
+static void mem01InvalidateResourceCacheEntry(ID3D11Resource* res) {
+    if (!res) return;
+    const size_t slot = mem01ResCacheSlot(res);
+    std::lock_guard<std::mutex> lock(s_mem01_res_cache_mutex);
+    if (s_mem01_res_cache[slot].ptr == res) {
+        s_mem01_res_cache[slot].ptr = nullptr;
+    }
+}
+
+static void mem01ClearAllState() {
+    {
+        std::lock_guard<std::mutex> lock(s_mem01_res_cache_mutex);
+        s_mem01_res_cache.fill(Mem01ResourceCacheEntry{});
+    }
+    {
+        std::lock_guard<std::mutex> lock(s_mem01_mutex);
+        s_mem01_probe.reset();
+    }
+}
+
+static void mem01OnMapRead(
+    ID3D11DeviceContext* context,
+    ID3D11Resource* resource,
+    UINT flags,
+    double ms) {
+    Mem01ResourceCacheEntry entry{};
+    (void)mem01LookupOrProbeResource(resource, entry);
+    const bool doNotWait = (flags & D3D11_MAP_FLAG_DO_NOT_WAIT) != 0u;
+    const bool immediateCtx = (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE);
+    const bool edpeInternal = mem01IsEdpeInternal();
+    const bool postSC = s_mem01_post_swap_chain.load(std::memory_order_acquire);
+    const bool renderThr = mem01IsRenderThread();
+
+    bool emitLog = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mem01_mutex);
+        emitLog = s_mem01_probe.recordMapRead(
+            ms, doNotWait, immediateCtx, edpeInternal,
+            entry.dimA, entry.dimB, entry.format, postSC, renderThr);
+    }
+    if (emitLog) {
+        edpe::mem01::SpikeKey sk{};
+        sk.kind = edpe::mem01::StutterCallKind::MapRead;
+        sk.dimA = entry.dimA;
+        sk.dimB = entry.dimB;
+        sk.format = entry.format;
+        sk.bindFlags = 0u;
+        sk.usage = edpe::mem01::d3d_flags::kUsageStaging;
+        sk.miscFlags = (doNotWait ? 0x1u : 0x0u) | (immediateCtx ? 0x0u : 0x2u);
+        sk.postSwapChain = postSC;
+        sk.renderThread = renderThr;
+        sk.edpeInternal = edpeInternal;
+        mem01EmitImmediateSpikeLog(sk, ms);
+    }
+}
+
+static void mem01OnUpdateSubresource(
+    ID3D11DeviceContext* context,
+    ID3D11Resource* pDstResource,
+    const D3D11_BOX* pDstBox,
+    double ms) {
+    if (!pDstResource) return;
+    Mem01ResourceCacheEntry entry{};
+    if (!mem01LookupOrProbeResource(pDstResource, entry)) return;
+
+    const bool immediateCtx = (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE);
+    const bool edpeInternal = mem01IsEdpeInternal();
+    const bool postSC = s_mem01_post_swap_chain.load(std::memory_order_acquire);
+    const bool renderThr = mem01IsRenderThread();
+
+    if (entry.isBuffer && entry.usage == D3D11_USAGE_DEFAULT) {
+        const edpe::mem01::Gpu04BufferKey bkey{entry.dimA, entry.bindFlags, entry.miscFlags};
+        const bool isFullBox = (pDstBox == nullptr);
+        bool emitLog = false;
+        {
+            std::lock_guard<std::mutex> lock(s_mem01_mutex);
+            emitLog = s_mem01_probe.recordUpdateSubresourceDefaultBuffer(
+                bkey, isFullBox, immediateCtx, ms, edpeInternal, postSC, renderThr);
+        }
+        if (emitLog) {
+            edpe::mem01::SpikeKey sk{};
+            sk.kind = edpe::mem01::StutterCallKind::UpdateSubresource;
+            sk.dimA = bkey.byteWidth;
+            sk.dimB = 0u;
+            sk.format = 0u;
+            sk.bindFlags = bkey.bindFlags;
+            sk.usage = edpe::mem01::d3d_flags::kUsageDefault;
+            sk.miscFlags = bkey.miscFlags;
+            sk.postSwapChain = postSC;
+            sk.renderThread = renderThr;
+            sk.edpeInternal = edpeInternal;
+            mem01EmitImmediateSpikeLog(sk, ms);
+        }
+    } else if (ms >= edpe::mem01::StutterProbeAggregator::kDefaultSpikeThresholdMs) {
+        edpe::mem01::SpikeKey sk{};
+        sk.kind = edpe::mem01::StutterCallKind::UpdateSubresource;
+        sk.dimA = entry.dimA;
+        sk.dimB = entry.dimB;
+        sk.format = entry.format;
+        sk.bindFlags = entry.bindFlags;
+        sk.usage = entry.usage;
+        sk.miscFlags = entry.miscFlags;
+        sk.postSwapChain = postSC;
+        sk.renderThread = renderThr;
+        sk.edpeInternal = edpeInternal;
+        bool emitLog = false;
+        {
+            std::lock_guard<std::mutex> lock(s_mem01_mutex);
+            emitLog = s_mem01_probe.recordCallDuration(sk, ms);
+        }
+        if (emitLog) {
+            mem01EmitImmediateSpikeLog(sk, ms);
+        }
+    }
+}
+
+static void mem01OnCopy(
+    ID3D11DeviceContext* context,
+    ID3D11Resource* pDstResource,
+    ID3D11Resource* pSrcResource,
+    bool isSubRegion,
+    double ms) {
+    Mem01ResourceCacheEntry dstEntry{};
+    Mem01ResourceCacheEntry srcEntry{};
+    const bool hasDst = mem01LookupOrProbeResource(pDstResource, dstEntry);
+    const bool hasSrc = mem01LookupOrProbeResource(pSrcResource, srcEntry);
+
+    const bool immediateCtx = (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE);
+    const bool edpeInternal = mem01IsEdpeInternal();
+    const bool postSC = s_mem01_post_swap_chain.load(std::memory_order_acquire);
+    const bool renderThr = mem01IsRenderThread();
+
+    const bool dstIsDefaultBuf =
+        hasDst && dstEntry.isBuffer && dstEntry.usage == D3D11_USAGE_DEFAULT && !edpeInternal;
+    const bool dstIsStaging = hasDst && dstEntry.usage == D3D11_USAGE_STAGING;
+    const bool srcIsStaging = hasSrc && srcEntry.usage == D3D11_USAGE_STAGING;
+
+    if (!dstIsDefaultBuf && !dstIsStaging && !srcIsStaging) {
+        return;
+    }
+
+    const Mem01ResourceCacheEntry& stgEntry = dstIsStaging ? dstEntry : srcEntry;
+    bool emitLog = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mem01_mutex);
+        if (dstIsDefaultBuf) {
+            s_mem01_probe.recordCopyDstDefaultBuffer(
+                edpe::mem01::Gpu04BufferKey{dstEntry.dimA, dstEntry.bindFlags, dstEntry.miscFlags});
+        }
+        if (dstIsStaging || srcIsStaging) {
+            emitLog = s_mem01_probe.recordCopyStaging(
+                ms, isSubRegion, immediateCtx, edpeInternal,
+                stgEntry.dimA, stgEntry.dimB, stgEntry.format, postSC, renderThr);
+        }
+    }
+    if (emitLog) {
+        edpe::mem01::SpikeKey sk{};
+        sk.kind = edpe::mem01::StutterCallKind::CopyStaging;
+        sk.dimA = stgEntry.dimA;
+        sk.dimB = stgEntry.dimB;
+        sk.format = stgEntry.format;
+        sk.bindFlags = 0u;
+        sk.usage = edpe::mem01::d3d_flags::kUsageStaging;
+        sk.miscFlags = (isSubRegion ? 0x1u : 0x0u) | (immediateCtx ? 0x0u : 0x2u);
+        sk.postSwapChain = postSC;
+        sk.renderThread = renderThr;
+        sk.edpeInternal = edpeInternal;
+        mem01EmitImmediateSpikeLog(sk, ms);
+    }
+}
+
+static void mem01OnPresent(unsigned long long frame) {
+    s_mem01_render_thread_id.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    s_mem01_post_swap_chain.store(true, std::memory_order_release);
+
+    bool ready = false;
+    edpe::mem01::StutterProbeSummary s{};
+    {
+        std::lock_guard<std::mutex> lock(s_mem01_mutex);
+        s_mem01_probe.endFrame();
+        if (s_mem01_probe.windowFrames() >= 300u) {
+            s = s_mem01_probe.takeSummary();
+            ready = true;
+        }
+    }
+    if (!ready) return;
+
+    {
+        wchar_t msg[1024];
+        int pos = swprintf_s(msg,
+            L"EDPE PROFILE_SUB (300f MEM-01 SPIKES) frame=%llu frames=%u spikes=%u max=%.2fms | VS=%u PS=%u CS=%u Tex=%u Buf=%u MapR=%u Upd=%u CpyStg=%u | mapR=%llu(blk=%llu) cpyStg=%llu updDef=%llu(full=%llu) ovf=%u/%u sup=%u",
+            frame,
+            static_cast<unsigned>(s.totalFrames),
+            static_cast<unsigned>(s.totalSpikes),
+            s.maxSpikeMs,
+            static_cast<unsigned>(s.spikeCountsByKind[static_cast<size_t>(edpe::mem01::StutterCallKind::CreateVS)]),
+            static_cast<unsigned>(s.spikeCountsByKind[static_cast<size_t>(edpe::mem01::StutterCallKind::CreatePS)]),
+            static_cast<unsigned>(s.spikeCountsByKind[static_cast<size_t>(edpe::mem01::StutterCallKind::CreateCS)]),
+            static_cast<unsigned>(s.spikeCountsByKind[static_cast<size_t>(edpe::mem01::StutterCallKind::CreateTex2D)]),
+            static_cast<unsigned>(s.spikeCountsByKind[static_cast<size_t>(edpe::mem01::StutterCallKind::CreateBuffer)]),
+            static_cast<unsigned>(s.spikeCountsByKind[static_cast<size_t>(edpe::mem01::StutterCallKind::MapRead)]),
+            static_cast<unsigned>(s.spikeCountsByKind[static_cast<size_t>(edpe::mem01::StutterCallKind::UpdateSubresource)]),
+            static_cast<unsigned>(s.spikeCountsByKind[static_cast<size_t>(edpe::mem01::StutterCallKind::CopyStaging)]),
+            static_cast<unsigned long long>(s.mapReadTotal),
+            static_cast<unsigned long long>(s.mapReadBlockingTotal),
+            static_cast<unsigned long long>(s.copyStagingTotal),
+            static_cast<unsigned long long>(s.updDefaultTotal),
+            static_cast<unsigned long long>(s.updDefaultFullTotal),
+            static_cast<unsigned>(s.overflowSpikes),
+            static_cast<unsigned>(s.overflowGpu04),
+            static_cast<unsigned>(s.suppressedImmediateLogs));
+        if (pos > 0 && s.topSpikeCount > 0u) {
+            for (size_t i = 0; i < s.topSpikeCount && pos < 940; ++i) {
+                const auto& b = s.topSpikes[i];
+                const int w = swprintf_s(
+                    msg + pos,
+                    static_cast<size_t>(1024 - pos),
+                    L" | %hs:%ux%u:%ux:%.1f/%.1fms(p%u/r%u/e%u)",
+                    edpe::mem01::stutterCallKindName(b.key.kind),
+                    static_cast<unsigned>(b.key.dimA),
+                    static_cast<unsigned>(b.key.dimB),
+                    static_cast<unsigned>(b.count),
+                    b.totalMs,
+                    b.maxMs,
+                    b.key.postSwapChain ? 1u : 0u,
+                    b.key.renderThread ? 1u : 0u,
+                    b.key.edpeInternal ? 1u : 0u);
+                if (w <= 0) break;
+                pos += w;
+            }
+        }
+        EdpeLog(msg);
+    }
+
+    if (s.topGpu04Count > 0u) {
+        wchar_t msg[1024];
+        int pos = swprintf_s(msg,
+            L"EDPE PROFILE_SUB (300f MEM-01 GPU04) frame=%llu buckets=%zu",
+            frame, s.topGpu04Count);
+        for (size_t i = 0; i < s.topGpu04Count && pos > 0 && pos < 920; ++i) {
+            const auto& b = s.topGpu04[i];
+            const bool legal = edpe::mem01::isGpu04DescriptorLegal(b.key.bindFlags, b.key.miscFlags);
+            const bool elig = edpe::mem01::isGpu04BucketEligible(b);
+            const int w = swprintf_s(
+                msg + pos,
+                static_cast<size_t>(1024 - pos),
+                L" | sz=%u b=0x%X m=0x%X c=%llu(f=%llu/p=%llu/d=%llu/cp=%llu) pSC=%u leg=%u elig=%u %.2f/%.2fms",
+                static_cast<unsigned>(b.key.byteWidth),
+                static_cast<unsigned>(b.key.bindFlags),
+                static_cast<unsigned>(b.key.miscFlags),
+                static_cast<unsigned long long>(b.totalCalls),
+                static_cast<unsigned long long>(b.fullBufferCalls),
+                static_cast<unsigned long long>(b.partialBoxCalls),
+                static_cast<unsigned long long>(b.deferredCalls),
+                static_cast<unsigned long long>(b.copyDstHits),
+                b.createdPostSwapChain ? 1u : 0u,
+                legal ? 1u : 0u,
+                elig ? 1u : 0u,
+                b.totalMs,
+                b.maxMs);
+            if (w <= 0) break;
+            pos += w;
+        }
+        EdpeLog(msg);
+    }
+}
 
 static constexpr char kGpu05C2DepthRestoreHlsl[] = R"(
 Texture2D<float> g_shadowCache : register(t0);
@@ -10803,8 +11195,17 @@ inline bool repairAuxiliarySceneConstantBuffer(float* words, size_t floatCount, 
 HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resource* resource,
     UINT subresource, D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE* mapped) {
     const MapFn forward = resolveOriginalMap(context);
+    const bool mem01Read =
+        edpe::Config::instance().devMode &&
+        (type == D3D11_MAP_READ || type == D3D11_MAP_READ_WRITE);
+    LARGE_INTEGER mem01T0{}, mem01T1{};
+    if (mem01Read) QueryPerformanceCounter(&mem01T0);
     const HRESULT result = forward ? forward(
         context, resource, subresource, type, flags, mapped) : E_FAIL;
+    if (mem01Read) {
+        QueryPerformanceCounter(&mem01T1);
+        mem01OnMapRead(context, resource, flags, mem01ElapsedMs(mem01T0, mem01T1));
+    }
     if (FAILED(result) || !resource ||
         s_in_edpe_present.load(std::memory_order_acquire) ||
         !map_hook_active.load(std::memory_order_acquire) ||
@@ -12729,7 +13130,14 @@ void STDMETHODCALLTYPE observedUpdateSubresource(ID3D11DeviceContext* context,
                                 cbBytes - headerBytes);
                         }
                         if (forward) {
+                            const bool mem01Dev = edpe::Config::instance().devMode;
+                            LARGE_INTEGER mem01T0{}, mem01T1{};
+                            if (mem01Dev) QueryPerformanceCounter(&mem01T0);
                             forward(context, pDstResource, DstSubresource, pDstBox, patchedBuf, SrcRowPitch, SrcDepthPitch);
+                            if (mem01Dev) {
+                                QueryPerformanceCounter(&mem01T1);
+                                mem01OnUpdateSubresource(context, pDstResource, pDstBox, mem01ElapsedMs(mem01T0, mem01T1));
+                            }
                         }
                         return;
                     }
@@ -12738,7 +13146,14 @@ void STDMETHODCALLTYPE observedUpdateSubresource(ID3D11DeviceContext* context,
         }
     }
     if (forward) {
+        const bool mem01Dev = edpe::Config::instance().devMode;
+        LARGE_INTEGER mem01T0{}, mem01T1{};
+        if (mem01Dev) QueryPerformanceCounter(&mem01T0);
         forward(context, pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
+        if (mem01Dev) {
+            QueryPerformanceCounter(&mem01T1);
+            mem01OnUpdateSubresource(context, pDstResource, pDstBox, mem01ElapsedMs(mem01T0, mem01T1));
+        }
     }
 }
 
@@ -14906,6 +15321,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_gpu01_pass_timer.reset();
         s_gpu05_probe.reset();
         s_gpu05_amortizer.reset();
+        mem01ClearAllState();
         s_cam_trace.releaseGpuResources();
         s_temporal_resources_device = device.Get();
     }
@@ -18680,11 +19096,18 @@ void STDMETHODCALLTYPE observedCopySubresourceRegion(
         guardVis02ShadowCopy(L"CopySubresourceRegion", pDstResource, pSrcResource)) {
         return;
     }
+    const bool mem01Dev = edpe::Config::instance().devMode;
+    LARGE_INTEGER mem01T0{}, mem01T1{};
+    if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     if (forward) {
         forward(context, pDstResource, DstSubresource, DstX, DstY, DstZ,
             pSrcResource, SrcSubresource, pSrcBox);
     }
-    if (!edpe::Config::instance().devMode || !isPrimary || inEdpeOrUpscaler) return;
+    if (mem01Dev) {
+        QueryPerformanceCounter(&mem01T1);
+        mem01OnCopy(context, pDstResource, pSrcResource, true, mem01ElapsedMs(mem01T0, mem01T1));
+    }
+    if (!mem01Dev || !isPrimary || inEdpeOrUpscaler) return;
     if (!edpe::vis02::ShadowAtlasProbeState::instance().hasKnownSunShadowTextures()) return;
     probeVis02SunShadowCopy(L"CopySubresourceRegion", pDstResource, pSrcResource, true);
 }
@@ -18703,10 +19126,17 @@ void STDMETHODCALLTYPE observedCopyResource(
         guardVis02ShadowCopy(L"CopyResource", pDstResource, pSrcResource)) {
         return;
     }
+    const bool mem01Dev = edpe::Config::instance().devMode;
+    LARGE_INTEGER mem01T0{}, mem01T1{};
+    if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     if (forward) {
         forward(context, pDstResource, pSrcResource);
     }
-    if (!edpe::Config::instance().devMode || !isPrimary || inEdpeOrUpscaler) return;
+    if (mem01Dev) {
+        QueryPerformanceCounter(&mem01T1);
+        mem01OnCopy(context, pDstResource, pSrcResource, false, mem01ElapsedMs(mem01T0, mem01T1));
+    }
+    if (!mem01Dev || !isPrimary || inEdpeOrUpscaler) return;
     if (!edpe::vis02::ShadowAtlasProbeState::instance().hasKnownSunShadowTextures()) return;
     probeVis02SunShadowCopy(L"CopyResource", pDstResource, pSrcResource, false);
 }
@@ -19141,6 +19571,7 @@ bool ContextCensusSelectSwapChain(IDXGISwapChain* swap_chain, UINT flags) {
             return false;
         }
         observed_swap_chain = swap_chain;
+        s_mem01_post_swap_chain.store(true, std::memory_order_release);
         ID3D11Device* dev = nullptr;
         if (SUCCEEDED(swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) && dev) {
             s_present_device.store(dev, std::memory_order_release);
@@ -19196,6 +19627,7 @@ bool ContextCensusSelectSwapChain(IDXGISwapChain* swap_chain, UINT flags) {
             prevCtx->Release();
         }
         observed_swap_chain = swap_chain;
+        s_mem01_post_swap_chain.store(true, std::memory_order_release);
         s_present_device.store(candDev, std::memory_order_release);
         attempted = false;
     }
@@ -19515,6 +19947,9 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         } else if (s_state_bind_stats_frames > 0u) {
             s_state_bind_stats_frames = 0u;
             (void)s_primary_shadow_state.takeBindStats();
+        }
+        if (edpe::Config::instance().devMode) {
+            mem01OnPresent(frame);
         }
         rearmContextHooks();
         auto* context = observed_context.load(std::memory_order_acquire);
@@ -20665,6 +21100,8 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     for (const auto& line : camTraceToFlush) {
         EdpeLog(line.c_str());
     }
+    s_mem01_post_swap_chain.store(false, std::memory_order_release);
+    mem01ClearAllState();
     sequence_active.store(false, std::memory_order_release);
     sequence_requested.store(false, std::memory_order_release);
     for (auto& sample : constant_buffer_samples) {
@@ -21782,6 +22219,97 @@ void ContextCensusOnResourceCreated(ID3D11Resource* resource) {
     invalidateCachedResource(resource);
     s_weapon_motion.invalidateObservedVb0(resource);
     s_station_opt_shadow_tracker.onResourceCreated(resource);
+    if (edpe::Config::instance().devMode) {
+        mem01InvalidateResourceCacheEntry(resource);
+    }
+}
+
+void ContextCensusMem01SetPostSwapChain(bool active) {
+    s_mem01_post_swap_chain.store(active, std::memory_order_release);
+}
+
+void ContextCensusMem01RecordCreateShader(uint8_t stageKind, size_t bytecodeBytes, double ms) {
+    if (!edpe::Config::instance().devMode) return;
+    edpe::mem01::StutterCallKind kind = edpe::mem01::StutterCallKind::CreateVS;
+    if (stageKind == 1u) {
+        kind = edpe::mem01::StutterCallKind::CreatePS;
+    } else if (stageKind == 2u) {
+        kind = edpe::mem01::StutterCallKind::CreateCS;
+    }
+    edpe::mem01::SpikeKey sk{};
+    sk.kind = kind;
+    sk.dimA = static_cast<uint32_t>(std::min<size_t>(bytecodeBytes, 0xFFFFFFFFu));
+    sk.dimB = 0u;
+    sk.format = 0u;
+    sk.bindFlags = 0u;
+    sk.usage = 0u;
+    sk.miscFlags = 0u;
+    sk.postSwapChain = s_mem01_post_swap_chain.load(std::memory_order_acquire);
+    sk.renderThread = mem01IsRenderThread();
+    sk.edpeInternal = mem01IsEdpeInternal();
+
+    bool emitLog = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mem01_mutex);
+        emitLog = s_mem01_probe.recordCallDuration(sk, ms);
+    }
+    if (emitLog) {
+        mem01EmitImmediateSpikeLog(sk, ms);
+    }
+}
+
+void ContextCensusMem01RecordCreateTexture2D(const D3D11_TEXTURE2D_DESC& desc, double ms) {
+    if (!edpe::Config::instance().devMode) return;
+    edpe::mem01::SpikeKey sk{};
+    sk.kind = edpe::mem01::StutterCallKind::CreateTex2D;
+    sk.dimA = desc.Width;
+    sk.dimB = desc.Height;
+    sk.format = static_cast<uint32_t>(desc.Format);
+    sk.bindFlags = desc.BindFlags;
+    sk.usage = static_cast<uint32_t>(desc.Usage);
+    sk.miscFlags = desc.MiscFlags;
+    sk.postSwapChain = s_mem01_post_swap_chain.load(std::memory_order_acquire);
+    sk.renderThread = mem01IsRenderThread();
+    sk.edpeInternal = mem01IsEdpeInternal();
+
+    bool emitLog = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mem01_mutex);
+        emitLog = s_mem01_probe.recordCallDuration(sk, ms);
+    }
+    if (emitLog) {
+        mem01EmitImmediateSpikeLog(sk, ms);
+    }
+}
+
+void ContextCensusMem01RecordCreateBuffer(const D3D11_BUFFER_DESC& desc, double ms) {
+    if (!edpe::Config::instance().devMode) return;
+    const bool postSC = s_mem01_post_swap_chain.load(std::memory_order_acquire);
+    const bool edpeInternal = mem01IsEdpeInternal();
+    edpe::mem01::SpikeKey sk{};
+    sk.kind = edpe::mem01::StutterCallKind::CreateBuffer;
+    sk.dimA = desc.ByteWidth;
+    sk.dimB = 0u;
+    sk.format = 0u;
+    sk.bindFlags = desc.BindFlags;
+    sk.usage = static_cast<uint32_t>(desc.Usage);
+    sk.miscFlags = desc.MiscFlags;
+    sk.postSwapChain = postSC;
+    sk.renderThread = mem01IsRenderThread();
+    sk.edpeInternal = edpeInternal;
+
+    bool emitLog = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mem01_mutex);
+        if (postSC && !edpeInternal && desc.Usage == D3D11_USAGE_DEFAULT) {
+            s_mem01_probe.recordPostSwapChainBufferDesc(
+                edpe::mem01::Gpu04BufferKey{desc.ByteWidth, desc.BindFlags, desc.MiscFlags});
+        }
+        emitLog = s_mem01_probe.recordCallDuration(sk, ms);
+    }
+    if (emitLog) {
+        mem01EmitImmediateSpikeLog(sk, ms);
+    }
 }
 
 void ContextCensusSetResourceCreateHooksActive(bool active) {

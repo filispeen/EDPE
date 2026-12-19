@@ -68,11 +68,33 @@ std::atomic<CreateBlendStateFn> original_create_blend_state{nullptr};
 std::atomic<CreateRasterizerStateFn> original_create_rasterizer_state{nullptr};
 std::atomic<CreateDeferredContextFn> original_create_deferred_context{nullptr};
 
+inline double mem01ElapsedMs(LARGE_INTEGER t0, LARGE_INTEGER t1) noexcept {
+    static std::atomic<int64_t> s_freq{0};
+    int64_t freq = s_freq.load(std::memory_order_relaxed);
+    if (freq <= 0) {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        freq = (f.QuadPart > 0) ? f.QuadPart : 1;
+        s_freq.store(freq, std::memory_order_relaxed);
+    }
+    const int64_t delta = t1.QuadPart - t0.QuadPart;
+    return (delta > 0) ? (static_cast<double>(delta) * 1000.0 / static_cast<double>(freq)) : 0.0;
+}
+
 HRESULT STDMETHODCALLTYPE observedCreateBuffer(ID3D11Device* device,
     const D3D11_BUFFER_DESC* desc, const D3D11_SUBRESOURCE_DATA* initialData,
     ID3D11Buffer** buffer) {
     const auto forward = original_create_buffer.load(std::memory_order_acquire);
+    const bool mem01Dev = edpe::Config::instance().devMode;
+    LARGE_INTEGER mem01T0{}, mem01T1{};
+    if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     const HRESULT result = forward ? forward(device, desc, initialData, buffer) : E_FAIL;
+    if (mem01Dev) {
+        QueryPerformanceCounter(&mem01T1);
+        if (SUCCEEDED(result) && desc) {
+            ContextCensusMem01RecordCreateBuffer(*desc, mem01ElapsedMs(mem01T0, mem01T1));
+        }
+    }
     if (SUCCEEDED(result) && buffer && *buffer) {
         ContextCensusOnResourceCreated(*buffer);
     }
@@ -92,6 +114,9 @@ HRESULT STDMETHODCALLTYPE observedCreateTexture2D(ID3D11Device* device,
         s_vis02_view_hooks_ready.load(std::memory_order_acquire) &&
         edpe::vis02::shouldPromoteShadowAtlas(*desc, activeMode);
 
+    const bool mem01Dev = edpe::Config::instance().devMode;
+    LARGE_INTEGER mem01T0{}, mem01T1{};
+    if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     HRESULT result = E_FAIL;
     bool promoted = false;
     if (wantPromote) {
@@ -130,6 +155,12 @@ HRESULT STDMETHODCALLTYPE observedCreateTexture2D(ID3D11Device* device,
         }
     } else {
         result = forward(device, desc, initialData, texture);
+    }
+    if (mem01Dev) {
+        QueryPerformanceCounter(&mem01T1);
+        if (desc) {
+            ContextCensusMem01RecordCreateTexture2D(*desc, mem01ElapsedMs(mem01T0, mem01T1));
+        }
     }
 
     if (SUCCEEDED(result) && texture && *texture) {
@@ -260,8 +291,15 @@ void maybeDumpDevShader(edpe::ShaderDumpStage stage, uint64_t hash,
 HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
     const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
     ID3D11VertexShader** shader) {
+    const bool mem01Dev = edpe::Config::instance().devMode;
+    LARGE_INTEGER mem01T0{}, mem01T1{};
+    if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     const HRESULT result = original_create_vertex_shader.load(std::memory_order_acquire)(
         device, bytecode, size, linkage, shader);
+    if (mem01Dev) {
+        QueryPerformanceCounter(&mem01T1);
+        ContextCensusMem01RecordCreateShader(0u, static_cast<size_t>(size), mem01ElapsedMs(mem01T0, mem01T1));
+    }
     if (SUCCEEDED(result) && shader && *shader && bytecode && size) {
         if (size >= 20 && std::memcmp(bytecode, "DXBC", 4) == 0) {
             (*shader)->SetPrivateData(
@@ -412,8 +450,15 @@ void maybeDumpDevShader(edpe::ShaderDumpStage stage, uint64_t hash,
 HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
     const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
     ID3D11PixelShader** shader) {
+    const bool mem01Dev = edpe::Config::instance().devMode;
+    LARGE_INTEGER mem01T0{}, mem01T1{};
+    if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     const HRESULT result = original_create_pixel_shader.load(std::memory_order_acquire)(
         device, bytecode, size, linkage, shader);
+    if (mem01Dev) {
+        QueryPerformanceCounter(&mem01T1);
+        ContextCensusMem01RecordCreateShader(1u, static_cast<size_t>(size), mem01ElapsedMs(mem01T0, mem01T1));
+    }
     if (SUCCEEDED(result) && shader && *shader && bytecode && size) {
         if (size >= 20 && std::memcmp(bytecode, "DXBC", 4) == 0) {
             (*shader)->SetPrivateData(
@@ -444,7 +489,14 @@ HRESULT STDMETHODCALLTYPE observedCreateComputeShader(ID3D11Device* device,
     const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
     ID3D11ComputeShader** shader) {
     const auto forward = original_create_compute_shader.load(std::memory_order_acquire);
+    const bool mem01Dev = edpe::Config::instance().devMode;
+    LARGE_INTEGER mem01T0{}, mem01T1{};
+    if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     const HRESULT result = forward ? forward(device, bytecode, size, linkage, shader) : E_FAIL;
+    if (mem01Dev) {
+        QueryPerformanceCounter(&mem01T1);
+        ContextCensusMem01RecordCreateShader(2u, static_cast<size_t>(size), mem01ElapsedMs(mem01T0, mem01T1));
+    }
     if (SUCCEEDED(result) && shader && *shader && bytecode && size) {
         if (size >= 20 && std::memcmp(bytecode, "DXBC", 4) == 0) {
             (*shader)->SetPrivateData(
