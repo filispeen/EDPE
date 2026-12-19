@@ -21,6 +21,7 @@
 #include "station_opt_draw_mask.h"
 #include "shader_probe.h"
 #include "shadow_atlas_probe.h"
+#include "shadow_cascade_probe.h"
 #include "shadow_atlas_upgrade.h"
 #include "temporal_math.h"
 #include "upscaler_backend.h"
@@ -2230,6 +2231,341 @@ struct Gpu01HardwareTimer {
     }
 };
 static Gpu01HardwareTimer s_gpu01_pass_timer;
+
+struct Gpu05ShadowCascadeProbe {
+    static constexpr uint32_t kRingSize = 6u;
+    static constexpr uint16_t kMaxTimestamps = 32u;
+    static constexpr uint16_t kMaxSpans = 32u;
+
+    struct Span {
+        edpe::gpu05::ShadowCascadeBucket bucket = edpe::gpu05::ShadowCascadeBucket::Other;
+        uint16_t startIdx = 0u;
+        uint16_t endIdx = 0u;
+    };
+
+    struct FrameSlot {
+        Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
+        Microsoft::WRL::ComPtr<ID3D11Query> ts[kMaxTimestamps];
+        Span spans[kMaxSpans]{};
+        uint16_t tsCursor = 0u;
+        uint16_t spanCount = 0u;
+        bool open = false;
+        bool submitted = false;
+        bool hasOpenSpan = false;
+        edpe::gpu05::ShadowCascadeBucket openBucket = edpe::gpu05::ShadowCascadeBucket::Other;
+        uint16_t openStartIdx = 0u;
+    };
+
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* activeContext = nullptr;
+    FrameSlot ring[kRingSize]{};
+    uint32_t writeIdx = 0u;
+    uint32_t readIdx = 0u;
+    uint32_t inFlight = 0u;
+    bool queryInitFailed = false;
+    uint32_t boundAtlasW = 0u;
+    uint32_t boundAtlasH = 0u;
+    edpe::gpu05::ShadowCascadeProbeAggregator aggregator{};
+    UINT64 harvestTsVals[kMaxTimestamps]{};
+
+    void releaseQueries() {
+        for (auto& slot : ring) {
+            slot.disjoint.Reset();
+            for (uint16_t i = 0u; i < kMaxTimestamps; ++i) {
+                slot.ts[i].Reset();
+            }
+            slot.tsCursor = 0u;
+            slot.spanCount = 0u;
+            slot.open = false;
+            slot.submitted = false;
+            slot.hasOpenSpan = false;
+        }
+        activeContext = nullptr;
+        writeIdx = readIdx = inFlight = 0u;
+    }
+
+    void reset() {
+        releaseQueries();
+        device = nullptr;
+        queryInitFailed = false;
+        boundAtlasW = 0u;
+        boundAtlasH = 0u;
+        aggregator.reset();
+    }
+
+    bool ensureInit(ID3D11Device* dev) {
+        if (!dev) return false;
+        if (device != dev) {
+            releaseQueries();
+            device = dev;
+            queryInitFailed = false;
+            D3D11_QUERY_DESC dq{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+            D3D11_QUERY_DESC tq{D3D11_QUERY_TIMESTAMP, 0};
+            for (auto& slot : ring) {
+                if (FAILED(dev->CreateQuery(&dq, &slot.disjoint))) {
+                    releaseQueries();
+                    queryInitFailed = true;
+                    return false;
+                }
+                for (uint16_t i = 0u; i < kMaxTimestamps; ++i) {
+                    if (FAILED(dev->CreateQuery(&tq, &slot.ts[i]))) {
+                        releaseQueries();
+                        queryInitFailed = true;
+                        return false;
+                    }
+                }
+            }
+        }
+        return !queryInitFailed;
+    }
+
+    void harvest(ID3D11DeviceContext* ctx) {
+        if (!ctx) return;
+        while (inFlight > 0u) {
+            auto& slot = ring[readIdx];
+            if (!slot.submitted || !slot.disjoint) break;
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dData{};
+            if (ctx->GetData(slot.disjoint.Get(), &dData, sizeof(dData), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+                break;
+            }
+            if (dData.Disjoint || dData.Frequency == 0u) {
+                aggregator.recordFrameGpuMs({}, false);
+            } else if (slot.spanCount == 0u || slot.tsCursor == 0u) {
+                aggregator.recordFrameGpuMs({0.0, 0.0, 0.0, 0.0}, true);
+            } else {
+                bool allReady = true;
+                const uint16_t needed = slot.tsCursor;
+                for (uint16_t i = 0u; i < needed; ++i) {
+                    if (ctx->GetData(slot.ts[i].Get(), &harvestTsVals[i], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+                        allReady = false;
+                        break;
+                    }
+                }
+                if (!allReady) break;
+                const double toMs = 1000.0 / static_cast<double>(dData.Frequency);
+                std::array<double, edpe::gpu05::kShadowCascadeBucketCount> cascadeMs{0.0, 0.0, 0.0, 0.0};
+                for (uint16_t s = 0u; s < slot.spanCount; ++s) {
+                    const auto& sp = slot.spans[s];
+                    if (sp.startIdx < needed && sp.endIdx < needed &&
+                        harvestTsVals[sp.endIdx] >= harvestTsVals[sp.startIdx]) {
+                        const double ms =
+                            static_cast<double>(harvestTsVals[sp.endIdx] - harvestTsVals[sp.startIdx]) * toMs;
+                        cascadeMs[static_cast<size_t>(sp.bucket)] += ms;
+                    }
+                }
+                aggregator.recordFrameGpuMs(cascadeMs, true);
+            }
+            slot.submitted = false;
+            slot.open = false;
+            slot.hasOpenSpan = false;
+            slot.tsCursor = 0u;
+            slot.spanCount = 0u;
+            readIdx = (readIdx + 1u) % kRingSize;
+            --inFlight;
+        }
+    }
+
+    bool ensureFrameOpen(ID3D11DeviceContext* ctx) {
+        if (!ctx) return false;
+        Microsoft::WRL::ComPtr<ID3D11Device> dev;
+        ctx->GetDevice(&dev);
+        if (!dev || !ensureInit(dev.Get())) return false;
+        harvest(ctx);
+        auto& slot = ring[writeIdx];
+        if (!slot.open) {
+            if (slot.submitted || inFlight >= kRingSize) return false;
+            slot.tsCursor = 0u;
+            slot.spanCount = 0u;
+            slot.hasOpenSpan = false;
+            slot.open = true;
+            activeContext = ctx;
+            ctx->Begin(slot.disjoint.Get());
+            return true;
+        }
+        return activeContext == ctx;
+    }
+
+    void closeOpenSpan(ID3D11DeviceContext* ctx, FrameSlot& slot) {
+        if (!slot.hasOpenSpan) return;
+        slot.hasOpenSpan = false;
+        if (slot.tsCursor < kMaxTimestamps && slot.spanCount < kMaxSpans) {
+            const uint16_t endIdx = slot.tsCursor++;
+            ctx->End(slot.ts[endIdx].Get());
+            slot.spans[slot.spanCount++] = {slot.openBucket, slot.openStartIdx, endIdx};
+        }
+    }
+
+    void onSunShadowClear(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* dsv,
+                          UINT clearFlags, FLOAT depth) {
+        if (!s_gpu01_timer_active.load(std::memory_order_relaxed)) return;
+        if (!ctx || !dsv || !isObservedImmediateContext(ctx)) return;
+        if (g_is_evaluating_upscaler.load(std::memory_order_relaxed) ||
+            s_in_edpe_present.load(std::memory_order_relaxed)) {
+            return;
+        }
+        auto& slot = ring[writeIdx];
+        if (slot.open && activeContext == ctx && slot.hasOpenSpan) {
+            closeOpenSpan(ctx, slot);
+        }
+        Microsoft::WRL::ComPtr<ID3D11Resource> res;
+        dsv->GetResource(&res);
+        aggregator.recordClear(reinterpret_cast<uintptr_t>(res.Get()),
+                               static_cast<uint32_t>(clearFlags), depth);
+    }
+
+    void onLeaveSunShadow(ID3D11DeviceContext* ctx) {
+        if (!s_gpu01_timer_active.load(std::memory_order_relaxed)) return;
+        if (!ctx) return;
+        auto& slot = ring[writeIdx];
+        if (slot.open && activeContext == ctx && slot.hasOpenSpan) {
+            closeOpenSpan(ctx, slot);
+        }
+    }
+
+    void onSunShadowBindState(ID3D11DeviceContext* ctx, bool isNowSunShadow,
+                              ID3D11DepthStencilView* dsv) {
+        if (!s_gpu01_timer_active.load(std::memory_order_relaxed)) return;
+        if (!ctx || !isObservedImmediateContext(ctx)) return;
+        if (g_is_evaluating_upscaler.load(std::memory_order_relaxed) ||
+            s_in_edpe_present.load(std::memory_order_relaxed)) {
+            return;
+        }
+        onLeaveSunShadow(ctx);
+        if (!isNowSunShadow || !dsv) {
+            boundAtlasW = 0u;
+            boundAtlasH = 0u;
+            return;
+        }
+        uint32_t w = 0u, h = 0u;
+        uint16_t fmt = 0u;
+        if (Gpu01HardwareTimer::queryTex2DInfo(dsv, w, h, fmt, 0u)) {
+            boundAtlasW = w;
+            boundAtlasH = h;
+        } else {
+            boundAtlasW = 0u;
+            boundAtlasH = 0u;
+        }
+    }
+
+    void onSunShadowDraw(ID3D11DeviceContext* ctx) {
+        if (!s_gpu01_timer_active.load(std::memory_order_relaxed)) return;
+        if (!ctx || !isObservedImmediateContext(ctx)) return;
+        if (g_is_evaluating_upscaler.load(std::memory_order_relaxed) ||
+            s_in_edpe_present.load(std::memory_order_relaxed)) {
+            return;
+        }
+        UINT vpCount = 1u;
+        D3D11_VIEWPORT vp{};
+        ctx->RSGetViewports(&vpCount, &vp);
+        const float vpX = (vpCount > 0u) ? vp.TopLeftX : 0.0f;
+        const float vpY = (vpCount > 0u) ? vp.TopLeftY : 0.0f;
+        const float vpW = (vpCount > 0u) ? vp.Width : 0.0f;
+        const float vpH = (vpCount > 0u) ? vp.Height : 0.0f;
+        const auto bucket = aggregator.recordDraw(boundAtlasW, boundAtlasH, vpX, vpY, vpW, vpH);
+
+        if (!ensureFrameOpen(ctx)) return;
+        auto& slot = ring[writeIdx];
+        if (!slot.hasOpenSpan) {
+            if (slot.tsCursor + 2u <= kMaxTimestamps && slot.spanCount < kMaxSpans) {
+                slot.openStartIdx = slot.tsCursor++;
+                slot.openBucket = bucket;
+                slot.hasOpenSpan = true;
+                ctx->End(slot.ts[slot.openStartIdx].Get());
+            }
+        } else if (slot.openBucket != bucket) {
+            if (slot.tsCursor + 1u < kMaxTimestamps && slot.spanCount < kMaxSpans) {
+                const uint16_t splitIdx = slot.tsCursor++;
+                ctx->End(slot.ts[splitIdx].Get());
+                slot.spans[slot.spanCount++] = {slot.openBucket, slot.openStartIdx, splitIdx};
+                slot.openStartIdx = splitIdx;
+                slot.openBucket = bucket;
+            } else {
+                closeOpenSpan(ctx, slot);
+            }
+        }
+    }
+
+    void onFrameEnd(ID3D11DeviceContext* ctx, unsigned long long frame, bool drawHooksArmed) {
+        auto& slot = ring[writeIdx];
+        if (slot.open && activeContext) {
+            closeOpenSpan(activeContext, slot);
+            activeContext->End(slot.disjoint.Get());
+            slot.open = false;
+            slot.submitted = true;
+            activeContext = nullptr;
+            writeIdx = (writeIdx + 1u) % kRingSize;
+            ++inFlight;
+        }
+        boundAtlasW = 0u;
+        boundAtlasH = 0u;
+        if (ctx && inFlight > 0u) {
+            harvest(ctx);
+        }
+        const bool active = s_gpu01_timer_active.load(std::memory_order_relaxed);
+        if (!active) {
+            if (aggregator.frameCount() > 0u) {
+                aggregator.reset();
+            }
+            return;
+        }
+        aggregator.endFrame(drawHooksArmed);
+        if (aggregator.frameCount() >= 300u) {
+            const auto sum = aggregator.takeSummary();
+            if (sum.totalClears > 0u || sum.totalDraws > 0u) {
+                wchar_t msg[512]{};
+                _snwprintf_s(
+                    msg, _countof(msg), _TRUNCATE,
+                    L"EDPE PROFILE_SUB (300f GPU-05 PROBE) frame=%llu samples=%u/%u hooks=%u | draws C0=%.1f C1=%.1f C2=%.1f Oth=%.1f (C2=%.1f%%) | gpu C0=%.2fms C1=%.2fms C2=%.2fms Oth=%.2fms (C2=%.1f%%) | clears=%.2f/f flags=0x%X depth=%.2f texChg=%u uniqTex=%u",
+                    frame,
+                    static_cast<unsigned>(sum.gpuSamples),
+                    static_cast<unsigned>(sum.totalFrames),
+                    static_cast<unsigned>(sum.drawHooksArmedFrames),
+                    sum.avgDrawsPerFrame[0], sum.avgDrawsPerFrame[1],
+                    sum.avgDrawsPerFrame[2], sum.avgDrawsPerFrame[3],
+                    sum.c2DrawSharePct,
+                    sum.avgGpuMs[0], sum.avgGpuMs[1],
+                    sum.avgGpuMs[2], sum.avgGpuMs[3],
+                    sum.c2GpuSharePct,
+                    sum.clearsPerFrame,
+                    static_cast<unsigned>(sum.lastClearFlags),
+                    sum.lastClearDepth,
+                    static_cast<unsigned>(sum.texPtrChanges),
+                    static_cast<unsigned>(sum.uniqueTexCount));
+                EdpeLog(msg);
+
+                if (sum.uniqueViewportCount > 0u) {
+                    wchar_t vpMsg[1024]{};
+                    int pos = _snwprintf_s(
+                        vpMsg, _countof(vpMsg), _TRUNCATE,
+                        L"EDPE PROFILE_SUB (300f GPU-05 VIEWPORTS) frame=%llu |",
+                        frame);
+                    for (size_t i = 0u;
+                         i < sum.uniqueViewportCount && pos > 0 && static_cast<size_t>(pos) + 1u < _countof(vpMsg);
+                         ++i) {
+                        const auto& e = sum.uniqueViewports[i];
+                        const double drawsPerFrame = (sum.totalFrames > 0u)
+                            ? (static_cast<double>(e.draws) / static_cast<double>(sum.totalFrames))
+                            : 0.0;
+                        const int written = _snwprintf_s(
+                            vpMsg + pos, _countof(vpMsg) - static_cast<size_t>(pos), _TRUNCATE,
+                            L" %ux%u:(%u,%u,%u,%u)=%.1f/f",
+                            static_cast<unsigned>(e.key.atlasW),
+                            static_cast<unsigned>(e.key.atlasH),
+                            static_cast<unsigned>(e.key.x),
+                            static_cast<unsigned>(e.key.y),
+                            static_cast<unsigned>(e.key.w),
+                            static_cast<unsigned>(e.key.h),
+                            drawsPerFrame);
+                        if (written <= 0) break;
+                        pos += written;
+                    }
+                    EdpeLog(vpMsg);
+                }
+            }
+        }
+    }
+};
+static Gpu05ShadowCascadeProbe s_gpu05_probe;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_early_color_snapshot;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_depth_snapshot;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_hud_mask_snapshot;
@@ -8217,12 +8553,16 @@ static inline StationOptDrawAction evaluateStationOptDrawGate(
     }
     const bool skipShadow = edpe::station_opt::shouldSkipSunShadowCascade();
     const bool skipSun = edpe::station_opt::shouldSkipSunDraw();
-    if (!skipShadow && !skipSun) return StationOptDrawAction::Pass;
-
     if (skipShadow && s_station_opt_shadow_tracker.shouldSkipShadowDraw(context, true)) {
         edpe::station_opt::noteSunShadowDrawSkipped();
         return StationOptDrawAction::Skip;
     }
+    if (s_gpu01_timer_active.load(std::memory_order_relaxed) &&
+        s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
+            static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow)) {
+        s_gpu05_probe.onSunShadowDraw(context);
+    }
+    if (!skipSun) return StationOptDrawAction::Pass;
     if (skipSun) {
         const std::uint64_t vsHash = knownVsHash ? knownVsHash : getFastBoundVsHash(context);
         if (vsHash == edpe::station_opt::kSunLightVsHash) {
@@ -14033,6 +14373,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         resetHudMaskResources(nullptr);
         s_gpu_pass_timer.reset();
         s_gpu01_pass_timer.reset();
+        s_gpu05_probe.reset();
         s_cam_trace.releaseGpuResources();
         s_temporal_resources_device = device.Get();
     }
@@ -17255,7 +17596,8 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
 
     const bool vis02DevMode = edpe::Config::instance().devMode;
     const bool vis02R24G8 = isVis02R24G8Active();
-    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode || vis02R24G8)) {
+    const bool gpu01Active = immediate && s_gpu01_timer_active.load(std::memory_order_relaxed);
+    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode || vis02R24G8 || gpu01Active)) {
         s_station_opt_shadow_tracker.onOMSetRenderTargets(count, targets, dsv);
         if (vis02R24G8) {
             const bool nowSun = s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
@@ -17266,7 +17608,10 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
             probeVis02SunShadowBind(context, dsv);
         }
     }
-    if (immediate && s_gpu01_timer_active.load(std::memory_order_relaxed)) {
+    if (gpu01Active) {
+        const bool nowSun = s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
+            static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow);
+        s_gpu05_probe.onSunShadowBindState(context, nowSun, dsv);
         const uint32_t swapW = s_swapchain_width.load(std::memory_order_relaxed);
         const uint32_t swapH = s_swapchain_height.load(std::memory_order_relaxed);
         const auto effScene = edpe::resolveEffectiveSceneSize(
@@ -17345,7 +17690,8 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
     }
     const bool vis02DevMode = edpe::Config::instance().devMode;
     const bool vis02R24G8 = isVis02R24G8Active();
-    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode || vis02R24G8)) {
+    const bool gpu01Active = immediate && s_gpu01_timer_active.load(std::memory_order_relaxed);
+    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode || vis02R24G8 || gpu01Active)) {
         s_station_opt_shadow_tracker.onOMSetRenderTargets(numRTVs, targets, dsv);
         if (vis02R24G8) {
             const bool nowSun = s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
@@ -17356,7 +17702,10 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
             probeVis02SunShadowBind(context, dsv);
         }
     }
-    if (immediate && s_gpu01_timer_active.load(std::memory_order_relaxed)) {
+    if (gpu01Active) {
+        const bool nowSun = s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
+            static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow);
+        s_gpu05_probe.onSunShadowBindState(context, nowSun, dsv);
         const uint32_t swapW = s_swapchain_width.load(std::memory_order_relaxed);
         const uint32_t swapH = s_swapchain_height.load(std::memory_order_relaxed);
         const auto effScene = edpe::resolveEffectiveSceneSize(
@@ -17853,6 +18202,11 @@ void STDMETHODCALLTYPE observedClearDepthStencilView(
     UINT8 Stencil) {
     const ClearDepthStencilViewFn forward = resolveOriginalClearDepthStencilView(context);
     if (pDepthStencilView && isObservedImmediateContext(context)) {
+        if (s_gpu01_timer_active.load(std::memory_order_relaxed) &&
+            s_station_opt_shadow_tracker.classifyDsv(pDepthStencilView) ==
+                edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow) {
+            s_gpu05_probe.onSunShadowClear(context, pDepthStencilView, ClearFlags, Depth);
+        }
         if ((ClearFlags & D3D11_CLEAR_DEPTH) != 0u && edpe::station_opt::isConcourseDiagActive()) {
             const auto kind = s_station_opt_shadow_tracker.classifyDsv(pDepthStencilView);
             if (kind == edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow) {
@@ -17884,8 +18238,12 @@ void STDMETHODCALLTYPE observedClearState(ID3D11DeviceContext* context) {
             s_vis02_saved_orig_rs.Reset();
             s_vis02_rs_swapped = false;
         }
-        if (edpe::Config::instance().devMode || isVis02R24G8Active()) {
+        if (edpe::Config::instance().devMode || isVis02R24G8Active() ||
+            s_gpu01_timer_active.load(std::memory_order_relaxed)) {
             s_station_opt_shadow_tracker.onOMSetRenderTargets(0u, nullptr, nullptr);
+        }
+        if (s_gpu01_timer_active.load(std::memory_order_relaxed)) {
+            s_gpu05_probe.onSunShadowBindState(context, false, nullptr);
         }
     }
     invalidatePrimaryShadowIfCtx(context);
@@ -19133,7 +19491,9 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
     }
     if (!(flags & DXGI_PRESENT_TEST) && observed_swap_chain == swap_chain) {
         s_gpu_pass_timer.endFrame();
-        s_gpu01_pass_timer.onFrameEnd(observed_context.load(std::memory_order_acquire), frame);
+        ID3D11DeviceContext* endCtx = observed_context.load(std::memory_order_acquire);
+        s_gpu01_pass_timer.onFrameEnd(endCtx, frame);
+        s_gpu05_probe.onFrameEnd(endCtx, frame, hud_draw_probe_active.load(std::memory_order_relaxed));
         auto& prof = edpe::Profiler::instance();
         if (prof.onFrameEnd()) {
             const float cpuMap = prof.getAvgMs(edpe::ProfileZone::MapUnmap);
@@ -19919,6 +20279,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     original_dispatch_indirect.store(nullptr, std::memory_order_release);
     s_gpu01_timer_active.store(false, std::memory_order_release);
     s_gpu01_pass_timer.reset();
+    s_gpu05_probe.reset();
     original_clear_dsv.store(nullptr, std::memory_order_release);
     original_clear_state.store(nullptr, std::memory_order_release);
     s_station_opt_write_mask.reset();
