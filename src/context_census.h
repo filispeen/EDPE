@@ -166,4 +166,6 @@ void ContextCensusSetHudDebugMode(int mode);
 int ContextCensusGetHudDebugMode();
 float ContextCensusGetHudMaskCoverage();
 unsigned ContextCensusGetHudDrawsReplayed();
+void ContextCensusSetAmortizeSunShadowC2(bool enabled);
+bool ContextCensusGetAmortizeSunShadowC2();
 

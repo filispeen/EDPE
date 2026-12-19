@@ -22,6 +22,7 @@
 #include "shader_probe.h"
 #include "shadow_atlas_probe.h"
 #include "shadow_cascade_probe.h"
+#include "shadow_cascade_amortize.h"
 #include "shadow_atlas_upgrade.h"
 #include "temporal_math.h"
 #include "upscaler_backend.h"
@@ -224,6 +225,9 @@ std::atomic<ClearStateFn> original_clear_state{nullptr};
 std::atomic<ClearStateFn> s_primary_orig_clear_state{nullptr};
 static edpe::station_opt::DrawWriteMaskCache s_station_opt_write_mask;
 static edpe::station_opt::SunShadowCascadeTracker s_station_opt_shadow_tracker;
+static std::atomic<bool> s_gpu05_amortize_enabled{false};
+static void gpu05AmortizerOnCameraSample(const edpe::gpu05::CameraMotionSample& sample);
+static CopySubresourceRegionFn resolveOriginalCopySubresourceRegion(ID3D11DeviceContext* context);
 std::atomic<SwapDeviceContextStateFn> original_swap_ctx_state{nullptr};
 std::atomic<SwapDeviceContextStateFn> s_primary_orig_swap_ctx_state{nullptr};
 std::atomic<ExecuteCommandListFn> original_execute_command_list{nullptr};
@@ -1441,6 +1445,22 @@ inline void commitMainCamera(unsigned long long rendered_frame, bool& out_scene_
     }
     s_last_committed_scene_cut = out_scene_cut;
 
+    {
+        edpe::gpu05::CameraMotionSample camSample{};
+        camSample.valid = (s_camera_now.scaleX > 0.0f);
+        if (camSample.valid && s_camera_previous.scaleX > 0.0f) {
+            const edpe::CameraDelta td = edpe::cameraDelta(s_camera_previous, s_camera_now);
+            camSample.rotDeg = static_cast<float>(td.rotationDeg);
+            camSample.moveDist = static_cast<float>(td.translation);
+        }
+        camSample.sceneCut = out_scene_cut;
+        camSample.teleportHold = s_last_committed_teleport_hold;
+        camSample.originReanchor = s_last_committed_origin_reanchor;
+        camSample.cameraFallback = s_last_committed_camera_fallback;
+        camSample.cameraReset = s_camera_reset;
+        gpu05AmortizerOnCameraSample(camSample);
+    }
+
     const auto& traceCfg = edpe::Config::instance();
     if (traceCfg.cameraTraceEnabled && !s_cam_trace.finished) {
         if (s_frame_cam_trace.frame != rendered_frame) {
@@ -2566,6 +2586,292 @@ struct Gpu05ShadowCascadeProbe {
     }
 };
 static Gpu05ShadowCascadeProbe s_gpu05_probe;
+
+struct Gpu05ShadowCascadeAmortizer {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> cacheTex;
+    ID3D11Device* cacheDevice = nullptr;
+    edpe::gpu05::ShadowCascadeAtlasDesc cacheDesc{};
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> activeAtlasTex;
+    uint32_t boundAtlasW = 0u;
+    uint32_t boundAtlasH = 0u;
+    bool inSunShadow = false;
+    bool allocFailLogged = false;
+    edpe::gpu05::ShadowCascadeAmortizeController controller;
+
+    static void copySubresourceRegionDirect(
+        ID3D11DeviceContext* ctx,
+        ID3D11Resource* dstRes,
+        UINT dstSubres,
+        UINT dstX,
+        UINT dstY,
+        UINT dstZ,
+        ID3D11Resource* srcRes,
+        UINT srcSubres,
+        const D3D11_BOX* srcBox) {
+        if (!ctx || !dstRes || !srcRes) return;
+        const CopySubresourceRegionFn forward = resolveOriginalCopySubresourceRegion(ctx);
+        if (forward) {
+            forward(ctx, dstRes, dstSubres, dstX, dstY, dstZ, srcRes, srcSubres, srcBox);
+        } else {
+            ctx->CopySubresourceRegion(dstRes, dstSubres, dstX, dstY, dstZ, srcRes, srcSubres, srcBox);
+        }
+    }
+
+    static bool extractAtlasInfo(
+        ID3D11DepthStencilView* dsv,
+        Microsoft::WRL::ComPtr<ID3D11Texture2D>& outTex,
+        edpe::gpu05::ShadowCascadeAtlasDesc& outDesc) {
+        outTex.Reset();
+        outDesc = {};
+        if (!dsv) return false;
+        Microsoft::WRL::ComPtr<ID3D11Resource> res;
+        dsv->GetResource(&res);
+        if (!res) return false;
+        if (FAILED(res.As(&outTex)) || !outTex) return false;
+        D3D11_TEXTURE2D_DESC td{};
+        outTex->GetDesc(&td);
+        outDesc.width = td.Width;
+        outDesc.height = td.Height;
+        outDesc.dxgiFormat = static_cast<uint32_t>(td.Format);
+        outDesc.sampleCount = td.SampleDesc.Count;
+        outDesc.mipLevels = td.MipLevels;
+        outDesc.arraySize = td.ArraySize;
+        outDesc.texPtr = reinterpret_cast<uintptr_t>(outTex.Get());
+        return true;
+    }
+
+    void syncEnabled() {
+        const bool enabled = s_gpu05_amortize_enabled.load(std::memory_order_relaxed);
+        if (controller.isEnabled() != enabled) {
+            controller.setEnabled(enabled);
+        }
+    }
+
+    bool ensureCacheTex(ID3D11Device* dev, const edpe::gpu05::ShadowCascadeAtlasDesc& desc) {
+        if (!dev || !desc.isValidHorizontalStrip()) return false;
+        if (cacheTex &&
+            cacheDevice == dev &&
+            cacheDesc.height == desc.height &&
+            cacheDesc.dxgiFormat == desc.dxgiFormat) {
+            return true;
+        }
+        cacheTex.Reset();
+        cacheDevice = nullptr;
+        cacheDesc = {};
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = desc.height;
+        td.Height = desc.height;
+        td.MipLevels = 1u;
+        td.ArraySize = 1u;
+        td.Format = static_cast<DXGI_FORMAT>(desc.dxgiFormat);
+        td.SampleDesc.Count = 1u;
+        td.SampleDesc.Quality = 0u;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        td.CPUAccessFlags = 0u;
+        td.MiscFlags = 0u;
+
+        const HRESULT hr = dev->CreateTexture2D(&td, nullptr, &cacheTex);
+        if (FAILED(hr) || !cacheTex) {
+            cacheTex.Reset();
+            if (!allocFailLogged) {
+                allocFailLogged = true;
+                wchar_t msg[192]{};
+                _snwprintf_s(
+                    msg, _countof(msg), _TRUNCATE,
+                    L"EDPE WARN: GPU-05 C2 cache CreateTexture2D failed hr=0x%08X (%ux%u fmt=%u); failing open",
+                    static_cast<unsigned>(hr),
+                    static_cast<unsigned>(desc.height),
+                    static_cast<unsigned>(desc.height),
+                    static_cast<unsigned>(desc.dxgiFormat));
+                EdpeLog(msg);
+            }
+            return false;
+        }
+        cacheDevice = dev;
+        cacheDesc = desc;
+        return true;
+    }
+
+    void onCameraSample(const edpe::gpu05::CameraMotionSample& sample) {
+        syncEnabled();
+        controller.onCameraSample(sample);
+    }
+
+    void onAfterSunShadowClear(
+        ID3D11DeviceContext* ctx,
+        ID3D11DepthStencilView* dsv,
+        UINT clearFlags,
+        bool drawHooksArmed,
+        bool stationOptSkipping) {
+        syncEnabled();
+        if (!s_gpu05_amortize_enabled.load(std::memory_order_relaxed)) return;
+        if (!ctx || !dsv || !isObservedImmediateContext(ctx)) return;
+        if (g_is_evaluating_upscaler.load(std::memory_order_relaxed) ||
+            s_in_edpe_present.load(std::memory_order_relaxed)) {
+            return;
+        }
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> atlasTex;
+        edpe::gpu05::ShadowCascadeAtlasDesc desc{};
+        if (!extractAtlasInfo(dsv, atlasTex, desc)) {
+            controller.invalidateCache();
+            return;
+        }
+        const bool clearHasDepth = (clearFlags & D3D11_CLEAR_DEPTH) != 0u;
+        const auto decision = controller.onSunShadowClear(
+            desc, clearHasDepth, drawHooksArmed, stationOptSkipping);
+        if (decision == edpe::gpu05::ClearDecision::RestoreC2FromCache) {
+            Microsoft::WRL::ComPtr<ID3D11Device> dev;
+            ctx->GetDevice(&dev);
+            if (dev && cacheTex && cacheDevice == dev.Get() &&
+                cacheDesc.height == desc.height &&
+                cacheDesc.dxgiFormat == desc.dxgiFormat) {
+                const UINT cell = desc.height;
+                const D3D11_BOX srcBox{0u, 0u, 0u, cell, cell, 1u};
+                copySubresourceRegionDirect(
+                    ctx, atlasTex.Get(), 0u, 2u * cell, 0u, 0u,
+                    cacheTex.Get(), 0u, &srcBox);
+                controller.confirmRestoreSucceeded();
+            } else {
+                controller.onRestoreFailed();
+            }
+        }
+    }
+
+    void onSunShadowBindState(
+        ID3D11DeviceContext* ctx,
+        bool isNowSunShadow,
+        ID3D11DepthStencilView* dsv) {
+        syncEnabled();
+        if (!ctx || !isObservedImmediateContext(ctx)) return;
+        if (g_is_evaluating_upscaler.load(std::memory_order_relaxed) ||
+            s_in_edpe_present.load(std::memory_order_relaxed)) {
+            return;
+        }
+        if (inSunShadow && !isNowSunShadow) {
+            if (s_gpu05_amortize_enabled.load(std::memory_order_relaxed) &&
+                controller.onLeaveSunShadow() == edpe::gpu05::SaveDecision::SaveC2ToCache) {
+                const auto& desc = controller.currentFrameAtlas();
+                Microsoft::WRL::ComPtr<ID3D11Device> dev;
+                ctx->GetDevice(&dev);
+                if (dev && activeAtlasTex &&
+                    reinterpret_cast<uintptr_t>(activeAtlasTex.Get()) == desc.texPtr &&
+                    ensureCacheTex(dev.Get(), desc)) {
+                    const UINT cell = desc.height;
+                    const D3D11_BOX srcBox{2u * cell, 0u, 0u, 3u * cell, cell, 1u};
+                    copySubresourceRegionDirect(
+                        ctx, cacheTex.Get(), 0u, 0u, 0u, 0u,
+                        activeAtlasTex.Get(), 0u, &srcBox);
+                    controller.confirmSaveSucceeded(desc);
+                } else {
+                    controller.onSaveFailed();
+                }
+            }
+        }
+        inSunShadow = isNowSunShadow;
+        if (!isNowSunShadow || !dsv) {
+            activeAtlasTex.Reset();
+            boundAtlasW = 0u;
+            boundAtlasH = 0u;
+            return;
+        }
+        edpe::gpu05::ShadowCascadeAtlasDesc desc{};
+        if (extractAtlasInfo(dsv, activeAtlasTex, desc)) {
+            boundAtlasW = desc.width;
+            boundAtlasH = desc.height;
+        } else {
+            activeAtlasTex.Reset();
+            boundAtlasW = 0u;
+            boundAtlasH = 0u;
+        }
+    }
+
+    bool shouldSkipSunShadowDraw(ID3D11DeviceContext* ctx) {
+        if (!s_gpu05_amortize_enabled.load(std::memory_order_relaxed)) return false;
+        if (!inSunShadow || !ctx || boundAtlasW == 0u || boundAtlasH == 0u) return false;
+        if (g_is_evaluating_upscaler.load(std::memory_order_relaxed) ||
+            s_in_edpe_present.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        UINT vpCount = 1u;
+        D3D11_VIEWPORT vp{};
+        ctx->RSGetViewports(&vpCount, &vp);
+        if (vpCount == 0u) return false;
+        const auto bucket = edpe::gpu05::classifyShadowCascadeViewport(
+            boundAtlasW, boundAtlasH, vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height);
+        return controller.shouldSkipDraw(bucket);
+    }
+
+    void onFrameEnd(unsigned long long frame) {
+        syncEnabled();
+        const bool enabled = s_gpu05_amortize_enabled.load(std::memory_order_relaxed);
+        controller.onFrameEnd();
+        const bool timerActive = s_gpu01_timer_active.load(std::memory_order_relaxed);
+        if (!timerActive) {
+            if (controller.windowFrameCount() >= 300u) {
+                (void)controller.takeSummary();
+            }
+            return;
+        }
+        if (controller.windowFrameCount() >= 300u) {
+            const auto sum = controller.takeSummary();
+            if (enabled || sum.skippedFrames > 0u || sum.restores > 0u || sum.saves > 0u) {
+                const double skipPct = (sum.totalFrames > 0u)
+                    ? (100.0 * static_cast<double>(sum.skippedFrames) / static_cast<double>(sum.totalFrames))
+                    : 0.0;
+                const double invFrames = (sum.totalFrames > 0u)
+                    ? (1.0 / static_cast<double>(sum.totalFrames))
+                    : 0.0;
+                wchar_t msg[384]{};
+                _snwprintf_s(
+                    msg, _countof(msg), _TRUNCATE,
+                    L"EDPE PROFILE_SUB (300f GPU-05 AMORTIZE) frame=%llu active=%d | skipped=%u/%u (%.1f%%) cad(1/2/4)=%u/%u/%u | c2Skip=%.1f/f c2Rend=%.1f/f | restores=%u saves=%u inval=%u fb=%u",
+                    frame,
+                    enabled ? 1 : 0,
+                    static_cast<unsigned>(sum.skippedFrames),
+                    static_cast<unsigned>(sum.totalFrames),
+                    skipPct,
+                    static_cast<unsigned>(sum.cadenceFullFrames),
+                    static_cast<unsigned>(sum.cadenceHalfFrames),
+                    static_cast<unsigned>(sum.cadenceQuarterFrames),
+                    static_cast<double>(sum.c2DrawsSkipped) * invFrames,
+                    static_cast<double>(sum.c2DrawsRendered) * invFrames,
+                    static_cast<unsigned>(sum.restores),
+                    static_cast<unsigned>(sum.saves),
+                    static_cast<unsigned>(sum.invalidations),
+                    static_cast<unsigned>(sum.fallbackCount));
+                EdpeLog(msg);
+            }
+        }
+    }
+
+    void reset() {
+        cacheTex.Reset();
+        cacheDevice = nullptr;
+        cacheDesc = {};
+        activeAtlasTex.Reset();
+        boundAtlasW = 0u;
+        boundAtlasH = 0u;
+        inSunShadow = false;
+        allocFailLogged = false;
+        controller.reset();
+        controller.setEnabled(s_gpu05_amortize_enabled.load(std::memory_order_relaxed));
+    }
+};
+static Gpu05ShadowCascadeAmortizer s_gpu05_amortizer;
+
+static void gpu05AmortizerOnCameraSample(const edpe::gpu05::CameraMotionSample& sample) {
+    s_gpu05_amortizer.onCameraSample(sample);
+}
+
+void ContextCensusSetAmortizeSunShadowC2(bool enabled) {
+    s_gpu05_amortize_enabled.store(enabled, std::memory_order_release);
+}
+
+bool ContextCensusGetAmortizeSunShadowC2() {
+    return s_gpu05_amortize_enabled.load(std::memory_order_acquire);
+}
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_early_color_snapshot;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_depth_snapshot;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_hud_mask_snapshot;
@@ -8557,6 +8863,13 @@ static inline StationOptDrawAction evaluateStationOptDrawGate(
         edpe::station_opt::noteSunShadowDrawSkipped();
         return StationOptDrawAction::Skip;
     }
+    if (!skipShadow &&
+        s_gpu05_amortize_enabled.load(std::memory_order_relaxed) &&
+        s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
+            static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow) &&
+        s_gpu05_amortizer.shouldSkipSunShadowDraw(context)) {
+        return StationOptDrawAction::Skip;
+    }
     if (s_gpu01_timer_active.load(std::memory_order_relaxed) &&
         s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
             static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow)) {
@@ -9571,7 +9884,8 @@ static inline bool areDrawAndOmHooksIntact(void** tbl, bool checkVsCb) {
     }
     if (s_cb0_deferred_vp_jitter_active.load(std::memory_order_acquire) ||
         edpe::station_opt::shouldSkipSunDraw() ||
-        edpe::station_opt::shouldSkipSunShadowCascade()) {
+        edpe::station_opt::shouldSkipSunShadowCascade() ||
+        s_gpu05_amortize_enabled.load(std::memory_order_relaxed)) {
         if (tbl[kDrawIndexed] != reinterpret_cast<void*>(&observedDrawIndexed) ||
             tbl[kDraw] != reinterpret_cast<void*>(&observedDraw) ||
             tbl[kDrawIndexedInstanced] != reinterpret_cast<void*>(&observedDrawIndexedInstanced) ||
@@ -9647,7 +9961,8 @@ void rearmHudDrawProbe(ID3D11DeviceContext* activeCtx) {
 
     const bool hudProbeActive = hud_draw_probe_active.load(std::memory_order_acquire);
     const bool stationOptDrawsActive = edpe::station_opt::shouldSkipSunDraw() ||
-        edpe::station_opt::shouldSkipSunShadowCascade();
+        edpe::station_opt::shouldSkipSunShadowCascade() ||
+        s_gpu05_amortize_enabled.load(std::memory_order_relaxed);
     const bool deferredVpActive = s_cb0_deferred_vp_jitter_active.load(std::memory_order_acquire) ||
         stationOptDrawsActive;
     const bool needDraws = (hudProbeActive && isHudDrawInterceptWindowActive()) || deferredVpActive;
@@ -14374,6 +14689,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_gpu_pass_timer.reset();
         s_gpu01_pass_timer.reset();
         s_gpu05_probe.reset();
+        s_gpu05_amortizer.reset();
         s_cam_trace.releaseGpuResources();
         s_temporal_resources_device = device.Get();
     }
@@ -17597,15 +17913,26 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
     const bool vis02DevMode = edpe::Config::instance().devMode;
     const bool vis02R24G8 = isVis02R24G8Active();
     const bool gpu01Active = immediate && s_gpu01_timer_active.load(std::memory_order_relaxed);
-    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode || vis02R24G8 || gpu01Active)) {
+    const bool gpu05Amortize = immediate && s_gpu05_amortize_enabled.load(std::memory_order_relaxed);
+    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode || vis02R24G8 || gpu01Active || gpu05Amortize || s_gpu05_amortizer.inSunShadow)) {
         s_station_opt_shadow_tracker.onOMSetRenderTargets(count, targets, dsv);
+        const bool nowSun = s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
+            static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow);
         if (vis02R24G8) {
-            const bool nowSun = s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
-                static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow);
             applyVis02SunShadowRsTransition(context, nowSun);
         }
         if (vis02DevMode) {
             probeVis02SunShadowBind(context, dsv);
+        }
+        if (gpu05Amortize || s_gpu05_amortizer.inSunShadow) {
+            s_gpu05_amortizer.onSunShadowBindState(context, nowSun, dsv);
+            if (gpu05Amortize && (nowSun || !hud_draw_hook_mask)) {
+                if (!hud_draw_hook_mask) {
+                    beginHudDrawProbe();
+                } else {
+                    rearmHudDrawProbeFast(context);
+                }
+            }
         }
     }
     if (gpu01Active) {
@@ -17691,15 +18018,26 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
     const bool vis02DevMode = edpe::Config::instance().devMode;
     const bool vis02R24G8 = isVis02R24G8Active();
     const bool gpu01Active = immediate && s_gpu01_timer_active.load(std::memory_order_relaxed);
-    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode || vis02R24G8 || gpu01Active)) {
+    const bool gpu05Amortize = immediate && s_gpu05_amortize_enabled.load(std::memory_order_relaxed);
+    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode || vis02R24G8 || gpu01Active || gpu05Amortize || s_gpu05_amortizer.inSunShadow)) {
         s_station_opt_shadow_tracker.onOMSetRenderTargets(numRTVs, targets, dsv);
+        const bool nowSun = s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
+            static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow);
         if (vis02R24G8) {
-            const bool nowSun = s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
-                static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow);
             applyVis02SunShadowRsTransition(context, nowSun);
         }
         if (vis02DevMode) {
             probeVis02SunShadowBind(context, dsv);
+        }
+        if (gpu05Amortize || s_gpu05_amortizer.inSunShadow) {
+            s_gpu05_amortizer.onSunShadowBindState(context, nowSun, dsv);
+            if (gpu05Amortize && (nowSun || !hud_draw_hook_mask)) {
+                if (!hud_draw_hook_mask) {
+                    beginHudDrawProbe();
+                } else {
+                    rearmHudDrawProbeFast(context);
+                }
+            }
         }
     }
     if (gpu01Active) {
@@ -18201,10 +18539,17 @@ void STDMETHODCALLTYPE observedClearDepthStencilView(
     FLOAT Depth,
     UINT8 Stencil) {
     const ClearDepthStencilViewFn forward = resolveOriginalClearDepthStencilView(context);
-    if (pDepthStencilView && isObservedImmediateContext(context)) {
-        if (s_gpu01_timer_active.load(std::memory_order_relaxed) &&
-            s_station_opt_shadow_tracker.classifyDsv(pDepthStencilView) ==
-                edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow) {
+    const bool immediate = pDepthStencilView && isObservedImmediateContext(context);
+    const bool stationOptSkip = edpe::station_opt::shouldSkipSunShadowCascade();
+    bool isSunShadowDsv = false;
+    if (immediate) {
+        const bool gpu01Active = s_gpu01_timer_active.load(std::memory_order_relaxed);
+        const bool gpu05Amortize = s_gpu05_amortize_enabled.load(std::memory_order_relaxed);
+        if (gpu01Active || gpu05Amortize) {
+            isSunShadowDsv = (s_station_opt_shadow_tracker.classifyDsv(pDepthStencilView) ==
+                edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow);
+        }
+        if (gpu01Active && isSunShadowDsv) {
             s_gpu05_probe.onSunShadowClear(context, pDepthStencilView, ClearFlags, Depth);
         }
         if ((ClearFlags & D3D11_CLEAR_DEPTH) != 0u && edpe::station_opt::isConcourseDiagActive()) {
@@ -18216,8 +18561,7 @@ void STDMETHODCALLTYPE observedClearDepthStencilView(
             }
         }
         const auto ov = s_station_opt_shadow_tracker.onClearDepthStencilView(
-            pDepthStencilView, ClearFlags, Depth,
-            edpe::station_opt::shouldSkipSunShadowCascade());
+            pDepthStencilView, ClearFlags, Depth, stationOptSkip);
         if (ov.overrideDepth) {
             edpe::station_opt::noteSunShadowClearOverride(Depth, ov.occludedDepth);
             Depth = ov.occludedDepth;
@@ -18225,6 +18569,9 @@ void STDMETHODCALLTYPE observedClearDepthStencilView(
     }
     if (forward) {
         forward(context, pDepthStencilView, ClearFlags, Depth, Stencil);
+    }
+    if (immediate && isSunShadowDsv && s_gpu05_amortize_enabled.load(std::memory_order_relaxed)) {
+        s_gpu05_amortizer.onAfterSunShadowClear(context, pDepthStencilView, ClearFlags, hud_draw_probe_active.load(std::memory_order_relaxed), stationOptSkip);
     }
 }
 
@@ -18239,11 +18586,16 @@ void STDMETHODCALLTYPE observedClearState(ID3D11DeviceContext* context) {
             s_vis02_rs_swapped = false;
         }
         if (edpe::Config::instance().devMode || isVis02R24G8Active() ||
-            s_gpu01_timer_active.load(std::memory_order_relaxed)) {
+            s_gpu01_timer_active.load(std::memory_order_relaxed) ||
+            s_gpu05_amortize_enabled.load(std::memory_order_relaxed) ||
+            s_gpu05_amortizer.inSunShadow) {
             s_station_opt_shadow_tracker.onOMSetRenderTargets(0u, nullptr, nullptr);
         }
         if (s_gpu01_timer_active.load(std::memory_order_relaxed)) {
             s_gpu05_probe.onSunShadowBindState(context, false, nullptr);
+        }
+        if (s_gpu05_amortize_enabled.load(std::memory_order_relaxed) || s_gpu05_amortizer.inSunShadow) {
+            s_gpu05_amortizer.onSunShadowBindState(context, false, nullptr);
         }
     }
     invalidatePrimaryShadowIfCtx(context);
@@ -18731,8 +19083,13 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         s_station_opt_shadow_tracker.onPresentBoundary();
         edpe::station_opt::onPresentBoundary();
         if (edpe::station_opt::shouldSkipSunDraw() ||
-            edpe::station_opt::shouldSkipSunShadowCascade()) {
-            rearmHudDrawProbeFast(activeSceneContext());
+            edpe::station_opt::shouldSkipSunShadowCascade() ||
+            s_gpu05_amortize_enabled.load(std::memory_order_relaxed)) {
+            if (!hud_draw_hook_mask) {
+                beginHudDrawProbe();
+            } else {
+                rearmHudDrawProbeFast(activeSceneContext());
+            }
         }
     }
     struct PresentScopeGuard {
@@ -18747,7 +19104,8 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         const bool rec_active = edpe::UpscalerManager::instance().isReconstructionActive() ||
                                 s_jitter_debug_view.load(std::memory_order_relaxed) ||
                                 s_hud_debug_view.load(std::memory_order_relaxed) ||
-                                edpe::FgRuntime::instance().isMotionNeeded();
+                                edpe::FgRuntime::instance().isMotionNeeded() ||
+                                s_gpu05_amortize_enabled.load(std::memory_order_relaxed);
         if (!rec_active && hud_draw_hook_mask) {
             endHudDrawProbe();
         }
@@ -19494,6 +19852,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         ID3D11DeviceContext* endCtx = observed_context.load(std::memory_order_acquire);
         s_gpu01_pass_timer.onFrameEnd(endCtx, frame);
         s_gpu05_probe.onFrameEnd(endCtx, frame, hud_draw_probe_active.load(std::memory_order_relaxed));
+        s_gpu05_amortizer.onFrameEnd(frame);
         auto& prof = edpe::Profiler::instance();
         if (prof.onFrameEnd()) {
             const float cpuMap = prof.getAvgMs(edpe::ProfileZone::MapUnmap);
@@ -20280,6 +20639,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     s_gpu01_timer_active.store(false, std::memory_order_release);
     s_gpu01_pass_timer.reset();
     s_gpu05_probe.reset();
+    s_gpu05_amortizer.reset();
     original_clear_dsv.store(nullptr, std::memory_order_release);
     original_clear_state.store(nullptr, std::memory_order_release);
     s_station_opt_write_mask.reset();
