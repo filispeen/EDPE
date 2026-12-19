@@ -2008,7 +2008,7 @@ struct Gpu01HardwareTimer {
         closeOpenRaster(ctx, slot);
         if (slot.tsCursor + 3u <= kMaxTimestamps && slot.spanCount < kMaxSpans) {
             uint64_t shaderHash = 0u;
-            if (bucket == edpe::Gpu01Bucket::DeferredLight) {
+            if (edpe::shouldTrackGpu01RasterShader(bucket, sig)) {
                 Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
                 ctx->PSGetShader(&ps, nullptr, nullptr);
                 shaderHash = lookupPixelShaderHashForProfiler(ps.Get());
@@ -2033,7 +2033,7 @@ struct Gpu01HardwareTimer {
         }
         auto& slot = ring[writeIdx];
         if (!slot.open || activeContext != ctx || !slot.hasOpenRaster ||
-            slot.openBucket != edpe::Gpu01Bucket::DeferredLight) {
+            !edpe::shouldTrackGpu01RasterShader(slot.openBucket, slot.openSig)) {
             return;
         }
         const uint64_t nextHash = lookupPixelShaderHashForProfiler(ps);
@@ -2187,23 +2187,39 @@ struct Gpu01HardwareTimer {
                 }
 
                 if (sum.topShaderCount > 0u) {
-                    wchar_t shMsg[1024];
+                    wchar_t shMsg[2048];
                     int pos = swprintf_s(shMsg, L"EDPE PROFILE_SUB (300f GPU-01 SHADERS) frame=%llu |", frame);
-                    for (size_t i = 0; i < sum.topShaderCount && pos > 0 && pos < 950; ++i) {
+                    for (size_t i = 0; i < sum.topShaderCount && pos > 0 && pos < 1940; ++i) {
                         const auto& e = sum.topShaders[i];
                         const wchar_t* bucketStr = L"OthCS";
                         if (e.key.bucket == edpe::Gpu01Bucket::DeferredLight) {
                             bucketStr = L"DefLight";
                         } else if (e.key.bucket == edpe::Gpu01Bucket::Ssao) {
                             bucketStr = L"SSAO";
+                        } else if (e.key.bucket == edpe::Gpu01Bucket::OtherRaster) {
+                            bucketStr = L"OthRas";
                         }
                         const wchar_t* stageStr = (e.key.kind == edpe::Gpu01PassKind::Cs) ? L"CS" : L"PS";
-                        const int written = swprintf_s(
-                            shMsg + pos, static_cast<size_t>(1024 - pos),
-                            L" #%zu:%ls/%ls(0x%016llX)=%.2fms(%.1f)",
-                            i + 1u, bucketStr, stageStr,
-                            static_cast<unsigned long long>(e.key.hash),
-                            e.avgMs, e.avgSpans);
+                        int written = 0;
+                        if (e.key.kind == edpe::Gpu01PassKind::Cs) {
+                            written = _snwprintf_s(
+                                shMsg + pos, static_cast<size_t>(2048 - pos), _TRUNCATE,
+                                L" #%zu:%ls/%ls(0x%016llX)=%.2fms(%.1f)",
+                                i + 1u, bucketStr, stageStr,
+                                static_cast<unsigned long long>(e.key.hash),
+                                e.avgMs, e.avgSpans);
+                        } else {
+                            written = _snwprintf_s(
+                                shMsg + pos, static_cast<size_t>(2048 - pos), _TRUNCATE,
+                                L" #%zu:%ls/%ls(0x%016llX %ux%u f=%u r=%u)=%.2fms(%.1f)",
+                                i + 1u, bucketStr, stageStr,
+                                static_cast<unsigned long long>(e.key.hash),
+                                static_cast<unsigned>(e.key.sig.width),
+                                static_cast<unsigned>(e.key.sig.height),
+                                static_cast<unsigned>(e.key.sig.format),
+                                static_cast<unsigned>(e.key.sig.rtvCount),
+                                e.avgMs, e.avgSpans);
+                        }
                         if (written <= 0) break;
                         pos += written;
                     }
@@ -17251,10 +17267,15 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
         }
     }
     if (immediate && s_gpu01_timer_active.load(std::memory_order_relaxed)) {
-        s_gpu01_pass_timer.onRasterBind(context, count, targets, dsv,
+        const uint32_t swapW = s_swapchain_width.load(std::memory_order_relaxed);
+        const uint32_t swapH = s_swapchain_height.load(std::memory_order_relaxed);
+        const auto effScene = edpe::resolveEffectiveSceneSize(
+            s_observed_scene_width.load(std::memory_order_relaxed),
+            s_observed_scene_height.load(std::memory_order_relaxed),
             motion_depth_snapshot_width, motion_depth_snapshot_height,
-            s_swapchain_width.load(std::memory_order_relaxed),
-            s_swapchain_height.load(std::memory_order_relaxed));
+            swapW, swapH);
+        s_gpu01_pass_timer.onRasterBind(context, count, targets, dsv,
+            effScene.width, effScene.height, swapW, swapH);
     }
     observeDepthStencilView(context, count, targets, dsv, immediate, ctxData);
 }
@@ -17336,10 +17357,15 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
         }
     }
     if (immediate && s_gpu01_timer_active.load(std::memory_order_relaxed)) {
-        s_gpu01_pass_timer.onRasterBind(context, numRTVs, targets, dsv,
+        const uint32_t swapW = s_swapchain_width.load(std::memory_order_relaxed);
+        const uint32_t swapH = s_swapchain_height.load(std::memory_order_relaxed);
+        const auto effScene = edpe::resolveEffectiveSceneSize(
+            s_observed_scene_width.load(std::memory_order_relaxed),
+            s_observed_scene_height.load(std::memory_order_relaxed),
             motion_depth_snapshot_width, motion_depth_snapshot_height,
-            s_swapchain_width.load(std::memory_order_relaxed),
-            s_swapchain_height.load(std::memory_order_relaxed));
+            swapW, swapH);
+        s_gpu01_pass_timer.onRasterBind(context, numRTVs, targets, dsv,
+            effScene.width, effScene.height, swapW, swapH);
     }
     observeDepthStencilView(context, numRTVs, targets, dsv, immediate, ctxData);
 }
@@ -17531,10 +17557,15 @@ void STDMETHODCALLTYPE observedDispatch(
         forward(context, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
         return;
     }
+    const uint32_t swapW = s_swapchain_width.load(std::memory_order_relaxed);
+    const uint32_t swapH = s_swapchain_height.load(std::memory_order_relaxed);
+    const auto effScene = edpe::resolveEffectiveSceneSize(
+        s_observed_scene_width.load(std::memory_order_relaxed),
+        s_observed_scene_height.load(std::memory_order_relaxed),
+        motion_depth_snapshot_width, motion_depth_snapshot_height,
+        swapW, swapH);
     const auto sc = s_gpu01_pass_timer.beginCompute(
-        context, motion_depth_snapshot_width, motion_depth_snapshot_height,
-        s_swapchain_width.load(std::memory_order_relaxed),
-        s_swapchain_height.load(std::memory_order_relaxed));
+        context, effScene.width, effScene.height, swapW, swapH);
     forward(context, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
     s_gpu01_pass_timer.endCompute(context, sc);
 }
@@ -17548,10 +17579,15 @@ void STDMETHODCALLTYPE observedDispatchIndirect(
         forward(context, pBufferForArgs, AlignedByteOffsetForArgs);
         return;
     }
+    const uint32_t swapW = s_swapchain_width.load(std::memory_order_relaxed);
+    const uint32_t swapH = s_swapchain_height.load(std::memory_order_relaxed);
+    const auto effScene = edpe::resolveEffectiveSceneSize(
+        s_observed_scene_width.load(std::memory_order_relaxed),
+        s_observed_scene_height.load(std::memory_order_relaxed),
+        motion_depth_snapshot_width, motion_depth_snapshot_height,
+        swapW, swapH);
     const auto sc = s_gpu01_pass_timer.beginCompute(
-        context, motion_depth_snapshot_width, motion_depth_snapshot_height,
-        s_swapchain_width.load(std::memory_order_relaxed),
-        s_swapchain_height.load(std::memory_order_relaxed));
+        context, effScene.width, effScene.height, swapW, swapH);
     forward(context, pBufferForArgs, AlignedByteOffsetForArgs);
     s_gpu01_pass_timer.endCompute(context, sc);
 }
