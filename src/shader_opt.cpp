@@ -1561,6 +1561,342 @@ float4 main(PsIn input) : SV_TARGET0 {
 }
 )HLSL";
 
+
+// -----------------------------------------------------------------------------
+// 7. DefLight_PS_59A23EE4E4F29063 — Alpha-Tested Ring Dust / Particle Sprites
+//    Zero-visual-loss optimization: hoists alpha mask lookup (t2.w) and both
+//    discard tests ahead of t1, conditional t0, and t3 texture fetches.
+// -----------------------------------------------------------------------------
+const char kRingDustSpritePsHlsl[] = R"HLSL(
+cbuffer CB1 : register(b1) {
+    float4 cb1[332];
+};
+
+cbuffer CB2 : register(b2) {
+    float4 cb2[5];
+};
+
+SamplerState s0 : register(s0);
+SamplerState s1 : register(s1);
+
+Texture2D<float4> t0 : register(t0);
+Texture2D<float4> t1 : register(t1);
+Texture2D<float4> t2 : register(t2);
+Texture2D<float4> t3 : register(t3);
+
+struct PsIn {
+    float4 tc0 : TEXCOORD0;
+    float2 tc7 : TEXCOORD7;
+    float4 pos : SV_POSITION;
+};
+
+float4 main(PsIn input) : SV_TARGET0 {
+    float maskA = t2.Sample(s0, input.tc7).w;
+    float alphaBase = maskA - cb2[0].w;
+    if (alphaBase < 0.0f) {
+        discard;
+    }
+    alphaBase = saturate(alphaBase);
+
+    float outAlpha = saturate((alphaBase * cb2[3].w) * cb2[1].x);
+    if (outAlpha - 0.000010f < 0.0f) {
+        discard;
+    }
+
+    float s1Val = t1.Sample(s0, input.tc0.xy).y;
+    float3 envColor = float3(0.0f, 0.0f, 0.0f);
+    if (asuint(cb1[49].x) != 0u) {
+        float2 screenUv = input.pos.xy * cb1[331].zw;
+        envColor = t0.Sample(s1, screenUv).xyz * cb1[90].z;
+    }
+    float s3Val = t3.Sample(s0, input.tc0.zw).w;
+
+    float3 cEnv = envColor * cb2[4].xyz;
+    float3 cSprite = (s3Val * cb2[4].xyz) * cb2[4].w;
+    float mod1 = s1Val * cb2[1].z + 1.0f;
+    float3 col = mod1 * cSprite;
+    col = cEnv * cb2[1].y + col;
+    col = col * alphaBase;
+    col = col * cb2[1].x;
+    col = col * cb1[61].y;
+    col = col * cb1[84].w;
+
+    float3 finalRgb = col.x * cb1[85].xyz + col.y * cb1[86].xyz + col.z * cb1[87].xyz;
+    return float4(finalRgb * cb1[90].y, outAlpha);
+}
+)HLSL";
+
+// -----------------------------------------------------------------------------
+// 8. DefLight_PS_F36532A719856B86 — Cockpit Canopy Glass (GGX + 2-Cascade MSM)
+//    Optimization: replaces duplicated 16x Gather* 4x4 bicubic B-spline MSM
+//    blocks (up to 32 Gather* across 2 cascades) with a shared 4x Gather*
+//    bilinear MSM helper on the original shadow sampler (t1, s1), preserving
+//    clamp/border semantics, GGX BRDF, scratch/frost/dirt masks, cascade blend,
+//    and the additional lights loop verbatim.
+// -----------------------------------------------------------------------------
+const char kCockpitGlassPsHlsl[] = R"HLSL(
+cbuffer CB1 : register(b1) {
+    float4 cb1[326];
+};
+
+cbuffer CB2 : register(b2) {
+    float4 cb2[18];
+};
+
+SamplerState s0 : register(s0);
+SamplerState s1 : register(s1);
+
+ByteAddressBuffer t0 : register(t0);
+Texture2D<float4> t1 : register(t1);
+Texture2D<float4> t2 : register(t2);
+Texture2D<float4> t3 : register(t3);
+
+struct PsIn {
+    float3 glassMasks            : __USER_KEY_COCKPITGLASSMASKS;
+    nointerpolation uint faceInv : __USER_VERTEX_FACEINVARIANT;
+    float3 lightNormal           : __USER_VERTEX_M_LIGHTINGNORMAL;
+    float3 lightPos              : __USER_VERTEX_M_LIGHTINGPOSITION;
+    float3 lightTangent          : __USER_VERTEX_M_LIGHTINGTANGENT;
+    float2 texCoord              : __USER_VERTEX_M_TEXCOORD;
+};
+
+float sampleMsmShadowBilinear(float2 uv, float depthRef) {
+    float2 tc = uv * cb1[296].xy - 0.5f;
+    float2 base = floor(tc);
+    float2 f = tc - base;
+    float2 gatherUv = (base + 1.0f) * cb1[296].zw;
+
+    float4 g0 = t1.GatherRed(s1, gatherUv);
+    float4 g1 = t1.GatherGreen(s1, gatherUv);
+    float4 g2 = t1.GatherBlue(s1, gatherUv);
+    float4 g3 = t1.GatherAlpha(s1, gatherUv);
+
+    float4 wRow = float4(g0.w, g1.w, g2.w, g3.w);
+    float4 zRow = float4(g0.z, g1.z, g2.z, g3.z);
+    float4 xRow = float4(g0.x, g1.x, g2.x, g3.x);
+    float4 yRow = float4(g0.y, g1.y, g2.y, g3.y);
+    float4 rawMoments = lerp(lerp(wRow, zRow, f.x), lerp(xRow, yRow, f.x), f.y);
+
+    float4 mIn = rawMoments + float4(-0.035956f, 0.0f, 0.0f, 0.0f);
+    float4 b;
+    b.x = dot(mIn, float4(0.222774f, 0.077197f, 0.792699f,  0.031942f));
+    b.y = dot(mIn, float4(0.154968f, 0.139463f, 0.796342f, -0.172282f));
+    b.z = dot(mIn, float4(0.145199f, 0.212020f, 0.725869f, -0.275801f));
+    b.w = dot(mIn, float4(0.163127f, 0.259143f, 0.653909f, -0.337613f));
+    b = lerp(b, float4(0.5f, 0.5f, 0.5f, 0.5f), cb1[260].y);
+
+    float z0 = 1.0f - depthRef;
+    float d22 = b.y - b.x * b.x;
+    float l32d22 = b.z - b.y * b.x;
+    float l32 = l32d22 / d22;
+    float d33 = (b.w - b.y * b.y) - (l32 * l32) * d22;
+
+    float k0 = -b.x;
+    float k1 = b.x * l32 - b.y;
+    float k2 = -l32 * z0 + k1;
+
+    float3 c = float3(1.0f, (z0 + k0) / d22, (z0 * z0 + k2) / d33);
+    c.x += k0 * c.y + k1 * c.z;
+    c.y += -l32 * c.z;
+
+    float disc = sqrt(max(c.y * c.y - 4.0f * c.z * c.x, 0.0f));
+    float twoC2 = c.z + c.z;
+    float mid = -c.y / twoC2;
+    float halfSpan = abs(disc / twoC2);
+    float z1 = mid - halfSpan;
+    float z2 = mid + halfSpan;
+
+    bool ltZ1 = (z1 < z0);
+    bool geZ2 = (z2 >= z0);
+    float a = geZ2 ? z0 : z1;
+    float d = geZ2 ? z1 : z0;
+
+    float num = b.y + (a * z2 - (z2 + a) * b.x);
+    float den = (z2 - d) * (z0 - z1);
+    float ratio = num / den;
+    float shadow = saturate(geZ2 ? (1.0f - ratio) : -ratio);
+    shadow = ltZ1 ? shadow : 1.0f;
+
+    float invSpan = 1.0f / (1.0f - cb1[260].x);
+    float s = saturate((shadow - cb1[260].x) * invSpan);
+    return s * s * (3.0f - 2.0f * s);
+}
+
+float4 main(PsIn input) : SV_TARGET0 {
+    bool flipBit = (input.faceInv & 0x80000000u) != 0u;
+    float3 N0 = normalize(input.lightNormal);
+    float3 B = cross(N0, input.lightTangent);
+    B = flipBit ? -B : B;
+
+    float2 uv = input.texCoord * cb2[15].xy;
+    float crackGate = (cb2[17].z < input.glassMasks.x) ? 1.0f : 0.0f;
+
+    float2 t3Val = t3.Sample(s0, uv).xy;
+    float frostFade = 1.0f - saturate(cb2[17].w * 1.052632f);
+    float maskA = saturate(t3Val.y * input.glassMasks.z);
+    float maskB = saturate(t3Val.x * input.glassMasks.y);
+    float2 scaledMasks = frostFade * float2(maskA, maskB);
+
+    float4 t2Val = t2.Sample(s0, uv);
+    float2 nXY = t2Val.xy * 2.007874f - 0.999985f;
+    float nZ = sqrt(max(-(dot(nXY, nXY) - 1.0f), 0.0f));
+    float3 rawN = float3(t2Val.x * 2.007874f, nZ, t2Val.y * 2.007874f);
+    float crackMask = saturate(crackGate * t2Val.w);
+    float3 blendN = crackMask * (rawN + float3(-1.499985f, -0.500000f, -1.999985f))
+                  + float3(0.500000f, 0.500000f, 1.000000f);
+
+    float3 tPart = blendN.x * input.lightTangent;
+    float3 N_front = tPart + blendN.y * N0 + blendN.z * B;
+    float3 N_back  = tPart - blendN.y * N0 + blendN.z * B;
+
+    float crackOpacity = saturate(crackMask * cb2[7].z);
+    float baseAlpha = min(maskA * frostFade + (maskB * frostFade + crackOpacity), 1.0f);
+
+    float3 diffAlbedo = (scaledMasks.y * cb1[56].y) * cb2[11].xyz;
+    diffAlbedo = lerp(diffAlbedo, cb2[8].yzw * cb1[56].y, crackOpacity);
+    float rough = saturate(scaledMasks.x * cb2[13].x + cb2[12].y * crackOpacity + cb2[13].y * scaledMasks.y);
+
+    float3 N1 = normalize(N_front);
+    float3 N2 = normalize(N_back);
+
+    float invFog = 1.0f - cb1[56].x;
+    diffAlbedo *= invFog;
+    rough = max(rough * invFog, 0.001000f);
+    float outAlpha = cb1[56].x * (1.0f - baseAlpha) + baseAlpha;
+
+    float3 viewPos = float3(
+        dot(cb1[276].xyz, input.lightPos),
+        dot(cb1[277].xyz, input.lightPos),
+        dot(cb1[278].xyz, input.lightPos));
+    float3 N1_v = normalize(float3(
+        dot(N1, cb1[276].xyz),
+        dot(N1, cb1[277].xyz),
+        dot(N1, cb1[278].xyz)));
+    float3 N2_v = normalize(float3(
+        dot(N2, cb1[276].xyz),
+        dot(N2, cb1[277].xyz),
+        dot(N2, cb1[278].xyz)));
+
+    float3 V_raw = normalize(viewPos);
+    float3 V_pert = normalize(N1_v * cb2[13].w - V_raw);
+
+    float3 light0Color = asfloat(t0.Load3(0u));
+    float3 light0Dir   = asfloat(t0.Load3(16u));
+    float3 H0 = normalize(V_pert - light0Dir);
+    float NdotL0 = saturate(dot(N2_v, -light0Dir));
+    float NdotV  = saturate(dot(N2_v, V_pert));
+    float NdotH0 = saturate(dot(N2_v, H0));
+
+    float3 diff0 = diffAlbedo * (NdotL0 * 0.318310f);
+    float alphaR = rough * rough;
+    float alpha2 = alphaR * alphaR;
+    float dDen0 = min((NdotH0 * alpha2 - NdotH0) * NdotH0 + 1.000001f, 1.0f);
+    float D0 = alpha2 / (dDen0 * dDen0 * 3.141592f);
+    float oneMinusLdotH0 = 1.0f - abs(dot(-light0Dir, H0));
+    float f5_0 = oneMinusLdotH0 * oneMinusLdotH0;
+    f5_0 = f5_0 * f5_0 * oneMinusLdotH0;
+    float F0_val = f5_0 * 0.960000f + 0.040000f;
+    float kVis = 2.0f - alphaR;
+    float visV = NdotV * kVis + alphaR;
+    float visL0 = NdotL0 * kVis + alphaR;
+    float spec0 = NdotL0 * (D0 * (1.0f / (visV * visL0)) * F0_val);
+
+    float3 shadowBase = input.lightPos.x * cb1[297].xyz + input.lightPos.y * cb1[298].xyz
+                      + input.lightPos.z * cb1[299].xyz + cb1[300].xyz;
+    float2 c0Uv = float2(0.0f, 0.0f);
+    float c0Depth = 0.0f;
+    float c0Weight = 0.0f;
+    bool found0 = false;
+
+    float2 c1Uv = float2(0.0f, 0.0f);
+    float c1Depth = 0.0f;
+    float c1Weight = 0.0f;
+    bool found1 = false;
+
+    uint cascadeCount = asuint(cb1[325].x);
+    [loop]
+    for (uint ci = 0u; ci < cascadeCount; ++ci) {
+        bool isLast = ((ci + 1u) == cascadeCount);
+        float2 edgeRange = isLast ? cb1[325].yw : cb1[325].yz;
+        float3 cPos = shadowBase * cb1[ci + 301u].xyz + cb1[ci + 309u].xyz;
+        bool inBounds = all(cPos >= float3(-1.0f, -1.0f, 0.0f)) && all(cPos <= float3(1.0f, 1.0f, 1.0f));
+        float3 edgeDist = 1.0f - abs(float3(cPos.xy, cPos.z * 2.0f - 1.0f));
+        float minEdge = min(min(edgeDist.x, edgeDist.y), edgeDist.z);
+        float weight;
+        if (edgeRange.y != edgeRange.x) {
+            float t = saturate((minEdge - edgeRange.x) / (edgeRange.y - edgeRange.x));
+            weight = t * t * (3.0f - 2.0f * t);
+        } else {
+            weight = (minEdge >= edgeRange.x) ? 1.0f : 0.0f;
+        }
+        float w = inBounds ? weight : 0.0f;
+        if (w != 0.0f) {
+            float2 atlasUv = cb1[ci + 317u].xy * cPos.xy + cb1[ci + 317u].zw;
+            if (!found0) {
+                c0Uv = atlasUv;
+                c0Depth = cPos.z;
+                c0Weight = w;
+            } else if (!found1 && c0Weight != 1.0f) {
+                c1Uv = atlasUv;
+                c1Depth = cPos.z;
+                c1Weight = w;
+                found1 = true;
+            }
+            found0 = true;
+        }
+    }
+
+    float sh0 = found0 ? sampleMsmShadowBilinear(c0Uv, c0Depth) : 1.0f;
+    if (!found0) {
+        c0Weight = 0.0f;
+    }
+
+    float sh1 = found1 ? sampleMsmShadowBilinear(c1Uv, c1Depth) : 1.0f;
+    if (!found1) {
+        c1Weight = 0.0f;
+    }
+
+    float blendedSh1 = 0.0f;
+    if (c0Weight != 1.0f) {
+        if (c1Weight != 1.0f) {
+            blendedSh1 = c1Weight * (sh1 - 1.0f) + 1.0f;
+        } else {
+            blendedSh1 = sh1;
+        }
+    }
+    float shadow = c0Weight * (sh0 - blendedSh1) + blendedSh1;
+
+    float3 accumDiff = (light0Color * diff0) * shadow;
+    float3 accumSpec = (spec0 * light0Color) * shadow;
+
+    uint lightCount = asuint(cb1[244].y);
+    [loop]
+    for (uint li = 1u; li < lightCount; ++li) {
+        uint baseOff = li * 48u;
+        float3 lColor = asfloat(t0.Load3(baseOff));
+        float3 lDir   = asfloat(t0.Load3(baseOff + 16u));
+        float3 H = normalize(V_pert - lDir);
+        float NdotL = saturate(dot(N2_v, -lDir));
+        float NdotH = saturate(dot(N2_v, H));
+
+        float3 diffL = diffAlbedo * (NdotL * 0.318310f);
+        float dDen = min((NdotH * alpha2 - NdotH) * NdotH + 1.000001f, 1.0f);
+        float D = alpha2 / (dDen * dDen * 3.141592f);
+        float oneMinusLdotH = 1.0f - abs(dot(-lDir, H));
+        float f5 = oneMinusLdotH * oneMinusLdotH;
+        f5 = f5 * f5 * oneMinusLdotH;
+        float F = f5 * 0.960000f + 0.040000f;
+        float visL = NdotL * kVis + alphaR;
+        float specL = NdotL * (D * (1.0f / (visV * visL)) * F);
+
+        accumDiff += lColor * diffL;
+        accumSpec += lColor * specL;
+    }
+
+    return float4((accumDiff + accumSpec) * cb1[90].y, outAlpha);
+}
+)HLSL";
+
 } // namespace
 
 const char* getShaderOptHlslSource(ShaderOptSlot slot) noexcept {
@@ -1571,6 +1907,8 @@ const char* getShaderOptHlslSource(ShaderOptSlot slot) noexcept {
         case ShaderOptSlot::ClusteredIblCs:          return kClusteredIblCsHlsl;
         case ShaderOptSlot::RingVolumetricQuarterPs: return kRingVolumetricQuarterPsHlsl;
         case ShaderOptSlot::RingVolumetricFullPs:    return kRingVolumetricFullPsHlsl;
+        case ShaderOptSlot::RingDustSpritePs:        return kRingDustSpritePsHlsl;
+        case ShaderOptSlot::CockpitGlassPs:          return kCockpitGlassPsHlsl;
         default:                                     return nullptr;
     }
 }

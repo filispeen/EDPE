@@ -33,10 +33,8 @@ int main() {
         const auto& e = kShaderOptEntries[i];
         check(findShaderOptIndex(e.stage, e.hash) == static_cast<int>(i), "round-trip lookup");
         check(findShaderDumpTargetIndex(e.stage, e.hash) >= 0, "hash exists in kDevShaderDumpTargets");
-        if (i < 6) {
-            const char* src = getShaderOptHlslSource(e.slot);
-            check(src != nullptr && std::strlen(src) > 200, "implemented HLSL source non-empty");
-        }
+        const char* src = getShaderOptHlslSource(e.slot);
+        check(src != nullptr && std::strlen(src) > 200, "HLSL source non-empty");
         for (size_t j = i + 1; j < kShaderOptEntries.size(); ++j) {
             check(e.hash != kShaderOptEntries[j].hash, "hashes must be unique");
         }
@@ -157,13 +155,44 @@ int main() {
               rf.find("0.479167") == std::string_view::npos,
               "RingVolumetricFullPs bindings + 4 optimizations");
     }
+    {
+        std::string_view sp(getShaderOptHlslSource(ShaderOptSlot::RingDustSpritePs));
+        const size_t posT2 = sp.find("t2.Sample");
+        const size_t posDiscard = sp.find("discard;");
+        const size_t posT1 = sp.find("t1.Sample");
+        const size_t posT0 = sp.find("t0.Sample");
+        const size_t posT3 = sp.find("t3.Sample");
+        check(sp.find("register(b1)") != std::string_view::npos &&
+              sp.find("register(b2)") != std::string_view::npos &&
+              sp.find("TEXCOORD7") != std::string_view::npos &&
+              posT2 != std::string_view::npos &&
+              posDiscard != std::string_view::npos &&
+              posT1 != std::string_view::npos &&
+              posT0 != std::string_view::npos &&
+              posT3 != std::string_view::npos &&
+              posT2 < posDiscard &&
+              posDiscard < posT1 &&
+              posDiscard < posT0 &&
+              posDiscard < posT3,
+              "RingDustSpritePs early discard hoisted before t1/t0/t3");
+    }
+    {
+        std::string_view cg(getShaderOptHlslSource(ShaderOptSlot::CockpitGlassPs));
+        check(cg.find("ByteAddressBuffer t0 : register(t0)") != std::string_view::npos &&
+              cg.find("__USER_KEY_COCKPITGLASSMASKS") != std::string_view::npos &&
+              cg.find("nointerpolation uint") != std::string_view::npos &&
+              cg.find("sampleMsmShadowBilinear") != std::string_view::npos &&
+              cg.find("t1.GatherRed(s1,") != std::string_view::npos &&
+              cg.find("cb1[244].y") != std::string_view::npos &&
+              cg.find("0.479167") == std::string_view::npos,
+              "CockpitGlassPs bindings + bilinear MSM + light loop");
+    }
 
 #ifdef _WIN32
-    // 4. On Windows, compile all 4 HLSL shaders via D3DCompile (SM 5.0) to guarantee
+    // 4. On Windows, compile all 8 HLSL shaders via D3DCompile (SM 5.0) to guarantee
     // zero FXC syntax/type/binding errors before launching the game.
     for (const auto& e : kShaderOptEntries) {
         const char* src = getShaderOptHlslSource(e.slot);
-        if (!src) continue;
         Microsoft::WRL::ComPtr<ID3DBlob> code;
         Microsoft::WRL::ComPtr<ID3DBlob> err;
         const HRESULT hr = D3DCompile(
