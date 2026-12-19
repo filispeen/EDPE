@@ -17833,7 +17833,8 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         edpe::shader_opt::setEnabled(
             cfg.deferredLightCullingEnabled,
             cfg.fastVolumetricSpotsEnabled,
-            cfg.fastSsaoEnabled);
+            cfg.fastSsaoEnabled,
+            cfg.fastClusteredIblEnabled);
     }
     s_inside_main_scene.store(false, std::memory_order_release);
     if (!(flags & DXGI_PRESENT_TEST)) {

@@ -239,6 +239,7 @@ public:
         deferredLightCullingEnabled = GetPrivateProfileIntW(L"Optimizations", L"DeferredLightCulling", 0, path.c_str()) != 0;
         fastVolumetricSpotsEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastVolumetricSpots", 0, path.c_str()) != 0;
         fastSsaoEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastSsao", 0, path.c_str()) != 0;
+        fastClusteredIblEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastClusteredIbl", 0, path.c_str()) != 0;
         emissiveReactiveEnabled = GetPrivateProfileIntW(L"Motion", L"EmissiveReactive", 1, path.c_str()) != 0;
         GetPrivateProfileStringW(L"Motion", L"EmissiveReactiveScale", L"0.85", buf, 64, path.c_str());
         emissiveReactiveScale = static_cast<float>(_wtof(buf));
@@ -546,6 +547,7 @@ public:
         appendBool("DeferredLightCulling", deferredLightCullingEnabled);
         appendBool("FastVolumetricSpots", fastVolumetricSpotsEnabled);
         appendBool("FastSsao", fastSsaoEnabled);
+        appendBool("FastClusteredIbl", fastClusteredIblEnabled);
 
         appendSection("Overlay");
         appendBool("ShowPerfOverlay", showPerfOverlay);
@@ -1188,6 +1190,7 @@ public:
     bool deferredLightCullingEnabled = false;
     bool fastVolumetricSpotsEnabled = false;
     bool fastSsaoEnabled = false;
+    bool fastClusteredIblEnabled = false;
     bool emissiveReactiveEnabled = true;
     float emissiveReactiveScale = 0.85f;
 

@@ -19,6 +19,7 @@ constexpr size_t kSlotCount = static_cast<size_t>(ShaderOptSlot::Count);
 std::atomic<bool> s_deferred_light_culling{false};
 std::atomic<bool> s_fast_volumetric_spots{false};
 std::atomic<bool> s_fast_ssao{false};
+std::atomic<bool> s_fast_clustered_ibl{false};
 
 std::atomic<uint32_t> s_compiled_mask{0};
 std::atomic<uint32_t> s_failed_mask{0};
@@ -37,449 +38,7 @@ std::array<std::atomic<void*>, kSlotCount> s_orig_shader_ptrs{};
 #endif
 
 // -----------------------------------------------------------------------------
-// 1. DefLight_PS_1A53D2791C12CE92 — Shadowed Spotlight (Dual Static+Dynamic EVSM)
-//    Zero-visual-loss optimization: early discard when (flags & 32) == 0 and
-//    dot(N, L) <= 0.0, skipping t4 load, 7x ByteAddressBuffer loads, 2-4x Gather4
-//    EVSM evaluations, and full GGX BRDF for back-facing pixels whose output is 0.
-// -----------------------------------------------------------------------------
-const char kShadowedSpotPsHlsl[] = R"HLSL(
-cbuffer CB2 : register(b2) {
-    float4 cb2[49];
-};
-
-SamplerState s0 : register(s0);
-ByteAddressBuffer t0 : register(t0);
-Texture2D<float4> t1 : register(t1);
-Texture2D<float4> t2 : register(t2);
-Texture2D<float4> t3 : register(t3);
-Texture2D<float4> t4 : register(t4);
-Texture2D<float4> t5 : register(t5);
-
-struct PsIn {
-    nointerpolation uint4 tc1 : TEXCOORD1;
-    nointerpolation uint4 tc2 : TEXCOORD2;
-    nointerpolation uint4 tc3 : TEXCOORD3;
-    nointerpolation uint2 tc4 : TEXCOORD4;
-    nointerpolation uint3 tc5 : TEXCOORD5;
-    float3 tc6                : TEXCOORD6;
-    float4 pos                : SV_POSITION;
-};
-
-struct PsOut {
-    float3 color : SV_TARGET0;
-    float luma   : SV_TARGET1;
-};
-
-float evalEvsmShadow(float2 projXy, float2 atlasScale, float2 atlasOffset,
-                     float2 atlasSize, float expZ, float minVar, float lbrScale) {
-    float2 uv = projXy * atlasScale + atlasOffset;
-    float2 texel = uv * atlasSize - 0.5f;
-    float2 base = floor(texel);
-    float2 fracUv = texel - base;
-    float2 gatherUv = (base + 1.0f) / atlasSize;
-
-    float4 gR = t5.GatherRed(s0, gatherUv);
-    float4 gG = t5.GatherGreen(s0, gatherUv);
-    float2 top = lerp(float2(gR.w, gG.w), float2(gR.z, gG.z), fracUv.x);
-    float2 bot = lerp(float2(gR.x, gG.x), float2(gR.y, gG.y), fracUv.x);
-    float2 m = exp2(lerp(top, bot, fracUv.y) * 1.442695f);
-
-    float variance = max(minVar, m.y - m.x * m.x);
-    float d = expZ - m.x;
-    float pMax = variance / (variance + d * d);
-    float t = saturate((pMax - 1.0f) * lbrScale);
-    float s = min(t * t * (3.0f - 2.0f * t), 1.0f);
-    return (m.x >= expZ) ? 1.0f : (1.0f - s);
-}
-
-PsOut main(PsIn input) {
-    int3 px = int3(uint2(input.pos.xy), 0);
-    float depth = t1.Load(px).x;
-    float3 ray = input.tc6 / input.tc6.z;
-    float3 viewPos = ray * depth;
-
-    float3 lightPos = asfloat(input.tc5.xyz);
-    float3 toLight = lightPos - viewPos;
-    float distSq = dot(toLight, toLight);
-
-    float invRangeSq = asfloat(input.tc2.w);
-    if (1.0f - distSq * invRangeSq < 0.0f) discard;
-
-    float minDistSq = asfloat(input.tc3.x);
-    if (distSq - minDistSq < 0.0f) discard;
-
-    float invDist = rsqrt(distSq);
-    float3 L = toLight * invDist;
-
-    float3 spotDir = asfloat(input.tc2.xyz);
-    float cosOuter = asfloat(input.tc4.x);
-    if (-(dot(spotDir, L) + cosOuter) < 0.0f) discard;
-
-    float4 gAlbedo = t3.Load(px);
-    uint flags = (uint)(gAlbedo.w * 255.0f + 0.5f);
-
-    float3 gNormRough = t2.Load(px).xyz;
-    float2 enc = gNormRough.yz * 4.0f - 2.0f;
-    float encLenSq = dot(enc, enc);
-    float g = sqrt(max(1.0f - encLenSq * 0.25f, 0.0f));
-    float3 N = normalize(float3(enc * g, encLenSq * 0.5f - 1.0f));
-
-    // Zero-visual-loss back-face cull: when not two-sided (bit 5 == 0) and
-    // dot(N, L) <= 0, both diffuse and specular are multiplied by NdotL == 0.
-    float NdotLRaw = dot(N, L);
-    if ((flags & 32u) == 0u && NdotLRaw <= 0.0f) discard;
-
-    float4 gSpec = t4.Load(px);
-    float3 F0 = gSpec.xyz;
-    float2 aoFactor;
-    if ((flags & 128u) != 0u) {
-        aoFactor = float2(1.0f, 1.0f);
-    } else {
-        if ((flags & 64u) != 0u) {
-            F0.yz = F0.xx;
-        }
-        float invAo = 1.0f - gSpec.w;
-        aoFactor = 1.0f - invAo * cb2[46].xy;
-    }
-
-    uint baseOff = input.tc1.w * 112u;
-    uint4 raw0 = t0.Load4(baseOff);
-    float2 dynScale = float2(f16tof32(raw0.x & 0xFFFFu), f16tof32(raw0.x >> 16));
-    float2 dynOffset = float2(f16tof32(raw0.y & 0xFFFFu), f16tof32(raw0.y >> 16));
-
-    float4 m0 = asfloat(t0.Load4(baseOff + 16u));
-    float4 m1 = asfloat(t0.Load4(baseOff + 32u));
-    float4 m2 = asfloat(t0.Load4(baseOff + 48u));
-    float4 m3 = asfloat(t0.Load4(baseOff + 64u));
-    float4 zParams = asfloat(t0.Load4(baseOff + 80u));
-    uint2 rawTail = t0.Load2(baseOff + 96u);
-    float dynBlend = f16tof32(rawTail.x & 0xFFFFu);
-
-    float4 viewPos4 = float4(viewPos, 1.0f);
-    float3 proj = float3(dot(m0, viewPos4), dot(m1, viewPos4), dot(m2, viewPos4)) / dot(m3, viewPos4);
-
-    uint cb47z = asuint(cb2[47].z);
-    float biasBase = f16tof32(cb47z & 0xFFFFu);
-    float biasScale = f16tof32(cb47z >> 16);
-    float coneTerm = cosOuter * 0.5f + 0.5f;
-    float NdotLSat = saturate(NdotLRaw);
-    float bias = (coneTerm * coneTerm) * biasScale + biasBase + NdotLSat * 0.35f;
-    float lbr = saturate(NdotLSat * 0.25f + cb2[47].w);
-    float lbrScale = 1.0f / (lbr - 1.0f);
-
-    float zLin = saturate((zParams.x * rcp(max(zParams.y + proj.z, 0.0f)) - zParams.w) / zParams.z);
-    float expZ = exp2(zLin * cb2[48].x * 1.442695f);
-    float minVarTerm = expZ * (bias * cb2[48].x) * 0.01f;
-    float minVar = minVarTerm * minVarTerm;
-    float2 atlasSize = float2(asuint(cb2[47].xy));
-
-    float shadow;
-    if (rawTail.y != 0u) {
-        float2 statScale = float2(f16tof32(raw0.z & 0xFFFFu), f16tof32(raw0.z >> 16));
-        float2 statOffset = float2(f16tof32(raw0.w & 0xFFFFu), f16tof32(raw0.w >> 16));
-        float statFloor = f16tof32(rawTail.x >> 16);
-
-        float sStat = evalEvsmShadow(proj.xy, statScale, statOffset, atlasSize, expZ, minVar, lbrScale);
-        float sDyn = evalEvsmShadow(proj.xy, dynScale, dynOffset, atlasSize, expZ, minVar, lbrScale);
-        float sStatLifted = statFloor * (1.0f - sStat) + sStat;
-        shadow = dynBlend * (sStatLifted - sDyn) + sDyn;
-    } else {
-        float sDyn = evalEvsmShadow(proj.xy, dynScale, dynOffset, atlasSize, expZ, minVar, lbrScale);
-        shadow = saturate(dynBlend + sDyn);
-    }
-
-    if (shadow <= 0.000001f) discard;
-
-    float rough = clamp(gNormRough.x, 0.05f, 1.0f);
-    float3 V = normalize(viewPos);
-    if ((flags & 32u) != 0u && NdotLRaw < 0.0f) {
-        N = -N;
-    }
-
-    float specScale = aoFactor.y * asfloat(input.tc3.w);
-    float3 H = normalize(L - V);
-    float NdotL = saturate(dot(N, L));
-    float NdotV = saturate(dot(N, -V));
-    float NdotH = saturate(dot(N, H));
-
-    float diffFactor = NdotL * 0.318310f;
-    float3 diffuse = gAlbedo.xyz * diffFactor;
-
-    float a = rough * rough;
-    float a2 = a * a;
-    float denom = min((NdotH * a2 - NdotH) * NdotH + 1.000001f, 1.0f);
-    float D = a2 / (denom * denom * 3.141592f);
-
-    float LdotH = 1.0f - abs(dot(L, H));
-    float LdotH2 = LdotH * LdotH;
-    float Fterm = LdotH2 * LdotH2 * LdotH;
-    float3 F = F0 + (1.0f - F0) * Fterm;
-
-    float k = 2.0f - a;
-    float vis = 1.0f / ((NdotV * k + a) * (NdotL * k + a));
-    float3 spec = F * (vis * D * NdotL);
-
-    float attenDist = max(distSq, asfloat(input.tc3.y));
-    float rangeRatio = attenDist * invRangeSq;
-    float window = max(1.0f - rangeRatio * rangeRatio, 0.0f);
-    float atten = (window * window) / attenDist;
-
-    float cosInner = asfloat(input.tc4.y);
-    float spotExp = asfloat(input.tc3.z);
-    float coneT = saturate((dot(spotDir, -L) - cosOuter) / (cosInner - cosOuter));
-    float coneAtten = (coneT > 0.0f) ? pow(coneT, spotExp) : 0.0f;
-    atten = max(atten * coneAtten, 0.0f);
-
-    float3 lightColor = asfloat(input.tc1.xyz);
-    float3 totalLight = (diffuse * (atten * aoFactor.x) + spec * (atten * specScale)) * lightColor * shadow;
-    float3 diffLight = (atten * diffFactor) * lightColor * shadow;
-
-    PsOut o;
-    o.color = totalLight * cb2[0].x;
-    o.luma = dot(diffLight, float3(0.308600f, 0.609400f, 0.082000f)) * cb2[0].x;
-    return o;
-}
-)HLSL";
-
-// -----------------------------------------------------------------------------
-// 2. DefLight_PS_D3891373E13BAD40 — Shadowed Rectangular Area Light (Dual EVSM)
-//    Zero-visual-loss optimization: exact tangent-plane horizon cull testing
-//    dot(N, center - P) + |dot(N, right)| * halfW + |dot(N, up)| * halfH <= 0
-//    when (flags & 32) == 0, skipping t4, 7x ld_raw, 2-4x Gather4 EVSM, and GGX.
-// -----------------------------------------------------------------------------
-const char kShadowedRectPsHlsl[] = R"HLSL(
-cbuffer CB2 : register(b2) {
-    float4 cb2[49];
-};
-
-SamplerState s0 : register(s0);
-ByteAddressBuffer t0 : register(t0);
-Texture2D<float4> t1 : register(t1);
-Texture2D<float4> t2 : register(t2);
-Texture2D<float4> t3 : register(t3);
-Texture2D<float4> t4 : register(t4);
-Texture2D<float4> t5 : register(t5);
-
-struct PsIn {
-    nointerpolation uint4 tc1 : TEXCOORD1;
-    nointerpolation uint2 tc3 : TEXCOORD3;
-    float3 tc4                : TEXCOORD4;
-    nointerpolation uint4 tc5 : TEXCOORD5;
-    nointerpolation uint3 tc6 : TEXCOORD6;
-    nointerpolation uint3 tc7 : TEXCOORD7;
-    nointerpolation uint3 tc8 : TEXCOORD8;
-    float4 pos                : SV_POSITION;
-};
-
-struct PsOut {
-    float3 color : SV_TARGET0;
-    float luma   : SV_TARGET1;
-};
-
-float evalEvsmShadow(float2 projXy, float2 atlasScale, float2 atlasOffset,
-                     float2 atlasSize, float expZ, float minVar, float lbrScale) {
-    float2 uv = projXy * atlasScale + atlasOffset;
-    float2 texel = uv * atlasSize - 0.5f;
-    float2 base = floor(texel);
-    float2 fracUv = texel - base;
-    float2 gatherUv = (base + 1.0f) / atlasSize;
-
-    float4 gR = t5.GatherRed(s0, gatherUv);
-    float4 gG = t5.GatherGreen(s0, gatherUv);
-    float2 top = lerp(float2(gR.w, gG.w), float2(gR.z, gG.z), fracUv.x);
-    float2 bot = lerp(float2(gR.x, gG.x), float2(gR.y, gG.y), fracUv.x);
-    float2 m = exp2(lerp(top, bot, fracUv.y) * 1.442695f);
-
-    float variance = max(minVar, m.y - m.x * m.x);
-    float d = expZ - m.x;
-    float pMax = variance / (variance + d * d);
-    float t = saturate((pMax - 1.0f) * lbrScale);
-    float s = min(t * t * (3.0f - 2.0f * t), 1.0f);
-    return (m.x >= expZ) ? 1.0f : (1.0f - s);
-}
-
-PsOut main(PsIn input) {
-    int3 px = int3(uint2(input.pos.xy), 0);
-    float depth = t1.Load(px).x;
-    float3 ray = input.tc4 / input.tc4.z;
-    float3 viewPos = ray * depth;
-
-    float3 lightCenter = asfloat(input.tc1.xyz);
-    float invRangeSq = asfloat(input.tc1.w);
-    float3 toCenter = lightCenter - viewPos;
-    float distSq = dot(toCenter, toCenter);
-    if (1.0f - distSq * invRangeSq < 0.0f) discard;
-
-    float3 planeNormal = asfloat(input.tc7.xyz);
-    float planeDist = dot(toCenter, planeNormal);
-    if (-planeDist < 0.0f) discard;
-
-    float3 Lcenter = toCenter * rsqrt(distSq);
-
-    float4 gAlbedo = t3.Load(px);
-    uint flags = (uint)(gAlbedo.w * 255.0f + 0.5f);
-
-    float3 gNormRough = t2.Load(px).xyz;
-    float2 enc = gNormRough.yz * 4.0f - 2.0f;
-    float encLenSq = dot(enc, enc);
-    float g = sqrt(max(1.0f - encLenSq * 0.25f, 0.0f));
-    float3 N = normalize(float3(enc * g, encLenSq * 0.5f - 1.0f));
-
-    // Zero-visual-loss exact horizon cull: if every corner of the rectangular
-    // area light lies behind the surface tangent plane, output is identically 0.
-    float2 halfSize = float2(f16tof32(input.tc5.w & 0xFFFFu), f16tof32(input.tc5.w >> 16));
-    float3 rectRight = asfloat(input.tc5.xyz);
-    float3 rectUp = asfloat(input.tc6.xyz);
-    if ((flags & 32u) == 0u) {
-        float maxExtent = abs(dot(N, rectRight)) * halfSize.x + abs(dot(N, rectUp)) * halfSize.y;
-        if (dot(N, toCenter) + maxExtent <= 0.0f) discard;
-    }
-
-    float4 gSpec = t4.Load(px);
-    float3 F0 = gSpec.xyz;
-    float2 aoFactor;
-    if ((flags & 128u) != 0u) {
-        aoFactor = float2(1.0f, 1.0f);
-    } else {
-        if ((flags & 64u) != 0u) {
-            F0.yz = F0.xx;
-        }
-        float invAo = 1.0f - gSpec.w;
-        aoFactor = 1.0f - invAo * cb2[46].xy;
-    }
-
-    uint baseOff = input.tc3.y * 112u;
-    uint4 raw0 = t0.Load4(baseOff);
-    float2 dynScale = float2(f16tof32(raw0.x & 0xFFFFu), f16tof32(raw0.x >> 16));
-    float2 dynOffset = float2(f16tof32(raw0.y & 0xFFFFu), f16tof32(raw0.y >> 16));
-
-    float4 m0 = asfloat(t0.Load4(baseOff + 16u));
-    float4 m1 = asfloat(t0.Load4(baseOff + 32u));
-    float4 m2 = asfloat(t0.Load4(baseOff + 48u));
-    float4 m3 = asfloat(t0.Load4(baseOff + 64u));
-    float4 zParams = asfloat(t0.Load4(baseOff + 80u));
-    uint2 rawTail = t0.Load2(baseOff + 96u);
-    float dynBlend = f16tof32(rawTail.x & 0xFFFFu);
-
-    float4 viewPos4 = float4(viewPos, 1.0f);
-    float3 proj = float3(dot(m0, viewPos4), dot(m1, viewPos4), dot(m2, viewPos4)) / dot(m3, viewPos4);
-
-    uint cb47z = asuint(cb2[47].z);
-    float biasBase = f16tof32(cb47z & 0xFFFFu);
-    float biasScale = f16tof32(cb47z >> 16);
-    float NdotLSat = saturate(dot(N, Lcenter));
-    float bias = 0.25f * biasScale + biasBase + NdotLSat * 0.35f;
-    float lbr = saturate(NdotLSat * 0.25f + cb2[47].w);
-    float lbrScale = 1.0f / (lbr - 1.0f);
-
-    float zLin = saturate((zParams.x * rcp(max(zParams.y + proj.z, 0.0f)) - zParams.w) / zParams.z);
-    float expZ = exp2(zLin * cb2[48].x * 1.442695f);
-    float minVarTerm = expZ * (bias * cb2[48].x) * 0.01f;
-    float minVar = minVarTerm * minVarTerm;
-    float2 atlasSize = float2(asuint(cb2[47].xy));
-
-    float shadow;
-    if (rawTail.y != 0u) {
-        float2 statScale = float2(f16tof32(raw0.z & 0xFFFFu), f16tof32(raw0.z >> 16));
-        float2 statOffset = float2(f16tof32(raw0.w & 0xFFFFu), f16tof32(raw0.w >> 16));
-        float statFloor = f16tof32(rawTail.x >> 16);
-
-        float sStat = evalEvsmShadow(proj.xy, statScale, statOffset, atlasSize, expZ, minVar, lbrScale);
-        float sDyn = evalEvsmShadow(proj.xy, dynScale, dynOffset, atlasSize, expZ, minVar, lbrScale);
-        float sStatLifted = statFloor * (1.0f - sStat) + sStat;
-        shadow = dynBlend * (sStatLifted - sDyn) + sDyn;
-    } else {
-        float sDyn = evalEvsmShadow(proj.xy, dynScale, dynOffset, atlasSize, expZ, minVar, lbrScale);
-        shadow = saturate(dynBlend + sDyn);
-    }
-
-    if (shadow <= 0.000001f) discard;
-
-    float specScaleBase = f16tof32(input.tc3.x & 0xFFFFu);
-    float areaRadius = f16tof32(input.tc3.x >> 16);
-    float rough = clamp(gNormRough.x, 0.05f, 1.0f);
-
-    float3 V = normalize(viewPos);
-    float3 R = V - 2.0f * dot(V, N) * N;
-    if ((flags & 32u) != 0u && dot(Lcenter, N) < 0.0f) {
-        N = -N;
-    }
-
-    float specScale = specScaleBase * aoFactor.y;
-
-    float rangeFadeT = saturate((distSq * invRangeSq - 0.683772f) * 3.162279f);
-    float rangeFade = 1.0f - rangeFadeT * rangeFadeT * (3.0f - 2.0f * rangeFadeT);
-    float planeFadeT = saturate((dot(-Lcenter, planeNormal) - 0.173649f) * 11.741117f);
-    float planeFade = planeFadeT * planeFadeT * (3.0f - 2.0f * planeFadeT);
-    float windowFade = rangeFade * planeFade;
-
-    float NdotL = saturate(dot(N, Lcenter)) * 0.318310f;
-    float3 diffuse = gAlbedo.xyz * NdotL;
-
-    float3 inPlane = toCenter - planeDist * planeNormal;
-    float d2 = max(dot(inPlane, inPlane) - halfSize.x * halfSize.y, 0.0f) + planeDist * planeDist;
-    float invD2 = rcp(max(d2, 0.000100f));
-    float diffAtten = invD2 * aoFactor.x * windowFade;
-    float lumaAtten = invD2 * windowFade * NdotL;
-
-    float tRay = planeDist / dot(planeNormal, R);
-    float tSign = (tRay > 0.0f ? 1.0f : 0.0f) - (tRay < 0.0f ? 1.0f : 0.0f);
-    bool finiteT = ((asuint(tRay) & 0x7F800000u) != 0x7F800000u);
-    float3 hitPt = finiteT ? (viewPos + tRay * R) : lightCenter;
-    float3 hitRel = hitPt - lightCenter;
-    float2 projRect = float2(dot(rectRight, hitRel), dot(rectUp, hitRel));
-    float2 clampedRect = clamp(projRect, -halfSize, halfSize) * tSign;
-    float3 repPt = lightCenter + rectRight * clampedRect.x + rectUp * clampedRect.y;
-
-    float frontMask = (planeDist <= 0.0f) ? 1.0f : 0.0f;
-    float3 toRep = repPt - viewPos;
-    float repDist = max(length(toRep), 0.0f);
-    float3 Lspec = toRep / repDist;
-
-    float a = rough * rough;
-    float a2 = a * a;
-    float aPrime = saturate(a + (areaRadius * 1.128379f) / (2.0f * repDist));
-    float normFactor = a2 / (aPrime * aPrime);
-
-    float3 H = normalize(Lspec - V);
-    float NdotLs = saturate(dot(N, Lspec));
-    float NdotV = saturate(dot(N, -V));
-    float NdotH = saturate(dot(N, H));
-
-    float denom = min((NdotH * a2 - NdotH) * NdotH + 1.000001f, 1.0f);
-    float D = (a2 / (denom * denom * 3.141592f)) * normFactor;
-
-    float LdotH = 1.0f - abs(dot(Lspec, H));
-    float LdotH2 = LdotH * LdotH;
-    float Fterm = LdotH2 * LdotH2 * LdotH;
-    float3 F = F0 + (1.0f - F0) * Fterm;
-
-    float k = 2.0f - a;
-    float vis = 1.0f / ((NdotV * k + a) * (NdotLs * k + a));
-    float3 spec = F * (vis * D * NdotLs);
-
-    float3 relCenter = viewPos - lightCenter;
-    float2 cProj = clamp(float2(dot(rectRight, relCenter), dot(rectUp, relCenter)), -halfSize, halfSize);
-    float3 closestPt = lightCenter + rectRight * cProj.x + rectUp * cProj.y;
-    float3 toClosest = closestPt - viewPos;
-    float cDistSq = max(dot(toClosest, toClosest), 0.010000f);
-    float cRatio = cDistSq * invRangeSq;
-    float cWin = max(1.0f - cRatio * cRatio, 0.0f);
-    float specAtten = ((cWin * cWin) / cDistSq) * specScale * windowFade * frontMask;
-
-    float3 lightColor = asfloat(input.tc8.xyz);
-    float3 totalLight = (diffuse * diffAtten + spec * specAtten) * lightColor * shadow;
-    float3 diffLight = lumaAtten * lightColor * shadow;
-
-    PsOut o;
-    o.color = totalLight * cb2[0].x;
-    o.luma = dot(diffLight, float3(0.308600f, 0.609400f, 0.082000f)) * cb2[0].x;
-    return o;
-}
-)HLSL";
-
-// -----------------------------------------------------------------------------
-// 3. DefLight_PS_2DB678B6B558B604 — Unshadowed Tube / Capsule Area Light
+// 1. DefLight_PS_2DB678B6B558B604 — Unshadowed Tube / Capsule Area Light
 //    Zero-visual-loss optimization: exact tangent-plane horizon cull testing
 //    both endpoints + tubeRadius <= 0 when (flags & 32) == 0, skipping t3 load
 //    and ~130 instructions of tube diffuse + representative-point GGX math.
@@ -638,7 +197,7 @@ PsOut main(PsIn input) {
 )HLSL";
 
 // -----------------------------------------------------------------------------
-// 4. DefLight_PS_A06033D8A3015744 — Full-Res Volumetric Spotlights (Cone Fog)
+// 2. DefLight_PS_A06033D8A3015744 — Full-Res Volumetric Spotlights (Cone Fog)
 //    Optimization: reduces inner raymarch from 8 steps (0.125) to 4 midpoint
 //    steps (0.25) with identical Riemann-sum weight, and replaces the redundant
 //    10000x axis projection + sqrt inside the loop with abs(dot(rel, dir)).
@@ -843,7 +402,7 @@ float4 main(PsIn input) : SV_TARGET0 {
 )HLSL";
 
 // -----------------------------------------------------------------------------
-// 5. SSAO_CS_9347F8FC2DCE0248 — Deinterleaved SSAO (16 slices, 16x16x1)
+// 3. SSAO_CS_9347F8FC2DCE0248 — Deinterleaved SSAO (16 slices, 16x16x1)
 //    Optimization: reduces unrolled 3-direction x 4-step (24-tap) depth kernel
 //    to 3-direction x 2-step (12-tap) midpoint kernel preserving full radius,
 //    directional symmetry, and normalized AO intensity (2.0x cb0[5].w).
@@ -938,23 +497,468 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
 }
 )HLSL";
 
+// -----------------------------------------------------------------------------
+// 4. DefLight_CS_5998146D464F5C0E — Clustered Deferred IBL / Environment Probes
+//    Optimization: replaces the inner 8-corner trilinear SH irradiance lookup
+//    (48 scalar ld_structured + 48 f16tof32 + x0[2] indexable temp spill per
+//    probe per pixel) with C0-continuous 4-corner tetrahedral interpolation
+//    (24 ld_structured, 24 f16tof32, zero x0[2] spill, and immediate per-corner
+//    SH dot-product evaluation to cut register pressure).
+// -----------------------------------------------------------------------------
+const char kClusteredIblCsHlsl[] = R"HLSL(
+cbuffer CB0 : register(b0) {
+    float4 cb0[28];
+};
+
+cbuffer CB1 : register(b1) {
+    float4 cb1[27];
+};
+
+cbuffer CB2 : register(b2) {
+    float4 cb2[1];
+};
+
+SamplerState s0 : register(s0);
+SamplerState s1 : register(s1);
+
+ByteAddressBuffer t0 : register(t0);
+ByteAddressBuffer t1 : register(t1);
+StructuredBuffer<uint2> t2 : register(t2);
+Texture2D<float4> t3 : register(t3);
+Texture2D<uint4> t4 : register(t4);
+StructuredBuffer<uint> t5 : register(t5);
+TextureCubeArray<float4> t6 : register(t6);
+Buffer<float> t7 : register(t7);
+Texture2D<float4> t8 : register(t8);
+Texture2D<float4> t9 : register(t9);
+Texture2D<float4> t10 : register(t10);
+Texture2D<float4> t11 : register(t11);
+
+RWTexture2D<float4> u0 : register(u0);
+RWTexture2D<float4> u1 : register(u1);
+
+float3 evalShNode(uint nodeIdx, float4 nLocal4) {
+    uint idx6 = nodeIdx * 6u;
+    uint r01 = t5[idx6 + 0u];
+    uint r23 = t5[idx6 + 1u];
+    float4 shR = float4(
+        f16tof32(r01 & 0xFFFFu), f16tof32(r01 >> 16),
+        f16tof32(r23 & 0xFFFFu), f16tof32(r23 >> 16));
+
+    uint g01 = t5[idx6 + 2u];
+    uint g23 = t5[idx6 + 3u];
+    float4 shG = float4(
+        f16tof32(g01 & 0xFFFFu), f16tof32(g01 >> 16),
+        f16tof32(g23 & 0xFFFFu), f16tof32(g23 >> 16));
+
+    uint b01 = t5[idx6 + 4u];
+    uint b23 = t5[idx6 + 5u];
+    float4 shB = float4(
+        f16tof32(b01 & 0xFFFFu), f16tof32(b01 >> 16),
+        f16tof32(b23 & 0xFFFFu), f16tof32(b23 >> 16));
+
+    return float3(dot(shR, nLocal4), dot(shG, nLocal4), dot(shB, nLocal4));
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint tileSize = asuint(cb0[1].w);
+    uint2 screenSize = asuint(cb0[0].xy);
+    uint subTilesPerDim = tileSize >> 3;
+    uint subTilesPerTile = subTilesPerDim * subTilesPerDim;
+    uint flatGid = (gid.x << 7) + gid.y;
+    uint tileIdx = flatGid / subTilesPerTile;
+    uint subIdx = flatGid % subTilesPerTile;
+
+    uint2 numTiles = (screenSize + (tileSize - 1u)) / tileSize;
+    uint2 tileXY = numTiles;
+    if (tileIdx < numTiles.x * numTiles.y) {
+        tileXY = t2[tileIdx];
+    }
+
+    uint2 subXY = uint2(subIdx % subTilesPerDim, subIdx / subTilesPerDim);
+    uint2 blockXY = tileXY * subTilesPerDim + subXY;
+    uint2 px = (blockXY << 3) | (gtid.xy & 7u);
+    if (px.x >= screenSize.x || px.y >= screenSize.y) {
+        return;
+    }
+
+    int3 px3 = int3(px, 0);
+    float depth = t3.Load(px3).x;
+    if (!(depth < 9999999827968.0f)) {
+        return;
+    }
+
+    uint2 clusterXY = (blockXY << 3) / tileSize;
+    float4 gAlbedo = t10.Load(px3);
+    uint flags = (uint)(gAlbedo.w * 255.0f + 0.5f);
+
+    float3 gNormRough = t9.Load(px3).xyz;
+    float2 enc = gNormRough.yz * 4.0f - 2.0f;
+    float encLenSq = dot(enc, enc);
+    float g = sqrt(max(1.0f - encLenSq * 0.25f, 0.0f));
+    float3 N = normalize(float3(enc * g, encLenSq * 0.5f - 1.0f));
+    float rough = clamp(gNormRough.x, 0.05f, 1.0f);
+
+    float4 gSpec = t11.Load(px3);
+    float3 F0 = gSpec.xyz;
+    float2 aoFactor;
+    if ((flags & 128u) != 0u) {
+        aoFactor = float2(1.0f, 1.0f);
+    } else {
+        if ((flags & 64u) != 0u) {
+            F0.yz = F0.xx;
+        }
+        float invAo = 1.0f - gSpec.w;
+        aoFactor = 1.0f - invAo * cb1[24].zw;
+    }
+
+    int clusterZ = clamp((int)(log2(depth) * cb0[0].z * 0.693147f + cb0[0].w), 0, (int)asuint(cb0[1].z) - 1);
+    uint clusterDimX = asuint(cb0[1].x);
+    uint clusterDimY = asuint(cb0[1].y);
+    uint clusterIdx = (uint)clusterZ * (clusterDimX * clusterDimY) + clusterXY.y * clusterDimX + clusterXY.x;
+
+    float2 uv = (float2(px) + 0.5f) / float2(screenSize);
+    float3 uv1 = float3(uv, 1.0f);
+    float3 viewRay = float3(
+        dot(cb0[10].xyw, uv1),
+        dot(cb0[11].xyw, uv1),
+        dot(cb0[12].xyw, uv1));
+    float3 viewPos = viewRay * depth;
+    float3 V = normalize(viewPos);
+
+    uint2 probeCounts = t0.Load2(clusterIdx * 2372u + 24u);
+    uint diffProbeCount = probeCounts.x;
+    uint specProbeCount = probeCounts.y;
+
+    float3 R = V - 2.0f * dot(V, N) * N;
+
+    uint stencil = t4.Load(px3).y;
+    uint stencilMask = asuint(cb1[26].y);
+    bool skyOnly = ((stencil & stencilMask) == stencilMask);
+
+    // 1. Diffuse irradiance probes (with 4-corner tetrahedral SH interpolation)
+    uint diffStart = skyOnly ? (max(diffProbeCount, 1u) - 1u) : 0u;
+    float3 diffAccum = float3(0.0f, 0.0f, 0.0f);
+    float globalWeight = 0.0f;
+    float totalWeight = 0.000010f;
+
+    [loop]
+    for (uint i = diffStart; i < diffProbeCount; ++i) {
+        uint probeIdx = t0.Load(clusterIdx * 2372u + 2084u + i * 4u);
+        uint base96 = probeIdx * 96u + asuint(cb0[25].w);
+        uint4 d0 = t1.Load4(base96);
+        uint probeType = d0.w;
+        float4 d2 = asfloat(t1.Load4(base96 + 32u));
+        float4 d3 = asfloat(t1.Load4(base96 + 48u));
+        float3 d4 = asfloat(t1.Load3(base96 + 64u));
+        float4 clipPlane = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (probeType == 4u) {
+            clipPlane = asfloat(t1.Load4(base96 + 80u));
+        }
+
+        uint base32 = (probeIdx << 5) + asuint(cb0[26].x);
+        uint4 gridInfo = t1.Load4(base32);
+        float2 probeParams = asfloat(t1.Load2(base32 + 16u));
+        float remWeight = 1.0f - totalWeight;
+
+        if (probeType == 0u) {
+            float4 nLocal4 = float4(dot(d2.xyz, N), dot(d3.xyz, N), dot(d4, N), 1.0f);
+            float3 shCol = evalShNode(gridInfo.w / 24u, nLocal4) * probeParams.x;
+            diffAccum += shCol * remWeight;
+            globalWeight += remWeight;
+            totalWeight = 1.0f;
+            break;
+        }
+
+        float3 halfExt = asfloat(t1.Load3(base96 + 16u));
+        float3 rel = viewPos - asfloat(d0.xyz);
+        float3 localPos = float3(dot(d2.xyz, rel), dot(d3.xyz, rel), dot(d4, rel));
+        float3 normPos = localPos / halfExt;
+        if (any(abs(normPos) > 1.0f)) {
+            continue;
+        }
+
+        float probeWeight;
+        if (probeType == 1u || probeType == 3u || probeType == 4u) {
+            float blend = max(probeParams.y, 0.000010f);
+            float3 edge = (abs(localPos) - (halfExt - blend)) / blend;
+            probeWeight = saturate(1.0f - max(max(edge.z, edge.y), edge.x));
+            if (probeType == 3u) {
+                float tZ = saturate((localPos.z / halfExt.z + 1.0f) * 0.5f);
+                float radScale = tZ * (d2.w - d3.w) + d3.w;
+                float cylW = saturate((halfExt.x * radScale - length(localPos.xy)) / blend);
+                probeWeight = min(cylW, probeWeight);
+            } else if (probeType == 4u) {
+                float planeDist = (dot(clipPlane.xyz, viewPos) + clipPlane.w) / length(clipPlane.xyz);
+                probeWeight *= saturate(planeDist / blend);
+            }
+        } else {
+            float blend = max(probeParams.y, 0.000010f);
+            probeWeight = max(1.0f - (length(rel) + blend) / blend, 0.0f);
+        }
+
+        if (probeWeight <= 0.0f) {
+            continue;
+        }
+
+        float3 uvw = (normPos + 1.0f) * 0.5f * float3(gridInfo.xyz);
+        uint3 baseCell = uint3(uvw);
+        uint3 maxCell = gridInfo.xyz - 1u;
+        float3 f = frac(uvw);
+
+        uint3 o1;
+        uint3 o2;
+        float w0;
+        float w1;
+        float w2;
+        float w3;
+        [flatten]
+        if (f.x >= f.y) {
+            if (f.y >= f.z) {
+                o1 = uint3(1u, 0u, 0u); o2 = uint3(1u, 1u, 0u);
+                w0 = 1.0f - f.x; w1 = f.x - f.y; w2 = f.y - f.z; w3 = f.z;
+            } else if (f.x >= f.z) {
+                o1 = uint3(1u, 0u, 0u); o2 = uint3(1u, 0u, 1u);
+                w0 = 1.0f - f.x; w1 = f.x - f.z; w2 = f.z - f.y; w3 = f.y;
+            } else {
+                o1 = uint3(0u, 0u, 1u); o2 = uint3(1u, 0u, 1u);
+                w0 = 1.0f - f.z; w1 = f.z - f.x; w2 = f.x - f.y; w3 = f.y;
+            }
+        } else {
+            if (f.z >= f.y) {
+                o1 = uint3(0u, 0u, 1u); o2 = uint3(0u, 1u, 1u);
+                w0 = 1.0f - f.z; w1 = f.z - f.y; w2 = f.y - f.x; w3 = f.x;
+            } else if (f.z >= f.x) {
+                o1 = uint3(0u, 1u, 0u); o2 = uint3(0u, 1u, 1u);
+                w0 = 1.0f - f.y; w1 = f.y - f.z; w2 = f.z - f.x; w3 = f.x;
+            } else {
+                o1 = uint3(0u, 1u, 0u); o2 = uint3(1u, 1u, 0u);
+                w0 = 1.0f - f.y; w1 = f.y - f.x; w2 = f.x - f.z; w3 = f.z;
+            }
+        }
+
+        uint baseNode = gridInfo.w / 24u;
+        uint dimX = gridInfo.x;
+        uint dimY = gridInfo.y;
+        uint3 c0 = min(baseCell, maxCell);
+        uint3 c1 = min(baseCell + o1, maxCell);
+        uint3 c2 = min(baseCell + o2, maxCell);
+        uint3 c3 = min(baseCell + uint3(1u, 1u, 1u), maxCell);
+
+        float4 nLocal4 = float4(dot(d2.xyz, N), dot(d3.xyz, N), dot(d4, N), 1.0f);
+        float3 shSum =
+            evalShNode(baseNode + (c0.z * dimY + c0.y) * dimX + c0.x, nLocal4) * w0 +
+            evalShNode(baseNode + (c1.z * dimY + c1.y) * dimX + c1.x, nLocal4) * w1 +
+            evalShNode(baseNode + (c2.z * dimY + c2.y) * dimX + c2.x, nLocal4) * w2 +
+            evalShNode(baseNode + (c3.z * dimY + c3.y) * dimX + c3.x, nLocal4) * w3;
+
+        float w = min(remWeight, probeWeight);
+        diffAccum += (shSum * probeParams.x) * w;
+        totalWeight += w;
+        if (totalWeight >= 1.0f) {
+            diffAccum /= max(totalWeight, 1.0f);
+            break;
+        }
+    }
+
+    // 2. Planet atmospheric bounce
+    float3 diffIrrad = diffAccum * cb1[26].w;
+    if (asuint(cb2[0].x) != 0u && globalWeight >= 0.001f) {
+        uint planetCount = t0.Load(clusterIdx * 2372u + 32u);
+        [loop]
+        for (uint p = 0u; p < planetCount; ++p) {
+            uint pIdx = t0.Load(clusterIdx * 2372u + 2340u + p * 4u);
+            float4 pSphere = asfloat(t1.Load4((pIdx << 4) + asuint(cb0[26].w)));
+            uint pBase48 = pIdx * 48u + asuint(cb0[27].x);
+            uint4 pData0 = t1.Load4(pBase48);
+            float4 pData1 = asfloat(t1.Load4(pBase48 + 16u));
+            float pInnerRad = asfloat(t1.Load(pBase48 + 32u));
+
+            float3 toSurf = viewPos - pSphere.xyz;
+            float pDist = length(toSurf);
+            float3 up = toSurf / pDist;
+            float3 sunDir = asfloat(pData0.yzw);
+
+            float3 tangent = normalize(cross(normalize(cross(up, sunDir)), up));
+            float lutU = saturate(((dot(tangent, N) + 1.0f) * 0.05f - 0.05f + dot(up, sunDir) + 1.0f) * 0.5f);
+            float nDotUp = (dot(up, N) + 1.0f) * 0.5f;
+            float midRad = (pSphere.w - pInnerRad) * 0.5f + pInnerRad;
+            float heightFade = 1.0f - saturate((pDist - midRad) / (pSphere.w - midRad));
+
+            float lutF = lutU * 63.0f;
+            uint lutIdx = (uint)lutF * 3u + (pData0.x >> 2);
+            float lutFrac = frac(lutF);
+            float3 lut0 = float3(t7[lutIdx], t7[lutIdx + 1u], t7[lutIdx + 2u]);
+            float3 lut1 = float3(t7[lutIdx + 3u], t7[lutIdx + 4u], t7[lutIdx + 5u]);
+            float3 bounce = lerp(lut0, lut1, lutFrac) * nDotUp * heightFade * pData1.w * globalWeight * pData1.xyz;
+            diffIrrad += bounce * 0.318317f;
+        }
+    }
+
+    float3 diffLit = gAlbedo.xyz * diffIrrad;
+    float3 albedoPos = max(gAlbedo.xyz, 0.0f);
+    float3 minDiff = albedoPos * rsqrt(dot(albedoPos, albedoPos)) * cb0[21].w;
+    float3 finalDiff = max(minDiff, diffLit);
+    float3 ambientOut = max(diffIrrad, cb0[21].w) * aoFactor.x;
+
+    // 3. Specular cubemap probes
+    uint specStart = skyOnly ? (max(specProbeCount, 1u) - 1u) : 0u;
+    float NdotV = saturate(dot(N, -V));
+    float2 brdf = t8.SampleLevel(s1, float2(rough, NdotV), 0.0f).xy;
+    float3 specBrdf = F0 * brdf.x + brdf.y;
+    float specMip = min(sqrt(rough) * 8.0f, 7.0f);
+
+    float3 specAccum = float3(0.0f, 0.0f, 0.0f);
+    float specWeight = 0.000010f;
+
+    [loop]
+    for (uint s = specStart; s < specProbeCount; ++s) {
+        uint sIdx = t0.Load(clusterIdx * 2372u + 2212u + s * 4u);
+        uint base160 = sIdx * 160u + asuint(cb0[26].y);
+        uint base48 = sIdx * 48u + asuint(cb0[26].z);
+
+        float4 sPosRad = asfloat(t1.Load4(base160 + 80u));
+        float4 sAxisX = asfloat(t1.Load4(base160 + 112u));
+        float3 sAxisY = asfloat(t1.Load3(base160 + 128u));
+        float3 sAxisZ = asfloat(t1.Load3(base160 + 144u));
+
+        uint4 sMeta0 = t1.Load4(base48);
+        uint2 sMeta1 = t1.Load2(base48 + 16u);
+        int parallaxTypeSigned = asint(sMeta1.y);
+        uint parallaxTypeAbs = (uint)max(-parallaxTypeSigned, parallaxTypeSigned);
+
+        float4 sClipPlane = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (sMeta0.w == 4u || parallaxTypeAbs == 4u) {
+            sClipPlane = asfloat(t1.Load4(base48 + 32u));
+        }
+
+        float inflW;
+        if (sMeta0.w == 0u) {
+            inflW = 1.0f;
+        } else {
+            float3 rel = viewPos - sPosRad.xyz;
+            if (sMeta0.w == 1u || sMeta0.w == 3u || sMeta0.w == 4u) {
+                float4 sHalfExt = asfloat(t1.Load4(base160 + 96u));
+                float3 localP = float3(dot(sAxisX.xyz, rel), dot(sAxisY, rel), dot(sAxisZ, rel));
+                float blend = max(asfloat(sMeta0.z), 0.000010f);
+                float3 edge = (abs(localP) - (sHalfExt.xyz - blend)) / blend;
+                inflW = saturate(1.0f - max(max(edge.z, edge.y), edge.x));
+                if (sMeta0.w == 3u) {
+                    float tZ = saturate((localP.z / sHalfExt.z + 1.0f) * 0.5f);
+                    float radScale = tZ * (sAxisX.w - sHalfExt.w) + sHalfExt.w;
+                    inflW = min(inflW, saturate((sHalfExt.x * radScale - length(localP.xy)) / blend));
+                } else if (sMeta0.w == 4u) {
+                    float planeDist = (dot(sClipPlane.xyz, viewPos) + sClipPlane.w) / length(sClipPlane.xyz);
+                    inflW *= saturate(planeDist / blend);
+                }
+            } else {
+                float blend = max(asfloat(sMeta0.z), 0.000010f);
+                inflW = saturate(1.0f - (length(rel) - (sPosRad.w - blend)) / blend);
+            }
+            if (inflW <= 0.0f) {
+                continue;
+            }
+        }
+
+        float4 pAxisYFlag = asfloat(t1.Load4(base160 + 48u));
+        float3 reflDir = R;
+        float paraW = 1.0f;
+
+        if (asuint(pAxisYFlag.w) != 0u && parallaxTypeAbs != 0u) {
+            float4 pPosRad = asfloat(t1.Load4(base160));
+            bool doParallax = (parallaxTypeSigned > 0);
+            float3 pRel = viewPos - pPosRad.xyz;
+
+            if (parallaxTypeAbs == 1u || parallaxTypeAbs == 3u || parallaxTypeAbs == 4u) {
+                float4 pHalfExt = asfloat(t1.Load4(base160 + 16u));
+                float4 pAxisX = asfloat(t1.Load4(base160 + 32u));
+                float3 pAxisZ = asfloat(t1.Load3(base160 + 64u));
+                float3 pLocal = float3(dot(pAxisX.xyz, pRel), dot(pAxisYFlag.xyz, pRel), dot(pAxisZ, pRel));
+                float pBlend = max(asfloat(sMeta1.x), 0.000010f);
+                float3 pEdge = (abs(pLocal) - (pHalfExt.xyz - pBlend)) / pBlend;
+                paraW = saturate(1.0f - max(max(pEdge.z, pEdge.y), pEdge.x));
+                if (parallaxTypeAbs == 3u) {
+                    float tZ = saturate((pLocal.z / pHalfExt.z + 1.0f) * 0.5f);
+                    float radScale = tZ * (pAxisX.w - pHalfExt.w) + pHalfExt.w;
+                    paraW = min(paraW, saturate((pHalfExt.x * radScale - length(pLocal.xy)) / pBlend));
+                } else if (parallaxTypeAbs == 4u) {
+                    float planeDist = (dot(sClipPlane.xyz, viewPos) + sClipPlane.w) / length(sClipPlane.xyz);
+                    paraW *= saturate(planeDist / pBlend);
+                }
+                if (paraW <= 0.0f) {
+                    continue;
+                }
+                if (doParallax) {
+                    float3 rLocal = float3(dot(pAxisX.xyz, R), dot(pAxisYFlag.xyz, R), dot(pAxisZ, R));
+                    float3 invR = 1.0f / rLocal;
+                    float3 tMinV = -invR * pLocal - abs(invR) * pHalfExt.xyz;
+                    float3 tMaxV = abs(invR) * pHalfExt.xyz - invR * pLocal;
+                    float tMin = max(max(tMinV.z, tMinV.y), tMinV.x);
+                    float tMax = min(min(tMaxV.z, tMaxV.y), tMaxV.x);
+                    if (!(tMax < tMin || tMax < 0.0f)) {
+                        reflDir = normalize((viewPos + R * tMax) - sPosRad.xyz);
+                    }
+                }
+            } else {
+                float pBlend = max(asfloat(sMeta1.x), 0.000010f);
+                float pDistSq = dot(pRel, pRel);
+                paraW = saturate(1.0f - (sqrt(pDistSq) - (pPosRad.w - pBlend)) / pBlend);
+                if (paraW <= 0.0f) {
+                    continue;
+                }
+                if (doParallax) {
+                    float b = dot(R, pRel);
+                    float disc = (2.0f * b) * (2.0f * b) - 4.0f * (pDistSq - pPosRad.w * pPosRad.w);
+                    if (disc > 0.0f) {
+                        float tHit = clamp((-2.0f * b + sqrt(disc)) * 0.5f, 0.0f, 10000.0f);
+                        reflDir = (viewPos + (pRel + R * tHit)) - sPosRad.xyz;
+                    }
+                }
+            }
+        }
+
+        float3 cubeDir = float3(dot(sAxisX.xyz, reflDir), dot(sAxisY, reflDir), dot(sAxisZ, reflDir));
+        float combinedW = inflW * paraW;
+        float3 specSample = t6.SampleLevel(s0, float4(cubeDir, (float)sMeta0.x), specMip).xyz;
+        float3 specContrib = specBrdf * specSample * asfloat(sMeta0.y);
+        float w = min(combinedW, 1.0f - specWeight);
+        specAccum += specContrib * w;
+        specWeight += w;
+        if (specWeight >= 1.0f) {
+            specAccum /= max(specWeight, 1.0f);
+            break;
+        }
+    }
+
+    float3 finalSpec = specAccum * cb1[26].w * aoFactor.y;
+    float3 out0 = (finalDiff * aoFactor.x + finalSpec) * cb1[26].z;
+    float4 prev0 = u0[px];
+    u0[px] = prev0 + float4(out0, 1.0f);
+
+    float3 out1 = ambientOut * cb1[26].z;
+    float4 prev1 = u1[px];
+    u1[px] = prev1 + float4(out1, 1.0f);
+}
+)HLSL";
+
 } // namespace
 
 const char* getShaderOptHlslSource(ShaderOptSlot slot) noexcept {
     switch (slot) {
-        case ShaderOptSlot::ShadowedSpotPs:      return kShadowedSpotPsHlsl;
-        case ShaderOptSlot::ShadowedRectPs:      return kShadowedRectPsHlsl;
         case ShaderOptSlot::TubeLightPs:         return kTubeLightPsHlsl;
         case ShaderOptSlot::VolumetricSpotPs:    return kVolumetricSpotPsHlsl;
         case ShaderOptSlot::DeinterleavedSsaoCs: return kFastSsaoCsHlsl;
+        case ShaderOptSlot::ClusteredIblCs:      return kClusteredIblCsHlsl;
         default:                                 return nullptr;
     }
 }
 
-void setEnabled(bool deferredLightCulling, bool fastVolumetricSpots, bool fastSsao) noexcept {
+void setEnabled(bool deferredLightCulling, bool fastVolumetricSpots, bool fastSsao, bool fastClusteredIbl) noexcept {
     s_deferred_light_culling.store(deferredLightCulling, std::memory_order_relaxed);
     s_fast_volumetric_spots.store(fastVolumetricSpots, std::memory_order_relaxed);
     s_fast_ssao.store(fastSsao, std::memory_order_relaxed);
+    s_fast_clustered_ibl.store(fastClusteredIbl, std::memory_order_relaxed);
 }
 
 bool isGroupEnabled(ShaderOptGroup group) noexcept {
@@ -965,6 +969,8 @@ bool isGroupEnabled(ShaderOptGroup group) noexcept {
             return s_fast_volumetric_spots.load(std::memory_order_relaxed);
         case ShaderOptGroup::FastSsao:
             return s_fast_ssao.load(std::memory_order_relaxed);
+        case ShaderOptGroup::FastClusteredIbl:
+            return s_fast_clustered_ibl.load(std::memory_order_relaxed);
     }
     return false;
 }
@@ -975,7 +981,8 @@ bool isAnyPixelOptEnabled() noexcept {
 }
 
 bool isAnyComputeOptEnabled() noexcept {
-    return s_fast_ssao.load(std::memory_order_relaxed);
+    return s_fast_ssao.load(std::memory_order_relaxed) ||
+           s_fast_clustered_ibl.load(std::memory_order_relaxed);
 }
 
 ShaderOptStats getStats() noexcept {

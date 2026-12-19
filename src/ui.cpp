@@ -2736,16 +2736,17 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
                         {
                             bool defLightCull = cfg.deferredLightCullingEnabled;
-                            if (toggleSwitch("Deferred Light Back-Face Culling", &defLightCull, mStyle.useSwitches, mStyle, uiScale)) {
+                            if (toggleSwitch("Deferred Tube Light Horizon Culling", &defLightCull, mStyle.useSwitches, mStyle, uiScale)) {
                                 cfg.deferredLightCullingEnabled = defLightCull;
                                 edpe::shader_opt::setEnabled(
                                     cfg.deferredLightCullingEnabled,
                                     cfg.fastVolumetricSpotsEnabled,
-                                    cfg.fastSsaoEnabled);
+                                    cfg.fastSsaoEnabled,
+                                    cfg.fastClusteredIblEnabled);
                                 cfg.save();
                             }
                             setItemTooltipAllowDisabled(
-                                "Lossless early discard of back-facing pixels in shadowed spot, shadowed rectangular, and tube deferred light shaders before EVSM shadow sampling and GGX shading.");
+                                "Lossless early discard of back-facing pixels in deferred tube area light shading before capsule representative-point and GGX evaluation.");
 
                             bool fastVolSpots = cfg.fastVolumetricSpotsEnabled;
                             if (toggleSwitch("Fast Volumetric Spotlights (4-Step)", &fastVolSpots, mStyle.useSwitches, mStyle, uiScale)) {
@@ -2753,7 +2754,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 edpe::shader_opt::setEnabled(
                                     cfg.deferredLightCullingEnabled,
                                     cfg.fastVolumetricSpotsEnabled,
-                                    cfg.fastSsaoEnabled);
+                                    cfg.fastSsaoEnabled,
+                                    cfg.fastClusteredIblEnabled);
                                 cfg.save();
                             }
                             setItemTooltipAllowDisabled(
@@ -2765,23 +2767,36 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 edpe::shader_opt::setEnabled(
                                     cfg.deferredLightCullingEnabled,
                                     cfg.fastVolumetricSpotsEnabled,
-                                    cfg.fastSsaoEnabled);
+                                    cfg.fastSsaoEnabled,
+                                    cfg.fastClusteredIblEnabled);
                                 cfg.save();
                             }
                             setItemTooltipAllowDisabled(
                                 "Reduces the deinterleaved SSAO compute kernel from 24 taps (3x4) to 12 midpoint taps (3x2) while preserving full radius and AO intensity.");
 
+                            bool fastIbl = cfg.fastClusteredIblEnabled;
+                            if (toggleSwitch("Fast Clustered IBL (Tetrahedral SH)", &fastIbl, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.fastClusteredIblEnabled = fastIbl;
+                                edpe::shader_opt::setEnabled(
+                                    cfg.deferredLightCullingEnabled,
+                                    cfg.fastVolumetricSpotsEnabled,
+                                    cfg.fastSsaoEnabled,
+                                    cfg.fastClusteredIblEnabled);
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Replaces 8-corner trilinear SH irradiance probe interpolation with C0-continuous 4-corner tetrahedral interpolation in clustered deferred IBL, halving SH grid memory traffic.");
+
                             if (cfg.devMode) {
                                 const auto st = edpe::shader_opt::getStats();
                                 ImGui::TextDisabled(
-                                    "ShaderOpt: compiled=0x%X failed=0x%X swaps=[spot=%llu rect=%llu tube=%llu vol=%llu ssao=%llu]",
+                                    "ShaderOpt: compiled=0x%X failed=0x%X swaps=[tube=%llu vol=%llu ssao=%llu ibl=%llu]",
                                     st.compiledMask,
                                     st.failedMask,
                                     static_cast<unsigned long long>(st.swaps[0]),
                                     static_cast<unsigned long long>(st.swaps[1]),
                                     static_cast<unsigned long long>(st.swaps[2]),
-                                    static_cast<unsigned long long>(st.swaps[3]),
-                                    static_cast<unsigned long long>(st.swaps[4]));
+                                    static_cast<unsigned long long>(st.swaps[3]));
                             }
                         }
 

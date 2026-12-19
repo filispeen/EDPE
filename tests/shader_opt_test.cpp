@@ -28,7 +28,7 @@ int main() {
     using namespace edpe::shader_opt;
 
     // 1. Verify registry matches top-7 dump targets and hashes are unique.
-    check(kShaderOptEntries.size() == 5, "expected 5 shader opt entries");
+    check(kShaderOptEntries.size() == 4, "expected 4 shader opt entries");
     for (size_t i = 0; i < kShaderOptEntries.size(); ++i) {
         const auto& e = kShaderOptEntries[i];
         check(findShaderOptIndex(e.stage, e.hash) == static_cast<int>(i), "round-trip lookup");
@@ -40,57 +40,46 @@ int main() {
         }
     }
 
-    // Wrong stage or unknown hash must miss.
-    check(findShaderOptIndex(ShaderDumpStage::Compute, 0x1A53D2791C12CE92ULL) == -1, "PS hash must not match CS");
+    // Wrong stage, dropped NO-GO hashes, or unknown hashes must miss.
+    check(findShaderOptIndex(ShaderDumpStage::Pixel, 0x1A53D2791C12CE92ULL) == -1, "ShadowedSpot NO-GO must be excluded");
+    check(findShaderOptIndex(ShaderDumpStage::Pixel, 0xD3891373E13BAD40ULL) == -1, "ShadowedRect NO-GO must be excluded");
+    check(findShaderOptIndex(ShaderDumpStage::Compute, 0x2DB678B6B558B604ULL) == -1, "PS hash must not match CS");
     check(findShaderOptIndex(ShaderDumpStage::Pixel, 0x9347F8FC2DCE0248ULL) == -1, "CS hash must not match PS");
+    check(findShaderOptIndex(ShaderDumpStage::Pixel, 0x5998146D464F5C0EULL) == -1, "IBL CS hash must not match PS");
     check(findShaderOptIndex(ShaderDumpStage::Compute, 0x6FE04AF836BB1DBAULL) == -1, "OthCS matrix mul must remain excluded");
     check(findShaderOptIndex(ShaderDumpStage::Pixel, 0xDEADBEEF12345678ULL) == -1, "unknown hash must miss");
 
     // 2. Verify live toggle group state.
-    setEnabled(false, false, false);
+    setEnabled(false, false, false, false);
     check(!isAnyPixelOptEnabled(), "all pixel opts off");
     check(!isAnyComputeOptEnabled(), "all compute opts off");
 
-    setEnabled(true, false, false);
+    setEnabled(true, false, false, false);
     check(isGroupEnabled(ShaderOptGroup::DeferredLightCulling), "deferred culling on");
     check(!isGroupEnabled(ShaderOptGroup::FastVolumetricSpots), "volumetric off");
     check(!isGroupEnabled(ShaderOptGroup::FastSsao), "ssao off");
+    check(!isGroupEnabled(ShaderOptGroup::FastClusteredIbl), "clustered ibl off");
     check(isAnyPixelOptEnabled(), "pixel opt active");
     check(!isAnyComputeOptEnabled(), "compute opt inactive");
 
-    setEnabled(false, true, false);
+    setEnabled(false, true, false, false);
     check(isGroupEnabled(ShaderOptGroup::FastVolumetricSpots), "volumetric on");
     check(isAnyPixelOptEnabled(), "pixel opt active for volumetric");
     check(!isAnyComputeOptEnabled(), "compute opt still inactive");
 
-    setEnabled(false, false, true);
+    setEnabled(false, false, true, false);
     check(isGroupEnabled(ShaderOptGroup::FastSsao), "ssao on");
     check(!isAnyPixelOptEnabled(), "pixel opt inactive");
-    check(isAnyComputeOptEnabled(), "compute opt active");
+    check(isAnyComputeOptEnabled(), "compute opt active for ssao");
 
-    setEnabled(false, false, false);
+    setEnabled(false, false, false, true);
+    check(isGroupEnabled(ShaderOptGroup::FastClusteredIbl), "clustered ibl on");
+    check(!isAnyPixelOptEnabled(), "pixel opt inactive");
+    check(isAnyComputeOptEnabled(), "compute opt active for clustered ibl");
+
+    setEnabled(false, false, false, false);
 
     // 3. Structural HLSL checks (signatures, bindings, optimization invariants).
-    {
-        std::string_view spot(getShaderOptHlslSource(ShaderOptSlot::ShadowedSpotPs));
-        check(spot.find("TEXCOORD1") != std::string_view::npos &&
-              spot.find("TEXCOORD6") != std::string_view::npos &&
-              spot.find("SV_POSITION") != std::string_view::npos &&
-              spot.find("SV_TARGET0") != std::string_view::npos &&
-              spot.find("SV_TARGET1") != std::string_view::npos,
-              "ShadowedSpotPs IO signatures");
-        check(spot.find("GatherRed") != std::string_view::npos &&
-              spot.find("GatherGreen") != std::string_view::npos &&
-              spot.find("NdotLRaw <= 0.0f") != std::string_view::npos,
-              "ShadowedSpotPs EVSM + backface cull");
-    }
-    {
-        std::string_view rect(getShaderOptHlslSource(ShaderOptSlot::ShadowedRectPs));
-        check(rect.find("TEXCOORD1") != std::string_view::npos &&
-              rect.find("TEXCOORD8") != std::string_view::npos &&
-              rect.find("maxExtent") != std::string_view::npos,
-              "ShadowedRectPs IO + horizon cull");
-    }
     {
         std::string_view tube(getShaderOptHlslSource(ShaderOptSlot::TubeLightPs));
         check(tube.find("TEXCOORD1") != std::string_view::npos &&
@@ -113,9 +102,18 @@ int main() {
               ssao.find("cb0[5].w * 2.0f") != std::string_view::npos,
               "DeinterleavedSsaoCs 12-tap kernel");
     }
+    {
+        std::string_view ibl(getShaderOptHlslSource(ShaderOptSlot::ClusteredIblCs));
+        check(ibl.find("[numthreads(8, 8, 1)]") != std::string_view::npos &&
+              ibl.find("RWTexture2D<float4> u0 : register(u0)") != std::string_view::npos &&
+              ibl.find("RWTexture2D<float4> u1 : register(u1)") != std::string_view::npos &&
+              ibl.find("TextureCubeArray<float4> t6 : register(t6)") != std::string_view::npos &&
+              ibl.find("evalShNode") != std::string_view::npos,
+              "ClusteredIblCs bindings + tetrahedral SH helper");
+    }
 
 #ifdef _WIN32
-    // 4. On Windows, compile all 5 HLSL shaders via D3DCompile (SM 5.0) to guarantee
+    // 4. On Windows, compile all 4 HLSL shaders via D3DCompile (SM 5.0) to guarantee
     // zero FXC syntax/type/binding errors before launching the game.
     for (const auto& e : kShaderOptEntries) {
         const char* src = getShaderOptHlslSource(e.slot);

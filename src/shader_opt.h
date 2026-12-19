@@ -13,18 +13,18 @@
 namespace edpe::shader_opt {
 
 enum class ShaderOptSlot : uint8_t {
-    ShadowedSpotPs = 0,
-    ShadowedRectPs = 1,
-    TubeLightPs = 2,
-    VolumetricSpotPs = 3,
-    DeinterleavedSsaoCs = 4,
-    Count = 5,
+    TubeLightPs = 0,
+    VolumetricSpotPs = 1,
+    DeinterleavedSsaoCs = 2,
+    ClusteredIblCs = 3,
+    Count = 4,
 };
 
 enum class ShaderOptGroup : uint8_t {
     DeferredLightCulling = 0,
     FastVolumetricSpots = 1,
     FastSsao = 2,
+    FastClusteredIbl = 3,
 };
 
 struct ShaderOptEntry {
@@ -38,11 +38,10 @@ struct ShaderOptEntry {
 };
 
 inline constexpr std::array<ShaderOptEntry, static_cast<size_t>(ShaderOptSlot::Count)> kShaderOptEntries = {{
-    {ShaderOptSlot::ShadowedSpotPs,      ShaderDumpStage::Pixel,   ShaderOptGroup::DeferredLightCulling, 0x1A53D2791C12CE92ULL, "DefLight_ShadowedSpot_BackfaceCull", "ps_5_0", "main"},
-    {ShaderOptSlot::ShadowedRectPs,      ShaderDumpStage::Pixel,   ShaderOptGroup::DeferredLightCulling, 0xD3891373E13BAD40ULL, "DefLight_ShadowedRect_HorizonCull",  "ps_5_0", "main"},
-    {ShaderOptSlot::TubeLightPs,         ShaderDumpStage::Pixel,   ShaderOptGroup::DeferredLightCulling, 0x2DB678B6B558B604ULL, "DefLight_TubeLight_HorizonCull",     "ps_5_0", "main"},
-    {ShaderOptSlot::VolumetricSpotPs,    ShaderDumpStage::Pixel,   ShaderOptGroup::FastVolumetricSpots,  0xA06033D8A3015744ULL, "DefLight_VolumetricSpot_4Step",      "ps_5_0", "main"},
-    {ShaderOptSlot::DeinterleavedSsaoCs, ShaderDumpStage::Compute, ShaderOptGroup::FastSsao,             0x9347F8FC2DCE0248ULL, "SSAO_Deinterleaved_12Tap",           "cs_5_0", "main"},
+    {ShaderOptSlot::TubeLightPs,         ShaderDumpStage::Pixel,   ShaderOptGroup::DeferredLightCulling, 0x2DB678B6B558B604ULL, "DefLight_TubeLight_HorizonCull", "ps_5_0", "main"},
+    {ShaderOptSlot::VolumetricSpotPs,    ShaderDumpStage::Pixel,   ShaderOptGroup::FastVolumetricSpots,  0xA06033D8A3015744ULL, "DefLight_VolumetricSpot_4Step",  "ps_5_0", "main"},
+    {ShaderOptSlot::DeinterleavedSsaoCs, ShaderDumpStage::Compute, ShaderOptGroup::FastSsao,             0x9347F8FC2DCE0248ULL, "SSAO_Deinterleaved_12Tap",       "cs_5_0", "main"},
+    {ShaderOptSlot::ClusteredIblCs,      ShaderDumpStage::Compute, ShaderOptGroup::FastClusteredIbl,     0x5998146D464F5C0EULL, "DefLight_ClusteredIbl_TetraSH",  "cs_5_0", "main"},
 }};
 
 inline constexpr int findShaderOptIndex(ShaderDumpStage stage, uint64_t hash) noexcept {
@@ -62,7 +61,7 @@ struct ShaderOptStats {
     std::array<uint64_t, static_cast<size_t>(ShaderOptSlot::Count)> swaps{};
 };
 
-void setEnabled(bool deferredLightCulling, bool fastVolumetricSpots, bool fastSsao) noexcept;
+void setEnabled(bool deferredLightCulling, bool fastVolumetricSpots, bool fastSsao, bool fastClusteredIbl) noexcept;
 bool isGroupEnabled(ShaderOptGroup group) noexcept;
 bool isAnyPixelOptEnabled() noexcept;
 bool isAnyComputeOptEnabled() noexcept;
