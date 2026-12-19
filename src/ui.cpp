@@ -2795,6 +2795,15 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             setItemTooltipAllowDisabled(
                                 "Replaces duplicated 16-gather bicubic B-spline MSM shadow lookups with a shared 4-gather bilinear MSM filter across up to 2 shadow cascades in cockpit canopy glass.");
 
+                            bool amortizeC2 = cfg.amortizeSunShadowC2Enabled;
+                            if (toggleSwitch("Amortize Far Sun Shadow (C2)", &amortizeC2, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.amortizeSunShadowC2Enabled = amortizeC2;
+                                ContextCensusSetAmortizeSunShadowC2(cfg.amortizeSunShadowC2Enabled);
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Adaptively caches and reuses the distant directional sun-shadow cascade (C2) via CopySubresourceRegion: full 1/1 updates during fast camera motion, 1/2 during slow motion, and 1/4 when stationary. Near/mid cascades (C0/C1) always render every frame.");
+
                             static const char* kShadowPrecItems[] = {
                                 "Off (16-bit Vanilla)",
                                 "24-bit (D24S8)",

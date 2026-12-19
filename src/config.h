@@ -242,6 +242,7 @@ public:
         fastClusteredIblEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastClusteredIbl", 0, path.c_str()) != 0;
         fastRingVolumetricsEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastRingVolumetrics", 0, path.c_str()) != 0;
         fastCockpitGlassEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastCockpitGlass", 0, path.c_str()) != 0;
+        amortizeSunShadowC2Enabled = GetPrivateProfileIntW(L"Optimizations", L"AmortizeSunShadowC2", 0, path.c_str()) != 0;
         shadowAtlasPrecision = std::clamp(
             static_cast<int>(GetPrivateProfileIntW(L"Quality", L"ShadowAtlasPrecision", 0, path.c_str())),
             0, 2);
@@ -567,6 +568,7 @@ public:
         appendBool("FastClusteredIbl", fastClusteredIblEnabled);
         appendBool("FastRingVolumetrics", fastRingVolumetricsEnabled);
         appendBool("FastCockpitGlass", fastCockpitGlassEnabled);
+        appendBool("AmortizeSunShadowC2", amortizeSunShadowC2Enabled);
 
         appendSection("Quality");
         appendInt("ShadowAtlasPrecision", std::clamp(shadowAtlasPrecision, 0, 2));
@@ -1220,6 +1222,7 @@ public:
     bool fastClusteredIblEnabled = false;
     bool fastRingVolumetricsEnabled = false;
     bool fastCockpitGlassEnabled = false;
+    bool amortizeSunShadowC2Enabled = false;
     // [Quality] VIS-02 directional sun-shadow atlas precision (0=Off, 1=R24G8, 2=R32; restart required).
     int shadowAtlasPrecision = 0;
     int shadowAtlasPrecisionActive = 0;

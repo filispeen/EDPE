@@ -19074,6 +19074,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             cfg.fastClusteredIblEnabled,
             cfg.fastRingVolumetricsEnabled,
             cfg.fastCockpitGlassEnabled);
+        ContextCensusSetAmortizeSunShadowC2(cfg.amortizeSunShadowC2Enabled);
     }
     s_inside_main_scene.store(false, std::memory_order_release);
     if (!(flags & DXGI_PRESENT_TEST)) {
