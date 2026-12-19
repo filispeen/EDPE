@@ -42,7 +42,7 @@ This table lists open items (`CANDIDATE` and `RESEARCH_GATE`). Already-implement
 | ID | Title | Domain | Bottleneck | Layer | Expected impact | Complexity | Risk | Win / Proton | Evidence | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `GPU-03` | Temporal amortization of `Pass 28-29` (Env Probe / cubemap) and `Pass 25-26` (Radar) | Culling / GPU | `0.04–0.08 ms` in concourse; `0.04–0.14 ms` steady in flight & daytime planetary port (`PID 16732`, zero 1 Hz spikes) | `D3D11` | Negligible (`< 0.15 ms`, gate `>= 0.50 ms` / `>= 2.0 ms` spike not met) `[VERIFIED]` | Medium | Medium | Win + Proton | `[VERIFIED: PID 16732 edpe.log]` | `NO-GO` (verified 2026-12-19) |
-| `GPU-05` | Dynamic amortization of the far shadow cascade (`Pass 06` Cascade 2) | GPU Shadows / CPU | `C2 = 196.7–213.0` draws/f (`38.6%` med.), `0.31–0.47 ms` (`53.6%` med. of `DirShd`) in `3072x1024` atlas (`PID 3308`, 43/43 windows) | `D3D11` | Med-High (save ~100–160 draws/f and ~0.20–0.35 ms GPU in static/slow flight) `[INFERRED]` | Med-High | Medium | Win + Proton | `[VERIFIED: PID 3308 edpe.log]` (Phase 1 gate passed) / Phase 2 implemented | `IN PROGRESS` (Phase 2 implemented; awaiting live A/B validation) |
+| `GPU-05` | Dynamic amortization of the far shadow cascade (`Pass 06` Cascade 2) | GPU Shadows / CPU | `C2 = 196.7–213.0` draws/f (`38.6%` med.), `0.31–0.47 ms` (`53.6%` med. of `DirShd`) in `3072x1024` atlas (`PID 3308`, 43/43 windows) | `D3D11` | `-0.21` to `-0.30 ms` GPU & ~75% C2 draw reduction when stationary; `0 ms` copy overhead in flight `[VERIFIED]` | Med-High | Medium | Win + Proton | `[VERIFIED: PID 3308 / PID 4504 / PID 15640 edpe.log]` | `IMPLEMENTED` (`GO`, live-verified 2026-12-20; opt-in) |
 | `MEM-01` | Audit and mitigation of `Create*` / `Map(READ)` / `UpdateSubresource*` hitches (`GPU-04` + streaming) | Memory / Stutters | 15-60 ms spikes on supercruise drops and planet/settlement approach | `D3D11` | Med-High (better 1% and 0.1% lows) `[HYPOTHESIS]` | Med-High | Medium | Win + Proton | `[VERIFIED]` (hooks exist) / `[HYPOTHESIS]` (stall breakdown) | `CANDIDATE` (Tier 2) |
 | `GPU-06` | Targeted DXBC patching for asteroid ring volumetrics, transparent overdraw (`Pass 27`), and cockpit glass | GPU Shading | Ring dust raymarching, pixel overdraw (glass, particles), and atmosphere raymarching | `DXBC` | `-1.54 ms` (`-72%`) at 1440p Native DLAA / `-0.80 ms` (`-73%`) at 720p in asteroid rings `[VERIFIED]` | High | Med-High | Win + Proton | `[VERIFIED]` (Ring Volumetrics GO; Sprites NO-GO; Cockpit Glass marginal) | `IMPLEMENTED` (Phase 2 Ring Volumetrics + Glass) |
 | `CULL-01` | Extending `edpe::station_opt` to Station Concourse, Odyssey settlement interiors, and planetary bases | Scene Culling | Exterior geometry and lights rendered behind interior walls | `Cobra` | Very high in Concourse and settlement interiors `[HYPOTHESIS]` | High | High | Win + Proton | `[VERIFIED]` (`station_opt`) / `[HYPOTHESIS]` (portals/zones) | `RESEARCH_GATE` (Tier 3) |
@@ -234,7 +234,7 @@ This table preserves backward compatibility with the `2026-11-15` version of `do
 
 ### `GPU-05`: Dynamic amortization of the far shadow cascade (`Pass 06` Cascade 2)
 
-- Domain: Scene culling and shadow passes | Layer: `D3D11` | Status: `IN PROGRESS (Phase 2 implemented; awaiting live A/B validation)`
+- Domain: Scene culling and shadow passes | Layer: `D3D11` | Status: `IMPLEMENTED (GO, live-verified 2026-12-20; opt-in)`
 - Evidence: `[VERIFIED: PID 3308 edpe.log]` (build `f8c0f7a`, RTX 3060, `2560x1440` Native DLAA, `VIS-02 R32`, 43 stable 300-frame windows `f=13368..25968` + 2 transitional windows):
   - Atlas geometry & stability: `3072x1024`, `fmt=39` (`R32_TYPELESS`), `dsvFmt=40` (`D32_FLOAT`), `samples=1`, `uniqTex=1`, `texChg=0`, `clears=1.00/f` (`flags=0x3`, `depth=0.00`, reversed-Z).
   - Perfect tile isolation across 45/45 windows (`Other = 0.0` draws/f, `0.00 ms`):
@@ -257,7 +257,11 @@ This table preserves backward compatibility with the `2026-11-15` version of `do
     2. CPU draw count (`c2Skip/f`) drops proportionally (`~50%` at `1/2`, `~75%` at `1/4`) with `fb=0`.
     3. Rapid yaw/pitch turns and fast flight drop to `1/1` immediately with no visible shadow swimming or lag.
     4. Live ImGui toggle OFF -> ON -> OFF and `VIS-02` (`Off` / `R24G8` / `R32`) produce zero D3D11 artifacts or crashes.
-  - `GO / NO-GO`: `GO` if net savings (after `CopyResource` + depth-quad restore) are `>= 0.20 ms` GPU or `>= 0.15 ms` CPU in static/slow flight with zero distracting shadow swimming on turns. Otherwise keep opt-in or `NO-GO`.
+  - Live verification (`[VERIFIED: PID 15640 edpe.log]`, build `f669e3b`, RTX 3060, `2560x1440` Native DLAA, `VIS-02 R32`):
+    - Stationary → motion (`frame=11582`): `skipped=69/300 (23.0%)`, `cad(1/2/4)=207/1/92`, `c2Skip=38.9/f`, `c2Rend=130.4/f`, `restores=69`, `saves=24`, `inval=1`, `fb=0` (exact 75% skip rate on stationary stretch, immediate cache invalidation on motion start, zero `CopyResource` during `Full_1of1`).
+    - Active flight & maneuvers (`frame=11882..19660`, 25+ consecutive 300-frame windows): `skipped=0/300 (0.0%)`, `cad(1/2/4)=300/0/0`, `restores=0`, `saves=0`, `inval=0`, `fb=0` — zero unnecessary `CopyResource` overhead and zero terrain shadow flicker.
+    - Final stationary stop (`frame=20028`, `samples=214/300` prior to menu): vs active flight (`frame=19728`: `C2=220.1/f`, `0.38 ms`, `DirShd=0.74 ms`), `C2` dropped to `66.4/f` (`0.17 ms`, `-0.21 ms` GPU) and `DirShd` dropped to `0.39 ms`.
+  - `GO / NO-GO`: **`GO`** (verified 2026-12-20 across `PID 4504` + `PID 15640`: `-0.21` to `-0.30 ms` net `DirShd` GPU savings and ~75% `C2` draw reduction when stationary, zero flicker and zero copy overhead during flight/turns, `fb=0`; kept opt-in `[Optimizations] AmortizeSunShadowC2=0`).
 
 ### `MEM-01`: Audit and mitigation of resource/shader creation hitches and synchronous CPU-GPU stalls (includes `GPU-04`)
 
