@@ -281,6 +281,14 @@ public:
             devVal = GetPrivateProfileIntW(L"General", L"DEV", 0, path.c_str());
         }
         devMode = (devVal > 0);
+        wchar_t dumpBuf[512]{};
+        GetPrivateProfileStringW(L"Overlay", L"DumpShaders", L"", dumpBuf, 512, path.c_str());
+        devDumpShaders.clear();
+        for (const wchar_t* p = dumpBuf; *p; ++p) {
+            if (*p >= 0x20 && *p <= 0x7E) {
+                devDumpShaders.push_back(static_cast<char>(*p));
+            }
+        }
 
         uiPreset = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"Preset", 0, path.c_str())), 0, 4);
         const int defaultThemeForPreset = (uiPreset == 0) ? 1 : 0;
@@ -563,6 +571,11 @@ public:
         appendFloat("MenuWidth", "%.1f", menuWidth);
         appendFloat("MenuHeight", "%.1f", menuHeight);
         appendBool("DEV", devMode);
+        if (devMode || !devDumpShaders.empty()) {
+            out += "DumpShaders=";
+            out += devDumpShaders;
+            out += "\r\n";
+        }
 
         auto appendHexRgb = [&](const char* key, uint32_t rgb) {
             char line[96]{};
@@ -1207,6 +1220,7 @@ public:
     float menuWidth = -1.0f;
     float menuHeight = -1.0f;
     bool devMode = false;
+    std::string devDumpShaders; // [Overlay] DumpShaders (DEV=1): "", "all"/"*", "ps", "cs", "vs", "targets", or hex hashes
 
     static uint32_t parseHexRgb(const wchar_t* s, uint32_t fallback) {
         if (!s || !s[0]) return fallback & 0xFFFFFFu;

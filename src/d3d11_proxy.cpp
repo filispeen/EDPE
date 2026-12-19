@@ -84,6 +84,9 @@ std::atomic<void**> hooked_device_table{nullptr};
 std::atomic<bool> retain_vertex_bytecode{false};
 std::atomic<bool> s_smooth_motion_detected{false};
 
+void maybeDumpDevShader(edpe::ShaderDumpStage stage, uint64_t hash,
+    const void* bytecode, SIZE_T size);
+
 HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
     const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
     ID3D11VertexShader** shader) {
@@ -97,12 +100,13 @@ HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
         if (const uint8_t holoVsTag = EdpeClassifyLoadingHoloVs(bytecode, size); holoVsTag != 0u) {
             (*shader)->SetPrivateData(kEdpeLoadingHoloVsGuid, sizeof(holoVsTag), &holoVsTag);
         }
+        const auto hash = EdpeShaderHash(bytecode, size);
+        (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
+        maybeDumpDevShader(edpe::ShaderDumpStage::Vertex, hash, bytecode, size);
         if (size <= 65536) {
             // Always retain VS bytecode (<= 64 KiB, same as PS) so WeaponMotionTracker can
             // lazily build Stream-Output geometry shaders for stencil-0x10 weapon draws.
             (*shader)->SetPrivateData(kEdpeVertexBytecodeGuid, static_cast<UINT>(size), bytecode);
-            const auto hash = EdpeShaderHash(bytecode, size);
-            (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
             const auto projCb = edpe::classifyVsProjectionCb(bytecode, size);
             (*shader)->SetPrivateData(kEdpeVsProjCbGuid, sizeof(projCb), &projCb);
             const uint8_t readsDepthT0 = edpe::isDepthOcclusionFlareVertexShader(bytecode, size) ? 1u : 0u;
@@ -152,34 +156,49 @@ std::wstring getShaderDumpDir() {
     return dir;
 }
 
-void maybeDumpDevTargetShader(edpe::ShaderDumpStage stage, uint64_t hash,
+void maybeDumpDevShader(edpe::ShaderDumpStage stage, uint64_t hash,
     const void* bytecode, SIZE_T size) {
-    if (!bytecode || size == 0 || !edpe::Config::instance().devMode) {
+    const auto& cfg = edpe::Config::instance();
+    if (!bytecode || size == 0 || !cfg.devMode || cfg.devDumpShaders.empty()) {
         return;
     }
-    const int idx = edpe::findShaderDumpTargetIndex(stage, hash);
-    if (idx < 0) {
-        return;
-    }
-    static std::atomic<uint32_t> s_dumpedMask{0};
-    const uint32_t bit = 1u << static_cast<uint32_t>(idx);
-    if ((s_dumpedMask.fetch_or(bit, std::memory_order_acq_rel) & bit) != 0u) {
-        return;
+
+    static std::mutex s_dumpMutex;
+    static std::string s_cachedSpec;
+    static edpe::ShaderDumpFilter s_cachedFilter{};
+    static std::set<std::pair<uint8_t, uint64_t>> s_dumpedShaders;
+    static std::atomic<bool> s_dirReady{false};
+
+    {
+        std::lock_guard<std::mutex> lock(s_dumpMutex);
+        if (s_cachedSpec != cfg.devDumpShaders) {
+            s_cachedSpec = cfg.devDumpShaders;
+            s_cachedFilter = edpe::parseShaderDumpFilter(s_cachedSpec);
+        }
+        if (!edpe::shouldDumpShader(s_cachedFilter, stage, hash)) {
+            return;
+        }
+        const auto key = std::make_pair(static_cast<uint8_t>(stage), hash);
+        if (!s_dumpedShaders.insert(key).second) {
+            return;
+        }
     }
 
     const std::wstring dir = getShaderDumpDir();
     if (dir.empty()) {
         return;
     }
-    if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
-        wchar_t errMsg[256];
-        swprintf_s(errMsg, L"EDPE: DEV shader dump failed to create dir (%lu)", GetLastError());
-        EdpeLog(errMsg);
-        return;
+    if (!s_dirReady.load(std::memory_order_acquire)) {
+        if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            wchar_t errMsg[256];
+            swprintf_s(errMsg, L"EDPE: DEV shader dump failed to create dir (%lu)", GetLastError());
+            EdpeLog(errMsg);
+            return;
+        }
+        s_dirReady.store(true, std::memory_order_release);
     }
 
-    const auto& target = edpe::kDevShaderDumpTargets[static_cast<size_t>(idx)];
-    const std::string stemUtf8 = edpe::formatShaderDumpStem(target);
+    const std::string stemUtf8 = edpe::formatShaderDumpStem(stage, hash);
     const std::wstring stem(stemUtf8.begin(), stemUtf8.end());
 
     const std::wstring dxbcPath = dir + L"\\" + stem + L".dxbc";
@@ -201,10 +220,15 @@ void maybeDumpDevTargetShader(edpe::ShaderDumpStage stage, uint64_t hash,
         asmOk = writeBinaryFile(asmPath, disasm->GetBufferPointer(), asmBytes);
     }
 
+    const int knownIdx = edpe::findShaderDumpTargetIndex(stage, hash);
+    const char* label = (knownIdx >= 0)
+        ? edpe::kDevShaderDumpTargets[static_cast<size_t>(knownIdx)].label
+        : edpe::shaderDumpStageLabel(stage);
+
     wchar_t msg[320];
     swprintf_s(msg,
         L"EDPE: DEV shader dump [%hs] hash=0x%016llX dxbc=%zuB(%ls) asm=%zuB(%ls hr=0x%08X) -> edpe_shaders\\%ls",
-        target.label,
+        label,
         static_cast<unsigned long long>(hash),
         static_cast<size_t>(size),
         dxbcOk ? L"ok" : L"fail",
@@ -231,7 +255,7 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
         }
         const auto hash = EdpeShaderHash(bytecode, size);
         (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
-        maybeDumpDevTargetShader(edpe::ShaderDumpStage::Pixel, hash, bytecode, size);
+        maybeDumpDevShader(edpe::ShaderDumpStage::Pixel, hash, bytecode, size);
         edpe::shader_opt::onPixelShaderCreated(
             device, hash, *shader, original_create_pixel_shader.load(std::memory_order_acquire));
         if (size <= 65536) {
@@ -258,7 +282,7 @@ HRESULT STDMETHODCALLTYPE observedCreateComputeShader(ID3D11Device* device,
         }
         const auto hash = EdpeShaderHash(bytecode, size);
         (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
-        maybeDumpDevTargetShader(edpe::ShaderDumpStage::Compute, hash, bytecode, size);
+        maybeDumpDevShader(edpe::ShaderDumpStage::Compute, hash, bytecode, size);
         edpe::shader_opt::onComputeShaderCreated(
             device, hash, *shader, original_create_compute_shader.load(std::memory_order_acquire));
     }

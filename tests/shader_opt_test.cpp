@@ -27,7 +27,7 @@ int main() {
     using namespace edpe;
     using namespace edpe::shader_opt;
 
-    // 1. Verify registry matches top-7 dump targets and hashes are unique.
+    // 1. Verify registry matches verified GO dump targets and hashes are unique.
     check(kShaderOptEntries.size() == 4, "expected 4 shader opt entries");
     for (size_t i = 0; i < kShaderOptEntries.size(); ++i) {
         const auto& e = kShaderOptEntries[i];
