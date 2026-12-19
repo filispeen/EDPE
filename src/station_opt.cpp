@@ -576,6 +576,7 @@ void Coordinator::reset() noexcept {
     m_padMissingStreak = 0;
     m_waitingStableTicks = 0;
     m_loggedWaiting = false;
+    m_loggedRateLimited = false;
     m_skipSunDraw.store(false, std::memory_order_release);
     m_skipSunShadowCascade.store(false, std::memory_order_release);
     m_rigs.clear();
@@ -823,12 +824,18 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     }
 
     // 7. Seal state machine step
+    m_rateGuard.refresh(in.nowMs);
+    if (!m_rateGuard.blocked) {
+        m_loggedRateLimited = false;
+    }
+
     SealInput sIn{};
     sIn.settingOn = sealSettingOn;
     sIn.docked = docked;
     sIn.aboard = aboard;
     sIn.padInHangar = padQ.padInHangar;
     sIn.padR1 = padQ.r1Fresh ? padQ.r1 : -1;
+    sIn.hasOwnPad = (ownPadIdx >= 0);
     sIn.cameraInBay = cameraInBay;
     sIn.cameraOutsideDist = camOutDist;
     sIn.validCell = m_worldCell.valid && (m_seal.sealed || informative);
@@ -842,11 +849,18 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     sIn.nowMs = in.nowMs;
 
     const bool wasSealed = m_seal.sealed;
-    if (!wasSealed && sealSettingOn && docked && aboard && padQ.padInHangar && m_worldCell.valid &&
+    if (!wasSealed && sealSettingOn && docked && aboard && padQ.padInHangar &&
+        sIn.hasOwnPad && sIn.validCell &&
+        !in.originShifted && !hangarChanged && !mechEval.moved && !padMoved &&
+        m_padMissingStreak == 0 &&
         cameraInBay && m_seal.camInStreak + 1u == SealState::kCamEnterFrames &&
         !m_seal.shiftHold && !m_seal.waitingMechReturn && !m_rateGuard.blocked) {
         if (!m_rateGuard.recordAttempt(in.nowMs)) {
             sIn.rateLimited = true;
+            if (!m_loggedRateLimited) {
+                m_loggedRateLimited = true;
+                logLine("EDPE [StationOpt]: guard: seal rate-limited");
+            }
         }
     }
 
@@ -881,6 +895,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     } else if (m_seal.releasedThisStep) {
         m_shellMotion.reset();
         if (m_seal.lastReleaseReason == ReleaseReason::kPadMissing) {
+            m_stickyPad = {};
             logLine("EDPE [StationOpt]: guard: own pad missing");
         }
         char buf[128]{};
@@ -1133,21 +1148,19 @@ void onPresentBoundary() noexcept {
             const GatherEvent& ev = consumed.events[i];
             switch (ev.kind) {
                 case GatherEventKind::kPad:
-                    if (padCount < 32u) {
-                        pads[padCount++] = {ev.addr, ev.pos, ev.padSize, ev.padSuffix, true};
-                    }
+                    upsertPadCandidate(
+                        pads, padCount, 32u,
+                        {ev.addr, ev.pos, ev.padSize, ev.padSuffix, true});
                     break;
                 case GatherEventKind::kShell:
-                    if (shellCount < 32u) {
-                        shells[shellCount++] = {
-                            ev.addr, {ev.pos, ev.basis, true}, ev.auxVec, ev.padSize, false, true
-                        };
-                    }
+                    upsertShellCandidate(
+                        shells, shellCount, 32u,
+                        {ev.addr, {ev.pos, ev.basis, true}, ev.auxVec, ev.padSize, false, true});
                     break;
                 case GatherEventKind::kMechanism:
-                    if (mechCount < MechanismLatch::kMaxSlots) {
-                        mechs[mechCount++] = {ev.addr, ev.pos, ev.auxVec, true};
-                    }
+                    upsertMechanismSample(
+                        mechs, mechCount, MechanismLatch::kMaxSlots,
+                        {ev.addr, ev.pos, ev.auxVec, true});
                     break;
                 case GatherEventKind::kShipSample:
                     if (ev.name[0] != '\0') {

@@ -174,6 +174,7 @@ private:
     uint32_t m_padMissingStreak = 0;
     uint32_t m_waitingStableTicks = 0;
     bool m_loggedWaiting = false;
+    bool m_loggedRateLimited = false;
     bool m_prevSettingOn = false;
 
     std::vector<RigCoordinatorEntry> m_rigs;

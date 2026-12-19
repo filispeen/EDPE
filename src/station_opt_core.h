@@ -893,9 +893,8 @@ struct SealRateGuard {
         blocked = false;
     }
 
-    // Records a seal attempt; returns true if allowed, false if rate-limited (>6/min).
-    bool recordAttempt(uint64_t nowMs) {
-        if (blocked) return false;
+    // Prunes attempts older than kWindowMs and clears `blocked` once capacity frees up.
+    void refresh(uint64_t nowMs) noexcept {
         size_t keep = 0;
         for (size_t i = 0; i < count; ++i) {
             if (nowMs >= timestamps[i] && (nowMs - timestamps[i]) <= kWindowMs) {
@@ -903,11 +902,20 @@ struct SealRateGuard {
             }
         }
         count = keep;
+        if (blocked && count < kMaxInWindow) {
+            blocked = false;
+        }
+    }
+
+    // Records a seal attempt; returns true if allowed, false if rate-limited (>6/min).
+    bool recordAttempt(uint64_t nowMs) {
+        refresh(nowMs);
         if (count >= kMaxInWindow) {
             blocked = true;
             return false;
         }
         timestamps[count++] = nowMs;
+        blocked = false;
         return true;
     }
 };
@@ -949,6 +957,7 @@ struct SealInput {
     bool aboard = false;
     bool padInHangar = false;
     int padR1 = -1;
+    bool hasOwnPad = false;
     bool cameraInBay = false;
     float cameraOutsideDist = 0.0f;
     bool validCell = false;
@@ -968,6 +977,7 @@ struct SealState {
     static constexpr float kCamLeaveMarginMeters = 2.0f;
     static constexpr uint64_t kOriginShiftHoldMs = 2500;
     static constexpr uint64_t kPadMovedHoldMs = 1500;
+    static constexpr uint64_t kPadMissingHoldMs = 1500;
     static constexpr uint32_t kMechReturnFrames = 30;
     static constexpr uint32_t kPadMissingLimit = 3;
 
@@ -1075,6 +1085,9 @@ inline void sealStep(SealState& st, const SealInput& in) {
             } else if (reason == ReleaseReason::kPadMoved) {
                 st.holdUntilMs = in.nowMs + SealState::kPadMovedHoldMs;
                 st.shiftHold = true;
+            } else if (reason == ReleaseReason::kPadMissing) {
+                st.holdUntilMs = in.nowMs + SealState::kPadMissingHoldMs;
+                st.shiftHold = true;
             }
         }
     } else {
@@ -1090,6 +1103,7 @@ inline void sealStep(SealState& st, const SealInput& in) {
             in.docked &&
             in.aboard &&
             in.padInHangar &&
+            in.hasOwnPad &&
             in.validCell &&
             !in.originShifted &&
             !in.hangarChanged &&
