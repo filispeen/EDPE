@@ -336,9 +336,10 @@ static bool detectThirdPartyD3d11Overlay() noexcept {
             if (GetModuleHandleW(chain.c_str() + slash + 1u) != nullptr) return true;
         }
     }
+    // RTSS (RTSSHooks64.dll) draws its OSD at Present where s_primary_shadow_state
+    // is invalidated, so only block mid-frame D3D11 injectors such as ReShade.
     return GetModuleHandleW(L"ReShade64.dll") != nullptr ||
-           GetModuleHandleW(L"dxgi_reshade.dll") != nullptr ||
-           GetModuleHandleW(L"RTSSHooks64.dll") != nullptr;
+           GetModuleHandleW(L"dxgi_reshade.dll") != nullptr;
 }
 static uint32_t s_state_bind_stats_frames = 0u;
 static std::atomic<uint64_t> s_shadow_vs_epoch{1u};
@@ -1726,14 +1727,18 @@ struct GpuPassTimer {
 static GpuPassTimer s_gpu_pass_timer;
 static std::atomic<bool> s_gpu01_timer_active{false};
 
+static std::uint64_t lookupPixelShaderHashForProfiler(ID3D11PixelShader* ps);
+static std::uint64_t lookupComputeShaderHashForProfiler(ID3D11ComputeShader* cs);
+
 struct Gpu01HardwareTimer {
     static constexpr uint32_t kRingSize = 4u;
-    static constexpr uint16_t kMaxTimestamps = 256u;
-    static constexpr uint16_t kMaxSpans = 128u;
+    static constexpr uint16_t kMaxTimestamps = 512u;
+    static constexpr uint16_t kMaxSpans = 256u;
 
     struct Span {
         edpe::Gpu01Bucket bucket = edpe::Gpu01Bucket::OtherRaster;
         edpe::Gpu01PassSignature sig{};
+        uint64_t shaderHash = 0u;
         uint16_t startIdx = 0u;
         uint16_t endIdx = 0u;
     };
@@ -1750,6 +1755,7 @@ struct Gpu01HardwareTimer {
         bool hasOpenRaster = false;
         edpe::Gpu01Bucket openBucket = edpe::Gpu01Bucket::OtherRaster;
         edpe::Gpu01PassSignature openSig{};
+        uint64_t openShaderHash = 0u;
         uint16_t openStartIdx = 0u;
     };
 
@@ -1853,7 +1859,7 @@ struct Gpu01HardwareTimer {
                     const auto& sp = slot.spans[s];
                     if (sp.startIdx < needed && sp.endIdx < needed && tsVals[sp.endIdx] >= tsVals[sp.startIdx]) {
                         const double ms = static_cast<double>(tsVals[sp.endIdx] - tsVals[sp.startIdx]) * toMs;
-                        aggregator.addSpan(sp.bucket, sp.sig, ms);
+                        aggregator.addSpan(sp.bucket, sp.sig, ms, sp.shaderHash);
                     }
                 }
             }
@@ -1897,7 +1903,8 @@ struct Gpu01HardwareTimer {
         if (slot.tsCursor + 1u < kMaxTimestamps && slot.spanCount < kMaxSpans) {
             const uint16_t endIdx = slot.tsCursor++;
             ctx->End(slot.ts[endIdx].Get());
-            slot.spans[slot.spanCount++] = {slot.openBucket, slot.openSig, slot.openStartIdx, endIdx};
+            slot.spans[slot.spanCount++] = {
+                slot.openBucket, slot.openSig, slot.openShaderHash, slot.openStartIdx, endIdx};
         }
     }
 
@@ -1973,11 +1980,42 @@ struct Gpu01HardwareTimer {
         }
         closeOpenRaster(ctx, slot);
         if (slot.tsCursor + 3u <= kMaxTimestamps && slot.spanCount < kMaxSpans) {
+            uint64_t shaderHash = 0u;
+            if (bucket == edpe::Gpu01Bucket::DeferredLight) {
+                Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
+                ctx->PSGetShader(&ps, nullptr, nullptr);
+                shaderHash = lookupPixelShaderHashForProfiler(ps.Get());
+            }
             slot.openStartIdx = slot.tsCursor++;
             slot.openBucket = bucket;
             slot.openSig = sig;
+            slot.openShaderHash = shaderHash;
             slot.hasOpenRaster = true;
             ctx->End(slot.ts[slot.openStartIdx].Get());
+        }
+    }
+
+    void onPixelShaderBind(ID3D11DeviceContext* ctx, ID3D11PixelShader* ps) {
+        if (!s_gpu01_timer_active.load(std::memory_order_relaxed)) return;
+        if (!ctx || ctx != s_primary_hook_ctx.load(std::memory_order_acquire)) return;
+        if (g_is_evaluating_upscaler.load(std::memory_order_relaxed) ||
+            s_in_edpe_present.load(std::memory_order_relaxed)) {
+            return;
+        }
+        auto& slot = ring[writeIdx];
+        if (!slot.open || activeContext != ctx || !slot.hasOpenRaster ||
+            slot.openBucket != edpe::Gpu01Bucket::DeferredLight) {
+            return;
+        }
+        const uint64_t nextHash = lookupPixelShaderHashForProfiler(ps);
+        if (nextHash == slot.openShaderHash) return;
+        if (slot.tsCursor + 3u <= kMaxTimestamps && slot.spanCount < kMaxSpans) {
+            const uint16_t splitIdx = slot.tsCursor++;
+            ctx->End(slot.ts[splitIdx].Get());
+            slot.spans[slot.spanCount++] = {
+                slot.openBucket, slot.openSig, slot.openShaderHash, slot.openStartIdx, splitIdx};
+            slot.openStartIdx = splitIdx;
+            slot.openShaderHash = nextHash;
         }
     }
 
@@ -1986,6 +2024,7 @@ struct Gpu01HardwareTimer {
         uint16_t startIdx = 0u;
         edpe::Gpu01Bucket bucket = edpe::Gpu01Bucket::OtherCompute;
         edpe::Gpu01PassSignature sig{};
+        uint64_t shaderHash = 0u;
     };
 
     ComputeScope beginCompute(ID3D11DeviceContext* ctx, uint32_t sceneW, uint32_t sceneH,
@@ -2020,6 +2059,11 @@ struct Gpu01HardwareTimer {
         sc.sig.width = static_cast<uint16_t>(uavW > 65535u ? 65535u : uavW);
         sc.sig.height = static_cast<uint16_t>(uavH > 65535u ? 65535u : uavH);
         sc.sig.format = uavFmt;
+        if (edpe::shouldTrackGpu01ShaderBucket(sc.bucket)) {
+            Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs;
+            ctx->CSGetShader(&cs, nullptr, nullptr);
+            sc.shaderHash = lookupComputeShaderHashForProfiler(cs.Get());
+        }
         sc.startIdx = slot.tsCursor++;
         sc.active = true;
         ctx->End(slot.ts[sc.startIdx].Get());
@@ -2033,7 +2077,7 @@ struct Gpu01HardwareTimer {
         if (slot.tsCursor + 1u < kMaxTimestamps && slot.spanCount < kMaxSpans) {
             const uint16_t endIdx = slot.tsCursor++;
             ctx->End(slot.ts[endIdx].Get());
-            slot.spans[slot.spanCount++] = {sc.bucket, sc.sig, sc.startIdx, endIdx};
+            slot.spans[slot.spanCount++] = {sc.bucket, sc.sig, sc.shaderHash, sc.startIdx, endIdx};
         }
     }
 
@@ -2100,6 +2144,30 @@ struct Gpu01HardwareTimer {
                         pos += written;
                     }
                     EdpeLog(topMsg);
+                }
+
+                if (sum.topShaderCount > 0u) {
+                    wchar_t shMsg[768];
+                    int pos = swprintf_s(shMsg, L"EDPE PROFILE_SUB (300f GPU-01 SHADERS) frame=%llu |", frame);
+                    for (size_t i = 0; i < sum.topShaderCount && pos > 0 && pos < 700; ++i) {
+                        const auto& e = sum.topShaders[i];
+                        const wchar_t* bucketStr = L"OthCS";
+                        if (e.key.bucket == edpe::Gpu01Bucket::DeferredLight) {
+                            bucketStr = L"DefLight";
+                        } else if (e.key.bucket == edpe::Gpu01Bucket::Ssao) {
+                            bucketStr = L"SSAO";
+                        }
+                        const wchar_t* stageStr = (e.key.kind == edpe::Gpu01PassKind::Cs) ? L"CS" : L"PS";
+                        const int written = swprintf_s(
+                            shMsg + pos, static_cast<size_t>(768 - pos),
+                            L" #%zu:%ls/%ls(0x%016llX)=%.2fms(%.1f)",
+                            i + 1u, bucketStr, stageStr,
+                            static_cast<unsigned long long>(e.key.hash),
+                            e.avgMs, e.avgSpans);
+                        if (written <= 0) break;
+                        pos += written;
+                    }
+                    EdpeLog(shMsg);
                 }
             }
         }
@@ -2843,6 +2911,7 @@ struct CachedShaderHashSet {
 };
 static CachedShaderHashSet s_vs_hash_cache[kShaderHashCacheSets]{};
 static CachedShaderHashSet s_ps_hash_cache[kShaderHashCacheSets]{};
+static CachedShaderHashSet s_cs_hash_cache[kShaderHashCacheSets]{};
 static std::atomic<uint32_t> s_vs_hash_cache_epoch{1u};
 static std::atomic<uint32_t> s_vs_hash_cache_flushed_epoch{1u};
 
@@ -2896,6 +2965,14 @@ static inline std::uint64_t lookupOrFetchShaderHash(ID3D11DeviceChild* shader,
     set.ways[targetSlot].hash = ok ? hash : 0;
     set.ways[targetSlot].known = true;
     return set.ways[targetSlot].hash;
+}
+
+static std::uint64_t lookupPixelShaderHashForProfiler(ID3D11PixelShader* ps) {
+    return lookupOrFetchShaderHash(ps, s_ps_hash_cache);
+}
+
+static std::uint64_t lookupComputeShaderHashForProfiler(ID3D11ComputeShader* cs) {
+    return lookupOrFetchShaderHash(cs, s_cs_hash_cache);
 }
 
 static inline edpe::VsProjectionCb lookupOrFetchVsProjCb(ID3D11VertexShader* vs) {
@@ -17123,6 +17200,9 @@ void STDMETHODCALLTYPE observedPSSetShader(
     const PSSetShaderFn forward = resolveOriginalPSSetShader(context);
     if (forward) {
         forward(context, pPixelShader, ppClassInstances, NumClassInstances);
+    }
+    if (s_gpu01_timer_active.load(std::memory_order_relaxed)) {
+        s_gpu01_pass_timer.onPixelShaderBind(context, pPixelShader);
     }
     if (!s_state_bind_stats_active.load(std::memory_order_relaxed)) return;
     if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {

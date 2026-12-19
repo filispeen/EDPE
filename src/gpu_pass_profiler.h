@@ -222,9 +222,32 @@ struct Gpu01TopSignatureEntry {
     double avgSpans = 0.0;
 };
 
+struct Gpu01ShaderKey {
+    Gpu01Bucket bucket = Gpu01Bucket::OtherRaster;
+    Gpu01PassKind kind = Gpu01PassKind::None;
+    uint64_t hash = 0u;
+
+    bool operator==(const Gpu01ShaderKey& o) const noexcept {
+        return bucket == o.bucket && kind == o.kind && hash == o.hash;
+    }
+};
+
+struct Gpu01TopShaderEntry {
+    Gpu01ShaderKey key{};
+    double avgMs = 0.0;
+    double avgSpans = 0.0;
+};
+
+constexpr bool shouldTrackGpu01ShaderBucket(Gpu01Bucket bucket) noexcept {
+    return bucket == Gpu01Bucket::DeferredLight ||
+           bucket == Gpu01Bucket::Ssao ||
+           bucket == Gpu01Bucket::OtherCompute;
+}
+
 struct Gpu01WindowSummary {
     static constexpr size_t kBucketCount = static_cast<size_t>(Gpu01Bucket::Count);
     static constexpr size_t kTopCount = 6u;
+    static constexpr size_t kTopShaderCount = 8u;
 
     uint32_t sampleFrames = 0u;
     double frameTotalMs = 0.0;
@@ -232,6 +255,8 @@ struct Gpu01WindowSummary {
     std::array<double, kBucketCount> bucketMs{};
     std::array<Gpu01TopSignatureEntry, kTopCount> topSigs{};
     size_t topSigCount = 0u;
+    std::array<Gpu01TopShaderEntry, kTopShaderCount> topShaders{};
+    size_t topShaderCount = 0u;
 };
 
 // Pure-C++ window aggregator for GPU-01 per-pass hardware timestamp spans.
@@ -239,9 +264,16 @@ class Gpu01WindowAggregator {
 public:
     static constexpr size_t kBucketCount = static_cast<size_t>(Gpu01Bucket::Count);
     static constexpr size_t kMaxSignatures = 48u;
+    static constexpr size_t kMaxShaders = 64u;
 
     struct SigAccum {
         Gpu01PassSignature sig{};
+        double sumMs = 0.0;
+        uint64_t spans = 0u;
+    };
+
+    struct ShaderAccum {
+        Gpu01ShaderKey key{};
         double sumMs = 0.0;
         uint64_t spans = 0u;
     };
@@ -253,6 +285,8 @@ public:
         bucketSumMs_.fill(0.0);
         sigCount_ = 0u;
         sigs_.fill({});
+        shaderCount_ = 0u;
+        shaders_.fill({});
     }
 
     void beginFrameSample(double frameTotalMs, uint32_t spanCount) noexcept {
@@ -261,21 +295,41 @@ public:
         totalSpans_ += spanCount;
     }
 
-    void addSpan(Gpu01Bucket bucket, const Gpu01PassSignature& sig, double ms) noexcept {
+    void addSpan(Gpu01Bucket bucket, const Gpu01PassSignature& sig, double ms,
+                 uint64_t shaderHash = 0u) noexcept {
         const size_t bi = static_cast<size_t>(bucket);
         if (bi < kBucketCount) {
             bucketSumMs_[bi] += ms;
         }
-        if (sig.kind == Gpu01PassKind::None) return;
-        for (size_t i = 0; i < sigCount_; ++i) {
-            if (sigs_[i].sig == sig) {
-                sigs_[i].sumMs += ms;
-                ++sigs_[i].spans;
-                return;
+        if (sig.kind != Gpu01PassKind::None) {
+            bool foundSig = false;
+            for (size_t i = 0; i < sigCount_; ++i) {
+                if (sigs_[i].sig == sig) {
+                    sigs_[i].sumMs += ms;
+                    ++sigs_[i].spans;
+                    foundSig = true;
+                    break;
+                }
+            }
+            if (!foundSig && sigCount_ < kMaxSignatures) {
+                sigs_[sigCount_++] = {sig, ms, 1u};
             }
         }
-        if (sigCount_ < kMaxSignatures) {
-            sigs_[sigCount_++] = {sig, ms, 1u};
+        if (shaderHash != 0u && sig.kind != Gpu01PassKind::None &&
+            shouldTrackGpu01ShaderBucket(bucket)) {
+            const Gpu01ShaderKey key{bucket, sig.kind, shaderHash};
+            bool foundShader = false;
+            for (size_t i = 0; i < shaderCount_; ++i) {
+                if (shaders_[i].key == key) {
+                    shaders_[i].sumMs += ms;
+                    ++shaders_[i].spans;
+                    foundShader = true;
+                    break;
+                }
+            }
+            if (!foundShader && shaderCount_ < kMaxShaders) {
+                shaders_[shaderCount_++] = {key, ms, 1u};
+            }
         }
     }
 
@@ -309,6 +363,24 @@ public:
                     static_cast<double>(entry.spans) * inv
                 };
             }
+            // Select top-K heaviest target-bucket shaders by sumMs.
+            std::array<size_t, kMaxShaders> shOrder{};
+            for (size_t i = 0; i < shaderCount_; ++i) shOrder[i] = i;
+            const size_t sk = std::min(shaderCount_, Gpu01WindowSummary::kTopShaderCount);
+            std::partial_sort(
+                shOrder.begin(),
+                shOrder.begin() + static_cast<std::ptrdiff_t>(sk),
+                shOrder.begin() + static_cast<std::ptrdiff_t>(shaderCount_),
+                [&](size_t a, size_t b) { return shaders_[a].sumMs > shaders_[b].sumMs; });
+            out.topShaderCount = sk;
+            for (size_t i = 0; i < sk; ++i) {
+                const auto& entry = shaders_[shOrder[i]];
+                out.topShaders[i] = {
+                    entry.key,
+                    entry.sumMs * inv,
+                    static_cast<double>(entry.spans) * inv
+                };
+            }
         }
         reset();
         return out;
@@ -321,6 +393,8 @@ private:
     std::array<double, kBucketCount> bucketSumMs_{};
     std::array<SigAccum, kMaxSignatures> sigs_{};
     size_t sigCount_ = 0u;
+    std::array<ShaderAccum, kMaxShaders> shaders_{};
+    size_t shaderCount_ = 0u;
 };
 
 } // namespace edpe

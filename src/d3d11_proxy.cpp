@@ -37,6 +37,8 @@ using CreateVertexShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const vo
     SIZE_T, ID3D11ClassLinkage*, ID3D11VertexShader**);
 using CreatePixelShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*,
     SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
+using CreateComputeShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*,
+    SIZE_T, ID3D11ClassLinkage*, ID3D11ComputeShader**);
 using CreateSamplerStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
     const D3D11_SAMPLER_DESC*, ID3D11SamplerState**);
 using CreateBlendStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
@@ -47,6 +49,7 @@ std::atomic<CreateBufferFn> original_create_buffer{nullptr};
 std::atomic<CreateTexture2DFn> original_create_texture2d{nullptr};
 std::atomic<CreateVertexShaderFn> original_create_vertex_shader{nullptr};
 std::atomic<CreatePixelShaderFn> original_create_pixel_shader{nullptr};
+std::atomic<CreateComputeShaderFn> original_create_compute_shader{nullptr};
 using CreateDeferredContextFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, UINT, ID3D11DeviceContext**);
 std::atomic<CreateSamplerStateFn> original_create_sampler_state{nullptr};
 std::atomic<CreateBlendStateFn> original_create_blend_state{nullptr};
@@ -121,9 +124,9 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
             const uint8_t tag = 1u;
             (*shader)->SetPrivateData(kEdpeLoadingHoloPsGuid, sizeof(tag), &tag);
         }
+        const auto hash = EdpeShaderHash(bytecode, size);
+        (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
         if (size <= 65536) {
-            const auto hash = EdpeShaderHash(bytecode, size);
-            (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
             (*shader)->SetPrivateData(kEdpePixelBytecodeGuid, static_cast<UINT>(size), bytecode);
             const uint8_t frostedBackdrop = edpe::isFrostedBackdropPixelShader(bytecode, size) ? 1u : 0u;
             (*shader)->SetPrivateData(kEdpePsFrostedBackdropGuid, sizeof(frostedBackdrop), &frostedBackdrop);
@@ -131,6 +134,22 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
     }
     if (SUCCEEDED(result) && shader && *shader) {
         ContextCensusOnPixelShaderCreated();
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE observedCreateComputeShader(ID3D11Device* device,
+    const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
+    ID3D11ComputeShader** shader) {
+    const auto forward = original_create_compute_shader.load(std::memory_order_acquire);
+    const HRESULT result = forward ? forward(device, bytecode, size, linkage, shader) : E_FAIL;
+    if (SUCCEEDED(result) && shader && *shader && bytecode && size) {
+        if (size >= 20 && std::memcmp(bytecode, "DXBC", 4) == 0) {
+            (*shader)->SetPrivateData(
+                kEdpeDxbcDigestGuid, 16u, static_cast<const uint8_t*>(bytecode) + 4);
+        }
+        const auto hash = EdpeShaderHash(bytecode, size);
+        (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
     }
     return result;
 }
@@ -365,6 +384,18 @@ void hookShaderCreation(ID3D11Device* device) {
                     reinterpret_cast<void*>(pixel_forward));
                 VirtualProtect(table + pixel_slot, sizeof(void*), old_protection, &ignored);
                 pixel_hooked = replaced == reinterpret_cast<void*>(pixel_forward);
+            }
+        }
+        constexpr size_t compute_slot = 18;
+        auto compute_forward = reinterpret_cast<CreateComputeShaderFn>(table[compute_slot]);
+        if (compute_forward && compute_forward != &observedCreateComputeShader) {
+            original_create_compute_shader.store(compute_forward, std::memory_order_release);
+            if (VirtualProtect(table + compute_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
+                InterlockedCompareExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(table + compute_slot),
+                    reinterpret_cast<void*>(&observedCreateComputeShader),
+                    reinterpret_cast<void*>(compute_forward));
+                VirtualProtect(table + compute_slot, sizeof(void*), old_protection, &ignored);
             }
         }
         constexpr size_t blend_slot = 20;

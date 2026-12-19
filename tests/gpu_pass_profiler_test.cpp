@@ -99,7 +99,44 @@ int main() {
     EXPECT_TRUE(sum.topSigs[0].sig == sigSpot);
     EXPECT_TRUE(sum.topSigs[1].sig == sigBloom);
     EXPECT_TRUE(sum.topSigs[2].sig == sigSsao);
+    EXPECT_TRUE(sum.topShaderCount == 0u);
     EXPECT_TRUE(agg.sampleFrames() == 0u);
+
+    // 10. Target-bucket shader-hash attribution (DefLight PS/CS, SSAO CS, OthCS) ignores non-target buckets.
+    const Gpu01PassSignature sigDefLightPs{Gpu01PassKind::Rtv, 2, kSceneW, kSceneH, 26};
+    const Gpu01PassSignature sigDefLightCs{Gpu01PassKind::Cs, 0, kSceneW, kSceneH, 26};
+    const Gpu01PassSignature sigOthCs{Gpu01PassKind::Cs, 0, 0, 0, 0};
+
+    agg.beginFrameSample(18.0, 6);
+    agg.addSpan(Gpu01Bucket::DeferredLight, sigDefLightPs, 4.6, 0x1111222233334444ull);
+    agg.addSpan(Gpu01Bucket::DeferredLight, sigDefLightCs, 1.6, 0x5555666677778888ull);
+    agg.addSpan(Gpu01Bucket::OtherCompute, sigOthCs, 1.3, 0x9999AAAABBBBCCCCull);
+    agg.addSpan(Gpu01Bucket::Ssao, sigSsao, 0.7, 0xDDDDEEEEFFFF0001ull);
+    agg.addSpan(Gpu01Bucket::Bloom, sigBloom, 9.9, 0xCAFEBABE12345678ull);
+
+    agg.beginFrameSample(20.0, 6);
+    agg.addSpan(Gpu01Bucket::DeferredLight, sigDefLightPs, 4.4, 0x1111222233334444ull);
+    agg.addSpan(Gpu01Bucket::DeferredLight, sigDefLightCs, 1.8, 0x5555666677778888ull);
+    agg.addSpan(Gpu01Bucket::OtherCompute, sigOthCs, 1.1, 0x9999AAAABBBBCCCCull);
+    agg.addSpan(Gpu01Bucket::Ssao, sigSsao, 0.9, 0xDDDDEEEEFFFF0001ull);
+    agg.addSpan(Gpu01Bucket::Bloom, sigBloom, 9.9, 0xCAFEBABE12345678ull);
+
+    const auto shSum = agg.takeSummary();
+    EXPECT_TRUE(shSum.topShaderCount == 4u);
+    EXPECT_TRUE(shSum.topShaders[0].key.bucket == Gpu01Bucket::DeferredLight);
+    EXPECT_TRUE(shSum.topShaders[0].key.kind == Gpu01PassKind::Rtv);
+    EXPECT_TRUE(shSum.topShaders[0].key.hash == 0x1111222233334444ull);
+    EXPECT_NEAR(shSum.topShaders[0].avgMs, 4.5, 1e-6);
+    EXPECT_TRUE(shSum.topShaders[1].key.bucket == Gpu01Bucket::DeferredLight);
+    EXPECT_TRUE(shSum.topShaders[1].key.kind == Gpu01PassKind::Cs);
+    EXPECT_TRUE(shSum.topShaders[1].key.hash == 0x5555666677778888ull);
+    EXPECT_NEAR(shSum.topShaders[1].avgMs, 1.7, 1e-6);
+    EXPECT_TRUE(shSum.topShaders[2].key.bucket == Gpu01Bucket::OtherCompute);
+    EXPECT_TRUE(shSum.topShaders[2].key.hash == 0x9999AAAABBBBCCCCull);
+    EXPECT_NEAR(shSum.topShaders[2].avgMs, 1.2, 1e-6);
+    EXPECT_TRUE(shSum.topShaders[3].key.bucket == Gpu01Bucket::Ssao);
+    EXPECT_TRUE(shSum.topShaders[3].key.hash == 0xDDDDEEEEFFFF0001ull);
+    EXPECT_NEAR(shSum.topShaders[3].avgMs, 0.8, 1e-6);
 
     std::cout << "All gpu_pass_profiler checks passed successfully\n";
     return 0;
