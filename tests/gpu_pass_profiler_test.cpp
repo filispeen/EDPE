@@ -138,6 +138,23 @@ int main() {
     EXPECT_TRUE(shSum.topShaders[3].key.hash == 0xDDDDEEEEFFFF0001ull);
     EXPECT_NEAR(shSum.topShaders[3].avgMs, 0.8, 1e-6);
 
+    // 11. Dropped-span accounting and top-12 shader tracking beyond 64 unique shaders.
+    agg.beginFrameSample(20.0, 1024, 10);
+    for (uint64_t i = 1; i <= 80; ++i) {
+        agg.addSpan(Gpu01Bucket::DeferredLight, sigDefLightPs, static_cast<double>(i) * 0.01, 0x1000000000000000ull + i);
+    }
+    agg.beginFrameSample(20.0, 1024, 14);
+    for (uint64_t i = 1; i <= 80; ++i) {
+        agg.addSpan(Gpu01Bucket::DeferredLight, sigDefLightPs, static_cast<double>(i) * 0.01, 0x1000000000000000ull + i);
+    }
+    const auto capSum = agg.takeSummary();
+    EXPECT_NEAR(capSum.avgDroppedSpansPerFrame, 12.0, 1e-6);
+    EXPECT_TRUE(capSum.topShaderCount == 12u);
+    EXPECT_TRUE(capSum.topShaders[0].key.hash == 0x1000000000000000ull + 80u);
+    EXPECT_NEAR(capSum.topShaders[0].avgMs, 0.80, 1e-6);
+    EXPECT_TRUE(capSum.topShaders[11].key.hash == 0x1000000000000000ull + 69u);
+    EXPECT_NEAR(capSum.topShaders[11].avgMs, 0.69, 1e-6);
+
     std::cout << "All gpu_pass_profiler checks passed successfully\n";
     return 0;
 }

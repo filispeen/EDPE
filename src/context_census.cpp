@@ -1732,8 +1732,8 @@ static std::uint64_t lookupComputeShaderHashForProfiler(ID3D11ComputeShader* cs)
 
 struct Gpu01HardwareTimer {
     static constexpr uint32_t kRingSize = 4u;
-    static constexpr uint16_t kMaxTimestamps = 512u;
-    static constexpr uint16_t kMaxSpans = 256u;
+    static constexpr uint16_t kMaxTimestamps = 2048u;
+    static constexpr uint16_t kMaxSpans = 1024u;
 
     struct Span {
         edpe::Gpu01Bucket bucket = edpe::Gpu01Bucket::OtherRaster;
@@ -1749,6 +1749,7 @@ struct Gpu01HardwareTimer {
         Span spans[kMaxSpans]{};
         uint16_t tsCursor = 0u;
         uint16_t spanCount = 0u;
+        uint32_t droppedSpans = 0u;
         uint16_t frameEndIdx = 0u;
         bool open = false;
         bool submitted = false;
@@ -1767,6 +1768,7 @@ struct Gpu01HardwareTimer {
     uint32_t inFlight = 0u;
     uint32_t windowFrames = 0u;
     edpe::Gpu01WindowAggregator aggregator{};
+    UINT64 harvestTsVals[kMaxTimestamps]{};
 
     void reset() {
         for (auto& slot : ring) {
@@ -1776,6 +1778,7 @@ struct Gpu01HardwareTimer {
             }
             slot.tsCursor = 0u;
             slot.spanCount = 0u;
+            slot.droppedSpans = 0u;
             slot.frameEndIdx = 0u;
             slot.open = false;
             slot.submitted = false;
@@ -1840,25 +1843,24 @@ struct Gpu01HardwareTimer {
                 break;
             }
             if (!dData.Disjoint && dData.Frequency > 0 && slot.frameEndIdx > 0u && slot.frameEndIdx < kMaxTimestamps) {
-                UINT64 tsVals[kMaxTimestamps]{};
                 bool allReady = true;
                 const uint16_t needed = static_cast<uint16_t>(slot.frameEndIdx + 1u);
                 for (uint16_t i = 0; i < needed; ++i) {
-                    if (ctx->GetData(slot.ts[i].Get(), &tsVals[i], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+                    if (ctx->GetData(slot.ts[i].Get(), &harvestTsVals[i], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
                         allReady = false;
                         break;
                     }
                 }
                 if (!allReady) break;
                 const double toMs = 1000.0 / static_cast<double>(dData.Frequency);
-                const double frameMs = (tsVals[slot.frameEndIdx] >= tsVals[0])
-                    ? static_cast<double>(tsVals[slot.frameEndIdx] - tsVals[0]) * toMs
+                const double frameMs = (harvestTsVals[slot.frameEndIdx] >= harvestTsVals[0])
+                    ? static_cast<double>(harvestTsVals[slot.frameEndIdx] - harvestTsVals[0]) * toMs
                     : 0.0;
-                aggregator.beginFrameSample(frameMs, slot.spanCount);
+                aggregator.beginFrameSample(frameMs, slot.spanCount, slot.droppedSpans);
                 for (uint16_t s = 0; s < slot.spanCount; ++s) {
                     const auto& sp = slot.spans[s];
-                    if (sp.startIdx < needed && sp.endIdx < needed && tsVals[sp.endIdx] >= tsVals[sp.startIdx]) {
-                        const double ms = static_cast<double>(tsVals[sp.endIdx] - tsVals[sp.startIdx]) * toMs;
+                    if (sp.startIdx < needed && sp.endIdx < needed && harvestTsVals[sp.endIdx] >= harvestTsVals[sp.startIdx]) {
+                        const double ms = static_cast<double>(harvestTsVals[sp.endIdx] - harvestTsVals[sp.startIdx]) * toMs;
                         aggregator.addSpan(sp.bucket, sp.sig, ms, sp.shaderHash);
                     }
                 }
@@ -1868,6 +1870,7 @@ struct Gpu01HardwareTimer {
             slot.hasOpenRaster = false;
             slot.tsCursor = 0u;
             slot.spanCount = 0u;
+            slot.droppedSpans = 0u;
             slot.frameEndIdx = 0u;
             readIdx = (readIdx + 1u) % kRingSize;
             --inFlight;
@@ -1885,6 +1888,7 @@ struct Gpu01HardwareTimer {
             if (slot.submitted || inFlight >= kRingSize) return false;
             slot.tsCursor = 0u;
             slot.spanCount = 0u;
+            slot.droppedSpans = 0u;
             slot.frameEndIdx = 0u;
             slot.hasOpenRaster = false;
             slot.open = true;
@@ -1905,6 +1909,8 @@ struct Gpu01HardwareTimer {
             ctx->End(slot.ts[endIdx].Get());
             slot.spans[slot.spanCount++] = {
                 slot.openBucket, slot.openSig, slot.openShaderHash, slot.openStartIdx, endIdx};
+        } else {
+            ++slot.droppedSpans;
         }
     }
 
@@ -1992,6 +1998,8 @@ struct Gpu01HardwareTimer {
             slot.openShaderHash = shaderHash;
             slot.hasOpenRaster = true;
             ctx->End(slot.ts[slot.openStartIdx].Get());
+        } else {
+            ++slot.droppedSpans;
         }
     }
 
@@ -2016,6 +2024,8 @@ struct Gpu01HardwareTimer {
                 slot.openBucket, slot.openSig, slot.openShaderHash, slot.openStartIdx, splitIdx};
             slot.openStartIdx = splitIdx;
             slot.openShaderHash = nextHash;
+        } else {
+            ++slot.droppedSpans;
         }
     }
 
@@ -2039,7 +2049,10 @@ struct Gpu01HardwareTimer {
         if (!ensureFrameOpen(ctx)) return sc;
         auto& slot = ring[writeIdx];
         closeOpenRaster(ctx, slot);
-        if (slot.tsCursor + 3u > kMaxTimestamps || slot.spanCount >= kMaxSpans) return sc;
+        if (slot.tsCursor + 3u > kMaxTimestamps || slot.spanCount >= kMaxSpans) {
+            ++slot.droppedSpans;
+            return sc;
+        }
 
         Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav0;
         ctx->CSGetUnorderedAccessViews(0u, 1u, &uav0);
@@ -2078,6 +2091,8 @@ struct Gpu01HardwareTimer {
             const uint16_t endIdx = slot.tsCursor++;
             ctx->End(slot.ts[endIdx].Get());
             slot.spans[slot.spanCount++] = {sc.bucket, sc.sig, sc.shaderHash, sc.startIdx, endIdx};
+        } else {
+            ++slot.droppedSpans;
         }
     }
 
@@ -2114,10 +2129,14 @@ struct Gpu01HardwareTimer {
             const auto sum = aggregator.takeSummary();
             if (sum.sampleFrames > 0u) {
                 auto b = [&](edpe::Gpu01Bucket k) { return sum.bucketMs[static_cast<size_t>(k)]; };
+                wchar_t dropBuf[32]{};
+                if (sum.avgDroppedSpansPerFrame > 0.0) {
+                    swprintf_s(dropBuf, L" drop=%.1f", sum.avgDroppedSpansPerFrame);
+                }
                 wchar_t msg[512];
                 swprintf_s(msg,
-                    L"EDPE PROFILE_SUB (300f GPU-01) frame=%llu samples=%u spans=%.1f | frame=%.2fms | DirShd=%.2f SpotShd=%.2f ShdFilt=%.2f GBuf=%.2f SSAO=%.2f DefLight=%.2f Bloom=%.2f EnvRad=%.2f Tone=%.2f OthCS=%.2f OthRas=%.2f",
-                    frame, sum.sampleFrames, sum.avgSpansPerFrame, sum.frameTotalMs,
+                    L"EDPE PROFILE_SUB (300f GPU-01) frame=%llu samples=%u spans=%.1f%ls | frame=%.2fms | DirShd=%.2f SpotShd=%.2f ShdFilt=%.2f GBuf=%.2f SSAO=%.2f DefLight=%.2f Bloom=%.2f EnvRad=%.2f Tone=%.2f OthCS=%.2f OthRas=%.2f",
+                    frame, sum.sampleFrames, sum.avgSpansPerFrame, dropBuf, sum.frameTotalMs,
                     b(edpe::Gpu01Bucket::DirShadow), b(edpe::Gpu01Bucket::SpotShadow),
                     b(edpe::Gpu01Bucket::ShadowFilter), b(edpe::Gpu01Bucket::GBuffer),
                     b(edpe::Gpu01Bucket::Ssao), b(edpe::Gpu01Bucket::DeferredLight),
@@ -2147,9 +2166,9 @@ struct Gpu01HardwareTimer {
                 }
 
                 if (sum.topShaderCount > 0u) {
-                    wchar_t shMsg[768];
+                    wchar_t shMsg[1024];
                     int pos = swprintf_s(shMsg, L"EDPE PROFILE_SUB (300f GPU-01 SHADERS) frame=%llu |", frame);
-                    for (size_t i = 0; i < sum.topShaderCount && pos > 0 && pos < 700; ++i) {
+                    for (size_t i = 0; i < sum.topShaderCount && pos > 0 && pos < 950; ++i) {
                         const auto& e = sum.topShaders[i];
                         const wchar_t* bucketStr = L"OthCS";
                         if (e.key.bucket == edpe::Gpu01Bucket::DeferredLight) {
@@ -2159,7 +2178,7 @@ struct Gpu01HardwareTimer {
                         }
                         const wchar_t* stageStr = (e.key.kind == edpe::Gpu01PassKind::Cs) ? L"CS" : L"PS";
                         const int written = swprintf_s(
-                            shMsg + pos, static_cast<size_t>(768 - pos),
+                            shMsg + pos, static_cast<size_t>(1024 - pos),
                             L" #%zu:%ls/%ls(0x%016llX)=%.2fms(%.1f)",
                             i + 1u, bucketStr, stageStr,
                             static_cast<unsigned long long>(e.key.hash),

@@ -247,11 +247,12 @@ constexpr bool shouldTrackGpu01ShaderBucket(Gpu01Bucket bucket) noexcept {
 struct Gpu01WindowSummary {
     static constexpr size_t kBucketCount = static_cast<size_t>(Gpu01Bucket::Count);
     static constexpr size_t kTopCount = 6u;
-    static constexpr size_t kTopShaderCount = 8u;
+    static constexpr size_t kTopShaderCount = 12u;
 
     uint32_t sampleFrames = 0u;
     double frameTotalMs = 0.0;
     double avgSpansPerFrame = 0.0;
+    double avgDroppedSpansPerFrame = 0.0;
     std::array<double, kBucketCount> bucketMs{};
     std::array<Gpu01TopSignatureEntry, kTopCount> topSigs{};
     size_t topSigCount = 0u;
@@ -264,7 +265,7 @@ class Gpu01WindowAggregator {
 public:
     static constexpr size_t kBucketCount = static_cast<size_t>(Gpu01Bucket::Count);
     static constexpr size_t kMaxSignatures = 48u;
-    static constexpr size_t kMaxShaders = 64u;
+    static constexpr size_t kMaxShaders = 256u;
 
     struct SigAccum {
         Gpu01PassSignature sig{};
@@ -282,6 +283,7 @@ public:
         sampleFrames_ = 0u;
         frameTotalSumMs_ = 0.0;
         totalSpans_ = 0u;
+        totalDroppedSpans_ = 0u;
         bucketSumMs_.fill(0.0);
         sigCount_ = 0u;
         sigs_.fill({});
@@ -289,10 +291,11 @@ public:
         shaders_.fill({});
     }
 
-    void beginFrameSample(double frameTotalMs, uint32_t spanCount) noexcept {
+    void beginFrameSample(double frameTotalMs, uint32_t spanCount, uint32_t droppedSpans = 0u) noexcept {
         ++sampleFrames_;
         frameTotalSumMs_ += frameTotalMs;
         totalSpans_ += spanCount;
+        totalDroppedSpans_ += droppedSpans;
     }
 
     void addSpan(Gpu01Bucket bucket, const Gpu01PassSignature& sig, double ms,
@@ -342,6 +345,7 @@ public:
             const double inv = 1.0 / static_cast<double>(sampleFrames_);
             out.frameTotalMs = frameTotalSumMs_ * inv;
             out.avgSpansPerFrame = static_cast<double>(totalSpans_) * inv;
+            out.avgDroppedSpansPerFrame = static_cast<double>(totalDroppedSpans_) * inv;
             for (size_t i = 0; i < kBucketCount; ++i) {
                 out.bucketMs[i] = bucketSumMs_[i] * inv;
             }
@@ -390,6 +394,7 @@ private:
     uint32_t sampleFrames_ = 0u;
     double frameTotalSumMs_ = 0.0;
     uint64_t totalSpans_ = 0u;
+    uint64_t totalDroppedSpans_ = 0u;
     std::array<double, kBucketCount> bucketSumMs_{};
     std::array<SigAccum, kMaxSignatures> sigs_{};
     size_t sigCount_ = 0u;
