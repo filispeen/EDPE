@@ -7,6 +7,7 @@
 #include "log.h"
 #include "max_frame_latency.h"
 #include "sampler_bias_manager.h"
+#include "shader_dump_targets.h"
 #include "shader_probe.h"
 #include "system_dll.h"
 #include "vtable_hook.h"
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <cwchar>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <string>
@@ -110,6 +112,108 @@ HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
     return result;
 }
 
+
+bool writeBinaryFile(const std::wstring& path, const void* data, size_t size) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    size_t remaining = size;
+    bool ok = true;
+    while (remaining > 0) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(remaining, 1u << 20));
+        DWORD written = 0;
+        if (!WriteFile(f, ptr, chunk, &written, nullptr) || written != chunk) {
+            ok = false;
+            break;
+        }
+        ptr += written;
+        remaining -= written;
+    }
+    CloseHandle(f);
+    return ok;
+}
+
+std::wstring getShaderDumpDir() {
+    wchar_t exePath[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (!len || len >= MAX_PATH) {
+        return {};
+    }
+    wchar_t* slash = wcsrchr(exePath, L'\\');
+    if (!slash) {
+        return {};
+    }
+    std::wstring dir(exePath, static_cast<size_t>(slash - exePath));
+    dir += L"\\edpe_shaders";
+    return dir;
+}
+
+void maybeDumpDevTargetShader(edpe::ShaderDumpStage stage, uint64_t hash,
+    const void* bytecode, SIZE_T size) {
+    if (!bytecode || size == 0 || !edpe::Config::instance().devMode) {
+        return;
+    }
+    const int idx = edpe::findShaderDumpTargetIndex(stage, hash);
+    if (idx < 0) {
+        return;
+    }
+    static std::atomic<uint32_t> s_dumpedMask{0};
+    const uint32_t bit = 1u << static_cast<uint32_t>(idx);
+    if ((s_dumpedMask.fetch_or(bit, std::memory_order_acq_rel) & bit) != 0u) {
+        return;
+    }
+
+    const std::wstring dir = getShaderDumpDir();
+    if (dir.empty()) {
+        return;
+    }
+    if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        wchar_t errMsg[256];
+        swprintf_s(errMsg, L"EDPE: DEV shader dump failed to create dir (%lu)", GetLastError());
+        EdpeLog(errMsg);
+        return;
+    }
+
+    const auto& target = edpe::kDevShaderDumpTargets[static_cast<size_t>(idx)];
+    const std::string stemUtf8 = edpe::formatShaderDumpStem(target);
+    const std::wstring stem(stemUtf8.begin(), stemUtf8.end());
+
+    const std::wstring dxbcPath = dir + L"\\" + stem + L".dxbc";
+    const bool dxbcOk = writeBinaryFile(dxbcPath, bytecode, static_cast<size_t>(size));
+
+    Microsoft::WRL::ComPtr<ID3DBlob> disasm;
+    const UINT disasmFlags =
+        D3D_DISASM_ENABLE_INSTRUCTION_NUMBERING | D3D_DISASM_ENABLE_INSTRUCTION_OFFSET;
+    const HRESULT disHr = D3DDisassemble(bytecode, size, disasmFlags, nullptr, &disasm);
+    bool asmOk = false;
+    size_t asmBytes = 0;
+    if (SUCCEEDED(disHr) && disasm && disasm->GetBufferPointer() && disasm->GetBufferSize() > 0) {
+        asmBytes = disasm->GetBufferSize();
+        const auto* chars = static_cast<const char*>(disasm->GetBufferPointer());
+        if (asmBytes > 0 && chars[asmBytes - 1] == '\0') {
+            --asmBytes;
+        }
+        const std::wstring asmPath = dir + L"\\" + stem + L".asm";
+        asmOk = writeBinaryFile(asmPath, disasm->GetBufferPointer(), asmBytes);
+    }
+
+    wchar_t msg[320];
+    swprintf_s(msg,
+        L"EDPE: DEV shader dump [%hs] hash=0x%016llX dxbc=%zuB(%ls) asm=%zuB(%ls hr=0x%08X) -> edpe_shaders\\%ls",
+        target.label,
+        static_cast<unsigned long long>(hash),
+        static_cast<size_t>(size),
+        dxbcOk ? L"ok" : L"fail",
+        asmBytes,
+        asmOk ? L"ok" : L"fail",
+        static_cast<unsigned>(disHr),
+        stem.c_str());
+    EdpeLog(msg);
+}
+
 HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
     const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
     ID3D11PixelShader** shader) {
@@ -126,6 +230,7 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
         }
         const auto hash = EdpeShaderHash(bytecode, size);
         (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
+        maybeDumpDevTargetShader(edpe::ShaderDumpStage::Pixel, hash, bytecode, size);
         if (size <= 65536) {
             (*shader)->SetPrivateData(kEdpePixelBytecodeGuid, static_cast<UINT>(size), bytecode);
             const uint8_t frostedBackdrop = edpe::isFrostedBackdropPixelShader(bytecode, size) ? 1u : 0u;
@@ -150,6 +255,7 @@ HRESULT STDMETHODCALLTYPE observedCreateComputeShader(ID3D11Device* device,
         }
         const auto hash = EdpeShaderHash(bytecode, size);
         (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
+        maybeDumpDevTargetShader(edpe::ShaderDumpStage::Compute, hash, bytecode, size);
     }
     return result;
 }
