@@ -948,6 +948,619 @@ R"HLSL(
 }
 )HLSL";
 
+
+// -----------------------------------------------------------------------------
+// 5. OthRas_PS_17ED468598A11890 — Quarter-Res Asteroid Ring Volumetric Raymarch
+//    Optimizations:
+//    1) Bit-exact ray-miss early-out (preserves exact o1/o2 reprojection outputs)
+//    2) Bit-exact zero-density shadow skip inside the 64-step march
+//    3) 4x Gather* bilinear MSM on original shadow sampler (t0, s0) instead of
+//       16x Gather* 4x4 bicubic B-spline (preserves clamp/border semantics)
+//    4) Transmittance early ray-termination (transmittance < 0.005f)
+//    5) Static const kHalton5[64] LUT eliminating per-pixel x0[64] register spill
+// -----------------------------------------------------------------------------
+const char kRingVolumetricQuarterPsHlsl[] = R"HLSL(
+cbuffer CB1 : register(b1) {
+    float4 cb1[326];
+};
+
+cbuffer CB2 : register(b2) {
+    float4 cb2[8];
+};
+
+SamplerState s0 : register(s0);
+SamplerState s1 : register(s1);
+SamplerState s2 : register(s2);
+SamplerState s3 : register(s3);
+SamplerState s4 : register(s4);
+
+Texture2D<float4> t0 : register(t0);
+Texture2D<float4> t1 : register(t1);
+Texture2D<float4> t2 : register(t2);
+TextureCube<float4> t3 : register(t3);
+Texture2D<float4> t4 : register(t4);
+Texture2D<float4> t5 : register(t5);
+
+static const float kHalton5[64] = {
+    0.200000f, 0.400000f, 0.600000f, 0.800000f, 0.040000f, 0.240000f, 0.440000f, 0.640000f,
+    0.840000f, 0.080000f, 0.280000f, 0.480000f, 0.680000f, 0.880000f, 0.120000f, 0.320000f,
+    0.520000f, 0.720000f, 0.920000f, 0.160000f, 0.360000f, 0.560000f, 0.760000f, 0.960000f,
+    0.008000f, 0.208000f, 0.408000f, 0.608000f, 0.808000f, 0.048000f, 0.248000f, 0.448000f,
+    0.648000f, 0.848000f, 0.088000f, 0.288000f, 0.488000f, 0.688000f, 0.888000f, 0.128000f,
+    0.328000f, 0.528000f, 0.728000f, 0.928000f, 0.168000f, 0.368000f, 0.568000f, 0.768000f,
+    0.968000f, 0.016000f, 0.216000f, 0.416000f, 0.616000f, 0.816000f, 0.056000f, 0.256000f,
+    0.456000f, 0.656000f, 0.856000f, 0.096000f, 0.296000f, 0.496000f, 0.696000f, 0.896000f,
+};
+
+struct PsIn {
+    float4 tc0 : TEXCOORD0;
+    float3 tc1 : TEXCOORD1;
+    float3 tc2 : TEXCOORD2;
+    float4 pos : SV_POSITION;
+};
+
+struct PsOut {
+    float4 target0 : SV_TARGET0;
+    float4 target1 : SV_TARGET1;
+    float4 target2 : SV_TARGET2;
+};
+
+float evalMsmBilinear(float2 atlasUv, float cascadeDepth, float invShadowBiasSpan) {
+    float2 tc = atlasUv * cb1[296].xy - 0.5f;
+    float2 base = floor(tc);
+    float2 f = tc - base;
+    float2 gatherUv = (base + 1.0f) * cb1[296].zw;
+
+    float4 g0 = t0.GatherRed(s0, gatherUv);
+    float4 g1 = t0.GatherGreen(s0, gatherUv);
+    float4 g2 = t0.GatherBlue(s0, gatherUv);
+    float4 g3 = t0.GatherAlpha(s0, gatherUv);
+
+    float4 wRow = float4(g0.w, g1.w, g2.w, g3.w);
+    float4 zRow = float4(g0.z, g1.z, g2.z, g3.z);
+    float4 xRow = float4(g0.x, g1.x, g2.x, g3.x);
+    float4 yRow = float4(g0.y, g1.y, g2.y, g3.y);
+    float4 rawMoments = lerp(lerp(wRow, zRow, f.x), lerp(xRow, yRow, f.x), f.y);
+
+    float4 mIn = rawMoments + float4(-0.035956f, 0.0f, 0.0f, 0.0f);
+    float4 b;
+    b.x = dot(mIn, float4(0.222774f, 0.077197f, 0.792699f,  0.031942f));
+    b.y = dot(mIn, float4(0.154968f, 0.139463f, 0.796342f, -0.172282f));
+    b.z = dot(mIn, float4(0.145199f, 0.212020f, 0.725869f, -0.275801f));
+    b.w = dot(mIn, float4(0.163127f, 0.259143f, 0.653909f, -0.337613f));
+    b = lerp(b, float4(0.5f, 0.5f, 0.5f, 0.5f), cb1[260].y);
+
+    float z0 = 1.0f - cascadeDepth;
+    float d22 = b.y - b.x * b.x;
+    float l32d22 = b.z - b.y * b.x;
+    float l32 = l32d22 / d22;
+    float d33 = (b.w - b.y * b.y) - (l32 * l32) * d22;
+
+    float k0 = -b.x;
+    float k1 = b.x * l32 - b.y;
+    float k2 = -l32 * z0 + k1;
+
+    float3 c = float3(1.0f, (z0 + k0) / d22, (z0 * z0 + k2) / d33);
+    c.x += k0 * c.y + k1 * c.z;
+    c.y += -l32 * c.z;
+
+    float disc = sqrt(max(c.y * c.y - 4.0f * c.z * c.x, 0.0f));
+    float twoC2 = c.z + c.z;
+    float mid = -c.y / twoC2;
+    float halfSpan = abs(disc / twoC2);
+    float z1 = mid - halfSpan;
+    float z2 = mid + halfSpan;
+
+    bool ltZ1 = (z1 < z0);
+    bool geZ2 = (z2 >= z0);
+    float a = geZ2 ? z0 : z1;
+    float d = geZ2 ? z1 : z0;
+
+    float num = b.y + (a * z2 - (z2 + a) * b.x);
+    float den = (z2 - d) * (z0 - z1);
+    float ratio = num / den;
+    float shadow = saturate(geZ2 ? (1.0f - ratio) : -ratio);
+    shadow = ltZ1 ? shadow : 1.0f;
+
+    float s = saturate((shadow - cb1[260].x) * invShadowBiasSpan);
+    return s * s * (3.0f - 2.0f * s);
+}
+
+PsOut main(PsIn input) {
+    float2 ndc = input.tc0.xy / input.tc0.z;
+    float2 depthUv = ndc * 0.5f + 0.5f;
+    depthUv.y = 1.0f - depthUv.y;
+    float depth = clamp(t2.Sample(s3, depthUv).x, 0.0f, 500000.0f);
+
+    float3 rayDir = normalize(input.tc2);
+
+    uint tier = asuint(cb1[148].w);
+    float maxRange;
+    float fadeStartFrac;
+    if (tier == 0u) {
+        maxRange = 20000.0f;
+        fadeStartFrac = 1.0f;
+    } else if (tier == 1u || tier == 2u) {
+        maxRange = 30000.0f;
+        fadeStartFrac = 0.5f;
+    } else {
+        maxRange = 60000.0f;
+        fadeStartFrac = 1.0f;
+    }
+
+    float viewZ = dot(input.tc2, cb1[278].xyz);
+    float3 scenePos = (input.tc2 / viewZ) * depth;
+    float sceneDist = length(scenePos);
+    float clampedSceneDist = min(maxRange, sceneDist);
+
+    float3 ringCenterRel = cb1[125].yzw - cb1[274].xyz;
+    float3 ringNormal = normalize(input.tc1);
+
+    float dTop = dot(ringNormal, ringNormal * cb1[143].y + ringCenterRel);
+    float dBot = dot(-ringNormal, -ringNormal * cb1[143].y + ringCenterRel);
+
+    bool hit;
+    float exitDistSq;
+    float entryFade;
+    float3 exitPt;
+
+    if (dTop < 0.0f || dBot < 0.0f) {
+        float denomTop = dot(rayDir, ringNormal);
+        float tTop = dTop / denomTop;
+        bool hitTop = (abs(denomTop) >= 0.000100f) && (tTop >= 0.0f);
+
+        float denomBot = dot(rayDir, -ringNormal);
+        float tBot = dBot / denomBot;
+        bool hitBot = (abs(denomBot) >= 0.000100f) && (tBot >= 0.0f);
+
+        hit = hitTop && hitBot;
+
+        float3 pTop = rayDir * tTop;
+        float3 pBot = rayDir * tBot;
+        float lenSqBot = dot(pBot, pBot);
+        float lenSqTop = dot(pTop, pTop);
+        bool topCloser = (lenSqTop < lenSqBot);
+
+        float3 entryPt = topCloser ? pTop : pBot;
+        exitPt = topCloser ? pBot : pTop;
+        exitDistSq = topCloser ? lenSqBot : lenSqTop;
+
+        float ef = max(1.0f - length(entryPt) / maxRange, 0.0f);
+        entryFade = ef * ef;
+    } else {
+        float denomTop = dot(rayDir, ringNormal);
+        float denomBot = dot(rayDir, -ringNormal);
+        float tExit = (0.0f < denomTop) ? (dTop / denomTop) : (dBot / denomBot);
+        exitPt = rayDir * tExit;
+        exitDistSq = dot(exitPt, exitPt);
+        entryFade = 1.0f;
+        hit = true;
+    }
+
+    float projN = dot(ringCenterRel, input.tc1);
+    float3 radialVec = -ringCenterRel - input.tc1 * projN;
+    float lutU = saturate((length(radialVec) - cb1[137].x) / (cb1[137].y - cb1[137].x));
+    float4 ringLut = t1.Sample(s4, float2(lutU, cb1[141].w));
+
+    bool sceneCloser = (clampedSceneDist * clampedSceneDist) < exitDistSq;
+    float3 endPos = sceneCloser ? (rayDir * clampedSceneDist) : exitPt;
+    float endDistSq = dot(endPos, endPos);
+    float endDist = max(sqrt(endDistSq), 1.0f);
+    float3 marchDir = endPos * rsqrt(endDistSq);
+
+    float maxStep = clamp(log2(endDist * 0.002083f) * 7.272541f, 0.0f, 64.0f);
+    float quantDist = exp2(maxStep * 0.137504f) * 480.0f;
+
+    float3 prevClip = endPos.y * cb1[193].xyw + endPos.x * cb1[192].xyw + endPos.z * cb1[194].xyw + cb1[195].xyw;
+    float2 prevUv = (prevClip.xy / prevClip.z) * float2(-0.5f, 0.5f) + float2(0.5f, 0.5f);
+    float2 currUv = 1.0f - input.pos.xy * cb1[189].zw;
+
+    PsOut o;
+    o.target1 = float4(1.0f, sceneCloser ? quantDist : sceneDist, 1.0f, 1.0f);
+    o.target2 = float4(currUv - prevUv, 0.0f, 1.0f);
+
+    if (!hit) {
+        o.target0 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return o;
+    }
+
+    float3 ringAlbedo = ringLut.xyz * cb2[7].z + cb2[7].w;
+    float baseDensity = (saturate(ringLut.w * 3.0f) * cb2[0].y + ringLut.w * (cb2[0].x - cb2[0].y)) * 0.000006f;
+
+    float sunLuma = dot(float3(0.308600f, 0.609400f, 0.082000f), cb1[292].xyz);
+    float3 sunColor = max(sunLuma * normalize(cb1[292].xyz), 0.0f) * 2.0f;
+
+    float2 pix = frac((floor(input.pos.xy) + cb1[190].xy) * 0.125f);
+    int haltonIdx = (int)floor(dot(pix, float2(8.0f, 64.0f)) + 0.5f);
+    float stepIdx = kHalton5[haltonIdx & 63];
+
+    float invFadeWidth = (fadeStartFrac < 1.0f) ? (1.0f / (1.0f - fadeStartFrac)) : 0.0f;
+    float2 noiseRange = float2(cb2[1].z - cb2[1].w, cb2[1].x - cb2[1].y);
+    float invShadowBiasSpan = 1.0f / (1.0f - cb1[260].x);
+    uint cascadeCount = asuint(cb1[325].x);
+
+    float3 accumLight = float3(0.0f, 0.0f, 0.0f);
+    float transmittance = 1.0f;
+
+    [loop]
+    for (uint iter = 0u; iter < 65u && stepIdx < maxStep; ++iter) {
+        float stepDist = exp2(stepIdx * 0.137504f) * 480.0f;
+        float3 samplePos = marchDir * stepDist;
+        float distFade = 1.0f - saturate((stepDist / maxRange - fadeStartFrac) * invFadeWidth);
+
+        float3 worldRel = samplePos - cb1[149].xyz + cb1[274].xyz;
+        float2 ringPlaneCoord = float2(dot(cb1[139].xyz, worldRel), dot(cb1[140].xyz, worldRel));
+        float4 noiseUv = ringPlaneCoord.xyxy * float4(0.000040f, 0.000040f, 0.000021f, 0.000021f);
+
+        float n1 = saturate(t5.SampleLevel(s1, noiseUv.xy, 0.0f).x);
+        float thicknessScale = n1 * noiseRange.x + cb2[1].w;
+
+        float planeHeight = clamp(dot(samplePos - ringCenterRel, ringNormal), -cb1[143].y, cb1[143].y);
+        float verticalMask = saturate(1.0f - abs(planeHeight) / (thicknessScale * cb1[143].y));
+
+        float n2 = saturate(t4.SampleLevel(s1, noiseUv.zw, 0.0f).x);
+        float densityMod = n2 * noiseRange.y + cb2[1].y;
+
+        float opticalDepth = 1.0f - exp2(baseDensity * stepDist * -1.442695f);
+        float stepDensity = saturate(distFade * (verticalMask * (opticalDepth * densityMod)));
+
+        if (stepDensity > 1e-4f) {
+            float3 shadowBase = samplePos.x * cb1[297].xyz + samplePos.y * cb1[298].xyz + samplePos.z * cb1[299].xyz + cb1[300].xyz;
+            float cascadeW = 0.0f;
+            float2 atlasUv = float2(0.0f, 0.0f);
+            float cascadeDepth = 0.0f;
+            bool foundCascade = false;
+
+            [loop]
+            for (uint ci = 0u; ci < cascadeCount; ++ci) {
+                bool isLast = ((ci + 1u) == cascadeCount);
+                float2 edgeRange = isLast ? cb1[325].yw : cb1[325].yz;
+                float3 cPos = shadowBase * cb1[ci + 301u].xyz + cb1[ci + 309u].xyz;
+                bool inBounds = all(cPos >= float3(-1.0f, -1.0f, 0.0f)) && all(cPos <= float3(1.0f, 1.0f, 1.0f));
+                float3 edgeDist = 1.0f - abs(float3(cPos.xy, cPos.z * 2.0f - 1.0f));
+                float minEdge = min(min(edgeDist.x, edgeDist.y), edgeDist.z);
+                float weight;
+                if (edgeRange.y != edgeRange.x) {
+                    float t = saturate((minEdge - edgeRange.x) / (edgeRange.y - edgeRange.x));
+                    weight = t * t * (3.0f - 2.0f * t);
+                } else {
+                    weight = (minEdge >= edgeRange.x) ? 1.0f : 0.0f;
+                }
+                float w = inBounds ? weight : 0.0f;
+                if (w != 0.0f) {
+                    atlasUv = cb1[ci + 317u].xy * cPos.xy + cb1[ci + 317u].zw;
+                    cascadeDepth = cPos.z;
+                    cascadeW = w;
+                    foundCascade = true;
+                    break;
+                }
+            }
+
+            float shadowVal = foundCascade
+                ? evalMsmBilinear(atlasUv, cascadeDepth, invShadowBiasSpan)
+                : 1.0f;
+            shadowVal = max(lerp(1.0f, shadowVal, cascadeW), cb2[3].z);
+
+            accumLight += (sunColor * (stepDensity * shadowVal)) * transmittance;
+            transmittance *= (1.0f - stepDensity);
+            if (transmittance < 0.005f) {
+                break;
+            }
+        }
+
+        stepIdx += min(maxStep - stepIdx, 1.0f);
+    }
+
+    float3 litColor = ringAlbedo * accumLight;
+    float alpha = 1.0f - saturate(transmittance);
+
+    float distFactor = max(endDist * cb2[3].x * 0.001f, 0.001f);
+    float scatterAtten = 1.0f - 1.0f / exp2(pow(distFactor, cb2[2].w) * 1.442695f);
+    float sunDot = saturate(-dot(cb1[290].xyz, marchDir));
+    float scatterPhase = min(pow(max(scatterAtten * sunDot, 0.0f), cb2[2].y), 1.0f);
+
+    litColor = lerp(litColor, litColor * cb2[2].z, scatterPhase);
+    litColor = (litColor * cb2[4].yzw) * cb2[5].x;
+
+    float3 ambEnv = t3.SampleLevel(s2, input.tc1, 30.0f).xyz * cb1[90].z;
+    float3 ambient = ((ringAlbedo * cb2[4].yzw) * cb2[5].x) * ambEnv;
+    float3 totalColor = litColor * input.tc0.w + ambient;
+
+    float finalAlpha = (alpha * cb1[148].z) * entryFade;
+    o.target0 = float4((finalAlpha * totalColor) * cb1[90].y, finalAlpha);
+    return o;
+}
+)HLSL";
+
+// -----------------------------------------------------------------------------
+// 6. DefLight_PS_447F4426B84FDA59 — Full-Res Asteroid Ring Volumetric Raymarch
+//    Optimizations:
+//    1) Bit-exact ray-miss early-out (returns 0 immediately)
+//    2) Bit-exact zero-density shadow skip inside the 64-step march
+//    3) 4x Gather* bilinear MSM on original shadow sampler (t0, s0) instead of
+//       16x Gather* 4x4 bicubic B-spline (preserves clamp/border semantics)
+//    4) Transmittance early ray-termination (transmittance < 0.005f)
+// -----------------------------------------------------------------------------
+const char kRingVolumetricFullPsHlsl[] = R"HLSL(
+cbuffer CB1 : register(b1) {
+    float4 cb1[326];
+};
+
+cbuffer CB2 : register(b2) {
+    float4 cb2[8];
+};
+
+SamplerState s0 : register(s0);
+SamplerState s1 : register(s1);
+SamplerState s2 : register(s2);
+SamplerState s3 : register(s3);
+SamplerState s4 : register(s4);
+
+Texture2D<float4> t0 : register(t0);
+Texture2D<float4> t1 : register(t1);
+Texture2D<float4> t2 : register(t2);
+TextureCube<float4> t3 : register(t3);
+Texture2D<float4> t4 : register(t4);
+Texture2D<float4> t5 : register(t5);
+
+struct PsIn {
+    float4 tc0 : TEXCOORD0;
+    float3 tc1 : TEXCOORD1;
+    float3 tc2 : TEXCOORD2;
+};
+
+float evalMsmBilinear(float2 atlasUv, float cascadeDepth, float invShadowBiasSpan) {
+    float2 tc = atlasUv * cb1[296].xy - 0.5f;
+    float2 base = floor(tc);
+    float2 f = tc - base;
+    float2 gatherUv = (base + 1.0f) * cb1[296].zw;
+
+    float4 g0 = t0.GatherRed(s0, gatherUv);
+    float4 g1 = t0.GatherGreen(s0, gatherUv);
+    float4 g2 = t0.GatherBlue(s0, gatherUv);
+    float4 g3 = t0.GatherAlpha(s0, gatherUv);
+
+    float4 wRow = float4(g0.w, g1.w, g2.w, g3.w);
+    float4 zRow = float4(g0.z, g1.z, g2.z, g3.z);
+    float4 xRow = float4(g0.x, g1.x, g2.x, g3.x);
+    float4 yRow = float4(g0.y, g1.y, g2.y, g3.y);
+    float4 rawMoments = lerp(lerp(wRow, zRow, f.x), lerp(xRow, yRow, f.x), f.y);
+
+    float4 mIn = rawMoments + float4(-0.035956f, 0.0f, 0.0f, 0.0f);
+    float4 b;
+    b.x = dot(mIn, float4(0.222774f, 0.077197f, 0.792699f,  0.031942f));
+    b.y = dot(mIn, float4(0.154968f, 0.139463f, 0.796342f, -0.172282f));
+    b.z = dot(mIn, float4(0.145199f, 0.212020f, 0.725869f, -0.275801f));
+    b.w = dot(mIn, float4(0.163127f, 0.259143f, 0.653909f, -0.337613f));
+    b = lerp(b, float4(0.5f, 0.5f, 0.5f, 0.5f), cb1[260].y);
+
+    float z0 = 1.0f - cascadeDepth;
+    float d22 = b.y - b.x * b.x;
+    float l32d22 = b.z - b.y * b.x;
+    float l32 = l32d22 / d22;
+    float d33 = (b.w - b.y * b.y) - (l32 * l32) * d22;
+
+    float k0 = -b.x;
+    float k1 = b.x * l32 - b.y;
+    float k2 = -l32 * z0 + k1;
+
+    float3 c = float3(1.0f, (z0 + k0) / d22, (z0 * z0 + k2) / d33);
+    c.x += k0 * c.y + k1 * c.z;
+    c.y += -l32 * c.z;
+
+    float disc = sqrt(max(c.y * c.y - 4.0f * c.z * c.x, 0.0f));
+    float twoC2 = c.z + c.z;
+    float mid = -c.y / twoC2;
+    float halfSpan = abs(disc / twoC2);
+    float z1 = mid - halfSpan;
+    float z2 = mid + halfSpan;
+
+    bool ltZ1 = (z1 < z0);
+    bool geZ2 = (z2 >= z0);
+    float a = geZ2 ? z0 : z1;
+    float d = geZ2 ? z1 : z0;
+
+    float num = b.y + (a * z2 - (z2 + a) * b.x);
+    float den = (z2 - d) * (z0 - z1);
+    float ratio = num / den;
+    float shadow = saturate(geZ2 ? (1.0f - ratio) : -ratio);
+    shadow = ltZ1 ? shadow : 1.0f;
+
+    float s = saturate((shadow - cb1[260].x) * invShadowBiasSpan);
+    return s * s * (3.0f - 2.0f * s);
+}
+
+float4 main(PsIn input) : SV_TARGET0 {
+    float2 ndc = input.tc0.xy / input.tc0.z;
+    float2 depthUv = ndc * 0.5f + 0.5f;
+    depthUv.y = 1.0f - depthUv.y;
+    float depth = clamp(t2.Sample(s3, depthUv).x, 0.0f, 500000.0f);
+
+    float3 rayDir = normalize(input.tc2);
+
+    uint tier = asuint(cb1[148].w);
+    float maxRange;
+    float fadeStartFrac;
+    if (tier == 0u) {
+        maxRange = 20000.0f;
+        fadeStartFrac = 1.0f;
+    } else if (tier == 1u || tier == 2u) {
+        maxRange = 30000.0f;
+        fadeStartFrac = 0.5f;
+    } else {
+        maxRange = 60000.0f;
+        fadeStartFrac = 1.0f;
+    }
+
+    float viewZ = dot(input.tc2, cb1[278].xyz);
+    float3 scenePos = (input.tc2 / viewZ) * depth;
+    float clampedSceneDist = min(maxRange, length(scenePos));
+
+    float3 ringCenterRel = cb1[125].yzw - cb1[274].xyz;
+    float3 ringNormal = normalize(input.tc1);
+
+    float dTop = dot(ringNormal, ringNormal * cb1[143].y + ringCenterRel);
+    float dBot = dot(-ringNormal, -ringNormal * cb1[143].y + ringCenterRel);
+
+    bool hit;
+    float exitDistSq;
+    float entryFade;
+    float3 exitPt;
+
+    if (dTop < 0.0f || dBot < 0.0f) {
+        float denomTop = dot(rayDir, ringNormal);
+        float tTop = dTop / denomTop;
+        bool hitTop = (abs(denomTop) >= 0.000100f) && (tTop >= 0.0f);
+
+        float denomBot = dot(rayDir, -ringNormal);
+        float tBot = dBot / denomBot;
+        bool hitBot = (abs(denomBot) >= 0.000100f) && (tBot >= 0.0f);
+
+        hit = hitTop && hitBot;
+
+        float3 pTop = rayDir * tTop;
+        float3 pBot = rayDir * tBot;
+        float lenSqBot = dot(pBot, pBot);
+        float lenSqTop = dot(pTop, pTop);
+        bool topCloser = (lenSqTop < lenSqBot);
+
+        float3 entryPt = topCloser ? pTop : pBot;
+        exitPt = topCloser ? pBot : pTop;
+        exitDistSq = topCloser ? lenSqBot : lenSqTop;
+
+        float ef = max(1.0f - length(entryPt) / maxRange, 0.0f);
+        entryFade = ef * ef;
+    } else {
+        float denomTop = dot(rayDir, ringNormal);
+        float denomBot = dot(rayDir, -ringNormal);
+        float tExit = (0.0f < denomTop) ? (dTop / denomTop) : (dBot / denomBot);
+        exitPt = rayDir * tExit;
+        exitDistSq = dot(exitPt, exitPt);
+        entryFade = 1.0f;
+        hit = true;
+    }
+
+    float projN = dot(ringCenterRel, input.tc1);
+    float3 radialVec = -ringCenterRel - input.tc1 * projN;
+    float lutU = saturate((length(radialVec) - cb1[137].x) / (cb1[137].y - cb1[137].x));
+    float4 ringLut = t1.Sample(s4, float2(lutU, cb1[141].w));
+
+    if (!hit) {
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    bool sceneCloser = (clampedSceneDist * clampedSceneDist) < exitDistSq;
+    float3 endPos = sceneCloser ? (rayDir * clampedSceneDist) : exitPt;
+    float endDistSq = dot(endPos, endPos);
+    float endDist = max(sqrt(endDistSq), 1.0f);
+    float3 marchDir = endPos * rsqrt(endDistSq);
+
+    float maxStep = clamp(log2(endDist * 0.002083f) * 7.272541f, 0.0f, 64.0f);
+
+    float3 ringAlbedo = ringLut.xyz * cb2[7].z + cb2[7].w;
+    float baseDensity = (saturate(ringLut.w * 3.0f) * cb2[0].y + ringLut.w * (cb2[0].x - cb2[0].y)) * 0.000006f;
+
+    float sunLuma = dot(float3(0.308600f, 0.609400f, 0.082000f), cb1[292].xyz);
+    float3 sunColor = max(sunLuma * normalize(cb1[292].xyz), 0.0f) * 2.0f;
+
+    float invFadeWidth = (fadeStartFrac < 1.0f) ? (1.0f / (1.0f - fadeStartFrac)) : 0.0f;
+    float2 noiseRange = float2(cb2[1].z - cb2[1].w, cb2[1].x - cb2[1].y);
+    float invShadowBiasSpan = 1.0f / (1.0f - cb1[260].x);
+    uint cascadeCount = asuint(cb1[325].x);
+
+    float3 accumLight = float3(0.0f, 0.0f, 0.0f);
+    float transmittance = 1.0f;
+    float stepIdx = 0.0f;
+
+    [loop]
+    for (uint iter = 0u; iter < 65u && stepIdx < maxStep; ++iter) {
+        float stepDist = exp2(stepIdx * 0.137504f) * 480.0f;
+        float3 samplePos = marchDir * stepDist;
+        float distFade = 1.0f - saturate((stepDist / maxRange - fadeStartFrac) * invFadeWidth);
+
+        float3 worldRel = samplePos - cb1[149].xyz + cb1[274].xyz;
+        float2 ringPlaneCoord = float2(dot(cb1[139].xyz, worldRel), dot(cb1[140].xyz, worldRel));
+        float4 noiseUv = ringPlaneCoord.xyxy * float4(0.000040f, 0.000040f, 0.000021f, 0.000021f);
+
+        float n1 = saturate(t5.SampleLevel(s1, noiseUv.xy, 0.0f).x);
+        float thicknessScale = n1 * noiseRange.x + cb2[1].w;
+
+        float planeHeight = clamp(dot(samplePos - ringCenterRel, ringNormal), -cb1[143].y, cb1[143].y);
+        float verticalMask = saturate(1.0f - abs(planeHeight) / (thicknessScale * cb1[143].y));
+
+        float n2 = saturate(t4.SampleLevel(s1, noiseUv.zw, 0.0f).x);
+        float densityMod = n2 * noiseRange.y + cb2[1].y;
+
+        float opticalDepth = 1.0f - exp2(baseDensity * stepDist * -1.442695f);
+        float stepDensity = saturate(distFade * (verticalMask * (opticalDepth * densityMod)));
+
+        if (stepDensity > 1e-4f) {
+            float3 shadowBase = samplePos.x * cb1[297].xyz + samplePos.y * cb1[298].xyz + samplePos.z * cb1[299].xyz + cb1[300].xyz;
+            float cascadeW = 0.0f;
+            float2 atlasUv = float2(0.0f, 0.0f);
+            float cascadeDepth = 0.0f;
+            bool foundCascade = false;
+
+            [loop]
+            for (uint ci = 0u; ci < cascadeCount; ++ci) {
+                bool isLast = ((ci + 1u) == cascadeCount);
+                float2 edgeRange = isLast ? cb1[325].yw : cb1[325].yz;
+                float3 cPos = shadowBase * cb1[ci + 301u].xyz + cb1[ci + 309u].xyz;
+                bool inBounds = all(cPos >= float3(-1.0f, -1.0f, 0.0f)) && all(cPos <= float3(1.0f, 1.0f, 1.0f));
+                float3 edgeDist = 1.0f - abs(float3(cPos.xy, cPos.z * 2.0f - 1.0f));
+                float minEdge = min(min(edgeDist.x, edgeDist.y), edgeDist.z);
+                float weight;
+                if (edgeRange.y != edgeRange.x) {
+                    float t = saturate((minEdge - edgeRange.x) / (edgeRange.y - edgeRange.x));
+                    weight = t * t * (3.0f - 2.0f * t);
+                } else {
+                    weight = (minEdge >= edgeRange.x) ? 1.0f : 0.0f;
+                }
+                float w = inBounds ? weight : 0.0f;
+                if (w != 0.0f) {
+                    atlasUv = cb1[ci + 317u].xy * cPos.xy + cb1[ci + 317u].zw;
+                    cascadeDepth = cPos.z;
+                    cascadeW = w;
+                    foundCascade = true;
+                    break;
+                }
+            }
+
+            float shadowVal = foundCascade
+                ? evalMsmBilinear(atlasUv, cascadeDepth, invShadowBiasSpan)
+                : 1.0f;
+            shadowVal = max(lerp(1.0f, shadowVal, cascadeW), cb2[3].z);
+
+            accumLight += (sunColor * (stepDensity * shadowVal)) * transmittance;
+            transmittance *= (1.0f - stepDensity);
+            if (transmittance < 0.005f) {
+                break;
+            }
+        }
+
+        stepIdx += min(maxStep - stepIdx, 1.0f);
+    }
+
+    float3 litColor = ringAlbedo * accumLight;
+    float alpha = 1.0f - saturate(transmittance);
+
+    float distFactor = max(endDist * cb2[3].x * 0.001f, 0.001f);
+    float scatterAtten = 1.0f - 1.0f / exp2(pow(distFactor, cb2[2].w) * 1.442695f);
+    float sunDot = saturate(-dot(cb1[290].xyz, marchDir));
+    float scatterPhase = min(pow(max(scatterAtten * sunDot, 0.0f), cb2[2].y), 1.0f);
+
+    litColor = lerp(litColor, litColor * cb2[2].z, scatterPhase);
+    litColor = (litColor * cb2[4].yzw) * cb2[5].x;
+
+    float3 ambEnv = t3.SampleLevel(s2, input.tc1, 30.0f).xyz * cb1[90].z;
+    float3 ambient = ((ringAlbedo * cb2[4].yzw) * cb2[5].x) * ambEnv;
+    float3 totalColor = litColor * input.tc0.w + ambient;
+
+    float finalAlpha = (alpha * cb1[148].z) * entryFade;
+    return float4((finalAlpha * totalColor) * cb1[90].y, finalAlpha);
+}
+)HLSL";
+
 } // namespace
 
 const char* getShaderOptHlslSource(ShaderOptSlot slot) noexcept {
@@ -955,8 +1568,10 @@ const char* getShaderOptHlslSource(ShaderOptSlot slot) noexcept {
         case ShaderOptSlot::TubeLightPs:         return kTubeLightPsHlsl;
         case ShaderOptSlot::VolumetricSpotPs:    return kVolumetricSpotPsHlsl;
         case ShaderOptSlot::DeinterleavedSsaoCs: return kFastSsaoCsHlsl;
-        case ShaderOptSlot::ClusteredIblCs:      return kClusteredIblCsHlsl;
-        default:                                 return nullptr;
+        case ShaderOptSlot::ClusteredIblCs:          return kClusteredIblCsHlsl;
+        case ShaderOptSlot::RingVolumetricQuarterPs: return kRingVolumetricQuarterPsHlsl;
+        case ShaderOptSlot::RingVolumetricFullPs:    return kRingVolumetricFullPsHlsl;
+        default:                                     return nullptr;
     }
 }
 

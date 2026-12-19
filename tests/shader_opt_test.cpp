@@ -33,9 +33,9 @@ int main() {
         const auto& e = kShaderOptEntries[i];
         check(findShaderOptIndex(e.stage, e.hash) == static_cast<int>(i), "round-trip lookup");
         check(findShaderDumpTargetIndex(e.stage, e.hash) >= 0, "hash exists in kDevShaderDumpTargets");
-        if (i < 4) {
+        if (i < 6) {
             const char* src = getShaderOptHlslSource(e.slot);
-            check(src != nullptr && std::strlen(src) > 200, "Tier-1 HLSL source non-empty");
+            check(src != nullptr && std::strlen(src) > 200, "implemented HLSL source non-empty");
         }
         for (size_t j = i + 1; j < kShaderOptEntries.size(); ++j) {
             check(e.hash != kShaderOptEntries[j].hash, "hashes must be unique");
@@ -119,6 +119,43 @@ int main() {
               ibl.find("TextureCubeArray<float4> t6 : register(t6)") != std::string_view::npos &&
               ibl.find("evalShNode") != std::string_view::npos,
               "ClusteredIblCs bindings + tetrahedral SH helper");
+    }
+    {
+        std::string_view rq(getShaderOptHlslSource(ShaderOptSlot::RingVolumetricQuarterPs));
+        check(rq.find("register(b1)") != std::string_view::npos &&
+              rq.find("register(b2)") != std::string_view::npos &&
+              rq.find("register(t0)") != std::string_view::npos &&
+              rq.find("register(t5)") != std::string_view::npos &&
+              rq.find("register(s0)") != std::string_view::npos &&
+              rq.find("register(s4)") != std::string_view::npos &&
+              rq.find("SV_TARGET0") != std::string_view::npos &&
+              rq.find("SV_TARGET1") != std::string_view::npos &&
+              rq.find("SV_TARGET2") != std::string_view::npos &&
+              rq.find("kHalton5") != std::string_view::npos &&
+              rq.find("if (!hit)") != std::string_view::npos &&
+              rq.find("stepDensity > 1e-4f") != std::string_view::npos &&
+              rq.find("transmittance < 0.005f") != std::string_view::npos &&
+              rq.find("t0.GatherRed(s0,") != std::string_view::npos &&
+              rq.find("0.479167") == std::string_view::npos,
+              "RingVolumetricQuarterPs bindings + 5 optimizations");
+    }
+    {
+        std::string_view rf(getShaderOptHlslSource(ShaderOptSlot::RingVolumetricFullPs));
+        check(rf.find("register(b1)") != std::string_view::npos &&
+              rf.find("register(b2)") != std::string_view::npos &&
+              rf.find("register(t0)") != std::string_view::npos &&
+              rf.find("register(t5)") != std::string_view::npos &&
+              rf.find("register(s0)") != std::string_view::npos &&
+              rf.find("register(s4)") != std::string_view::npos &&
+              rf.find("SV_TARGET0") != std::string_view::npos &&
+              rf.find("SV_TARGET1") == std::string_view::npos &&
+              rf.find("kHalton5") == std::string_view::npos &&
+              rf.find("if (!hit)") != std::string_view::npos &&
+              rf.find("stepDensity > 1e-4f") != std::string_view::npos &&
+              rf.find("transmittance < 0.005f") != std::string_view::npos &&
+              rf.find("t0.GatherRed(s0,") != std::string_view::npos &&
+              rf.find("0.479167") == std::string_view::npos,
+              "RingVolumetricFullPs bindings + 4 optimizations");
     }
 
 #ifdef _WIN32
