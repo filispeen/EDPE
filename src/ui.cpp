@@ -17,6 +17,7 @@
 #include "discord_rpc.h"
 #include "update_checker.h"
 #include "shader_opt.h"
+#include "shadow_atlas_upgrade.h"
 #include "station_opt.h"
 #include "perf_overlay.h"
 #include "input_hook.h"
@@ -2787,6 +2788,33 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             setItemTooltipAllowDisabled(
                                 "Replaces 8-corner trilinear SH irradiance probe interpolation with C0-continuous 4-corner tetrahedral interpolation in clustered deferred IBL, halving SH grid memory traffic.");
 
+                            static const char* kShadowPrecItems[] = {
+                                "Off (16-bit Vanilla)",
+                                "24-bit (D24S8)",
+                                "32-bit Float (D32F)",
+                            };
+                            int shadowPrecIdx = std::clamp(cfg.shadowAtlasPrecision, 0, 2);
+                            if (ImGui::BeginCombo("Sun Shadow Precision", kShadowPrecItems[shadowPrecIdx])) {
+                                for (int i = 0; i < 3; ++i) {
+                                    const bool selected = (shadowPrecIdx == i);
+                                    if (ImGui::Selectable(kShadowPrecItems[i], selected)) {
+                                        if (cfg.shadowAtlasPrecision != i) {
+                                            cfg.shadowAtlasPrecision = i;
+                                            cfg.save();
+                                        }
+                                    }
+                                    if (selected) {
+                                        ImGui::SetItemDefaultFocus();
+                                    }
+                                }
+                                ImGui::EndCombo();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Upgrades the Pass 06 directional sun-shadow cascade atlas from 16-bit D16_UNORM to 24-bit D24_UNORM_S8_UINT or 32-bit D32_FLOAT to reduce shadow acne and peter-panning. Requires game restart.");
+                            if (cfg.shadowAtlasPrecision != cfg.shadowAtlasPrecisionActive) {
+                                ImGui::TextDisabled("Restart game to apply Sun Shadow Precision change.");
+                            }
+
                             if (cfg.devMode) {
                                 const auto st = edpe::shader_opt::getStats();
                                 ImGui::TextDisabled(
@@ -2797,6 +2825,14 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     static_cast<unsigned long long>(st.swaps[1]),
                                     static_cast<unsigned long long>(st.swaps[2]),
                                     static_cast<unsigned long long>(st.swaps[3]));
+                                const auto& visReg = edpe::vis02::ShadowAtlasUpgradeRegistry::instance();
+                                ImGui::TextDisabled(
+                                    "ShadowAtlas: active=%s promoted=%zu companionRS=%zu copyMismatch=%d",
+                                    edpe::vis02::shadowAtlasPrecisionModeName(
+                                        edpe::vis02::sanitizeShadowAtlasPrecisionMode(cfg.shadowAtlasPrecisionActive)),
+                                    visReg.promotedTextureCount(),
+                                    visReg.companionRsCount(),
+                                    visReg.copyMismatchDetected() ? 1 : 0);
                             }
                         }
 

@@ -11,6 +11,7 @@
 #include "shader_opt.h"
 #include "shader_probe.h"
 #include "shadow_atlas_probe.h"
+#include "shadow_atlas_upgrade.h"
 #include "system_dll.h"
 #include "vtable_hook.h"
 
@@ -37,6 +38,10 @@ using CreateBufferFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_BU
     const D3D11_SUBRESOURCE_DATA*, ID3D11Buffer**);
 using CreateTexture2DFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_TEXTURE2D_DESC*,
     const D3D11_SUBRESOURCE_DATA*, ID3D11Texture2D**);
+using CreateShaderResourceViewFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, ID3D11Resource*,
+    const D3D11_SHADER_RESOURCE_VIEW_DESC*, ID3D11ShaderResourceView**);
+using CreateDepthStencilViewFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, ID3D11Resource*,
+    const D3D11_DEPTH_STENCIL_VIEW_DESC*, ID3D11DepthStencilView**);
 using CreateVertexShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*,
     SIZE_T, ID3D11ClassLinkage*, ID3D11VertexShader**);
 using CreatePixelShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*,
@@ -51,6 +56,9 @@ using CreateRasterizerStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
     const D3D11_RASTERIZER_DESC*, ID3D11RasterizerState**);
 std::atomic<CreateBufferFn> original_create_buffer{nullptr};
 std::atomic<CreateTexture2DFn> original_create_texture2d{nullptr};
+std::atomic<CreateShaderResourceViewFn> original_create_srv{nullptr};
+std::atomic<CreateDepthStencilViewFn> original_create_dsv{nullptr};
+std::atomic<bool> s_vis02_view_hooks_ready{false};
 std::atomic<CreateVertexShaderFn> original_create_vertex_shader{nullptr};
 std::atomic<CreatePixelShaderFn> original_create_pixel_shader{nullptr};
 std::atomic<CreateComputeShaderFn> original_create_compute_shader{nullptr};
@@ -75,7 +83,55 @@ HRESULT STDMETHODCALLTYPE observedCreateTexture2D(ID3D11Device* device,
     const D3D11_TEXTURE2D_DESC* desc, const D3D11_SUBRESOURCE_DATA* initialData,
     ID3D11Texture2D** texture) {
     const auto forward = original_create_texture2d.load(std::memory_order_acquire);
-    const HRESULT result = forward ? forward(device, desc, initialData, texture) : E_FAIL;
+    if (!forward) return E_FAIL;
+
+    const auto activeMode = edpe::vis02::sanitizeShadowAtlasPrecisionMode(
+        edpe::Config::instance().shadowAtlasPrecisionActive);
+    const bool wantPromote =
+        desc && texture && !initialData &&
+        s_vis02_view_hooks_ready.load(std::memory_order_acquire) &&
+        edpe::vis02::shouldPromoteShadowAtlas(*desc, activeMode);
+
+    HRESULT result = E_FAIL;
+    bool promoted = false;
+    if (wantPromote) {
+        D3D11_TEXTURE2D_DESC promotedDesc = *desc;
+        promotedDesc.Format = static_cast<DXGI_FORMAT>(
+            edpe::vis02::promotedTextureFormat(activeMode));
+        result = forward(device, &promotedDesc, initialData, texture);
+        if (SUCCEEDED(result) && texture && *texture) {
+            promoted = true;
+            edpe::vis02::ShadowAtlasUpgradeRegistry::instance().registerPromotedTexture(
+                *texture, activeMode);
+            static std::atomic<uint32_t> s_promoteLogs{0u};
+            if (s_promoteLogs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                wchar_t msg[256];
+                swprintf_s(msg,
+                    L"VIS-02: promoted sun shadow atlas ptr=0x%p size=%ux%u fmt=%u->%u (%hs)",
+                    static_cast<void*>(*texture),
+                    desc->Width, desc->Height,
+                    static_cast<unsigned>(desc->Format),
+                    static_cast<unsigned>(promotedDesc.Format),
+                    edpe::vis02::shadowAtlasPrecisionModeName(activeMode));
+                EdpeLog(msg);
+            }
+        } else {
+            static std::atomic<bool> s_failLogged{false};
+            if (!s_failLogged.exchange(true, std::memory_order_acq_rel)) {
+                wchar_t msg[256];
+                swprintf_s(msg,
+                    L"VIS-02: CreateTexture2D promotion failed (hr=0x%08X mode=%hs size=%ux%u), falling back to vanilla R16_TYPELESS",
+                    static_cast<unsigned>(result),
+                    edpe::vis02::shadowAtlasPrecisionModeName(activeMode),
+                    desc->Width, desc->Height);
+                EdpeLog(msg);
+            }
+            result = forward(device, desc, initialData, texture);
+        }
+    } else {
+        result = forward(device, desc, initialData, texture);
+    }
+
     if (SUCCEEDED(result) && texture && *texture) {
         ContextCensusOnResourceCreated(*texture);
         if (edpe::Config::instance().devMode && desc) {
@@ -98,12 +154,12 @@ HRESULT STDMETHODCALLTYPE observedCreateTexture2D(ID3D11Device* device,
                         desc->Width, desc->Height) ? 1u : 0u;
                     wchar_t msg[320];
                     swprintf_s(msg,
-                        L"VIS-02 PROBE CreateTexture2D: ptr=0x%p size=%ux%u mips=%u arr=%u fmt=%u bind=0x%X usage=%u misc=0x%X samples=%u isSunSize=%u",
+                        L"VIS-02 PROBE CreateTexture2D: ptr=0x%p size=%ux%u mips=%u arr=%u fmt=%u bind=0x%X usage=%u misc=0x%X samples=%u isSunSize=%u promoted=%u",
                         static_cast<void*>(*texture),
                         desc->Width, desc->Height, desc->MipLevels, desc->ArraySize,
                         static_cast<unsigned>(desc->Format), desc->BindFlags,
                         static_cast<unsigned>(desc->Usage), desc->MiscFlags,
-                        desc->SampleDesc.Count, isSunSize);
+                        desc->SampleDesc.Count, isSunSize, promoted ? 1u : 0u);
                     EdpeLog(msg);
                 }
             } else {
@@ -112,6 +168,87 @@ HRESULT STDMETHODCALLTYPE observedCreateTexture2D(ID3D11Device* device,
         }
     }
     return result;
+}
+
+HRESULT STDMETHODCALLTYPE observedCreateShaderResourceView(ID3D11Device* device,
+    ID3D11Resource* pResource, const D3D11_SHADER_RESOURCE_VIEW_DESC* pDesc,
+    ID3D11ShaderResourceView** ppSRView) {
+    const auto forward = original_create_srv.load(std::memory_order_acquire);
+    if (!forward) return E_FAIL;
+    if (pResource) {
+        auto& reg = edpe::vis02::ShadowAtlasUpgradeRegistry::instance();
+        const auto mode = reg.lookupPromotedResource(pResource);
+        if (mode != edpe::vis02::ShadowAtlasPrecisionMode::Off) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC mappedDesc{};
+            if (pDesc) {
+                mappedDesc = *pDesc;
+                mappedDesc.Format = static_cast<DXGI_FORMAT>(
+                    edpe::vis02::mapPromotedSrvFormat(static_cast<uint32_t>(pDesc->Format), mode));
+            } else {
+                mappedDesc.Format = static_cast<DXGI_FORMAT>(
+                    edpe::vis02::mapPromotedSrvFormat(edpe::vis02::kDxgiFormatUnknown, mode));
+                mappedDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                mappedDesc.Texture2D.MostDetailedMip = 0u;
+                mappedDesc.Texture2D.MipLevels = 1u;
+            }
+            const HRESULT hr = forward(device, pResource, &mappedDesc, ppSRView);
+            if (FAILED(hr)) {
+                static std::atomic<bool> s_srvFailLogged{false};
+                if (!s_srvFailLogged.exchange(true, std::memory_order_acq_rel)) {
+                    wchar_t msg[256];
+                    swprintf_s(msg,
+                        L"VIS-02 ERROR: CreateShaderResourceView failed for promoted atlas ptr=0x%p fmt=%u mode=%hs hr=0x%08X",
+                        static_cast<void*>(pResource),
+                        static_cast<unsigned>(mappedDesc.Format),
+                        edpe::vis02::shadowAtlasPrecisionModeName(mode),
+                        static_cast<unsigned>(hr));
+                    EdpeLog(msg);
+                }
+            }
+            return hr;
+        }
+    }
+    return forward(device, pResource, pDesc, ppSRView);
+}
+
+HRESULT STDMETHODCALLTYPE observedCreateDepthStencilView(ID3D11Device* device,
+    ID3D11Resource* pResource, const D3D11_DEPTH_STENCIL_VIEW_DESC* pDesc,
+    ID3D11DepthStencilView** ppDepthStencilView) {
+    const auto forward = original_create_dsv.load(std::memory_order_acquire);
+    if (!forward) return E_FAIL;
+    if (pResource) {
+        auto& reg = edpe::vis02::ShadowAtlasUpgradeRegistry::instance();
+        const auto mode = reg.lookupPromotedResource(pResource);
+        if (mode != edpe::vis02::ShadowAtlasPrecisionMode::Off) {
+            D3D11_DEPTH_STENCIL_VIEW_DESC mappedDesc{};
+            if (pDesc) {
+                mappedDesc = *pDesc;
+                mappedDesc.Format = static_cast<DXGI_FORMAT>(
+                    edpe::vis02::mapPromotedDsvFormat(static_cast<uint32_t>(pDesc->Format), mode));
+            } else {
+                mappedDesc.Format = static_cast<DXGI_FORMAT>(
+                    edpe::vis02::mapPromotedDsvFormat(edpe::vis02::kDxgiFormatUnknown, mode));
+                mappedDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+                mappedDesc.Texture2D.MipSlice = 0u;
+            }
+            const HRESULT hr = forward(device, pResource, &mappedDesc, ppDepthStencilView);
+            if (FAILED(hr)) {
+                static std::atomic<bool> s_dsvFailLogged{false};
+                if (!s_dsvFailLogged.exchange(true, std::memory_order_acq_rel)) {
+                    wchar_t msg[256];
+                    swprintf_s(msg,
+                        L"VIS-02 ERROR: CreateDepthStencilView failed for promoted atlas ptr=0x%p fmt=%u mode=%hs hr=0x%08X",
+                        static_cast<void*>(pResource),
+                        static_cast<unsigned>(mappedDesc.Format),
+                        edpe::vis02::shadowAtlasPrecisionModeName(mode),
+                        static_cast<unsigned>(hr));
+                    EdpeLog(msg);
+                }
+            }
+            return hr;
+        }
+    }
+    return forward(device, pResource, pDesc, ppDepthStencilView);
 }
 std::atomic<void**> hooked_device_table{nullptr};
 std::atomic<bool> retain_vertex_bytecode{false};
@@ -370,6 +507,29 @@ HRESULT STDMETHODCALLTYPE observedCreateRasterizerState(ID3D11Device* device,
     const HRESULT result = forward ? forward(device, desc, state) : E_FAIL;
     if (SUCCEEDED(result) && state && *state) {
         ContextCensusOnRasterizerStateCreated();
+        if (desc) {
+            const auto activeMode = edpe::vis02::sanitizeShadowAtlasPrecisionMode(
+                edpe::Config::instance().shadowAtlasPrecisionActive);
+            if (edpe::vis02::needsCompanionRasterizerState(activeMode, desc->DepthBias)) {
+                D3D11_RASTERIZER_DESC compDesc = *desc;
+                compDesc.DepthBias = edpe::vis02::scaleDepthBiasForR24G8(desc->DepthBias);
+                Microsoft::WRL::ComPtr<ID3D11RasterizerState> compRs;
+                const HRESULT compHr = forward(device, &compDesc, compRs.GetAddressOf());
+                if (SUCCEEDED(compHr) && compRs) {
+                    edpe::vis02::ShadowAtlasUpgradeRegistry::instance().registerCompanionRs(
+                        *state, compRs.Get());
+                } else {
+                    static std::atomic<bool> s_compFailLogged{false};
+                    if (!s_compFailLogged.exchange(true, std::memory_order_acq_rel)) {
+                        wchar_t msg[256];
+                        swprintf_s(msg,
+                            L"VIS-02: companion CreateRasterizerState failed (depthBias=%d->%d hr=0x%08X)",
+                            desc->DepthBias, compDesc.DepthBias, static_cast<unsigned>(compHr));
+                        EdpeLog(msg);
+                    }
+                }
+            }
+        }
     }
     return result;
 }
@@ -659,6 +819,39 @@ void hookShaderCreation(ID3D11Device* device) {
         } else if (tex2d_forward == &observedCreateTexture2D) {
             tex2d_hooked = true;
         }
+        constexpr size_t srv_slot = 7;
+        constexpr size_t dsv_slot = 10;
+        bool srv_hooked = false;
+        bool dsv_hooked = false;
+        auto srv_forward = reinterpret_cast<CreateShaderResourceViewFn>(table[srv_slot]);
+        if (srv_forward && srv_forward != &observedCreateShaderResourceView) {
+            original_create_srv.store(srv_forward, std::memory_order_release);
+            if (VirtualProtect(table + srv_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
+                replaced = InterlockedCompareExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(table + srv_slot),
+                    reinterpret_cast<void*>(&observedCreateShaderResourceView),
+                    reinterpret_cast<void*>(srv_forward));
+                VirtualProtect(table + srv_slot, sizeof(void*), old_protection, &ignored);
+                srv_hooked = (replaced == reinterpret_cast<void*>(srv_forward));
+            }
+        } else if (srv_forward == &observedCreateShaderResourceView) {
+            srv_hooked = true;
+        }
+        auto dsv_forward = reinterpret_cast<CreateDepthStencilViewFn>(table[dsv_slot]);
+        if (dsv_forward && dsv_forward != &observedCreateDepthStencilView) {
+            original_create_dsv.store(dsv_forward, std::memory_order_release);
+            if (VirtualProtect(table + dsv_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
+                replaced = InterlockedCompareExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(table + dsv_slot),
+                    reinterpret_cast<void*>(&observedCreateDepthStencilView),
+                    reinterpret_cast<void*>(dsv_forward));
+                VirtualProtect(table + dsv_slot, sizeof(void*), old_protection, &ignored);
+                dsv_hooked = (replaced == reinterpret_cast<void*>(dsv_forward));
+            }
+        } else if (dsv_forward == &observedCreateDepthStencilView) {
+            dsv_hooked = true;
+        }
+        s_vis02_view_hooks_ready.store(srv_hooked && dsv_hooked, std::memory_order_release);
         ContextCensusSetResourceCreateHooksActive(buffer_hooked && tex2d_hooked);
 
         EdpeLog(sampler_hooked

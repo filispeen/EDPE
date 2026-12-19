@@ -21,6 +21,7 @@
 #include "station_opt_draw_mask.h"
 #include "shader_probe.h"
 #include "shadow_atlas_probe.h"
+#include "shadow_atlas_upgrade.h"
 #include "temporal_math.h"
 #include "upscaler_backend.h"
 #include "fg_integration.h"
@@ -16979,6 +16980,102 @@ OMSetRenderTargetsAndUnorderedAccessViewsFn resolveOriginalOMUav(ID3D11DeviceCon
 
 
 
+static bool s_vis02_rs_swapped = false;
+static Microsoft::WRL::ComPtr<ID3D11RasterizerState> s_vis02_saved_orig_rs;
+
+static inline bool isVis02R24G8Active() noexcept {
+    return edpe::vis02::sanitizeShadowAtlasPrecisionMode(
+        edpe::Config::instance().shadowAtlasPrecisionActive) ==
+        edpe::vis02::ShadowAtlasPrecisionMode::R24G8;
+}
+
+static void restoreVis02SunShadowRs(ID3D11DeviceContext* context) {
+    if (!s_vis02_rs_swapped) return;
+    if (context) {
+        const RSSetStateFn forward = resolveOriginalRSSetState(context);
+        if (forward) {
+            forward(context, s_vis02_saved_orig_rs.Get());
+        }
+    }
+    s_vis02_saved_orig_rs.Reset();
+    s_vis02_rs_swapped = false;
+    s_primary_shadow_state.invalidateRs();
+}
+
+static void applyVis02SunShadowRsTransition(ID3D11DeviceContext* context, bool nowInSunShadow) {
+    if (!context || context != s_primary_hook_ctx.load(std::memory_order_acquire)) return;
+    if (!nowInSunShadow) {
+        restoreVis02SunShadowRs(context);
+        return;
+    }
+    if (!isVis02R24G8Active()) return;
+    auto& reg = edpe::vis02::ShadowAtlasUpgradeRegistry::instance();
+    if (!reg.hasCompanionRs()) return;
+
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> origRs;
+    if (s_vis02_rs_swapped) {
+        origRs = s_vis02_saved_orig_rs;
+    } else {
+        context->RSGetState(origRs.GetAddressOf());
+    }
+    auto companion = reg.lookupCompanionRs(origRs.Get());
+    if (companion) {
+        const RSSetStateFn forward = resolveOriginalRSSetState(context);
+        if (forward) {
+            s_vis02_saved_orig_rs = origRs;
+            s_vis02_rs_swapped = true;
+            forward(context, companion.Get());
+            s_primary_shadow_state.invalidateRs();
+        }
+    } else if (s_vis02_rs_swapped) {
+        restoreVis02SunShadowRs(context);
+    }
+}
+
+static uint32_t queryTex2DFormatSafe(ID3D11Resource* res) noexcept {
+    if (!res) return 0u;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+    if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D),
+            reinterpret_cast<void**>(tex.GetAddressOf()))) && tex) {
+        D3D11_TEXTURE2D_DESC d{};
+        tex->GetDesc(&d);
+        return static_cast<uint32_t>(d.Format);
+    }
+    return 0u;
+}
+
+static bool guardVis02ShadowCopy(
+    const wchar_t* opName,
+    ID3D11Resource* dst,
+    ID3D11Resource* src) {
+    auto& reg = edpe::vis02::ShadowAtlasUpgradeRegistry::instance();
+    if (!reg.hasPromotedTextures()) return false;
+    const auto dstMode = reg.lookupPromotedResource(dst);
+    const auto srcMode = reg.lookupPromotedResource(src);
+    if (dstMode == edpe::vis02::ShadowAtlasPrecisionMode::Off &&
+        srcMode == edpe::vis02::ShadowAtlasPrecisionMode::Off) {
+        return false;
+    }
+    const uint32_t dstFmt = queryTex2DFormatSafe(dst);
+    const uint32_t srcFmt = queryTex2DFormatSafe(src);
+    if (!edpe::vis02::isIncompatibleShadowAtlasCopy(dstMode, dstFmt, srcMode, srcFmt)) {
+        return false;
+    }
+    if (reg.markCopyMismatchOnce()) {
+        wchar_t msg[320];
+        swprintf_s(msg,
+            L"VIS-02 ERROR: incompatible %ls with promoted shadow atlas (dstFmt=%u srcFmt=%u) — skipping copy and auto-disabling ShadowAtlasPrecision in edpe.ini",
+            opName, dstFmt, srcFmt);
+        EdpeLog(msg);
+        auto& cfg = edpe::Config::instance();
+        if (cfg.shadowAtlasPrecision != 0) {
+            cfg.shadowAtlasPrecision = 0;
+            cfg.save();
+        }
+    }
+    return true;
+}
+
 static void probeVis02SunShadowRs(ID3D11RasterizerState* rs) {
     auto& probe = edpe::vis02::ShadowAtlasProbeState::instance();
     const auto rsPtr = reinterpret_cast<uintptr_t>(rs);
@@ -17140,8 +17237,14 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
     if (forward) forward(context, count, targets, dsv);
 
     const bool vis02DevMode = edpe::Config::instance().devMode;
-    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode)) {
+    const bool vis02R24G8 = isVis02R24G8Active();
+    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode || vis02R24G8)) {
         s_station_opt_shadow_tracker.onOMSetRenderTargets(count, targets, dsv);
+        if (vis02R24G8) {
+            const bool nowSun = s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
+                static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow);
+            applyVis02SunShadowRsTransition(context, nowSun);
+        }
         if (vis02DevMode) {
             probeVis02SunShadowBind(context, dsv);
         }
@@ -17219,8 +17322,14 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
         return;
     }
     const bool vis02DevMode = edpe::Config::instance().devMode;
-    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode)) {
+    const bool vis02R24G8 = isVis02R24G8Active();
+    if (immediate && (edpe::station_opt::isConcourseDiagActive() || vis02DevMode || vis02R24G8)) {
         s_station_opt_shadow_tracker.onOMSetRenderTargets(numRTVs, targets, dsv);
+        if (vis02R24G8) {
+            const bool nowSun = s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
+                static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow);
+            applyVis02SunShadowRsTransition(context, nowSun);
+        }
         if (vis02DevMode) {
             probeVis02SunShadowBind(context, dsv);
         }
@@ -17552,24 +17661,58 @@ void STDMETHODCALLTYPE observedRSSetState(
     ID3D11DeviceContext* context,
     ID3D11RasterizerState* pRasterizerState) {
     const RSSetStateFn forward = resolveOriginalRSSetState(context);
-    if (forward) {
-        forward(context, pRasterizerState);
+    const bool isPrimary =
+        context && (context == s_primary_hook_ctx.load(std::memory_order_acquire));
+    const bool inEdpeOrUpscaler =
+        s_in_edpe_present.load(std::memory_order_acquire) ||
+        g_is_evaluating_upscaler.load(std::memory_order_acquire);
+
+    ID3D11RasterizerState* effectiveRs = pRasterizerState;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> companionHolder;
+    bool swappedThisCall = false;
+    if (isPrimary && !inEdpeOrUpscaler && isVis02R24G8Active()) {
+        const bool inSunShadow = s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
+            static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow);
+        if (inSunShadow) {
+            companionHolder = edpe::vis02::ShadowAtlasUpgradeRegistry::instance().lookupCompanionRs(
+                pRasterizerState);
+            if (companionHolder) {
+                s_vis02_saved_orig_rs = pRasterizerState;
+                s_vis02_rs_swapped = true;
+                effectiveRs = companionHolder.Get();
+                swappedThisCall = true;
+            } else if (s_vis02_rs_swapped) {
+                s_vis02_saved_orig_rs.Reset();
+                s_vis02_rs_swapped = false;
+                s_primary_shadow_state.invalidateRs();
+            }
+        } else if (s_vis02_rs_swapped) {
+            s_vis02_saved_orig_rs.Reset();
+            s_vis02_rs_swapped = false;
+            s_primary_shadow_state.invalidateRs();
+        }
     }
+
+    if (forward) {
+        forward(context, effectiveRs);
+    }
+    if (swappedThisCall) {
+        s_primary_shadow_state.invalidateRs();
+    }
+
     const bool devMode = edpe::Config::instance().devMode;
     const bool statsActive = s_state_bind_stats_active.load(std::memory_order_relaxed);
     if (!statsActive && !devMode) return;
-    if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+    if (isPrimary) {
         if (statsActive) {
             syncPrimaryShadowEpoch();
-            if (g_is_evaluating_upscaler.load(std::memory_order_relaxed)) {
-                s_primary_shadow_state.invalidate();
+            if (g_is_evaluating_upscaler.load(std::memory_order_relaxed) || swappedThisCall) {
+                s_primary_shadow_state.invalidateRs();
             } else {
                 s_primary_shadow_state.onRSSetState(pRasterizerState);
             }
         }
-        if (devMode &&
-            !s_in_edpe_present.load(std::memory_order_acquire) &&
-            !g_is_evaluating_upscaler.load(std::memory_order_acquire) &&
+        if (devMode && !inEdpeOrUpscaler &&
             s_station_opt_shadow_tracker.boundDepthOnlyDsvKind() ==
                 static_cast<uint8_t>(edpe::station_opt::SunShadowCascadeTracker::DsvKind::kSunShadow)) {
             probeVis02SunShadowRs(pRasterizerState);
@@ -17588,16 +17731,20 @@ void STDMETHODCALLTYPE observedCopySubresourceRegion(
     UINT SrcSubresource,
     const D3D11_BOX* pSrcBox) {
     const CopySubresourceRegionFn forward = resolveOriginalCopySubresourceRegion(context);
+    const bool isPrimary =
+        context && (context == s_primary_hook_ctx.load(std::memory_order_acquire));
+    const bool inEdpeOrUpscaler =
+        s_in_edpe_present.load(std::memory_order_acquire) ||
+        g_is_evaluating_upscaler.load(std::memory_order_acquire);
+    if (isPrimary && !inEdpeOrUpscaler &&
+        guardVis02ShadowCopy(L"CopySubresourceRegion", pDstResource, pSrcResource)) {
+        return;
+    }
     if (forward) {
         forward(context, pDstResource, DstSubresource, DstX, DstY, DstZ,
             pSrcResource, SrcSubresource, pSrcBox);
     }
-    if (!edpe::Config::instance().devMode) return;
-    if (!context || context != s_primary_hook_ctx.load(std::memory_order_acquire)) return;
-    if (s_in_edpe_present.load(std::memory_order_acquire) ||
-        g_is_evaluating_upscaler.load(std::memory_order_acquire)) {
-        return;
-    }
+    if (!edpe::Config::instance().devMode || !isPrimary || inEdpeOrUpscaler) return;
     if (!edpe::vis02::ShadowAtlasProbeState::instance().hasKnownSunShadowTextures()) return;
     probeVis02SunShadowCopy(L"CopySubresourceRegion", pDstResource, pSrcResource, true);
 }
@@ -17607,15 +17754,19 @@ void STDMETHODCALLTYPE observedCopyResource(
     ID3D11Resource* pDstResource,
     ID3D11Resource* pSrcResource) {
     const CopyResourceFn forward = resolveOriginalCopyResource(context);
+    const bool isPrimary =
+        context && (context == s_primary_hook_ctx.load(std::memory_order_acquire));
+    const bool inEdpeOrUpscaler =
+        s_in_edpe_present.load(std::memory_order_acquire) ||
+        g_is_evaluating_upscaler.load(std::memory_order_acquire);
+    if (isPrimary && !inEdpeOrUpscaler &&
+        guardVis02ShadowCopy(L"CopyResource", pDstResource, pSrcResource)) {
+        return;
+    }
     if (forward) {
         forward(context, pDstResource, pSrcResource);
     }
-    if (!edpe::Config::instance().devMode) return;
-    if (!context || context != s_primary_hook_ctx.load(std::memory_order_acquire)) return;
-    if (s_in_edpe_present.load(std::memory_order_acquire) ||
-        g_is_evaluating_upscaler.load(std::memory_order_acquire)) {
-        return;
-    }
+    if (!edpe::Config::instance().devMode || !isPrimary || inEdpeOrUpscaler) return;
     if (!edpe::vis02::ShadowAtlasProbeState::instance().hasKnownSunShadowTextures()) return;
     probeVis02SunShadowCopy(L"CopyResource", pDstResource, pSrcResource, false);
 }
@@ -17691,9 +17842,14 @@ void STDMETHODCALLTYPE observedClearState(ID3D11DeviceContext* context) {
     if (forward) {
         forward(context);
     }
-    if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire) &&
-        edpe::Config::instance().devMode) {
-        s_station_opt_shadow_tracker.onOMSetRenderTargets(0u, nullptr, nullptr);
+    if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        if (s_vis02_rs_swapped) {
+            s_vis02_saved_orig_rs.Reset();
+            s_vis02_rs_swapped = false;
+        }
+        if (edpe::Config::instance().devMode || isVis02R24G8Active()) {
+            s_station_opt_shadow_tracker.onOMSetRenderTargets(0u, nullptr, nullptr);
+        }
     }
     invalidatePrimaryShadowIfCtx(context);
 }
@@ -18174,6 +18330,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
     if (!(flags & DXGI_PRESENT_TEST)) {
         s_cb_map_bounce.onPresent(frame);
         logCbMapBounceEvents();
+        restoreVis02SunShadowRs(s_primary_hook_ctx.load(std::memory_order_acquire));
         s_station_opt_shadow_tracker.onPresentBoundary();
         edpe::station_opt::onPresentBoundary();
         if (edpe::station_opt::shouldSkipSunDraw() ||
@@ -19727,7 +19884,10 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     original_clear_state.store(nullptr, std::memory_order_release);
     s_station_opt_write_mask.reset();
     s_station_opt_shadow_tracker.reset();
+    s_vis02_saved_orig_rs.Reset();
+    s_vis02_rs_swapped = false;
     edpe::vis02::ShadowAtlasProbeState::instance().reset();
+    edpe::vis02::ShadowAtlasUpgradeRegistry::instance().reset();
     original_swap_ctx_state.store(nullptr, std::memory_order_release);
     s_primary_shadow_state.invalidate();
     s_state_bind_stats_active.store(false, std::memory_order_release);
@@ -20343,7 +20503,8 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
                 original_rs_set_state.store(entry.orig_rs_set_state, std::memory_order_release);
             }
         }
-        if (edpe::Config::instance().devMode) {
+        if (edpe::Config::instance().devMode ||
+            edpe::Config::instance().shadowAtlasPrecisionActive != 0) {
             void* fwdCopySubres = nullptr;
             if (vtHook->hook(context, kCopySubresourceRegion,
                     reinterpret_cast<void*>(&observedCopySubresourceRegion), &fwdCopySubres, mode)) {
