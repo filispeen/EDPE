@@ -149,6 +149,7 @@ void WeaponMotionTracker::shutdown() {
     std::memset(dsFrameCache_, 0, sizeof(dsFrameCache_));
     std::memset(bsFrameCache_, 0, sizeof(bsFrameCache_));
     seenVsCacheEpoch_ = 0u;
+    seenBsCacheEpoch_ = 0u;
     vsClassCache_.clear();
     soGsCache_.clear();
     trackedShipInstanceCount_[0] = 0u;
@@ -157,6 +158,7 @@ void WeaponMotionTracker::shutdown() {
         std::lock_guard<std::mutex> lock(shipPoolMutex_);
         trackedShipSphereCount_[0] = 0u;
         trackedShipSphereCount_[1] = 0u;
+        hasTrackedShips_.store(false, std::memory_order_release);
         vb0Lease_.resource = nullptr;
         vb0Lease_.context = nullptr;
         vb0Lease_.realPtr = nullptr;
@@ -334,6 +336,7 @@ void WeaponMotionTracker::beginFrame(ID3D11DeviceContext* context, UINT width, U
     {
         std::lock_guard<std::mutex> lock(shipPoolMutex_);
         trackedShipSphereCount_[curSlot_] = 0u;
+        refreshHasTrackedShipsLocked();
     }
     const uint64_t curVsEpoch = vsCacheEpoch_.load(std::memory_order_acquire);
     if (seenVsCacheEpoch_ != curVsEpoch) {
@@ -437,6 +440,11 @@ uint8_t WeaponMotionTracker::lookupDsFlagsCached(ID3D11DepthStencilState* ds) {
 
 bool WeaponMotionTracker::isBlendStateOpaqueCached(ID3D11BlendState* bs) {
     if (!bs) return true;
+    const uint64_t epochNow = bsCacheEpoch_.load(std::memory_order_acquire);
+    if (seenBsCacheEpoch_ != epochNow) {
+        std::memset(static_cast<void*>(bsFrameCache_), 0, sizeof(bsFrameCache_));
+        seenBsCacheEpoch_ = epochNow;
+    }
     const uintptr_t addr = reinterpret_cast<uintptr_t>(bs);
     const size_t idx = ((addr >> 4) ^ (addr >> 13)) & (kStateCacheSize - 1u);
     auto& entry = bsFrameCache_[idx];
@@ -455,8 +463,17 @@ bool WeaponMotionTracker::isBlendStateOpaqueCached(ID3D11BlendState* bs) {
 bool WeaponMotionTracker::isOpaqueVisibleViewmodelDrawCached(ID3D11DeviceContext* context,
                                                              ID3D11Texture2D* expectedDepthTex,
                                                              ID3D11DepthStencilView* expectedDsv,
-                                                             bool onFoot) {
+                                                             bool onFoot,
+                                                             const WeaponCaptureShadowHint* shadowHint) {
     if (!context || !expectedDepthTex) return false;
+
+    if (shadowHint && shadowHint->hasPs) {
+        if (!shadowHint->ps) return false;
+    }
+    if (shadowHint && shadowHint->hasBs) {
+        if (shadowHint->bsSampleMask == 0u) return false;
+        if (!isBlendStateOpaqueCached(static_cast<ID3D11BlendState*>(shadowHint->bs))) return false;
+    }
 
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> ds;
     UINT stencilRef = 0;
@@ -479,23 +496,41 @@ bool WeaponMotionTracker::isOpaqueVisibleViewmodelDrawCached(ID3D11DeviceContext
         if (dsvRes.Get() != static_cast<ID3D11Resource*>(expectedDepthTex)) return false;
     }
 
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
-    context->PSGetShader(&ps, nullptr, nullptr);
-    if (!ps) return false;
+    if (!(shadowHint && shadowHint->hasPs)) {
+        Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
+        context->PSGetShader(&ps, nullptr, nullptr);
+        if (!ps) return false;
+    }
 
-    Microsoft::WRL::ComPtr<ID3D11BlendState> bs;
-    FLOAT blendFactor[4]{};
-    UINT sampleMask = 0;
-    context->OMGetBlendState(&bs, blendFactor, &sampleMask);
-    if (sampleMask == 0u) return false;
-    return isBlendStateOpaqueCached(bs.Get());
+    if (!(shadowHint && shadowHint->hasBs)) {
+        Microsoft::WRL::ComPtr<ID3D11BlendState> bs;
+        FLOAT blendFactor[4]{};
+        UINT sampleMask = 0;
+        context->OMGetBlendState(&bs, blendFactor, &sampleMask);
+        if (sampleMask == 0u) return false;
+        if (!isBlendStateOpaqueCached(bs.Get())) return false;
+    }
+    return true;
 }
 
 bool WeaponMotionTracker::isOpaqueVisibleSkinnedNpcDrawCached(ID3D11DeviceContext* context,
                                                               ID3D11Texture2D* expectedDepthTex,
                                                               ID3D11DepthStencilView* expectedDsv,
-                                                              bool rejectDynamicStencil) {
+                                                              bool rejectDynamicStencil,
+                                                              const WeaponCaptureShadowHint* shadowHint) {
     if (!context || !expectedDepthTex) return false;
+
+    if (shadowHint && shadowHint->hasPs) {
+        if (!shadowHint->ps) return false;
+    }
+    if (shadowHint && shadowHint->hasBs) {
+        if (shadowHint->bsSampleMask == 0u) return false;
+        if (!isBlendStateOpaqueCached(static_cast<ID3D11BlendState*>(shadowHint->bs))) return false;
+    }
+    if (rejectDynamicStencil && shadowHint && shadowHint->hasDs && shadowHint->dsNonNull &&
+        (shadowHint->stencilRef & kDynamicViewmodelStencilMask) != 0u) {
+        return false;
+    }
 
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv0;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
@@ -507,24 +542,31 @@ bool WeaponMotionTracker::isOpaqueVisibleSkinnedNpcDrawCached(ID3D11DeviceContex
         if (dsvRes.Get() != static_cast<ID3D11Resource*>(expectedDepthTex)) return false;
     }
 
-    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> ds;
-    UINT stencilRef = 0;
-    context->OMGetDepthStencilState(&ds, &stencilRef);
-    if (ds) {
-        if ((lookupDsFlagsCached(ds.Get()) & 0x02u) == 0u) return false;
-        if (rejectDynamicStencil && (stencilRef & kDynamicViewmodelStencilMask) != 0u) return false;
+    if (!(shadowHint && shadowHint->hasDs && !shadowHint->dsNonNull)) {
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilState> ds;
+        UINT stencilRef = 0;
+        context->OMGetDepthStencilState(&ds, &stencilRef);
+        if (ds) {
+            if ((lookupDsFlagsCached(ds.Get()) & 0x02u) == 0u) return false;
+            if (rejectDynamicStencil && (stencilRef & kDynamicViewmodelStencilMask) != 0u) return false;
+        }
     }
 
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
-    context->PSGetShader(&ps, nullptr, nullptr);
-    if (!ps) return false;
+    if (!(shadowHint && shadowHint->hasPs)) {
+        Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
+        context->PSGetShader(&ps, nullptr, nullptr);
+        if (!ps) return false;
+    }
 
-    Microsoft::WRL::ComPtr<ID3D11BlendState> bs;
-    FLOAT blendFactor[4]{};
-    UINT sampleMask = 0;
-    context->OMGetBlendState(&bs, blendFactor, &sampleMask);
-    if (sampleMask == 0u) return false;
-    return isBlendStateOpaqueCached(bs.Get());
+    if (!(shadowHint && shadowHint->hasBs)) {
+        Microsoft::WRL::ComPtr<ID3D11BlendState> bs;
+        FLOAT blendFactor[4]{};
+        UINT sampleMask = 0;
+        context->OMGetBlendState(&bs, blendFactor, &sampleMask);
+        if (sampleMask == 0u) return false;
+        if (!isBlendStateOpaqueCached(bs.Get())) return false;
+    }
+    return true;
 }
 
 void WeaponMotionTracker::recordTrackedShipInstance(uint32_t startInstance) noexcept {
@@ -536,6 +578,7 @@ void WeaponMotionTracker::recordTrackedShipInstance(uint32_t startInstance) noex
     if (count < kMaxTrackedShipInstances) {
         trackedShipInstances_[curSlot_][count] = startInstance;
         trackedShipInstanceCount_[curSlot_] = count + 1u;
+        hasTrackedShips_.store(true, std::memory_order_release);
     }
 }
 
@@ -545,6 +588,7 @@ void WeaponMotionTracker::resetTrackedShips() noexcept {
     std::lock_guard<std::mutex> lock(shipPoolMutex_);
     trackedShipSphereCount_[0] = 0u;
     trackedShipSphereCount_[1] = 0u;
+    hasTrackedShips_.store(false, std::memory_order_release);
 }
 
 bool WeaponMotionTracker::isTrackedShipInstance(uint32_t startInstance) const noexcept {
@@ -691,6 +735,7 @@ void WeaponMotionTracker::recordTrackedShipSphereLocked(const float pos[3], floa
         dst.pos[2] = pos[2];
         dst.radius = radius;
         trackedShipSphereCount_[slot] = count + 1u;
+        hasTrackedShips_.store(true, std::memory_order_release);
     }
 }
 
@@ -755,7 +800,10 @@ void WeaponMotionTracker::observeShipSeedBuffers(ID3D11DeviceContext* context,
 bool WeaponMotionTracker::isTrackedShipAttachmentDraw(ID3D11DeviceContext* context,
                                                       uint32_t startInstance,
                                                       uint32_t instanceCount) const {
-    if (instanceCount == 0u || !context) return false;
+    if (instanceCount == 0u || !context ||
+        !hasTrackedShips_.load(std::memory_order_acquire)) {
+        return false;
+    }
     if (ID3D11Resource* expectedVb0 = observedVb0Res_.load(std::memory_order_acquire)) {
         Microsoft::WRL::ComPtr<ID3D11Buffer> vb0;
         UINT stride = 0u;
@@ -980,8 +1028,8 @@ static bool captureDrawCommon(
     bool onFoot,
     const WeaponCaptureShadowHint* shadowHint,
     bool (*lookupVs)(void*, ID3D11VertexShader*, uint64_t&, VsMotionClass&),
-    bool (*checkViewmodel)(void*, ID3D11DeviceContext*, ID3D11Texture2D*, ID3D11DepthStencilView*, bool),
-    bool (*checkSkinnedNpc)(void*, ID3D11DeviceContext*, ID3D11Texture2D*, ID3D11DepthStencilView*, bool),
+    bool (*checkViewmodel)(void*, ID3D11DeviceContext*, ID3D11Texture2D*, ID3D11DepthStencilView*, bool, const WeaponCaptureShadowHint*),
+    bool (*checkSkinnedNpc)(void*, ID3D11DeviceContext*, ID3D11Texture2D*, ID3D11DepthStencilView*, bool, const WeaponCaptureShadowHint*),
     bool (*isShipAttach)(void*, ID3D11DeviceContext*, uint32_t, uint32_t),
     void (*recShipInst)(void*, uint32_t),
     void (*observeShipSeed)(void*, ID3D11DeviceContext*, uint32_t, uint32_t),
@@ -993,6 +1041,10 @@ static bool captureDrawCommon(
     if (!device || !context || !soBuffer) return false;
     if (indexCount < 3u || indexCount > kWeaponMaxSoVerticesPerDraw) return false;
     if (instanceCount == 0u || instanceCount > kSkinnedNpcMaxInstancesPerDraw) return false;
+    if (shadowHint) {
+        if (shadowHint->hasPs && !shadowHint->ps) return false;
+        if (shadowHint->hasBs && shadowHint->bsSampleMask == 0u) return false;
+    }
 
     bool isSkinnedNpc = false;
     bool isKnownSkinnedNpc = false;
@@ -1015,12 +1067,12 @@ static bool captureDrawCommon(
         (shadowHint && shadowHint->hasDs && shadowHint->dsNonNull &&
          (shadowHint->stencilRef & kDynamicViewmodelStencilMask) != 0u);
     if ((vsClass == VsMotionClass::KnownSkinnedNpc || vsClass == VsMotionClass::SkinnedNpc) &&
-        checkSkinnedNpc(tracker, context, expectedDepthTex, expectedDsv, false)) {
+        checkSkinnedNpc(tracker, context, expectedDepthTex, expectedDsv, false, shadowHint)) {
         isSkinnedNpc = true;
         isKnownSkinnedNpc = (vsClass == VsMotionClass::KnownSkinnedNpc);
     } else if (vsClass == VsMotionClass::ShipSeed &&
                !hasDynamicShadowStencil &&
-               checkSkinnedNpc(tracker, context, expectedDepthTex, expectedDsv, true)) {
+               checkSkinnedNpc(tracker, context, expectedDepthTex, expectedDsv, true, shadowHint)) {
         isSkinnedNpc = true;
         if (instanceCount == 1u && startInstance != 0u) {
             recShipInst(tracker, startInstance);
@@ -1029,7 +1081,7 @@ static bool captureDrawCommon(
     } else if (vsClass == VsMotionClass::ExcludedWorldT33T38 &&
                !hasDynamicShadowStencil &&
                isShipAttach(tracker, context, startInstance, instanceCount) &&
-               checkSkinnedNpc(tracker, context, expectedDepthTex, expectedDsv, true)) {
+               checkSkinnedNpc(tracker, context, expectedDepthTex, expectedDsv, true, shadowHint)) {
         isSkinnedNpc = true;
     } else {
         if (instanceCount != 1u) return false;
@@ -1038,7 +1090,7 @@ static bool captureDrawCommon(
             const uint32_t masked = shadowHint->stencilRef & kDynamicViewmodelStencilMask;
             if (onFoot ? (masked != kWeaponStencilBit) : (masked == 0u)) return false;
         }
-        if (!checkViewmodel(tracker, context, expectedDepthTex, expectedDsv, onFoot)) {
+        if (!checkViewmodel(tracker, context, expectedDepthTex, expectedDsv, onFoot, shadowHint)) {
             return false;
         }
         isSkinnedNpc = false;
@@ -1128,11 +1180,11 @@ bool WeaponMotionTracker::captureDrawIndexedInstanced(
         [](void* t, ID3D11VertexShader* vs, uint64_t& h, VsMotionClass& cls) {
             return static_cast<WeaponMotionTracker*>(t)->lookupVsFrameCached(vs, h, cls);
         },
-        [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool foot) {
-            return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleViewmodelDrawCached(ctx, depthTex, dsv, foot);
+        [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool foot, const WeaponCaptureShadowHint* hint) {
+            return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleViewmodelDrawCached(ctx, depthTex, dsv, foot, hint);
         },
-        [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool rejectDyn) {
-            return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleSkinnedNpcDrawCached(ctx, depthTex, dsv, rejectDyn);
+        [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool rejectDyn, const WeaponCaptureShadowHint* hint) {
+            return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleSkinnedNpcDrawCached(ctx, depthTex, dsv, rejectDyn, hint);
         },
         [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
             return static_cast<WeaponMotionTracker*>(t)->isTrackedShipAttachmentDraw(ctx, sInst, iCnt);
@@ -1173,11 +1225,11 @@ bool WeaponMotionTracker::captureDrawIndexed(
         [](void* t, ID3D11VertexShader* vs, uint64_t& h, VsMotionClass& cls) {
             return static_cast<WeaponMotionTracker*>(t)->lookupVsFrameCached(vs, h, cls);
         },
-        [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool foot) {
-            return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleViewmodelDrawCached(ctx, depthTex, dsv, foot);
+        [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool foot, const WeaponCaptureShadowHint* hint) {
+            return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleViewmodelDrawCached(ctx, depthTex, dsv, foot, hint);
         },
-        [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool rejectDyn) {
-            return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleSkinnedNpcDrawCached(ctx, depthTex, dsv, rejectDyn);
+        [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool rejectDyn, const WeaponCaptureShadowHint* hint) {
+            return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleSkinnedNpcDrawCached(ctx, depthTex, dsv, rejectDyn, hint);
         },
         [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
             return static_cast<WeaponMotionTracker*>(t)->isTrackedShipAttachmentDraw(ctx, sInst, iCnt);

@@ -222,6 +222,11 @@ struct WeaponCaptureShadowHint {
     bool hasDs = false;
     bool dsNonNull = false;
     uint32_t stencilRef = 0u;
+    bool hasPs = false;
+    void* ps = nullptr; // non-owning ID3D11PixelShader*; never dereference, null-check only
+    bool hasBs = false;
+    void* bs = nullptr; // non-owning ID3D11BlendState*; valid only while bound on immediate context
+    uint32_t bsSampleMask = 0xFFFFFFFFu;
 };
 
 struct ShipPoolEntry {
@@ -319,6 +324,10 @@ public:
 
     void notifyVertexShaderCreated() noexcept {
         vsCacheEpoch_.fetch_add(1u, std::memory_order_release);
+    }
+
+    void notifyBlendStateCreated() noexcept {
+        bsCacheEpoch_.fetch_add(1u, std::memory_order_release);
     }
 
     void setVsMotionClassForTest(uint64_t vsHash, VsMotionClass cls) {
@@ -429,16 +438,24 @@ private:
     bool isOpaqueVisibleViewmodelDrawCached(ID3D11DeviceContext* context,
                                             ID3D11Texture2D* expectedDepthTex,
                                             ID3D11DepthStencilView* expectedDsv,
-                                            bool onFoot);
+                                            bool onFoot,
+                                            const WeaponCaptureShadowHint* shadowHint = nullptr);
     bool isOpaqueVisibleSkinnedNpcDrawCached(ID3D11DeviceContext* context,
                                              ID3D11Texture2D* expectedDepthTex,
                                              ID3D11DepthStencilView* expectedDsv,
-                                             bool rejectDynamicStencil = false);
+                                             bool rejectDynamicStencil = false,
+                                             const WeaponCaptureShadowHint* shadowHint = nullptr);
     VsMotionClass classifyVsCached(ID3D11VertexShader* vs, uint64_t vsHash);
     void recordTrackedShipInstance(uint32_t startInstance) noexcept;
     bool isTrackedShipInstance(uint32_t startInstance) const noexcept;
     void observeShipSeedBuffers(ID3D11DeviceContext* context, uint32_t startInstance, uint32_t instanceCount);
     void recordTrackedShipSphereLocked(const float pos[3], float radius) noexcept;
+    void refreshHasTrackedShipsLocked() noexcept {
+        const bool active =
+            trackedShipInstanceCount_[0] > 0u || trackedShipInstanceCount_[1] > 0u ||
+            trackedShipSphereCount_[0] > 0u || trackedShipSphereCount_[1] > 0u;
+        hasTrackedShips_.store(active, std::memory_order_release);
+    }
     bool isTrackedShipAttachmentDraw(ID3D11DeviceContext* context,
                                      uint32_t startInstance, uint32_t instanceCount) const;
     uint32_t computeObjectKey(uint32_t startInstance, uint32_t instanceCount) const noexcept;
@@ -470,8 +487,11 @@ private:
     Vb0BounceLease vb0Lease_{};
     std::vector<uint32_t> vb0T33Indices_;
     std::vector<ShipPoolEntry> t33Snapshot_;
+    std::atomic<bool> hasTrackedShips_{false};
     std::atomic<uint64_t> vsCacheEpoch_{1u};
     uint64_t seenVsCacheEpoch_ = 0u;
+    std::atomic<uint64_t> bsCacheEpoch_{1u};
+    uint64_t seenBsCacheEpoch_ = 0u;
     std::unordered_map<uint64_t, VsMotionClass> vsClassCache_;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11GeometryShader>> soGsCache_;
     std::vector<CapturedDraw> draws_[2];

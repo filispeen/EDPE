@@ -224,7 +224,8 @@ struct ContextShadowState {
     }
 
     WeaponCaptureShadowHint snapshot() const noexcept {
-        return {vsValid, vs, dsValid, dsNonNull, stencilRef};
+        return {vsValid, vs, dsValid, dsNonNull, stencilRef,
+                psValid, ps, bsValid, bs, bsSampleMask};
     }
 
     // Pure predicate matching WeaponMotionTracker::isOpaqueVisibleViewmodelDrawCached stencil gate.
@@ -233,6 +234,13 @@ struct ContextShadowState {
         if (!h.dsNonNull) return true;
         const uint32_t masked = h.stencilRef & kDynamicViewmodelStencilMask;
         return onFoot ? (masked != kWeaponStencilBit) : (masked == 0u);
+    }
+
+    // Pure predicate matching WeaponMotionTracker's opaque PS/SampleMask gate across all capture paths.
+    static bool canRejectByPsOrSampleMask(const WeaponCaptureShadowHint& h) noexcept {
+        if (h.hasPs && h.ps == nullptr) return true;
+        if (h.hasBs && h.bsSampleMask == 0u) return true;
+        return false;
     }
 };
 

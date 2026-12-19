@@ -10424,9 +10424,14 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
             static unsigned long long s_cb1_memo_frame = ~0ull;
             alignas(16) static float s_cb1_memo_cam932[12]{};
             alignas(16) static float s_cb1_memo_proj1080[16]{};
+            alignas(16) static float s_cb1_memo_raw_proj1080[16]{};
             alignas(16) static float s_cb1_memo_world140[16]{};
             alignas(16) static float s_cb1_memo_skybox256[12]{};
             alignas(16) static float s_cb1_memo_origin1100[4]{};
+            static bool s_cb1_memo_raw_valid = false;
+            static bool s_cb1_memo_upstream_active = false;
+            static bool s_cb1_memo_upstream_had_jitter = false;
+            static edpe::NdcOffset s_cb1_memo_existing_ndc_offset{};
             static bool s_cb1_memo_parse_ok = false;
             static int s_cb1_memo_fail_reason = 0;
             static bool s_cb1_memo_is_subpass = false;
@@ -10434,6 +10439,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
             static edpe::CameraProjection s_cb1_memo_cam{};
 
             alignas(16) float local_proj1080[16];
+            alignas(16) float local_raw_proj1080[16];
             alignas(16) float local_world140[16];
             alignas(16) float local_skybox256[12];
             alignas(16) float local_origin1100[4];
@@ -10441,34 +10447,49 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
             std::memcpy(local_world140, &mutable_unmap_words[140], sizeof(local_world140));
             std::memcpy(local_skybox256, &mutable_unmap_words[256], sizeof(local_skybox256));
             std::memcpy(local_origin1100, &mutable_unmap_words[cbLayout.originWord], sizeof(local_origin1100));
-            const bool memoSameProj =
-                (s_cb1_memo_frame == cur_frame &&
-                 std::memcmp(local_proj1080, s_cb1_memo_proj1080, sizeof(local_proj1080)) == 0);
             const bool upstream_cb1_active =
                 isUpstreamJitterRouteActive() &&
                 jitterActive &&
                 !edpe::cobra_camera::frameWindow().mapModeActive.load(std::memory_order_relaxed);
             bool upstream_cb1_had_jitter = false;
+            bool fallback_mutated_cb1 = false;
             alignas(16) float local_upstream_jittered_proj1080[16]{};
-            UINT cb1JitRenderW = 0, cb1JitRenderH = 0;
-            currentJitterRenderDims(cb1JitRenderW, cb1JitRenderH);
             edpe::NdcOffset existing_ndc_offset{};
-            if (!memoSameProj &&
-                edpe::estimateEliteBlockNdcOffset(local_proj1080, &existing_ndc_offset) &&
-                edpe::isSubpixelNdcOffset(existing_ndc_offset, cb1JitRenderW, cb1JitRenderH)) {
-                float unjittered_block[16]{};
-                const edpe::ProjectionJitter unjitter{0.0f, 0.0f, -existing_ndc_offset.x, -existing_ndc_offset.y};
-                if (edpe::jitterEliteProjectionBlock(local_proj1080, unjittered_block, unjitter)) {
-                    if (upstream_cb1_active) {
-                        // Upstream Cobra hook already injected subpixel jitter into CB1.
-                        // Keep GPU CB1 untouched (no double-jitter, no extra WC writes) and
-                        // strip the offset only from our local copy for clean camera parsing.
-                        std::memcpy(local_upstream_jittered_proj1080, local_proj1080, sizeof(local_proj1080));
-                        std::memcpy(local_proj1080, unjittered_block, sizeof(unjittered_block));
-                        upstream_cb1_had_jitter = true;
-                    } else {
-                        std::memcpy(local_proj1080, unjittered_block, sizeof(unjittered_block));
-                        std::memcpy(&mutable_unmap_words[cbLayout.projWord], unjittered_block, sizeof(unjittered_block));
+            // Match raw CB1 projection bytes (including upstream-jittered CB1s) against the per-frame
+            // memo so repeated identical unmaps skip NDC-offset estimation, unjittering, and parsing.
+            bool memoSameProj = false;
+            if (s_cb1_memo_frame == cur_frame &&
+                s_cb1_memo_raw_valid &&
+                s_cb1_memo_upstream_active == upstream_cb1_active &&
+                std::memcmp(local_proj1080, s_cb1_memo_raw_proj1080, sizeof(local_proj1080)) == 0) {
+                memoSameProj = true;
+                if (s_cb1_memo_upstream_had_jitter) {
+                    std::memcpy(local_upstream_jittered_proj1080, local_proj1080, sizeof(local_proj1080));
+                    std::memcpy(local_proj1080, s_cb1_memo_proj1080, sizeof(local_proj1080));
+                    existing_ndc_offset = s_cb1_memo_existing_ndc_offset;
+                    upstream_cb1_had_jitter = true;
+                }
+            }
+            if (!memoSameProj) {
+                std::memcpy(local_raw_proj1080, local_proj1080, sizeof(local_proj1080));
+                UINT cb1JitRenderW = 0, cb1JitRenderH = 0;
+                currentJitterRenderDims(cb1JitRenderW, cb1JitRenderH);
+                if (edpe::estimateEliteBlockNdcOffset(local_proj1080, &existing_ndc_offset) &&
+                    edpe::isSubpixelNdcOffset(existing_ndc_offset, cb1JitRenderW, cb1JitRenderH)) {
+                    float unjittered_block[16]{};
+                    const edpe::ProjectionJitter unjitter{0.0f, 0.0f, -existing_ndc_offset.x, -existing_ndc_offset.y};
+                    if (edpe::jitterEliteProjectionBlock(local_proj1080, unjittered_block, unjitter)) {
+                        if (upstream_cb1_active) {
+                            // Upstream Cobra hook already injected subpixel jitter into CB1.
+                            // Keep GPU CB1 untouched (no double-jitter, no extra WC writes) and
+                            // strip the offset only from our local copy for clean camera parsing.
+                            std::memcpy(local_upstream_jittered_proj1080, local_proj1080, sizeof(local_proj1080));
+                            std::memcpy(local_proj1080, unjittered_block, sizeof(unjittered_block));
+                            upstream_cb1_had_jitter = true;
+                        } else {
+                            fallback_mutated_cb1 = true;
+                            std::memcpy(local_proj1080, unjittered_block, sizeof(unjittered_block));
+                            std::memcpy(&mutable_unmap_words[cbLayout.projWord], unjittered_block, sizeof(unjittered_block));
                         const float invR0 = mutable_unmap_words[98 * 4 + 0];
                         const float invR5 = mutable_unmap_words[98 * 4 + 5];
                         if (std::isfinite(invR0) && std::isfinite(invR5) &&
@@ -10500,6 +10521,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                             }
                         }
                     }
+                }
                 }
             }
             // Auto-detect whether 5360-byte cb1 shifted cam/uv2view/camPos by -1 float4 (928/944/960)
@@ -10559,6 +10581,13 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 s_cb1_memo_frame = cur_frame;
                 std::memcpy(s_cb1_memo_cam932, local_cam932, sizeof(local_cam932));
                 std::memcpy(s_cb1_memo_proj1080, local_proj1080, sizeof(local_proj1080));
+                if (!memoSameProj) {
+                    std::memcpy(s_cb1_memo_raw_proj1080, local_raw_proj1080, sizeof(local_raw_proj1080));
+                    s_cb1_memo_raw_valid = !fallback_mutated_cb1;
+                    s_cb1_memo_upstream_active = upstream_cb1_active;
+                    s_cb1_memo_upstream_had_jitter = upstream_cb1_had_jitter;
+                    s_cb1_memo_existing_ndc_offset = existing_ndc_offset;
+                }
                 std::memcpy(s_cb1_memo_world140, local_world140, sizeof(local_world140));
                 std::memcpy(s_cb1_memo_skybox256, local_skybox256, sizeof(local_skybox256));
                 std::memcpy(s_cb1_memo_origin1100, local_origin1100, sizeof(local_origin1100));
@@ -10721,26 +10750,28 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 if (s_last_frame_dt > 1e-5f && s_current_frame_dt > 1e-5f) {
                     dtRatio = s_current_frame_dt / s_last_frame_dt;
                 }
-                const float committedStep =
-                    (s_camera_now.scaleX > 0.0f && s_camera_previous.scaleX > 0.0f)
-                        ? edpe::length(edpe::cameraPosition(s_camera_now) - edpe::cameraPosition(s_camera_previous))
-                        : 0.0f;
-                const float predictedStep =
-                    edpe::length(s_last_valid_velocity * std::clamp(dtRatio, 0.25f, 4.0f));
-                const float maxSubpassDist =
-                    std::clamp(0.05f + 1.5f * std::max(committedStep, predictedStep), 0.05f, 0.35f);
-                const float maxIntraDist =
-                    std::clamp(0.10f + 2.0f * std::max(committedStep, predictedStep), 0.10f, 15.0f);
-                const bool exactMainProjMatch =
-                    (s_reference_cb0_blocks_frame == cur_frame) &&
-                    [&]() {
-                        for (int i = 0; i < 16; ++i) {
-                            if (std::fabs(local_proj1080[i] - s_last_unjittered_forward_block[i]) > 1e-5f) {
-                                return false;
-                            }
+                auto computeStepLimits = [&]() {
+                    const float committedStep =
+                        (s_camera_now.scaleX > 0.0f && s_camera_previous.scaleX > 0.0f)
+                            ? edpe::length(edpe::cameraPosition(s_camera_now) - edpe::cameraPosition(s_camera_previous))
+                            : 0.0f;
+                    const float predictedStep =
+                        edpe::length(s_last_valid_velocity * std::clamp(dtRatio, 0.25f, 4.0f));
+                    const float baseStep = std::max(committedStep, predictedStep);
+                    return std::pair<float, float>{
+                        std::clamp(0.05f + 1.5f * baseStep, 0.05f, 0.35f),
+                        std::clamp(0.10f + 2.0f * baseStep, 0.10f, 15.0f)
+                    };
+                };
+                auto computeExactMainProjMatch = [&]() -> bool {
+                    if (s_reference_cb0_blocks_frame != cur_frame) return false;
+                    for (int i = 0; i < 16; ++i) {
+                        if (std::fabs(local_proj1080[i] - s_last_unjittered_forward_block[i]) > 1e-5f) {
+                            return false;
                         }
-                        return true;
-                    }();
+                    }
+                    return true;
+                };
                 auto pickNearestPoseRef = [&](float& outDist, float& outTrace) -> const edpe::CameraProjection* {
                     const bool hasStaged = (s_has_staged_camera && s_staged_camera_frame == cur_frame);
                     const bool hasNow = (s_camera_now.scaleX > 0.0f);
@@ -10833,6 +10864,8 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                             else if (s_cb1_flt_passes) ++s_ustat.stageDenied;
                         }
                     } else {
+                    const auto [maxSubpassDist, maxIntraDist] = computeStepLimits();
+                    const bool exactMainProjMatch = computeExactMainProjMatch();
                     const bool anchor_fresh = s_anchor_valid && (cur_frame <= s_anchor_frame + 2);
                     const float anchorStepFrames =
                         (anchor_fresh && cur_frame > s_anchor_frame)
@@ -11360,9 +11393,53 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                     }
                 } else {
                     ++s_ustat.gbufDone;
+                    static unsigned long long s_cb1_late_frame = ~0ull;
+                    static bool s_cb1_late_has_staged = false;
+                    static bool s_cb1_late_staged_in_scene = false;
+                    static bool s_cb1_late_is_cb1_subpass = false;
+                    static size_t s_cb1_late_subpass_cnt = 0;
+                    static bool s_cb1_late_pre_tonemap = false;
+                    static bool s_cb1_late_has_clean = false;
+                    static bool s_cb1_late_has_ref_blocks = false;
+                    static bool s_cb1_late_jitter_active = false;
+                    static UINT s_cb1_late_outW = 0, s_cb1_late_outH = 0;
+                    static bool s_cb1_late_near_late = false;
+                    static bool s_cb1_late_is_main = false;
+                    static bool s_cb1_late_is_subpass = false;
+                    const bool hasStagedLate = (s_has_staged_camera && s_staged_camera_frame == cur_frame);
+                    const size_t curLateSubpassCnt = s_scene_subpasses.countForFrame(cur_frame);
+                    const bool preTonemapScenePass =
+                        (s_verified_ldr_tonemap_frame != cur_frame &&
+                         !s_ldr_tonemap_candidate_bound &&
+                         !s_post_ldr_backbuffer_bound);
+                    const bool hasCleanLate = (s_clean_camera_frame == cur_frame);
+                    const bool hasRefBlocksLate = (s_reference_cb0_blocks_frame == cur_frame);
+                    const bool lateHit =
+                        (parse_ok && memoSameCamProj &&
+                         s_cb1_late_frame == cur_frame &&
+                         s_cb1_late_has_staged == hasStagedLate &&
+                         s_cb1_late_staged_in_scene == s_staged_from_in_scene &&
+                         s_cb1_late_is_cb1_subpass == is_cb1_subpass &&
+                         s_cb1_late_subpass_cnt == curLateSubpassCnt &&
+                         s_cb1_late_pre_tonemap == preTonemapScenePass &&
+                         s_cb1_late_has_clean == hasCleanLate &&
+                         s_cb1_late_has_ref_blocks == hasRefBlocksLate &&
+                         s_cb1_late_jitter_active == jitterActive &&
+                         s_cb1_late_outW == outW && s_cb1_late_outH == outH);
+                    if (lateHit) {
+                        if (s_cb1_late_near_late) {
+                            ++s_ustat.nearLate;
+                            if (s_ustat.firstNearLateIdx == 0) s_ustat.firstNearLateIdx = s_ustat.total;
+                        }
+                        is_main_camera = s_cb1_late_is_main;
+                        is_subpass_camera = s_cb1_late_is_subpass;
+                    } else {
+                    const auto [maxSubpassDist, maxIntraDist] = computeStepLimits();
+                    (void)maxSubpassDist;
+                    const bool exactMainProjMatch = computeExactMainProjMatch();
+                    bool lateNearHit = false;
                     float lateDist = 0.0f;
                     float lateTrace = 0.0f;
-                    const bool hasStagedLate = (s_has_staged_camera && s_staged_camera_frame == cur_frame);
                     const edpe::CameraProjection* nearRef = nullptr;
                     if (hasStagedLate && s_staged_from_in_scene) {
                         lateDist = edpe::length(
@@ -11383,10 +11460,6 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                               cur_frame, parsed_camera.scaleX, parsed_camera.scaleY, parsed_camera.depthB)
                         : nullptr;
                     if (existingLateSubpass) {
-                        const bool preTonemapScenePass =
-                            (s_verified_ldr_tonemap_frame != cur_frame &&
-                             !s_ldr_tonemap_candidate_bound &&
-                             !s_post_ldr_backbuffer_bound);
                         if (preTonemapScenePass && existingLateSubpass->jittered) {
                             is_main_camera = true;
                             is_subpass_camera = true;
@@ -11394,6 +11467,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                     } else if (nearRef != nullptr) {
                         if ((lateDist < std::max(0.5f, maxIntraDist * 1.25f) || exactMainProjMatch) &&
                             lateTrace > 2.95f) {
+                            lateNearHit = true;
                             ++s_ustat.nearLate;
                             if (s_ustat.firstNearLateIdx == 0) s_ustat.firstNearLateIdx = s_ustat.total;
                             if (!is_cb1_subpass && jitterActive && s_preserve_native_ui.load(std::memory_order_relaxed) &&
@@ -11406,10 +11480,6 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                                 s_clean_camera_cb_dirty = true;
                                 s_clean_camera_frame = cur_frame;
                             }
-                            const bool preTonemapScenePass =
-                                (s_verified_ldr_tonemap_frame != cur_frame &&
-                                 !s_ldr_tonemap_candidate_bound &&
-                                 !s_post_ldr_backbuffer_bound);
                             const bool sameRefFov =
                                 std::fabs(parsed_camera.scaleX - nearRef->scaleX) <= 0.02f * nearRef->scaleX &&
                                 std::fabs(parsed_camera.scaleY - nearRef->scaleY) <= 0.02f * nearRef->scaleY &&
@@ -11441,6 +11511,23 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                                 }
                             }
                         }
+                    }
+                    if (parse_ok) {
+                        s_cb1_late_frame = cur_frame;
+                        s_cb1_late_has_staged = hasStagedLate;
+                        s_cb1_late_staged_in_scene = s_staged_from_in_scene;
+                        s_cb1_late_is_cb1_subpass = is_cb1_subpass;
+                        s_cb1_late_subpass_cnt = curLateSubpassCnt;
+                        s_cb1_late_pre_tonemap = preTonemapScenePass;
+                        s_cb1_late_has_clean = (s_clean_camera_frame == cur_frame);
+                        s_cb1_late_has_ref_blocks = hasRefBlocksLate;
+                        s_cb1_late_jitter_active = jitterActive;
+                        s_cb1_late_outW = outW;
+                        s_cb1_late_outH = outH;
+                        s_cb1_late_near_late = lateNearHit;
+                        s_cb1_late_is_main = is_main_camera;
+                        s_cb1_late_is_subpass = is_subpass_camera;
+                    }
                     }
                 }
             } else {
@@ -17251,13 +17338,13 @@ void STDMETHODCALLTYPE observedPSSetShader(
     if (s_gpu01_timer_active.load(std::memory_order_relaxed)) {
         s_gpu01_pass_timer.onPixelShaderBind(context, pPixelShader);
     }
-    if (!s_state_bind_stats_active.load(std::memory_order_relaxed)) return;
     if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
         syncPrimaryShadowEpoch();
         if (g_is_evaluating_upscaler.load(std::memory_order_relaxed)) {
             s_primary_shadow_state.invalidate();
         } else {
-            s_primary_shadow_state.onPSSetShader(pPixelShader, NumClassInstances);
+            const bool statsActive = s_state_bind_stats_active.load(std::memory_order_relaxed);
+            s_primary_shadow_state.onPSSetShader(pPixelShader, NumClassInstances, statsActive);
         }
     }
 }
@@ -17271,13 +17358,13 @@ void STDMETHODCALLTYPE observedOMSetBlendState(
     if (forward) {
         forward(context, pBlendState, BlendFactor, SampleMask);
     }
-    if (!s_state_bind_stats_active.load(std::memory_order_relaxed)) return;
     if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
         syncPrimaryShadowEpoch();
         if (g_is_evaluating_upscaler.load(std::memory_order_relaxed)) {
             s_primary_shadow_state.invalidate();
         } else {
-            s_primary_shadow_state.onOMSetBlendState(pBlendState, BlendFactor, SampleMask);
+            const bool statsActive = s_state_bind_stats_active.load(std::memory_order_relaxed);
+            s_primary_shadow_state.onOMSetBlendState(pBlendState, BlendFactor, SampleMask, statsActive);
         }
     }
 }
@@ -20293,4 +20380,5 @@ void ContextCensusOnRasterizerStateCreated() {
 
 void ContextCensusOnBlendStateCreated() {
     s_shadow_bs_epoch.fetch_add(1u, std::memory_order_release);
+    s_weapon_motion.notifyBlendStateCreated();
 }

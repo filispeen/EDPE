@@ -174,6 +174,48 @@ int main() {
     EXPECT_TRUE(cleared.ps.total == 0u && cleared.rs.total == 0u &&
                 cleared.bs.total == 0u && cleared.psSamplers.total == 0u);
 
+    // 11. CPU-01: snapshot() exposes PS/BS shadow state & canRejectByPsOrSampleMask without mutating stats.
+    state.invalidate();
+    hint = state.snapshot();
+    EXPECT_FALSE(hint.hasPs);
+    EXPECT_FALSE(hint.hasBs);
+    EXPECT_FALSE(edpe::ContextShadowState::canRejectByPsOrSampleMask(hint));
+
+    EXPECT_FALSE(state.onPSSetShader(nullptr, 0u, false));
+    hint = state.snapshot();
+    EXPECT_TRUE(hint.hasPs);
+    EXPECT_TRUE(hint.ps == nullptr);
+    EXPECT_TRUE(edpe::ContextShadowState::canRejectByPsOrSampleMask(hint));
+
+    EXPECT_FALSE(state.onPSSetShader(fakePsA, 0u, false));
+    hint = state.snapshot();
+    EXPECT_TRUE(hint.hasPs);
+    EXPECT_TRUE(hint.ps == static_cast<void*>(fakePsA));
+    EXPECT_FALSE(edpe::ContextShadowState::canRejectByPsOrSampleMask(hint));
+
+    EXPECT_FALSE(state.onOMSetBlendState(fakeBsA, nullptr, 0u, false));
+    hint = state.snapshot();
+    EXPECT_TRUE(hint.hasBs);
+    EXPECT_TRUE(hint.bs == static_cast<void*>(fakeBsA));
+    EXPECT_TRUE(hint.bsSampleMask == 0u);
+    EXPECT_TRUE(edpe::ContextShadowState::canRejectByPsOrSampleMask(hint));
+
+    EXPECT_FALSE(state.onOMSetBlendState(fakeBsA, nullptr, 0xFFFFFFFFu, false));
+    hint = state.snapshot();
+    EXPECT_TRUE(hint.hasBs);
+    EXPECT_TRUE(hint.bsSampleMask == 0xFFFFFFFFu);
+    EXPECT_FALSE(edpe::ContextShadowState::canRejectByPsOrSampleMask(hint));
+
+    state.invalidatePs();
+    state.invalidateBs();
+    hint = state.snapshot();
+    EXPECT_FALSE(hint.hasPs);
+    EXPECT_FALSE(hint.hasBs);
+    EXPECT_FALSE(edpe::ContextShadowState::canRejectByPsOrSampleMask(hint));
+
+    const auto noStats = state.takeBindStats();
+    EXPECT_TRUE(noStats.ps.total == 0u && noStats.bs.total == 0u);
+
     std::cout << "All context_state_shadow checks passed successfully\n";
     return 0;
 }
