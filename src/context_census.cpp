@@ -328,7 +328,14 @@ static std::atomic<bool> s_state_bind_stats_active{false};
 static std::atomic<bool> s_state_filter_active{false};
 static std::atomic<bool> s_state_filter_overlay_warned{false};
 static bool detectThirdPartyD3d11Overlay() noexcept {
-    if (!edpe::Config::instance().chainDxgiDll.empty()) return true;
+    const auto& chain = edpe::Config::instance().chainDxgiDll;
+    if (!chain.empty()) {
+        if (GetModuleHandleW(chain.c_str()) != nullptr) return true;
+        const size_t slash = chain.find_last_of(L"\\/");
+        if (slash != std::wstring::npos && slash + 1u < chain.size()) {
+            if (GetModuleHandleW(chain.c_str() + slash + 1u) != nullptr) return true;
+        }
+    }
     return GetModuleHandleW(L"ReShade64.dll") != nullptr ||
            GetModuleHandleW(L"dxgi_reshade.dll") != nullptr ||
            GetModuleHandleW(L"RTSSHooks64.dll") != nullptr;

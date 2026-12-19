@@ -30,8 +30,12 @@ int main() {
     EXPECT_TRUE(classifyRasterPass(0, 0, 0, 0, true, 6144, 2048, 45, kSceneW, kSceneH, kSceneW, kSceneH)
         == Gpu01Bucket::DirShadow);
 
-    // 2. Local Spot-Shadow Atlas (2048x2048 D16_UNORM, not main scene DSV, not 512x512 radar).
+    // 2. Local Spot-Shadow Atlas (256x256, 512x512, 2048x2048 depth-only D16_UNORM; not main scene DSV).
     EXPECT_TRUE(classifyRasterPass(0, 0, 0, 0, true, 2048, 2048, 55, kSceneW, kSceneH, kSceneW, kSceneH)
+        == Gpu01Bucket::SpotShadow);
+    EXPECT_TRUE(classifyRasterPass(0, 0, 0, 0, true, 512, 512, 55, kSceneW, kSceneH, kSceneW, kSceneH)
+        == Gpu01Bucket::SpotShadow);
+    EXPECT_TRUE(classifyRasterPass(0, 0, 0, 0, true, 256, 256, 55, kSceneW, kSceneH, kSceneW, kSceneH)
         == Gpu01Bucket::SpotShadow);
     EXPECT_TRUE(classifyRasterPass(0, 0, 0, 0, true, kSceneW, kSceneH, 20, kSceneW, kSceneH, kSceneW, kSceneH)
         == Gpu01Bucket::OtherRaster);

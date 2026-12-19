@@ -455,13 +455,14 @@ Use this checklist on a live Windows 10/11 machine running *Elite Dangerous: Ody
 3. **Built-in `GPU-01` hardware timer (no PIX/Nsight required):** with `DEV=1` and `EnableProfiler=1`, EDPE automatically runs an `ID3D11Query` (`D3D11_QUERY_TIMESTAMP`) pass profiler over 300-frame windows and logs `EDPE PROFILE_SUB (300f GPU-01)` (named Cobra buckets) plus `EDPE PROFILE_SUB (300f GPU-01 TOP)` (top 6 heaviest `CS`/`RTV`/`DSV` pass signatures in ms) directly to `edpe.log`.
 4. **Record hardware GPU ms per pass and `GPU-02` bind percentages below:**
 
-| Target Pass / Sub-Flag | Cobra Pass Range | Measured GPU ms | Gate (`>= 0.5 ms`) | Verdict (`GO` / `NO-GO`) |
+| Target Pass / Sub-Flag (`300f` concourse, RTX 3060 1440p DLAA) | Cobra Pass Range | Measured GPU ms | Gate (`>= 0.5 ms`) | Verdict (`GO` / `NO-GO`) |
 | :--- | :--- | :--- | :--- | :--- |
-| `FastBloom` (Kawase Bloom) | `Pass 36-45` | _pending PIX_ | `>= 0.50 ms` | _pending_ |
-| `FastSsao` (SSAO) | `Pass 14-16` | _pending PIX_ | `>= 0.50 ms` | _pending_ |
-| `FastShadowFilter` (Shadow Filter) | `Pass 07-08` | _pending PIX_ | `>= 0.50 ms` | _pending_ |
-| `Clustered Deferred Lighting` | `Pass 23-24` | _pending PIX_ | `>= 0.50 ms` | _pending_ |
-| `SpotShadowAtlasScale` (Spot-Shadow Atlas) | Local Spot Shadows | _pending PIX_ | `>= 0.50 ms` | _pending_ |
+| `FastBloom` (Kawase Bloom) | `Pass 36-45` | `0.08–0.10 ms` | `>= 0.50 ms` | `NO-GO` |
+| `FastSsao` (SSAO) | `Pass 14-16` | `0.73–0.75 ms` (`~1.05 ms` w/ full-res `R8` resolve) | `>= 0.50 ms` | **`GO`** |
+| `FastShadowFilter` (Shadow Filter) | `Pass 07-08` | `0.11–0.14 ms` | `>= 0.50 ms` | `NO-GO` |
+| `Clustered Deferred Lighting` | `Pass 23-24` | `8.75–9.13 ms` (~46% of Cobra GPU frame) | `>= 0.50 ms` | **`GO`** (primary target) |
+| `EnvProbe / Radar` (`GPU-03`) | `Pass 25-29` | `0.09–0.14 ms` | `>= 0.50 ms` | `NO-GO` |
+| `SpotShadowAtlasScale` (Spot-Shadow Atlas) | Local Spot Shadows (`256/512 D16`) | _pending re-test (previously in `OthRas` `0.58–0.64 ms`)_ | `>= 0.50 ms` | _pending re-test_ |
 
 | `GPU-02` State-Bind Slot (`300f` window in `edpe.log`, RTX 3060 1440p concourse) | Redundant / Total | Redundant % | Gate (`>= 15%`) | Phase 2 Filtering Verdict |
 | :--- | :--- | :--- | :--- | :--- |

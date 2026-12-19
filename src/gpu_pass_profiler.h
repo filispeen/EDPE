@@ -114,8 +114,7 @@ inline Gpu01Bucket classifyRasterPass(
         const bool isMainSceneDsv =
             detail::matchesSceneSize(dsvW, dsvH, sceneW, sceneH) &&
             detail::isMainSceneDepthFormat(dsvFmt);
-        if (!isMainSceneDsv && dsvW >= 512u && dsvH >= 512u &&
-            !(dsvW == 512u && dsvH == 512u) &&
+        if (!isMainSceneDsv && dsvW >= 256u && dsvH >= 256u &&
             detail::isShadowDepthFormat(dsvFmt)) {
             return Gpu01Bucket::SpotShadow;
         }
