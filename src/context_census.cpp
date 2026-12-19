@@ -227,7 +227,7 @@ static edpe::station_opt::DrawWriteMaskCache s_station_opt_write_mask;
 static edpe::station_opt::SunShadowCascadeTracker s_station_opt_shadow_tracker;
 static std::atomic<bool> s_gpu05_amortize_enabled{false};
 static void gpu05AmortizerOnCameraSample(const edpe::gpu05::CameraMotionSample& sample);
-static CopySubresourceRegionFn resolveOriginalCopySubresourceRegion(ID3D11DeviceContext* context);
+static CopyResourceFn resolveOriginalCopyResource(ID3D11DeviceContext* context);
 std::atomic<SwapDeviceContextStateFn> original_swap_ctx_state{nullptr};
 std::atomic<SwapDeviceContextStateFn> s_primary_orig_swap_ctx_state{nullptr};
 std::atomic<ExecuteCommandListFn> original_execute_command_list{nullptr};
@@ -2587,8 +2587,24 @@ struct Gpu05ShadowCascadeProbe {
 };
 static Gpu05ShadowCascadeProbe s_gpu05_probe;
 
+static constexpr char kGpu05C2DepthRestoreHlsl[] = R"(
+Texture2D<float> g_shadowCache : register(t0);
+float4 vs_main(uint id : SV_VertexID) : SV_Position {
+    float2 pos = float2((id == 2) ? 3.0 : -1.0, (id == 1) ? 3.0 : -1.0);
+    return float4(pos, 0.0, 1.0);
+}
+float ps_main(float4 pos : SV_Position) : SV_Depth {
+    return g_shadowCache.Load(int3(int2(pos.xy), 0)).r;
+}
+)";
+
 struct Gpu05ShadowCascadeAmortizer {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> cacheTex;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cacheSrv;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> restoreVs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> restorePs;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> restoreDs;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> restoreRs;
     ID3D11Device* cacheDevice = nullptr;
     edpe::gpu05::ShadowCascadeAtlasDesc cacheDesc{};
     Microsoft::WRL::ComPtr<ID3D11Texture2D> activeAtlasTex;
@@ -2598,22 +2614,31 @@ struct Gpu05ShadowCascadeAmortizer {
     bool allocFailLogged = false;
     edpe::gpu05::ShadowCascadeAmortizeController controller;
 
-    static void copySubresourceRegionDirect(
+    static DXGI_FORMAT depthSrvFormatForAtlas(DXGI_FORMAT atlasFmt) {
+        switch (atlasFmt) {
+        case DXGI_FORMAT_R32_TYPELESS:
+            return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R24G8_TYPELESS:
+            return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        case DXGI_FORMAT_R16_TYPELESS:
+            return DXGI_FORMAT_R16_UNORM;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+            return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        default:
+            return DXGI_FORMAT_UNKNOWN;
+        }
+    }
+
+    static void copyResourceDirect(
         ID3D11DeviceContext* ctx,
         ID3D11Resource* dstRes,
-        UINT dstSubres,
-        UINT dstX,
-        UINT dstY,
-        UINT dstZ,
-        ID3D11Resource* srcRes,
-        UINT srcSubres,
-        const D3D11_BOX* srcBox) {
+        ID3D11Resource* srcRes) {
         if (!ctx || !dstRes || !srcRes) return;
-        const CopySubresourceRegionFn forward = resolveOriginalCopySubresourceRegion(ctx);
+        const CopyResourceFn forward = resolveOriginalCopyResource(ctx);
         if (forward) {
-            forward(ctx, dstRes, dstSubres, dstX, dstY, dstZ, srcRes, srcSubres, srcBox);
+            forward(ctx, dstRes, srcRes);
         } else {
-            ctx->CopySubresourceRegion(dstRes, dstSubres, dstX, dstY, dstZ, srcRes, srcSubres, srcBox);
+            ctx->CopyResource(dstRes, srcRes);
         }
     }
 
@@ -2647,20 +2672,95 @@ struct Gpu05ShadowCascadeAmortizer {
         }
     }
 
-    bool ensureCacheTex(ID3D11Device* dev, const edpe::gpu05::ShadowCascadeAtlasDesc& desc) {
+    void releaseDeviceResources() {
+        cacheSrv.Reset();
+        cacheTex.Reset();
+        restoreVs.Reset();
+        restorePs.Reset();
+        restoreDs.Reset();
+        restoreRs.Reset();
+        cacheDevice = nullptr;
+        cacheDesc = {};
+    }
+
+    bool ensureCacheResources(ID3D11Device* dev, const edpe::gpu05::ShadowCascadeAtlasDesc& desc) {
         if (!dev || !desc.isValidHorizontalStrip()) return false;
-        if (cacheTex &&
+        const DXGI_FORMAT srvFmt = depthSrvFormatForAtlas(static_cast<DXGI_FORMAT>(desc.dxgiFormat));
+        if (srvFmt == DXGI_FORMAT_UNKNOWN) return false;
+
+        if (cacheDevice != dev) {
+            releaseDeviceResources();
+        }
+
+        if (!restoreVs || !restorePs) {
+            Microsoft::WRL::ComPtr<ID3DBlob> vsBlob, psBlob;
+            const UINT compileFlags = edpe::d3dCompileOptFlags();
+            if (FAILED(edpe::compileShaderCached(
+                    kGpu05C2DepthRestoreHlsl, sizeof(kGpu05C2DepthRestoreHlsl) - 1,
+                    nullptr, nullptr, nullptr, "vs_main", "vs_5_0", compileFlags, 0, &vsBlob, nullptr)) ||
+                FAILED(edpe::compileShaderCached(
+                    kGpu05C2DepthRestoreHlsl, sizeof(kGpu05C2DepthRestoreHlsl) - 1,
+                    nullptr, nullptr, nullptr, "ps_main", "ps_5_0", compileFlags, 0, &psBlob, nullptr)) ||
+                !vsBlob || !psBlob ||
+                FAILED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &restoreVs)) ||
+                FAILED(dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &restorePs))) {
+                restoreVs.Reset();
+                restorePs.Reset();
+                if (!allocFailLogged) {
+                    allocFailLogged = true;
+                    EdpeLog(L"EDPE WARN: GPU-05 C2 depth restore shader creation failed; failing open");
+                }
+                return false;
+            }
+        }
+
+        if (!restoreDs) {
+            D3D11_DEPTH_STENCIL_DESC dsd{};
+            dsd.DepthEnable = TRUE;
+            dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+            dsd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+            dsd.StencilEnable = FALSE;
+            if (FAILED(dev->CreateDepthStencilState(&dsd, &restoreDs)) || !restoreDs) {
+                restoreDs.Reset();
+                return false;
+            }
+        }
+
+        if (!restoreRs) {
+            D3D11_RASTERIZER_DESC rsd{};
+            rsd.FillMode = D3D11_FILL_SOLID;
+            rsd.CullMode = D3D11_CULL_NONE;
+            rsd.FrontCounterClockwise = FALSE;
+            rsd.DepthBias = 0;
+            rsd.DepthBiasClamp = 0.0f;
+            rsd.SlopeScaledDepthBias = 0.0f;
+            rsd.DepthClipEnable = FALSE;
+            rsd.ScissorEnable = FALSE;
+            rsd.MultisampleEnable = FALSE;
+            rsd.AntialiasedLineEnable = FALSE;
+            if (FAILED(dev->CreateRasterizerState(&rsd, &restoreRs)) || !restoreRs) {
+                restoreRs.Reset();
+                return false;
+            }
+        }
+
+        if (cacheTex && cacheSrv &&
             cacheDevice == dev &&
+            cacheDesc.width == desc.width &&
             cacheDesc.height == desc.height &&
             cacheDesc.dxgiFormat == desc.dxgiFormat) {
             return true;
         }
+
+        cacheSrv.Reset();
         cacheTex.Reset();
-        cacheDevice = nullptr;
         cacheDesc = {};
 
+        // Full-atlas depth cache (identical dimensions/format to source atlas) so Save can use
+        // D3D11-legal full-resource CopyResource (CopySubresourceRegion sub-box copies are
+        // disallowed on D3D11_BIND_DEPTH_STENCIL textures and silently dropped by D3D11).
         D3D11_TEXTURE2D_DESC td{};
-        td.Width = desc.height;
+        td.Width = desc.width;
         td.Height = desc.height;
         td.MipLevels = 1u;
         td.ArraySize = 1u;
@@ -2668,12 +2768,12 @@ struct Gpu05ShadowCascadeAmortizer {
         td.SampleDesc.Count = 1u;
         td.SampleDesc.Quality = 0u;
         td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
         td.CPUAccessFlags = 0u;
         td.MiscFlags = 0u;
 
-        const HRESULT hr = dev->CreateTexture2D(&td, nullptr, &cacheTex);
-        if (FAILED(hr) || !cacheTex) {
+        const HRESULT hrTex = dev->CreateTexture2D(&td, nullptr, &cacheTex);
+        if (FAILED(hrTex) || !cacheTex) {
             cacheTex.Reset();
             if (!allocFailLogged) {
                 allocFailLogged = true;
@@ -2681,16 +2781,148 @@ struct Gpu05ShadowCascadeAmortizer {
                 _snwprintf_s(
                     msg, _countof(msg), _TRUNCATE,
                     L"EDPE WARN: GPU-05 C2 cache CreateTexture2D failed hr=0x%08X (%ux%u fmt=%u); failing open",
-                    static_cast<unsigned>(hr),
-                    static_cast<unsigned>(desc.height),
+                    static_cast<unsigned>(hrTex),
+                    static_cast<unsigned>(desc.width),
                     static_cast<unsigned>(desc.height),
                     static_cast<unsigned>(desc.dxgiFormat));
                 EdpeLog(msg);
             }
             return false;
         }
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format = srvFmt;
+        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MostDetailedMip = 0u;
+        srvDesc.Texture2D.MipLevels = 1u;
+        const HRESULT hrSrv = dev->CreateShaderResourceView(cacheTex.Get(), &srvDesc, &cacheSrv);
+        if (FAILED(hrSrv) || !cacheSrv) {
+            cacheSrv.Reset();
+            cacheTex.Reset();
+            if (!allocFailLogged) {
+                allocFailLogged = true;
+                wchar_t msg[192]{};
+                _snwprintf_s(
+                    msg, _countof(msg), _TRUNCATE,
+                    L"EDPE WARN: GPU-05 C2 cache CreateShaderResourceView failed hr=0x%08X (srvFmt=%u); failing open",
+                    static_cast<unsigned>(hrSrv),
+                    static_cast<unsigned>(srvFmt));
+                EdpeLog(msg);
+            }
+            return false;
+        }
+
         cacheDevice = dev;
         cacheDesc = desc;
+        return true;
+    }
+
+    bool restoreC2DepthTile(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* dsv, UINT cell) {
+        if (!ctx || !dsv || cell == 0u ||
+            !cacheSrv || !restoreVs || !restorePs || !restoreDs || !restoreRs) {
+            return false;
+        }
+        const OMSetRenderTargetsFn rawSet = resolveOriginalOM(ctx);
+        const DrawFn rawDraw = resolveOriginalDraw(ctx);
+        if (!rawSet || !rawDraw) return false;
+
+        // Manual pipeline state save/restore (never use SwapDeviceContextState mid-frame).
+        ID3D11RenderTargetView* origRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> origDsv;
+        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, origRtvs, origDsv.GetAddressOf());
+
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> origPsSrv0;
+        ctx->PSGetShaderResources(0u, 1u, origPsSrv0.GetAddressOf());
+
+        Microsoft::WRL::ComPtr<ID3D11VertexShader> origVs;
+        Microsoft::WRL::ComPtr<ID3D11PixelShader> origPs;
+        Microsoft::WRL::ComPtr<ID3D11GeometryShader> origGs;
+        Microsoft::WRL::ComPtr<ID3D11HullShader> origHs;
+        Microsoft::WRL::ComPtr<ID3D11DomainShader> origDsShader;
+        ctx->VSGetShader(origVs.GetAddressOf(), nullptr, nullptr);
+        ctx->PSGetShader(origPs.GetAddressOf(), nullptr, nullptr);
+        ctx->GSGetShader(origGs.GetAddressOf(), nullptr, nullptr);
+        ctx->HSGetShader(origHs.GetAddressOf(), nullptr, nullptr);
+        ctx->DSGetShader(origDsShader.GetAddressOf(), nullptr, nullptr);
+
+        Microsoft::WRL::ComPtr<ID3D11InputLayout> origLayout;
+        ctx->IAGetInputLayout(origLayout.GetAddressOf());
+        D3D11_PRIMITIVE_TOPOLOGY origTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        ctx->IAGetPrimitiveTopology(&origTopo);
+
+        Microsoft::WRL::ComPtr<ID3D11RasterizerState> origRs;
+        ctx->RSGetState(origRs.GetAddressOf());
+        UINT numVps = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        D3D11_VIEWPORT origVps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+        ctx->RSGetViewports(&numVps, origVps);
+        UINT numScissors = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        D3D11_RECT origScissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+        ctx->RSGetScissorRects(&numScissors, origScissors);
+
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilState> origDsState;
+        UINT origStencilRef = 0u;
+        ctx->OMGetDepthStencilState(origDsState.GetAddressOf(), &origStencilRef);
+        Microsoft::WRL::ComPtr<ID3D11BlendState> origBlend;
+        FLOAT origBlendFactor[4]{};
+        UINT origSampleMask = 0xFFFFFFFFu;
+        ctx->OMGetBlendState(origBlend.GetAddressOf(), origBlendFactor, &origSampleMask);
+
+        // Invalidate GPU-02 shadow state cache around internal state mutations.
+        s_primary_shadow_state.invalidate();
+
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        ctx->PSSetShaderResources(0u, 1u, &nullSrv);
+        rawSet(ctx, 0u, nullptr, dsv);
+
+        const D3D11_VIEWPORT vp{
+            static_cast<float>(2u * cell), 0.0f,
+            static_cast<float>(cell), static_cast<float>(cell),
+            0.0f, 1.0f};
+        ctx->RSSetViewports(1u, &vp);
+        const D3D11_RECT sc{
+            static_cast<LONG>(2u * cell), 0,
+            static_cast<LONG>(3u * cell), static_cast<LONG>(cell)};
+        ctx->RSSetScissorRects(1u, &sc);
+        ctx->RSSetState(restoreRs.Get());
+        ctx->OMSetDepthStencilState(restoreDs.Get(), 0u);
+        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(restoreVs.Get(), nullptr, 0u);
+        ctx->PSSetShader(restorePs.Get(), nullptr, 0u);
+        ctx->GSSetShader(nullptr, nullptr, 0u);
+        ctx->HSSetShader(nullptr, nullptr, 0u);
+        ctx->DSSetShader(nullptr, nullptr, 0u);
+
+        ID3D11ShaderResourceView* srv = cacheSrv.Get();
+        ctx->PSSetShaderResources(0u, 1u, &srv);
+        rawDraw(ctx, 3u, 0u);
+
+        // Unbind cache SRV and restore original pipeline state cleanly.
+        ctx->PSSetShaderResources(0u, 1u, &nullSrv);
+        rawSet(ctx, 0u, nullptr, nullptr);
+        rawSet(ctx, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, origRtvs, origDsv.Get());
+
+        ID3D11ShaderResourceView* restoreSrv0 = origPsSrv0.Get();
+        ctx->PSSetShaderResources(0u, 1u, &restoreSrv0);
+        ctx->VSSetShader(origVs.Get(), nullptr, 0u);
+        ctx->PSSetShader(origPs.Get(), nullptr, 0u);
+        ctx->GSSetShader(origGs.Get(), nullptr, 0u);
+        ctx->HSSetShader(origHs.Get(), nullptr, 0u);
+        ctx->DSSetShader(origDsShader.Get(), nullptr, 0u);
+        ctx->IASetInputLayout(origLayout.Get());
+        ctx->IASetPrimitiveTopology(origTopo);
+        ctx->RSSetState(origRs.Get());
+        ctx->RSSetViewports(numVps, numVps > 0u ? origVps : nullptr);
+        ctx->RSSetScissorRects(numScissors, numScissors > 0u ? origScissors : nullptr);
+        ctx->OMSetDepthStencilState(origDsState.Get(), origStencilRef);
+        ctx->OMSetBlendState(origBlend.Get(), origBlendFactor, origSampleMask);
+
+        s_primary_shadow_state.invalidate();
+
+        for (UINT i = 0u; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+            if (origRtvs[i]) origRtvs[i]->Release();
+        }
         return true;
     }
 
@@ -2724,14 +2956,12 @@ struct Gpu05ShadowCascadeAmortizer {
         if (decision == edpe::gpu05::ClearDecision::RestoreC2FromCache) {
             Microsoft::WRL::ComPtr<ID3D11Device> dev;
             ctx->GetDevice(&dev);
-            if (dev && cacheTex && cacheDevice == dev.Get() &&
+            if (dev && cacheTex && cacheSrv && restoreVs && restorePs && restoreDs && restoreRs &&
+                cacheDevice == dev.Get() &&
+                cacheDesc.width == desc.width &&
                 cacheDesc.height == desc.height &&
-                cacheDesc.dxgiFormat == desc.dxgiFormat) {
-                const UINT cell = desc.height;
-                const D3D11_BOX srcBox{0u, 0u, 0u, cell, cell, 1u};
-                copySubresourceRegionDirect(
-                    ctx, atlasTex.Get(), 0u, 2u * cell, 0u, 0u,
-                    cacheTex.Get(), 0u, &srcBox);
+                cacheDesc.dxgiFormat == desc.dxgiFormat &&
+                restoreC2DepthTile(ctx, dsv, desc.height)) {
                 controller.confirmRestoreSucceeded();
             } else {
                 controller.onRestoreFailed();
@@ -2757,12 +2987,8 @@ struct Gpu05ShadowCascadeAmortizer {
                 ctx->GetDevice(&dev);
                 if (dev && activeAtlasTex &&
                     reinterpret_cast<uintptr_t>(activeAtlasTex.Get()) == desc.texPtr &&
-                    ensureCacheTex(dev.Get(), desc)) {
-                    const UINT cell = desc.height;
-                    const D3D11_BOX srcBox{2u * cell, 0u, 0u, 3u * cell, cell, 1u};
-                    copySubresourceRegionDirect(
-                        ctx, cacheTex.Get(), 0u, 0u, 0u, 0u,
-                        activeAtlasTex.Get(), 0u, &srcBox);
+                    ensureCacheResources(dev.Get(), desc)) {
+                    copyResourceDirect(ctx, cacheTex.Get(), activeAtlasTex.Get());
                     controller.confirmSaveSucceeded(desc);
                 } else {
                     controller.onSaveFailed();
@@ -2847,9 +3073,7 @@ struct Gpu05ShadowCascadeAmortizer {
     }
 
     void reset() {
-        cacheTex.Reset();
-        cacheDevice = nullptr;
-        cacheDesc = {};
+        releaseDeviceResources();
         activeAtlasTex.Reset();
         boundAtlasW = 0u;
         boundAtlasH = 0u;
