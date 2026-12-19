@@ -31,6 +31,8 @@ BARE_ATTACHMENT_RE = re.compile(
 LOG_EXT_RE = re.compile(r"\.(?:log|txt)$", re.IGNORECASE)
 LINE_NUMBER_PREFIX_RE = re.compile(r"^\s*\d{1,7}\s*:(?!\d)\s?")
 
+PRIMARY_CATEGORY_LABELS = frozenset({"bug", "enhancement", "question", "documentation"})
+
 INLINE_LOG_FOOTNOTE = (
     "> ℹ️ *Parsed from an inline log excerpt — if possible, please attach the full "
     "`edpe.log` (and `edpe.ini`) in a comment via the GitHub web UI.*"
@@ -314,6 +316,42 @@ def merge_parsed_logs(logs: list[ParsedLogInfo]) -> tuple[ParsedLogInfo | None, 
     return merged, sources
 
 
+def infer_missing_labels(
+    issue_body: str,
+    existing_labels: set[str],
+    parsed: ParsedLogInfo | None,
+) -> list[str]:
+    """Return missing labels to add for bug reports without overriding existing category labels."""
+    existing_lower = {lbl.strip().lower() for lbl in existing_labels if lbl}
+    if existing_lower & PRIMARY_CATEGORY_LABELS:
+        return []
+
+    body = issue_body or ""
+    has_bug_template = (
+        "### Problem type" in body and "### What happens & Steps to reproduce" in body
+    )
+    if not has_bug_template and parsed is None:
+        return []
+
+    labels_to_add = ["bug"]
+
+    if "platform support" not in existing_lower:
+        is_proton_body = "linux / proton issue" in body.lower()
+        is_proton_log = False
+        if parsed is not None:
+            runtime_lower = (parsed.runtime or "").lower()
+            is_proton_log = (
+                bool((parsed.proton_env or "").strip())
+                or "proton" in runtime_lower
+                or "linux" in runtime_lower
+                or "wine" in runtime_lower
+            )
+        if is_proton_body or is_proton_log:
+            labels_to_add.append("platform support")
+
+    return labels_to_add
+
+
 def render_summary_comment(
     info: ParsedLogInfo,
     sources: list[str],
@@ -443,9 +481,17 @@ def main() -> int:
     if not isinstance(comments, list):
         comments = []
 
+    issue_body = issue.get("body") or ""
+    raw_labels = issue.get("labels") or []
+    existing_labels = {
+        (lbl.get("name") if isinstance(lbl, dict) else str(lbl)).strip()
+        for lbl in raw_labels
+        if lbl
+    }
+
     existing_comment_id: int | None = None
     existing_comment_body = ""
-    texts_to_scan: list[tuple[str, str]] = [("issue description", issue.get("body") or "")]
+    texts_to_scan: list[tuple[str, str]] = [("issue description", issue_body)]
 
     for c in comments:
         if not isinstance(c, dict):
@@ -482,6 +528,20 @@ def main() -> int:
                 parsed_logs.append(parsed)
 
     merged, sources = merge_parsed_logs(parsed_logs)
+
+    missing_labels = infer_missing_labels(issue_body, existing_labels, merged)
+    if missing_labels:
+        try:
+            github_request(
+                f"{api_url}/repos/{repo}/issues/{issue_num}/labels",
+                token,
+                method="POST",
+                payload={"labels": missing_labels},
+            )
+            print(f"Added labels {missing_labels} to issue #{issue_num}.")
+        except Exception as exc:
+            print(f"Warning: failed to add labels {missing_labels} to issue #{issue_num}: {exc}")
+
     if not merged:
         print(f"No EDPE log headers found in issue #{issue_num}.")
         return 0

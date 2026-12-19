@@ -209,6 +209,48 @@ class TestParseIssueLogs(unittest.TestCase):
         )
         self.assertNotIn(pil.INLINE_LOG_FOOTNOTE, explicit_attached_md)
 
+    def test_infer_missing_labels_bug_template(self):
+        self.assertEqual(
+            pil.infer_missing_labels(SAMPLE_ISSUE_60_BODY, set(), None),
+            ["bug"],
+        )
+
+    def test_infer_missing_labels_proton_body_and_log(self):
+        proton_body = (
+            "### Problem type\n\nLinux / Proton issue\n\n"
+            "### What happens & Steps to reproduce\n\nBlack screen on launch."
+        )
+        self.assertEqual(
+            pil.infer_missing_labels(proton_body, set(), None),
+            ["bug", "platform support"],
+        )
+        proton_parsed = pil.parse_log_text(SAMPLE_PROTON_SESSION, "edpe.log")
+        self.assertEqual(
+            pil.infer_missing_labels("Attached log below", set(), proton_parsed),
+            ["bug", "platform support"],
+        )
+        self.assertEqual(
+            pil.infer_missing_labels(proton_body, {"platform support"}, None),
+            ["bug"],
+        )
+
+    def test_infer_missing_labels_respects_existing_category_labels(self):
+        for existing in ({"bug"}, {"enhancement"}, {"question"}, {"documentation"}, {"BUG"}):
+            self.assertEqual(
+                pil.infer_missing_labels(SAMPLE_ISSUE_60_BODY, existing, None),
+                [],
+            )
+
+    def test_infer_missing_labels_ignores_non_bug_plain_issue(self):
+        self.assertEqual(
+            pil.infer_missing_labels("Could we support XeSS in the future?", set(), None),
+            [],
+        )
+        self.assertEqual(
+            pil.infer_missing_labels("General question about Linux / Proton issue docs", set(), None),
+            [],
+        )
+
     def test_extract_log_urls(self):
         body = (
             "Here are my files:\n"
