@@ -207,6 +207,7 @@ add_library(EDPE_CORE STATIC
     src/residual_flow_pass.cpp
     src/sampler_bias_manager.cpp
     src/shader_cache.cpp
+    src/shader_opt.cpp
     src/sharpen_pass.cpp
     src/station_opt.cpp
     src/station_opt_hooks.cpp
@@ -503,6 +504,10 @@ target_compile_features(shader_dump_targets_test PRIVATE cxx_std_20)
 target_compile_definitions(shader_dump_targets_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(shader_dump_targets_test PRIVATE src)
 add_test(NAME shader_dump_targets COMMAND shader_dump_targets_test)
+
+add_executable(shader_opt_test tests/shader_opt_test.cpp)
+target_link_libraries(shader_opt_test PRIVATE EDPE_CORE d3dcompiler)
+add_test(NAME shader_opt COMMAND shader_opt_test)
 add_executable(sampler_bias_test tests/sampler_bias_test.cpp)
 target_link_libraries(sampler_bias_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME sampler_bias COMMAND sampler_bias_test)

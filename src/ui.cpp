@@ -16,6 +16,7 @@
 #include "system_info.h"
 #include "discord_rpc.h"
 #include "update_checker.h"
+#include "shader_opt.h"
 #include "station_opt.h"
 #include "perf_overlay.h"
 #include "input_hook.h"
@@ -2731,6 +2732,57 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     static_cast<unsigned long long>(st.shadowDrawsSkipped));
                             }
                             ImGui::Unindent(14.0f * uiScale);
+                        }
+
+                        {
+                            bool defLightCull = cfg.deferredLightCullingEnabled;
+                            if (toggleSwitch("Deferred Light Back-Face Culling", &defLightCull, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.deferredLightCullingEnabled = defLightCull;
+                                edpe::shader_opt::setEnabled(
+                                    cfg.deferredLightCullingEnabled,
+                                    cfg.fastVolumetricSpotsEnabled,
+                                    cfg.fastSsaoEnabled);
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Lossless early discard of back-facing pixels in shadowed spot, shadowed rectangular, and tube deferred light shaders before EVSM shadow sampling and GGX shading.");
+
+                            bool fastVolSpots = cfg.fastVolumetricSpotsEnabled;
+                            if (toggleSwitch("Fast Volumetric Spotlights (4-Step)", &fastVolSpots, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.fastVolumetricSpotsEnabled = fastVolSpots;
+                                edpe::shader_opt::setEnabled(
+                                    cfg.deferredLightCullingEnabled,
+                                    cfg.fastVolumetricSpotsEnabled,
+                                    cfg.fastSsaoEnabled);
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Halves the inner raymarch step count (8 -> 4 midpoint steps) and simplifies axis projection in full-resolution volumetric spotlight fog.");
+
+                            bool fastSsao = cfg.fastSsaoEnabled;
+                            if (toggleSwitch("Fast SSAO (12-Tap Deinterleaved)", &fastSsao, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.fastSsaoEnabled = fastSsao;
+                                edpe::shader_opt::setEnabled(
+                                    cfg.deferredLightCullingEnabled,
+                                    cfg.fastVolumetricSpotsEnabled,
+                                    cfg.fastSsaoEnabled);
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Reduces the deinterleaved SSAO compute kernel from 24 taps (3x4) to 12 midpoint taps (3x2) while preserving full radius and AO intensity.");
+
+                            if (cfg.devMode) {
+                                const auto st = edpe::shader_opt::getStats();
+                                ImGui::TextDisabled(
+                                    "ShaderOpt: compiled=0x%X failed=0x%X swaps=[spot=%llu rect=%llu tube=%llu vol=%llu ssao=%llu]",
+                                    st.compiledMask,
+                                    st.failedMask,
+                                    static_cast<unsigned long long>(st.swaps[0]),
+                                    static_cast<unsigned long long>(st.swaps[1]),
+                                    static_cast<unsigned long long>(st.swaps[2]),
+                                    static_cast<unsigned long long>(st.swaps[3]),
+                                    static_cast<unsigned long long>(st.swaps[4]));
+                            }
                         }
 
                         if (!backend_active) ImGui::BeginDisabled();

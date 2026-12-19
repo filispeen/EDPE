@@ -16,6 +16,7 @@
 #include "gpu_pass_profiler.h"
 #include "celestial_motion.h"
 #include "station_motion.h"
+#include "shader_opt.h"
 #include "station_opt.h"
 #include "station_opt_draw_mask.h"
 #include "shader_probe.h"
@@ -17124,10 +17125,32 @@ static DispatchIndirectFn resolveOriginalDispatchIndirect(ID3D11DeviceContext* c
         reinterpret_cast<void*>(&observedDispatchIndirect), original_dispatch_indirect);
 }
 
+struct ScopedComputeShaderOptSwap {
+    ID3D11DeviceContext* ctx = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> origCs;
+    bool swapped = false;
+
+    explicit ScopedComputeShaderOptSwap(ID3D11DeviceContext* c) : ctx(c) {
+        if (!ctx || !edpe::shader_opt::isAnyComputeOptEnabled()) return;
+        ctx->CSGetShader(origCs.GetAddressOf(), nullptr, nullptr);
+        if (!origCs) return;
+        if (auto optCs = edpe::shader_opt::resolveComputeShader(origCs.Get())) {
+            ctx->CSSetShader(optCs.Get(), nullptr, 0);
+            swapped = true;
+        }
+    }
+    ~ScopedComputeShaderOptSwap() {
+        if (swapped && ctx && origCs) {
+            ctx->CSSetShader(origCs.Get(), nullptr, 0);
+        }
+    }
+};
+
 void STDMETHODCALLTYPE observedDispatch(
     ID3D11DeviceContext* context, UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) {
     const DispatchFn forward = resolveOriginalDispatch(context);
     if (!forward) return;
+    ScopedComputeShaderOptSwap csSwap(context);
     if (!s_gpu01_timer_active.load(std::memory_order_relaxed)) {
         forward(context, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
         return;
@@ -17144,6 +17167,7 @@ void STDMETHODCALLTYPE observedDispatchIndirect(
     ID3D11DeviceContext* context, ID3D11Buffer* pBufferForArgs, UINT AlignedByteOffsetForArgs) {
     const DispatchIndirectFn forward = resolveOriginalDispatchIndirect(context);
     if (!forward) return;
+    ScopedComputeShaderOptSwap csSwap(context);
     if (!s_gpu01_timer_active.load(std::memory_order_relaxed)) {
         forward(context, pBufferForArgs, AlignedByteOffsetForArgs);
         return;
@@ -17217,8 +17241,12 @@ void STDMETHODCALLTYPE observedPSSetShader(
     ID3D11ClassInstance* const* ppClassInstances,
     UINT NumClassInstances) {
     const PSSetShaderFn forward = resolveOriginalPSSetShader(context);
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> optPs;
+    if (pPixelShader && NumClassInstances == 0) {
+        optPs = edpe::shader_opt::resolvePixelShader(pPixelShader);
+    }
     if (forward) {
-        forward(context, pPixelShader, ppClassInstances, NumClassInstances);
+        forward(context, optPs ? optPs.Get() : pPixelShader, ppClassInstances, NumClassInstances);
     }
     if (s_gpu01_timer_active.load(std::memory_order_relaxed)) {
         s_gpu01_pass_timer.onPixelShaderBind(context, pPixelShader);
@@ -17802,6 +17830,10 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         dancer.setAnimSpeed(cfg.loadingScreenDancerSpeed);
         edpe::station_opt::setEnabled(cfg.optimizedStationsEnabled);
         edpe::station_opt::setSunShadowsEnabled(cfg.optimizedStationSunShadowsEnabled);
+        edpe::shader_opt::setEnabled(
+            cfg.deferredLightCullingEnabled,
+            cfg.fastVolumetricSpotsEnabled,
+            cfg.fastSsaoEnabled);
     }
     s_inside_main_scene.store(false, std::memory_order_release);
     if (!(flags & DXGI_PRESENT_TEST)) {

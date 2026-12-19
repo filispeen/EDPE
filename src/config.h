@@ -236,6 +236,9 @@ public:
         optimizedStationsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStations", 1, path.c_str()) != 0;
         optimizedStationSunShadowsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStationSunShadows", 1, path.c_str()) != 0;
         stateFilterEnabled = GetPrivateProfileIntW(L"Optimizations", L"StateFilter", 0, path.c_str()) != 0;
+        deferredLightCullingEnabled = GetPrivateProfileIntW(L"Optimizations", L"DeferredLightCulling", 0, path.c_str()) != 0;
+        fastVolumetricSpotsEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastVolumetricSpots", 0, path.c_str()) != 0;
+        fastSsaoEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastSsao", 0, path.c_str()) != 0;
         emissiveReactiveEnabled = GetPrivateProfileIntW(L"Motion", L"EmissiveReactive", 1, path.c_str()) != 0;
         GetPrivateProfileStringW(L"Motion", L"EmissiveReactiveScale", L"0.85", buf, 64, path.c_str());
         emissiveReactiveScale = static_cast<float>(_wtof(buf));
@@ -540,6 +543,9 @@ public:
         appendBool("OptimizedStations", optimizedStationsEnabled);
         appendBool("OptimizedStationSunShadows", optimizedStationSunShadowsEnabled);
         appendBool("StateFilter", stateFilterEnabled);
+        appendBool("DeferredLightCulling", deferredLightCullingEnabled);
+        appendBool("FastVolumetricSpots", fastVolumetricSpotsEnabled);
+        appendBool("FastSsao", fastSsaoEnabled);
 
         appendSection("Overlay");
         appendBool("ShowPerfOverlay", showPerfOverlay);
@@ -1179,6 +1185,9 @@ public:
     bool optimizedStationsEnabled = true;
     bool optimizedStationSunShadowsEnabled = true;
     bool stateFilterEnabled = false;
+    bool deferredLightCullingEnabled = false;
+    bool fastVolumetricSpotsEnabled = false;
+    bool fastSsaoEnabled = false;
     bool emissiveReactiveEnabled = true;
     float emissiveReactiveScale = 0.85f;
 

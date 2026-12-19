@@ -8,6 +8,7 @@
 #include "max_frame_latency.h"
 #include "sampler_bias_manager.h"
 #include "shader_dump_targets.h"
+#include "shader_opt.h"
 #include "shader_probe.h"
 #include "system_dll.h"
 #include "vtable_hook.h"
@@ -231,6 +232,8 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
         const auto hash = EdpeShaderHash(bytecode, size);
         (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
         maybeDumpDevTargetShader(edpe::ShaderDumpStage::Pixel, hash, bytecode, size);
+        edpe::shader_opt::onPixelShaderCreated(
+            device, hash, *shader, original_create_pixel_shader.load(std::memory_order_acquire));
         if (size <= 65536) {
             (*shader)->SetPrivateData(kEdpePixelBytecodeGuid, static_cast<UINT>(size), bytecode);
             const uint8_t frostedBackdrop = edpe::isFrostedBackdropPixelShader(bytecode, size) ? 1u : 0u;
@@ -256,6 +259,8 @@ HRESULT STDMETHODCALLTYPE observedCreateComputeShader(ID3D11Device* device,
         const auto hash = EdpeShaderHash(bytecode, size);
         (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
         maybeDumpDevTargetShader(edpe::ShaderDumpStage::Compute, hash, bytecode, size);
+        edpe::shader_opt::onComputeShaderCreated(
+            device, hash, *shader, original_create_compute_shader.load(std::memory_order_acquire));
     }
     return result;
 }
