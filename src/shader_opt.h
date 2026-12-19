@@ -73,7 +73,7 @@ struct ShaderOptStats {
 };
 
 void setEnabled(bool deferredLightCulling, bool fastVolumetricSpots, bool fastSsao, bool fastClusteredIbl,
-    bool fastRingVolumetrics = false, bool fastRingSprites = false, bool fastCockpitGlass = false) noexcept;
+    bool fastRingVolumetrics, bool fastRingSprites, bool fastCockpitGlass) noexcept;
 bool isGroupEnabled(ShaderOptGroup group) noexcept;
 bool isAnyPixelOptEnabled() noexcept;
 bool isAnyComputeOptEnabled() noexcept;
