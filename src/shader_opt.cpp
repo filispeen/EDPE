@@ -4,6 +4,7 @@
 #include <cstring>
 
 #ifdef _WIN32
+#include "d3d_compile_flags.h"
 #include "log.h"
 #include "shader_cache.h"
 #include "shader_probe.h"
@@ -1013,7 +1014,7 @@ void onPixelShaderCreated(ID3D11Device* device, uint64_t hash,
     Microsoft::WRL::ComPtr<ID3DBlob> err;
     const HRESULT cHr = edpe::compileShaderCached(
         src, std::strlen(src), entry.name, nullptr, nullptr,
-        entry.entryPoint, entry.targetProfile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+        entry.entryPoint, entry.targetProfile, edpe::d3dCompileOptFlags(), 0,
         &code, &err);
     if (FAILED(cHr) || !code || !code->GetBufferPointer() || code->GetBufferSize() == 0) {
         s_failed_mask.fetch_or(1u << static_cast<uint32_t>(idx), std::memory_order_relaxed);
@@ -1067,7 +1068,7 @@ void onComputeShaderCreated(ID3D11Device* device, uint64_t hash,
     Microsoft::WRL::ComPtr<ID3DBlob> err;
     const HRESULT cHr = edpe::compileShaderCached(
         src, std::strlen(src), entry.name, nullptr, nullptr,
-        entry.entryPoint, entry.targetProfile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+        entry.entryPoint, entry.targetProfile, edpe::d3dCompileOptFlags(), 0,
         &code, &err);
     if (FAILED(cHr) || !code || !code->GetBufferPointer() || code->GetBufferSize() == 0) {
         s_failed_mask.fetch_or(1u << static_cast<uint32_t>(idx), std::memory_order_relaxed);
