@@ -245,7 +245,7 @@ Every Tier 1 and Tier 2 candidate in `docs/game-optimization-opportunities.md` w
 - `GPU-02` (implemented, default on): `[Optimizations] StateFilter=1` filters `92.7%` to `94.7%` of redundant `PSSetSamplers` binds (roughly 1,170 to 1,380 calls per frame). It works with RTSS and disables itself when a chained DXGI proxy is detected.
 - `GPU-05` (implemented, default on): The Phase 1 probe (`PID 3308`, 43/43 windows) showed Pass 06 Cascade 2 accounts for `38.6%` median draws and `53.6%` median `DirShd` GPU time (`0.31` to `0.47 ms`). Phase 2 (`CopyResource` + `SV_Depth` restore, near-stationary `1/4` cadence with settle cooldown) verified `GO` on `PID 15640`, saving `-0.21` to `-0.30 ms` GPU and about 75% of C2 draws when stationary, with `0 ms` copy overhead and no flicker in flight (`fb=0`).
 - `CPU-01` (implemented): Fixed `Unmap5376` per-frame `memoSameProj` under jitter, added `lateHit` memoization, ABA-safe `BS` shadow tracking, and a lock-free `WeaponMotionTracker` fast path (`PID 6012` vs `10996`: `u5376` `-68.4%`, `CPU map` `-53.6%`).
-- `VIS-02` (implemented, opt-in `[Quality] ShadowAtlasPrecision=0|1|2`): Verified in `R32` mode (`PID 9528`, 21,552 frames, `0` errors or copy mismatches, `companionRS=0`). Defaults to `0` while Linux/Proton DXVK testing is in progress; exposed as `Sun Shadow Precision` under `F5 > Upscaling & FPS`.
+- `VIS-02` (implemented, default on `[Quality] ShadowAtlasPrecision=2`): Verified in `R32` (`D32F`) mode on Windows 11 (`PID 9528`, RTX 3060, 21,552 frames) and Linux/Proton DXVK (RX 9070 XT RADV `PID 1044`, 126,320 frames; AMD BC-250 RADV `PID 596`/`628`, ~198k frames combined) with `0` errors or copy mismatches and `companionRS=0`. Exposed as `Sun Shadow Precision` (`0` = 16-bit Vanilla, `1` = `D24S8`, `2` = `D32F`) under `F5 > Upscaling & FPS`.
 - `FG-01` and `PLAT-04` (implemented, unit-tested): Coalesced `D3D11D3D12Bridge::waitAllGpuIdle()` across resize bursts, reused the `D3D12ProxyPresenter` HWND across FG toggles, added `[Linux] VramHeadroomMB` (`IDXGIAdapter3::QueryVideoMemoryInfo`), and added a D3D12-to-D3D11 shared texture fallback.
 - Ruled `NO-GO`: `GPU-03` (`EnvRad` measured `0.04` to `0.14 ms` with zero 1 Hz spikes on `PID 16732`) and `MEM-01` / `GPU-04` Phase 2 (`PID 17844`, 34,331 frames in Scene E: `0` `edpe=1` spikes, `GPU-04` `UpdateSubresource` at only `3.00/f` / `~0.0025 ms/f`; actual stutters are Cobra's blocking `Map(READ)` at `71.9%` and `CreateTex2D` at `25.8%`). The Phase 1 `DEV=1` probe stays in `src/stutter_probe.h`.
 - UI and defaults (`edpe.ini`, `src/ui.cpp`): All eight verified `[Optimizations]` toggles default to `1` (`true`) and sit inside a `DEV=1`-only `ImGui::CollapsingHeader("Pipeline & Shader Optimizations")` so the default menu stays uncluttered.
@@ -321,16 +321,6 @@ Every Tier 1 and Tier 2 candidate in `docs/game-optimization-opportunities.md` w
 | `fg_integration` | ✅ D3D11+D3D12 test | End-to-end `FgRuntime` proxy swapchain, pause stand-down, and `ResizeBuffers` recovery |
 | `linear_blit_pass` | ✅ WARP GPU test | Fullscreen linear blit for borderless display-resolution scaling |
 | `ngx_streamline_interop` | ✅ NGX+Streamline test | NGX + Streamline coexistence test *(built when both NGX and Streamline SDKs are present)* |
-| `shader_opt` | ✅ Unit + WARP test | `GPU-01` & `GPU-06` SM 5.0 shader replacement compilation, toggle dispatch, and hash matching |
-| `shader_dump_targets` | ✅ Unit test | Universal `[Overlay] DumpShaders` DXBC/ASM target filtering |
-| `shadow_atlas_probe` | ✅ Unit test | `VIS-02` `DEV=1` D16 sun-shadow atlas probe state machine |
-| `shadow_atlas_upgrade` | ✅ Unit test | `VIS-02` `R24G8`/`R32` descriptor promotion, companion RS, and copy-mismatch fail-open |
-| `shadow_cascade_probe` | ✅ Unit test | `GPU-05` Phase 1 Pass 06 `C0/C1/C2/Other` viewport classification and 300f aggregation |
-| `shadow_cascade_amortize` | ✅ Unit test | `GPU-05` Phase 2 adaptive `C2` amortization state machine, settle cooldown, and fail-open guards |
-| `stutter_probe` | ✅ Unit test | `MEM-01` / `GPU-04` read-only `DEV=1` QPC spike aggregator and zero-collision eligibility audit |
-| `amd_antilag2_dx12` | ✅ Unit test | Phase 17.4 FG-coupled AMD Anti-Lag 2 DX12 lifecycle and `maxFPS=0` ownership |
-| `waitable_swapchain` | ✅ Unit test | Phase 17.4 opt-in borderless Waitable SwapChain timeout and watchdog guards |
-| `intel_xell` | ✅ Unit test | Phase 17.5 D3D12-only Intel XeLL backend capability gating and fail-open lifecycle |
 | `shader_opt` | ✅ Unit + WARP test | `GPU-01` & `GPU-06` SM 5.0 shader replacement compilation, toggle dispatch, and hash matching |
 | `shader_dump_targets` | ✅ Unit test | Universal `[Overlay] DumpShaders` DXBC/ASM target filtering |
 | `shadow_atlas_probe` | ✅ Unit test | `VIS-02` `DEV=1` D16 sun-shadow atlas probe state machine |

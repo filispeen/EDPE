@@ -244,7 +244,7 @@ public:
         fastCockpitGlassEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastCockpitGlass", 1, path.c_str()) != 0;
         amortizeSunShadowC2Enabled = GetPrivateProfileIntW(L"Optimizations", L"AmortizeSunShadowC2", 1, path.c_str()) != 0;
         shadowAtlasPrecision = std::clamp(
-            static_cast<int>(GetPrivateProfileIntW(L"Quality", L"ShadowAtlasPrecision", 0, path.c_str())),
+            static_cast<int>(GetPrivateProfileIntW(L"Quality", L"ShadowAtlasPrecision", 2, path.c_str())),
             0, 2);
         if (!shadowAtlasPrecisionActiveLocked) {
             shadowAtlasPrecisionActive = shadowAtlasPrecision;
@@ -1230,9 +1230,9 @@ public:
     bool fastRingVolumetricsEnabled = true;
     bool fastCockpitGlassEnabled = true;
     bool amortizeSunShadowC2Enabled = true;
-    // [Quality] VIS-02 directional sun-shadow atlas precision (0=Off, 1=R24G8, 2=R32; restart required).
-    int shadowAtlasPrecision = 0;
-    int shadowAtlasPrecisionActive = 0;
+    // [Quality] VIS-02 directional sun-shadow atlas precision (0=Off, 1=R24G8, 2=R32 default; restart required).
+    int shadowAtlasPrecision = 2;
+    int shadowAtlasPrecisionActive = 2;
     bool shadowAtlasPrecisionActiveLocked = false;
     bool emissiveReactiveEnabled = true;
     float emissiveReactiveScale = 0.85f;
