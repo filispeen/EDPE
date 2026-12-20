@@ -2736,74 +2736,6 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
 
                         {
-                            auto syncShaderOpt = [&]() {
-                                edpe::shader_opt::setEnabled(
-                                    cfg.deferredLightCullingEnabled,
-                                    cfg.fastVolumetricSpotsEnabled,
-                                    cfg.fastSsaoEnabled,
-                                    cfg.fastClusteredIblEnabled,
-                                    cfg.fastRingVolumetricsEnabled,
-                                    cfg.fastCockpitGlassEnabled);
-                                cfg.save();
-                            };
-
-                            bool defLightCull = cfg.deferredLightCullingEnabled;
-                            if (toggleSwitch("Deferred Tube Light Horizon Culling", &defLightCull, mStyle.useSwitches, mStyle, uiScale)) {
-                                cfg.deferredLightCullingEnabled = defLightCull;
-                                syncShaderOpt();
-                            }
-                            setItemTooltipAllowDisabled(
-                                "Lossless early discard of back-facing pixels in deferred tube area light shading before capsule representative-point and GGX evaluation.");
-
-                            bool fastVolSpots = cfg.fastVolumetricSpotsEnabled;
-                            if (toggleSwitch("Fast Volumetric Spotlights (4-Step)", &fastVolSpots, mStyle.useSwitches, mStyle, uiScale)) {
-                                cfg.fastVolumetricSpotsEnabled = fastVolSpots;
-                                syncShaderOpt();
-                            }
-                            setItemTooltipAllowDisabled(
-                                "Halves the inner raymarch step count (8 -> 4 midpoint steps) and simplifies axis projection in full-resolution volumetric spotlight fog.");
-
-                            bool fastSsao = cfg.fastSsaoEnabled;
-                            if (toggleSwitch("Fast SSAO (12-Tap Deinterleaved)", &fastSsao, mStyle.useSwitches, mStyle, uiScale)) {
-                                cfg.fastSsaoEnabled = fastSsao;
-                                syncShaderOpt();
-                            }
-                            setItemTooltipAllowDisabled(
-                                "Reduces the deinterleaved SSAO compute kernel from 24 taps (3x4) to 12 midpoint taps (3x2) while preserving full radius and AO intensity.");
-
-                            bool fastIbl = cfg.fastClusteredIblEnabled;
-                            if (toggleSwitch("Fast Clustered IBL (Tetrahedral SH)", &fastIbl, mStyle.useSwitches, mStyle, uiScale)) {
-                                cfg.fastClusteredIblEnabled = fastIbl;
-                                syncShaderOpt();
-                            }
-                            setItemTooltipAllowDisabled(
-                                "Replaces 8-corner trilinear SH irradiance probe interpolation with C0-continuous 4-corner tetrahedral interpolation in clustered deferred IBL, halving SH grid memory traffic.");
-
-                            bool fastRingVol = cfg.fastRingVolumetricsEnabled;
-                            if (toggleSwitch("Fast Ring Volumetrics", &fastRingVol, mStyle.useSwitches, mStyle, uiScale)) {
-                                cfg.fastRingVolumetricsEnabled = fastRingVol;
-                                syncShaderOpt();
-                            }
-                            setItemTooltipAllowDisabled(
-                                "Optimizes quarter-res and full-res asteroid ring volumetric dust raymarchers with ray-miss early-out, zero-density shadow skip, 4-gather bilinear MSM, transmittance early termination, and a static Halton5 LUT.");
-
-                            bool fastCockpitGlass = cfg.fastCockpitGlassEnabled;
-                            if (toggleSwitch("Fast Cockpit Glass", &fastCockpitGlass, mStyle.useSwitches, mStyle, uiScale)) {
-                                cfg.fastCockpitGlassEnabled = fastCockpitGlass;
-                                syncShaderOpt();
-                            }
-                            setItemTooltipAllowDisabled(
-                                "Replaces duplicated 16-gather bicubic B-spline MSM shadow lookups with a shared 4-gather bilinear MSM filter across up to 2 shadow cascades in cockpit canopy glass.");
-
-                            bool amortizeC2 = cfg.amortizeSunShadowC2Enabled;
-                            if (toggleSwitch("Amortize Far Sun Shadow (C2)", &amortizeC2, mStyle.useSwitches, mStyle, uiScale)) {
-                                cfg.amortizeSunShadowC2Enabled = amortizeC2;
-                                ContextCensusSetAmortizeSunShadowC2(cfg.amortizeSunShadowC2Enabled);
-                                cfg.save();
-                            }
-                            setItemTooltipAllowDisabled(
-                                "Adaptively caches and reuses the distant directional sun-shadow cascade (C2) via CopySubresourceRegion: full 1/1 updates during fast camera motion, 1/2 during slow motion, and 1/4 when stationary. Near/mid cascades (C0/C1) always render every frame.");
-
                             static const char* kShadowPrecItems[] = {
                                 "Off (16-bit Vanilla)",
                                 "24-bit (D24S8)",
@@ -2832,28 +2764,110 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
 
                             if (cfg.devMode) {
-                                const auto st = edpe::shader_opt::getStats();
-                                ImGui::TextDisabled(
-                                    "ShaderOpt: compiled=0x%X failed=0x%X swaps=[tube=%llu vol=%llu ssao=%llu ibl=%llu]",
-                                    st.compiledMask,
-                                    st.failedMask,
-                                    static_cast<unsigned long long>(st.swaps[0]),
-                                    static_cast<unsigned long long>(st.swaps[1]),
-                                    static_cast<unsigned long long>(st.swaps[2]),
-                                    static_cast<unsigned long long>(st.swaps[3]));
-                                ImGui::TextDisabled(
-                                    "  Phase2 swaps=[ringQ=%llu ringF=%llu glass=%llu]",
-                                    static_cast<unsigned long long>(st.swaps[4]),
-                                    static_cast<unsigned long long>(st.swaps[5]),
-                                    static_cast<unsigned long long>(st.swaps[6]));
-                                const auto& visReg = edpe::vis02::ShadowAtlasUpgradeRegistry::instance();
-                                ImGui::TextDisabled(
-                                    "ShadowAtlas: active=%s promoted=%zu companionRS=%zu copyMismatch=%d",
-                                    edpe::vis02::shadowAtlasPrecisionModeName(
-                                        edpe::vis02::sanitizeShadowAtlasPrecisionMode(cfg.shadowAtlasPrecisionActive)),
-                                    visReg.promotedTextureCount(),
-                                    visReg.companionRsCount(),
-                                    visReg.copyMismatchDetected() ? 1 : 0);
+                                if (ImGui::CollapsingHeader("Pipeline & Shader Optimizations")) {
+                                    ImGui::Indent(14.0f * uiScale);
+
+                                    bool stateFilter = cfg.stateFilterEnabled;
+                                    if (toggleSwitch("Redundant Sampler State Filter", &stateFilter, mStyle.useSwitches, mStyle, uiScale)) {
+                                        cfg.stateFilterEnabled = stateFilter;
+                                        cfg.save();
+                                    }
+                                    setItemTooltipAllowDisabled(
+                                        "Filters redundant D3D11 PSSetSamplers binds on the immediate context (auto-disabled when a chained DXGI proxy is detected).");
+
+                                    auto syncShaderOpt = [&]() {
+                                        edpe::shader_opt::setEnabled(
+                                            cfg.deferredLightCullingEnabled,
+                                            cfg.fastVolumetricSpotsEnabled,
+                                            cfg.fastSsaoEnabled,
+                                            cfg.fastClusteredIblEnabled,
+                                            cfg.fastRingVolumetricsEnabled,
+                                            cfg.fastCockpitGlassEnabled);
+                                        cfg.save();
+                                    };
+
+                                    bool defLightCull = cfg.deferredLightCullingEnabled;
+                                    if (toggleSwitch("Deferred Tube Light Horizon Culling", &defLightCull, mStyle.useSwitches, mStyle, uiScale)) {
+                                        cfg.deferredLightCullingEnabled = defLightCull;
+                                        syncShaderOpt();
+                                    }
+                                    setItemTooltipAllowDisabled(
+                                        "Lossless early discard of back-facing pixels in deferred tube area light shading before capsule representative-point and GGX evaluation.");
+
+                                    bool fastVolSpots = cfg.fastVolumetricSpotsEnabled;
+                                    if (toggleSwitch("Fast Volumetric Spotlights (4-Step)", &fastVolSpots, mStyle.useSwitches, mStyle, uiScale)) {
+                                        cfg.fastVolumetricSpotsEnabled = fastVolSpots;
+                                        syncShaderOpt();
+                                    }
+                                    setItemTooltipAllowDisabled(
+                                        "Halves the inner raymarch step count (8 -> 4 midpoint steps) and simplifies axis projection in full-resolution volumetric spotlight fog.");
+
+                                    bool fastSsao = cfg.fastSsaoEnabled;
+                                    if (toggleSwitch("Fast SSAO (12-Tap Deinterleaved)", &fastSsao, mStyle.useSwitches, mStyle, uiScale)) {
+                                        cfg.fastSsaoEnabled = fastSsao;
+                                        syncShaderOpt();
+                                    }
+                                    setItemTooltipAllowDisabled(
+                                        "Reduces the deinterleaved SSAO compute kernel from 24 taps (3x4) to 12 midpoint taps (3x2) while preserving full radius and AO intensity.");
+
+                                    bool fastIbl = cfg.fastClusteredIblEnabled;
+                                    if (toggleSwitch("Fast Clustered IBL (Tetrahedral SH)", &fastIbl, mStyle.useSwitches, mStyle, uiScale)) {
+                                        cfg.fastClusteredIblEnabled = fastIbl;
+                                        syncShaderOpt();
+                                    }
+                                    setItemTooltipAllowDisabled(
+                                        "Replaces 8-corner trilinear SH irradiance probe interpolation with C0-continuous 4-corner tetrahedral interpolation in clustered deferred IBL, halving SH grid memory traffic.");
+
+                                    bool fastRingVol = cfg.fastRingVolumetricsEnabled;
+                                    if (toggleSwitch("Fast Ring Volumetrics", &fastRingVol, mStyle.useSwitches, mStyle, uiScale)) {
+                                        cfg.fastRingVolumetricsEnabled = fastRingVol;
+                                        syncShaderOpt();
+                                    }
+                                    setItemTooltipAllowDisabled(
+                                        "Optimizes quarter-res and full-res asteroid ring volumetric dust raymarchers with ray-miss early-out, zero-density shadow skip, 4-gather bilinear MSM, transmittance early termination, and a static Halton5 LUT.");
+
+                                    bool fastCockpitGlass = cfg.fastCockpitGlassEnabled;
+                                    if (toggleSwitch("Fast Cockpit Glass", &fastCockpitGlass, mStyle.useSwitches, mStyle, uiScale)) {
+                                        cfg.fastCockpitGlassEnabled = fastCockpitGlass;
+                                        syncShaderOpt();
+                                    }
+                                    setItemTooltipAllowDisabled(
+                                        "Replaces duplicated 16-gather bicubic B-spline MSM shadow lookups with a shared 4-gather bilinear MSM filter across up to 2 shadow cascades in cockpit canopy glass.");
+
+                                    bool amortizeC2 = cfg.amortizeSunShadowC2Enabled;
+                                    if (toggleSwitch("Amortize Far Sun Shadow (C2)", &amortizeC2, mStyle.useSwitches, mStyle, uiScale)) {
+                                        cfg.amortizeSunShadowC2Enabled = amortizeC2;
+                                        ContextCensusSetAmortizeSunShadowC2(cfg.amortizeSunShadowC2Enabled);
+                                        cfg.save();
+                                    }
+                                    setItemTooltipAllowDisabled(
+                                        "Adaptively caches and reuses the distant directional sun-shadow cascade (C2) via CopyResource + SV_Depth restore when near-stationary (1/4 rate), reverting immediately to full 1/1 updates during camera motion or turns. Near/mid cascades (C0/C1) always render every frame.");
+
+                                    const auto st = edpe::shader_opt::getStats();
+                                    ImGui::TextDisabled(
+                                        "ShaderOpt: compiled=0x%X failed=0x%X swaps=[tube=%llu vol=%llu ssao=%llu ibl=%llu]",
+                                        st.compiledMask,
+                                        st.failedMask,
+                                        static_cast<unsigned long long>(st.swaps[0]),
+                                        static_cast<unsigned long long>(st.swaps[1]),
+                                        static_cast<unsigned long long>(st.swaps[2]),
+                                        static_cast<unsigned long long>(st.swaps[3]));
+                                    ImGui::TextDisabled(
+                                        "  Phase2 swaps=[ringQ=%llu ringF=%llu glass=%llu]",
+                                        static_cast<unsigned long long>(st.swaps[4]),
+                                        static_cast<unsigned long long>(st.swaps[5]),
+                                        static_cast<unsigned long long>(st.swaps[6]));
+                                    const auto& visReg = edpe::vis02::ShadowAtlasUpgradeRegistry::instance();
+                                    ImGui::TextDisabled(
+                                        "ShadowAtlas: active=%s promoted=%zu companionRS=%zu copyMismatch=%d",
+                                        edpe::vis02::shadowAtlasPrecisionModeName(
+                                            edpe::vis02::sanitizeShadowAtlasPrecisionMode(cfg.shadowAtlasPrecisionActive)),
+                                        visReg.promotedTextureCount(),
+                                        visReg.companionRsCount(),
+                                        visReg.copyMismatchDetected() ? 1 : 0);
+
+                                    ImGui::Unindent(14.0f * uiScale);
+                                }
                             }
                         }
 

@@ -235,14 +235,14 @@ public:
         stationMotionEnabled = GetPrivateProfileIntW(L"Motion", L"StationMotion", 1, path.c_str()) != 0;
         optimizedStationsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStations", 1, path.c_str()) != 0;
         optimizedStationSunShadowsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStationSunShadows", 1, path.c_str()) != 0;
-        stateFilterEnabled = GetPrivateProfileIntW(L"Optimizations", L"StateFilter", 0, path.c_str()) != 0;
-        deferredLightCullingEnabled = GetPrivateProfileIntW(L"Optimizations", L"DeferredLightCulling", 0, path.c_str()) != 0;
-        fastVolumetricSpotsEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastVolumetricSpots", 0, path.c_str()) != 0;
-        fastSsaoEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastSsao", 0, path.c_str()) != 0;
-        fastClusteredIblEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastClusteredIbl", 0, path.c_str()) != 0;
-        fastRingVolumetricsEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastRingVolumetrics", 0, path.c_str()) != 0;
-        fastCockpitGlassEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastCockpitGlass", 0, path.c_str()) != 0;
-        amortizeSunShadowC2Enabled = GetPrivateProfileIntW(L"Optimizations", L"AmortizeSunShadowC2", 0, path.c_str()) != 0;
+        stateFilterEnabled = GetPrivateProfileIntW(L"Optimizations", L"StateFilter", 1, path.c_str()) != 0;
+        deferredLightCullingEnabled = GetPrivateProfileIntW(L"Optimizations", L"DeferredLightCulling", 1, path.c_str()) != 0;
+        fastVolumetricSpotsEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastVolumetricSpots", 1, path.c_str()) != 0;
+        fastSsaoEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastSsao", 1, path.c_str()) != 0;
+        fastClusteredIblEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastClusteredIbl", 1, path.c_str()) != 0;
+        fastRingVolumetricsEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastRingVolumetrics", 1, path.c_str()) != 0;
+        fastCockpitGlassEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastCockpitGlass", 1, path.c_str()) != 0;
+        amortizeSunShadowC2Enabled = GetPrivateProfileIntW(L"Optimizations", L"AmortizeSunShadowC2", 1, path.c_str()) != 0;
         shadowAtlasPrecision = std::clamp(
             static_cast<int>(GetPrivateProfileIntW(L"Quality", L"ShadowAtlasPrecision", 0, path.c_str())),
             0, 2);
@@ -1215,14 +1215,14 @@ public:
     bool stationMotionEnabled = true;
     bool optimizedStationsEnabled = true;
     bool optimizedStationSunShadowsEnabled = true;
-    bool stateFilterEnabled = false;
-    bool deferredLightCullingEnabled = false;
-    bool fastVolumetricSpotsEnabled = false;
-    bool fastSsaoEnabled = false;
-    bool fastClusteredIblEnabled = false;
-    bool fastRingVolumetricsEnabled = false;
-    bool fastCockpitGlassEnabled = false;
-    bool amortizeSunShadowC2Enabled = false;
+    bool stateFilterEnabled = true;
+    bool deferredLightCullingEnabled = true;
+    bool fastVolumetricSpotsEnabled = true;
+    bool fastSsaoEnabled = true;
+    bool fastClusteredIblEnabled = true;
+    bool fastRingVolumetricsEnabled = true;
+    bool fastCockpitGlassEnabled = true;
+    bool amortizeSunShadowC2Enabled = true;
     // [Quality] VIS-02 directional sun-shadow atlas precision (0=Off, 1=R24G8, 2=R32; restart required).
     int shadowAtlasPrecision = 0;
     int shadowAtlasPrecisionActive = 0;
