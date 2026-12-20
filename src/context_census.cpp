@@ -657,7 +657,7 @@ static unsigned long long s_last_true_camera_frame = ~0ull;
 static bool s_probe_seen_this_frame = false;
 static unsigned s_consecutive_fallback_frames = 0;
 static std::mutex s_jump_trap_mutex;
-static edpe::JumpDebugTrap<180> s_jump_debug_trap{};
+static edpe::JumpDebugTrap<> s_jump_debug_trap{};
 static edpe::RenderDocTrap s_jump_rdoc_trap{};
 static std::atomic<bool> s_trap_resized_since_last_eval{false};
 static std::atomic<uint64_t> s_trap_prev_present_scene_seq{0};

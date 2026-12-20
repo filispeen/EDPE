@@ -181,14 +181,14 @@ inline void formatJumpFrameLine(const JumpFrameSample& s,
         suffix);
 }
 
-template <size_t Capacity = 180>
+template <size_t Capacity = 480>
 class JumpDebugTrap {
     static_assert(Capacity >= 6, "JumpDebugTrap capacity must hold at least 6 frames");
 
 public:
     static constexpr size_t kDefaultHistoryWindow = 6;   // [N-5 .. N]
     static constexpr uint32_t kDefaultPostDumpFrames = 2; // N+1, N+2
-    static constexpr size_t kDefaultManualWindow = 90;
+    static constexpr size_t kDefaultManualWindow = 360;
     static constexpr uint64_t kDefaultCooldownMs = 3000;
 
     explicit JumpDebugTrap(uint64_t cooldownMs = kDefaultCooldownMs) noexcept
@@ -262,14 +262,15 @@ public:
         return kJumpAnomalyNone;
     }
 
-    /// Dumps up to the last 90 frames in chronological order with a [JUMP-TRAP MANUAL] header
-    /// and annotations for any non-zero anomaly masks or peak moveDist/rotDeg frames.
+    /// Dumps up to the last kDefaultManualWindow (360) frames in chronological order with a
+    /// [JUMP-TRAP MANUAL] header and annotations for any non-zero anomaly masks or peak frames.
     template <typename EmitFn>
     size_t triggerManualDump(uint64_t nowMs, EmitFn&& emitLine) {
         lastTriggerMs_[7] = nowMs;
         hasTriggered_[7] = true;
 
-        const size_t window = std::min(count_, kDefaultManualWindow);
+        const size_t maxWindow = std::min(Capacity, kDefaultManualWindow);
+        const size_t window = std::min(count_, maxWindow);
         char lineBuf[512]{};
         if (window == 0) {
             std::snprintf(lineBuf, sizeof(lineBuf),

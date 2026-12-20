@@ -205,7 +205,9 @@ int testPerClassCooldown() {
 }
 
 int testManualDump120Frames() {
-    edpe::JumpDebugTrap<180> trap(3000);
+    edpe::JumpDebugTrap<> trap(3000);
+    static_assert(edpe::JumpDebugTrap<>::capacity() == 480, "Default ring buffer should hold 480 frames");
+    static_assert(edpe::JumpDebugTrap<>::kDefaultManualWindow == 360, "Default manual dump window should be 360 frames");
     std::vector<std::string> lines;
     auto emit = [&](const char* line) { lines.emplace_back(line); };
 
@@ -214,36 +216,45 @@ int testManualDump120Frames() {
     if (lines.size() != 1 || lines[0].find("[JUMP-TRAP MANUAL]") == std::string::npos) return 61;
     lines.clear();
 
-    // Record 120 clean frames with distinct peak moveDist at frame 80 and peak rotDeg at frame 105.
-    for (uint64_t f = 1; f <= 120; ++f) {
+    // Record 420 clean frames with distinct peak moveDist at frame 180 and peak rotDeg at frame 395.
+    for (uint64_t f = 1; f <= 420; ++f) {
         auto s = makeCleanSample(f);
         s.moveDist = 0.2f;
         s.rotDeg = 0.1f;
-        if (f == 80) s.moveDist = 42.5f;
-        if (f == 105) s.rotDeg = 17.25f;
-        if (trap.recordFrame(s, f * 16, emit) != edpe::kJumpAnomalyNone) return 62;
+        if (f == 180) s.moveDist = 42.5f;
+        if (f == 395) s.rotDeg = 17.25f;
+        if (trap.recordFrame(s, f * 8, emit) != edpe::kJumpAnomalyNone) return 62;
     }
     if (!lines.empty()) return 63;
 
-    const size_t dumped = trap.triggerManualDump(120 * 16, emit);
-    if (dumped != 90) return 64;
-    if (lines.size() != 91) return 65; // 1 header + 90 frame lines
+    const size_t dumped = trap.triggerManualDump(420 * 8, emit);
+    if (dumped != 360) return 64;
+    if (lines.size() != 361) return 65; // 1 header + 360 frame lines
 
-    // Header must summarize range 31..120 and both peaks.
+    // Header must summarize range 61..420 and both peaks.
     if (lines[0].find("[JUMP-TRAP MANUAL]") == std::string::npos) return 66;
-    if (lines[0].find("range=31..120") == std::string::npos) return 67;
-    if (lines[0].find("peakMv=42.500@f80") == std::string::npos) return 68;
-    if (lines[0].find("peakRot=17.250@f105") == std::string::npos) return 69;
+    if (lines[0].find("range=61..420") == std::string::npos) return 67;
+    if (lines[0].find("peakMv=42.500@f180") == std::string::npos) return 68;
+    if (lines[0].find("peakRot=17.250@f395") == std::string::npos) return 69;
 
-    // Verify chronological order 31..120 and peak annotations.
-    for (size_t i = 0; i < 90; ++i) {
-        const uint64_t expectedFrame = 31 + i;
+    // Verify chronological order 61..420 and peak annotations.
+    for (size_t i = 0; i < 360; ++i) {
+        const uint64_t expectedFrame = 61 + i;
         const std::string token = " f=" + std::to_string(expectedFrame) + " ";
         if (lines[1 + i].find(token) == std::string::npos) return 70;
     }
-    if (lines[1 + (80 - 31)].find("<PEAK_MV>") == std::string::npos) return 71;
-    if (lines[1 + (105 - 31)].find("<PEAK_ROT>") == std::string::npos) return 72;
-    if (lines[90].find("MANUAL") == std::string::npos) return 73;
+    if (lines[1 + (180 - 61)].find("<PEAK_MV>") == std::string::npos) return 71;
+    if (lines[1 + (395 - 61)].find("<PEAK_ROT>") == std::string::npos) return 72;
+    if (lines[360].find("MANUAL") == std::string::npos) return 73;
+
+    // Verify smaller-capacity instantiation safely clamps manual dump window to Capacity.
+    edpe::JumpDebugTrap<120> smallTrap(3000);
+    lines.clear();
+    for (uint64_t f = 1; f <= 150; ++f) {
+        if (smallTrap.recordFrame(makeCleanSample(f), f * 8, emit) != edpe::kJumpAnomalyNone) return 74;
+    }
+    if (smallTrap.triggerManualDump(150 * 8, emit) != 120) return 75;
+    if (lines.size() != 121 || lines[0].find("range=31..150") == std::string::npos) return 76;
 
     return 0;
 }
