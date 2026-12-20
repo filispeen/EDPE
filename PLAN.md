@@ -191,11 +191,11 @@ Ensure seamless co-existence with **EDHM-UI / 3Dmigoto**, **ReShade (v5/v6)**, *
 
 ---
 
-### Game-Side Optimization Backlog (`docs/elite_dangerous_optimization_roadmap.md`)
+### Game-Side Optimization Backlog (`docs/game-optimization-opportunities.md` & `docs/elite_dangerous_optimization_roadmap.md`)
 Tracks prioritized D3D11/DXGI fixes and pipeline optimizations beyond the shipped Waves 1–4 internal optimizations, `station_opt`, `flare_stab.h`, and `tonemap_dither.h`:
-- **`P0` Quick Wins:** `PRES-01` (Native D3D11 Flip Model when FG is Off), `PRES-02` (Standalone D3D11 Low Latency / Phase 17.3), `PLAT-03` (`SetMaximumFrameLatency` fallback).
-- **`P1` High Impact:** `VIS-04` (hash-resilient EDHM HUD detection), `VIS-01` (post-sRGB TPDF dithering on >8-bit targets), `VIS-02` (Pass 06 shadow atlas precision), `GPU-01`/`GPU-02` (settlement/concourse pass simplification & extended state filtering), `PLAT-01`/`PLAT-02` (Linux/Proton DXVK VRAM & live interop profiling).
-- **`P2` Research Needed:** `VIS-03` (orbit lines), `GPU-03`/`GPU-04` (env probe/radar amortization & upload stall audit), `PRES-03` (optional 10-bit SDR swapchain).
+- **Completed Tier 1 & Tier 2 (`v0.10.0`, live-verified `GO`):** `PRES-01` (D3D11 Flip Model), `PRES-02` (Reflex / Anti-Lag 2 / XeLL), `PLAT-03` (`SetMaximumFrameLatency`), `GPU-01` (4 deferred/concourse shader opts, `-1.01 ms`), `GPU-02` (`StateFilter`, `92.7%–94.7%` redundant `PSSetSamplers` filtered), `CPU-01` (`Unmap5376` `-68.4%`), `PLAT-04` (`PLAT-01`/`PLAT-02` Linux/Proton VRAM headroom & shared texture fallback), `FG-01` (D3D11/D3D12 bridge sync & HWND reuse), `VIS-02` (opt-in Pass 06 `R24G8`/`R32` shadow atlas precision), `GPU-05` (adaptive Pass 06 `C2` shadow amortization, `-0.21` to `-0.30 ms` stationary), and `GPU-06` (`FastRingVolumetrics` `-1.54 ms` at 1440p + `FastCockpitGlass`).
+- **Empirically Closed (`NO-GO`):** `GPU-03` (`EnvRad` `0.04–0.14 ms`) and `MEM-01` / `GPU-04` Phase 2 (`UpdateSubresource` only `3.00/f`; Phase 1 `DEV=1` stutter probe retained).
+- **Remaining Tier 3 (`RESEARCH_GATE`):** `CULL-01` (Concourse/settlement interior culling), `CULL-02` (ring/scatter instancing audit), `ENG-01` (live runtime render-scale / DRS on `rva_resolver`), `MEM-02` (8 GB VRAM budget audit), `VIS-03` (AMD RDNA2/3 orbit-line AA), and `PRES-03` (optional 10-bit SDR swapchain); plus `VIS-04` under Phase 19.
 
 ---
 
