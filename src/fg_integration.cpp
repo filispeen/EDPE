@@ -494,6 +494,31 @@ int formatDestroyChildFailure(wchar_t (&out)[224], bool sent, DWORD err, DWORD_P
                       static_cast<unsigned long long>(res));
 }
 
+int formatFgInputsDiagLog(wchar_t (&out)[320], const FgInputsDiagFields& f) {
+    const wchar_t* tag = L"Off";
+    switch (f.backend) {
+    case FrameGenerationBackend::AmdFsrFg: tag = L"AmdFsrFg"; break;
+    case FrameGenerationBackend::NvidiaDlssG: tag = L"NvidiaDlssG"; break;
+    case FrameGenerationBackend::Off:
+    default: break;
+    }
+    return swprintf_s(
+        out,
+        L"EDPE FgRuntime: FG inputs backend=%ls lowResMv=%d dilated=%d viewmodelNearScale=%.4f onFoot=%d weaponMatched=%u hudlessFmt=%u bbRawFmt=%u bbCleanFmt=%u render=%ux%u out=%ux%u hdr=%d",
+        tag,
+        f.lowResMv ? 1 : 0,
+        f.dilated ? 1 : 0,
+        f.viewmodelNearScale,
+        f.onFoot ? 1 : 0,
+        f.weaponMatched,
+        f.hudlessFmt,
+        f.bbRawFmt,
+        f.bbCleanFmt,
+        f.renderW, f.renderH,
+        f.outW, f.outH,
+        f.isHdr ? 1 : 0);
+}
+
 void FgRuntime::hideOverlayWindow() {
     if (!overlayHwnd_ || !IsWindow(overlayHwnd_)) return;
     HWND parent = gameHwnd_ ? gameHwnd_ : overlayParentHwnd_;
@@ -899,9 +924,13 @@ void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
     lastValidRenderW_ = 0;
     lastValidRenderH_ = 0;
     missedSnapLogCount_ = 0;
-    hasLoggedDlssgInputs_ = false;
-    lastLoggedDlssgDilated_ = false;
+    hasLoggedFgInputs_ = false;
+    lastLoggedFgBackend_ = FrameGenerationBackend::Off;
+    lastLoggedFgLowResMv_ = false;
+    lastLoggedFgDilated_ = false;
     lastLoggedViewmodelNearScale_ = 1.0f;
+    lastLoggedFgOnFoot_ = false;
+    lastLoggedFgHasWeaponMatched_ = false;
 
     telemetry_.active = false;
     telemetry_.inGameVsyncActive = false;
@@ -1486,42 +1515,59 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         in.motionVectorsDilated = snap.motionVectorsDilated;
         in.isPauseOrMenu = !(in.depth != nullptr && in.motionVectors != nullptr);
         evalCtx.enabled = true;
-        if (manager_.selectedBackend() == FrameGenerationBackend::NvidiaDlssG) {
-            if (!hasLoggedDlssgInputs_ ||
-                snap.motionVectorsDilated != lastLoggedDlssgDilated_ ||
+        const auto selectedFgBackend = manager_.selectedBackend();
+        if (selectedFgBackend == FrameGenerationBackend::NvidiaDlssG ||
+            selectedFgBackend == FrameGenerationBackend::AmdFsrFg) {
+            const bool lowResMv = (renderW < bbDesc.Width) || (renderH < bbDesc.Height);
+            const bool hasWeaponMatched = (snap.weaponMatchedDraws > 0u);
+            if (!hasLoggedFgInputs_ ||
+                selectedFgBackend != lastLoggedFgBackend_ ||
+                lowResMv != lastLoggedFgLowResMv_ ||
+                snap.motionVectorsDilated != lastLoggedFgDilated_ ||
                 std::fabs(snap.viewmodelNearScale - lastLoggedViewmodelNearScale_) > 1e-3f ||
+                snap.onFootActive != lastLoggedFgOnFoot_ ||
+                hasWeaponMatched != lastLoggedFgHasWeaponMatched_ ||
                 hudlessRawFmt != lastLoggedHudlessFmt_ ||
                 bbDesc.Format != lastLoggedBbRawFmt_ ||
                 cleanFormat != lastLoggedBbCleanFmt_ ||
-                renderW != lastLoggedDlssgRenderW_ ||
-                renderH != lastLoggedDlssgRenderH_ ||
-                bbDesc.Width != lastLoggedDlssgOutW_ ||
-                bbDesc.Height != lastLoggedDlssgOutH_ ||
-                in.isHdr != lastLoggedDlssgHdr_) {
-                hasLoggedDlssgInputs_ = true;
-                lastLoggedDlssgDilated_ = snap.motionVectorsDilated;
+                renderW != lastLoggedFgRenderW_ ||
+                renderH != lastLoggedFgRenderH_ ||
+                bbDesc.Width != lastLoggedFgOutW_ ||
+                bbDesc.Height != lastLoggedFgOutH_ ||
+                in.isHdr != lastLoggedFgHdr_) {
+                hasLoggedFgInputs_ = true;
+                lastLoggedFgBackend_ = selectedFgBackend;
+                lastLoggedFgLowResMv_ = lowResMv;
+                lastLoggedFgDilated_ = snap.motionVectorsDilated;
                 lastLoggedViewmodelNearScale_ = snap.viewmodelNearScale;
+                lastLoggedFgOnFoot_ = snap.onFootActive;
+                lastLoggedFgHasWeaponMatched_ = hasWeaponMatched;
                 lastLoggedHudlessFmt_ = hudlessRawFmt;
                 lastLoggedBbRawFmt_ = bbDesc.Format;
                 lastLoggedBbCleanFmt_ = cleanFormat;
-                lastLoggedDlssgRenderW_ = renderW;
-                lastLoggedDlssgRenderH_ = renderH;
-                lastLoggedDlssgOutW_ = bbDesc.Width;
-                lastLoggedDlssgOutH_ = bbDesc.Height;
-                lastLoggedDlssgHdr_ = in.isHdr;
-                wchar_t dlssgMsg[256]{};
-                std::swprintf(
-                    dlssgMsg, 256,
-                    L"EDPE FgRuntime: DLSS-G inputs dilated=%d viewmodelNearScale=%.4f hudlessFmt=%u bbRawFmt=%u bbCleanFmt=%u render=%ux%u out=%ux%u hdr=%d",
-                    snap.motionVectorsDilated ? 1 : 0,
-                    snap.viewmodelNearScale,
-                    static_cast<unsigned>(hudlessRawFmt),
-                    static_cast<unsigned>(bbDesc.Format),
-                    static_cast<unsigned>(cleanFormat),
-                    renderW, renderH,
-                    bbDesc.Width, bbDesc.Height,
-                    in.isHdr ? 1 : 0);
-                EdpeLog(dlssgMsg);
+                lastLoggedFgRenderW_ = renderW;
+                lastLoggedFgRenderH_ = renderH;
+                lastLoggedFgOutW_ = bbDesc.Width;
+                lastLoggedFgOutH_ = bbDesc.Height;
+                lastLoggedFgHdr_ = in.isHdr;
+                FgInputsDiagFields fields{};
+                fields.backend = selectedFgBackend;
+                fields.lowResMv = lowResMv;
+                fields.dilated = snap.motionVectorsDilated;
+                fields.viewmodelNearScale = snap.viewmodelNearScale;
+                fields.onFoot = snap.onFootActive;
+                fields.weaponMatched = snap.weaponMatchedDraws;
+                fields.hudlessFmt = static_cast<uint32_t>(hudlessRawFmt);
+                fields.bbRawFmt = static_cast<uint32_t>(bbDesc.Format);
+                fields.bbCleanFmt = static_cast<uint32_t>(cleanFormat);
+                fields.renderW = renderW;
+                fields.renderH = renderH;
+                fields.outW = bbDesc.Width;
+                fields.outH = bbDesc.Height;
+                fields.isHdr = in.isHdr;
+                wchar_t fgDiagMsg[320]{};
+                formatFgInputsDiagLog(fgDiagMsg, fields);
+                EdpeLog(fgDiagMsg);
             }
         }
     } else {

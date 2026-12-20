@@ -1445,6 +1445,54 @@ int testViewmodelNearScaleAndNeighborFill(ID3D11Device* device, ID3D11DeviceCont
         if (std::fabs(mx) > 0.05f || std::fabs(my) > 0.05f) return 417;
     }
 
+    // Case 11: step 0b (!clampCockpit, weaponMotion == nullptr) must use onFootWeaponMaxZ()
+    // instead of hardcoded 0.60m. With lateral camera translation (20 px world MV) and
+    // zView = 1.0 m (rawDepth = 0.025):
+    //   - ADS (vmScale = 1.0 -> maxZ = 1.62 m): caught by step 0b -> MV=(0,0).
+    //   - Hip-fire (vmScale = 0.025/0.0675 -> maxZ = 0.60 m): skipped -> world MV (~20, 0).
+    {
+        edpe::CameraProjection camMoved = cam;
+        camMoved.worldFromView[3] = 5.0f;
+        const float z10Depth = 0.025f;
+        auto runStep0b = [&](std::uint32_t stencil, float activeVmScale, float& outMx, float& outMy) -> bool {
+            std::array<std::uint64_t, W * H> dsArr{};
+            dsArr.fill(packDs(z10Depth, stencil));
+            D3D11_SUBRESOURCE_DATA dsInit{dsArr.data(), W * sizeof(std::uint64_t), 0};
+            ComPtr<ID3D11Texture2D> dsTex;
+            ComPtr<ID3D11ShaderResourceView> dsSrv;
+            if (FAILED(device->CreateTexture2D(&dsDesc, &dsInit, &dsTex)) ||
+                FAILED(device->CreateShaderResourceView(dsTex.Get(), &dsSrvDesc, &dsSrv))) {
+                return false;
+            }
+            if (!pass.render(dsSrv.Get(), camMoved, cam, W, H,
+                    0.0f, 0.0f, 0.0f, 0.0f, false, nullptr,
+                    /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                    /*enableClassOutput=*/true, nullptr, nullptr, nullptr, 0u,
+                    /*clampCockpit=*/false, /*enableReactiveOutput=*/false, /*inSrv=*/false,
+                    nullptr, 0.85f, nullptr, /*keepPrevCanonicalDepth=*/false, nullptr,
+                    /*conservativeReactive=*/false, activeVmScale)) {
+                return false;
+            }
+            context->CopyResource(mvRb.Get(), pass.outputTexture());
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (FAILED(context->Map(mvRb.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+            const auto* r2 = reinterpret_cast<const std::uint16_t*>(
+                static_cast<const std::uint8_t*>(m.pData) + 2 * m.RowPitch);
+            outMx = DirectX::PackedVector::XMConvertHalfToFloat(r2[2 * 2 + 0]);
+            outMy = DirectX::PackedVector::XMConvertHalfToFloat(r2[2 * 2 + 1]);
+            context->Unmap(mvRb.Get(), 0);
+            return true;
+        };
+
+        for (std::uint32_t st : {0x10u, 0x00u}) {
+            if (!runStep0b(st, 1.0f, mx, my)) return 418;
+            if (std::fabs(mx) > 0.05f || std::fabs(my) > 0.05f) return 419;
+
+            if (!runStep0b(st, vmScale, mx, my)) return 420;
+            if (std::fabs(mx - 20.0f) > 0.5f || std::fabs(my) > 0.5f) return 421;
+        }
+    }
+
     return 0;
 }
 

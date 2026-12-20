@@ -9700,6 +9700,8 @@ static bool               s_vm_jittered_cur = false;
 static unsigned long long s_vm_jittered_cur_frame = ~0ull;
 static bool               s_vm_jittered_prev = true;
 static float s_last_viewmodel_near_scale = 1.0f;
+static bool s_last_fg_on_foot = false;
+static uint32_t s_last_fg_weapon_matched = 0u;
 static std::atomic<bool> s_scene_depth_bound{false};
 static std::atomic<ID3D11Texture2D*> s_scene_depth_raw{nullptr};
 static std::atomic<ID3D11DepthStencilView*> s_scene_depth_dsv_raw{nullptr};
@@ -9707,6 +9709,18 @@ static ID3D11DepthStencilView* s_scene_depth_dsv_ptr = nullptr;
 
 static inline void incContextCounterRelaxed(std::atomic<unsigned long long>& counter) {
     counter.store(counter.load(std::memory_order_relaxed) + 1ull, std::memory_order_relaxed);
+}
+
+static bool isEffectiveOnFoot(unsigned long long frame) {
+    const bool recentOnFootVisor =
+        (s_visor_diverted_frame != ~0ull && frame >= s_visor_diverted_frame &&
+         (frame - s_visor_diverted_frame) <= 300ull);
+    return edpe::resolveOnFootActive(
+        edpe::cobra_camera::MapFocusPoller::isStatusValid(),
+        edpe::cobra_camera::MapFocusPoller::isOnFootActive(),
+        edpe::cobra_camera::MapFocusPoller::isInShipOrFighterActive(),
+        edpe::cobra_camera::MapFocusPoller::isInSrvActive(),
+        recentOnFootVisor);
 }
 
 static void beginWeaponMotionFrameIfNeeded(ID3D11DeviceContext* context, unsigned long long cur) {
@@ -9724,7 +9738,7 @@ static void beginWeaponMotionFrameIfNeeded(ID3D11DeviceContext* context, unsigne
             h = dd.Height;
         }
         const float nearM = (s_camera_now.depthB > 0.0f) ? s_camera_now.depthB : edpe::kDefaultWorldNearM;
-        const bool onFoot = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
+        const bool onFoot = isEffectiveOnFoot(cur);
         s_weapon_motion.setCurrentFrame(cur);
         s_weapon_motion.beginFrame(context, w, h, nearM, nearM);
         s_weapon_motion_on_foot = onFoot;
@@ -12662,7 +12676,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                                     is_subpass_camera = true;
                                 }
                             }
-                            if (edpe::cobra_camera::MapFocusPoller::isOnFootActive()) {
+                            if (isEffectiveOnFoot(cur_frame)) {
                                 const float worldNearRef =
                                     (nearRef != nullptr && nearRef->depthB > 1e-4f) ? nearRef->depthB :
                                     (s_has_staged_camera && s_staged_camera_frame == cur_frame && s_staged_camera.depthB > 1e-4f) ? s_staged_camera.depthB :
@@ -15353,6 +15367,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_vm_jittered_cur_frame = ~0ull;
         s_vm_jittered_prev = true;
         s_last_viewmodel_near_scale = 1.0f;
+        s_last_fg_on_foot = false;
+        s_last_fg_weapon_matched = 0u;
         s_last_fg_depth_tex.Reset();
         s_last_fg_depth_srv.Reset();
         s_last_fg_color_srv.Reset();
@@ -15727,8 +15743,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     Microsoft::WRL::ComPtr<ID3D11Texture2D> motionTexture;
     ID3D11ShaderResourceView* activeMotionSrv = nullptr;
     ID3D11ShaderResourceView* prevDepthSrv = nullptr;
-    const bool strictOnFoot = edpe::cobra_camera::MapFocusPoller::isOnFootActive();
-    const bool curVmJit = (strictOnFoot && s_vm_jittered_cur_frame == rendered)
+    const bool onFootActive = isEffectiveOnFoot(rendered);
+    const bool curVmJit = (onFootActive && s_vm_jittered_cur_frame == rendered)
         ? s_vm_jittered_cur
         : true;
     const bool prevVmJit = s_vm_jittered_prev;
@@ -15776,14 +15792,12 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             if (s_zero_motion_vectors.load(std::memory_order_relaxed)) {
                 motion_pass->clear(context);
                 s_last_viewmodel_near_scale = 1.0f;
+                s_last_fg_on_foot = onFootActive;
+                s_last_fg_weapon_matched = 0u;
                 s_last_emissive_reactive_active.store(false, std::memory_order_relaxed);
                 s_last_celestial_count.store(0u, std::memory_order_relaxed);
             } else {
                 // Render motion vectors at render resolution using current and previous camera projections and jitter phases
-                const bool recentOnFootVisor =
-                    (s_visor_diverted_frame != ~0ull && rendered >= s_visor_diverted_frame &&
-                     (rendered - s_visor_diverted_frame) <= 300ull);
-                const bool onFootActive = edpe::cobra_camera::MapFocusPoller::isOnFootActive() || recentOnFootVisor;
                 const bool inSrvActive = !onFootActive && edpe::cobra_camera::MapFocusPoller::isInSrvActive();
                 const bool clampCockpit = !onFootActive;
                 // Do not feed MotionPass depth-disocclusion/emissive OutReactive into FSR 3.1.2
@@ -15810,7 +15824,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         : edpe::kDefaultWorldNearM;
                 float weaponNearM = worldNearM;
                 float vmNearScale = 1.0f;
-                if (strictOnFoot &&
+                if (onFootActive &&
                     s_frame_viewmodel_depth_b_frame == rendered &&
                     s_frame_viewmodel_depth_b > worldNearM + 1e-3f) {
                     weaponNearM = s_frame_viewmodel_depth_b;
@@ -15915,6 +15929,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                      (activeBackend == edpe::UpscalerBackend::AmdFsr && !upscaler.isFsr4Running()) ||
                      activeBackend == edpe::UpscalerBackend::DittoSr);
                 s_last_viewmodel_near_scale = vmNearScale;
+                s_last_fg_on_foot = onFootActive;
+                s_last_fg_weapon_matched = (weaponMotionSrv != nullptr) ? s_weapon_motion.matchedDrawCount() : 0u;
                 edpe::MotionPassExternalOutputs extMotionOut{};
                 const edpe::MotionPassExternalOutputs* extMotionPtr = nullptr;
                 {
@@ -21108,6 +21124,8 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_vm_jittered_cur_frame = ~0ull;
         s_vm_jittered_prev = true;
         s_last_viewmodel_near_scale = 1.0f;
+        s_last_fg_on_foot = false;
+        s_last_fg_weapon_matched = 0u;
         s_last_fg_depth_tex.Reset();
         s_last_fg_depth_srv.Reset();
         s_last_fg_color_srv.Reset();
@@ -22331,6 +22349,8 @@ bool ContextCensusGetFgSnapshot(edpe::FgSceneSnapshot* outSnapshot) {
     outSnapshot->cameraPrevious = s_last_temporal_inputs.cameraPrevious;
     outSnapshot->motionVectorsDilated = s_last_fg_motion_dilated;
     outSnapshot->viewmodelNearScale = s_last_viewmodel_near_scale;
+    outSnapshot->onFootActive = s_last_fg_on_foot;
+    outSnapshot->weaponMatchedDraws = s_last_fg_weapon_matched;
     return true;
 }
 

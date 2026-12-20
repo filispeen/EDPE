@@ -1128,7 +1128,7 @@ MotionResult reprojectRel(int2 pixCoord,
     //     with zero ship-relative translation -> pure-rotation reprojection (rotMv) matches
     //     prevSceneDepth cleanly even while the ship is flying at high speed.
     //     During external Camera Suite translation, falls back to worldMv if worldMatches.
-    //   - On foot (!clampCockpit): bit 0x10/0x80 or zView < 0.60m fallback when WeaponMotion
+    //   - On foot (!clampCockpit): bit 0x10/0x80 or zView < onFootWeaponMaxZ() fallback when WeaponMotion
     //     did not cover the pixel.
     if (hasSceneStencil && depth > 0.0 && depth <= 1.0) {
         if (!stLoaded) {
@@ -1151,12 +1151,12 @@ MotionResult reprojectRel(int2 pixCoord,
         if (!clampCockpit) {
             // Cover both stencil-tagged weapon/arms (0x10 with 0x80 clear) and near-camera
             // un-stenciled weapon parts (muzzle tip / scope rim / glass) within first-person
-            // reach (zView < 0.60m, i.e. < 1.62m in the 0.0675m viewmodel camera).
+            // reach (zView < onFootWeaponMaxZ(): 0.60m hip-fire, up to 1.62-1.65m ADS).
             // World characters (Flight Suit corpses, NPCs, faces inside visors) also carry
-            // stencil bit 0x10 at world distances (zView >= 0.60m) and must fall through to
+            // stencil bit 0x10 at world distances (zView >= onFootWeaponMaxZ()) and must fall through to
             // world camera-depth reprojection instead of clamping to (0, 0).
             float zView = (depthB > 0.0) ? (depthB / depth) : 1e30;
-            if ((st & kCockpitStencilBit) == 0u && zView < 0.60) {
+            if ((st & kCockpitStencilBit) == 0u && zView < onFootWeaponMaxZ()) {
                 int2 maxCoord = int2(info.y - 1.0, info.z - 1.0);
                 bool hasWeaponStencil = (st & kWeaponStencilBit) != 0u;
                 float2 fillMv = float2(0.0, 0.0);

@@ -848,5 +848,17 @@ int main() {
         if (!edpe::hasFreshSceneJitter(false, 0u, 3u,  0u)) return 186;
     }
 
+    // 47. resolveOnFootActive: Status.json OnFoot always wins; valid ship/SRV clears stale
+    // 300-frame visor history immediately; lagging/missing Status.json falls back to visor.
+    {
+        if (!edpe::resolveOnFootActive(true,  true,  false, false, false)) return 187;
+        if (!edpe::resolveOnFootActive(true,  true,  true,  false, false)) return 188;
+        if (!edpe::resolveOnFootActive(false, false, false, false, true )) return 189;
+        if (!edpe::resolveOnFootActive(true,  false, false, false, true )) return 190;
+        if ( edpe::resolveOnFootActive(true,  false, true,  false, true )) return 191;
+        if ( edpe::resolveOnFootActive(true,  false, false, true,  true )) return 192;
+        if ( edpe::resolveOnFootActive(false, false, false, false, false)) return 193;
+    }
+
     return 0;
 }

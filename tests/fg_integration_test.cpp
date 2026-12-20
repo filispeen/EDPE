@@ -143,6 +143,42 @@ int main() {
         std::printf("gone-parent constant pinned\n");
     }
 
+    // CPU-only check: FG input diagnostic formatter covers both AmdFsrFg and NvidiaDlssG.
+    {
+        wchar_t buf[320]{};
+        edpe::FgInputsDiagFields f{};
+        f.backend = edpe::FrameGenerationBackend::AmdFsrFg;
+        f.lowResMv = true;
+        f.dilated = false;
+        f.viewmodelNearScale = 0.3704f;
+        f.onFoot = true;
+        f.weaponMatched = 7u;
+        f.hudlessFmt = 28u;
+        f.bbRawFmt = 28u;
+        f.bbCleanFmt = 28u;
+        f.renderW = 1440u;
+        f.renderH = 810u;
+        f.outW = 1920u;
+        f.outH = 1080u;
+        f.isHdr = false;
+        REQUIRE(edpe::formatFgInputsDiagLog(buf, f) > 0);
+        REQUIRE(std::wcscmp(
+            buf,
+            L"EDPE FgRuntime: FG inputs backend=AmdFsrFg lowResMv=1 dilated=0 viewmodelNearScale=0.3704 onFoot=1 weaponMatched=7 hudlessFmt=28 bbRawFmt=28 bbCleanFmt=28 render=1440x810 out=1920x1080 hdr=0") == 0);
+
+        f.backend = edpe::FrameGenerationBackend::NvidiaDlssG;
+        f.lowResMv = false;
+        f.dilated = true;
+        f.onFoot = false;
+        f.weaponMatched = 0u;
+        f.isHdr = true;
+        REQUIRE(edpe::formatFgInputsDiagLog(buf, f) > 0);
+        REQUIRE(std::wcscmp(
+            buf,
+            L"EDPE FgRuntime: FG inputs backend=NvidiaDlssG lowResMv=0 dilated=1 viewmodelNearScale=0.3704 onFoot=0 weaponMatched=0 hudlessFmt=28 bbRawFmt=28 bbCleanFmt=28 render=1440x810 out=1920x1080 hdr=1") == 0);
+        std::printf("FG inputs diag formatter pinned\n");
+    }
+
     // Destroy-message teardown scenarios (CPU-only windows, no FG required): the child is destroyed exactly once,
     // a duplicate message is claimed but inert, and a hidden parent still destroys its child without any other effect.
     // Runs before D3D11CreateDevice so GPU-less CI runners exercise these paths.

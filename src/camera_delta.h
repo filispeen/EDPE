@@ -371,6 +371,23 @@ inline bool isOnFootViewmodelSubpass(
     return false;
 }
 
+// Resolves effective on-foot state from Status.json polling + recent on-foot visor diversion.
+// - If Status.json explicitly reports OnFoot -> true.
+// - If Status.json is valid and explicitly reports InMainShip/InFighter/InSRV (not OnFoot) -> false
+//   immediately, preventing stale 300-frame visor history from leaking into cockpit/SRV after boarding.
+// - Otherwise (Status.json lagging or unavailable, e.g. under Proton) -> fall back to recentOnFootVisor.
+inline constexpr bool resolveOnFootActive(
+    bool statusValid,
+    bool statusOnFoot,
+    bool statusInShip,
+    bool statusInSrv,
+    bool recentOnFootVisor) noexcept
+{
+    if (statusOnFoot) return true;
+    if (statusValid && (statusInShip || statusInSrv)) return false;
+    return recentOnFootVisor;
+}
+
 // True when a seated ship/SRV camera enters or sustains high-speed normal-space
 // flight (e.g. Orbital Glide at 2,500 m/s -> 15..150 m/frame) inside the main
 // scene with continuous orientation and unchanged projection.
