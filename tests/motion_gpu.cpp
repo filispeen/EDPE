@@ -2727,6 +2727,261 @@ int testShipInnerCowlClamp(ID3D11Device* device, ID3D11DeviceContext* context, e
     return 0;
 }
 
+int testExteriorShipHullCapture(ID3D11Device* device, ID3D11DeviceContext* context, edpe::MotionPass& pass) {
+    // Exterior player ship hull/nose (clampCockpit=true, inSrv=false, z=12.0m >= cockpitSkinnedMaxZ()).
+    constexpr UINT W = 64, H = 64;
+    constexpr float kDepthB = 0.025f;
+    constexpr float kHullZ = 12.0f;
+    constexpr float kHullDepth = kDepthB / kHullZ;
+    constexpr UINT kPx = 16, kPy = 16;
+
+    auto packDs = [](float d, std::uint32_t st) -> std::uint64_t {
+        return static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(d)) |
+               (static_cast<std::uint64_t>(st) << 32);
+    };
+    auto half = [](float v) -> std::uint16_t {
+        return DirectX::PackedVector::XMConvertFloatToHalf(v);
+    };
+
+    D3D11_TEXTURE2D_DESC dDesc{W, H, 1, 1, DXGI_FORMAT_R32G8X24_TYPELESS, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    D3D11_SHADER_RESOURCE_VIEW_DESC dSrvDesc{};
+    dSrvDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    dSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    dSrvDesc.Texture2D.MipLevels = 1;
+
+    D3D11_TEXTURE2D_DESC wmDesc{W, H, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+
+    D3D11_TEXTURE2D_DESC mvRbDesc{W, H, 1, 1, DXGI_FORMAT_R16G16_FLOAT, {1, 0},
+        D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+    D3D11_TEXTURE2D_DESC clsRbDesc = mvRbDesc;
+    clsRbDesc.Format = DXGI_FORMAT_R8_UINT;
+    ComPtr<ID3D11Texture2D> mvRb, clsRb;
+    if (FAILED(device->CreateTexture2D(&mvRbDesc, nullptr, &mvRb)) ||
+        FAILED(device->CreateTexture2D(&clsRbDesc, nullptr, &clsRb))) {
+        return 700;
+    }
+
+    auto makeDepthSrv = [&](const std::vector<std::uint64_t>& data, ComPtr<ID3D11ShaderResourceView>& outSrv) -> bool {
+        D3D11_SUBRESOURCE_DATA init{data.data(), W * sizeof(std::uint64_t), 0};
+        ComPtr<ID3D11Texture2D> tex;
+        return SUCCEEDED(device->CreateTexture2D(&dDesc, &init, &tex)) &&
+               SUCCEEDED(device->CreateShaderResourceView(tex.Get(), &dSrvDesc, &outSrv));
+    };
+    auto makeWmSrv = [&](const std::vector<std::uint16_t>& data, ComPtr<ID3D11ShaderResourceView>& outSrv) -> bool {
+        D3D11_SUBRESOURCE_DATA init{data.data(), W * 4u * sizeof(std::uint16_t), 0};
+        ComPtr<ID3D11Texture2D> tex;
+        return SUCCEEDED(device->CreateTexture2D(&wmDesc, &init, &tex)) &&
+               SUCCEEDED(device->CreateShaderResourceView(tex.Get(), nullptr, &outSrv));
+    };
+    auto readPx = [&](UINT x, UINT y, float& outMx, float& outMy, std::uint8_t& outCls) -> bool {
+        context->CopyResource(mvRb.Get(), pass.outputTexture());
+        context->CopyResource(clsRb.Get(), pass.pixelClassTexture());
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(context->Map(mvRb.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+        const auto* r = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(m.pData) + y * m.RowPitch);
+        outMx = DirectX::PackedVector::XMConvertHalfToFloat(r[x * 2u + 0u]);
+        outMy = DirectX::PackedVector::XMConvertHalfToFloat(r[x * 2u + 1u]);
+        context->Unmap(mvRb.Get(), 0);
+        if (FAILED(context->Map(clsRb.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+        outCls = (static_cast<const std::uint8_t*>(m.pData) + y * m.RowPitch)[x];
+        context->Unmap(clsRb.Get(), 0);
+        return true;
+    };
+
+    const edpe::CameraProjection camPrev{{1,0,0,0, 0,1,0,0, 0,0,1,0}, 1.0f, 1.0f, kDepthB};
+    float mx = 0.0f, my = 0.0f;
+    std::uint8_t cls = 0u;
+
+    // Common current depth: exterior 0x80 hull at z=12m across scene, close cockpit seed at (17, 16).
+    std::vector<std::uint64_t> curDepth(W * H, packDs(kHullDepth, 0x80u));
+    curDepth[16u * W + 17u] = packDs(kDepthB / 2.0f, 0x80u);
+    ComPtr<ID3D11ShaderResourceView> curSrv;
+    if (!makeDepthSrv(curDepth, curSrv)) return 701;
+
+    // Test A1: wm.w == 1.0 on exterior 0x80 nose (z=12m) with worldMatches == true and worldMv != wm.
+    // worldMv = (+4.0, 0.0), wm = (0.5, 0.0) -> must keep wm (0.5, 0.0) and kClassWeapon.
+    {
+        edpe::CameraProjection camNow = camPrev;
+        camNow.worldFromView[3] = 1.5f; // at z=12m, W=64, scaleX=1 -> worldMv.x = +4.0 px
+        std::vector<std::uint64_t> prevDepth(W * H, packDs(kHullDepth, 0x80u));
+        std::vector<std::uint16_t> wmData(W * H * 4u, 0u);
+        const size_t idx = (kPy * W + kPx) * 4u;
+        wmData[idx + 0] = half(0.5f);
+        wmData[idx + 1] = half(0.0f);
+        wmData[idx + 2] = half(kHullDepth);
+        wmData[idx + 3] = half(1.0f);
+        ComPtr<ID3D11ShaderResourceView> prevSrv, wmSrv;
+        if (!makeDepthSrv(prevDepth, prevSrv) || !makeWmSrv(wmData, wmSrv)) return 702;
+        if (!pass.render(curSrv.Get(), camNow, camPrev, W, H, 0, 0, 0, 0, false, prevSrv.Get(),
+                true, false, true, wmSrv.Get(), nullptr, nullptr, 0u, true, false, false)) {
+            return 703;
+        }
+        if (!readPx(kPx, kPy, mx, my, cls)) return 704;
+        if (std::fabs(mx - 0.5f) > 0.05f || std::fabs(my) > 0.05f ||
+            cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
+            return 705;
+        }
+
+        // Test A2: Static 0x80 hangar wall where wm.xy == worldMv == (+4.0, 0.0) must stay kClassWorld.
+        wmData[idx + 0] = half(4.0f);
+        ComPtr<ID3D11ShaderResourceView> wmStaticWorldSrv;
+        if (!makeWmSrv(wmData, wmStaticWorldSrv)) return 706;
+        if (!pass.render(curSrv.Get(), camNow, camPrev, W, H, 0, 0, 0, 0, false, prevSrv.Get(),
+                true, false, true, wmStaticWorldSrv.Get(), nullptr, nullptr, 0u, true, false, false)) {
+            return 707;
+        }
+        if (!readPx(kPx, kPy, mx, my, cls)) return 708;
+        if (std::fabs(mx - 4.0f) > 0.05f || std::fabs(my) > 0.05f ||
+            cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::World)) {
+            return 709;
+        }
+    }
+
+    // Test B1: wm.w == 2.0 exterior ship hull (z=12m) with forward flight (tz = +2.0m -> prior.z = 14m)
+    // where worldMatches == true against expectedPriorDepth (kDepthB / 14m), while prevSceneDepth at
+    // rawPixel + npcWm matches curDepthInPrevScale (kDepthB / 12m), NOT expectedPriorDepth.
+    {
+        edpe::CameraProjection camNow = camPrev;
+        camNow.worldFromView[3] = 3.0f;  // lateral + forward shift so worldMv != npcWm
+        camNow.worldFromView[11] = 2.0f; // prior.z = 14.0m
+        const float expectedPriorDepth = kDepthB / 14.0f;
+        std::vector<std::uint64_t> prevDepth(W * H, packDs(expectedPriorDepth, 0x00u));
+        prevDepth[kPy * W + kPx] = packDs(kHullDepth, 0x80u);
+        prevDepth[kPy * W + (kPx + 1u)] = packDs(kHullDepth, 0x80u);
+        std::vector<std::uint16_t> wmData(W * H * 4u, 0u);
+        const size_t idx = (kPy * W + kPx) * 4u;
+        wmData[idx + 0] = half(0.5f);
+        wmData[idx + 1] = half(0.0f);
+        wmData[idx + 2] = half(kHullDepth);
+        wmData[idx + 3] = half(2.0f);
+        ComPtr<ID3D11ShaderResourceView> prevSrv, wmSrv;
+        if (!makeDepthSrv(prevDepth, prevSrv) || !makeWmSrv(wmData, wmSrv)) return 710;
+        if (!pass.render(curSrv.Get(), camNow, camPrev, W, H, 0, 0, 0, 0, false, prevSrv.Get(),
+                true, false, true, wmSrv.Get(), nullptr, nullptr, 0u, true, false, false)) {
+            return 711;
+        }
+        if (!readPx(kPx, kPy, mx, my, cls)) return 712;
+        if (std::fabs(mx - 0.5f) > 0.05f || std::fabs(my) > 0.05f ||
+            cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
+            return 713;
+        }
+    }
+
+    // Test B2: wm.w == 2.0 fast flight (|worldMv| = 40 px > maxNpcRelPx = 32 px), !worldMatches,
+    // prevSceneDepth matches curDepthInPrevScale at rawPixel + npcWm -> accepted as kClassWeapon.
+    {
+        edpe::CameraProjection camNow = camPrev;
+        camNow.worldFromView[3] = 15.0f; // worldMv.x = +40.0 px (in-bounds on 64x64)
+        std::vector<std::uint64_t> prevDepth(W * H, packDs(kDepthB / 500.0f, 0x00u));
+        prevDepth[kPy * W + kPx] = packDs(kHullDepth, 0x80u);
+        prevDepth[kPy * W + (kPx + 1u)] = packDs(kHullDepth, 0x80u);
+        std::vector<std::uint16_t> wmData(W * H * 4u, 0u);
+        const size_t idx = (kPy * W + kPx) * 4u;
+        wmData[idx + 0] = half(0.5f);
+        wmData[idx + 1] = half(0.0f);
+        wmData[idx + 2] = half(kHullDepth);
+        wmData[idx + 3] = half(2.0f);
+        ComPtr<ID3D11ShaderResourceView> prevSrv, wmSrv;
+        if (!makeDepthSrv(prevDepth, prevSrv) || !makeWmSrv(wmData, wmSrv)) return 714;
+        if (!pass.render(curSrv.Get(), camNow, camPrev, W, H, 0, 0, 0, 0, false, prevSrv.Get(),
+                true, false, true, wmSrv.Get(), nullptr, nullptr, 0u, true, false, false)) {
+            return 715;
+        }
+        if (!readPx(kPx, kPy, mx, my, cls)) return 716;
+        if (std::fabs(mx - 0.5f) > 0.05f || std::fabs(my) > 0.05f ||
+            cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
+            return 717;
+        }
+    }
+
+    // Test C1: Grazing 0x80 hull edge (wm.w == 1.0, !worldMatches) with 2.0% depth-edge mismatch
+    // (fails strict 1% prevDepthMatches, passes 2.5% 3x3 fallback).
+    {
+        edpe::CameraProjection camNow = camPrev;
+        camNow.worldFromView[3] = 3.0f; // worldMv.x = +8.0 px
+        std::vector<std::uint64_t> prevDepth(W * H, packDs(kDepthB / 500.0f, 0x00u));
+        prevDepth[kPy * W + (kPx + 1u)] = packDs(kHullDepth * 1.02f, 0x80u);
+        std::vector<std::uint16_t> wmData(W * H * 4u, 0u);
+        const size_t idx = (kPy * W + kPx) * 4u;
+        wmData[idx + 0] = half(0.5f);
+        wmData[idx + 1] = half(0.0f);
+        wmData[idx + 2] = half(kHullDepth);
+        wmData[idx + 3] = half(1.0f);
+        ComPtr<ID3D11ShaderResourceView> prevSrv, wmSrv;
+        if (!makeDepthSrv(prevDepth, prevSrv) || !makeWmSrv(wmData, wmSrv)) return 718;
+        if (!pass.render(curSrv.Get(), camNow, camPrev, W, H, 0, 0, 0, 0, false, prevSrv.Get(),
+                true, false, true, wmSrv.Get(), nullptr, nullptr, 0u, true, false, false)) {
+            return 719;
+        }
+        if (!readPx(kPx, kPy, mx, my, cls)) return 720;
+        if (std::fabs(mx - 0.5f) > 0.05f || std::fabs(my) > 0.05f ||
+            cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
+            return 721;
+        }
+    }
+
+    // Test C2: Grazing 0x80 hull edge (wm.w == 1.0, !worldMatches) with huge depth mismatch,
+    // rescued via cockpit tile neighbor agreement (close cockpit pixel at (17, 16), z=2.0m).
+    {
+        edpe::CameraProjection camNow = camPrev;
+        camNow.worldFromView[3] = 3.0f;
+        std::vector<std::uint64_t> prevDepth(W * H, packDs(kDepthB / 500.0f, 0x00u));
+        std::vector<std::uint16_t> wmData(W * H * 4u, 0u);
+        const size_t idx = (kPy * W + kPx) * 4u;
+        wmData[idx + 0] = half(0.5f);
+        wmData[idx + 1] = half(0.0f);
+        wmData[idx + 2] = half(kHullDepth);
+        wmData[idx + 3] = half(1.0f);
+        const size_t seedIdx = (16u * W + 17u) * 4u;
+        wmData[seedIdx + 0] = half(0.5f);
+        wmData[seedIdx + 1] = half(0.0f);
+        wmData[seedIdx + 2] = half(kDepthB / 2.0f);
+        wmData[seedIdx + 3] = half(1.0f);
+        ComPtr<ID3D11ShaderResourceView> prevSrv, wmSrv;
+        if (!makeDepthSrv(prevDepth, prevSrv) || !makeWmSrv(wmData, wmSrv)) return 722;
+        if (!pass.render(curSrv.Get(), camNow, camPrev, W, H, 0, 0, 0, 0, false, prevSrv.Get(),
+                true, false, true, wmSrv.Get(), nullptr, nullptr, 0u, true, false, false)) {
+            return 723;
+        }
+        if (!readPx(kPx, kPy, mx, my, cls)) return 724;
+        if (std::fabs(mx - 0.5f) > 0.05f || std::fabs(my) > 0.05f ||
+            cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::Weapon)) {
+            return 725;
+        }
+    }
+
+    // Test C3: Untracked wm.w == 0 pixel with 0x80 stencil at z=12m, !worldMatches, 3.5% depth slope
+    // (exceeds un-stenciled 2.5% tolerance, passes stenciled 4.0% shipTol with static cockpit tile (0,0)).
+    {
+        edpe::CameraProjection camNow = camPrev;
+        camNow.worldFromView[3] = 3.0f;
+        std::vector<std::uint64_t> prevDepth(W * H, packDs(kDepthB / 500.0f, 0x00u));
+        prevDepth[kPy * W + (kPx + 1u)] = packDs(kHullDepth * 1.035f, 0x80u);
+        std::vector<std::uint16_t> wmData(W * H * 4u, 0u);
+        const size_t seedIdx = (16u * W + 17u) * 4u;
+        wmData[seedIdx + 0] = half(0.0f);
+        wmData[seedIdx + 1] = half(0.0f);
+        wmData[seedIdx + 2] = half(kDepthB / 2.0f);
+        wmData[seedIdx + 3] = half(1.0f);
+        ComPtr<ID3D11ShaderResourceView> prevSrv, wmSrv;
+        if (!makeDepthSrv(prevDepth, prevSrv) || !makeWmSrv(wmData, wmSrv)) return 726;
+        if (!pass.render(curSrv.Get(), camNow, camPrev, W, H, 0, 0, 0, 0, false, prevSrv.Get(),
+                true, false, true, wmSrv.Get(), nullptr, nullptr, 0u, true, false, false)) {
+            return 727;
+        }
+        if (!readPx(kPx, kPy, mx, my, cls)) return 728;
+        if (std::fabs(mx) > 0.05f || std::fabs(my) > 0.05f ||
+            cls != static_cast<std::uint8_t>(edpe::MotionPixelClass::CockpitStatic)) {
+            return 729;
+        }
+    }
+
+    return 0;
+}
+
 int testFgDilateMvec(ID3D11Device* device, ID3D11DeviceContext* context) {
     constexpr UINT W = 8, H = 8;
     auto half = [](float v) -> std::uint16_t {
@@ -4717,6 +4972,9 @@ int main() {
         return rc;
     }
     if (const int rc = testShipInnerCowlClamp(device.Get(), context.Get(), pass); rc != 0) {
+        return rc;
+    }
+    if (const int rc = testExteriorShipHullCapture(device.Get(), context.Get(), pass); rc != 0) {
         return rc;
     }
 

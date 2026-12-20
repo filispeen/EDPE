@@ -702,7 +702,8 @@ bool tryCelestialOverride(int2 pixCoord, float2 rawPixel, float depth, float3 vi
 )" R"(
 MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 rawPixel,
     float2 priorPixel, float depth, float expectedPriorDepth, float z,
-    bool hasPrevDepth, bool isReset, bool clampCockpit, bool hasWeapon, bool inSrv) {
+    bool hasPrevDepth, bool isReset, bool clampCockpit, bool hasWeapon, bool inSrv,
+    bool hasCockpitStencil, float curDepthInPrevScale) {
     MotionResult res;
     res.canonicalDepth = depth;
     res.reactive = 0.0;
@@ -748,11 +749,15 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
             float maxNpcRelPx = max(32.0, 0.033 * info.z);
             float relObjSq = dot(relObjMv, relObjMv);
             bool allowSlowCharacter = isKnownCharacter && !priorOffscreen;
-            if ((relObjSq > 0.0025 || allowSlowCharacter) && relObjSq <= maxNpcRelPx * maxNpcRelPx) {
+            float maxCockpitMvPx = max(64.0, 0.06 * max(info.y, info.z));
+            bool isCoMovingShipHull = clampCockpit && !inSrv && canClampDistance &&
+                !isKnownCharacter && (dot(npcWm.xy, npcWm.xy) <= maxCockpitMvPx * maxCockpitMvPx);
+            bool relWithinLimit = (relObjSq <= maxNpcRelPx * maxNpcRelPx);
+            if ((relObjSq > 0.0025 || allowSlowCharacter) && (relWithinLimit || isCoMovingShipHull)) {
                 bool npcAccept = true;
+                bool npcWorldMatches = worldMatches;
+                float npcWorldErr = worldErr;
                 if (hasPrevDepth && !priorOffscreen && relObjSq > 1.0) {
-                    bool npcWorldMatches = worldMatches;
-                    float npcWorldErr = worldErr;
                     if (!needWorldMatch) {
                         float tmpMaxPrevD = 0.0;
                         npcWorldMatches = prevDepthMatchesEx(priorPixel + jitterInfo.zw, expectedPriorDepth, maxCoord, npcWorldErr, tmpMaxPrevD);
@@ -767,16 +772,57 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                             float npcMaxPrevD = 0.0;
                             bool npcMatches = prevDepthMatchesEx(npcPrevPx, expectedPriorDepth, maxCoord, npcErr, npcMaxPrevD);
                             float errSlack = max(1e-7, expectedPriorDepth * 0.005);
-                            if (!npcMatches || npcErr > npcWorldErr * 2.0 + errSlack) {
+                            bool acceptByExpected = (npcMatches && npcErr <= npcWorldErr * 2.0 + errSlack);
+                            bool acceptByShip = false;
+                            if (clampCockpit && !isKnownCharacter) {
+                                float shipDepthErr = 1e30;
+                                float shipMaxPrevD = 0.0;
+                                bool shipDepthMatches = prevDepthMatchesEx(npcPrevPx, curDepthInPrevScale, maxCoord, shipDepthErr, shipMaxPrevD);
+                                float shipErrSlack = max(1e-7, curDepthInPrevScale * 0.005);
+                                acceptByShip = (shipDepthMatches && shipDepthErr <= npcWorldErr * 2.0 + shipErrSlack);
+                            }
+                            if (!acceptByExpected && !acceptByShip) {
                                 npcAccept = false;
                             }
+                        }
+                    }
+                }
+                if (npcAccept && !relWithinLimit) {
+                    if (!hasPrevDepth) {
+                        npcAccept = false;
+                    } else {
+                        float2 npcPrevPx = rawPixel + npcWm.xy + jitterInfo.zw;
+                        if (npcPrevPx.x < 0.0 || npcPrevPx.x >= info.y ||
+                            npcPrevPx.y < 0.0 || npcPrevPx.y >= info.z) {
+                            npcAccept = false;
+                        } else if (!npcWorldMatches) {
+                            float shipDepthErr = 1e30;
+                            float shipMaxPrevD = 0.0;
+                            bool shipDepthMatches = prevDepthMatchesEx(npcPrevPx, curDepthInPrevScale, maxCoord, shipDepthErr, shipMaxPrevD);
+                            if (!shipDepthMatches && hasCockpitStencil) {
+                                float shipTol = max(1e-5, 0.025 * curDepthInPrevScale);
+                                int2 scNpc = clamp(int2(floor(npcPrevPx)), 0, maxCoord);
+                                [unroll]
+                                for (int ry = -1; ry <= 1; ++ry) {
+                                    [unroll]
+                                    for (int rx = -1; rx <= 1; ++rx) {
+                                        float pd = prevSceneDepth.Load(int3(clamp(scNpc + int2(rx, ry), int2(0, 0), maxCoord), 0));
+                                        if (pd > 0.0 && pd <= 1.0 && isfinite(pd)) {
+                                            shipDepthErr = min(shipDepthErr, abs(pd - curDepthInPrevScale));
+                                        }
+                                    }
+                                }
+                                shipDepthMatches = (shipDepthErr <= shipTol);
+                            }
+                            npcAccept = shipDepthMatches;
                         }
                     }
                 }
                 if (npcAccept) {
                     res.mv = npcWm.xy;
                     res.canonicalDepth = depth;
-                    res.pixelClass = isReset ? kClassReset : kClassWeapon;
+                    bool isStaticShipHull = isCoMovingShipHull && hasCockpitStencil && (dot(npcWm.xy, npcWm.xy) < 0.0025);
+                    res.pixelClass = isReset ? kClassReset : (isStaticShipHull ? kClassCockpitStatic : kClassWeapon);
                     bool revealedBehindOccluder = isKnownCharacter && hasPrevDepth && !priorOffscreen &&
                         relObjSq <= 0.0025 && needWorldMatch && !worldMatches &&
                         (worldMaxPrevD > max(expectedPriorDepth * 1.35, 1e-5));
@@ -799,22 +845,53 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
         return res;
     }
 
+)" R"(
     if (clampCockpit && canClampDistance && hasPrevDepth) {
 #if EDPE_MOTION_HAS_WEAPON
         // Un-stenciled inner cockpit / ship cowl (z < innerCockpitZ) and exterior ship
         // hull/wings/nacelles (z < 150m): validate against prevSceneDepth using direct or
         // neighbor cockpit WeaponMotion MV.
         float innerCockpitZ = inSrv ? 1.5 : 2.2;
-        if (hasWeapon && (!worldMatches || z < innerCockpitZ)) {
+        if (hasWeapon) {
             float4 wm = weaponMotion.Load(int3(pixCoord, 0));
             if (wm.w > 0.5 && wm.w < 1.5 && all(isfinite(wm.xy))) {
                 float maxCockpitMvPx = max(64.0, 0.06 * max(info.y, info.z));
-                if (dot(wm.xy, wm.xy) <= maxCockpitMvPx * maxCockpitMvPx) {
+                float2 wmRel = wm.xy - worldMv;
+                bool wmDiffersFromWorld = (dot(wmRel, wmRel) > 0.0625);
+                if (dot(wm.xy, wm.xy) <= maxCockpitMvPx * maxCockpitMvPx &&
+                    (!worldMatches || z < innerCockpitZ || wmDiffersFromWorld)) {
                     float2 directPrevPx = rawPixel + wm.xy + jitterInfo.zw;
                     if (directPrevPx.x >= 0.0 && directPrevPx.x < info.y &&
                         directPrevPx.y >= 0.0 && directPrevPx.y < info.z) {
                         float directErr = 1e30;
-                        if (prevDepthMatches(directPrevPx, depth, maxCoord, directErr)) {
+                        bool directMatches = prevDepthMatches(directPrevPx, curDepthInPrevScale, maxCoord, directErr);
+                        if (worldMatches && z >= innerCockpitZ) {
+                            float directSlack = max(1e-7, curDepthInPrevScale * 0.005);
+                            directMatches = directMatches && (directErr <= worldErr * 2.0 + directSlack);
+                        } else if (!directMatches && !worldMatches && hasCockpitStencil) {
+                            float directTol = max(1e-5, 0.025 * curDepthInPrevScale);
+                            int2 scDirect = clamp(int2(floor(directPrevPx)), 0, maxCoord);
+                            [unroll]
+                            for (int ry = -1; ry <= 1; ++ry) {
+                                [unroll]
+                                for (int rx = -1; rx <= 1; ++rx) {
+                                    float pd = prevSceneDepth.Load(int3(clamp(scDirect + int2(rx, ry), int2(0, 0), maxCoord), 0));
+                                    if (pd > 0.0 && pd <= 1.0 && isfinite(pd)) {
+                                        directErr = min(directErr, abs(pd - curDepthInPrevScale));
+                                    }
+                                }
+                            }
+                            directMatches = (directErr <= directTol);
+                            if (!directMatches && wmDiffersFromWorld) {
+                                float2 tileMv = float2(0.0, 0.0);
+                                float outlierThresh = max(16.0, 0.015 * max(info.y, info.z));
+                                if (sampleCockpitNeighborMotion(pixCoord, maxCoord, tileMv) &&
+                                    length(wm.xy - tileMv) <= outlierThresh) {
+                                    directMatches = true;
+                                }
+                            }
+                        }
+                        if (directMatches) {
                             res.mv = wm.xy;
                             res.pixelClass = isReset ? kClassReset : ((dot(wm.xy, wm.xy) < 0.0025) ? kClassCockpitStatic : kClassWeapon);
                             return res;
@@ -822,16 +899,18 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                     }
                 }
             }
+        }
+        if (hasWeapon && (!worldMatches || z < innerCockpitZ)) {
             float2 shipMv = float2(0.0, 0.0);
             if (sampleCockpitNeighborMotion(pixCoord, maxCoord, shipMv)) {
                 float2 shipPrevPx = rawPixel + shipMv + jitterInfo.zw;
                 if (shipPrevPx.x >= 0.0 && shipPrevPx.x < info.y &&
                     shipPrevPx.y >= 0.0 && shipPrevPx.y < info.z) {
                     float shipErr = 1e30;
-                    bool shipMatches = prevDepthMatches(shipPrevPx, depth, maxCoord, shipErr);
+                    bool shipMatches = prevDepthMatches(shipPrevPx, curDepthInPrevScale, maxCoord, shipErr);
                     if (!shipMatches) {
                         int2 scShip = clamp(int2(floor(shipPrevPx)), 0, maxCoord);
-                        float shipTol = max(1e-5, 0.025 * depth);
+                        float shipTol = max(1e-5, (hasCockpitStencil ? 0.04 : 0.025) * curDepthInPrevScale);
                         // Ring 1: 3x3 (-1..1)
                         {
 #ifdef EDPE_NO_GATHER
@@ -841,7 +920,7 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                                 for (int rx = -1; rx <= 1; ++rx) {
                                     float pd = prevSceneDepth.Load(int3(clamp(scShip + int2(rx, ry), int2(0, 0), maxCoord), 0));
                                     if (pd > 0.0 && pd <= 1.0 && isfinite(pd)) {
-                                        shipErr = min(shipErr, abs(pd - depth));
+                                        shipErr = min(shipErr, abs(pd - curDepthInPrevScale));
                                     }
                                 }
                             }
@@ -852,10 +931,10 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                             float4 g1 = prevSceneDepth.GatherRed(pointSampler, (gBase + float2(1.0, 0.0)) * invDim);
                             float4 g2 = prevSceneDepth.GatherRed(pointSampler, (gBase + float2(0.0, 1.0)) * invDim);
                             float4 g3 = prevSceneDepth.GatherRed(pointSampler, (gBase + float2(1.0, 1.0)) * invDim);
-                            float4 e0 = (g0 > 0.0) ? ((g0 <= 1.0) ? (isfinite(g0) ? abs(g0 - depth) : 1e30) : 1e30) : 1e30;
-                            float4 e1 = (g1 > 0.0) ? ((g1 <= 1.0) ? (isfinite(g1) ? abs(g1 - depth) : 1e30) : 1e30) : 1e30;
-                            float4 e2 = (g2 > 0.0) ? ((g2 <= 1.0) ? (isfinite(g2) ? abs(g2 - depth) : 1e30) : 1e30) : 1e30;
-                            float4 e3 = (g3 > 0.0) ? ((g3 <= 1.0) ? (isfinite(g3) ? abs(g3 - depth) : 1e30) : 1e30) : 1e30;
+                            float4 e0 = (g0 > 0.0) ? ((g0 <= 1.0) ? (isfinite(g0) ? abs(g0 - curDepthInPrevScale) : 1e30) : 1e30) : 1e30;
+                            float4 e1 = (g1 > 0.0) ? ((g1 <= 1.0) ? (isfinite(g1) ? abs(g1 - curDepthInPrevScale) : 1e30) : 1e30) : 1e30;
+                            float4 e2 = (g2 > 0.0) ? ((g2 <= 1.0) ? (isfinite(g2) ? abs(g2 - curDepthInPrevScale) : 1e30) : 1e30) : 1e30;
+                            float4 e3 = (g3 > 0.0) ? ((g3 <= 1.0) ? (isfinite(g3) ? abs(g3 - curDepthInPrevScale) : 1e30) : 1e30) : 1e30;
                             float4 em = min(min(e0, e1), min(e2, e3));
                             shipErr = min(shipErr, min(min(em.x, em.y), min(em.z, em.w)));
 #endif
@@ -870,7 +949,7 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                             for (int r2 = 0; r2 < 8; ++r2) {
                                 float pd = prevSceneDepth.Load(int3(clamp(scShip + kRing2[r2], int2(0, 0), maxCoord), 0));
                                 if (pd > 0.0 && pd <= 1.0 && isfinite(pd)) {
-                                    shipErr = min(shipErr, abs(pd - depth));
+                                    shipErr = min(shipErr, abs(pd - curDepthInPrevScale));
                                 }
                             }
                         }
@@ -883,7 +962,7 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                             for (int oi = 0; oi < 4; ++oi) {
                                 float pd = prevSceneDepth.Load(int3(clamp(scShip + kOuter[oi], int2(0, 0), maxCoord), 0));
                                 if (pd > 0.0 && pd <= 1.0 && isfinite(pd)) {
-                                    shipErr = min(shipErr, abs(pd - depth));
+                                    shipErr = min(shipErr, abs(pd - curDepthInPrevScale));
                                 }
                             }
                         }
@@ -904,15 +983,15 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
             float pdCenter = prevSceneDepth.Load(int3(sc, 0));
             // If a closer foreground occluder occupied this screen pixel in the previous frame,
             // this pixel is newly disoccluded background and must NEVER be classified as CockpitStatic.
-            bool wasOccludedByCloser = (z >= 1.5) && (pdCenter > max(depth * 1.05, 1e-5));
+            bool wasOccludedByCloser = (z >= 1.5) && (pdCenter > max(curDepthInPrevScale * 1.05, 1e-5));
             float staticErr = 1e30;
             bool staticMatches = !wasOccludedByCloser &&
-                prevDepthMatches(rawPixel + jitterInfo.zw, depth, maxCoord, staticErr);
-            // Only expand staticMatches across a 3x3 / +-2px neighborhood inside the close cockpit
-            // (z < 1.5m); at z >= 1.5m, a 3x3 search falsely catches adjacent background pixels
-            // behind moving foreground silhouettes and turns disoccluded background into mv=(0,0).
-            if (!staticMatches && !wasOccludedByCloser && z < 1.5) {
-                float staticTol = max(1e-5, 0.0175 * depth);
+                prevDepthMatches(rawPixel + jitterInfo.zw, curDepthInPrevScale, maxCoord, staticErr);
+            // Expand staticMatches across a 3x3 neighborhood inside the close cockpit (z < 1.5m)
+            // or on cockpit-stenciled (0x80) hull edges; un-stenciled world pixels at z >= 1.5m
+            // keep exact matching so moving foreground silhouettes never turn background into mv=(0,0).
+            if (!staticMatches && !wasOccludedByCloser && (z < 1.5 || hasCockpitStencil)) {
+                float staticTol = max(1e-5, (z < 1.5 ? 0.0175 : 0.025) * curDepthInPrevScale);
                 {
 #ifdef EDPE_NO_GATHER
                     [unroll]
@@ -921,7 +1000,7 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                         for (int sx = -1; sx <= 1; ++sx) {
                             float pd = prevSceneDepth.Load(int3(clamp(sc + int2(sx, sy), int2(0, 0), maxCoord), 0));
                             if (pd > 0.0 && pd <= 1.0 && isfinite(pd)) {
-                                staticErr = min(staticErr, abs(pd - depth));
+                                staticErr = min(staticErr, abs(pd - curDepthInPrevScale));
                             }
                         }
                     }
@@ -932,25 +1011,25 @@ MotionResult classifyAndFinishWorld(int2 pixCoord, float2 pixelCenter, float2 ra
                     float4 g1 = prevSceneDepth.GatherRed(pointSampler, (gBase + float2(1.0, 0.0)) * invDim);
                     float4 g2 = prevSceneDepth.GatherRed(pointSampler, (gBase + float2(0.0, 1.0)) * invDim);
                     float4 g3 = prevSceneDepth.GatherRed(pointSampler, (gBase + float2(1.0, 1.0)) * invDim);
-                    float4 e0 = (g0 > 0.0) ? ((g0 <= 1.0) ? (isfinite(g0) ? abs(g0 - depth) : 1e30) : 1e30) : 1e30;
-                    float4 e1 = (g1 > 0.0) ? ((g1 <= 1.0) ? (isfinite(g1) ? abs(g1 - depth) : 1e30) : 1e30) : 1e30;
-                    float4 e2 = (g2 > 0.0) ? ((g2 <= 1.0) ? (isfinite(g2) ? abs(g2 - depth) : 1e30) : 1e30) : 1e30;
-                    float4 e3 = (g3 > 0.0) ? ((g3 <= 1.0) ? (isfinite(g3) ? abs(g3 - depth) : 1e30) : 1e30) : 1e30;
+                    float4 e0 = (g0 > 0.0) ? ((g0 <= 1.0) ? (isfinite(g0) ? abs(g0 - curDepthInPrevScale) : 1e30) : 1e30) : 1e30;
+                    float4 e1 = (g1 > 0.0) ? ((g1 <= 1.0) ? (isfinite(g1) ? abs(g1 - curDepthInPrevScale) : 1e30) : 1e30) : 1e30;
+                    float4 e2 = (g2 > 0.0) ? ((g2 <= 1.0) ? (isfinite(g2) ? abs(g2 - curDepthInPrevScale) : 1e30) : 1e30) : 1e30;
+                    float4 e3 = (g3 > 0.0) ? ((g3 <= 1.0) ? (isfinite(g3) ? abs(g3 - curDepthInPrevScale) : 1e30) : 1e30) : 1e30;
                     float4 em = min(min(e0, e1), min(e2, e3));
                     staticErr = min(staticErr, min(min(em.x, em.y), min(em.z, em.w)));
 #endif
                 }
                 // Inside close cockpit (z < 1.5m), also check +-2px cardinal neighbors to survive
                 // 1-2px cockpit jolt / head-sway at elevator start/stop without leaking world MVs.
-                if (staticErr > staticTol) {
+                if (z < 1.5 && staticErr > staticTol) {
                     float dL = prevSceneDepth.Load(int3(clamp(sc + int2(-2, 0), 0, maxCoord), 0));
                     float dR = prevSceneDepth.Load(int3(clamp(sc + int2(2, 0), 0, maxCoord), 0));
                     float dU = prevSceneDepth.Load(int3(clamp(sc + int2(0, -2), 0, maxCoord), 0));
                     float dD = prevSceneDepth.Load(int3(clamp(sc + int2(0, 2), 0, maxCoord), 0));
-                    if (dL > 0.0 && dL <= 1.0 && isfinite(dL)) staticErr = min(staticErr, abs(dL - depth));
-                    if (dR > 0.0 && dR <= 1.0 && isfinite(dR)) staticErr = min(staticErr, abs(dR - depth));
-                    if (dU > 0.0 && dU <= 1.0 && isfinite(dU)) staticErr = min(staticErr, abs(dU - depth));
-                    if (dD > 0.0 && dD <= 1.0 && isfinite(dD)) staticErr = min(staticErr, abs(dD - depth));
+                    if (dL > 0.0 && dL <= 1.0 && isfinite(dL)) staticErr = min(staticErr, abs(dL - curDepthInPrevScale));
+                    if (dR > 0.0 && dR <= 1.0 && isfinite(dR)) staticErr = min(staticErr, abs(dR - curDepthInPrevScale));
+                    if (dU > 0.0 && dU <= 1.0 && isfinite(dU)) staticErr = min(staticErr, abs(dU - curDepthInPrevScale));
+                    if (dD > 0.0 && dD <= 1.0 && isfinite(dD)) staticErr = min(staticErr, abs(dD - curDepthInPrevScale));
                 }
                 staticMatches = (staticErr <= staticTol);
             }
@@ -1082,7 +1161,8 @@ MotionResult reproject(float2 pixelCenter, int2 pixCoord,
                                (1.0 - priorNdc.y) * info.z * 0.5);
     float expectedPriorDepth = depthB / prior.z;
     return classifyAndFinishWorld(pixCoord, pixelCenter, rawPixel, priorPixel,
-        depth, expectedPriorDepth, z, hasPrevDepth, isReset, clampCockpit, hasWeapon, false);
+        depth, expectedPriorDepth, z, hasPrevDepth, isReset, clampCockpit, hasWeapon, false,
+        false, depth);
 }
 #endif
 
@@ -1276,8 +1356,11 @@ MotionResult reprojectRel(int2 pixCoord,
     }
     float2 priorPixel = prior.xy * rcp(prior.z) * prevProjHalf.xy + prevProjHalf.zw;
     float expectedPriorDepth = prevDepthB / prior.z;
+    bool hasCockpitStencil = clampCockpit && hasSceneStencil && ((st & kCockpitStencilBit) != 0u);
+    float curDepthInPrevScale = (depthB > 0.0) ? (depth * (prevDepthB / depthB)) : depth;
     return classifyAndFinishWorld(pixCoord, pixelCenter, rawPixel, priorPixel,
-        depth, expectedPriorDepth, z, hasPrevDepth, isReset, clampCockpit, hasWeapon, inSrv);
+        depth, expectedPriorDepth, z, hasPrevDepth, isReset, clampCockpit, hasWeapon, inSrv,
+        hasCockpitStencil, curDepthInPrevScale);
 }
 
 void writeOutputs(int2 pixCoord, MotionResult res) {

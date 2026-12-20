@@ -5,6 +5,7 @@
 #include "camera_trace.h"
 #include "dxbc_fanout.h"
 #include "flare_stab.h"
+#include "bloom_stab.h"
 #include "tonemap_dither.h"
 #include "elite_camera.h"
 #include "cobra_camera_inject.h"
@@ -810,6 +811,9 @@ static void maybeTriggerJumpTrapRenderDoc(uint64_t nowMs, uint32_t mask) {
 }
 static unsigned s_unreconstructed_jitter_streak = 0;
 
+static std::atomic<unsigned long long> s_loading_hologram_frame{~0ull};
+static std::atomic<bool> s_camera_origin_near_zero{true};
+
 // Staging buffer for current frame camera candidate (Two-Phase Staging & Commit)
 static edpe::CameraProjection s_staged_camera{};
 static unsigned long long s_staged_camera_frame = ~0ull;
@@ -1334,6 +1338,7 @@ inline void commitMainCamera(unsigned long long rendered_frame, bool& out_scene_
         s_last_true_camera = committedCam;
         s_last_true_camera_frame = rendered_frame;
         s_camera_now = committedCam;
+        s_camera_origin_near_zero.store(edpe::isCameraOriginNearZero(s_camera_now), std::memory_order_relaxed);
         s_camera_frame = rendered_frame;
         s_last_committed_teleport_hold = useTeleportPositionHold;
         if (s_last_committed_origin_reanchor || useTeleportPositionHold) {
@@ -7332,63 +7337,6 @@ bool issueAndStabilizeAdditiveFlareDraw(ID3D11DeviceContext* context,
     return true;
 }
 
-constexpr char kBloomStabilizeCsHlsl[] = R"hlsl(
-Texture2DArray<float3> tBloomRing : register(t0);
-RWTexture2D<float4> uOutBloom : register(u0);
-
-cbuffer BloomStabParams : register(b0) {
-    uint2 texSize;
-    uint writeSlice;
-    uint sampleCount;
-};
-
-[numthreads(16, 16, 1)]
-void cs_main(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= texSize.x || tid.y >= texSize.y) return;
-    int2 p = int2(tid.xy);
-    int2 maxP = max(int2(texSize) - 1, int2(0, 0));
-    uint count = max(sampleCount, 1u);
-    float3 curr = max(tBloomRing.Load(int4(p, int(writeSlice), 0)), 0.0.xxx);
-    if (count <= 1u) {
-        uOutBloom[p] = float4(curr, 1.0);
-        return;
-    }
-
-    float3 bMin = curr;
-    float3 bMax = curr;
-    [unroll]
-    for (int dy = -1; dy <= 1; ++dy) {
-        [unroll]
-        for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) continue;
-            int2 np = clamp(p + int2(dx, dy), int2(0, 0), maxP);
-            float3 nc = max(tBloomRing.Load(int4(np, int(writeSlice), 0)), 0.0.xxx);
-            bMin = min(bMin, nc);
-            bMax = max(bMax, nc);
-        }
-    }
-    float3 margin = 0.20 * (bMax - bMin) + 0.04 * bMax + 0.001;
-    float3 boxLo = max(bMin - margin, 0.0.xxx);
-    float3 boxHi = bMax + margin;
-    float  lumaEnv = max(dot(bMax, float3(0.299, 0.587, 0.114)), 0.005);
-
-    float3 accum = curr;
-    float  wSum = 1.0;
-    [loop]
-    for (uint i = 1u; i < count; ++i) {
-        uint slice = (writeSlice + 32u - i) & 31u;
-        float3 h = max(tBloomRing.Load(int4(p, int(slice), 0)), 0.0.xxx);
-        float3 hClamped = clamp(h, boxLo, boxHi);
-        float3 diff = max(boxLo - h, 0.0.xxx) + max(h - boxHi, 0.0.xxx);
-        float  diffLuma = dot(diff, float3(0.299, 0.587, 0.114));
-        float  w = 1.0 / (1.0 + 6.0 * (diffLuma / lumaEnv));
-        accum += hClamped * w;
-        wSum += w;
-    }
-    uOutBloom[p] = float4(accum / wSum, 1.0);
-}
-)hlsl";
-
 /// Temporally stabilizes the low-resolution Pass 52 bloom input over a sliding Halton
 /// ring buffer (up to 32 frames when stationary, shrinking smoothly under camera motion)
 /// so sub-pixel HDR flicker caused by projection jitter is removed before tonemapping.
@@ -7445,8 +7393,8 @@ ID3D11ShaderResourceView* stabilizeBloomForTonemap(ID3D11DeviceContext* context,
         resetHudMaskResources(device.Get());
     }
 
-    if (!ensureComputeShaderAndCb(device.Get(), kBloomStabilizeCsHlsl,
-            sizeof(kBloomStabilizeCsHlsl) - 1, 16, L"bloom stab",
+    if (!ensureComputeShaderAndCb(device.Get(), edpe::kBloomStabilizeCsHlsl,
+            sizeof(edpe::kBloomStabilizeCsHlsl) - 1, 16, L"bloom stab",
             s_bloom_stab_cs, s_bloom_stab_cb)) {
         return nullptr;
     }
@@ -8187,7 +8135,14 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
 
     int bloomSlot = (hdrSlot == 0) ? 1 : 2;
     ID3D11ShaderResourceView* stableBloomSrv = nullptr;
-    if (ContextCensusIsJitterActive()) {
+    const bool isLoadingHoloFrame =
+        (s_loading_hologram_frame.load(std::memory_order_acquire) == current_frame);
+    if (isLoadingHoloFrame) {
+        s_bloom_stab_count = 0;
+        s_bloom_stab_valid_frame = ~0ull;
+        s_bloom_stab_last_raw = nullptr;
+    }
+    if (edpe::shouldStabilizeBloomForTonemap(ContextCensusIsJitterActive(), isLoadingHoloFrame)) {
         UINT bloomW = 0;
         UINT bloomH = 0;
         const int trySlots[5] = {bloomSlot, 2, 4, 1, 0};
@@ -9399,9 +9354,6 @@ static inline bool shouldInspectHudOrTonemapDraw(UINT count, UINT instances) {
 
 static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     UINT index_count, UINT start_index, INT base_vertex, DrawIndexedFn forward);
-
-static std::atomic<unsigned long long> s_loading_hologram_frame{~0ull};
-static std::atomic<bool> s_camera_origin_near_zero{true};
 
 static inline bool hasShaderPrivateTag(ID3D11DeviceChild* shader, const GUID& guid) {
     if (!shader) return false;
@@ -12555,6 +12507,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                             s_staged_camera = parsed_camera;
                             s_has_staged_camera = true;
                             s_staged_camera_frame = cur_frame;
+                            s_camera_origin_near_zero.store(edpe::isCameraOriginNearZero(parsed_camera), std::memory_order_relaxed);
                             s_staged_was_probe_vs_committed = (probe_vs_anchor || probe_vs_committed);
                             s_staged_was_teleport_hold = is_teleport_hold_candidate;
                             s_staged_was_parse_ok = parse_ok;
@@ -15058,6 +15011,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 s_camera_reset = true;
                 if (s_consecutive_skipped_frames > 15) {
                     s_camera_now = {};
+                    s_camera_origin_near_zero.store(true, std::memory_order_relaxed);
                     s_last_true_camera = {};
                     s_last_true_camera_frame = ~0ull;
                     s_consecutive_fallback_frames = 0;
@@ -21199,6 +21153,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_world_zoom_fallback_frame = ~0ull;
         s_world_zoom_fallback_world_scale_err = 1e30f;
         s_camera_now = {};
+        s_camera_origin_near_zero.store(true, std::memory_order_relaxed);
         s_last_true_camera = {};
         s_last_true_camera_frame = ~0ull;
         s_consecutive_fallback_frames = 0;
