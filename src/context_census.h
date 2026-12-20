@@ -163,3 +163,5 @@ int ContextCensusGetHudDebugMode();
 float ContextCensusGetHudMaskCoverage();
 unsigned ContextCensusGetHudDrawsReplayed();
 
+// Read-only jump/micro-teleport diagnostic trap manual dump (Ctrl+Shift+F9)
+void ContextCensusTriggerJumpTrapManualDump();
