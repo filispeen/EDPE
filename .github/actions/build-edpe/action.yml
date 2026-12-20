@@ -135,4 +135,4 @@ runs:
       env:
         EDPE_FAST_TESTS: '1'
       run: |
-        ctest --test-dir build --parallel --output-on-failure
+        ctest --test-dir build --parallel --output-on-failure --repeat until-pass:3

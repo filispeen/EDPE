@@ -771,6 +771,16 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
             edpe::Config::instance().linuxVramHeadroomMB);
         EdpeLog(vramMsg);
     }
+    if (edpe::Config::instance().jumpDebugTrap) {
+        static bool s_jump_trap_hotkey_down = false;
+        const bool comboDown = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
+                               ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) &&
+                               ((GetAsyncKeyState(VK_F9) & 0x8000) != 0);
+        if (comboDown && !s_jump_trap_hotkey_down) {
+            ContextCensusTriggerJumpTrapManualDump();
+        }
+        s_jump_trap_hotkey_down = comboDown;
+    }
     if (edpe::isRunningInEliteProcess() && (frame == 1 || (frame % 60) == 0)) {
         const auto& cfg = edpe::Config::instance();
         const auto& upscaler = edpe::UpscalerManager::instance();

@@ -44,6 +44,8 @@
 #include "jitter_view_recorder.h"
 #include "profiler.h"
 #include "renderdoc_support.h"
+#include "jump_debug_trap.h"
+#include "renderdoc_trap.h"
 #include "sampler_bias_manager.h"
 #include "d3d11_proxy.h"
 #include "vtable_hook.h"
@@ -773,6 +775,39 @@ static edpe::CameraProjection s_last_true_camera{};
 static unsigned long long s_last_true_camera_frame = ~0ull;
 static bool s_probe_seen_this_frame = false;
 static unsigned s_consecutive_fallback_frames = 0;
+static std::mutex s_jump_trap_mutex;
+static edpe::JumpDebugTrap<> s_jump_debug_trap{};
+static edpe::RenderDocTrap s_jump_rdoc_trap{};
+static std::atomic<bool> s_trap_resized_since_last_eval{false};
+static std::atomic<uint64_t> s_trap_prev_present_scene_seq{0};
+static std::atomic<bool> s_trap_has_prev_present_scene_seq{false};
+static std::atomic<uint32_t> s_trap_last_present_seq_delta{0};
+
+static void emitJumpTrapAsciiLog(const char* line) {
+    if (!line) return;
+    wchar_t wbuf[512]{};
+    size_t i = 0;
+    for (; i + 1 < std::size(wbuf) && line[i] != '\0'; ++i) {
+        wbuf[i] = static_cast<wchar_t>(static_cast<unsigned char>(line[i]));
+    }
+    wbuf[i] = L'\0';
+    EdpeLog(wbuf);
+}
+
+static void maybeTriggerJumpTrapRenderDoc(uint64_t nowMs, uint32_t mask) {
+    if (s_jump_rdoc_trap.requestCapture(2u, nowMs, mask) == edpe::RenderDocTrap::Status::Triggered) {
+        char tagBuf[96]{};
+        edpe::formatJumpAnomalyMaskTags(mask, tagBuf, sizeof(tagBuf));
+        char msg[256]{};
+        std::snprintf(
+            msg, sizeof(msg),
+            "[JUMP-TRAP RDOC] triggered %u-frame capture (starts next Present) mask=0x%02X(%s)",
+            static_cast<unsigned>(s_jump_rdoc_trap.lastCapturedFrames()),
+            static_cast<unsigned>(mask),
+            tagBuf);
+        emitJumpTrapAsciiLog(msg);
+    }
+}
 static unsigned s_unreconstructed_jitter_streak = 0;
 
 // Staging buffer for current frame camera candidate (Two-Phase Staging & Commit)
@@ -15538,8 +15573,11 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 
     const unsigned scene_writes_this_eval = s_scene_writes_since_eval.exchange(0, std::memory_order_acq_rel);
     const unsigned cb1_writes_this_eval = s_cb1_writes_since_eval.exchange(0, std::memory_order_acq_rel);
+    const uint32_t upstream_injected_draws =
+        edpe::cobra_camera::frameWindow().injectedDrawsThisFrame.load(std::memory_order_relaxed);
     const bool cb1_target_seen = (scene_map_target.load(std::memory_order_acquire) != nullptr);
-    const bool has_fresh_scene_jitter = cb1_target_seen ? (cb1_writes_this_eval > 0) : (scene_writes_this_eval > 0);
+    const bool has_fresh_scene_jitter = edpe::hasFreshSceneJitter(
+        cb1_target_seen, cb1_writes_this_eval, scene_writes_this_eval, upstream_injected_draws);
     {
         static unsigned long long s_zw_last_write_frame = 0;
         static unsigned s_zw_budget = 0; // Unmap-stats logging is off: EdpeLog opens the file per line and costs frame time.
@@ -15659,7 +15697,13 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     const bool phase_count_reset = s_phase_count_changed_reset.exchange(false, std::memory_order_acq_rel);
     scene_cut = scene_cut || (s_camera_previous_frame == ~0ull) || teleport_cut || phase_count_reset || is_loading_hologram_frame;
 
-    const bool eval_reset = s_camera_reset || scene_cut;
+    const bool eval_reset = edpe::shouldResetTemporalEval({
+        s_camera_reset,
+        scene_cut,
+        origin_reanchor,
+        s_last_committed_teleport_hold,
+        s_last_committed_camera_fallback,
+    });
     if (eval_reset || !has_fresh_scene_jitter || !ContextCensusIsJitterActive()) {
         s_phase_pair_auditor.reset();
     }
@@ -16209,6 +16253,54 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     }
 
     s_last_fg_reset = eval_reset || origin_reanchor || s_last_committed_teleport_hold || s_last_committed_camera_fallback;
+    if (edpe::Config::instance().jumpDebugTrap) {
+        const uint64_t curSeq = jitter_frame_index.load(std::memory_order_relaxed);
+        uint32_t evalSeqDelta = 0;
+        if (s_trap_has_prev_present_scene_seq.load(std::memory_order_acquire)) {
+            const uint64_t prevPresentSeq = s_trap_prev_present_scene_seq.load(std::memory_order_acquire);
+            if (curSeq >= prevPresentSeq) {
+                const uint64_t diff = curSeq - prevPresentSeq;
+                evalSeqDelta = diff > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(diff);
+            }
+        }
+        const uint32_t prevPresentDelta = s_trap_last_present_seq_delta.exchange(0u, std::memory_order_acq_rel);
+
+        edpe::JumpFrameSample trapSample{};
+        trapSample.frame = rendered;
+        trapSample.sceneSeq = curSeq;
+        trapSample.seqDeltaSincePresent = std::max(evalSeqDelta, prevPresentDelta);
+        trapSample.resizedSinceLastEval = s_trap_resized_since_last_eval.exchange(false, std::memory_order_acq_rel);
+        trapSample.evalReset = eval_reset;
+        trapSample.fgReset = s_last_fg_reset;
+        trapSample.originReanchor = origin_reanchor;
+        trapSample.teleportHold = s_last_committed_teleport_hold;
+        trapSample.probeFallback = s_last_committed_camera_fallback;
+        trapSample.consecutiveFallbackFrames = s_consecutive_fallback_frames;
+        trapSample.recoveredFromFallback = (s_consecutive_fallback_frames == 0u) && s_last_committed_camera_fallback;
+        trapSample.jitterActive = ContextCensusIsJitterActive();
+        trapSample.hasFreshSceneJitter = has_fresh_scene_jitter;
+        trapSample.upstreamInjectedDraws = upstream_injected_draws;
+        trapSample.cb1Writes = cb1_writes_this_eval;
+        trapSample.jitX = jx;
+        trapSample.jitY = jy;
+        trapSample.prevJitX = prev_jx;
+        trapSample.prevJitY = prev_jy;
+        trapSample.moveDist = moveDist;
+        trapSample.rotDeg = std::acos(std::clamp((rotTrace - 1.0f) * 0.5f, -1.0f, 1.0f)) * 57.29578f;
+        trapSample.camPos[0] = c[3];
+        trapSample.camPos[1] = c[7];
+        trapSample.camPos[2] = c[11];
+        trapSample.prevCamPos[0] = p[3];
+        trapSample.prevCamPos[1] = p[7];
+        trapSample.prevCamPos[2] = p[11];
+
+        const uint64_t nowMs = GetTickCount64();
+        std::lock_guard<std::mutex> trapLock(s_jump_trap_mutex);
+        const uint32_t trigMask = s_jump_debug_trap.recordFrame(trapSample, nowMs, emitJumpTrapAsciiLog);
+        if (trigMask != edpe::kJumpAnomalyNone) {
+            maybeTriggerJumpTrapRenderDoc(nowMs, trigMask);
+        }
+    }
     s_last_fg_motion_tex = fgMotionTex;
     s_last_fg_motion_dilated = fgMotionDilated;
     s_last_fg_motion_frame = rendered;
@@ -20336,6 +20428,20 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             win.renderHeight.store(active_render_height, std::memory_order_relaxed);
             const bool mapActive = edpe::cobra_camera::MapFocusPoller::isMapGuiFocusActive();
             win.mapModeActive.store(mapActive, std::memory_order_relaxed);
+            if (edpe::Config::instance().jumpDebugTrap) {
+                const uint64_t curSeq = jitter_frame_index.load(std::memory_order_relaxed);
+                if (s_trap_has_prev_present_scene_seq.load(std::memory_order_acquire)) {
+                    const uint64_t prevSeq = s_trap_prev_present_scene_seq.load(std::memory_order_acquire);
+                    const uint64_t diff = (curSeq >= prevSeq) ? (curSeq - prevSeq) : 0ull;
+                    const uint32_t delta = diff > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(diff);
+                    uint32_t prevMax = s_trap_last_present_seq_delta.load(std::memory_order_relaxed);
+                    while (delta > prevMax &&
+                           !s_trap_last_present_seq_delta.compare_exchange_weak(
+                               prevMax, delta, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+                }
+                s_trap_prev_present_scene_seq.store(curSeq, std::memory_order_release);
+                s_trap_has_prev_present_scene_seq.store(true, std::memory_order_release);
+            }
             win.injectedDrawsThisFrame.store(0, std::memory_order_relaxed);
 
             const bool wantUpstream = (jMode != 1) && hookMgr.isViewRefreshUsable() &&
@@ -20934,6 +21040,7 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     s_last_final_output_present.Reset();
     s_last_reconstructed_output.Reset();
     s_cam_trace.releaseGpuResources();
+    s_trap_resized_since_last_eval.store(true, std::memory_order_release);
 }
 
 void ContextCensusOnSwapChainRelease(IUnknown* object) {
@@ -22361,4 +22468,12 @@ void ContextCensusOnRasterizerStateCreated() {
 void ContextCensusOnBlendStateCreated() {
     s_shadow_bs_epoch.fetch_add(1u, std::memory_order_release);
     s_weapon_motion.notifyBlendStateCreated();
+}
+
+void ContextCensusTriggerJumpTrapManualDump() {
+    if (!edpe::Config::instance().jumpDebugTrap) return;
+    const uint64_t nowMs = GetTickCount64();
+    std::lock_guard<std::mutex> trapLock(s_jump_trap_mutex);
+    s_jump_debug_trap.triggerManualDump(nowMs, emitJumpTrapAsciiLog);
+    maybeTriggerJumpTrapRenderDoc(nowMs, edpe::kManualMark);
 }

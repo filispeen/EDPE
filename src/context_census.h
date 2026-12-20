@@ -175,3 +175,5 @@ void ContextCensusMem01RecordCreateShader(uint8_t stageKind, size_t bytecodeByte
 void ContextCensusMem01RecordCreateTexture2D(const D3D11_TEXTURE2D_DESC& desc, double ms);
 void ContextCensusMem01RecordCreateBuffer(const D3D11_BUFFER_DESC& desc, double ms);
 
+// Read-only jump/micro-teleport diagnostic trap manual dump (Ctrl+Shift+F9)
+void ContextCensusTriggerJumpTrapManualDump();

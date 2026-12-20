@@ -78,6 +78,40 @@ Resolution:         1920x1080 -> 2560x1440
 Frame Number:       42
 """
 
+SAMPLE_ISSUE_60_BODY = (
+    "### Problem type\n\nFlickering or strobing\n\n"
+    "### Game mode & Upscaler / FG\n\n"
+    "Odyssey (Desktop) - NVIDIA DLAA (DLSS Native AA, Preset K), Frame Generation Off\n\n"
+    "### What happens & Steps to reproduce\n\n"
+    + "\n".join(f"Detail line {i}: cockpit flickered at 17:06:28." for i in range(1, 65))
+    + "\n\n### Attachments (logs, config, media)\n\n"
+    "Posted from the GitHub CLI, which can't upload files.\n\n"
+    "<details>\n"
+    "<summary>edpe.log excerpt: session header, GPU block, all StationOpt lines</summary>\n\n"
+    "```\n"
+    "    1: ================================================================================\n"
+    "    2: EDPE Session Start - 2026-12-18 17:06:28\n"
+    "    3:   Build:   v0.10.0 (5530f52, Release) [NGX, FSR, FSR4, FFX_FG, Streamline] via dxgi.dll\n"
+    "    4:   Process: EliteDangerous64.exe (PID: 35308)\n"
+    "    5:   OS:      Windows 11 10.0 (Build 26300)\n"
+    "    6:   Runtime: Native Windows\n"
+    "    7:   CPU:     AMD Ryzen 9 9950X3D 16-Core Processor (32 threads)\n"
+    "    8:   RAM:     31556 MB total (12264 MB avail)\n"
+    "    9: ================================================================================\n"
+    "...\n"
+    "   12: EDPE [StationOpt]: engine hooks installed (build 337764 verified, gate-first)\n"
+    "...\n"
+    "   19: --- GPU & Driver ---\n"
+    "   20:   GPU:     NVIDIA GeForce RTX 5090 (Vendor: NVIDIA, PCI: 10DE:2B85, VRAM: 32187 MB)\n"
+    "   21:   Driver:  32.0.16.2147 (NVIDIA 621.47)\n"
+    "   22:   D3D11:   FeatureLevel 12_0 | RenderDoc: No\n"
+    "   23: --------------------\n"
+    "...\n"
+    " 6598: EDPE [StationOpt]: waiting\n"
+    "```\n"
+    "</details>\n"
+)
+
 
 class TestParseIssueLogs(unittest.TestCase):
     def test_parse_windows_session(self):
@@ -116,6 +150,106 @@ class TestParseIssueLogs(unittest.TestCase):
         self.assertIn("NVIDIA DLSS (Active) / Quality", md)
         # Pipes inside table cells must be escaped
         self.assertIn("FeatureLevel 11_0 \\| RenderDoc: No", md)
+        self.assertNotIn(pil.INLINE_LOG_FOOTNOTE, md)
+
+    def test_parse_issue_60_inline_details_with_line_numbers(self):
+        parsed = pil.parse_log_text(SAMPLE_ISSUE_60_BODY, "issue description")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.log_kind, "session")
+        self.assertEqual(
+            parsed.edpe_build,
+            "v0.10.0 (5530f52, Release) [NGX, FSR, FSR4, FFX_FG, Streamline] via dxgi.dll",
+        )
+        self.assertEqual(parsed.process, "EliteDangerous64.exe (PID: 35308)")
+        self.assertEqual(parsed.os_version, "Windows 11 10.0 (Build 26300)")
+        self.assertEqual(parsed.runtime, "Native Windows")
+        self.assertEqual(parsed.cpu, "AMD Ryzen 9 9950X3D 16-Core Processor (32 threads)")
+        self.assertEqual(parsed.ram, "31556 MB total (12264 MB avail)")
+        self.assertEqual(
+            parsed.gpu,
+            "NVIDIA GeForce RTX 5090 (Vendor: NVIDIA, PCI: 10DE:2B85, VRAM: 32187 MB)",
+        )
+        self.assertEqual(parsed.driver, "32.0.16.2147 (NVIDIA 621.47)")
+        self.assertEqual(parsed.d3d11, "FeatureLevel 12_0 | RenderDoc: No")
+
+    def test_normalize_log_line_preserves_timestamps_and_keys(self):
+        self.assertEqual(
+            pil._normalize_log_line("    2: EDPE Session Start - 2026-12-18 17:06:28"),
+            "EDPE Session Start - 2026-12-18 17:06:28",
+        )
+        self.assertEqual(
+            pil._normalize_log_line("   19: --- GPU & Driver ---"),
+            "--- GPU & Driver ---",
+        )
+        self.assertEqual(
+            pil._normalize_log_line("17:06:28 EDPE: started"),
+            "17:06:28 EDPE: started",
+        )
+        self.assertEqual(
+            pil._normalize_log_line("17:06 note"),
+            "17:06 note",
+        )
+        self.assertEqual(
+            pil._normalize_log_line("  Build:   v0.10.0"),
+            "Build:   v0.10.0",
+        )
+
+    def test_render_summary_inline_only_footnote(self):
+        parsed = pil.parse_log_text(SAMPLE_ISSUE_60_BODY, "issue description")
+        self.assertIsNotNone(parsed)
+        inline_md = pil.render_summary_comment(parsed, ["issue description"])
+        self.assertIn(pil.INLINE_LOG_FOOTNOTE, inline_md)
+        self.assertIn("edpe.log", inline_md)
+
+        attached_md = pil.render_summary_comment(parsed, ["issue description", "edpe.log"])
+        self.assertNotIn(pil.INLINE_LOG_FOOTNOTE, attached_md)
+
+        explicit_attached_md = pil.render_summary_comment(
+            parsed, ["issue description"], has_attached_log=True
+        )
+        self.assertNotIn(pil.INLINE_LOG_FOOTNOTE, explicit_attached_md)
+
+    def test_infer_missing_labels_bug_template(self):
+        self.assertEqual(
+            pil.infer_missing_labels(SAMPLE_ISSUE_60_BODY, set(), None),
+            ["bug"],
+        )
+
+    def test_infer_missing_labels_proton_body_and_log(self):
+        proton_body = (
+            "### Problem type\n\nLinux / Proton issue\n\n"
+            "### What happens & Steps to reproduce\n\nBlack screen on launch."
+        )
+        self.assertEqual(
+            pil.infer_missing_labels(proton_body, set(), None),
+            ["bug", "platform support"],
+        )
+        proton_parsed = pil.parse_log_text(SAMPLE_PROTON_SESSION, "edpe.log")
+        self.assertEqual(
+            pil.infer_missing_labels("Attached log below", set(), proton_parsed),
+            ["bug", "platform support"],
+        )
+        self.assertEqual(
+            pil.infer_missing_labels(proton_body, {"platform support"}, None),
+            ["bug"],
+        )
+
+    def test_infer_missing_labels_respects_existing_category_labels(self):
+        for existing in ({"bug"}, {"enhancement"}, {"question"}, {"documentation"}, {"BUG"}):
+            self.assertEqual(
+                pil.infer_missing_labels(SAMPLE_ISSUE_60_BODY, existing, None),
+                [],
+            )
+
+    def test_infer_missing_labels_ignores_non_bug_plain_issue(self):
+        self.assertEqual(
+            pil.infer_missing_labels("Could we support XeSS in the future?", set(), None),
+            [],
+        )
+        self.assertEqual(
+            pil.infer_missing_labels("General question about Linux / Proton issue docs", set(), None),
+            [],
+        )
 
     def test_extract_log_urls(self):
         body = (

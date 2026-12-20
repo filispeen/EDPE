@@ -258,8 +258,11 @@ bool UiProcessInput(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (cfg.devMode) {
         // F8 debug views removed.
 
+        const bool ctrlOrShiftDown =
+            ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) ||
+            ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
         if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) &&
-            wparam == VK_F9 && !(lparam & (1LL << 30))) {
+            wparam == VK_F9 && !ctrlOrShiftDown && !(lparam & (1LL << 30))) {
             auto& recorder = edpe::JitterViewRecorder::instance();
             if (recorder.isSaving()) {
                 EdpeLog(L"EDPE: jitter recorder is still flushing previous capture to disk");
@@ -272,7 +275,7 @@ bool UiProcessInput(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
             }
             return true;
         }
-        if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == VK_F9) return true;
+        if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == VK_F9 && !ctrlOrShiftDown) return true;
 
     }
     if (menu_visible.load()) {

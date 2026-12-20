@@ -391,11 +391,15 @@ public:
         iniCameraTraceMaxFrames = static_cast<unsigned>(std::clamp(traceMaxFramesVal, 10, 1000));
         iniCameraTraceMvReadback = GetPrivateProfileIntW(L"Diagnostics", L"CameraTraceMvReadback", 0, path.c_str()) != 0;
         iniCameraTraceOnFootOnly = GetPrivateProfileIntW(L"Diagnostics", L"CameraTraceOnFootOnly", 1, path.c_str()) != 0;
+        wchar_t jumpTrapBuf[32]{};
+        GetPrivateProfileStringW(L"Diagnostics", L"JumpDebugTrap", L"0", jumpTrapBuf, 32, path.c_str());
+        iniJumpDebugTrap = (_wcsicmp(jumpTrapBuf, L"1") == 0 || _wcsicmp(jumpTrapBuf, L"true") == 0);
 
         cameraTraceEnabled = iniCameraTraceEnabled;
         cameraTraceMaxFrames = iniCameraTraceMaxFrames;
         cameraTraceMvReadback = iniCameraTraceMvReadback;
         cameraTraceOnFootOnly = iniCameraTraceOnFootOnly;
+        jumpDebugTrap = iniJumpDebugTrap;
 
         auto applyBoolEnvOverride = [](const wchar_t* name, bool& target) {
             wchar_t envBuf[16]{};
@@ -410,6 +414,7 @@ public:
         applyBoolEnvOverride(L"EDPE_CAMERA_TRACE", cameraTraceEnabled);
         applyBoolEnvOverride(L"EDPE_CAMERA_TRACE_MV", cameraTraceMvReadback);
         applyBoolEnvOverride(L"EDPE_CAMERA_TRACE_ON_FOOT_ONLY", cameraTraceOnFootOnly);
+        applyBoolEnvOverride(L"EDPE_JUMP_DEBUG_TRAP", jumpDebugTrap);
 
         discordRpcEnabled = GetPrivateProfileIntW(L"Discord", L"Enabled", 1, path.c_str()) != 0;
         discordRpcShowDetails = GetPrivateProfileIntW(L"Discord", L"ShowDetails", 0, path.c_str()) != 0;
@@ -657,12 +662,14 @@ public:
         if (iniCameraTraceEnabled != false ||
             iniCameraTraceMaxFrames != 300u ||
             iniCameraTraceMvReadback != false ||
-            iniCameraTraceOnFootOnly != true) {
+            iniCameraTraceOnFootOnly != true ||
+            iniJumpDebugTrap != false) {
             appendSection("Diagnostics");
             appendBool("CameraTrace", iniCameraTraceEnabled);
             appendUInt("CameraTraceMaxFrames", iniCameraTraceMaxFrames);
             appendBool("CameraTraceMvReadback", iniCameraTraceMvReadback);
             appendBool("CameraTraceOnFootOnly", iniCameraTraceOnFootOnly);
+            appendBool("JumpDebugTrap", iniJumpDebugTrap);
         }
 
         appendSection("Discord");
@@ -1330,11 +1337,13 @@ public:
     unsigned cameraTraceMaxFrames = 300;
     bool cameraTraceMvReadback = false;
     bool cameraTraceOnFootOnly = true;
+    bool jumpDebugTrap = false;
 
     bool iniCameraTraceEnabled = false;
     unsigned iniCameraTraceMaxFrames = 300;
     bool iniCameraTraceMvReadback = false;
     bool iniCameraTraceOnFootOnly = true;
+    bool iniJumpDebugTrap = false;
 
     bool discordRpcEnabled = true;
     bool discordRpcShowDetails = false;
