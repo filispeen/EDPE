@@ -62,14 +62,33 @@ void testShouldPromoteShadowAtlas() {
     const auto d6144 = makeValidSunAtlasDesc(6144u, 2048u);
     const auto dSquare = makeValidSunAtlasDesc(3072u, 3072u);
 
+    const auto d3072x2048 = makeValidSunAtlasDesc(3072u, 2048u);
+    const auto d6144x4096 = makeValidSunAtlasDesc(6144u, 4096u);
+
     // Off never promotes.
     EXPECT_TRUE(!shouldPromoteShadowAtlas(d3072, ShadowAtlasPrecisionMode::Off));
+    EXPECT_TRUE(!shouldPromoteShadowAtlas(d6144x4096, ShadowAtlasPrecisionMode::Off));
 
     // Valid Cobra sun shadow atlases promote in both R24G8 and R32.
     EXPECT_TRUE(shouldPromoteShadowAtlas(d3072, ShadowAtlasPrecisionMode::R24G8));
     EXPECT_TRUE(shouldPromoteShadowAtlas(d3072, ShadowAtlasPrecisionMode::R32));
     EXPECT_TRUE(shouldPromoteShadowAtlas(d6144, ShadowAtlasPrecisionMode::R24G8));
     EXPECT_TRUE(shouldPromoteShadowAtlas(dSquare, ShadowAtlasPrecisionMode::R32));
+    EXPECT_TRUE(shouldPromoteShadowAtlas(d3072x2048, ShadowAtlasPrecisionMode::R24G8));
+    EXPECT_TRUE(shouldPromoteShadowAtlas(d3072x2048, ShadowAtlasPrecisionMode::R32));
+    EXPECT_TRUE(shouldPromoteShadowAtlas(d6144x4096, ShadowAtlasPrecisionMode::R24G8));
+    EXPECT_TRUE(shouldPromoteShadowAtlas(d6144x4096, ShadowAtlasPrecisionMode::R32));
+
+    // Reject MSAA / missing DSV or SRV on 3x2 planetary atlas.
+    auto msaa6144x4096 = d6144x4096;
+    msaa6144x4096.sampleCount = 2u;
+    EXPECT_TRUE(!shouldPromoteShadowAtlas(msaa6144x4096, ShadowAtlasPrecisionMode::R32));
+    auto noDsv6144x4096 = d6144x4096;
+    noDsv6144x4096.bindFlags = kBindShaderResourceFlag;
+    EXPECT_TRUE(!shouldPromoteShadowAtlas(noDsv6144x4096, ShadowAtlasPrecisionMode::R24G8));
+    auto noSrv6144x4096 = d6144x4096;
+    noSrv6144x4096.bindFlags = kBindDepthStencilFlag;
+    EXPECT_TRUE(!shouldPromoteShadowAtlas(noSrv6144x4096, ShadowAtlasPrecisionMode::R32));
 
     // Reject D16_UNORM (non-typeless).
     auto nonTypeless = d3072;
@@ -99,10 +118,13 @@ void testShouldPromoteShadowAtlas() {
     srvOnly.bindFlags = kBindShaderResourceFlag;
     EXPECT_TRUE(!shouldPromoteShadowAtlas(srvOnly, ShadowAtlasPrecisionMode::R24G8));
 
-    // Reject local shadow / viewport sizes.
+    // Reject local shadow / viewport / generic 3:2 sizes.
     EXPECT_TRUE(!shouldPromoteShadowAtlas(makeValidSunAtlasDesc(512u, 512u), ShadowAtlasPrecisionMode::R24G8));
     EXPECT_TRUE(!shouldPromoteShadowAtlas(makeValidSunAtlasDesc(1024u, 1024u), ShadowAtlasPrecisionMode::R32));
     EXPECT_TRUE(!shouldPromoteShadowAtlas(makeValidSunAtlasDesc(2560u, 1440u), ShadowAtlasPrecisionMode::R32));
+    EXPECT_TRUE(!shouldPromoteShadowAtlas(makeValidSunAtlasDesc(1440u, 960u), ShadowAtlasPrecisionMode::R32));
+    EXPECT_TRUE(!shouldPromoteShadowAtlas(makeValidSunAtlasDesc(2160u, 1440u), ShadowAtlasPrecisionMode::R32));
+    EXPECT_TRUE(!shouldPromoteShadowAtlas(makeValidSunAtlasDesc(3000u, 2000u), ShadowAtlasPrecisionMode::R24G8));
 }
 
 void testFormatMappings() {

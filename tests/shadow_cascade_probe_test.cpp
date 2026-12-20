@@ -106,6 +106,39 @@ int main() {
               ShadowCascadeBucket::Other);
     }
 
+    // 2b. 3x2 planetary atlas classification (6144x4096 with 2048x2048 tiles, 3072x2048 with 1024x1024 tiles).
+    {
+        CHECK(classifyShadowCascadeViewport(6144u, 4096u, 0.0f, 0.0f, 2048.0f, 2048.0f) ==
+              ShadowCascadeBucket::C0);
+        CHECK(classifyShadowCascadeViewport(6144u, 4096u, 2048.0f, 0.0f, 2048.0f, 2048.0f) ==
+              ShadowCascadeBucket::C1);
+        CHECK(classifyShadowCascadeViewport(6144u, 4096u, 4096.0f, 0.0f, 2048.0f, 2048.0f) ==
+              ShadowCascadeBucket::C2);
+        CHECK(classifyShadowCascadeViewport(6144u, 4096u, 0.0f, 2048.0f, 2048.0f, 2048.0f) ==
+              ShadowCascadeBucket::Other);
+        CHECK(classifyShadowCascadeViewport(6144u, 4096u, 2048.0f, 2048.0f, 2048.0f, 2048.0f) ==
+              ShadowCascadeBucket::Other);
+        CHECK(classifyShadowCascadeViewport(6144u, 4096u, 4096.0f, 2048.0f, 2048.0f, 2048.0f) ==
+              ShadowCascadeBucket::Other);
+        CHECK(classifyShadowCascadeViewport(6144u, 4096u, 0.0f, 0.0f, 6144.0f, 4096.0f) ==
+              ShadowCascadeBucket::Other);
+        CHECK(classifyShadowCascadeViewport(6144u, 4096u, 0.0f, 0.0f, 4096.0f, 2048.0f) ==
+              ShadowCascadeBucket::Other);
+        CHECK(classifyShadowCascadeViewport(6144u, 4096u, 6144.0f, 0.0f, 2048.0f, 2048.0f) ==
+              ShadowCascadeBucket::Other);
+        CHECK(classifyShadowCascadeViewport(6144u, 4096u, 0.0f, 4096.0f, 2048.0f, 2048.0f) ==
+              ShadowCascadeBucket::Other);
+
+        CHECK(classifyShadowCascadeViewport(3072u, 2048u, 0.0f, 0.0f, 1024.0f, 1024.0f) ==
+              ShadowCascadeBucket::C0);
+        CHECK(classifyShadowCascadeViewport(3072u, 2048u, 1024.0f, 0.0f, 1024.0f, 1024.0f) ==
+              ShadowCascadeBucket::C1);
+        CHECK(classifyShadowCascadeViewport(3072u, 2048u, 2048.0f, 0.0f, 1024.0f, 1024.0f) ==
+              ShadowCascadeBucket::C2);
+        CHECK(classifyShadowCascadeViewport(3072u, 2048u, 0.0f, 1024.0f, 1024.0f, 1024.0f) ==
+              ShadowCascadeBucket::Other);
+    }
+
     // 3. Multi-frame aggregation: exact draw averages, C2 share, valid vs invalid GPU samples.
     {
         ShadowCascadeProbeAggregator agg;

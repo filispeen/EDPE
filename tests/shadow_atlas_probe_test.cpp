@@ -31,13 +31,15 @@ int main() {
 
     // 1. D16 sun-shadow atlas happy paths (horizontal strips and square high/ultra atlases).
     constexpr uint32_t kDsvSrv = kBindDepthStencil | kBindShaderResource;
-    for (const auto& sz : std::array<std::pair<uint32_t, uint32_t>, 6>{{
+    for (const auto& sz : std::array<std::pair<uint32_t, uint32_t>, 8>{{
              {3072u, 1024u},
              {6144u, 2048u},
              {4096u, 1024u},
              {2048u, 1024u},
              {2048u, 2048u},
              {4096u, 4096u},
+             {3072u, 2048u},
+             {6144u, 4096u},
          }}) {
         const auto r16 = makeDesc(sz.first, sz.second, kDxgiFormatR16Typeless, 1u, kDsvSrv);
         CHECK(isProbeD16DepthTexture(r16));
@@ -72,6 +74,16 @@ int main() {
         const auto local = makeDesc(dim, dim, kDxgiFormatR16Typeless, 1u, kDsvSrv);
         CHECK(isProbeD16DepthTexture(local));
         CHECK(!isSunShadowAtlasDesc(local));
+    }
+    // Generic 3:2 render target sizes must not match sun shadow atlas
+    for (const auto& sz : std::array<std::pair<uint32_t, uint32_t>, 3>{{
+             {1440u, 960u},
+             {2160u, 1440u},
+             {3000u, 2000u},
+         }}) {
+        const auto generic32 = makeDesc(sz.first, sz.second, kDxgiFormatR16Typeless, 1u, kDsvSrv);
+        CHECK(isProbeD16DepthTexture(generic32));
+        CHECK(!isSunShadowAtlasDesc(generic32));
     }
     // Non-D16 formats (R24G8_TYPELESS=44, R32_TYPELESS=39, R8G8B8A8_UNORM=28)
     for (uint32_t fmt : {44u, 39u, 28u}) {

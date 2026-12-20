@@ -1168,12 +1168,16 @@ struct SunShadowClearDecision {
 
 // Matches Cobra Engine's D16 sun shadow cascade atlas across all shadow
 // quality presets: horizontal strips (1024x512, 1536x512, 2048x1024,
-// 3072x1024, 4096x1024, 4096x2048, 6144x2048, 8192x2048) AND square
-// high/ultra atlases (2048x2048, 3072x3072, 4096x4096, 6144x6144), while
-// rejecting local spot/point shadow maps (256x256, 512x512, 1024x1024).
+// 3072x1024, 4096x1024, 4096x2048, 6144x2048, 8192x2048), 3x2 planetary
+// grids (3072x2048, 6144x4096), AND square high/ultra atlases (2048x2048,
+// 3072x3072, 4096x4096, 6144x6144), while rejecting local spot/point shadow
+// maps (256x256, 512x512, 1024x1024) and generic 3:2 render targets.
 inline constexpr bool isSunShadowAtlasSize(uint32_t width, uint32_t height) noexcept {
     if (width == height) {
         return width == 2048u || width == 3072u || width == 4096u || width == 6144u;
+    }
+    if ((height == 2048u || height == 4096u) && width * 2u == height * 3u) {
+        return true;
     }
     if (height != 512u && height != 1024u && height != 2048u && height != 4096u) {
         return false;

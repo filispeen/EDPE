@@ -320,6 +320,13 @@ void testSunAndSunShadowDecisions() {
     CHECK(isSunShadowAtlasSize(2048, 2048));
     CHECK(isSunShadowAtlasSize(3072, 3072));
     CHECK(isSunShadowAtlasSize(4096, 4096));
+    CHECK(isSunShadowAtlasSize(3072, 2048));
+    CHECK(isSunShadowAtlasSize(6144, 4096));
+    CHECK(!isSunShadowAtlasSize(1440, 960));
+    CHECK(!isSunShadowAtlasSize(2160, 1440));
+    CHECK(!isSunShadowAtlasSize(3000, 2000));
+    CHECK(!isSunShadowAtlasSize(1536, 1024));
+    CHECK(!isSunShadowAtlasSize(4096, 6144));
     CHECK(!isSunShadowAtlasSize(2560, 1440));
     CHECK(!isSunShadowAtlasSize(3072, 2645));
     CHECK(!isSunShadowAtlasSize(512, 1024));

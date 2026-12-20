@@ -95,6 +95,23 @@ inline ShadowCascadeBucket classifyShadowCascadeViewport(
         return ShadowCascadeBucket::Other;
     }
 
+    // 3x2 planetary cascade grid (e.g. 3072x2048 with 1024x1024 tiles, 6144x4096 with 2048x2048 tiles).
+    if (atlasW % 3u == 0u && atlasH % 2u == 0u && atlasW / 3u == atlasH / 2u) {
+        const float cell = fAtlasH * 0.5f;
+        if (width <= cell + 1.0f && height <= cell + 1.0f &&
+            topLeftX < fAtlasW && topLeftY < fAtlasH) {
+            const int col = static_cast<int>(std::floor((topLeftX + 0.5f) / cell));
+            const int row = static_cast<int>(std::floor((topLeftY + 0.5f) / cell));
+            if (col >= 0 && col < 3 && row >= 0 && row < 2) {
+                const int idx = row * 3 + col;
+                if (idx == 0) return ShadowCascadeBucket::C0;
+                if (idx == 1) return ShadowCascadeBucket::C1;
+                if (idx == 2) return ShadowCascadeBucket::C2;
+            }
+        }
+        return ShadowCascadeBucket::Other;
+    }
+
     return ShadowCascadeBucket::Other;
 }
 
