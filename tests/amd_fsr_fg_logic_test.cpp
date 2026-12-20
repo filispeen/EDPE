@@ -128,6 +128,27 @@ int main() {
         REQUIRE(!gate.onFailure());
     }
 
+    // 8. FG motion dilation, output dither, and visor clean-LDR separation policies
+    {
+        REQUIRE(!shouldPreDilateMotionVectorsForFg(true, false, true, false, false));
+        REQUIRE(shouldPreDilateMotionVectorsForFg(true, true, true, false, false));
+        REQUIRE(!shouldPreDilateMotionVectorsForFg(false, true, true, false, false));
+        REQUIRE(!shouldPreDilateMotionVectorsForFg(true, true, false, false, false));
+        REQUIRE(!shouldPreDilateMotionVectorsForFg(true, true, true, true, false));
+        REQUIRE(!shouldPreDilateMotionVectorsForFg(true, true, true, false, true));
+
+        REQUIRE(shouldApplyPostUpscaleOutputDither(true, false));
+        REQUIRE(!shouldApplyPostUpscaleOutputDither(true, true));
+        REQUIRE(!shouldApplyPostUpscaleOutputDither(false, false));
+        REQUIRE(!shouldApplyPostUpscaleOutputDither(false, true));
+
+        REQUIRE(!shouldRenderSeparateVisorCleanLdr(false, false, false));
+        REQUIRE(shouldRenderSeparateVisorCleanLdr(true, false, false));
+        REQUIRE(shouldRenderSeparateVisorCleanLdr(false, true, false));
+        REQUIRE(shouldRenderSeparateVisorCleanLdr(false, false, true));
+        REQUIRE(shouldRenderSeparateVisorCleanLdr(true, true, true));
+    }
+
     if (g_failures != 0) {
         return 1;
     }

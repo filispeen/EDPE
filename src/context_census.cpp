@@ -3818,6 +3818,7 @@ static void renderVisorTonemapVariants(ID3D11DeviceContext* context,
                                        int hdrSlot,
                                        ID3D11Resource* hdrSlotRes,
                                        ID3D11ShaderResourceView* origHdrSrv,
+                                       bool mainTonemapDithered,
                                        const DrawFn& issueDraw);
 
 static bool compositeDivertedHudFallbackToRtv(ID3D11DeviceContext* context,
@@ -8276,8 +8277,9 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
     s_holo_motion_mask_pass = false;
 
     // 1. Execute the game's Pass 52 Tonemap draw for the HUD-free 3D scene + HUD-inclusive Bloom halo
-    if (!issueDitheredTonemapDrawIfEnabled(
-            context, curRtv.Get(), sceneW, sceneH, current_frame, issueDraw)) {
+    const bool mainTonemapDithered = issueDitheredTonemapDrawIfEnabled(
+        context, curRtv.Get(), sceneW, sceneH, current_frame, issueDraw);
+    if (!mainTonemapDithered) {
         issueDraw();
     }
     rearmHudDrawProbe(context);
@@ -8305,7 +8307,8 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
     //    delta compositing matches native tonemapping without polluting scene_ldr_source.
     if (hasDivertedVisor && s_visor_ldr_ready_frame != current_frame &&
         !isPauseOrModalMenuActive(current_frame)) {
-        renderVisorTonemapVariants(context, current_frame, hdrSlot, hdrSlotRes.Get(), psSrvs[hdrSlot], issueDraw);
+        renderVisorTonemapVariants(
+            context, current_frame, hdrSlot, hdrSlotRes.Get(), psSrvs[hdrSlot], mainTonemapDithered, issueDraw);
         rearmHudDrawProbe(context);
     }
 
@@ -8614,6 +8617,7 @@ static void renderVisorTonemapVariants(ID3D11DeviceContext* context,
                                        int hdrSlot,
                                        ID3D11Resource* hdrSlotRes,
                                        ID3D11ShaderResourceView* origHdrSrv,
+                                       bool mainTonemapDithered,
                                        const DrawFn& issueDraw) {
     if (!context || hdrSlot < 0 || !s_visor_hdr_srv) return;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> origRtv;
@@ -8647,7 +8651,10 @@ static void renderVisorTonemapVariants(ID3D11DeviceContext* context,
     issueDraw();
 
     const bool needSeparateClean =
-        (hdrSlotRes != s_visor_diverted_hdr_res.Get() || s_visor_hdr_dirtied_after_draw) &&
+        edpe::fg_logic::shouldRenderSeparateVisorCleanLdr(
+            mainTonemapDithered,
+            hdrSlotRes != s_visor_diverted_hdr_res.Get(),
+            s_visor_hdr_dirtied_after_draw) &&
         s_visor_pre_hdr_srv != nullptr && s_visor_clean_ldr_rtv != nullptr;
     if (needSeparateClean) {
         ID3D11ShaderResourceView* preHdrSrv = s_visor_pre_hdr_srv.Get();
@@ -15732,12 +15739,12 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                              want_motion_class_debug ||
                              edpe::FgRuntime::instance().isMotionNeeded();
     const auto& fgRt = edpe::FgRuntime::instance();
-    const bool wantFgDilate =
-        s_fg_dilate_mvec.load(std::memory_order_relaxed) &&
-        fgRt.isMotionNeeded() &&
-        fgRt.configuredBackend() == edpe::FrameGenerationBackend::NvidiaDlssG &&
-        !fgRt.isInitFailed() &&
-        !s_zero_motion_vectors.load(std::memory_order_relaxed);
+    const bool wantFgDilate = edpe::fg_logic::shouldPreDilateMotionVectorsForFg(
+        s_fg_dilate_mvec.load(std::memory_order_relaxed),
+        fgRt.configuredBackend() == edpe::FrameGenerationBackend::NvidiaDlssG,
+        fgRt.isMotionNeeded(),
+        fgRt.isInitFailed(),
+        s_zero_motion_vectors.load(std::memory_order_relaxed));
     ID3D11UnorderedAccessView* fgDilateOutUav = nullptr;
     ID3D11Texture2D* fgDilateOutTex = nullptr;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> motionTexture;
@@ -16682,7 +16689,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             {
                 edpe::ScopedRenderDocEvent rdocUiEvent(context, L"EDPE: UiComposite");
                 s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::UiComposite);
-            const bool bloomDither = s_bloom_dither.load(std::memory_order_relaxed);
+            const bool bloomDither = edpe::fg_logic::shouldApplyPostUpscaleOutputDither(
+                s_bloom_dither.load(std::memory_order_relaxed), fg_active);
             const uint32_t ditherFrame = static_cast<uint32_t>(rendered & 63ull);
             auto deliverWorldToBackbuffer = [&]() {
                 if (!allowBackbufferWrite) return;
