@@ -13512,8 +13512,11 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 
     const unsigned scene_writes_this_eval = s_scene_writes_since_eval.exchange(0, std::memory_order_acq_rel);
     const unsigned cb1_writes_this_eval = s_cb1_writes_since_eval.exchange(0, std::memory_order_acq_rel);
+    const uint32_t upstream_injected_draws =
+        edpe::cobra_camera::frameWindow().injectedDrawsThisFrame.load(std::memory_order_relaxed);
     const bool cb1_target_seen = (scene_map_target.load(std::memory_order_acquire) != nullptr);
-    const bool has_fresh_scene_jitter = cb1_target_seen ? (cb1_writes_this_eval > 0) : (scene_writes_this_eval > 0);
+    const bool has_fresh_scene_jitter = edpe::hasFreshSceneJitter(
+        cb1_target_seen, cb1_writes_this_eval, scene_writes_this_eval, upstream_injected_draws);
     {
         static unsigned long long s_zw_last_write_frame = 0;
         static unsigned s_zw_budget = 0; // Unmap-stats logging is off: EdpeLog opens the file per line and costs frame time.
@@ -13633,7 +13636,13 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     const bool phase_count_reset = s_phase_count_changed_reset.exchange(false, std::memory_order_acq_rel);
     scene_cut = scene_cut || (s_camera_previous_frame == ~0ull) || teleport_cut || phase_count_reset || is_loading_hologram_frame;
 
-    const bool eval_reset = s_camera_reset || scene_cut;
+    const bool eval_reset = edpe::shouldResetTemporalEval({
+        s_camera_reset,
+        scene_cut,
+        origin_reanchor,
+        s_last_committed_teleport_hold,
+        s_last_committed_camera_fallback,
+    });
     if (eval_reset || !has_fresh_scene_jitter || !ContextCensusIsJitterActive()) {
         s_phase_pair_auditor.reset();
     }
@@ -14209,8 +14218,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         trapSample.recoveredFromFallback = (s_consecutive_fallback_frames == 0u) && s_last_committed_camera_fallback;
         trapSample.jitterActive = ContextCensusIsJitterActive();
         trapSample.hasFreshSceneJitter = has_fresh_scene_jitter;
-        trapSample.upstreamInjectedDraws = static_cast<uint32_t>(
-            edpe::cobra_camera::frameWindow().injectedDrawsThisFrame.load(std::memory_order_relaxed));
+        trapSample.upstreamInjectedDraws = upstream_injected_draws;
         trapSample.cb1Writes = cb1_writes_this_eval;
         trapSample.jitX = jx;
         trapSample.jitY = jy;

@@ -824,5 +824,29 @@ int main() {
         if (a4b.clearHudState || a4b.clearJitterTracking || !a4b.recordValidHudMask) return 174;
     }
 
+    // 45. shouldResetTemporalEval: steady-state frame does not reset, while each
+    // confirmed discontinuity (cameraReset, sceneCut, originReanchor, teleportHold,
+    // cameraFallback / recovery) forces a temporal history reset.
+    {
+        if (edpe::shouldResetTemporalEval({false, false, false, false, false})) return 175;
+        if (!edpe::shouldResetTemporalEval({true,  false, false, false, false})) return 176;
+        if (!edpe::shouldResetTemporalEval({false, true,  false, false, false})) return 177;
+        if (!edpe::shouldResetTemporalEval({false, false, true,  false, false})) return 178;
+        if (!edpe::shouldResetTemporalEval({false, false, false, true,  false})) return 179;
+        if (!edpe::shouldResetTemporalEval({false, false, false, false, true })) return 180;
+    }
+
+    // 46. hasFreshSceneJitter: upstream Cobra hook injections count as fresh jitter
+    // even when cb1WritesThisEval == 0, while CB1/scene fallback rules remain intact
+    // when upstreamInjectedDraws == 0.
+    {
+        if (!edpe::hasFreshSceneJitter(true,  0u, 0u, 63u)) return 181;
+        if (!edpe::hasFreshSceneJitter(false, 0u, 0u,  1u)) return 182;
+        if ( edpe::hasFreshSceneJitter(true,  0u, 5u,  0u)) return 183;
+        if (!edpe::hasFreshSceneJitter(true,  2u, 0u,  0u)) return 184;
+        if ( edpe::hasFreshSceneJitter(false, 2u, 0u,  0u)) return 185;
+        if (!edpe::hasFreshSceneJitter(false, 0u, 3u,  0u)) return 186;
+    }
+
     return 0;
 }

@@ -747,4 +747,39 @@ inline constexpr HudFinalizeActions decideHudFinalizeActions(
     return {false, false, true};
 }
 
+// Inputs for deciding whether temporal upscaler history (DLAA/DLSS/FSR/XeSS/TAA)
+// must reset on the current evaluation frame. Aligns upscaler reset with
+// Frame Generation reset across floating-origin rebases, teleport holds, and
+// 1-2 frame camera fallback / catchup recovery transitions.
+struct TemporalEvalResetInput {
+    bool cameraReset = false;
+    bool sceneCut = false;
+    bool originReanchor = false;
+    bool teleportHold = false;
+    bool cameraFallback = false;
+};
+
+inline constexpr bool shouldResetTemporalEval(const TemporalEvalResetInput& in) noexcept
+{
+    return in.cameraReset ||
+           in.sceneCut ||
+           in.originReanchor ||
+           in.teleportHold ||
+           in.cameraFallback;
+}
+
+// True when the current scene frame received fresh projection jitter from either
+// the upstream Cobra view-refresh hook or the CB1/scene constant-buffer path.
+inline constexpr bool hasFreshSceneJitter(
+    bool cb1TargetSeen,
+    unsigned cb1WritesThisEval,
+    unsigned sceneWritesThisEval,
+    unsigned upstreamInjectedDraws) noexcept
+{
+    if (upstreamInjectedDraws > 0u) {
+        return true;
+    }
+    return cb1TargetSeen ? (cb1WritesThisEval > 0u) : (sceneWritesThisEval > 0u);
+}
+
 } // namespace edpe
