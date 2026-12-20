@@ -1068,9 +1068,14 @@ bool themedSliderScalar(const char* label, ImGuiDataType dataType, T* v, T vMin,
     const char* labelEnd = ImGui::FindRenderedTextEnd(label);
     const ImVec2 labelSize = (labelEnd > label) ? ImGui::CalcTextSize(label, labelEnd) : ImVec2(0.0f, 0.0f);
     const float targetItemW = ImGui::CalcItemWidth();
-    const float trackW = (std::max)(72.0f * scale, targetItemW - valSlotW - gap);
     const float frameH = ImGui::GetFrameHeight();
     const float rightBlockW = valSlotW + (labelSize.x > 0.0f ? (gap + labelSize.x) : 0.0f);
+    const float minTrackW = 72.0f * scale;
+    float trackW = (std::max)(minTrackW, targetItemW - valSlotW - gap);
+    const float availW = ImGui::GetContentRegionAvail().x;
+    if (availW > 0.0f && trackW + gap + rightBlockW > availW) {
+        trackW = (std::max)(minTrackW, availW - gap - rightBlockW);
+    }
 
     const ImVec2 pos = window->DC.CursorPos;
     const ImRect frame_bb(pos, ImVec2(pos.x + trackW, pos.y + frameH));

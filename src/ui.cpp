@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -194,6 +195,24 @@ void TextDisabledWrapped(const char* text) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
     ImGui::TextWrapped("%s", text);
     ImGui::PopStyleColor();
+}
+
+void TextDisabledWrappedFmt(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
+    ImGui::TextWrappedV(fmt, args);
+    ImGui::PopStyleColor();
+    va_end(args);
+}
+
+void TextColoredWrapped(const ImVec4& col, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    ImGui::PushStyleColor(ImGuiCol_Text, col);
+    ImGui::TextWrappedV(fmt, args);
+    ImGui::PopStyleColor();
+    va_end(args);
 }
 
 void setItemTooltipAllowDisabled(const char* text) {
@@ -2399,38 +2418,47 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             edpe::PerfTracker::instance().updateCachedStats();
                         }
                         if (!nvidia_available) {
-                            ImGui::TextDisabled("NVIDIA DLSS/DLAA reason: %ls",
+                            TextDisabledWrappedFmt("NVIDIA DLSS/DLAA reason: %ls",
                                 upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::NvidiaDlss));
                         }
                         if (!amd_available) {
                             // Both AMD entries depend on the same backend, so they share one reason line.
-                            ImGui::TextDisabled("AMD FSR 3.1.2 / 4.1.2 reason: %ls",
+                            TextDisabledWrappedFmt("AMD FSR 3.1.2 / 4.1.2 reason: %ls",
                                 upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::AmdFsr));
                         } else {
                             if (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr) {
-                                ImGui::TextDisabled("Active AMD provider: %s", upscaler.describeAmdProvider().c_str());
+                                TextDisabledWrappedFmt("Active AMD provider: %s", upscaler.describeAmdProvider().c_str());
                             }
                             // One FSR 4.1.2 line: it cannot be selected, or it is selected but not running (its initialization
                             // failed or failures disabled it).
                             const wchar_t* fsr4_reason = upscaler.getFsr4UnavailableReason();
                             if ((!fsr4_available || (upscaler.isFsr4Selected() && !upscaler.isFsr4Running())) && fsr4_reason[0]) {
-                                ImGui::TextDisabled("AMD FSR 4.1.2 reason: %ls", fsr4_reason);
+                                TextDisabledWrappedFmt("AMD FSR 4.1.2 reason: %ls", fsr4_reason);
                             }
                             if (upscaler.isFsr4Selected() && edpe::getSystemInfo().dxvkAmdVendorSpoofed) {
+                                const bool fsr4Running = upscaler.isFsr4Running();
                                 static std::atomic<bool> s_loggedFsr4DxvkSpoof{false};
                                 if (!s_loggedFsr4DxvkSpoof.exchange(true, std::memory_order_acq_rel)) {
-                                    EdpeLog(L"EDPE: [PLAT-04] AMD FSR 4.1.2 selected under Wine/Proton with DXVK AMD vendor spoof (0x10DE). "
-                                            L"Set launch option: DXVK_CONFIG=\"dxgi.customVendorId=-1;dxgi.hideAmdGpu=False\"");
+                                    EdpeLog(fsr4Running
+                                            ? L"EDPE: [PLAT-04] AMD FSR 4.1.2 selected under Wine/Proton with DXVK AMD vendor spoof (0x10DE) "
+                                              L"(FSR 4 active via D3D12, but D3D11 vendor is spoofed). "
+                                              L"Set launch option: DXVK_CONFIG=\"dxgi.customVendorId=-1;dxgi.hideAmdGpu=False\""
+                                            : L"EDPE: [PLAT-04] AMD FSR 4.1.2 selected under Wine/Proton with DXVK AMD vendor spoof (0x10DE). "
+                                              L"Set launch option: DXVK_CONFIG=\"dxgi.customVendorId=-1;dxgi.hideAmdGpu=False\"");
                                 }
-                                ImGui::TextColored(pal.statusWarn, "DXVK AMD vendor spoof detected (0x10DE) - FSR 4 requires real AMD vendor ID.");
+                                if (fsr4Running) {
+                                    TextDisabledWrapped("Note: DXVK AMD vendor spoof detected (0x10DE). FSR 4 is active, but disabling the spoof avoids AMD vendor detection issues (e.g. Anti-Lag 2).");
+                                } else {
+                                    TextColoredWrapped(pal.statusWarn, "DXVK AMD vendor spoof detected (0x10DE) - FSR 4 requires real AMD vendor ID.");
+                                }
                                 TextDisabledWrapped("Launch option: DXVK_CONFIG=\"dxgi.customVendorId=-1;dxgi.hideAmdGpu=False\"");
                             }
                         }
                         if (!intel_available) {
-                            ImGui::TextDisabled("Intel XeSS reason: %ls",
+                            TextDisabledWrappedFmt("Intel XeSS reason: %ls",
                                 upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::IntelXess));
                         } else if (intel_active) {
-                            ImGui::TextDisabled("Active Intel provider: %s", upscaler.describeIntelProvider().c_str());
+                            TextDisabledWrappedFmt("Active Intel provider: %s", upscaler.describeIntelProvider().c_str());
                         }
 
                         if (nvidia_active) {
@@ -2977,11 +3005,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
 
                         if (!amdFgAvail) {
-                            ImGui::TextDisabled("AMD FSR FG reason: %ls",
+                            TextDisabledWrappedFmt("AMD FSR FG reason: %ls",
                                 fgRt.backendUnavailableReason(edpe::FrameGenerationBackend::AmdFsrFg));
                         }
                         if (!nvFgAvail) {
-                            ImGui::TextDisabled("NVIDIA DLSS-G reason: %ls",
+                            TextDisabledWrappedFmt("NVIDIA DLSS-G reason: %ls",
                                 fgRt.backendUnavailableReason(edpe::FrameGenerationBackend::NvidiaDlssG));
                         }
 
@@ -3061,7 +3089,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
                         if (fgTel.active) {
                             const ImVec4 col = fgTel.pausedForMenu ? pal.statusWarn : pal.statusGood;
-                            ImGui::TextColored(col, "Status: %ls", fgTel.statusMessage);
+                            TextColoredWrapped(col, "Status: %ls", fgTel.statusMessage);
                             ImGui::Text("Rendered FPS: %.1f | Presented FPS: %.1f (+%u/cycle)",
                                         fgTel.renderedFps > 0.0f ? fgTel.renderedFps : cached_tel.fps,
                                         fgTel.presentedFps > 0.0f ? fgTel.presentedFps : cached_tel.fps,
@@ -3076,7 +3104,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 ImGui::PopStyleColor();
                             }
                         } else if (fgTel.statusMessage[0] != L'\0' && wcscmp(fgTel.statusMessage, L"Off") != 0) {
-                            ImGui::TextColored(pal.statusWarn, "FG Notice: %ls", fgTel.statusMessage);
+                            TextColoredWrapped(pal.statusWarn, "FG Notice: %ls", fgTel.statusMessage);
                         }
                     }
                     endCard(mStyle, uiScale);
