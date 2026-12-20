@@ -925,12 +925,7 @@ void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
     lastValidRenderH_ = 0;
     missedSnapLogCount_ = 0;
     hasLoggedFgInputs_ = false;
-    lastLoggedFgBackend_ = FrameGenerationBackend::Off;
-    lastLoggedFgLowResMv_ = false;
-    lastLoggedFgDilated_ = false;
-    lastLoggedViewmodelNearScale_ = 1.0f;
-    lastLoggedFgOnFoot_ = false;
-    lastLoggedFgHasWeaponMatched_ = false;
+    lastLoggedFgInputs_ = {};
 
     telemetry_.active = false;
     telemetry_.inGameVsyncActive = false;
@@ -1518,53 +1513,24 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         const auto selectedFgBackend = manager_.selectedBackend();
         if (selectedFgBackend == FrameGenerationBackend::NvidiaDlssG ||
             selectedFgBackend == FrameGenerationBackend::AmdFsrFg) {
-            const bool lowResMv = (renderW < bbDesc.Width) || (renderH < bbDesc.Height);
-            const bool hasWeaponMatched = (snap.weaponMatchedDraws > 0u);
-            if (!hasLoggedFgInputs_ ||
-                selectedFgBackend != lastLoggedFgBackend_ ||
-                lowResMv != lastLoggedFgLowResMv_ ||
-                snap.motionVectorsDilated != lastLoggedFgDilated_ ||
-                std::fabs(snap.viewmodelNearScale - lastLoggedViewmodelNearScale_) > 1e-3f ||
-                snap.onFootActive != lastLoggedFgOnFoot_ ||
-                hasWeaponMatched != lastLoggedFgHasWeaponMatched_ ||
-                hudlessRawFmt != lastLoggedHudlessFmt_ ||
-                bbDesc.Format != lastLoggedBbRawFmt_ ||
-                cleanFormat != lastLoggedBbCleanFmt_ ||
-                renderW != lastLoggedFgRenderW_ ||
-                renderH != lastLoggedFgRenderH_ ||
-                bbDesc.Width != lastLoggedFgOutW_ ||
-                bbDesc.Height != lastLoggedFgOutH_ ||
-                in.isHdr != lastLoggedFgHdr_) {
+            FgInputsDiagFields fields{};
+            fields.backend = selectedFgBackend;
+            fields.lowResMv = (renderW < bbDesc.Width) || (renderH < bbDesc.Height);
+            fields.dilated = snap.motionVectorsDilated;
+            fields.viewmodelNearScale = snap.viewmodelNearScale;
+            fields.onFoot = snap.onFootActive;
+            fields.weaponMatched = snap.weaponMatchedDraws;
+            fields.hudlessFmt = static_cast<uint32_t>(hudlessRawFmt);
+            fields.bbRawFmt = static_cast<uint32_t>(bbDesc.Format);
+            fields.bbCleanFmt = static_cast<uint32_t>(cleanFormat);
+            fields.renderW = renderW;
+            fields.renderH = renderH;
+            fields.outW = bbDesc.Width;
+            fields.outH = bbDesc.Height;
+            fields.isHdr = in.isHdr;
+            if (shouldEmitFgInputsDiagLog(hasLoggedFgInputs_, lastLoggedFgInputs_, fields)) {
                 hasLoggedFgInputs_ = true;
-                lastLoggedFgBackend_ = selectedFgBackend;
-                lastLoggedFgLowResMv_ = lowResMv;
-                lastLoggedFgDilated_ = snap.motionVectorsDilated;
-                lastLoggedViewmodelNearScale_ = snap.viewmodelNearScale;
-                lastLoggedFgOnFoot_ = snap.onFootActive;
-                lastLoggedFgHasWeaponMatched_ = hasWeaponMatched;
-                lastLoggedHudlessFmt_ = hudlessRawFmt;
-                lastLoggedBbRawFmt_ = bbDesc.Format;
-                lastLoggedBbCleanFmt_ = cleanFormat;
-                lastLoggedFgRenderW_ = renderW;
-                lastLoggedFgRenderH_ = renderH;
-                lastLoggedFgOutW_ = bbDesc.Width;
-                lastLoggedFgOutH_ = bbDesc.Height;
-                lastLoggedFgHdr_ = in.isHdr;
-                FgInputsDiagFields fields{};
-                fields.backend = selectedFgBackend;
-                fields.lowResMv = lowResMv;
-                fields.dilated = snap.motionVectorsDilated;
-                fields.viewmodelNearScale = snap.viewmodelNearScale;
-                fields.onFoot = snap.onFootActive;
-                fields.weaponMatched = snap.weaponMatchedDraws;
-                fields.hudlessFmt = static_cast<uint32_t>(hudlessRawFmt);
-                fields.bbRawFmt = static_cast<uint32_t>(bbDesc.Format);
-                fields.bbCleanFmt = static_cast<uint32_t>(cleanFormat);
-                fields.renderW = renderW;
-                fields.renderH = renderH;
-                fields.outW = bbDesc.Width;
-                fields.outH = bbDesc.Height;
-                fields.isHdr = in.isHdr;
+                lastLoggedFgInputs_ = fields;
                 wchar_t fgDiagMsg[320]{};
                 formatFgInputsDiagLog(fgDiagMsg, fields);
                 EdpeLog(fgDiagMsg);

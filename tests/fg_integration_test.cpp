@@ -176,7 +176,76 @@ int main() {
         REQUIRE(std::wcscmp(
             buf,
             L"EDPE FgRuntime: FG inputs backend=NvidiaDlssG lowResMv=0 dilated=1 viewmodelNearScale=0.3704 onFoot=0 weaponMatched=0 hudlessFmt=28 bbRawFmt=28 bbCleanFmt=28 render=1440x810 out=1920x1080 hdr=1") == 0);
-        std::printf("FG inputs diag formatter pinned\n");
+
+        // Deduplication: first call logs; weaponMatched flicker alone does not; every other field does.
+        const edpe::FgInputsDiagFields base = f;
+        REQUIRE(edpe::shouldEmitFgInputsDiagLog(false, base, base));
+        REQUIRE(!edpe::shouldEmitFgInputsDiagLog(true, base, base));
+        {
+            auto cur = base;
+            cur.weaponMatched = 1u;
+            REQUIRE(!edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+            REQUIRE(!edpe::shouldEmitFgInputsDiagLog(true, cur, base));
+            cur.weaponMatched = 20u;
+            REQUIRE(!edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+            REQUIRE(!edpe::shouldEmitFgInputsDiagLog(true, cur, base));
+            cur.weaponMatched = 0u;
+            cur.viewmodelNearScale = base.viewmodelNearScale + 0.0005f;
+            REQUIRE(!edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.backend = edpe::FrameGenerationBackend::AmdFsrFg;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.lowResMv = !base.lowResMv;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.dilated = !base.dilated;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.viewmodelNearScale = 1.0f;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.onFoot = !base.onFoot;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.hudlessFmt = 29u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.bbRawFmt = 29u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.bbCleanFmt = 29u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.renderW = 1280u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.renderH = 720u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.outW = 2560u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.outH = 1440u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.isHdr = !base.isHdr;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        std::printf("FG inputs diag formatter and dedup pinned\n");
     }
 
     // Destroy-message teardown scenarios (CPU-only windows, no FG required): the child is destroyed exactly once,
