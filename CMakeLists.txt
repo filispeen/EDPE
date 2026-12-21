@@ -208,6 +208,7 @@ add_library(EDPE_CORE STATIC
     src/nvapi_reflex_backend.cpp
     src/renderdoc_support.cpp
     src/residual_flow_pass.cpp
+    src/rva_resolver.cpp
     src/sampler_bias_manager.cpp
     src/shader_cache.cpp
     src/shader_opt.cpp
@@ -495,6 +496,9 @@ add_test(NAME station_motion COMMAND station_motion_test)
 add_executable(station_opt_test tests/station_opt_test.cpp)
 target_link_libraries(station_opt_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME station_opt COMMAND station_opt_test)
+add_executable(rva_resolver_test tests/rva_resolver_test.cpp)
+target_link_libraries(rva_resolver_test PRIVATE EDPE_CORE)
+add_test(NAME rva_resolver COMMAND rva_resolver_test)
 add_executable(capture_format_test tests/capture_format.cpp)
 target_compile_features(capture_format_test PRIVATE cxx_std_20)
 target_include_directories(capture_format_test PRIVATE src)
