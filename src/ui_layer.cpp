@@ -102,6 +102,7 @@ float3 sampleUiBlackFloor() {
 
 #ifndef EDPE_NO_LDS
 groupshared float4 gsUiWorld[340];
+groupshared float3 gsUiBlackFloor;
 #endif
 
 float4 loadWorldSharpenedLds(int2 p, int2 gtid) {
@@ -153,6 +154,9 @@ float4 loadWorldSharpenedLds(int2 p, int2 gtid) {
 [numthreads(32, 8, 1)]
 void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
 #ifndef EDPE_NO_LDS
+    if (gi == 0u) {
+        gsUiBlackFloor = sampleUiBlackFloor();
+    }
     if (sharpenStrength > 1e-4 && debugView == 0) {
         int2 hi = max(int2(outputSize) - int2(1, 1), int2(0, 0));
         int2 tileOrigin = int2(gid.x * 32u, gid.y * 8u) - int2(1, 1);
@@ -212,7 +216,11 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     }
 
     float4 ui = tUi.Load(p);
+#ifndef EDPE_NO_LDS
+    float3 blackFloor = gsUiBlackFloor;
+#else
     float3 blackFloor = sampleUiBlackFloor();
+#endif
     float3 uiRaw = max(ui.rgb - blackFloor * transmittance, 0.0);
 
     float effUiBrightness = (uiBrightness > 0.0) ? uiBrightness : 1.0;
