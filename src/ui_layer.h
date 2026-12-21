@@ -48,7 +48,8 @@ public:
 
     // Додаткові LDR-буфери для відокремлення наекранного шолома (EID 18188):
     // visorDelta = tVisorLdr - tCleanLdr додається поверх реконструйованого 3D-світу.
-    void setVisorDeltaSrvs(ID3D11ShaderResourceView* visorLdr, ID3D11ShaderResourceView* cleanLdr);
+    void setVisorDeltaSrvs(ID3D11ShaderResourceView* visorLdr, ID3D11ShaderResourceView* cleanLdr,
+                           UINT visorW = 0, UINT visorH = 0);
     void resetVisorDelta();
 
     // Повторний запуск тонемапу (Tonemap Re-issue, модель E = T(H)):
@@ -197,8 +198,11 @@ private:
     bool isIntercepting_ = false;
     bool isTonemapReissuing_ = false;
     bool hasHdrDraws_ = false;
+    bool hdrLayerCleared_ = false;
     bool hasMultiplyDraws_ = false;
     bool multLayerCleared_ = false;
+    UINT visorW_ = 0;
+    UINT visorH_ = 0;
     UINT width_ = 0;
     UINT height_ = 0;
 
@@ -207,7 +211,7 @@ private:
     UINT cbHeight_ = 0;
     bool cbHasMult_ = false;
     bool cbDebugView_ = false;
-    bool cbHasVisorDelta_ = false;
+    uint32_t cbVisorMode_ = 0;
     bool cbHasHdrDraws_ = false;
     TonemapTuning tonemapTuning_{};
     float cbUiBrightness_ = 1.0f;

@@ -336,9 +336,11 @@ void cs_rflow_coarse(uint3 dtid : SV_DispatchThreadID) {
         baseMv = float2(0.0f, 0.0f);
     }
 
-    float baseSadJ   = evalSadE(ep, eMax, baseMv, float2(0.0f, 0.0f), invSumW);
-    float baseSadNoJ = evalSadE(ep, eMax, baseMv, -extraRes.zw,       invSumW);
-    float baseSad    = min(baseSadJ, baseSadNoJ);
+    float baseSad = evalSadE(ep, eMax, baseMv, float2(0.0f, 0.0f), invSumW);
+    if (baseSad >= 0.048f && dot(extraRes.zw, extraRes.zw) > 1e-4f) {
+        float baseSadNoJ = evalSadE(ep, eMax, baseMv, -extraRes.zw, invSumW);
+        baseSad = min(baseSad, baseSadNoJ);
+    }
     if (baseSad < 0.048f) {
         g_OutCoarseFlow[ep] = float4(0.0f, 0.0f, baseSad, baseSad);
         return;
@@ -573,46 +575,64 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
     float2 mv30 = g_BaseMotion.Load(int3(clamp(basePx + int2(3, 0), int2(0, 0), maxRenderPx), 0));
     float2 mv03 = g_BaseMotion.Load(int3(clamp(basePx + int2(0, 3), int2(0, 0), maxRenderPx), 0));
     float2 mv33 = g_BaseMotion.Load(int3(clamp(basePx + int2(3, 3), int2(0, 0), maxRenderPx), 0));
+    float2 dm00 = mv00 - baseMv;
+    float2 dm30 = mv30 - baseMv;
+    float2 dm03 = mv03 - baseMv;
+    float2 dm33 = mv33 - baseMv;
     if (!all(isfinite(mv00)) || !all(isfinite(mv30)) || !all(isfinite(mv03)) || !all(isfinite(mv33)) ||
-        length(mv00 - baseMv) > 1.5f || length(mv30 - baseMv) > 1.5f ||
-        length(mv03 - baseMv) > 1.5f || length(mv33 - baseMv) > 1.5f) {
+        dot(dm00, dm00) > 2.25f || dot(dm30, dm30) > 2.25f ||
+        dot(dm03, dm03) > 2.25f || dot(dm33, dm33) > 2.25f) {
         g_OutRefineFlow[qp] = float4(0.0f, 0.0f, 0.0f, centerQ.z);
         return;
     }
-
-    float baseSadJ   = evalSadQ(qp, qMax, baseMv, float2(0.0f, 0.0f), invSumW);
-    float baseSadNoJ = evalSadQ(qp, qMax, baseMv, -extraRes.zw,       invSumW);
-    float baseSad    = min(baseSadJ, baseSadNoJ);
 
     // Gather starting candidates: (0,0) + center and 4 cardinal coarse neighbors
     int2 eDims = int2(extraRes.xy);
     int2 eMax = max(eDims - 1, int2(0, 0));
     int2 ep = clamp(qp / 2, int2(0, 0), eMax);
-    static const int2 kCoarseOff[5] = {
-        int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)
-    };
+    float2 c0 = g_CoarseFlow.Load(int3(ep, 0)).xy;
+    float2 c1 = g_CoarseFlow.Load(int3(clamp(ep + int2(-1, 0), int2(0, 0), eMax), 0)).xy;
+    float2 c2 = g_CoarseFlow.Load(int3(clamp(ep + int2( 1, 0), int2(0, 0), eMax), 0)).xy;
+    float2 c3 = g_CoarseFlow.Load(int3(clamp(ep + int2( 0, -1), int2(0, 0), eMax), 0)).xy;
+    float2 c4 = g_CoarseFlow.Load(int3(clamp(ep + int2( 0,  1), int2(0, 0), eMax), 0)).xy;
+    bool anyCoarseNonZero =
+        (dot(c0, c0) > 0.01f && all(isfinite(c0))) ||
+        (dot(c1, c1) > 0.01f && all(isfinite(c1))) ||
+        (dot(c2, c2) > 0.01f && all(isfinite(c2))) ||
+        (dot(c3, c3) > 0.01f && all(isfinite(c3))) ||
+        (dot(c4, c4) > 0.01f && all(isfinite(c4)));
+
+    float baseSad = evalSadQ(qp, qMax, baseMv, float2(0.0f, 0.0f), invSumW);
+    if (!anyCoarseNonZero && baseSad < 0.042f) {
+        g_OutRefineFlow[qp] = float4(0.0f, 0.0f, 0.0f, centerQ.z);
+        return;
+    }
+    if (dot(extraRes.zw, extraRes.zw) > 1e-4f) {
+        float baseSadNoJ = evalSadQ(qp, qMax, baseMv, -extraRes.zw, invSumW);
+        baseSad = min(baseSad, baseSadNoJ);
+    }
 
     float2 initDelta = float2(0.0f, 0.0f);
     float bestCost = baseSad;
     float bestSad = baseSad;
 
-    // Keep candidate-search loops as [loop] (not [unroll]) so evalSadQ() is inlined
-    // at 7 sites instead of 32; prevents vkd3d-shader IR explosion/hang on Linux (Issue #33).
-    [loop]
-    for (int ci = 0; ci < 5; ++ci) {
-        float2 cand = g_CoarseFlow.Load(int3(clamp(ep + kCoarseOff[ci], int2(0, 0), eMax), 0)).xy;
-        if (dot(cand, cand) > 0.01f && all(isfinite(cand))) {
-            float sad = evalSadQ(qp, qMax, baseMv, cand, invSumW);
-            float cost = sad + 0.0005f * length(cand);
-            if (cost < bestCost) {
-                bestCost = cost;
-                bestSad = sad;
-                initDelta = cand;
+    if (anyCoarseNonZero) {
+        [loop]
+        for (int ci = 0; ci < 5; ++ci) {
+            float2 cand = (ci == 0) ? c0 : (ci == 1) ? c1 : (ci == 2) ? c2 : (ci == 3) ? c3 : c4;
+            if (dot(cand, cand) > 0.01f && all(isfinite(cand))) {
+                float sad = evalSadQ(qp, qMax, baseMv, cand, invSumW);
+                float cost = sad + 0.0005f * length(cand);
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    bestSad = sad;
+                    initDelta = cand;
+                }
             }
         }
     }
 
-    if (baseSad < 0.042f && length(initDelta) < 1.0f) {
+    if (baseSad < 0.042f && dot(initDelta, initDelta) < 1.0f) {
         g_OutRefineFlow[qp] = float4(0.0f, 0.0f, 0.0f, centerQ.z);
         return;
     }
@@ -682,7 +702,8 @@ void cs_rflow_refine(uint3 dtid : SV_DispatchThreadID) {
     }
 
     // Parabolic subpixel step when centered on step2Delta
-    if (length(bestDelta - step2Delta) < 0.01f) {
+    float2 subDiff = bestDelta - step2Delta;
+    if (dot(subDiff, subDiff) < 1e-4f) {
         float denomX = sL + sR - 2.0f * sC;
         float denomY = sU + sD - 2.0f * sC;
         float subX = (denomX > 1e-4f) ? clamp(0.5f * (sL - sR) / denomX, -0.5f, 0.5f) : 0.0f;
@@ -756,7 +777,9 @@ cbuffer RFlowApplyCB : register(b0) {
     float4 jitterDelta; // x: prevJ.x - currJ.x, y: prevJ.y - currJ.y, zw: unused
 };
 
+#ifndef EDPE_RFLOW_INPLACE
 Texture2D<float2> g_BaseMotion   : register(t0);
+#endif
 Texture2D<float>  g_CurrDepth    : register(t1);
 Texture2D<uint>   g_MotionClass  : register(t2);
 Texture2D<float4> g_RefineFlow   : register(t3);
@@ -766,6 +789,11 @@ Texture2D<float>  g_PrevLumaFull : register(t5);
 RWTexture2D<float2> g_OutMotion  : register(u0);
 
 SamplerState g_LinearClamp : register(s0);
+
+#ifndef EDPE_NO_LDS
+groupshared float4 gsRefine[16];
+groupshared uint   gsAnyConf;
+#endif
 
 float evalFullTap(int2 px, int2 off, int2 rMax, float cY, float2 shift) {
     int2 tp = clamp(px + off, int2(0, 0), rMax);
@@ -790,26 +818,64 @@ float evalFullSad(int2 px, int2 rMax, float2 mv, float2 jDelta, float c0, float4
 }
 
 [numthreads(8, 8, 1)]
-void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
+void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     int2 px = int2(dtid.xy);
     int2 rDims = int2(renderRes.xy);
+    int2 qMax = max(int2(qRes.xy) - 1, int2(0, 0));
+
+#ifndef EDPE_NO_LDS
+    if (gi == 0u) {
+        gsAnyConf = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < 16u) {
+        int2 qpTileBase = int2(gid.xy * 2u) - int2(1, 1);
+        int2 nqp = clamp(qpTileBase + int2(gi & 3u, gi >> 2u), int2(0, 0), qMax);
+        float4 v = g_RefineFlow.Load(int3(nqp, 0));
+        gsRefine[gi] = v;
+        if (v.z > 0.30f && all(isfinite(v))) {
+            InterlockedOr(gsAnyConf, 1u);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gsAnyConf == 0u) {
+#ifndef EDPE_RFLOW_INPLACE
+        if (px.x < rDims.x && px.y < rDims.y) {
+            float2 bmv = g_BaseMotion.Load(int3(px, 0));
+            if (!all(isfinite(bmv))) bmv = float2(0.0f, 0.0f);
+            g_OutMotion[px] = clamp(bmv, -65504.0f, 65504.0f);
+        }
+#endif
+        return;
+    }
+#endif
+
     if (px.x >= rDims.x || px.y >= rDims.y) {
         return;
     }
 
+#ifdef EDPE_RFLOW_INPLACE
+    float2 baseMv = g_OutMotion[px];
+#else
     float2 baseMv = g_BaseMotion.Load(int3(px, 0));
+#endif
     if (!all(isfinite(baseMv))) {
         baseMv = float2(0.0f, 0.0f);
     }
 
     if (flags.x < 0.5f || flags.y > 0.5f) {
+#ifndef EDPE_RFLOW_INPLACE
         g_OutMotion[px] = clamp(baseMv, -65504.0f, 65504.0f);
+#endif
         return;
     }
 
     float depth = g_CurrDepth.Load(int3(px, 0));
     if (!isfinite(depth) || depth <= 1e-6f) {
+#ifndef EDPE_RFLOW_INPLACE
         g_OutMotion[px] = clamp(baseMv, -65504.0f, 65504.0f);
+#endif
         return;
     }
 
@@ -820,12 +886,13 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
             cls == kClassDisoccluded ||
             cls == kClassWeapon || cls == kClassCelestial ||
             cls == kClassOffscreenFG || cls == kClassReset) {
+#ifndef EDPE_RFLOW_INPLACE
             g_OutMotion[px] = clamp(baseMv, -65504.0f, 65504.0f);
+#endif
             return;
         }
     }
 
-    int2 qMax = max(int2(qRes.xy) - 1, int2(0, 0));
     int2 qp = clamp(px / 4, int2(0, 0), qMax);
     float depthTol = max(depth * 0.15f, 1e-5f);
 
@@ -833,13 +900,23 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
     float2 refMv = float2(0.0f, 0.0f);
     float  bestConf = 0.0f;
 
+#ifndef EDPE_NO_LDS
+    int2 lqBase = int2((px.x >> 2) - int(gid.x * 2u) + 1, (px.y >> 2) - int(gid.y * 2u) + 1);
+    bool inTileQ = (lqBase.x >= 1 && lqBase.x <= 2 && lqBase.y >= 1 && lqBase.y <= 2);
+#endif
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
             int idx = (dy + 1) * 3 + (dx + 1);
+#ifndef EDPE_NO_LDS
+            float4 nb = inTileQ
+                ? gsRefine[(lqBase.y + dy) * 4 + (lqBase.x + dx)]
+                : g_RefineFlow.Load(int3(clamp(qp + int2(dx, dy), int2(0, 0), qMax), 0));
+#else
             int2 nqp = clamp(qp + int2(dx, dy), int2(0, 0), qMax);
             float4 nb = g_RefineFlow.Load(int3(nqp, 0));
+#endif
             cand[idx] = nb;
             if (nb.z > 0.30f && all(isfinite(nb)) && abs(nb.w - depth) <= depthTol) {
                 float score = nb.z * ((dx == 0 && dy == 0) ? 1.5f : 1.0f);
@@ -857,11 +934,13 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
 
     if (bestConf > 0.0f) {
         float dirTol = max(1.5f, 0.35f * length(refMv));
+        float dirTolSq = dirTol * dirTol;
         [unroll]
         for (int i = 0; i < 9; ++i) {
             float4 nb = cand[i];
+            float2 dmv = nb.xy - refMv;
             if (nb.z > 0.30f && all(isfinite(nb)) && abs(nb.w - depth) <= depthTol &&
-                length(nb.xy - refMv) <= dirTol) {
+                dot(dmv, dmv) <= dirTolSq) {
                 float w = nb.z * ((i == 4) ? 2.0f : 1.0f);
                 sumMv += nb.xy * w;
                 sumW += w;
@@ -871,6 +950,7 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
     }
 
     float2 outMv = baseMv;
+    bool changed = false;
     if (agreeCount >= 3 && sumW > 1.0f) {
         float2 resMv = sumMv / sumW;
         int2 rMax = max(rDims - 1, int2(0, 0));
@@ -880,9 +960,11 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
             g_CurrLumaFull.Load(int3(clamp(px + int2( 1,  0), int2(0, 0), rMax), 0)),
             g_CurrLumaFull.Load(int3(clamp(px + int2( 0, -1), int2(0, 0), rMax), 0)),
             g_CurrLumaFull.Load(int3(clamp(px + int2( 0,  1), int2(0, 0), rMax), 0)));
-        float fullBaseJ   = evalFullSad(px, rMax, baseMv, jitterDelta.xy, c0, cNb);
-        float fullBaseNoJ = evalFullSad(px, rMax, baseMv, float2(0.0f, 0.0f), c0, cNb);
-        float fullBaseSad = min(fullBaseJ, fullBaseNoJ);
+        float fullBaseSad = evalFullSad(px, rMax, baseMv, jitterDelta.xy, c0, cNb);
+        if (dot(jitterDelta.xy, jitterDelta.xy) > 1e-4f) {
+            float fullBaseNoJ = evalFullSad(px, rMax, baseMv, float2(0.0f, 0.0f), c0, cNb);
+            fullBaseSad = min(fullBaseSad, fullBaseNoJ);
+        }
         float fullResSad  = evalFullSad(px, rMax, baseMv + resMv, jitterDelta.xy, c0, cNb);
         bool photoBetter  = (fullResSad < fullBaseSad * 0.55f && fullResSad < 0.055f &&
                              (fullBaseSad - fullResSad) > 0.015f);
@@ -891,12 +973,19 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID) {
                              agreeCount >= 8 && cand[4].z > 0.75f);
         if (photoBetter || flatInterior) {
             outMv = baseMv + resMv;
+            changed = true;
         }
     }
     if (!all(isfinite(outMv))) {
         outMv = baseMv;
     }
+#ifdef EDPE_RFLOW_INPLACE
+    if (changed) {
+        g_OutMotion[px] = clamp(outMv, -65504.0f, 65504.0f);
+    }
+#else
     g_OutMotion[px] = clamp(outMv, -65504.0f, 65504.0f);
+#endif
 }
 )";
 

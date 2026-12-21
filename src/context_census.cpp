@@ -8862,7 +8862,7 @@ bool tryVisorJitterAlignDraw(ID3D11DeviceContext* context, UINT vertex_count, UI
 
                 s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::VisorDivert);
                 context->CopyResource(s_visor_pre_hdr_tex.Get(), srcTex.Get());
-                context->CopyResource(s_visor_hdr_tex.Get(), s_visor_pre_hdr_tex.Get());
+                context->CopyResource(s_visor_hdr_tex.Get(), srcTex.Get());
 
                 ID3D11DepthStencilState* roDs = boundDsv
                     ? getVisorReadOnlyDepthStencilState(device.Get(), origDs.Get())
@@ -8879,7 +8879,7 @@ bool tryVisorJitterAlignDraw(ID3D11DeviceContext* context, UINT vertex_count, UI
                 }
                 ID3D11RenderTargetView* origRtvPtr = origRtv0.Get();
                 context->OMSetRenderTargets(1, &origRtvPtr, boundDsv.Get());
-                if (boundDsv && s_visor_colorless_blend) {
+                if (boundDsv && s_visor_colorless_blend && roDs != origDs.Get()) {
                     context->OMSetBlendState(s_visor_colorless_blend.Get(), origBlendFactor, origSampleMask);
                     forward(context, vertex_count, instance_count, start_vertex, start_instance);
                     context->OMSetBlendState(origBlend.Get(), origBlendFactor, origSampleMask);
@@ -16181,7 +16181,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         motion_pass->pixelClass(),
                         depthDesc.Width, depthDesc.Height,
                         jx, jy, prev_jx, prev_jy,
-                        rflowReset)) {
+                        rflowReset,
+                        motion_pass->outputUav(),
+                        motion_pass->outputTexture(),
+                        motion_pass->output())) {
                     activeMotionSrv = s_residual_flow_pass->output();
                     residualFlowRan = true;
                 }
@@ -16793,11 +16796,16 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     edpe::UiLayer::instance().beginFrame(context);
                 }
                 if (visorWasDiverted) {
-                    ID3D11ShaderResourceView* cleanSrv =
-                        (s_visor_use_separate_clean_ldr_frame == rendered && s_visor_clean_ldr_srv)
-                            ? s_visor_clean_ldr_srv.Get()
-                            : activeColorInputSrv;
-                    edpe::UiLayer::instance().setVisorDeltaSrvs(s_visor_ldr_srv.Get(), cleanSrv);
+                    const bool useSepClean = (s_visor_use_separate_clean_ldr_frame == rendered && s_visor_clean_ldr_srv);
+                    ID3D11ShaderResourceView* cleanSrv = useSepClean
+                        ? s_visor_clean_ldr_srv.Get()
+                        : activeColorInputSrv;
+                    const bool cleanMatchesVisor = useSepClean ||
+                        (srcColorDesc.Width == s_visor_ldr_w && srcColorDesc.Height == s_visor_ldr_h);
+                    edpe::UiLayer::instance().setVisorDeltaSrvs(
+                        s_visor_ldr_srv.Get(), cleanSrv,
+                        cleanMatchesVisor ? s_visor_ldr_w : 0u,
+                        cleanMatchesVisor ? s_visor_ldr_h : 0u);
                 } else {
                     edpe::UiLayer::instance().resetVisorDelta();
                 }
@@ -16928,11 +16936,16 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 edpe::UiLayer::instance().beginFrame(context);
             }
             if (s_visor_diverted_frame == rendered && s_visor_ldr_ready_frame == rendered && s_visor_ldr_srv && !isHdrColor) {
-                ID3D11ShaderResourceView* cleanSrv =
-                    (s_visor_use_separate_clean_ldr_frame == rendered && s_visor_clean_ldr_srv)
-                        ? s_visor_clean_ldr_srv.Get()
-                        : activeColorInputSrv;
-                edpe::UiLayer::instance().setVisorDeltaSrvs(s_visor_ldr_srv.Get(), cleanSrv);
+                const bool useSepClean = (s_visor_use_separate_clean_ldr_frame == rendered && s_visor_clean_ldr_srv);
+                ID3D11ShaderResourceView* cleanSrv = useSepClean
+                    ? s_visor_clean_ldr_srv.Get()
+                    : activeColorInputSrv;
+                const bool cleanMatchesVisor = useSepClean ||
+                    (srcColorDesc.Width == s_visor_ldr_w && srcColorDesc.Height == s_visor_ldr_h);
+                edpe::UiLayer::instance().setVisorDeltaSrvs(
+                    s_visor_ldr_srv.Get(), cleanSrv,
+                    cleanMatchesVisor ? s_visor_ldr_w : 0u,
+                    cleanMatchesVisor ? s_visor_ldr_h : 0u);
             } else {
                 edpe::UiLayer::instance().resetVisorDelta();
             }

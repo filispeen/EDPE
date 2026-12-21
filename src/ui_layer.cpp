@@ -42,7 +42,7 @@ cbuffer CompositeParams : register(b0) {
     float  ditherScale;
     uint   ditherFrame;
     uint   ditherIsSrgb;
-    float  _ditherPad;
+    uint   hasHdrUi;
 };
 
 float3 ditherLinearToSrgb(float3 c) {
@@ -175,12 +175,27 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     if (id.x >= outputSize.x || id.y >= outputSize.y) return;
     int3 p = int3(id.xy, 0);
 
+    // Fast path for visor-only frames (no HDR HUD draws and no multiply layer): skip tHdrUi.Load.
+    if (debugView == 0 && hasHdrUi == 0 && hasMultiply == 0) {
+        float4 worldOnly = loadWorldSharpenedLds(p.xy, int2(gtid.xy));
+        if (hasVisorDelta == 2u) {
+            worldOnly.rgb = saturate(worldOnly.rgb + (tVisorLdr.Load(p).rgb - tCleanLdr.Load(p).rgb));
+        } else if (hasVisorDelta != 0u) {
+            float2 uv = (float2(p.xy) + 0.5) / float2(outputSize);
+            worldOnly.rgb = saturate(worldOnly.rgb + (tVisorLdr.SampleLevel(sLinear, uv, 0).rgb - tCleanLdr.SampleLevel(sLinear, uv, 0).rgb));
+        }
+        uOut[id.xy] = float4(applyOutputDither(worldOnly.rgb, float2(id.xy) + 0.5), worldOnly.a);
+        return;
+    }
+
     float4 hdrUi = tHdrUi.Load(p);
     float transmittance = saturate(hdrUi.a);
     float3 mult = (hasMultiply != 0) ? tMult.Load(p).rgb : float3(1.0, 1.0, 1.0);
 
     float3 visorDelta = float3(0.0, 0.0, 0.0);
-    if (debugView == 0 && hasVisorDelta != 0) {
+    if (debugView == 0 && hasVisorDelta == 2u) {
+        visorDelta = tVisorLdr.Load(p).rgb - tCleanLdr.Load(p).rgb;
+    } else if (debugView == 0 && hasVisorDelta != 0u) {
         float2 uv = (float2(p.xy) + 0.5) / float2(outputSize);
         visorDelta = tVisorLdr.SampleLevel(sLinear, uv, 0).rgb - tCleanLdr.SampleLevel(sLinear, uv, 0).rgb;
     }
@@ -189,7 +204,7 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     // повертаємо піксель 3D-світу (плюс дельта шолома, якщо активна) без читання tUi:
     if (debugView == 0 && all(hdrUi.rgb <= 1e-5) && transmittance >= 0.999 && all(mult >= 0.999)) {
         float4 worldOnly = loadWorldSharpenedLds(p.xy, int2(gtid.xy));
-        if (hasVisorDelta != 0) {
+        if (hasVisorDelta != 0u) {
             worldOnly.rgb = saturate(worldOnly.rgb + visorDelta);
         }
         uOut[id.xy] = float4(applyOutputDither(worldOnly.rgb, float2(id.xy) + 0.5), worldOnly.a);
@@ -295,7 +310,7 @@ cbuffer CompositeParams : register(b0) {
     float  ditherScale;
     uint   ditherFrame;
     uint   ditherIsSrgb;
-    float  _ditherPad;
+    uint   hasHdrUi;
 };
 
 float3 ditherLinearToSrgb(float3 c) {
@@ -398,19 +413,33 @@ float4 loadWorldSharpened(int2 p) {
 float4 ps_main(VSOut pin) : SV_Target {
     int3 p = int3(pin.pos.xy, 0);
 
+    // Fast path for visor-only frames (no HDR HUD draws and no multiply layer): skip tHdrUi.Load.
+    if (debugView == 0 && hasHdrUi == 0 && hasMultiply == 0) {
+        float4 worldOnly = loadWorldSharpened(p.xy);
+        if (hasVisorDelta == 2u) {
+            worldOnly.rgb = saturate(worldOnly.rgb + (tVisorLdr.Load(p).rgb - tCleanLdr.Load(p).rgb));
+        } else if (hasVisorDelta != 0u) {
+            float2 uv = (float2(p.xy) + 0.5) / float2(outputSize);
+            worldOnly.rgb = saturate(worldOnly.rgb + (tVisorLdr.SampleLevel(sLinear, uv, 0).rgb - tCleanLdr.SampleLevel(sLinear, uv, 0).rgb));
+        }
+        return float4(applyOutputDither(worldOnly.rgb, pin.pos.xy), worldOnly.a);
+    }
+
     float4 hdrUi = tHdrUi.Load(p);
     float transmittance = saturate(hdrUi.a);
     float3 mult = (hasMultiply != 0) ? tMult.Load(p).rgb : float3(1.0, 1.0, 1.0);
 
     float3 visorDelta = float3(0.0, 0.0, 0.0);
-    if (debugView == 0 && hasVisorDelta != 0) {
+    if (debugView == 0 && hasVisorDelta == 2u) {
+        visorDelta = tVisorLdr.Load(p).rgb - tCleanLdr.Load(p).rgb;
+    } else if (debugView == 0 && hasVisorDelta != 0u) {
         float2 uv = (float2(p.xy) + 0.5) / float2(outputSize);
         visorDelta = tVisorLdr.SampleLevel(sLinear, uv, 0).rgb - tCleanLdr.SampleLevel(sLinear, uv, 0).rgb;
     }
 
     if (debugView == 0 && all(hdrUi.rgb <= 1e-5) && transmittance >= 0.999 && all(mult >= 0.999)) {
         float4 worldOnly = loadWorldSharpened(p.xy);
-        if (hasVisorDelta != 0) {
+        if (hasVisorDelta != 0u) {
             worldOnly.rgb = saturate(worldOnly.rgb + visorDelta);
         }
         return float4(applyOutputDither(worldOnly.rgb, pin.pos.xy), worldOnly.a);
@@ -833,7 +862,7 @@ void UiLayer::shutdown() {
     visorSampler_.Reset();
     visorLdrSrv_.Reset();
     cleanLdrSrv_.Reset();
-    cbHasVisorDelta_ = false;
+    cbVisorMode_ = 0;
     cbHasHdrDraws_ = false;
     cbValid_ = false;
     device_.Reset();
@@ -841,8 +870,11 @@ void UiLayer::shutdown() {
     isIntercepting_ = false;
     isTonemapReissuing_ = false;
     hasHdrDraws_ = false;
+    hdrLayerCleared_ = false;
     hasMultiplyDraws_ = false;
     multLayerCleared_ = false;
+    visorW_ = 0;
+    visorH_ = 0;
     viewportModified_ = false;
     width_ = 0;
     height_ = 0;
@@ -889,6 +921,7 @@ void UiLayer::resize(ID3D11Device* device, UINT width, UINT height) {
     device->CreateRenderTargetView(multLayerTex_.Get(), nullptr, &multLayerRtv_);
     device->CreateShaderResourceView(multLayerTex_.Get(), nullptr, &multLayerSrv_);
 
+    hdrLayerCleared_ = false;
     multLayerCleared_ = false;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> immCtx;
     device->GetImmediateContext(&immCtx);
@@ -896,7 +929,10 @@ void UiLayer::resize(ID3D11Device* device, UINT width, UINT height) {
         EvaluatingUpscalerGuard guard;
         const float clearTransparent[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         const float clearMult[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-        if (hdrLayerRtv_) immCtx->ClearRenderTargetView(hdrLayerRtv_.Get(), clearTransparent);
+        if (hdrLayerRtv_) {
+            immCtx->ClearRenderTargetView(hdrLayerRtv_.Get(), clearTransparent);
+            hdrLayerCleared_ = true;
+        }
         if (ldrLayerRtv_) immCtx->ClearRenderTargetView(ldrLayerRtv_.Get(), clearTransparent);
         if (multLayerRtv_) {
             immCtx->ClearRenderTargetView(multLayerRtv_.Get(), clearMult);
@@ -905,19 +941,26 @@ void UiLayer::resize(ID3D11Device* device, UINT width, UINT height) {
     }
 }
 
-void UiLayer::setVisorDeltaSrvs(ID3D11ShaderResourceView* visorLdr, ID3D11ShaderResourceView* cleanLdr) {
+void UiLayer::setVisorDeltaSrvs(ID3D11ShaderResourceView* visorLdr, ID3D11ShaderResourceView* cleanLdr,
+                                UINT visorW, UINT visorH) {
     if (visorLdr && cleanLdr) {
         visorLdrSrv_ = visorLdr;
         cleanLdrSrv_ = cleanLdr;
+        visorW_ = visorW;
+        visorH_ = visorH;
     } else {
         visorLdrSrv_.Reset();
         cleanLdrSrv_.Reset();
+        visorW_ = 0;
+        visorH_ = 0;
     }
 }
 
 void UiLayer::resetVisorDelta() {
     visorLdrSrv_.Reset();
     cleanLdrSrv_.Reset();
+    visorW_ = 0;
+    visorH_ = 0;
 }
 
 void UiLayer::beginFrame(ID3D11DeviceContext* context) {
@@ -925,11 +968,14 @@ void UiLayer::beginFrame(ID3D11DeviceContext* context) {
     if (!context || !hdrLayerRtv_) return;
     EvaluatingUpscalerGuard guard;
 
-    // Очищуємо тільки HdrLayer (колір 0, пропускання = 1.0).
+    // Очищуємо HdrLayer лише якщо у попередньому кадрі були HDR-виклики (або після resize).
     // LdrLayer повністю перезаписується під час Tonemap Re-issue (BlendEnable=FALSE),
     // а MultLayer очищується лише якщо в попередньому кадрі були мультиплікативні виклики.
-    const float clearTransparent[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    context->ClearRenderTargetView(hdrLayerRtv_.Get(), clearTransparent);
+    if (hasHdrDraws_ || !hdrLayerCleared_) {
+        const float clearTransparent[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        context->ClearRenderTargetView(hdrLayerRtv_.Get(), clearTransparent);
+        hdrLayerCleared_ = true;
+    }
 
     if ((hasMultiplyDraws_ || !multLayerCleared_) && multLayerRtv_) {
         const float clearMult[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -1083,6 +1129,7 @@ void UiLayer::beginIntercept(ID3D11DeviceContext* context, float jitterX, float 
 
     if (isHdr) {
         hasHdrDraws_ = true;
+        hdrLayerCleared_ = false;
     }
     ID3D11RenderTargetView* targetRtv = isHdr ? hdrLayerRtv_.Get() : ldrLayerRtv_.Get();
     ID3D11BlendState* layerBlend = overrideBlend;
@@ -1412,14 +1459,17 @@ bool matchesDevice(ID3D11DeviceChild* child, ID3D11Device* expectedDevice) {
 } // namespace
 
 void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength, float ditherScale, uint32_t ditherFrame, bool ditherIsSrgb) {
-    const bool hasVisorDelta = (visorLdrSrv_ != nullptr && cleanLdrSrv_ != nullptr);
+    uint32_t visorMode = 0u;
+    if (visorLdrSrv_ != nullptr && cleanLdrSrv_ != nullptr) {
+        visorMode = (visorW_ > 0u && visorW_ == outputWidth && visorH_ == outputHeight) ? 2u : 1u;
+    }
     const TonemapTuning t = tonemapTuning_;
     const float clampedSharpen = std::clamp(sharpenStrength, 0.0f, 1.0f);
     const uint32_t effDitherFrame = (ditherScale > 0.0f) ? (ditherFrame & 63u) : 0u;
     const bool effDitherSrgb = (ditherScale > 0.0f) && ditherIsSrgb;
     if (cbValid_ && cbWidth_ == outputWidth && cbHeight_ == outputHeight &&
         cbHasMult_ == hasMultiplyDraws_ && cbDebugView_ == debugView &&
-        cbHasVisorDelta_ == hasVisorDelta && cbHasHdrDraws_ == hasHdrDraws_ &&
+        cbVisorMode_ == visorMode && cbHasHdrDraws_ == hasHdrDraws_ &&
         cbUiBrightness_ == t.uiBrightness && cbUiGamma_ == t.uiGamma &&
         cbBgBrightness_ == t.bgBrightness && cbBgGamma_ == t.bgGamma &&
         cbBgAttenGamma_ == t.bgAttenGamma &&
@@ -1436,7 +1486,7 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
         data[1] = outputHeight;
         data[2] = hasMultiplyDraws_ ? 1 : 0;
         data[3] = debugView ? 1 : 0;
-        data[4] = hasVisorDelta ? 1 : 0;
+        data[4] = visorMode;
         auto* fdata = reinterpret_cast<float*>(mapped.pData);
         fdata[5] = t.bgBrightness;
         fdata[6] = t.bgGamma;
@@ -1448,13 +1498,13 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
         fdata[12] = ditherScale;
         data[13] = effDitherFrame;
         data[14] = effDitherSrgb ? 1u : 0u;
-        fdata[15] = 0.0f;
+        data[15] = hasHdrDraws_ ? 1u : 0u;
         context->Unmap(constantBuffer_.Get(), 0);
         cbWidth_ = outputWidth;
         cbHeight_ = outputHeight;
         cbHasMult_ = hasMultiplyDraws_;
         cbDebugView_ = debugView;
-        cbHasVisorDelta_ = hasVisorDelta;
+        cbVisorMode_ = visorMode;
         cbHasHdrDraws_ = hasHdrDraws_;
         cbUiBrightness_ = t.uiBrightness;
         cbUiGamma_ = t.uiGamma;

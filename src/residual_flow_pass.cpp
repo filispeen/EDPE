@@ -26,12 +26,23 @@ bool compileRFlowCs(ID3D11Device* device,
                     const char* source,
                     size_t sourceLen,
                     const char* entryPoint,
-                    Microsoft::WRL::ComPtr<ID3D11ComputeShader>& outCs) {
+                    Microsoft::WRL::ComPtr<ID3D11ComputeShader>& outCs,
+                    const D3D_SHADER_MACRO* extraMacro = nullptr) {
     if (!device || !source || !entryPoint) return false;
     // Issue #33 (Linux/Proton): Use -O0 under Wine so vkd3d-shader skips expensive
     // optimization passes on multi-loop optical-flow shaders; DXVK/RADV still optimize ISA.
-    const UINT flags = isWineRuntimeRFlow() ? D3DCOMPILE_OPTIMIZATION_LEVEL0 : D3DCOMPILE_OPTIMIZATION_LEVEL3;
-    if (isWineRuntimeRFlow()) {
+    const bool wine = isWineRuntimeRFlow();
+    const UINT flags = wine ? D3DCOMPILE_OPTIMIZATION_LEVEL0 : D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    D3D_SHADER_MACRO macros[3]{};
+    int mc = 0;
+    if (wine) {
+        macros[mc++] = {"EDPE_NO_LDS", "1"};
+    }
+    if (extraMacro && extraMacro->Name) {
+        macros[mc++] = *extraMacro;
+    }
+    macros[mc] = {nullptr, nullptr};
+    if (wine) {
         wchar_t entryW[64]{};
         MultiByteToWideChar(CP_UTF8, 0, entryPoint, -1, entryW, 63);
         wchar_t startMsg[160]{};
@@ -40,7 +51,8 @@ bool compileRFlowCs(ID3D11Device* device,
     }
     Microsoft::WRL::ComPtr<ID3DBlob> code;
     Microsoft::WRL::ComPtr<ID3DBlob> err;
-    const HRESULT hr = edpe::compileShaderCached(source, sourceLen, nullptr, nullptr, nullptr,
+    const HRESULT hr = edpe::compileShaderCached(source, sourceLen, nullptr,
+        (mc > 0) ? macros : nullptr, nullptr,
         entryPoint, "cs_5_0", flags, 0, &code, &err);
     if (FAILED(hr) || !code) {
         wchar_t errWide[256]{};
@@ -109,6 +121,7 @@ bool ResidualFlowPass::initialize(ID3D11Device* device) {
     if (!device || initialized_ || device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) {
         return false;
     }
+    const bool wine = isWineRuntimeRFlow();
     if (!compileRFlowCs(device, kRFlowPyr0Shader, sizeof(kRFlowPyr0Shader) - 1, "cs_rflow_pyr0", pyr0Cs_) ||
         !compileRFlowCs(device, kRFlowPyr1Shader, sizeof(kRFlowPyr1Shader) - 1, "cs_rflow_pyr1", pyr1Cs_) ||
         !compileRFlowCs(device, kRFlowCoarseShader, sizeof(kRFlowCoarseShader) - 1, "cs_rflow_coarse", coarseCs_) ||
@@ -116,6 +129,24 @@ bool ResidualFlowPass::initialize(ID3D11Device* device) {
         !compileRFlowCs(device, kRFlowApplyShader, sizeof(kRFlowApplyShader) - 1, "cs_rflow_apply", applyCs_)) {
         shutdown();
         return false;
+    }
+
+    if (!wine) {
+        D3D11_FEATURE_DATA_D3D11_OPTIONS2 opts{};
+        const bool hasOpt = SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &opts, sizeof(opts))) &&
+                            opts.TypedUAVLoadAdditionalFormats;
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 fmt2{};
+        fmt2.InFormat = DXGI_FORMAT_R16G16_FLOAT;
+        const bool canTypedLoadRg16f = hasOpt &&
+            SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &fmt2, sizeof(fmt2))) &&
+            ((fmt2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0);
+        if (canTypedLoadRg16f) {
+            const D3D_SHADER_MACRO inPlaceMacro{"EDPE_RFLOW_INPLACE", "1"};
+            if (!compileRFlowCs(device, kRFlowApplyShader, sizeof(kRFlowApplyShader) - 1,
+                    "cs_rflow_apply", applyInPlaceCs_, &inPlaceMacro)) {
+                applyInPlaceCs_.Reset();
+            }
+        }
     }
 
     D3D11_BUFFER_DESC cbDesc{};
@@ -143,8 +174,9 @@ bool ResidualFlowPass::initialize(ID3D11Device* device) {
     device_ = device;
     initialized_ = true;
     wchar_t initMsg[160]{};
-    swprintf_s(initMsg, L"EDPE: ResidualFlowPass initialized (wine=%d flags=0x%X)",
+    swprintf_s(initMsg, L"EDPE: ResidualFlowPass initialized (wine=%d inPlace=%d flags=0x%X)",
         isWineRuntimeRFlow() ? 1 : 0,
+        applyInPlaceCs_ ? 1 : 0,
         isWineRuntimeRFlow() ? D3DCOMPILE_OPTIMIZATION_LEVEL0 : D3DCOMPILE_OPTIMIZATION_LEVEL3);
     EdpeLog(initMsg);
     return true;
@@ -180,6 +212,7 @@ void ResidualFlowPass::shutdown() {
     coarseCs_.Reset();
     refineCs_.Reset();
     applyCs_.Reset();
+    applyInPlaceCs_.Reset();
     device_.Reset();
     width_ = height_ = 0;
     qWidth_ = qHeight_ = 0;
@@ -261,7 +294,10 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
                               uint32_t width, uint32_t height,
                               float jitterPxX, float jitterPxY,
                               float prevJitterPxX, float prevJitterPxY,
-                              bool reset) {
+                              bool reset,
+                              ID3D11UnorderedAccessView* inPlaceMotionUav,
+                              ID3D11Texture2D* inPlaceMotionTex,
+                              ID3D11ShaderResourceView* inPlaceMotionSrv) {
     if (!initialized_ || !context || !currColorSrv || !baseMotionSrv || !currDepthSrv ||
         width == 0 || height == 0 ||
         !std::isfinite(jitterPxX) || !std::isfinite(jitterPxY) ||
@@ -277,7 +313,7 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
     const bool usePrev = hasPrev_ && !reset;
 
     ID3D11ShaderResourceView* const emptySrvs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-    ID3D11UnorderedAccessView* const emptyUavs[2] = {nullptr, nullptr};
+    ID3D11UnorderedAccessView* const emptyUavs[3] = {nullptr, nullptr, nullptr};
     ID3D11Buffer* const cbPtr = cb_.Get();
     ID3D11SamplerState* const smpPtr = linearSampler_.Get();
     ID3D11SamplerState* const nullSmp = nullptr;
@@ -305,43 +341,43 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
         ScopedGpuProfileZone gpuZone(context, device_.Get(), GpuProfileZone::RFlowPyr);
         // Pass 0: Quarter-res pyramid (4x4 render pixels -> LumaQ)
         {
-        const float cbData[16] = {
-            rW, rH, 1.0f / rW, 1.0f / rH,
-            qW, qH, 1.0f / qW, 1.0f / qH,
-            motionClassSrv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 0.0f, 0.0f
-        };
-        uploadCb(cbData);
-        ID3D11ShaderResourceView* srvs[3] = {currColorSrv, currDepthSrv, motionClassSrv};
-        ID3D11UnorderedAccessView* uavs[2] = {lumaQUav_[curSlot_].Get(), lumaFullUav_[curSlot_].Get()};
-        context->CSSetShader(pyr0Cs_.Get(), nullptr, 0);
-        context->CSSetConstantBuffers(0, 1, &cbPtr);
-        context->CSSetShaderResources(0, 3, srvs);
-        context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
-        context->Dispatch((qWidth_ + 7u) / 8u, (qHeight_ + 7u) / 8u, 1u);
-        context->CSSetUnorderedAccessViews(0, 2, emptyUavs, nullptr);
-        context->CSSetShaderResources(0, 3, emptySrvs);
-    }
+            const float cbData[16] = {
+                rW, rH, 1.0f / rW, 1.0f / rH,
+                qW, qH, 1.0f / qW, 1.0f / qH,
+                motionClassSrv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 0.0f
+            };
+            uploadCb(cbData);
+            ID3D11ShaderResourceView* srvs[3] = {currColorSrv, currDepthSrv, motionClassSrv};
+            ID3D11UnorderedAccessView* uavs[2] = {lumaQUav_[curSlot_].Get(), lumaFullUav_[curSlot_].Get()};
+            context->CSSetShader(pyr0Cs_.Get(), nullptr, 0);
+            context->CSSetConstantBuffers(0, 1, &cbPtr);
+            context->CSSetShaderResources(0, 3, srvs);
+            context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+            context->Dispatch((qWidth_ + 7u) / 8u, (qHeight_ + 7u) / 8u, 1u);
+            context->CSSetUnorderedAccessViews(0, 2, emptyUavs, nullptr);
+            context->CSSetShaderResources(0, 3, emptySrvs);
+        }
 
-    // Pass 1: Eighth-res pyramid (2x2 quarter blocks -> LumaE)
-    {
-        const float cbData[16] = {
-            qW, qH, 1.0f / qW, 1.0f / qH,
-            eW, eH, 1.0f / eW, 1.0f / eH,
-            0.0f, 0.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 0.0f, 0.0f
-        };
-        uploadCb(cbData);
-        ID3D11ShaderResourceView* srvs[1] = {lumaQSrv_[curSlot_].Get()};
-        ID3D11UnorderedAccessView* uavs[1] = {lumaEUav_[curSlot_].Get()};
-        context->CSSetShader(pyr1Cs_.Get(), nullptr, 0);
-        context->CSSetConstantBuffers(0, 1, &cbPtr);
-        context->CSSetShaderResources(0, 1, srvs);
-        context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-        context->Dispatch((eWidth_ + 7u) / 8u, (eHeight_ + 7u) / 8u, 1u);
-        context->CSSetUnorderedAccessViews(0, 1, emptyUavs, nullptr);
-        context->CSSetShaderResources(0, 1, emptySrvs);
-    }
+        // Pass 1: Eighth-res pyramid (2x2 quarter blocks -> LumaE)
+        {
+            const float cbData[16] = {
+                qW, qH, 1.0f / qW, 1.0f / qH,
+                eW, eH, 1.0f / eW, 1.0f / eH,
+                0.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 0.0f
+            };
+            uploadCb(cbData);
+            ID3D11ShaderResourceView* srvs[1] = {lumaQSrv_[curSlot_].Get()};
+            ID3D11UnorderedAccessView* uavs[1] = {lumaEUav_[curSlot_].Get()};
+            context->CSSetShader(pyr1Cs_.Get(), nullptr, 0);
+            context->CSSetConstantBuffers(0, 1, &cbPtr);
+            context->CSSetShaderResources(0, 1, srvs);
+            context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+            context->Dispatch((eWidth_ + 7u) / 8u, (eHeight_ + 7u) / 8u, 1u);
+            context->CSSetUnorderedAccessViews(0, 1, emptyUavs, nullptr);
+            context->CSSetShaderResources(0, 1, emptySrvs);
+        }
     }
 
     // Pass 2+3: Coarse & Fine optical flow search (only meaningful when usePrev)
@@ -403,12 +439,18 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
             jDeltaX, jDeltaY, 0.0f, 0.0f
         };
         uploadCb(cbData);
+        const bool useInPlace =
+            (applyInPlaceCs_ != nullptr) &&
+            (inPlaceMotionUav != nullptr) &&
+            (inPlaceMotionTex != nullptr) &&
+            (inPlaceMotionSrv != nullptr);
         ID3D11ShaderResourceView* srvs[6] = {
-            baseMotionSrv, currDepthSrv, motionClassSrv, refineSrv_.Get(),
+            useInPlace ? nullptr : baseMotionSrv,
+            currDepthSrv, motionClassSrv, refineSrv_.Get(),
             lumaFullSrv_[curSlot_].Get(), lumaFullSrv_[prevSlot].Get()
         };
-        ID3D11UnorderedAccessView* uavs[1] = {outMotionUav_.Get()};
-        context->CSSetShader(applyCs_.Get(), nullptr, 0);
+        ID3D11UnorderedAccessView* uavs[1] = {useInPlace ? inPlaceMotionUav : outMotionUav_.Get()};
+        context->CSSetShader(useInPlace ? applyInPlaceCs_.Get() : applyCs_.Get(), nullptr, 0);
         context->CSSetConstantBuffers(0, 1, &cbPtr);
         context->CSSetSamplers(0, 1, &smpPtr);
         context->CSSetShaderResources(0, 6, srvs);
@@ -416,8 +458,13 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
         context->Dispatch((width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
         context->CSSetUnorderedAccessViews(0, 1, emptyUavs, nullptr);
         context->CSSetShaderResources(0, 6, emptySrvs);
-        activeOutputSrv_ = outMotionSrv_.Get();
-        activeOutputTex_ = outMotionTex_;
+        if (useInPlace) {
+            activeOutputSrv_ = inPlaceMotionSrv;
+            activeOutputTex_ = inPlaceMotionTex;
+        } else {
+            activeOutputSrv_ = outMotionSrv_.Get();
+            activeOutputTex_ = outMotionTex_;
+        }
     } else {
         activeOutputSrv_ = baseMotionSrv;
         activeOutputTex_.Reset();
