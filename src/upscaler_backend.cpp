@@ -1703,17 +1703,41 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
     {
         EvaluatingUpscalerGuard evalGuard;
         dittoSrBackend_.setCallerRestoresState(callerRestoresState);
-        evalSuccess = backend->evaluate(context, inputs, destinationRtv, destinationTexture);
-        if (evalSuccess && inputs.sharpness > 0.0f &&
-            currentBackendType_ != UpscalerBackend::Taa &&
-            currentBackendType_ != UpscalerBackend::DittoSr) {
-            ID3D11Texture2D* sharpenTarget = destinationTexture ? destinationTexture : inputs.color;
-            if (sharpenTarget &&
-                !sharpenPass_.apply(context, sharpenTarget, inputs.sharpness, inputs.colorIsHdr, callerRestoresState)) {
-                static bool s_sharpenFailLogged = false;
-                if (!s_sharpenFailLogged) {
-                    s_sharpenFailLogged = true;
-                    EdpeLog(L"EDPE: sharpen pass failed; output left unsharpened");
+        const bool basicDirectSharpen =
+            (currentBackendType_ == UpscalerBackend::BasicTaa) &&
+            (destinationRtv != nullptr) &&
+            (inputs.sharpness > 0.0f) &&
+            sharpenPass_.isInitialized();
+        if (basicDirectSharpen) {
+            // Compute-only resolve into internal history ping-pong, then sharpen directly into destinationRtv.
+            evalSuccess = backend->evaluate(context, inputs, nullptr, nullptr);
+            if (evalSuccess) {
+                ID3D11ShaderResourceView* dispSrv = basicTaaBackend_.latestDisplaySrv();
+                if (!dispSrv || !sharpenPass_.applyToRtv(context, dispSrv, destinationRtv,
+                        inputs.outputWidth, inputs.outputHeight, inputs.sharpness,
+                        inputs.colorIsHdr, callerRestoresState)) {
+                    static bool s_sharpenFailLogged = false;
+                    if (!s_sharpenFailLogged) {
+                        s_sharpenFailLogged = true;
+                        EdpeLog(L"EDPE: sharpen pass failed on direct Classic TAA; blitting unsharpened output");
+                    }
+                    basicTaaBackend_.blitLatestToRtv(context, destinationRtv,
+                        inputs.outputWidth, inputs.outputHeight, callerRestoresState);
+                }
+            }
+        } else {
+            evalSuccess = backend->evaluate(context, inputs, destinationRtv, destinationTexture);
+            if (evalSuccess && inputs.sharpness > 0.0f &&
+                currentBackendType_ != UpscalerBackend::Taa &&
+                currentBackendType_ != UpscalerBackend::DittoSr) {
+                ID3D11Texture2D* sharpenTarget = destinationTexture ? destinationTexture : inputs.color;
+                if (sharpenTarget &&
+                    !sharpenPass_.apply(context, sharpenTarget, inputs.sharpness, inputs.colorIsHdr, callerRestoresState)) {
+                    static bool s_sharpenFailLogged = false;
+                    if (!s_sharpenFailLogged) {
+                        s_sharpenFailLogged = true;
+                        EdpeLog(L"EDPE: sharpen pass failed; output left unsharpened");
+                    }
                 }
             }
         }

@@ -1316,15 +1316,36 @@ bool TaaPass::renderBasic(ID3D11DeviceContext* context,
     displaySrv_ = historySrv_[historyReadIdx_].Get();
 
     if (!zeroCopyPingPong) {
-        TaaBlitCB blitCb{};
-        blitCb.outputRes[0] = static_cast<float>(width);
-        blitCb.outputRes[1] = static_cast<float>(height);
-        blitCb.outputRes[2] = 1.0f / static_cast<float>(width);
-        blitCb.outputRes[3] = 1.0f / static_cast<float>(height);
-        blitCb.debugInfo[0] = 0u;
-        blitCb.rcasParams[0] = 0.0f;
-        blitCb.rcasParams[1] = 0.0f;
-        {
+        blitLatestToRtv(context, targetRtv, width, height, /*callerRestoresState=*/true);
+    }
+
+    if (framesSinceReset_ < 1000u) {
+        ++framesSinceReset_;
+    }
+    return true;
+}
+
+bool TaaPass::blitLatestToRtv(ID3D11DeviceContext* context,
+    ID3D11RenderTargetView* targetRtv,
+    uint32_t width,
+    uint32_t height,
+    bool callerRestoresState) {
+    if (!device_ || !context || !targetRtv || !displaySrv_ || !blitVs_ || !blitPs_ ||
+        !blitCb_ || !pointSampler_ || width == 0 || height == 0) {
+        return false;
+    }
+
+    ScopedTaaPipelineState stateGuard(callerRestoresState ? nullptr : context);
+
+    TaaBlitCB blitCb{};
+    blitCb.outputRes[0] = static_cast<float>(width);
+    blitCb.outputRes[1] = static_cast<float>(height);
+    blitCb.outputRes[2] = 1.0f / static_cast<float>(width);
+    blitCb.outputRes[3] = 1.0f / static_cast<float>(height);
+    blitCb.debugInfo[0] = 0u;
+    blitCb.rcasParams[0] = 0.0f;
+    blitCb.rcasParams[1] = 0.0f;
+    {
         D3D11_MAPPED_SUBRESOURCE m{};
         if (SUCCEEDED(context->Map(blitCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
             std::memcpy(m.pData, &blitCb, sizeof(blitCb));
@@ -1332,36 +1353,32 @@ bool TaaPass::renderBasic(ID3D11DeviceContext* context,
         }
     }
 
-        const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
-        context->RSSetViewports(1, &vp);
-        context->RSSetState(nullptr);
-        context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
-        context->OMSetDepthStencilState(nullptr, 0);
-        context->OMSetRenderTargets(1, &targetRtv, nullptr);
-        context->IASetInputLayout(nullptr);
-        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        context->VSSetShader(blitVs_.Get(), nullptr, 0);
-        context->PSSetShader((useSdrShaders && blitSdrPs_) ? blitSdrPs_.Get() : blitPs_.Get(), nullptr, 0);
-        context->GSSetShader(nullptr, nullptr, 0);
+    const bool useSdrShaders = (!cachedColorIsFloat_ && historyFormat_ == DXGI_FORMAT_R10G10B10A2_UNORM);
+    const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+    context->RSSetViewports(1, &vp);
+    context->RSSetState(nullptr);
+    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->OMSetRenderTargets(1, &targetRtv, nullptr);
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(blitVs_.Get(), nullptr, 0);
+    context->PSSetShader((useSdrShaders && blitSdrPs_) ? blitSdrPs_.Get() : blitPs_.Get(), nullptr, 0);
+    context->GSSetShader(nullptr, nullptr, 0);
 
-        ID3D11Buffer* psCb = blitCb_.Get();
-        ID3D11SamplerState* psSmp = pointSampler_.Get();
-        ID3D11ShaderResourceView* psSrvs[3] = { displaySrv_, nullptr, nullptr };
-        context->PSSetConstantBuffers(0, 1, &psCb);
-        context->PSSetSamplers(0, 1, &psSmp);
-        context->PSSetShaderResources(0, 3, psSrvs);
+    ID3D11Buffer* psCb = blitCb_.Get();
+    ID3D11SamplerState* psSmp = pointSampler_.Get();
+    ID3D11ShaderResourceView* psSrvs[3] = { displaySrv_, nullptr, nullptr };
+    context->PSSetConstantBuffers(0, 1, &psCb);
+    context->PSSetSamplers(0, 1, &psSmp);
+    context->PSSetShaderResources(0, 3, psSrvs);
 
-        context->Draw(3, 0);
+    context->Draw(3, 0);
 
-        ID3D11ShaderResourceView* nullPsSrvs[3]{};
-        ID3D11RenderTargetView* nullRtv = nullptr;
-        context->PSSetShaderResources(0, 3, nullPsSrvs);
-        context->OMSetRenderTargets(1, &nullRtv, nullptr);
-    }
-
-    if (framesSinceReset_ < 1000u) {
-        ++framesSinceReset_;
-    }
+    ID3D11ShaderResourceView* nullPsSrvs[3]{};
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    context->PSSetShaderResources(0, 3, nullPsSrvs);
+    context->OMSetRenderTargets(1, &nullRtv, nullptr);
     return true;
 }
 

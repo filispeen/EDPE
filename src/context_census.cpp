@@ -15468,8 +15468,12 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
          srcColorDesc.Width == depthDesc.Width &&
          srcColorDesc.Height == depthDesc.Height);
     bool useDirectColorSrv = false;
+    const bool allowDirectBackbufferColor =
+        (activeBackend == edpe::UpscalerBackend::Taa ||
+         activeBackend == edpe::UpscalerBackend::BasicTaa) &&
+        !fg_active;
     if (!isSubNative &&
-        colorSource != backbuffer &&
+        (colorSource != backbuffer || allowDirectBackbufferColor) &&
         backendSupportsDirectColor &&
         !debug_view_active && !s_cmp_seq.active &&
         (srcColorDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
@@ -15576,6 +15580,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     }
 
     ScopedD3D11PipelineState stateGuard(context);
+    if (useDirectColorSrv && colorSource == backbuffer) {
+        // Unbind backbuffer from OM before binding s_direct_color_srv as a CS SRV to prevent D3D11 hazard unbind.
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+    }
 
     const unsigned scene_writes_this_eval = s_scene_writes_since_eval.exchange(0, std::memory_order_acq_rel);
     const unsigned cb1_writes_this_eval = s_cb1_writes_since_eval.exchange(0, std::memory_order_acq_rel);
@@ -16395,33 +16403,31 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             s_preserve_native_ui.load(std::memory_order_relaxed) &&
             hasHudThisFrame &&
             (hudWasDiverted || visorWasDiverted || colorSource != backbuffer);
-        const bool taaDeferredSharpen =
-            (activeBackend == edpe::UpscalerBackend::BasicTaa) && (inputs.sharpness > 0.0f);
-        const bool directTaaToBackbuffer =
-            (activeBackend == edpe::UpscalerBackend::Taa || activeBackend == edpe::UpscalerBackend::BasicTaa) &&
-            !isHdrColor &&
-            !willCompositeUi &&
-            !needsPresentBlit &&
-            preAllowBackbufferWrite &&
-            (s_backbuffer_rtv != nullptr) &&
-            !fg_active &&
-            !s_cmp_seq.active &&
-            !s_hud_debug_view.load(std::memory_order_relaxed) &&
-            !taaDeferredSharpen;
-
         const bool isAnyTaa =
             (activeBackend == edpe::UpscalerBackend::Taa || activeBackend == edpe::UpscalerBackend::BasicTaa);
         if (isAnyTaa) {
             upscaler.setTaaOutputFormat(outFormat);
         }
-        const bool useTaaZeroCopy =
-            !directTaaToBackbuffer &&
-            isAnyTaa &&
-            !isHdrColor &&
-            !fg_active &&
-            (outFormat == edpe::TaaPass::kHistoryFormat || willCompositeUi) &&
-            !s_cmp_seq.active &&
-            !s_hud_debug_view.load(std::memory_order_relaxed);
+        edpe::TaaOutputPathParams taaPathParams{};
+        taaPathParams.backend = activeBackend;
+        taaPathParams.isHdrColor = isHdrColor;
+        taaPathParams.willCompositeUi = willCompositeUi;
+        taaPathParams.fgActive = fg_active;
+        taaPathParams.needsPresentBlit = needsPresentBlit;
+        taaPathParams.allowBackbufferWrite = preAllowBackbufferWrite;
+        taaPathParams.hasBackbufferRtv = (s_backbuffer_rtv != nullptr);
+        taaPathParams.cmpSeqActive = s_cmp_seq.active;
+        taaPathParams.hudDebugView = s_hud_debug_view.load(std::memory_order_relaxed);
+        taaPathParams.renderWidth = inputs.renderWidth;
+        taaPathParams.renderHeight = inputs.renderHeight;
+        taaPathParams.outputWidth = inputs.outputWidth;
+        taaPathParams.outputHeight = inputs.outputHeight;
+        taaPathParams.outFormat = outFormat;
+        taaPathParams.sharpness = inputs.sharpness;
+        taaPathParams.canApplySharpenToRtv = upscaler.isSharpenPassAvailable();
+        const edpe::TaaOutputPath taaPath = edpe::selectTaaOutputPath(taaPathParams);
+        const bool directTaaToBackbuffer = taaPath.directToBackbuffer;
+        const bool useTaaZeroCopy = taaPath.useZeroCopy;
         const bool allowBridgeZeroCopy =
             (activeBackend == edpe::UpscalerBackend::AmdFsr || activeBackend == edpe::UpscalerBackend::IntelXess) &&
             !isHdrColor &&

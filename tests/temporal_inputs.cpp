@@ -550,5 +550,119 @@ int main() {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Test 15: selectTaaOutputPath matrix (Classic TAA vs Modded TAA)
+    // -------------------------------------------------------------------------
+    {
+        auto base = []() {
+            edpe::TaaOutputPathParams p{};
+            p.backend = edpe::UpscalerBackend::BasicTaa;
+            p.isHdrColor = false;
+            p.willCompositeUi = false;
+            p.fgActive = false;
+            p.needsPresentBlit = false;
+            p.allowBackbufferWrite = true;
+            p.hasBackbufferRtv = true;
+            p.cmpSeqActive = false;
+            p.hudDebugView = false;
+            p.renderWidth = 2560;
+            p.renderHeight = 1440;
+            p.outputWidth = 2560;
+            p.outputHeight = 1440;
+            p.outFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            p.sharpness = 0.0f;
+            p.canApplySharpenToRtv = true;
+            return p;
+        };
+
+        // Classic TAA + UI OFF + FG OFF + 1.0x + SDR (sharpness=0.0 and >0.0) -> direct backbuffer
+        for (float sh : {0.0f, 0.35f}) {
+            auto p = base();
+            p.sharpness = sh;
+            const auto res = edpe::selectTaaOutputPath(p);
+            if (!res.directToBackbuffer || res.useZeroCopy ||
+                res.inlineBasicSharpenToBackbuffer != (sh > 0.0f)) {
+                return 114;
+            }
+        }
+
+        // Classic TAA + sharpness>0 without SharpenPass -> zero-copy fallback (no wasted intermediate blit)
+        {
+            auto p = base();
+            p.sharpness = 0.35f;
+            p.canApplySharpenToRtv = false;
+            const auto res = edpe::selectTaaOutputPath(p);
+            if (res.directToBackbuffer || !res.useZeroCopy || res.inlineBasicSharpenToBackbuffer) {
+                return 115;
+            }
+        }
+
+        // Modded TAA + UI OFF + FG OFF + 1.0x + SDR -> direct backbuffer (ignores global sharpness)
+        {
+            auto p = base();
+            p.backend = edpe::UpscalerBackend::Taa;
+            p.sharpness = 0.5f;
+            p.canApplySharpenToRtv = false;
+            const auto res = edpe::selectTaaOutputPath(p);
+            if (!res.directToBackbuffer || res.useZeroCopy || res.inlineBasicSharpenToBackbuffer) {
+                return 116;
+            }
+        }
+
+        // Matrix checks: UI ON, FG ON, <1.0x upscaling, HDR, needsPresentBlit, !hasBackbufferRtv, !allowBackbufferWrite
+        for (auto b : {edpe::UpscalerBackend::BasicTaa, edpe::UpscalerBackend::Taa}) {
+            auto uiOn = base();
+            uiOn.backend = b;
+            uiOn.willCompositeUi = true;
+            auto rUi = edpe::selectTaaOutputPath(uiOn);
+            if (rUi.directToBackbuffer || !rUi.useZeroCopy) return 117;
+
+            auto fgOn = base();
+            fgOn.backend = b;
+            fgOn.fgActive = true;
+            auto rFg = edpe::selectTaaOutputPath(fgOn);
+            if (rFg.directToBackbuffer || rFg.useZeroCopy) return 118;
+
+            auto subRes = base();
+            subRes.backend = b;
+            subRes.renderWidth = 1706;
+            subRes.renderHeight = 960;
+            auto rSub = edpe::selectTaaOutputPath(subRes);
+            if (rSub.directToBackbuffer || !rSub.useZeroCopy) return 119;
+
+            auto hdr = base();
+            hdr.backend = b;
+            hdr.isHdrColor = true;
+            auto rHdr = edpe::selectTaaOutputPath(hdr);
+            if (rHdr.directToBackbuffer || rHdr.useZeroCopy) return 120;
+
+            auto blit = base();
+            blit.backend = b;
+            blit.needsPresentBlit = true;
+            auto rBlit = edpe::selectTaaOutputPath(blit);
+            if (rBlit.directToBackbuffer || !rBlit.useZeroCopy) return 121;
+
+            auto noRtv = base();
+            noRtv.backend = b;
+            noRtv.hasBackbufferRtv = false;
+            auto rNoRtv = edpe::selectTaaOutputPath(noRtv);
+            if (rNoRtv.directToBackbuffer || rNoRtv.useZeroCopy) return 122;
+
+            auto noWrite = base();
+            noWrite.backend = b;
+            noWrite.allowBackbufferWrite = false;
+            auto rNoWrite = edpe::selectTaaOutputPath(noWrite);
+            if (rNoWrite.directToBackbuffer || rNoWrite.useZeroCopy) return 123;
+        }
+
+        // Non-TAA backend -> both false
+        {
+            auto p = base();
+            p.backend = edpe::UpscalerBackend::NvidiaDlss;
+            const auto res = edpe::selectTaaOutputPath(p);
+            if (res.directToBackbuffer || res.useZeroCopy) return 124;
+        }
+    }
+
     return 0; // All temporal input layer tests passed
 }

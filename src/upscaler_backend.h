@@ -303,6 +303,12 @@ public:
     ID3D11ShaderResourceView* latestOutputSrv() const { return pass_.latestOutputSrv(); }
     ID3D11Texture2D* latestDisplayTexture() const { return pass_.latestDisplayTexture(); }
     ID3D11ShaderResourceView* latestDisplaySrv() const { return pass_.latestDisplaySrv(); }
+    bool blitLatestToRtv(ID3D11DeviceContext* context,
+        ID3D11RenderTargetView* targetRtv,
+        uint32_t width, uint32_t height,
+        bool callerRestoresState = true) {
+        return pass_.blitLatestToRtv(context, targetRtv, width, height, callerRestoresState);
+    }
 
 private:
     TaaPass pass_;
@@ -459,6 +465,7 @@ public:
         uint32_t width, uint32_t height,
         float sharpness, bool hdr,
         bool callerRestoresState = false);
+    bool isSharpenPassAvailable() const { return sharpenPass_.isInitialized(); }
 
     bool isBackendModeSupported(UpscalerBackend backendType) const;
     void resetBackendHistory(UpscalerBackend backendType);
