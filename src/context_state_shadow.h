@@ -49,6 +49,7 @@ struct ContextShadowState {
     bool dsValid = false;
     bool dsNonNull = false;
     uint32_t stencilRef = 0u;
+    uint8_t dsFlags = 0u;
 
     bool psValid = false;
     ID3D11PixelShader* ps = nullptr;
@@ -60,6 +61,11 @@ struct ContextShadowState {
     ID3D11BlendState* bs = nullptr;
     float bsBlendFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     uint32_t bsSampleMask = 0xFFFFFFFFu;
+    bool bsOpaque = true;
+
+    bool omValid = false;
+    bool rtv0NonNull = false;
+    const void* dsv = nullptr;
 
     uint16_t psSamplerValidMask = 0u;
     ID3D11SamplerState* psSamplers[kMaxPsSamplers]{};
@@ -71,10 +77,17 @@ struct ContextShadowState {
         vsValid = true;
     }
 
-    void onOMSetDepthStencilState(const ID3D11DepthStencilState* state, uint32_t ref) noexcept {
+    void onOMSetDepthStencilState(const ID3D11DepthStencilState* state, uint32_t ref, uint8_t flags = 0u) noexcept {
         dsNonNull = (state != nullptr);
         stencilRef = ref;
+        dsFlags = dsNonNull ? flags : 0u;
         dsValid = true;
+    }
+
+    void onOMSetRenderTargets(bool hasRtv0, const void* boundDsv) noexcept {
+        rtv0NonNull = hasRtv0;
+        dsv = boundDsv;
+        omValid = true;
     }
 
     bool onPSSetShader(ID3D11PixelShader* shader, uint32_t numClassInstances, bool recordStats = true) noexcept {
@@ -112,7 +125,7 @@ struct ContextShadowState {
     }
 
     bool onOMSetBlendState(ID3D11BlendState* state, const float* blendFactor, uint32_t sampleMask,
-                           bool recordStats = true) noexcept {
+                           bool recordStats = true, bool opaque = true) noexcept {
         if (recordStats) {
             ++bindStats.bs.total;
         }
@@ -134,6 +147,7 @@ struct ContextShadowState {
         bsBlendFactor[2] = f2;
         bsBlendFactor[3] = f3;
         bsSampleMask = sampleMask;
+        bsOpaque = opaque;
         bsValid = true;
         return false;
     }
@@ -196,6 +210,20 @@ struct ContextShadowState {
         bsBlendFactor[2] = 1.0f;
         bsBlendFactor[3] = 1.0f;
         bsSampleMask = 0xFFFFFFFFu;
+        bsOpaque = true;
+    }
+
+    void invalidateDs() noexcept {
+        dsValid = false;
+        dsNonNull = false;
+        stencilRef = 0u;
+        dsFlags = 0u;
+    }
+
+    void invalidateOm() noexcept {
+        omValid = false;
+        rtv0NonNull = false;
+        dsv = nullptr;
     }
 
     void invalidatePsSamplers() noexcept {
@@ -208,9 +236,8 @@ struct ContextShadowState {
     void invalidate() noexcept {
         vsValid = false;
         vs = nullptr;
-        dsValid = false;
-        dsNonNull = false;
-        stencilRef = 0u;
+        invalidateDs();
+        invalidateOm();
         invalidatePs();
         invalidateRs();
         invalidateBs();
@@ -224,8 +251,9 @@ struct ContextShadowState {
     }
 
     WeaponCaptureShadowHint snapshot() const noexcept {
-        return {vsValid, vs, dsValid, dsNonNull, stencilRef,
-                psValid, ps, bsValid, bs, bsSampleMask};
+        return {vsValid, vs, dsValid, dsNonNull, stencilRef, dsFlags,
+                psValid, ps, bsValid, bs, bsSampleMask, bsOpaque,
+                omValid, rtv0NonNull, dsv};
     }
 
     // Pure predicate matching WeaponMotionTracker::isOpaqueVisibleViewmodelDrawCached stencil gate.

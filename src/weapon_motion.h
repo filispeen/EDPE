@@ -222,12 +222,52 @@ struct WeaponCaptureShadowHint {
     bool hasDs = false;
     bool dsNonNull = false;
     uint32_t stencilRef = 0u;
+    uint8_t dsFlags = 0u; // bit0=valid, bit1=depthOk, bit2=stencilWrites, bit3=weaponMask, bit4=dynMask
     bool hasPs = false;
     void* ps = nullptr; // non-owning ID3D11PixelShader*; never dereference, null-check only
     bool hasBs = false;
     void* bs = nullptr; // non-owning ID3D11BlendState*; valid only while bound on immediate context
     uint32_t bsSampleMask = 0xFFFFFFFFu;
+    bool bsOpaque = true;
+    bool hasOm = false;
+    bool rtv0NonNull = false;
+    const void* dsv = nullptr; // comparison-only against expectedDsv; never dereference
 };
+
+struct WeaponCaptureFastGate {
+    bool reconstructionActive = false;
+    bool fgMotionNeeded = false;
+    bool isEvaluatingUpscaler = false;
+    bool upscaleEvaluatedThisFrame = false;
+    bool sceneDepthBound = false;
+    bool hasSceneDepthTex = false;
+    uint32_t indexCount = 0u;
+    uint32_t instanceCount = 1u;
+    bool hasShadow = false;
+    const void* expectedDsv = nullptr;
+    WeaponCaptureShadowHint shadow{};
+};
+
+inline bool shouldSkipWeaponCaptureFast(const WeaponCaptureFastGate& g) noexcept {
+    if (!g.reconstructionActive && !g.fgMotionNeeded) return true;
+    if (g.isEvaluatingUpscaler || g.upscaleEvaluatedThisFrame) return true;
+    if (!g.sceneDepthBound || !g.hasSceneDepthTex) return true;
+    if (g.indexCount < 3u || g.indexCount > kWeaponMaxSoVerticesPerDraw) return true;
+    if (g.instanceCount == 0u || g.instanceCount > kSkinnedNpcMaxInstancesPerDraw) return true;
+    if (g.hasShadow) {
+        const auto& s = g.shadow;
+        if (s.hasOm && (!s.rtv0NonNull || !s.dsv || (g.expectedDsv && s.dsv != g.expectedDsv))) {
+            return true;
+        }
+        if (s.hasPs && s.ps == nullptr) return true;
+        if (s.hasBs && (s.bsSampleMask == 0u || !s.bsOpaque)) return true;
+        if (s.hasVs && s.vs == nullptr) return true;
+        if (s.hasDs && s.dsNonNull && (s.dsFlags & 0x01u) != 0u && (s.dsFlags & 0x02u) == 0u) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct ShipPoolEntry {
     float pos[3]{0.0f, 0.0f, 0.0f};
@@ -330,6 +370,13 @@ public:
         bsCacheEpoch_.fetch_add(1u, std::memory_order_release);
     }
 
+    void notifyDepthStencilStateCreated() noexcept {
+        dsCacheEpoch_.fetch_add(1u, std::memory_order_release);
+    }
+
+    uint8_t lookupDsFlagsCached(ID3D11DepthStencilState* ds);
+    bool isBlendStateOpaqueCached(ID3D11BlendState* bs);
+
     void setVsMotionClassForTest(uint64_t vsHash, VsMotionClass cls) {
         vsClassCache_[vsHash] = cls;
         vsCacheEpoch_.fetch_add(1u, std::memory_order_release);
@@ -406,7 +453,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depthTex_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depthDsv_;
 
-    static constexpr size_t kVsFrameCacheSize = 256u;
+    static constexpr size_t kVsFrameCacheSize = 1024u;
     static constexpr size_t kStateCacheSize = 64u;
     static constexpr size_t kMaxTrackedShipInstances = 32u;
     static constexpr size_t kMaxTrackedShipSpheres = 16u;
@@ -433,8 +480,6 @@ private:
     };
 
     bool lookupVsFrameCached(ID3D11VertexShader* vs, uint64_t& outHash, VsMotionClass& outClass);
-    uint8_t lookupDsFlagsCached(ID3D11DepthStencilState* ds);
-    bool isBlendStateOpaqueCached(ID3D11BlendState* bs);
     bool isOpaqueVisibleViewmodelDrawCached(ID3D11DeviceContext* context,
                                             ID3D11Texture2D* expectedDepthTex,
                                             ID3D11DepthStencilView* expectedDsv,
@@ -462,6 +507,9 @@ private:
     uint32_t vsFrameCacheLastEpoch_{0u};
     ID3D11GeometryShader* getOrCreateStreamOutGs(ID3D11VertexShader* vs, uint64_t vsHash);
     VsFrameCacheEntry vsFrameCache_[kVsFrameCacheSize]{};
+    ID3D11VertexShader* lastVs_ = nullptr;
+    uint64_t lastVsHash_ = 0u;
+    uint8_t lastVsState_ = 0u;
     DsFrameCacheEntry dsFrameCache_[kStateCacheSize]{};
     BsFrameCacheEntry bsFrameCache_[kStateCacheSize]{};
     uint32_t trackedShipInstances_[2][kMaxTrackedShipInstances]{};
@@ -486,12 +534,15 @@ private:
     std::atomic<bool> vb0LeaseActive_{false};
     Vb0BounceLease vb0Lease_{};
     std::vector<uint32_t> vb0T33Indices_;
+    std::atomic<size_t> vb0T33Count_{0u};
     std::vector<ShipPoolEntry> t33Snapshot_;
     std::atomic<bool> hasTrackedShips_{false};
     std::atomic<uint64_t> vsCacheEpoch_{1u};
     uint64_t seenVsCacheEpoch_ = 0u;
     std::atomic<uint64_t> bsCacheEpoch_{1u};
     uint64_t seenBsCacheEpoch_ = 0u;
+    std::atomic<uint64_t> dsCacheEpoch_{1u};
+    uint64_t seenDsCacheEpoch_ = 0u;
     std::unordered_map<uint64_t, VsMotionClass> vsClassCache_;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11GeometryShader>> soGsCache_;
     std::vector<CapturedDraw> draws_[2];

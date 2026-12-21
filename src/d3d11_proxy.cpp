@@ -52,6 +52,8 @@ using CreateSamplerStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
     const D3D11_SAMPLER_DESC*, ID3D11SamplerState**);
 using CreateBlendStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
     const D3D11_BLEND_DESC*, ID3D11BlendState**);
+using CreateDepthStencilStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
+    const D3D11_DEPTH_STENCIL_DESC*, ID3D11DepthStencilState**);
 using CreateRasterizerStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
     const D3D11_RASTERIZER_DESC*, ID3D11RasterizerState**);
 std::atomic<CreateBufferFn> original_create_buffer{nullptr};
@@ -65,6 +67,7 @@ std::atomic<CreateComputeShaderFn> original_create_compute_shader{nullptr};
 using CreateDeferredContextFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, UINT, ID3D11DeviceContext**);
 std::atomic<CreateSamplerStateFn> original_create_sampler_state{nullptr};
 std::atomic<CreateBlendStateFn> original_create_blend_state{nullptr};
+std::atomic<CreateDepthStencilStateFn> original_create_depth_stencil_state{nullptr};
 std::atomic<CreateRasterizerStateFn> original_create_rasterizer_state{nullptr};
 std::atomic<CreateDeferredContextFn> original_create_deferred_context{nullptr};
 
@@ -553,6 +556,16 @@ HRESULT STDMETHODCALLTYPE observedCreateBlendState(ID3D11Device* device,
     return result;
 }
 
+HRESULT STDMETHODCALLTYPE observedCreateDepthStencilState(ID3D11Device* device,
+    const D3D11_DEPTH_STENCIL_DESC* desc, ID3D11DepthStencilState** state) {
+    const auto forward = original_create_depth_stencil_state.load(std::memory_order_acquire);
+    const HRESULT result = forward ? forward(device, desc, state) : E_FAIL;
+    if (SUCCEEDED(result) && state && *state) {
+        ContextCensusOnDepthStencilStateCreated();
+    }
+    return result;
+}
+
 HRESULT STDMETHODCALLTYPE observedCreateRasterizerState(ID3D11Device* device,
     const D3D11_RASTERIZER_DESC* desc, ID3D11RasterizerState** state) {
     const auto forward = original_create_rasterizer_state.load(std::memory_order_acquire);
@@ -789,6 +802,18 @@ void hookShaderCreation(ID3D11Device* device) {
                     reinterpret_cast<void*>(&observedCreateBlendState),
                     reinterpret_cast<void*>(blend_forward));
                 VirtualProtect(table + blend_slot, sizeof(void*), old_protection, &ignored);
+            }
+        }
+        constexpr size_t ds_slot = 21;
+        auto ds_forward = reinterpret_cast<CreateDepthStencilStateFn>(table[ds_slot]);
+        if (ds_forward && ds_forward != &observedCreateDepthStencilState) {
+            original_create_depth_stencil_state.store(ds_forward, std::memory_order_release);
+            if (VirtualProtect(table + ds_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) {
+                InterlockedCompareExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(table + ds_slot),
+                    reinterpret_cast<void*>(&observedCreateDepthStencilState),
+                    reinterpret_cast<void*>(ds_forward));
+                VirtualProtect(table + ds_slot, sizeof(void*), old_protection, &ignored);
             }
         }
         constexpr size_t rasterizer_slot = 22;

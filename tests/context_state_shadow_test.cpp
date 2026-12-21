@@ -216,6 +216,84 @@ int main() {
     const auto noStats = state.takeBindStats();
     EXPECT_TRUE(noStats.ps.total == 0u && noStats.bs.total == 0u);
 
+    // 12. Stage 3: OM/DS/BS shadow fields and shouldSkipWeaponCaptureFast gate.
+    auto* fakeDsvScene = reinterpret_cast<const void*>(0xDEADBEEF00ull);
+    auto* fakeDsvShadow = reinterpret_cast<const void*>(0xCAFEBABE00ull);
+    state.invalidate();
+    state.onOMSetRenderTargets(true, fakeDsvScene);
+    state.onOMSetDepthStencilState(fakeDs, 0x10u, 0x0Fu); // valid | depthOk | stencilWrites | weaponMask
+    state.onOMSetBlendState(fakeBsA, nullptr, 0xFFFFFFFFu, false, true);
+    state.onPSSetShader(fakePsA, 0u, false);
+    state.onVSSetShader(fakeVs);
+    hint = state.snapshot();
+    EXPECT_TRUE(hint.hasOm && hint.rtv0NonNull && hint.dsv == fakeDsvScene);
+    EXPECT_TRUE(hint.hasDs && hint.dsFlags == 0x0Fu);
+    EXPECT_TRUE(hint.hasBs && hint.bsOpaque);
+
+    // ExecuteCommandList(true) preserves OM/DS/BS; invalidateOm clears only OM.
+    state.onExecuteCommandList(true);
+    hint = state.snapshot();
+    EXPECT_TRUE(hint.hasOm && hint.dsv == fakeDsvScene && hint.dsFlags == 0x0Fu && hint.bsOpaque);
+    state.invalidateOm();
+    hint = state.snapshot();
+    EXPECT_FALSE(hint.hasOm);
+    EXPECT_TRUE(hint.hasDs && hint.dsFlags == 0x0Fu);
+    state.onOMSetRenderTargets(true, fakeDsvScene);
+    state.onClearState();
+    hint = state.snapshot();
+    EXPECT_FALSE(hint.hasOm || hint.hasDs || hint.dsFlags != 0u);
+
+    auto makeGate = [&]() {
+        edpe::WeaponCaptureFastGate g{};
+        g.reconstructionActive = true;
+        g.fgMotionNeeded = false;
+        g.isEvaluatingUpscaler = false;
+        g.upscaleEvaluatedThisFrame = false;
+        g.sceneDepthBound = true;
+        g.hasSceneDepthTex = true;
+        g.indexCount = 1200u;
+        g.instanceCount = 1u;
+        g.hasShadow = true;
+        g.expectedDsv = fakeDsvScene;
+        g.shadow.hasVs = true; g.shadow.vs = fakeVs;
+        g.shadow.hasPs = true; g.shadow.ps = fakePsA;
+        g.shadow.hasBs = true; g.shadow.bs = fakeBsA; g.shadow.bsSampleMask = 0xFFFFFFFFu; g.shadow.bsOpaque = true;
+        g.shadow.hasDs = true; g.shadow.dsNonNull = true; g.shadow.stencilRef = 0x10u; g.shadow.dsFlags = 0x0Fu;
+        g.shadow.hasOm = true; g.shadow.rtv0NonNull = true; g.shadow.dsv = fakeDsvScene;
+        return g;
+    };
+
+    // Valid on-foot weapon draw passes fast gate.
+    EXPECT_FALSE(edpe::shouldSkipWeaponCaptureFast(makeGate()));
+    // Valid skinned NPC draw (no weapon stencil bit, instanced) passes fast gate.
+    {
+        auto g = makeGate();
+        g.instanceCount = 4u;
+        g.shadow.stencilRef = 0x00u;
+        g.shadow.dsFlags = 0x03u; // valid | depthOk
+        EXPECT_FALSE(edpe::shouldSkipWeaponCaptureFast(g));
+    }
+    // Native + FG OFF bypass.
+    { auto g = makeGate(); g.reconstructionActive = false; g.fgMotionNeeded = false; EXPECT_TRUE(edpe::shouldSkipWeaponCaptureFast(g)); }
+    // FG ON keeps capture active even if reconstruction is off.
+    { auto g = makeGate(); g.reconstructionActive = false; g.fgMotionNeeded = true; EXPECT_FALSE(edpe::shouldSkipWeaponCaptureFast(g)); }
+    // Non-scene DSV (shadow pass / post-process / UI).
+    { auto g = makeGate(); g.sceneDepthBound = false; EXPECT_TRUE(edpe::shouldSkipWeaponCaptureFast(g)); }
+    { auto g = makeGate(); g.shadow.dsv = fakeDsvShadow; EXPECT_TRUE(edpe::shouldSkipWeaponCaptureFast(g)); }
+    // Depth-only prepass (rtv0 == nullptr with alpha-test PS).
+    { auto g = makeGate(); g.shadow.rtv0NonNull = false; EXPECT_TRUE(edpe::shouldSkipWeaponCaptureFast(g)); }
+    // Translucent / write-masked draw.
+    { auto g = makeGate(); g.shadow.bsOpaque = false; EXPECT_TRUE(edpe::shouldSkipWeaponCaptureFast(g)); }
+    { auto g = makeGate(); g.shadow.bsSampleMask = 0u; EXPECT_TRUE(edpe::shouldSkipWeaponCaptureFast(g)); }
+    // Depth-disabled draw (HUD/UI overlay).
+    { auto g = makeGate(); g.shadow.dsFlags = 0x01u; EXPECT_TRUE(edpe::shouldSkipWeaponCaptureFast(g)); }
+    // Null PS / VS.
+    { auto g = makeGate(); g.shadow.ps = nullptr; EXPECT_TRUE(edpe::shouldSkipWeaponCaptureFast(g)); }
+    { auto g = makeGate(); g.shadow.vs = nullptr; EXPECT_TRUE(edpe::shouldSkipWeaponCaptureFast(g)); }
+    // Already evaluated / evaluating upscaler.
+    { auto g = makeGate(); g.upscaleEvaluatedThisFrame = true; EXPECT_TRUE(edpe::shouldSkipWeaponCaptureFast(g)); }
+    { auto g = makeGate(); g.isEvaluatingUpscaler = true; EXPECT_TRUE(edpe::shouldSkipWeaponCaptureFast(g)); }
+
     std::cout << "All context_state_shadow checks passed successfully\n";
     return 0;
 }

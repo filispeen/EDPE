@@ -48,6 +48,7 @@ void ContextCensusOnPixelShaderCreated();
 void ContextCensusOnSamplerStateCreated();
 void ContextCensusOnRasterizerStateCreated();
 void ContextCensusOnBlendStateCreated();
+void ContextCensusOnDepthStencilStateCreated();
 bool ContextCensusRequestBindSequence();
 bool ContextCensusBindSequenceAvailable();
 bool ContextCensusRequestDepthSnapshot(unsigned index);
