@@ -9579,7 +9579,7 @@ void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT co
         abandonAmortizedAndRearmHudProbe(context);
         return;
     }
-    std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
+    std::unique_lock<std::recursive_mutex> lock(g_scene_ctx_mutex);
     const auto hudResult = observeHudDraw(context, 'I', 1);
     if (draw_probe_active.load(std::memory_order_acquire)) {
         draw_indexed_calls.fetch_add(1, std::memory_order_relaxed);
@@ -9600,23 +9600,29 @@ void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT co
         redirected = observePostHudDrawAndTonemap(context, 'I', count, 1, start, base, 0);
     }
     if (!redirected) {
-        if (motion_color_bound && s_visor_diverted_frame == motion_color_frame) {
+        const bool visorDivertedOnMotionColor =
+            motion_color_bound && s_visor_diverted_frame == motion_color_frame;
+        if (visorDivertedOnMotionColor) {
             s_visor_hdr_dirtied_after_draw = true;
         }
+        StationOptDrawAction stAct = StationOptDrawAction::Skip;
         if (forward) {
             const bool stCapture = draw_probe_active.load(std::memory_order_relaxed) ||
-                (motion_color_bound && s_visor_diverted_frame == motion_color_frame) ||
+                visorDivertedOnMotionColor ||
                 (hudResult == HudDrawResult::HoloMotionMask);
-            const auto stAct = evaluateStationOptDrawGate(context, immediate, stCapture);
-            if (stAct != StationOptDrawAction::Skip) {
-                edpe::station_opt::DrawWriteMaskGuard stMask(
-                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
-                DeferredCb0ViewportJitterScope cb0VpScope(context);
-                forward(context, count, start, base);
-            }
+            stAct = evaluateStationOptDrawGate(context, immediate, stCapture);
+        }
+        lock.unlock();
+        if (forward && stAct != StationOptDrawAction::Skip) {
+            edpe::station_opt::DrawWriteMaskGuard stMask(
+                context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+            DeferredCb0ViewportJitterScope cb0VpScope(context);
+            forward(context, count, start, base);
         }
         if (hudResult == HudDrawResult::HoloMotionMask) {
+            lock.lock();
             recordHoloMotionMaskDraw(context, 'I', count, 1, start, base, 0);
+            lock.unlock();
         }
         abandonAmortizedAndRearmHudProbe(context);
     }
@@ -9650,7 +9656,7 @@ void STDMETHODCALLTYPE observedDraw(ID3D11DeviceContext* context, UINT count, UI
         abandonAmortizedAndRearmHudProbe(context);
         return;
     }
-    std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
+    std::unique_lock<std::recursive_mutex> lock(g_scene_ctx_mutex);
     const auto hudResult = observeHudDraw(context, 'D', 1);
     if (draw_probe_active.load(std::memory_order_acquire)) {
         draw_calls.fetch_add(1, std::memory_order_relaxed);
@@ -9671,23 +9677,29 @@ void STDMETHODCALLTYPE observedDraw(ID3D11DeviceContext* context, UINT count, UI
         redirected = observePostHudDrawAndTonemap(context, 'D', count, 1, start, 0, 0);
     }
     if (!redirected) {
-        if (motion_color_bound && s_visor_diverted_frame == motion_color_frame) {
+        const bool visorDivertedOnMotionColor =
+            motion_color_bound && s_visor_diverted_frame == motion_color_frame;
+        if (visorDivertedOnMotionColor) {
             s_visor_hdr_dirtied_after_draw = true;
         }
+        StationOptDrawAction stAct = StationOptDrawAction::Skip;
         if (forward) {
             const bool stCapture = draw_probe_active.load(std::memory_order_relaxed) ||
-                (motion_color_bound && s_visor_diverted_frame == motion_color_frame) ||
+                visorDivertedOnMotionColor ||
                 (hudResult == HudDrawResult::HoloMotionMask);
-            const auto stAct = evaluateStationOptDrawGate(context, immediate, stCapture);
-            if (stAct != StationOptDrawAction::Skip) {
-                edpe::station_opt::DrawWriteMaskGuard stMask(
-                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
-                DeferredCb0ViewportJitterScope cb0VpScope(context);
-                forward(context, count, start);
-            }
+            stAct = evaluateStationOptDrawGate(context, immediate, stCapture);
+        }
+        lock.unlock();
+        if (forward && stAct != StationOptDrawAction::Skip) {
+            edpe::station_opt::DrawWriteMaskGuard stMask(
+                context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+            DeferredCb0ViewportJitterScope cb0VpScope(context);
+            forward(context, count, start);
         }
         if (hudResult == HudDrawResult::HoloMotionMask) {
+            lock.lock();
             recordHoloMotionMaskDraw(context, 'D', count, 1, start, 0, 0);
+            lock.unlock();
         }
         abandonAmortizedAndRearmHudProbe(context);
     }
@@ -9872,7 +9884,7 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
         abandonAmortizedAndRearmHudProbe(context);
         return;
     }
-    std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
+    std::unique_lock<std::recursive_mutex> lock(g_scene_ctx_mutex);
     const auto hudResult = observeHudDraw(context, 'X', instance_count);
     if (draw_probe_active.load(std::memory_order_acquire)) {
         draw_indexed_instanced_calls.fetch_add(1, std::memory_order_relaxed);
@@ -9895,28 +9907,36 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
             start_index, base_vertex, start_instance);
     }
     if (!redirected) {
-        if (motion_color_bound && s_visor_diverted_frame == motion_color_frame) {
+        const bool visorDivertedOnMotionColor =
+            motion_color_bound && s_visor_diverted_frame == motion_color_frame;
+        if (visorDivertedOnMotionColor) {
             s_visor_hdr_dirtied_after_draw = true;
         }
+        StationOptDrawAction stAct = StationOptDrawAction::Skip;
         if (forward) {
             const bool stCapture = draw_probe_active.load(std::memory_order_relaxed) ||
-                (motion_color_bound && s_visor_diverted_frame == motion_color_frame) ||
+                visorDivertedOnMotionColor ||
                 (hudResult == HudDrawResult::HoloMotionMask);
-            const auto stAct = evaluateStationOptDrawGate(context, immediate, stCapture);
-            if (stAct != StationOptDrawAction::Skip) {
-                edpe::station_opt::DrawWriteMaskGuard stMask(
-                    context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
-                DeferredCb0ViewportJitterScope cb0VpScope(context);
-                forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
-            }
+            stAct = evaluateStationOptDrawGate(context, immediate, stCapture);
+        }
+        lock.unlock();
+        if (forward && stAct != StationOptDrawAction::Skip) {
+            edpe::station_opt::DrawWriteMaskGuard stMask(
+                context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
+            DeferredCb0ViewportJitterScope cb0VpScope(context);
+            forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
         }
         if (hudResult == HudDrawResult::HoloMotionMask) {
+            lock.lock();
             recordHoloMotionMaskDraw(context, 'X', index_count, instance_count, start_index, base_vertex, start_instance);
+            lock.unlock();
         }
         abandonAmortizedAndRearmHudProbe(context);
         if (hudResult == HudDrawResult::GlassReplay) {
+            lock.lock();
             replayGlassDraw(context, index_count, instance_count,
                 start_index, base_vertex, start_instance);
+            lock.unlock();
             abandonAmortizedAndRearmHudProbe(context);
         }
     }
@@ -18787,10 +18807,6 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
         return;
     }
     const bool in_edpe = s_in_edpe_present.load(std::memory_order_acquire);
-    std::unique_lock<std::recursive_mutex> lock(g_scene_ctx_mutex, std::defer_lock);
-    if (immediate && !in_edpe) {
-        lock.lock();
-    }
     struct DetourGuard {
         DetourGuard() { s_in_om_detour = true; }
         ~DetourGuard() { s_in_om_detour = false; }
@@ -18815,11 +18831,19 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
         return;
     }
     if (immediate) {
-        if (vs_buffer_probe_active.load(std::memory_order_relaxed) ||
-            draw_probe_active.load(std::memory_order_relaxed)) {
-            endVSBufferProbe();
+        const bool needEndVsProbe =
+            vs_buffer_probe_active.load(std::memory_order_relaxed) ||
+            draw_probe_active.load(std::memory_order_relaxed);
+        const bool needEndPipeline = s_any_pipeline_sample_active.load(std::memory_order_acquire);
+        if (needEndVsProbe || needEndPipeline) {
+            std::lock_guard<std::recursive_mutex> preLock(g_scene_ctx_mutex);
+            if (needEndVsProbe) {
+                endVSBufferProbe();
+            }
+            if (needEndPipeline) {
+                endPipelineSample(context);
+            }
         }
-        endPipelineSample(context);
     }
     if (forward) forward(context, count, targets, dsv);
     if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
@@ -18828,6 +18852,10 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
         s_primary_shadow_state.onOMSetRenderTargets(hasRtv0, dsv);
     }
 
+    std::unique_lock<std::recursive_mutex> postLock(g_scene_ctx_mutex, std::defer_lock);
+    if (immediate) {
+        postLock.lock();
+    }
     const bool vis02DevMode = edpe::Config::instance().devMode;
     const bool vis02R24G8 = isVis02R24G8Active();
     const bool gpu01Active = immediate && s_gpu01_timer_active.load(std::memory_order_relaxed);
@@ -18897,10 +18925,6 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
         return;
     }
     const bool in_edpe = s_in_edpe_present.load(std::memory_order_acquire);
-    std::unique_lock<std::recursive_mutex> lock(g_scene_ctx_mutex, std::defer_lock);
-    if (immediate && !in_edpe) {
-        lock.lock();
-    }
     struct DetourGuard {
         DetourGuard() { s_in_om_detour = true; }
         ~DetourGuard() { s_in_om_detour = false; }
@@ -18928,11 +18952,19 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
         return;
     }
     if (immediate) {
-        if (vs_buffer_probe_active.load(std::memory_order_relaxed) ||
-            draw_probe_active.load(std::memory_order_relaxed)) {
-            endVSBufferProbe();
+        const bool needEndVsProbe =
+            vs_buffer_probe_active.load(std::memory_order_relaxed) ||
+            draw_probe_active.load(std::memory_order_relaxed);
+        const bool needEndPipeline = s_any_pipeline_sample_active.load(std::memory_order_acquire);
+        if (needEndVsProbe || needEndPipeline) {
+            std::lock_guard<std::recursive_mutex> preLock(g_scene_ctx_mutex);
+            if (needEndVsProbe) {
+                endVSBufferProbe();
+            }
+            if (needEndPipeline) {
+                endPipelineSample(context);
+            }
         }
-        endPipelineSample(context);
     }
     if (forward) forward(context, numRTVs, targets, dsv, uavStartSlot, numUAVs, uavs, initialCounts);
 
@@ -18946,6 +18978,10 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
         syncPrimaryShadowEpoch();
         const bool hasRtv0 = (numRTVs > 0u && targets != nullptr && targets[0] != nullptr);
         s_primary_shadow_state.onOMSetRenderTargets(hasRtv0, dsv);
+    }
+    std::unique_lock<std::recursive_mutex> postLock(g_scene_ctx_mutex, std::defer_lock);
+    if (immediate) {
+        postLock.lock();
     }
     const bool vis02DevMode = edpe::Config::instance().devMode;
     const bool vis02R24G8 = isVis02R24G8Active();
