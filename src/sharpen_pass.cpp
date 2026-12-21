@@ -265,6 +265,14 @@ bool SharpenPass::applyToRtv(ID3D11DeviceContext* context,
         return false;
     }
 
+    Microsoft::WRL::ComPtr<ID3D11Resource> srcRes;
+    Microsoft::WRL::ComPtr<ID3D11Resource> dstRes;
+    sourceSrv->GetResource(&srcRes);
+    targetRtv->GetResource(&dstRes);
+    if (!srcRes || !dstRes || srcRes.Get() == dstRes.Get()) {
+        return false;
+    }
+
     SharpenConstants cb{};
     cb.params[0] = std::clamp(sharpness, 0.0f, 1.0f);
     cb.params[1] = static_cast<float>(width);
@@ -369,6 +377,94 @@ bool SharpenPass::applyToRtv(ID3D11DeviceContext* context,
     return true;
 }
 
+ID3D11RenderTargetView* SharpenPass::resolveTargetRtv(ID3D11Texture2D* target,
+                                                      const D3D11_TEXTURE2D_DESC& desc,
+                                                      Microsoft::WRL::ComPtr<ID3D11RenderTargetView>& tempRtv) {
+    const DXGI_FORMAT concreteFormat = toConcreteRtvFormat(desc.Format);
+    D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+    rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    rtvDesc.Texture2D.MipSlice = 0;
+    rtvDesc.Format = concreteFormat;
+    const D3D11_RENDER_TARGET_VIEW_DESC* pRtvDesc = (rtvDesc.Format != desc.Format) ? &rtvDesc : nullptr;
+
+    const bool cacheable = (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
+    if (cacheable) {
+        if (target != cachedTarget_ || !cachedRtv_ ||
+            cachedDesc_.Width != desc.Width || cachedDesc_.Height != desc.Height ||
+            cachedDesc_.Format != desc.Format) {
+            cachedRtv_.Reset();
+            cachedTarget_ = target;
+            cachedDesc_ = desc;
+
+            HRESULT hr = device_->CreateRenderTargetView(target, pRtvDesc, &cachedRtv_);
+            if (FAILED(hr)) {
+                wchar_t msg[256];
+                swprintf_s(msg, L"EDPE: sharpen apply CreateRenderTargetView(target) failed: hr=0x%08X removed=0x%08X format=%u concrete=%u",
+                    static_cast<unsigned>(hr), static_cast<unsigned>(device_->GetDeviceRemovedReason()),
+                    static_cast<unsigned>(desc.Format), static_cast<unsigned>(concreteFormat));
+                EdpeLog(msg);
+                cachedTarget_ = nullptr;
+                return nullptr;
+            }
+        }
+        return cachedRtv_.Get();
+    }
+
+    cachedRtv_.Reset();
+    cachedTarget_ = nullptr;
+    HRESULT hr = device_->CreateRenderTargetView(target, pRtvDesc, &tempRtv);
+    if (FAILED(hr)) {
+        wchar_t msg[256];
+        swprintf_s(msg, L"EDPE: sharpen apply CreateRenderTargetView(target) failed: hr=0x%08X removed=0x%08X format=%u concrete=%u",
+            static_cast<unsigned>(hr), static_cast<unsigned>(device_->GetDeviceRemovedReason()),
+            static_cast<unsigned>(desc.Format), static_cast<unsigned>(concreteFormat));
+        EdpeLog(msg);
+        return nullptr;
+    }
+    return tempRtv.Get();
+}
+
+bool SharpenPass::applyFromSrvToTexture(ID3D11DeviceContext* context,
+                                        ID3D11ShaderResourceView* sourceSrv,
+                                        ID3D11Texture2D* target,
+                                        float sharpness, bool hdr,
+                                        bool callerRestoresState) {
+    if (!device_ || !context || !sourceSrv || !target || sharpness <= 0.0f) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Resource> srcRes;
+    sourceSrv->GetResource(&srcRes);
+    if (!srcRes || srcRes.Get() == target) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> srcTex;
+    if (FAILED(srcRes.As(&srcTex)) || !srcTex) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    D3D11_TEXTURE2D_DESC dstDesc{};
+    srcTex->GetDesc(&srcDesc);
+    target->GetDesc(&dstDesc);
+    if (dstDesc.SampleDesc.Count > 1 ||
+        srcDesc.SampleDesc.Count > 1 ||
+        (dstDesc.BindFlags & D3D11_BIND_RENDER_TARGET) == 0 ||
+        srcDesc.Width != dstDesc.Width ||
+        srcDesc.Height != dstDesc.Height) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> tempRtv;
+    ID3D11RenderTargetView* targetRtv = resolveTargetRtv(target, dstDesc, tempRtv);
+    if (!targetRtv) {
+        return false;
+    }
+
+    return applyToRtv(context, sourceSrv, targetRtv, dstDesc.Width, dstDesc.Height,
+                      sharpness, hdr, callerRestoresState);
+}
+
 bool SharpenPass::apply(ID3D11DeviceContext* context, ID3D11Texture2D* target, float sharpness, bool hdr,
                         bool callerRestoresState) {
     if (!device_ || !context || !target || sharpness <= 0.0f) {
@@ -397,47 +493,9 @@ bool SharpenPass::apply(ID3D11DeviceContext* context, ID3D11Texture2D* target, f
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> tempRtv;
     ID3D11RenderTargetView* targetRtv = nullptr;
     if (direct) {
-        const DXGI_FORMAT concreteFormat = toConcreteRtvFormat(desc.Format);
-        D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
-        rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-        rtvDesc.Texture2D.MipSlice = 0;
-        rtvDesc.Format = concreteFormat;
-        const D3D11_RENDER_TARGET_VIEW_DESC* pRtvDesc = (rtvDesc.Format != desc.Format) ? &rtvDesc : nullptr;
-
-        const bool cacheable = (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
-        if (cacheable) {
-            if (target != cachedTarget_ || !cachedRtv_ ||
-                cachedDesc_.Width != desc.Width || cachedDesc_.Height != desc.Height ||
-                cachedDesc_.Format != desc.Format) {
-                cachedRtv_.Reset();
-                cachedTarget_ = target;
-                cachedDesc_ = desc;
-
-                HRESULT hr = device_->CreateRenderTargetView(target, pRtvDesc, &cachedRtv_);
-                if (FAILED(hr)) {
-                    wchar_t msg[256];
-                    swprintf_s(msg, L"EDPE: sharpen apply CreateRenderTargetView(target) failed: hr=0x%08X removed=0x%08X format=%u concrete=%u",
-                        static_cast<unsigned>(hr), static_cast<unsigned>(device_->GetDeviceRemovedReason()),
-                        static_cast<unsigned>(desc.Format), static_cast<unsigned>(concreteFormat));
-                    EdpeLog(msg);
-                    cachedTarget_ = nullptr;
-                    return false;
-                }
-            }
-            targetRtv = cachedRtv_.Get();
-        } else {
-            cachedRtv_.Reset();
-            cachedTarget_ = nullptr;
-            HRESULT hr = device_->CreateRenderTargetView(target, pRtvDesc, &tempRtv);
-            if (FAILED(hr)) {
-                wchar_t msg[256];
-                swprintf_s(msg, L"EDPE: sharpen apply CreateRenderTargetView(target) failed: hr=0x%08X removed=0x%08X format=%u concrete=%u",
-                    static_cast<unsigned>(hr), static_cast<unsigned>(device_->GetDeviceRemovedReason()),
-                    static_cast<unsigned>(desc.Format), static_cast<unsigned>(concreteFormat));
-                EdpeLog(msg);
-                return false;
-            }
-            targetRtv = tempRtv.Get();
+        targetRtv = resolveTargetRtv(target, desc, tempRtv);
+        if (!targetRtv) {
+            return false;
         }
     } else {
         targetRtv = stagingRtv_.Get();

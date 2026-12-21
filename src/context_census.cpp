@@ -16551,10 +16551,15 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
              outFormat == DXGI_FORMAT_R10G10B10A2_UNORM ||
              outFormat == DXGI_FORMAT_R16G16B16A16_FLOAT);
         upscaler.setBridgeZeroCopyAllowed(allowBridgeZeroCopy);
+        const bool xessNeedsExternalSharpenInDest =
+            (activeBackend == edpe::UpscalerBackend::IntelXess) &&
+            (inputs.sharpness > 0.0f) &&
+            (fg_active || !preAllowBackbufferWrite);
         const bool bridgeZeroCopyActive =
             allowBridgeZeroCopy &&
             !needsPresentBlit &&
             (bbFormat == outFormat) &&
+            !xessNeedsExternalSharpenInDest &&
             (activeBackend == edpe::UpscalerBackend::IntelXess ||
              (activeBackend == edpe::UpscalerBackend::AmdFsr && upscaler.isFsr4Running()));
         const bool needDlssOutputTex = !directTaaToBackbuffer && !useTaaZeroCopy && !bridgeZeroCopyActive;
@@ -16737,12 +16742,15 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             (activeBackend != edpe::UpscalerBackend::Taa) &&
             (activeBackend != edpe::UpscalerBackend::DittoSr) &&
             (inputs.sharpness > 0.0f) &&
-            !isHdrColor &&
+            (!isHdrColor || !willCompositeUi) &&
             (useTaaZeroCopy || bridgeZeroCopyActive || (evalDestination == s_dlss_output_texture.Get() && s_dlss_output_srv != nullptr)) &&
             preAllowBackbufferWrite &&
             (needsPresentBlit
-                ? (s_recon_composite_rtv != nullptr && s_recon_composite_srv != nullptr && s_backbuffer_rtv != nullptr)
-                : (s_backbuffer_rtv != nullptr || s_backbuffer_uav != nullptr)) &&
+                ? (s_recon_composite_rtv != nullptr && s_recon_composite_srv != nullptr && s_backbuffer_rtv != nullptr &&
+                   ((willCompositeUi && !isHdrColor) || upscaler.isSharpenPassAvailable()))
+                : ((willCompositeUi && !isHdrColor)
+                    ? (s_backbuffer_rtv != nullptr || s_backbuffer_uav != nullptr)
+                    : (s_backbuffer_rtv != nullptr && upscaler.isSharpenPassAvailable()))) &&
             !fg_active;
         const float deferredSharpen = canDeferSharpen ? inputs.sharpness : 0.0f;
         edpe::TemporalFrameInputs evalInputs = inputs;
@@ -16845,6 +16853,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 if (needsPresentBlit) {
                     if (!s_backbuffer_rtv || !s_linear_blit_pass) return;
                     if (deferredSharpen > 0.0f && s_recon_composite_rtv && s_recon_composite_srv && resolvedWorldSrv &&
+                        resolvedWorldTex != s_recon_composite_tex.Get() &&
                         upscaler.applySharpenToRtv(
                             context,
                             resolvedWorldSrv,
@@ -16852,7 +16861,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                             outW,
                             outH,
                             deferredSharpen,
-                            /*hdr=*/false,
+                            /*hdr=*/isHdrColor,
                             /*callerRestoresState=*/true)) {
                         s_linear_blit_pass->blit(
                             context, s_recon_composite_srv.Get(), s_backbuffer_rtv.Get(),
@@ -16867,7 +16876,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     return;
                 }
                 const bool directBlitSharpened =
-                    (deferredSharpen > 0.0f && s_backbuffer_rtv && resolvedWorldSrv) &&
+                    (deferredSharpen > 0.0f && s_backbuffer_rtv && resolvedWorldSrv && resolvedWorldTex != backbuffer) &&
                     upscaler.applySharpenToRtv(
                         context,
                         resolvedWorldSrv,
@@ -16875,7 +16884,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         backbufferDesc.Width,
                         backbufferDesc.Height,
                         deferredSharpen,
-                        /*hdr=*/false,
+                        /*hdr=*/isHdrColor,
                         /*callerRestoresState=*/true);
                 if (!directBlitSharpened) {
                     bool formatMatchesBb = (resolvedWorldTex == backbuffer);

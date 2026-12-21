@@ -76,6 +76,10 @@ public:
     }
     virtual bool getLatestBridgeFrameOutputs(BridgeFrameOutputs* /*out*/) const { return false; }
     virtual void recordBridgeSlotExternalFence(uint32_t /*slot*/, ID3D12Fence* /*fence*/, uint64_t /*value*/) {}
+    virtual void setDeferCopyForSharpen(bool /*defer*/) {}
+    virtual ID3D11ShaderResourceView* latestUnsharpenedOutputSrv() const { return nullptr; }
+    virtual ID3D11Texture2D* latestUnsharpenedOutputTexture() const { return nullptr; }
+    virtual bool lastEvalAppliedSharpening() const { return false; }
 };
 
 // Null / Bypass backend: performs original game output without temporal reconstruction.
@@ -128,16 +132,26 @@ public:
         ID3D11Texture2D* destinationTexture) override;
 
     void resetHistory() override;
+    void setDeferCopyForSharpen(bool defer) override { deferCopyForSharpen_ = defer; }
+    ID3D11ShaderResourceView* latestUnsharpenedOutputSrv() const override {
+        return lastEvalDeferredOutput_ ? outputSrv_.Get() : nullptr;
+    }
+    ID3D11Texture2D* latestUnsharpenedOutputTexture() const override {
+        return lastEvalDeferredOutput_ ? outputTexture_.Get() : nullptr;
+    }
 
 private:
     bool initialized_ = false;
     ID3D11Device* device_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> outputTexture_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> outputUav_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outputSrv_;
     ID3D11Device* outputDevice_ = nullptr;
     uint32_t outputWidth_ = 0;
     uint32_t outputHeight_ = 0;
     DXGI_FORMAT outputFormat_ = DXGI_FORMAT_UNKNOWN;
+    bool deferCopyForSharpen_ = false;
+    bool lastEvalDeferredOutput_ = false;
 
     bool ensureOutputTexture(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format);
 };
@@ -202,6 +216,10 @@ public:
         MotionPassExternalOutputs* out) override;
     bool getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const override;
     void recordBridgeSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) override;
+    void setDeferCopyForSharpen(bool defer) override;
+    ID3D11ShaderResourceView* latestUnsharpenedOutputSrv() const override;
+    ID3D11Texture2D* latestUnsharpenedOutputTexture() const override;
+    bool lastEvalAppliedSharpening() const override;
 
 private:
     bool tryInitFsr4();
@@ -389,10 +407,20 @@ public:
 
     std::string describeProvider() const { return engine_.providerLabel(); }
     bool ensureBridgeReady() { return engine_.ensureBridgeReady(); }
-    void setAllowZeroCopyOutput(bool allow) { engine_.setAllowZeroCopyOutput(allow); }
-    bool wasLastEvalZeroCopy() const { return engine_.wasLastEvalZeroCopy(); }
+    void setAllowZeroCopyOutput(bool allow) {
+        callerAllowZeroCopy_ = allow;
+        engine_.setAllowZeroCopyOutput(allow);
+    }
+    bool wasLastEvalZeroCopy() const { return !lastEvalDeferredOutput_ && engine_.wasLastEvalZeroCopy(); }
     ID3D11Texture2D* latestOutputTexture() const { return engine_.latestOutputTexture(); }
     ID3D11ShaderResourceView* latestOutputSrv() const { return engine_.latestOutputSrv(); }
+    void setDeferCopyForSharpen(bool defer) override { deferCopyForSharpen_ = defer; }
+    ID3D11ShaderResourceView* latestUnsharpenedOutputSrv() const override {
+        return lastEvalDeferredOutput_ ? engine_.latestOutputSrv() : nullptr;
+    }
+    ID3D11Texture2D* latestUnsharpenedOutputTexture() const override {
+        return lastEvalDeferredOutput_ ? engine_.latestOutputTexture() : nullptr;
+    }
     bool acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
         uint32_t renderWidth,
         uint32_t renderHeight,
@@ -409,6 +437,9 @@ public:
 private:
     IntelXessEngine engine_;
     ID3D11Device* device_ = nullptr;
+    bool callerAllowZeroCopy_ = false;
+    bool deferCopyForSharpen_ = false;
+    bool lastEvalDeferredOutput_ = false;
 };
 
 // Central coordinator for temporal upscaling in EDPE.
