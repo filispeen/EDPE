@@ -655,6 +655,10 @@ add_test(NAME update_checker COMMAND update_checker_test)
 add_executable(keybinds_test tests/keybinds_test.cpp)
 target_link_libraries(keybinds_test PRIVATE EDPE_CORE)
 add_test(NAME keybinds COMMAND keybinds_test)
+
+add_executable(ui_keybinds_input_test tests/ui_keybinds_input_test.cpp)
+target_link_libraries(ui_keybinds_input_test PRIVATE EDPE_CORE)
+add_test(NAME ui_keybinds_input COMMAND ui_keybinds_input_test)
 if(EDPE_ENABLE_ASAN AND MSVC)
     # crash_logger_test intentionally triggers an access violation to verify SEH crash reporting.
     set_tests_properties(crash_logger PROPERTIES ENVIRONMENT "ASAN_OPTIONS=handle_segv=0")

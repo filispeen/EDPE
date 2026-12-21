@@ -189,7 +189,7 @@ std::vector<InputMessage> render_input;
 ImGuiStyle s_base_imgui_style;
 bool s_base_style_initialized = false;
 static bool s_reset_menu_layout = false;
-std::atomic<bool> s_swallow_f1_keyup{false};
+edpe::KeybindInputController s_keybind_input;
 
 void TextDisabledWrapped(const char* text) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
@@ -229,73 +229,100 @@ bool isInputMessage(UINT message) {
 } // namespace
 
 bool UiProcessInput(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) &&
-        wparam == VK_F5 && !(lparam & (1LL << 30))) {
-        const bool new_visible = !menu_visible.load();
-        menu_visible.store(new_visible);
-        if (new_visible) {
-            edpe::releaseCursorForMenu();
-        } else {
-            if (ui.imgui) {
-                ImGuiContext* prev = ImGui::GetCurrentContext();
-                ImGui::SetCurrentContext(ui.imgui);
-                ImGuiIO& io = ImGui::GetIO();
-                io.ClearInputKeys();
-                io.ClearInputMouse();
-                if (prev) ImGui::SetCurrentContext(prev);
-            }
-            edpe::restoreCursorAfterMenu(ui.window ? ui.window : window);
-        }
-        return true;
+    if (message == WM_KILLFOCUS || (message == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE)) {
+        s_keybind_input.onFocusLost();
+        return false;
     }
-    if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == VK_F5) return true;
 
     auto& cfg = edpe::Config::instance();
 
-    if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) &&
-        wparam == VK_F7 && !(lparam & (1LL << 30))) {
-        cfg.showPerfOverlay = !cfg.showPerfOverlay;
-        cfg.save();
-        EdpeLog(cfg.showPerfOverlay ? L"EDPE: F7 pressed - Performance HUD enabled" : L"EDPE: F7 pressed - Performance HUD disabled");
-        return true;
-    }
-    if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == VK_F7) return true;
-
-    if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) &&
-        wparam == VK_F1 && !(lparam & (1LL << 30))) {
-        if (edpe::UpdateChecker::instance().handleF1KeyDown()) {
-            s_swallow_f1_keyup.store(true, std::memory_order_release);
-            return true;
+    if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
+        uint8_t activeMods = edpe::queryActiveModifiers();
+        if ((lparam & (1LL << 29)) != 0) {
+            activeMods = static_cast<uint8_t>(activeMods | edpe::KeyMod::Alt);
         }
-    }
-    if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == VK_F1) {
-        if (s_swallow_f1_keyup.exchange(false, std::memory_order_acq_rel)) {
-            return true;
+        const bool isRepeat = (lparam & (1LL << 30)) != 0;
+        const bool isMenuVisible = menu_visible.load();
+        const bool updatePopupVisible = edpe::UpdateChecker::instance().isPopupVisible();
+
+        const auto res = s_keybind_input.handleKeyDown(
+            cfg.keybinds,
+            isMenuVisible,
+            cfg.devMode,
+            static_cast<uint32_t>(wparam),
+            activeMods,
+            isRepeat,
+            updatePopupVisible);
+
+        if (res.configChanged) {
+            cfg.save();
         }
-    }
 
-    if (cfg.devMode) {
-        // F8 debug views removed.
-
-        const bool ctrlOrShiftDown =
-            ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) ||
-            ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
-        if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) &&
-            wparam == VK_F9 && !ctrlOrShiftDown && !(lparam & (1LL << 30))) {
-            auto& recorder = edpe::JitterViewRecorder::instance();
-            if (recorder.isSaving()) {
-                EdpeLog(L"EDPE: jitter recorder is still flushing previous capture to disk");
-            } else if (recorder.isIdle()) {
-                EdpeLog(L"EDPE: F9 pressed - Jitter View recording started");
-                recorder.startRecording();
-            } else if (recorder.isRecording()) {
-                EdpeLog(L"EDPE: F9 pressed - stopping Jitter View recording");
-                recorder.stopRecording();
+        if (res.triggeredAction.has_value()) {
+            switch (*res.triggeredAction) {
+            case edpe::KeybindAction::ToggleMenu: {
+                const bool new_visible = !menu_visible.load();
+                menu_visible.store(new_visible);
+                if (new_visible) {
+                    edpe::releaseCursorForMenu();
+                } else {
+                    s_keybind_input.onMenuClosed();
+                    if (ui.imgui) {
+                        ImGuiContext* prev = ImGui::GetCurrentContext();
+                        ImGui::SetCurrentContext(ui.imgui);
+                        ImGuiIO& io = ImGui::GetIO();
+                        io.ClearInputKeys();
+                        io.ClearInputMouse();
+                        if (prev) ImGui::SetCurrentContext(prev);
+                    }
+                    edpe::restoreCursorAfterMenu(ui.window ? ui.window : window);
+                }
+                break;
             }
+            case edpe::KeybindAction::TogglePerfHud: {
+                cfg.showPerfOverlay = !cfg.showPerfOverlay;
+                cfg.save();
+                const std::wstring keyLabel = edpe::formatKeybindW(
+                    cfg.keybinds.get(edpe::KeybindAction::TogglePerfHud));
+                const std::wstring logMsg = L"EDPE: " + keyLabel +
+                    (cfg.showPerfOverlay ? L" pressed - Performance HUD enabled"
+                                         : L" pressed - Performance HUD disabled");
+                EdpeLog(logMsg.c_str());
+                break;
+            }
+            case edpe::KeybindAction::OpenUpdatePage: {
+                edpe::UpdateChecker::instance().handleF1KeyDown();
+                break;
+            }
+            case edpe::KeybindAction::ToggleJitterRecord: {
+                auto& recorder = edpe::JitterViewRecorder::instance();
+                const std::wstring keyLabel = edpe::formatKeybindW(
+                    cfg.keybinds.get(edpe::KeybindAction::ToggleJitterRecord));
+                if (recorder.isSaving()) {
+                    EdpeLog(L"EDPE: jitter recorder is still flushing previous capture to disk");
+                } else if (recorder.isIdle()) {
+                    const std::wstring logMsg = L"EDPE: " + keyLabel + L" pressed - Jitter View recording started";
+                    EdpeLog(logMsg.c_str());
+                    recorder.startRecording();
+                } else if (recorder.isRecording()) {
+                    const std::wstring logMsg = L"EDPE: " + keyLabel + L" pressed - stopping Jitter View recording";
+                    EdpeLog(logMsg.c_str());
+                    recorder.stopRecording();
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        }
+
+        if (res.consumed) return true;
+    }
+
+    if (message == WM_KEYUP || message == WM_SYSKEYUP) {
+        if (s_keybind_input.handleKeyUp(static_cast<uint32_t>(wparam))) {
             return true;
         }
-        if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == VK_F9 && !ctrlOrShiftDown) return true;
-
     }
     if (menu_visible.load()) {
         if (message == WM_INPUT) return true;
@@ -1487,6 +1514,7 @@ static void applyUiScale(float scale) {
 
 void shutdownUi() {
     menu_visible.store(false);
+    s_keybind_input.onMenuClosed();
     edpe::resetSavedClipCursor();
     if (ui.window && ui.original_wndproc &&
         reinterpret_cast<WNDPROC>(GetWindowLongPtrW(ui.window, GWLP_WNDPROC)) == edpeWndProc) {
@@ -1677,7 +1705,12 @@ bool initializeUi(IDXGISwapChain* swap_chain) {
         swprintf_s(fontMsg, L"EDPE: ProggyForever vector font initialized (%hs)", ui.font_proggy_forever->GetDebugName());
         EdpeLog(fontMsg);
     }
-    EdpeLog(L"EDPE: Dear ImGui ready; F5 toggles menu");
+    {
+        const std::wstring toggleKey = edpe::formatKeybindW(
+            edpe::Config::instance().keybinds.get(edpe::KeybindAction::ToggleMenu));
+        const std::wstring readyMsg = L"EDPE: Dear ImGui ready; " + toggleKey + L" toggles menu";
+        EdpeLog(readyMsg.c_str());
+    }
     return true;
 }
 
@@ -1785,7 +1818,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
     std::string pendingUpdateUrl;
     if (edpe::UpdateChecker::instance().consumePendingOpenUrl(pendingUpdateUrl)) {
-        EdpeLog(L"EDPE: F1 pressed on update notification - opening download page");
+        const std::wstring updateKey = edpe::formatKeybindW(
+            edpe::Config::instance().keybinds.get(edpe::KeybindAction::OpenUpdatePage));
+        const std::wstring updMsg = L"EDPE: " + updateKey + L" pressed on update notification - opening download page";
+        EdpeLog(updMsg.c_str());
         ShellExecuteA(nullptr, "open", pendingUpdateUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
@@ -4589,6 +4625,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
         if (!window_open) {
             menu_visible.store(false);
+            s_keybind_input.onMenuClosed();
             io.ClearInputKeys();
             io.ClearInputMouse();
             edpe::restoreCursorAfterMenu(ui.window);

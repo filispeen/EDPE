@@ -428,4 +428,172 @@ bool matchesAsyncKeybind(Keybind bind) noexcept {
 #endif
 }
 
+
+void KeybindInputController::startCapture(KeybindAction action) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    captureAction_ = action;
+    statusMessage_.clear();
+    statusIsError_ = false;
+}
+
+void KeybindInputController::cancelCapture() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    captureAction_.reset();
+}
+
+void KeybindInputController::clearStatus() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    statusMessage_.clear();
+    statusIsError_ = false;
+}
+
+void KeybindInputController::onFocusLost() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    captureAction_.reset();
+    swallowedCaptureVk_ = 0;
+    swallowedActionVk_.fill(0);
+}
+
+void KeybindInputController::onMenuClosed() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    captureAction_.reset();
+}
+
+std::optional<KeybindAction> KeybindInputController::captureAction() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return captureAction_;
+}
+
+bool KeybindInputController::isCapturing() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return captureAction_.has_value();
+}
+
+std::string KeybindInputController::statusMessage(bool* outIsError) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (outIsError) *outIsError = statusIsError_;
+    return statusMessage_;
+}
+
+KeybindInputController::KeyEventResult KeybindInputController::handleKeyDown(
+    KeybindSet& binds,
+    bool menuVisible,
+    bool devMode,
+    uint32_t vk,
+    uint8_t activeMods,
+    bool isRepeat,
+    bool openUpdateAvailable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    KeyEventResult res{};
+    const uint8_t mods = static_cast<uint8_t>(activeMods & KeyMod::Mask);
+
+    if (captureAction_.has_value() && !menuVisible) {
+        captureAction_.reset();
+    }
+
+    if (captureAction_.has_value()) {
+        res.consumed = true;
+        if (isRepeat) {
+            return res;
+        }
+        // Escape cancels capture without changing any bind.
+        if (vk == 0x1Bu) { // VK_ESCAPE
+            captureAction_.reset();
+            swallowedCaptureVk_ = vk;
+            return res;
+        }
+        // Solo modifier keys are ignored while waiting for the primary key.
+        if (isModifierVk(vk)) {
+            return res;
+        }
+        // Unmodified Backspace or Delete clears optional binds; ToggleMenu cannot be unbound.
+        if ((vk == 0x08u || vk == 0x2Eu) && mods == KeyMod::None) {
+            const KeybindAction act = *captureAction_;
+            const auto& meta = keybindActionMeta(act);
+            captureAction_.reset();
+            swallowedCaptureVk_ = vk;
+            if (meta.allowUnbind) {
+                binds.set(act, Keybind{});
+                statusMessage_.clear();
+                statusIsError_ = false;
+                res.configChanged = true;
+            } else {
+                statusMessage_ = std::string(meta.label) + " cannot be unbound";
+                statusIsError_ = true;
+            }
+            return res;
+        }
+        if (!isBindableVk(vk)) {
+            return res;
+        }
+
+        const KeybindAction act = *captureAction_;
+        const Keybind candidate{ vk, mods };
+        captureAction_.reset();
+        swallowedCaptureVk_ = vk;
+
+        if (const auto conflict = binds.findConflict(act, candidate); conflict.has_value()) {
+            statusMessage_ = formatKeybind(candidate) + " is already bound to " +
+                             keybindActionMeta(*conflict).label;
+            statusIsError_ = true;
+            return res;
+        }
+
+        if (binds.set(act, candidate)) {
+            statusMessage_.clear();
+            statusIsError_ = false;
+            res.configChanged = true;
+        }
+        return res;
+    }
+
+    // Normal hotkey dispatch (capture mode inactive).
+    if (isRepeat) {
+        // Consume auto-repeat of an already-triggered hotkey without re-triggering.
+        for (uint32_t svk : swallowedActionVk_) {
+            if (svk != 0u && svk == vk) {
+                res.consumed = true;
+                return res;
+            }
+        }
+        return res;
+    }
+
+    auto tryAction = [&](KeybindAction act) -> bool {
+        if (!matchesKeybind(binds.get(act), vk, mods)) return false;
+        swallowedActionVk_[static_cast<size_t>(act)] = vk;
+        if (act == KeybindAction::ToggleMenu && menuVisible) {
+            captureAction_.reset();
+        }
+        res.consumed = true;
+        res.triggeredAction = act;
+        return true;
+    };
+
+    if (tryAction(KeybindAction::ToggleMenu)) return res;
+    if (tryAction(KeybindAction::TogglePerfHud)) return res;
+    if (openUpdateAvailable && tryAction(KeybindAction::OpenUpdatePage)) return res;
+    if (devMode && tryAction(KeybindAction::ToggleJitterRecord)) return res;
+
+    return res;
+}
+
+bool KeybindInputController::handleKeyUp(uint32_t vk) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (swallowedCaptureVk_ != 0u && swallowedCaptureVk_ == vk) {
+        swallowedCaptureVk_ = 0u;
+        return true;
+    }
+    if (captureAction_.has_value()) {
+        return true;
+    }
+    for (uint32_t& svk : swallowedActionVk_) {
+        if (svk != 0u && svk == vk) {
+            svk = 0u;
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace edpe
