@@ -1,5 +1,6 @@
 #include "rva_resolver.h"
 #include "cobra_camera_inject.h"
+#include "station_opt_hooks.h"
 
 #include <algorithm>
 #include <array>
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -609,6 +611,174 @@ void testCobraCameraViewConstRefreshResolution() {
     }
 }
 
+void testStationOptRealSignatures() {
+    using namespace edpe::station_opt;
+
+    // RigVeto body witness verifier unit checks
+    {
+        std::vector<uint8_t> rigBody(0x280u, 0x90u);
+        const uint32_t w3A8 = 0x3A8u, w370 = 0x370u, w629 = 0x629u;
+        std::memcpy(rigBody.data() + 0x0Eu, &w3A8, 4u);
+        std::memcpy(rigBody.data() + 0x140u, &w370, 4u);
+        std::memcpy(rigBody.data() + 0x21Eu, &w629, 4u);
+        CHECK(verifyRigVetoWitnesses(rigBody.data(), rigBody.size()));
+
+        std::vector<uint8_t> missing370 = rigBody;
+        std::memset(missing370.data() + 0x140u, 0x00u, 4u);
+        CHECK(!verifyRigVetoWitnesses(missing370.data(), missing370.size()));
+
+        std::vector<uint8_t> missing629 = rigBody;
+        std::memset(missing629.data() + 0x21Eu, 0x00u, 4u);
+        CHECK(!verifyRigVetoWitnesses(missing629.data(), missing629.size()));
+
+        std::vector<uint8_t> missing3A8 = rigBody;
+        std::memset(missing3A8.data() + 0x0Eu, 0x00u, 4u);
+        CHECK(!verifyRigVetoWitnesses(missing3A8.data(), missing3A8.size()));
+    }
+
+    // Helper building synthetic body for each of the 8 real StationOpt hook specs
+    const auto specs = stationOptHookSpecs();
+    auto buildRealHookBody = [&](size_t idx, uint32_t relocSeed) {
+        const auto& pat = specs[idx].pattern;
+        const size_t bodySize = (pat.minFuncSize > pat.length)
+            ? static_cast<size_t>(pat.minFuncSize) + 0x20u
+            : static_cast<size_t>(pat.length) + 0x20u;
+        std::vector<uint8_t> body(bodySize, 0x90u);
+        for (size_t i = 0; i < pat.length; ++i) {
+            if (pat.mask[i] == 0xFFu) {
+                body[i] = pat.bytes[i];
+            } else {
+                // Mutate wildcard relocation bytes (rel32 / RIP disp32)
+                body[i] = static_cast<uint8_t>((relocSeed + i * 37u) & 0xFFu);
+            }
+        }
+        if (idx == 0u) { // AdmissionStore witnesses
+            body[kStoreWitnessArg5Off] = 0x48u;
+            body[kStoreWitnessNode18Off + 2u] = 0x18u;
+            const uint32_t w234 = 0x234u, w208 = 0x208u;
+            std::memcpy(body.data() + kStoreWitnessAdmitted234Off, &w234, 4u);
+            std::memcpy(body.data() + kStoreWitnessViewMask208Off, &w208, 4u);
+        } else if (idx == 1u) { // RigVeto witnesses
+            const uint32_t w3A8 = 0x3A8u, w370 = 0x370u, w629 = 0x629u;
+            std::memcpy(body.data() + 0x0Eu, &w3A8, 4u);
+            std::memcpy(body.data() + 0x140u, &w370, 4u);
+            std::memcpy(body.data() + 0x21Eu, &w629, 4u);
+        }
+        return body;
+    };
+
+    // Compact PE image mapping all 8 StationOpt hooks cleanly
+    struct StationPe {
+        uint32_t textRva = 0x1000u;
+        uint32_t textSize = 0x4600000u;
+        uint32_t rdataRva = 0x4601000u;
+        uint32_t rdataSize = 0x2000u;
+        uint32_t pdataRva = 0x4603000u;
+        uint32_t pdataSize = 0x2000u;
+        uint32_t imageSize = 0x4605000u;
+        std::vector<uint8_t> img;
+        std::vector<RuntimeFunctionEntry> entries;
+        uint32_t uwOff = 0u;
+        StationPe() : img(imageSize, 0xCCu) {
+            auto wu16 = [&](size_t o, uint16_t v) { std::memcpy(img.data() + o, &v, 2); };
+            auto wu32 = [&](size_t o, uint32_t v) { std::memcpy(img.data() + o, &v, 4); };
+            wu16(0, kPeDosMagic); wu32(0x3C, 0x80);
+            wu32(0x80, kPeNtSignature); wu16(0x84, kPeMachineAmd64); wu16(0x86, 3);
+            wu32(0x88, 0x6B2311B2u); wu16(0x94, 240);
+            const size_t opt = 0x98;
+            wu16(opt, kPeOptMagicPe32P); wu32(opt + 56, imageSize); wu32(opt + 108, 16);
+            wu32(opt + 112 + 24, pdataRva);
+            auto ws = [&](size_t i, const char n[8], uint32_t r, uint32_t s, uint32_t c) {
+                size_t o = opt + 240 + i * 40;
+                std::memcpy(img.data() + o, n, 8);
+                wu32(o + 8, s); wu32(o + 12, r); wu32(o + 16, s); wu32(o + 20, r); wu32(o + 36, c);
+            };
+            ws(0, ".text\0\0\0", textRva, textSize, kPeScnCntCode | kPeScnMemExecute | kPeScnMemRead);
+            ws(1, ".rdata\0\0", rdataRva, rdataSize, kPeScnMemRead);
+            ws(2, ".pdata\0\0", pdataRva, pdataSize, kPeScnMemRead);
+        }
+        void addFn(uint32_t rva, const std::vector<uint8_t>& body) {
+            const uint32_t uw = rdataRva + uwOff; uwOff += 4;
+            const uint32_t h = 0x00000001u;
+            std::memcpy(img.data() + uw, &h, 4);
+            std::memcpy(img.data() + rva, body.data(), body.size());
+            entries.push_back({ rva, rva + static_cast<uint32_t>(body.size()), uw });
+        }
+        PeImageView finalize() {
+            std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+                return a.beginAddress < b.beginAddress;
+            });
+            const uint32_t bytes = static_cast<uint32_t>(entries.size() * sizeof(RuntimeFunctionEntry));
+            std::memcpy(img.data() + pdataRva, entries.data(), bytes);
+            std::memcpy(img.data() + 0x98 + 112 + 28, &bytes, 4);
+            PeImageView v{};
+            CHECK(parsePeImageView(img.data(), img.size(), &v));
+            return v;
+        }
+    };
+
+    // 1. All 8 hooks shifted +0x1800 with mutated rel32/RIP bytes -> Tier 2 resolves 8/8
+    {
+        auto pe = std::make_unique<StationPe>();
+        for (size_t i = 0; i < 8u; ++i) {
+            pe->addFn(specs[i].anchorRva + 0x1800u, buildRealHookBody(i, 0xA5u + static_cast<uint32_t>(i)));
+        }
+        const PeImageView view = pe->finalize();
+        const StationOptResolveResult r = resolveStationOptHooks(view, nullptr, true);
+        CHECK(r.status == ResolveStatus::kOk);
+        CHECK(r.tier == ResolveTier::kTier2Window);
+        CHECK(r.rvas.allNonZero());
+        CHECK(r.clusterSpread == 0x540u);
+        for (size_t i = 0; i < 8u; ++i) {
+            CHECK(r.rvas.at(i) == specs[i].anchorRva + 0x1800u);
+        }
+    }
+
+    // 2. All 8 hooks shifted +0x200000 -> Tier 3 resolves 8/8
+    {
+        auto pe = std::make_unique<StationPe>();
+        for (size_t i = 0; i < 8u; ++i) {
+            pe->addFn(specs[i].anchorRva + 0x200000u, buildRealHookBody(i, 0x33u + static_cast<uint32_t>(i)));
+        }
+        const PeImageView view = pe->finalize();
+        const StationOptResolveResult r = resolveStationOptHooks(view, nullptr, true);
+        CHECK(r.status == ResolveStatus::kOk);
+        CHECK(r.tier == ResolveTier::kTier3Full);
+        CHECK(r.rvas.allNonZero());
+        CHECK(r.clusterSpread == 0x540u);
+    }
+
+    // 3. One fixed byte mutated in ProducerB[1] -> atomic stand-down (0 hooks)
+    {
+        auto pe = std::make_unique<StationPe>();
+        for (size_t i = 0; i < 8u; ++i) {
+            auto b = buildRealHookBody(i, 0x77u);
+            if (i == 3u) b[0] ^= 0x01u;
+            pe->addFn(specs[i].anchorRva + 0x1800u, b);
+        }
+        const PeImageView view = pe->finalize();
+        const StationOptResolveResult r = resolveStationOptHooks(view, nullptr, true);
+        CHECK(r.status == ResolveStatus::kNotFound);
+        CHECK(r.failedHookIndex == 3);
+        CHECK(!r.rvas.allNonZero());
+        CHECK(r.rvas.admissionStore == 0u);
+    }
+
+    // 4. Duplicate PadReader[2] -> atomic kAmbiguous stand-down
+    {
+        auto pe = std::make_unique<StationPe>();
+        for (size_t i = 0; i < 8u; ++i) {
+            pe->addFn(specs[i].anchorRva + 0x1800u, buildRealHookBody(i, 0x55u));
+        }
+        pe->addFn(specs[6].anchorRva + 0x3000u, buildRealHookBody(6u, 0x99u));
+        const PeImageView view = pe->finalize();
+        const StationOptResolveResult r = resolveStationOptHooks(view, nullptr, true);
+        CHECK(r.status == ResolveStatus::kAmbiguous);
+        CHECK(r.failedHookIndex == 6);
+        CHECK(!r.rvas.allNonZero());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -619,6 +789,7 @@ int main() {
     testStationOptAtomicityAndCluster();
     testCacheSerializationAndInvalidation();
     testCobraCameraViewConstRefreshResolution();
+    testStationOptRealSignatures();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "rva_resolver_test: %d/%d checks FAILED\n", g_failures, g_checks);
