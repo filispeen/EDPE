@@ -34,148 +34,22 @@ Status tags:
 
 ## 2. Open optimization backlog
 
-Only open items appear here. Shipped subsystems and resolved gates (`GPU-01`, `GPU-02`, `GPU-03`, `GPU-05`, `GPU-06`, `CPU-01`, `MEM-01`, `PLAT-04`, `FG-01`, `VIS-02`, `PRES-01`, `PRES-02`, `PLAT-03`, `VIS-01`, `station_opt`, Waves 1-4) are archived in Section 3 and Section 5.
+Only open items appear here. Shipped subsystems and resolved gates (`GPU-01`, `GPU-02`, `GPU-03`, `GPU-05`, `GPU-06`, `CPU-01`, `MEM-01`, `PLAT-04`, `FG-01`, `VIS-02`, `PRES-01`, `PRES-02`, `PLAT-03`, `VIS-01`, `station_opt`, Waves 1-4, `CORE-OPT-01..08`) are archived in Section 3 and Section 5.
 
 ### 2.1 Open priority matrix
 
 | ID | Title | Domain | Layer | Priority | Win / Proton | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `CORE-OPT-05` | Check `g_MotionClass` before `g_CurrDepth.Load` in `cs_rflow_apply` (plus Wine in-place runtime gate) | GPU Bandwidth / VRAM | `D3D11` | Tier A (reorder) / Gate (`!wine`) | Win + Proton | `CANDIDATE` / `RESEARCH_GATE` |
-| `CORE-OPT-06` | Hash matching, CB batching, and `PSGetShader` dedup in `WeaponMotionTracker` | CPU Hot-Path | `D3D11` | Tier A | Win + Proton | `CANDIDATE` |
-| `CORE-OPT-04` | Move `forward(...)` and shadow state updates out of `g_scene_ctx_mutex` | CPU Hot-Path / Sync | `D3D11` | Tier A | Win + Proton | `CANDIDATE` |
-| `CORE-OPT-07` | Single-pass scalar bitmask for `cs_cockpit_tiles` under `EDPE_NO_LDS=1` | GPU ALU / Latency | `D3D11` | Tier A (Proton only) | Proton | `CANDIDATE` |
-| `CORE-OPT-01` | Remove duplicate `(0,0)` depth load (optional 10x10 LDS + validation cache) in `FgDilate` | GPU TEX / CPU | `D3D11` | Tier A/B (DLSS-G only) | Win + Proton | `CANDIDATE` |
-| `CORE-OPT-02` | Eliminate `SharpenPass::apply` copy on HDR and FG-on paths | GPU Bandwidth | `D3D11` | Tier A/B (HDR / FG On) | Win + Proton | `CANDIDATE` |
-| `CORE-OPT-08` | Dirty-check `LinearBlitPass` `ditherCb_` and cache `ID3D11DeviceContext4` | CPU Hot-Path | `D3D11` | Tier B | Win + Proton | `CANDIDATE` |
-| `CORE-OPT-03` | Hoist `sampleUiBlackFloor()` into `groupshared` in `kUiLayerCompositeCsHlsl` | GPU TEX | `D3D11` | Tier B (CS only) | Win | `CANDIDATE` |
-| `CORE-OPT-09` | Test 3-slot (not 2-slot) `Fsr4Slot` / `XessSlot` ring when FG is Off | VRAM | `D3D11/12` | Tier B | Win + Proton | `RESEARCH_GATE` |
-| `CORE-OPT-10` | Shared D3D12 queue, deferred `waitOnD3D11`, and conditional post-Present signal | Interop / Sync | `D3D11/12` | Tier B | Win + Proton | `RESEARCH_GATE` |
-| `CORE-OPT-11` | `SampleHistoryCatmullRom` clamp A/B and `EDPE_NO_GATHER` guards in `taa_shader.h` | GPU TEX / Wine | `D3D11` | Tier B | Win + Proton | `RESEARCH_GATE` |
 | `CULL-01` | Extend `edpe::station_opt` to Station Concourse, settlement interiors, and planetary bases | Scene Culling | `Cobra` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
 | `CULL-02` | Instancing and LOD audit for asteroid rings and planetary scatter | Scene Culling / GPU | `D3D11` / `Cobra` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
 | `ENG-01` | Runtime render-scale switching without restart (below `0.5f`) and DRS foundation | Engine / Upscaling | `Cobra` + `D3D11` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
-| `MEM-02` | 8 GB VRAM census (Upscaler + FG + `UiLayer`) and intermediate buffer aliasing | Memory / VRAM | `D3D11/12` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
+| `MEM-02` | 8 GB VRAM census (Upscaler + FG + `UiLayer`), intermediate buffer aliasing, and deferred `CORE-OPT-09` (3-slot ring on FG Off, ~32.8-53.1 MiB) | Memory / VRAM | `D3D11/12` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
 | `VIS-03` | Orbit-line shader fix (AMD RDNA2/3 and analytic AA) | GPU Shading / Quality | `DXBC` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
 | `PRES-03` | Optional 10-bit SDR (`R10G10B10A2_UNORM`) swapchain on top of `PRES-01` | Presentation | `DXGI` + `D3D11` | Tier 3 | Win-Only | `RESEARCH_GATE` |
 
-### 2.2 EDPE core pipeline candidates (`CORE-OPT`, audited on `147eb31`)
+> Closed `CORE-OPT` items: `CORE-OPT-01..08` are archived as `IMPLEMENTED` in Section 3.1 (`f54acdc..f0ae956`); `CORE-OPT-09` is deferred into `MEM-02` below; `CORE-OPT-10` and `CORE-OPT-11` are closed as `NO-GO` in Section 5.
 
-All `CORE-OPT` items were statically verified directly against `master` commit `147eb31`. Estimates below use `2560x1440` output (`3,686,400 px`) and `1707x960` Quality render (`1,638,720 px`), and distinguish L1/L2 cache hits from cold DRAM traffic.
-
-#### `CORE-OPT-05`: Early exit on `g_MotionClass` in `cs_rflow_apply` and Wine in-place gate
-
-- Files: [src/residual\_flow\_shader.h](https://www.google.com/search?q=..%2Fsrc%2Fresidual_flow_shader.h) (`:854-894`), [src/residual\_flow\_pass.cpp](https://www.google.com/search?q=..%2Fsrc%2Fresidual_flow_pass.cpp) (`:120-150`, `ResidualFlowPass::initialize`), [src/context\_census.cpp](https://www.google.com/search?q=..%2Fsrc%2Fcontext_census.cpp) (`:16244-16250`).
-- Status: `CANDIDATE` (Tier A) for the shader reorder; `RESEARCH_GATE` for removing `if (!wine)`.
-- Problem: In `cs_rflow_apply`, `g_CurrDepth.Load` (`R32_FLOAT`, 4 B/px) executes at `:874` before `g_MotionClass.Load` (`R8_UINT`, 1 B/px) at `:884`. Moving the class check ahead of the depth load skips reading depth on `Sky`, `CockpitStatic`, `Disoccluded`, `Weapon`, `Celestial`, `OffscreenFG`, and `Reset` pixels. On Windows (`!EDPE_NO_LDS`), tiles with `gsAnyConf == 0` already exit early at `:826-852`, so this reorder helps most on active-flow tiles and under Wine/Proton (where `EDPE_NO_LDS=1` disables the tile early-out). Applies to TAA, FSR 3.1.2, and DittoSR only (DLSS, FSR 4, and XeSS do not run `ResidualFlowPass`).
-- Traps and constraints:
-  - `baseMv` is loaded at `:858-862` before both depth and class checks. When `#ifndef EDPE_RFLOW_INPLACE`, early exit must still write `g_OutMotion[px] = clamp(baseMv, -65504.0f, 65504.0f)`.
-  - `if (!wine)` at `src/residual_flow_pass.cpp:134` was introduced in commit `e547ad7` without a comment explaining whether it guards against a real DXVK/RADV/NVK typed-UAV bug on `R16G16_FLOAT`. Do not enable in-place mode by default on Proton until tested live with an env kill-switch.
-- Verification: `RFlowApply` GPU zone in F7 on Windows and Proton/DXVK (TAAv2 / FSR 3.1.2), plus `ctest -R residual_flow`.
-
-#### `CORE-OPT-06`: O(N) matching, CB batching, and `PSGetShader` dedup in `WeaponMotionTracker`
-
-- Files: [src/weapon\_motion.cpp](https://www.google.com/search?q=..%2Fsrc%2Fweapon_motion.cpp) (`:1077-1079`, `:1212-1234`, `:1364-1382`, `:1413-1455`), [src/weapon\_motion.h](https://www.google.com/search?q=..%2Fsrc%2Fweapon_motion.h) (`:37-39`, `:131-137`).
-- Status: `CANDIDATE` (Tier A).
-- Problem: `captureDrawCommon` runs a linear scan over `curDraws` to compute `ordinal` (`:1212-1223`), and `WeaponMotionTracker::resolve` runs a nested `curDraws x prevDraws` loop (`:1364-1382`). There is no draw-count cap beyond the 64 MiB `kWeaponSoPoolBytes` pool. Inside `resolve`, `uploadResolveCb` calls `Map(WRITE_DISCARD)` + `Unmap()` once per matched draw before `Draw()` (`:1413-1455`), which adds measurable overhead in NPC-heavy concourses and ground CZs (especially under DXVK, where each `WRITE_DISCARD` allocates a fresh buffer slice). For skinned NPC draws, `hashBufferIdentity` also calls `PSGetShader` (`:1079`) right before `captureDrawCommon` calls `PSGetShader` again (`:1234`).
-- Traps and constraints:
-  - Preserve FIFO ordering for duplicate identities and apply `kWeaponSignatureMask` (`0xFF00FFFFu`, `src/weapon_motion.h:131-137`) in the hash key so matching stays identical to `sameWeaponIdentity`.
-  - For CB batching, prefer a single dynamic `StructuredBuffer` (or `SV_StartInstanceLocation`) over D3D11.1 `VSSetConstantBuffers1` to avoid 256-byte offset alignment quirks across drivers.
-  - Passing the already-fetched `origPs` into `hashBufferIdentity` is trivial and risk-free.
-- Verification: `WeaponMotion` zone in F7 and CapFrameX in Scene B (concourse / ground CZ with skinned NPCs), RenderDoc check on `motionTex_`, and `ctest -R motion_stage2`.
-
-#### `CORE-OPT-04`: Narrow `g_scene_ctx_mutex` in `observedOMSetRenderTargets*` and HUD draw hooks
-
-- Files: [src/context\_census.cpp](https://www.google.com/search?q=..%2Fsrc%2Fcontext_census.cpp) (`:18790-18793`, `:18824`, `:18900-18903`, `:18937`, `:9582`, `:9615`, `:9653`, `:9686`, `:9875`, `:9910`).
-- Status: `CANDIDATE` (Tier A).
-- Problem: `observedOMSetRenderTargets` and `observedOMSetRenderTargetsAndUnorderedAccessViews` lock `g_scene_ctx_mutex` (`std::recursive_mutex`) unconditionally on the immediate context before calling driver `forward(...)` and updating lock-free `s_primary_shadow_state`. The three HUD-window draw hooks (`observedDrawIndexed`, `observedDraw`, `observedDrawIndexedInstanced`) also hold `g_scene_ctx_mutex` across `forward(...)` once `isHudDrawInterceptWindowActive()` and `shouldInspectHudOrTonemapDraw()` pass. In steady single-threaded rendering the lock is mostly uncontended, so average FPS gains are modest, but holding a mutex across D3D11 driver calls causes convoy stalls whenever `ContextCensusOnResize`, `ContextCensusSelectSwapChain`, `ContextCensusOnSwapChainRelease`, or `ContextCensusGetMotionClassStats` runs concurrently.
-- Traps and constraints:
-  - Keep the TLS `DetourGuard` (`s_in_om_detour`) wrapped around `forward(...)` outside the mutex so recursive driver OM calls still bypass tracking.
-  - Preserve consistent snapshots of `s_scene_depth_dsv_raw`, `s_scene_depth_bound`, `motion_color_bound`, `s_visor_diverted_frame`, and `s_verified_ldr_tonemap_frame` around `observeHudDraw` and `observeDepthStencilView`.
-- Verification: `OMSetRenderTargets` and `DrawProbe` CPU zones in F7, CapFrameX 0.1% lows in concourse and ground CZ, plus `ctest -R "proxy_smoke|context_state_shadow"`.
-
-#### `CORE-OPT-07`: Single-pass scalar bitmask in `cs_cockpit_tiles` for Wine/Proton (`EDPE_NO_LDS=1`)
-
-- Files: [src/motion\_shader.h](https://www.google.com/search?q=..%2Fsrc%2Fmotion_shader.h) (`:141-213`), [src/motion\_pass.cpp](https://www.google.com/search?q=..%2Fsrc%2Fmotion_pass.cpp) (`:305-307`, `:935-938`, `:964-978`).
-- Status: `CANDIDATE` (Tier A, Linux/Proton only).
-- Problem: Under `EDPE_NO_LDS=1`, `cs_cockpit_tiles` runs `[numthreads(1,1,1)]` (leaving 31/63 wave lanes idle) and executes two full `16x16` loops that read `sceneStencil`, `weaponMotion`, and `sceneDepth` twice per tile. Pass 2 hits L1 cache (~4 KiB footprint), so the real bottleneck is serialized single-lane TEX instruction latency rather than cold DRAM bandwidth. Active on the CPU-camera-delta (`!now`) path when `weaponMotion`, `clampCockpit`, and `activeStencilSrv` are active.
-- Traps and constraints:
-  - Do not store the 256-bit mask in a dynamically indexed array `uint validMask[8]` (`validMask[idx >> 5]`). FXC SM 5.0 promotes dynamic local array indexing to an indexable temp (`x0[8]`), spilling to scratch memory.
-  - Use 8 statically indexed scalar `uint` registers (two rows of 16 pixels per `uint`, selected with compile-time unrolling) and verify compiled DXBC contains zero `dcl_indexableTemp` declarations. Test `firstbitlow` compilation under `vkd3d-shader`.
-- Verification: `MotionPass` GPU zone under Proton/DXVK in ship cockpit, `python3 tests/check_linux_shaders.py --vkd3d`, and `ctest -R motion_gpu`.
-
-#### `CORE-OPT-01`: Remove duplicate center depth load (optional LDS + cache) in `FgDilate`
-
-- Files: [src/motion\_shader.h](https://www.google.com/search?q=..%2Fsrc%2Fmotion_shader.h) (`:62-85`), [src/motion\_pass.cpp](https://www.google.com/search?q=..%2Fsrc%2Fmotion_pass.cpp) (`:312-327`, `:1229-1352`), [src/context\_census.cpp](https://www.google.com/search?q=..%2Fsrc%2Fcontext_census.cpp) (`:15770-15775`, `:16368-16379`).
-- Status: `CANDIDATE` (Tier A/B, DLSS-G only).
-- Problem: `cs_fg_dilate_mvec` loads center depth at `:67` and then loads it again inside the 3x3 loop (`:71-80`), issuing 10 `Load()` calls per pixel. `dilateMotionForFg` also makes 15 COM metadata/validation calls per frame when `externalOutUav != nullptr` (10 when null). However, `dilateMotionForFg` only runs for `NvidiaDlssG` (not FSR FG or non-FG), `fg_dilated_tex_.Reset()` is a cheap null-check no-op after the first frame, and the 10x10 `R32_FLOAT` tile (~400 B) stays in L1/L2 cache so cold DRAM traffic stays ~4 B/px.
-- Traps and constraints:
-  - Skipping `(dx == 0 && dy == 0)` in the 3x3 loop is a safe 1-line cleanup.
-  - `ensureFgDilateShader()` (`src/motion_pass.cpp:312-327`) does not pass `EDPE_NO_LDS=1` under Wine yet. Any `groupshared float gsDepth[100]` addition must wire `EDPE_NO_LDS=1` in `ensureFgDilateShader()` or `vkd3d-shader 1.19` will fail with E5017.
-  - Any pointer-keyed COM validation cache must invalidate in `resize()` and `shutdown()` and handle ABA pointer reuse.
-- Verification: `FgDilate` GPU zone in F7 with DLSS-G active, `check_linux_shaders.py --vkd3d`, and `ctest -R motion_gpu`.
-
-#### `CORE-OPT-02`: Zero-copy sharpening for HDR and FG-on paths
-
-- Files: [src/upscaler\_backend.cpp](https://www.google.com/search?q=..%2Fsrc%2Fupscaler_backend.cpp) (`:215-229`, `:826-834`, `:881-980`, `:1736-1773`, `:1888-1899`), [src/context\_census.cpp](https://www.google.com/search?q=..%2Fsrc%2Fcontext_census.cpp) (`:16716-16745`, `:16828`, `:16851`), [src/sharpen\_pass.cpp](https://www.google.com/search?q=..%2Fsrc%2Fsharpen_pass.cpp) (`:391`, `:446`, `:453-455`).
-- Status: `CANDIDATE` (Tier A/B, scoped to HDR and FG On).
-- Problem: Normal SDR gameplay with `fg_active == false` already uses `canDeferSharpen` (`src/context_census.cpp:16716-16731`) to bypass `SharpenPass::apply` and run zero-copy `applySharpenToRtv`. The remaining copy (`context->CopyResource(sourceTexture_, target)` at `src/sharpen_pass.cpp:446`, 14.75 MB SDR / 29.49 MB HDR per copy at 1440p; a second copy at `:454` only occurs on non-RTV targets) still executes when `isHdrColor` is true, `fg_active` is true, `!preAllowBackbufferWrite`, or inside `evaluateBackend`.
-- Traps and constraints:
-  - Switching `UpscalerManager::evaluate` directly to `sharpenPass_.applyToRtv` is not a drop-in change. DLSS, FSR 3.1.2, and FSR 4 often write straight into `destinationTexture` (`directDest`), which cannot be bound simultaneously as SRV and RTV, and `context_census.cpp:16745` passes `destinationRtv = nullptr` on non-direct-TAA paths.
-  - Removing the copy in HDR or FG-on modes requires keeping the backend's `outputTexture_` / bridge output separate from `destinationTexture` when `sharpness > 0` and sharpening directly into `destinationRtv`, or routing sharpening through `UiLayer`'s existing inline sharpen path (`loadWorldSharpenedLds`).
-- Verification: `UpscaleEval` GPU zone and RenderDoc capture in HDR and FG-on modes with `sharpness > 0`, plus `ctest -R sharpen_pass`.
-
-#### `CORE-OPT-08`: Dirty-check `LinearBlitPass` `ditherCb_` and cache `ID3D11DeviceContext4`
-
-- Files: [src/linear\_blit\_pass.cpp](https://www.google.com/search?q=..%2Fsrc%2Flinear_blit_pass.cpp) (`:199-205`), [src/context\_census.cpp](https://www.google.com/search?q=..%2Fsrc%2Fcontext_census.cpp) (`:16020`), [src/amd\_fsr4\_engine.cpp](https://www.google.com/search?q=..%2Fsrc%2Famd_fsr4_engine.cpp) (`:519`), [src/intel\_xess\_engine.cpp](https://www.google.com/search?q=..%2Fsrc%2Fintel_xess_engine.cpp) (`:600`).
-- Status: `CANDIDATE` (Tier B, narrowed).
-- Problem: `LinearBlitPass` calls `Map(ditherCb_, WRITE_DISCARD)` unconditionally every frame even when `dither8Bit == false` (wasting a buffer slice allocation per frame under DXVK). `QueryInterface(IID_PPV_ARGS(&ctx4))` also runs 2-3 times per frame across `context_census.cpp` and D3D12 upscalers.
-- Traps and constraints:
-  - Drop two items from the original audit scope: `FgUiPackPass` (`src/fg_ui_pack_pass.cpp:204-211`) performs 0 `CreateUnorderedAccessView` calls per frame in production because `fg_integration.cpp:1492-1499` already passes cached `sharedUiUav_[slot]`; and caching `GetFullscreenState` (`src/dxgi_observer.cpp:717`) is unsafe because out-of-band Alt+Enter or focus changes trigger `DXGI_ERROR_INVALID_CALL` on `DXGI_PRESENT_ALLOW_TEARING`, which permanently latches `presentTearingBlocked = true` at `:873-881`.
-  - Match `UiLayer::updateCompositeConstants`'s `cbValid_` pattern (`src/ui_layer.cpp:1515-1518`) for `ditherCb_`, and invalidate cached `ctx4` on device or context change.
-- Verification: `TemporalUpscale` CPU zone, `ctest -R linear_blit_pass`.
-
-#### `CORE-OPT-03`: Hoist `sampleUiBlackFloor()` into `groupshared` in `kUiLayerCompositeCsHlsl`
-
-- Files: [src/ui\_layer.cpp](https://www.google.com/search?q=..%2Fsrc%2Fui_layer.cpp) (`:81-101`, `:172`, `:215`), [src/fg\_ui\_pack\_pass.cpp](https://www.google.com/search?q=..%2Fsrc%2Ffg_ui_pack_pass.cpp) (`:53-64`, `:79-83`).
-- Status: `CANDIDATE` (Tier B, CS-only cleanup).
-- Problem: `sampleUiBlackFloor()` runs on UI-covered pixels in `kUiLayerCompositeCsHlsl` (typically 2 `Load()` calls on corner `(0,0)` before early return, up to 8 if all 4 corners are covered). Because every pixel reads the exact same 1-4 corner texels, it hits L1 cache at 100% with zero DRAM traffic; hoisting to `groupshared float3 gs_blackFloor` saves TEX instruction issue only.
-- Traps and constraints:
-  - `kUiLayerCompositeCsHlsl` (`[numthreads(32,8,1)]`) already has `GroupMemoryBarrierWithGroupSync()` at `src/ui_layer.cpp:172`, so hoisting is trivial under `#ifndef EDPE_NO_LDS` (matching `fg_ui_pack_pass.cpp:54-63`).
-  - Do not add a separate `[numthreads(1,1,1)]` CS prepass + 1x1 buffer for PS or Wine (dispatch/barrier overhead outweighs 2 L1-cached corner loads). Do not touch `UiCompositePass` (`src/ui_composite_shader.h`), which has zero callers in `src/`.
-- Verification: `UiComposite` GPU zone in F7, `ctest -R ui_composite`.
-
-#### `CORE-OPT-09`: Test 3-slot `Fsr4Slot` / `XessSlot` ring when FG is Off
-
-- Files: [src/d3d12\_bridge.h](https://www.google.com/search?q=..%2Fsrc%2Fd3d12_bridge.h) (`:54`), [src/d3d12\_bridge.cpp](https://www.google.com/search?q=..%2Fsrc%2Fd3d12_bridge.cpp) (`:651-664`, `:725-728`), [src/amd\_fsr4\_engine.cpp](https://www.google.com/search?q=..%2Fsrc%2Famd_fsr4_engine.cpp) (`:212`, `:359-390`, `:489`, `:626-628`), [src/intel\_xess\_engine.cpp](https://www.google.com/search?q=..%2Fsrc%2Fintel_xess_engine.cpp) (`:189`, `:436-469`, `:649-651`).
-- Status: `RESEARCH_GATE` (Tier B).
-- Problem: Both D3D12 upscalers allocate 4 shared texture slots (`color`, `depth`, `motion`, `output`), tied to `kAllocatorCount = 4`. Exact per-slot VRAM at `1707x960` render / `2560x1440` output is `32.82 MiB` for SDR (4B color + 4B depth + 4B motion + 4B output), `46.88 MiB` for FSR 4 worst case (4B color + 8B output; `amd_fsr4_engine.cpp:489` rejects HDR color input), and `53.13 MiB` for XeSS HDR (8B color + 8B output).
-- Traps and constraints:
-  - Do not cut slots from 4 to 2. `bridge.waitOnD3D11(ctx4, done)` is a GPU-side `ctx4->Wait`, not a CPU-side wait. With 2-3 frames queued on the GPU, a 2-slot ring causes frame `N+2` to hit a CPU stall inside `D3D11D3D12Bridge::beginCommandList` (`WaitForSingleObject`, `src/d3d12_bridge.cpp:651-664`).
-  - Only a `4` to `3` reduction (`32.82-53.13 MiB` saved) is safe to test when FG is Off, keeping 4 slots whenever FG zero-copy borrow is active.
-- Verification: `cpuWaitCount_` in `beginCommandList` must remain `0` under GPU-bound load on Windows and Proton; `ctest -R "amd_fsr4_engine|intel_xess_engine"`.
-
-#### `CORE-OPT-10`: Shared D3D12 queue, deferred `waitOnD3D11`, and conditional post-Present signal
-
-- Files: [src/amd\_fsr4\_engine.cpp](https://www.google.com/search?q=..%2Fsrc%2Famd_fsr4_engine.cpp) (`:193`, `:626-628`), [src/intel\_xess\_engine.cpp](https://www.google.com/search?q=..%2Fsrc%2Fintel_xess_engine.cpp) (`:168`, `:649-651`), [src/d3d12\_presenter.cpp](https://www.google.com/search?q=..%2Fsrc%2Fd3d12_presenter.cpp) (`:519-520`, `:594`, `:622-626`), [src/fg\_integration.cpp](https://www.google.com/search?q=..%2Fsrc%2Ffg_integration.cpp) (`:1557-1561`).
-- Status: `RESEARCH_GATE` (Tier B).
-- Problem: On FSR 4 or XeSS with FG active, each frame runs two `ctx4->Flush()` calls (`amd_fsr4_engine.cpp:626` / `intel_xess_engine.cpp:649` and `d3d12_presenter.cpp:594`), a cross-queue `pq->Wait` (`fg_integration.cpp:1557-1561`), and an unconditional `bridge_.signalD3D12Queue()` after `swapChain_->Present` (`d3d12_presenter.cpp:622`).
-- Traps and constraints:
-  - If skipping `:622` when no FG middleware is active, you must write the fence value returned by `submitAfterD3D11Signal` at `:594` into `slotPresentFence_[slot]`. Otherwise `:519-520` reads `0` on the next reuse of that slot and skips the GPU wait, creating a D3D11/D3D12 race on `sharedInputs_[slot]`.
-  - Never remove `ctx4->Flush()` on Wine/Proton: DXVK buffers `Signal()` until `Flush()`, so omitting it causes cross-API deadlocks.
-  - Sharing a single `ID3D12CommandQueue` across upscaler and presenter must be tested with Streamline to ensure queue wrapping does not conflict.
-- Verification: `outGpuPrepareMs` / `outGpuCopyMs`, WPA/GPUView on Windows, Proton soak test, and `ctest -R "d3d11_d3d12_bridge|d3d12_presenter|fg_integration"`.
-
-#### `CORE-OPT-11`: `SampleHistoryCatmullRom` clamp A/B and `EDPE_NO_GATHER` guards in `taa_shader.h`
-
-- Files: [src/taa\_shader.h](https://www.google.com/search?q=..%2Fsrc%2Ftaa_shader.h) (`:195`, `:668-711`, `:945-954`), [src/taa\_pass.cpp](https://www.google.com/search?q=..%2Fsrc%2Ftaa_pass.cpp) (`:90-101`).
-- Status: `RESEARCH_GATE` (Tier B).
-- Problem: `SampleHistoryCatmullRom` runs 5 `SampleLevel` taps (`s0..s4`, `:685-689`) plus 4 point `Load()` calls (`p00..p11`, `:704-707`) on non-stationary pixels. Because `p00..p11` are the exact 2x2 center of `s2`, they hit L1 cache at 100% (saving TEX issue and 4x `TonemapForward`, not DRAM). Separately, `g_PrevDepth.GatherRed` (`:195`) and `g_HistoryAux.GatherRed` (`:954`) are both unguarded by `EDPE_NO_GATHER`, and `src/taa_pass.cpp` does not define `EDPE_NO_GATHER=1` under Wine.
-- Traps and constraints:
-  - Replacing `min/max(p00..p11)` with `min/max(s0..s4)` is not mathematically equivalent: `s0..s4` cover a wider ~4x4 footprint (weakening 1 px impulse ringing suppression on stars and orbit lines) while bilinear pre-averaging clips sharp single-texel peaks. Requires visual A/B screenshots before any change.
-  - Before wiring `EDPE_NO_GATHER` into `taa_pass.cpp`, confirm whether DXVK actually hits a `GatherRed` issue in TAA; if it does, guard both `:195` and `:954`.
-- Verification: `TaaResolve` GPU sub-zone in F7, A/B screenshots (stars, orbit lines, station edges), and `ctest -R taa_motion_ghosting`.
-
-### 2.3 Cobra engine and platform research gates (`Tier 3`)
+### 2.2 Cobra engine and platform research gates (`Tier 3`)
 
 Each item below requires a dedicated Ghidra, RenderDoc, or PIX pass before writing production code.
 
@@ -203,7 +77,7 @@ Each item below requires a dedicated Ghidra, RenderDoc, or PIX pass before writi
 
 - Layer: `D3D11/12` | Platform: Windows + Linux/Proton.
 - Evidence: `[VERIFIED: docs/v0.8.2-optimizations.md §3.3]` (Wave 2 cut 350-600+ MB idle VRAM via lazy `sharedUi_` and `WeaponMotionTracker` allocation) / `[HYPOTHESIS: needs profiling]` (remaining peak under Ultra + FSR 4 / XeSS 3 + FG + `UiLayer` + 64 MiB SO pool).
-- Research gate: Run a per-object VRAM census at 1440p and 4K via PIX Memory Profiler and `DXVK_HUD=memory` in Scene E (30 min on an 8 GB GPU). Evaluate: (1) dynamically sizing the `WeaponMotionTracker` SO pool instead of holding 64 MiB in empty scenes; (2) trimming ring depth where `cpuWaitCount() == 0` (see `CORE-OPT-09`); (3) checking Cobra's response to `IDXGIAdapter3::QueryVideoMemoryInfo` (`PLAT-01`).
+- Research gate: Run a per-object VRAM census at 1440p and 4K via PIX Memory Profiler and `DXVK_HUD=memory` in Scene E (30 min on an 8 GB GPU). Evaluate: (1) dynamically sizing the `WeaponMotionTracker` SO pool instead of holding 64 MiB in empty scenes; (2) trimming ring depth where `cpuWaitCount() == 0` (deferred `CORE-OPT-09`: 3-slot `Fsr4Slot` / `XessSlot` ring when FG is Off, ~32.8-53.1 MiB VRAM saved, 0.00 ms FPS gain, keeping 4 slots when FG zero-copy borrow is active and verifying `cpuWaitCount() == 0`); (3) checking Cobra's response to `IDXGIAdapter3::QueryVideoMemoryInfo` (`PLAT-01`).
 - Fail-open and `GO / NO-GO`: Opt-in or automatic on `<= 8 GB` GPUs, expanding on overflow. `GO` if `>= 100 MB` of VRAM can be saved at 1440p with zero rise in `cpuWaitCount()` or GPU frametime.
 
 #### `VIS-03`: Orbit-line shader fix (AMD RDNA2/3 and analytic AA)
@@ -226,6 +100,7 @@ Each item below requires a dedicated Ghidra, RenderDoc, or PIX pass before writi
 
 | Subsystem | Status | Verified result and scope | Files |
 | :--- | :--- | :--- | :--- |
+| `CORE-OPT-01..08` Core pipeline optimization packages 1 & 2 | `IMPLEMENTED` | Live-verified in game with zero regressions (`f54acdc..f0ae956`): `CORE-OPT-05` (`f54acdc`) `g_MotionClass` check before `g_CurrDepth.Load` in `cs_rflow_apply` (`!wine` gate untouched); `CORE-OPT-06` (`1fd5958`) O(1) `WeaponCaptureOrdinalTable`, O(N) `WeaponDrawMatcher`, `PSGetShader` dedup, batched `resolve` via `StructuredBuffer<WeaponDrawMeta>` + per-instance `DRAW_INDEX` VB; `CORE-OPT-04` (`9a7de1c`) narrowed `g_scene_ctx_mutex` in `observedOMSetRenderTargets*` and HUD draw hooks (`forward(...)` and shadow state outside lock); `CORE-OPT-07` (`4e22a06`) single-pass scalar bitmask (`m0..m7`, `firstbitlow`) in `cs_cockpit_tiles` under `EDPE_NO_LDS=1` (`dcl_indexableTemp == 0`); `CORE-OPT-01` (`27866fe`) removed duplicate `(0,0)` depth load, added 10×10 `groupshared` under `!EDPE_NO_LDS`, ABA-safe validation cache in `MotionPass::dilateMotionForFg`; `CORE-OPT-02` (`041a7ba`) zero-copy sharpening on HDR and FG-on paths + `lastEvalAppliedSharpening()` for FSR 4; `CORE-OPT-08` (`00fbecb`) `LinearBlitPass` `ditherCb_` dirty-check + ABA-safe `ID3D11DeviceContext4` cache; `CORE-OPT-03` (`f0ae956`) hoisted `sampleUiBlackFloor()` into `groupshared float3 gsUiBlackFloor` in `kUiLayerCompositeCsHlsl` under `!EDPE_NO_LDS` `[VERIFIED: live game test, ctest 74/74]` | [src/residual_flow_shader.h](../src/residual_flow_shader.h), [src/weapon_motion.h](../src/weapon_motion.h), [src/weapon_motion.cpp](../src/weapon_motion.cpp), [src/weapon_motion_shader.h](../src/weapon_motion_shader.h), [src/context_census.cpp](../src/context_census.cpp), [src/motion_shader.h](../src/motion_shader.h), [src/motion_pass.h](../src/motion_pass.h), [src/motion_pass.cpp](../src/motion_pass.cpp), [src/sharpen_pass.h](../src/sharpen_pass.h), [src/sharpen_pass.cpp](../src/sharpen_pass.cpp), [src/upscaler_backend.h](../src/upscaler_backend.h), [src/upscaler_backend.cpp](../src/upscaler_backend.cpp), [src/linear_blit_pass.h](../src/linear_blit_pass.h), [src/linear_blit_pass.cpp](../src/linear_blit_pass.cpp), [src/amd_fsr4_engine.cpp](../src/amd_fsr4_engine.cpp), [src/intel_xess_engine.cpp](../src/intel_xess_engine.cpp), [src/ui_layer.cpp](../src/ui_layer.cpp) |
 | `GPU-01` Concourse & Deferred Lighting shaders | `IMPLEMENTED` | 4 opt-in SM 5.0 shader replacements (`FastVolumetricSpots` `-0.44 ms` / `-41.9%`, `FastClusteredIbl` `-0.34 ms` / `-20.6%`, `FastSsao` `-0.15 ms` / `-26.3%`, `DeferredLightCulling` `-0.11 ms` / `-6.6%`) saving `-1.01 ms` combined on `DefLight+SSAO` with zero artifacts; includes `DEV=1` `GPU-01` timestamp profiler (`kMaxSpans=1024`, `kTopShaderCount=12`) and `[Overlay] DumpShaders` `[VERIFIED: PID 10996 edpe.log]` | [src/shader\_opt.h](https://www.google.com/search?q=..%2Fsrc%2Fshader_opt.h), [src/shader\_opt.cpp](https://www.google.com/search?q=..%2Fsrc%2Fshader_opt.cpp), [src/shader\_dump\_targets.h](https://www.google.com/search?q=..%2Fsrc%2Fshader_dump_targets.h), [src/d3d11\_proxy.cpp](https://www.google.com/search?q=..%2Fsrc%2Fd3d11_proxy.cpp), [src/context\_census.cpp](https://www.google.com/search?q=..%2Fsrc%2Fcontext_census.cpp), [tests/shader\_opt\_test.cpp](https://www.google.com/search?q=..%2Ftests%2Fshader_opt_test.cpp), [tests/shader\_dump\_targets\_test.cpp](https://www.google.com/search?q=..%2Ftests%2Fshader_dump_targets_test.cpp) |
 | `GPU-02` Redundant `PSSetSamplers` filtering | `IMPLEMENTED` | `[Optimizations] StateFilter=1` deduplicates post-remap `PSSetSamplers` binds (RTSS-compatible; auto-disabled only on chained `dxgi.dll` proxies). Filters `92.7%-94.7%` redundant binds (~1,170-1,380 calls/frame in concourse); `PS`/`RS`/`BS` measured `0.0%` (`NO-GO`) `[VERIFIED: edpe.log]` | [src/context\_state\_shadow.h](https://www.google.com/search?q=..%2Fsrc%2Fcontext_state_shadow.h), [src/context\_census.cpp](https://www.google.com/search?q=..%2Fsrc%2Fcontext_census.cpp), [src/d3d11\_proxy.cpp](https://www.google.com/search?q=..%2Fsrc%2Fd3d11_proxy.cpp), [src/config.h](https://www.google.com/search?q=..%2Fsrc%2Fconfig.h) |
 | `GPU-05` Far sun shadow cascade (`C2`) amortization | `IMPLEMENTED` | Opt-in `[Optimizations] AmortizeSunShadowC2=0` (live ImGui toggle). Saves full atlas via legal `CopyResource` after `kSunShadow` unbind, restores only the `H x H` `C2` tile via a depth-only fullscreen pass after `ClearDepthStencilView`, and gates `1/1 | 1/2 | 1/4` with a 6-frame settle cooldown on `commitMainCamera` (`rotDeg >= 0.008` or `moveDist >= 0.015` forces `1/1` immediately with zero copy overhead). Live-verified (`PID 3308`, `PID 4504`, `PID 15640`): `-0.21` to `-0.30 ms` net `DirShd` GPU savings and ~75% `C2` draw reduction when stationary, zero flicker or copy overhead in flight, `fb=0` `[VERIFIED]` | [src/shadow\_cascade\_amortize.h](https://www.google.com/search?q=..%2Fsrc%2Fshadow_cascade_amortize.h), [src/context\_census.cpp](https://www.google.com/search?q=..%2Fsrc%2Fcontext_census.cpp), [src/config.h](https://www.google.com/search?q=..%2Fsrc%2Fconfig.h), [src/ui.cpp](https://www.google.com/search?q=..%2Fsrc%2Fui.cpp) |
@@ -254,7 +129,7 @@ Maps every ID from the `2026-11-15` draft and [elite\_dangerous\_optimization\_r
 | Resource and streaming optimization (`Create*` / `UpdateSubresource` / `Map`) | `2026-11-15` doc | `MEM-01` (`GPU-04`, `NO-GO`) + `MEM-02` | `NO-GO` / `RESEARCH_GATE` |
 | Geometry and draw call reduction | `2026-11-15` doc | `station_opt`, `GPU-05`, `CULL-01`, `CULL-02` + Section 5 | `IMPLEMENTED` / `RESEARCH_GATE` |
 | `PRES-01`, `PRES-02`, `PLAT-03` | Roadmap | Section 3.1 (Phase 17.1-17.5) | `IMPLEMENTED` |
-| `PRES-03`, `VIS-03` | Roadmap | Section 2.3 (Tier 3) | `RESEARCH_GATE` |
+| `PRES-03`, `VIS-03` | Roadmap | Section 2.2 (Tier 3) | `RESEARCH_GATE` |
 | `VIS-01` | Roadmap | Section 3.1 (`BloomDither` shipped; `HighPrecisionTonemapTarget` in roadmap) | `IMPLEMENTED` |
 | `VIS-02` | Roadmap | Section 3.1 (`ShadowAtlasPrecision=2` default) | `IMPLEMENTED` |
 | `VIS-04` | Roadmap | Section 3.1 (Phase 19.2-19.3) | `IN_PROGRESS` |
@@ -355,4 +230,6 @@ RTX 3060, `2560x1440` Native DLAA, `VIS-02 R32`, `3072x1024` sun shadow atlas (`
 | 1x1 CS prepass for `UiLayer` PS / Wine and `UiCompositePass` cleanup (`CORE-OPT-03`) | `sampleUiBlackFloor()` hits L1 cache (2 loads typical), so a 1x1 CS dispatch/barrier costs more than it saves. `UiCompositePass` (`src/ui_composite_shader.h`) is dead code with zero callers in `src/`. | `[VERIFIED: src/ui_layer.cpp, src/ui_composite_pass.cpp]` |
 | Caching `FgUiPackPass` UAV creation (`src/fg_ui_pack_pass.cpp:204-211`) or `GetFullscreenState` (`src/dxgi_observer.cpp:717`) | `fg_integration.cpp:1492-1499` already passes a cached `sharedUiUav_[slot]` (0 calls/frame in production). Caching `GetFullscreenState` risks stale `ALLOW_TEARING` failures that permanently latch `presentTearingBlocked = true` (`dxgi_observer.cpp:873-881`). | `[VERIFIED: src/fg_integration.cpp, src/dxgi_observer.cpp]` |
 | Cutting `Fsr4Slot` / `XessSlot` from 4 to 2 slots (`CORE-OPT-09`) | `waitOnD3D11` is a GPU-side wait; with 2-3 frames queued on the GPU, a 2-slot ring causes CPU stalls in `beginCommandList` (`WaitForSingleObject`). | `[VERIFIED: src/d3d12_bridge.cpp:651-664, 725-728]` |
+| Shared D3D12 queue, deferred `waitOnD3D11`, and conditional post-Present signal (`CORE-OPT-10`) | No live GPUView/WPA proof of an actual stall; high deadlock and incompatibility risk with Streamline queue-wrapping and DXVK; post-Present skip only triggers in menus/passthrough. | `[VERIFIED: src/d3d12_presenter.cpp, src/fg_integration.cpp, src/amd_fsr4_engine.cpp, src/intel_xess_engine.cpp]` |
+| `SampleHistoryCatmullRom` clamp relaxation and `EDPE_NO_GATHER` guards in `taa_shader.h` (`CORE-OPT-11`) | Starfield preservation takes priority; `p00..p11` already hit L1 ~100% alongside `s2`, branching on `mClass == kClassSky` introduces warp divergence and 1 px ringing risk on thin geometry and orbit lines; `EDPE_NO_GATHER` yields 0 gain on Windows and has no confirmed DXVK bug in TAA. | `[VERIFIED: src/taa_shader.h, src/taa_pass.cpp]` |
 | Optimizing `EliteDangerous64.exe` AI, physics, networking, or P2P instancing | Out of rendering scope, unreachable from D3D11, and carries crash, desync, and ToS/anti-cheat risk. | `[VERIFIED: PLAN.md §1]` |
