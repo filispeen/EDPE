@@ -5057,5 +5057,126 @@ int main() {
         context->Unmap(reactRb.Get(), 0);
     }
 
+    // CORE-OPT-06: Batched resolve StructuredBuffer + DRAW_INDEX dynamic growth (>256 draws),
+    // mixed coverage tags (1.0 weapon, 2.0 auto NPC, 3.0 known skinned NPC), and independent
+    // npcJitterOverride verification.
+    {
+        constexpr UINT W = 16u, H = 16u;
+        constexpr UINT kTotalDraws = 270u; // Exceeds kInitialDrawMetaCapacity (256)
+        edpe::WeaponMotionTracker tracker;
+        if (!tracker.initialize(device.Get())) return 430;
+
+        // 16x16 scene depth at d = 0.25 across all pixels
+        std::array<std::uint64_t, W * H> depthData{};
+        const std::uint64_t d25 = static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(0.25f)) |
+                                  (static_cast<std::uint64_t>(0x10u) << 32);
+        depthData.fill(d25);
+        D3D11_TEXTURE2D_DESC dsDesc{W, H, 1, 1, DXGI_FORMAT_R32G8X24_TYPELESS, {1, 0},
+            D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        D3D11_SUBRESOURCE_DATA dsInit{depthData.data(), W * sizeof(std::uint64_t), 0};
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MipLevels = 1;
+        ComPtr<ID3D11Texture2D> dsTex;
+        ComPtr<ID3D11ShaderResourceView> dsSrv;
+        if (FAILED(device->CreateTexture2D(&dsDesc, &dsInit, &dsTex)) ||
+            FAILED(device->CreateShaderResourceView(dsTex.Get(), &srvDesc, &dsSrv))) {
+            return 431;
+        }
+
+        // Helper: 2D quad covering [x0..x1] x [y0..y1] in 16x16 target, shifted by dxPx.
+        auto makeQuad = [&](float x0, float y0, float x1, float y1, float dxPx) {
+            auto toNdcX = [](float px) { return (px / static_cast<float>(W)) * 2.0f - 1.0f; };
+            auto toNdcY = [](float py) { return 1.0f - (py / static_cast<float>(H)) * 2.0f; };
+            const float lx = toNdcX(x0 + dxPx);
+            const float rx = toNdcX(x1 + dxPx);
+            const float ty = toNdcY(y0);
+            const float by = toNdcY(y1);
+            return std::array<float, 24>{
+                lx, ty, 0.25f, 1.0f,
+                rx, ty, 0.25f, 1.0f,
+                lx, by, 0.25f, 1.0f,
+                rx, ty, 0.25f, 1.0f,
+                rx, by, 0.25f, 1.0f,
+                lx, by, 0.25f, 1.0f,
+            };
+        };
+
+        auto recordBatch = [&](bool isCur) -> bool {
+            tracker.beginFrame(context.Get(), W, H, 0.025f, 0.0675f);
+            for (UINT i = 0u; i < kTotalDraws; ++i) {
+                bool isNpc = false;
+                bool isKnown = false;
+                std::array<float, 24> q{};
+                if (i == 0u) {
+                    // Weapon draw covering [0..4] x [0..4], prev->cur dx=+1.0 => mv.x=-1.0, plus vmJit (+0.5) => -0.5
+                    isNpc = false;
+                    q = makeQuad(0.0f, 0.0f, 4.0f, 4.0f, isCur ? 1.0f : 0.0f);
+                } else if (i == 268u) {
+                    // Post-growth auto NPC draw covering [4..8] x [0..4], mv.x=-2.0, plus npcJit (-0.25) => -2.25
+                    isNpc = true; isKnown = false;
+                    q = makeQuad(4.0f, 0.0f, 8.0f, 4.0f, isCur ? 2.0f : 0.0f);
+                } else if (i == 269u) {
+                    // Post-growth known skinned NPC draw covering [8..12] x [0..4], mv.x=+1.0, plus npcJit (-0.25) => +0.75
+                    isNpc = true; isKnown = true;
+                    q = makeQuad(8.0f, 0.0f, 12.0f, 4.0f, isCur ? -1.0f : 0.0f);
+                } else {
+                    // Filler draws off-quad [12..16] x [12..16]
+                    isNpc = (i % 2u) == 1u;
+                    isKnown = isNpc && ((i % 4u) == 3u);
+                    q = makeQuad(12.0f, 12.0f, 16.0f, 16.0f, 0.0f);
+                }
+                const edpe::WeaponDrawIdentity id{i, 0x77001122u | ((isCur ? 0xAAu : 0x55u) << 16), 6u, 1u, i + 1u};
+                std::uint32_t off = 0u;
+                if (!tracker.recordCapturedDraw(id, 6u, &off, isNpc, isKnown)) return false;
+                const D3D11_BOX box{off, 0u, 0u, off + static_cast<UINT>(sizeof(q)), 1u, 1u};
+                context->UpdateSubresource(tracker.currentSoBuffer(), 0, &box, q.data(), 0, 0);
+            }
+            return true;
+        };
+
+        if (!recordBatch(false) || !recordBatch(true)) return 432;
+        const edpe::WeaponResolveJitter npcJit{-0.25f, 0.0f, 0.0f, 0.0f, true};
+        if (!tracker.resolve(context.Get(), 0.5f, 0.0f, 0.0f, 0.0f, true, dsSrv.Get(), &npcJit)) return 433;
+        if (tracker.matchedDrawCount() != kTotalDraws) return 434;
+
+        D3D11_TEXTURE2D_DESC rbDesc{W, H, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
+            D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+        ComPtr<ID3D11Texture2D> rbTex;
+        if (FAILED(device->CreateTexture2D(&rbDesc, nullptr, &rbTex))) return 435;
+        context->CopyResource(rbTex.Get(), tracker.weaponMotionTexture());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(rbTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 436;
+        auto sample = [&](UINT x, UINT y, float& mx, float& my, float& z, float& w) {
+            const auto* row = reinterpret_cast<const std::uint16_t*>(
+                static_cast<const std::uint8_t*>(mapped.pData) + y * mapped.RowPitch);
+            mx = DirectX::PackedVector::XMConvertHalfToFloat(row[x * 4 + 0]);
+            my = DirectX::PackedVector::XMConvertHalfToFloat(row[x * 4 + 1]);
+            z  = DirectX::PackedVector::XMConvertHalfToFloat(row[x * 4 + 2]);
+            w  = DirectX::PackedVector::XMConvertHalfToFloat(row[x * 4 + 3]);
+        };
+        float mx = 0, my = 0, z = 0, w = 0;
+        // Weapon pixel (2, 2): mv = -1.0 + 0.5 = -0.5, z = 0.25 * (0.025/0.0675) ~= 0.0926, w = 1.0
+        sample(2u, 2u, mx, my, z, w);
+        if (std::fabs(mx - (-0.5f)) > 0.05f || std::fabs(w - 1.0f) > 0.05f || std::fabs(z - (0.25f * 0.025f / 0.0675f)) > 0.01f) {
+            context->Unmap(rbTex.Get(), 0);
+            return 437;
+        }
+        // Post-growth auto NPC pixel (6, 2): mv = -2.0 + (-0.25) = -2.25, z = 0.25, w = 2.0
+        sample(6u, 2u, mx, my, z, w);
+        if (std::fabs(mx - (-2.25f)) > 0.05f || std::fabs(w - 2.0f) > 0.05f || std::fabs(z - 0.25f) > 0.01f) {
+            context->Unmap(rbTex.Get(), 0);
+            return 438;
+        }
+        // Post-growth known skinned NPC pixel (10, 2): mv = +1.0 + (-0.25) = +0.75, z = 0.25, w = 3.0
+        sample(10u, 2u, mx, my, z, w);
+        if (std::fabs(mx - 0.75f) > 0.05f || std::fabs(w - 3.0f) > 0.05f || std::fabs(z - 0.25f) > 0.01f) {
+            context->Unmap(rbTex.Get(), 0);
+            return 439;
+        }
+        context->Unmap(rbTex.Get(), 0);
+    }
+
     return 0;
 }

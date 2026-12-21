@@ -279,6 +279,328 @@ struct TrackedShipSphere {
     float radius = 0.0f;
 };
 
+struct WeaponCapturedDraw {
+    WeaponDrawIdentity identity{};
+    uint32_t vertexOffsetBytes = 0;
+    uint32_t vertexCount = 0;
+    bool isSkinnedNpc = false;
+    bool isKnownSkinnedNpc = false;
+};
+
+struct WeaponMatchedPair {
+    uint32_t curOffset = 0;
+    uint32_t prevOffset = 0;
+    uint32_t vertexCount = 0;
+    bool isSkinnedNpc = false;
+    bool isKnownSkinnedNpc = false;
+};
+
+struct WeaponDrawMetaData {
+    uint32_t curBaseVert = 0;
+    uint32_t prevBaseVert = 0;
+    float nearDenom = 0.0f;
+    float coverageTag = 1.0f;
+    float jitterDeltaX = 0.0f;
+    float jitterDeltaY = 0.0f;
+    float stripJitter = 0.0f;
+    float pad0 = 0.0f;
+};
+static_assert(sizeof(WeaponDrawMetaData) == 32u, "WeaponDrawMetaData must be 32 bytes");
+
+inline uint64_t weaponHashMix64(uint64_t h, uint64_t v) noexcept {
+    h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    return h;
+}
+
+inline uint64_t weaponHashFinalize64(uint64_t x) noexcept {
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return x;
+}
+
+inline uint8_t makeWeaponDrawFlags(bool isSkinnedNpc, bool isKnownSkinnedNpc) noexcept {
+    const uint8_t npcBit = isSkinnedNpc ? 1u : 0u;
+    const uint8_t knownBit = (isSkinnedNpc && isKnownSkinnedNpc) ? 2u : 0u;
+    return static_cast<uint8_t>(npcBit | knownBit);
+}
+
+inline size_t weaponNextPow2(size_t n) noexcept {
+    size_t p = 1u;
+    while (p < n) {
+        p <<= 1u;
+    }
+    return p;
+}
+
+// Per-frame O(1) amortized ordinal counter for duplicate WeaponDrawIdentity captures.
+// Uses generation stamping so beginFrame() resets in O(1) without clearing or reallocating.
+class WeaponCaptureOrdinalTable {
+public:
+    struct Key {
+        uint32_t boneBase = 0;
+        uint32_t maskedSignature = 0;
+        uint32_t indexCount = 0;
+        uint32_t objectKey = 0;
+        uint8_t flags = 0;
+
+        bool operator==(const Key& o) const noexcept {
+            return boneBase == o.boneBase &&
+                   maskedSignature == o.maskedSignature &&
+                   indexCount == o.indexCount &&
+                   objectKey == o.objectKey &&
+                   flags == o.flags;
+        }
+    };
+
+    static Key makeKey(const WeaponDrawIdentity& id, bool isSkinnedNpc, bool isKnownSkinnedNpc) noexcept {
+        return Key{
+            id.boneBase,
+            id.signature & kWeaponSignatureMask,
+            id.indexCount,
+            id.objectKey,
+            makeWeaponDrawFlags(isSkinnedNpc, isKnownSkinnedNpc)
+        };
+    }
+
+    static size_t hashKey(const Key& k) noexcept {
+        uint64_t h = 0x243F6A8885A308D3ull;
+        h = weaponHashMix64(h, k.boneBase);
+        h = weaponHashMix64(h, k.maskedSignature);
+        h = weaponHashMix64(h, k.indexCount);
+        h = weaponHashMix64(h, k.objectKey);
+        h = weaponHashMix64(h, k.flags);
+        return static_cast<size_t>(weaponHashFinalize64(h));
+    }
+
+    void reset() noexcept {
+        used_ = 0u;
+        ++gen_;
+        if (gen_ == 0u) {
+            gen_ = 1u;
+            for (auto& s : table_) {
+                s.gen = 0u;
+            }
+        }
+    }
+
+    void clear() noexcept {
+        table_.clear();
+        used_ = 0u;
+        gen_ = 1u;
+    }
+
+    uint32_t peekNextOrdinal(const Key& key) const noexcept {
+        if (table_.empty()) return 1u;
+        const size_t mask = table_.size() - 1u;
+        size_t idx = hashKey(key) & mask;
+        for (size_t probes = 0u; probes <= mask; ++probes) {
+            const Slot& s = table_[idx];
+            if (s.gen != gen_) return 1u;
+            if (s.key == key) return s.count + 1u;
+            idx = (idx + 1u) & mask;
+        }
+        return 1u;
+    }
+
+    void record(const Key& key) {
+        if (table_.empty() || (used_ + 1u) * 2u > table_.size()) {
+            rehash(table_.empty() ? 64u : table_.size() * 2u);
+        }
+        const size_t mask = table_.size() - 1u;
+        size_t idx = hashKey(key) & mask;
+        while (true) {
+            Slot& s = table_[idx];
+            if (s.gen != gen_) {
+                s.key = key;
+                s.count = 1u;
+                s.gen = gen_;
+                ++used_;
+                return;
+            }
+            if (s.key == key) {
+                ++s.count;
+                return;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+private:
+    struct Slot {
+        Key key{};
+        uint32_t count = 0u;
+        uint32_t gen = 0u;
+    };
+
+    void rehash(size_t newCap) {
+        std::vector<Slot> old = std::move(table_);
+        const uint32_t oldGen = gen_;
+        table_.assign(weaponNextPow2(newCap < 64u ? 64u : newCap), Slot{});
+        gen_ = 1u;
+        used_ = 0u;
+        const size_t mask = table_.size() - 1u;
+        for (const auto& entry : old) {
+            if (entry.gen != oldGen) continue;
+            size_t idx = hashKey(entry.key) & mask;
+            while (table_[idx].gen == gen_) {
+                idx = (idx + 1u) & mask;
+            }
+            table_[idx] = Slot{entry.key, entry.count, gen_};
+            ++used_;
+        }
+    }
+
+    std::vector<Slot> table_;
+    size_t used_ = 0u;
+    uint32_t gen_ = 1u;
+};
+
+// O(N) hash-indexed FIFO draw matcher with reusable scratch buffers (zero steady-state heap allocs).
+// Preserves exact FIFO pairing order for duplicate identities and applies kWeaponSignatureMask
+// so results are 100% identical to linear scanning with sameWeaponIdentity().
+class WeaponDrawMatcher {
+public:
+    struct ResolveKey {
+        uint32_t boneBase = 0;
+        uint32_t maskedSignature = 0;
+        uint32_t indexCount = 0;
+        uint32_t instanceCount = 0;
+        uint32_t objectKey = 0;
+        uint32_t vertexCount = 0;
+        uint8_t flags = 0;
+
+        bool operator==(const ResolveKey& o) const noexcept {
+            return boneBase == o.boneBase &&
+                   maskedSignature == o.maskedSignature &&
+                   indexCount == o.indexCount &&
+                   instanceCount == o.instanceCount &&
+                   objectKey == o.objectKey &&
+                   vertexCount == o.vertexCount &&
+                   flags == o.flags;
+        }
+    };
+
+    static ResolveKey makeKey(const WeaponCapturedDraw& draw) noexcept {
+        return ResolveKey{
+            draw.identity.boneBase,
+            draw.identity.signature & kWeaponSignatureMask,
+            draw.identity.indexCount,
+            draw.identity.instanceCount,
+            draw.identity.objectKey,
+            draw.vertexCount,
+            makeWeaponDrawFlags(draw.isSkinnedNpc, draw.isKnownSkinnedNpc)
+        };
+    }
+
+    static size_t hashKey(const ResolveKey& k) noexcept {
+        uint64_t h = 0x9E3779B97F4A7C15ull;
+        h = weaponHashMix64(h, k.boneBase);
+        h = weaponHashMix64(h, k.maskedSignature);
+        h = weaponHashMix64(h, k.indexCount);
+        h = weaponHashMix64(h, k.instanceCount);
+        h = weaponHashMix64(h, k.objectKey);
+        h = weaponHashMix64(h, k.vertexCount);
+        h = weaponHashMix64(h, k.flags);
+        return static_cast<size_t>(weaponHashFinalize64(h));
+    }
+
+    void clear() noexcept {
+        table_.clear();
+        prevNext_.clear();
+        gen_ = 1u;
+    }
+
+    void match(const std::vector<WeaponCapturedDraw>& curDraws,
+               const std::vector<WeaponCapturedDraw>& prevDraws,
+               std::vector<WeaponMatchedPair>& outWeaponPairs,
+               std::vector<WeaponMatchedPair>& outNpcPairs) {
+        outWeaponPairs.clear();
+        outNpcPairs.clear();
+        if (curDraws.empty() || prevDraws.empty()) return;
+
+        const size_t minCap = std::max<size_t>(64u, prevDraws.size() * 2u);
+        if (table_.size() < minCap) {
+            table_.assign(weaponNextPow2(minCap), BucketSlot{});
+            gen_ = 1u;
+        } else {
+            ++gen_;
+            if (gen_ == 0u) {
+                gen_ = 1u;
+                for (auto& s : table_) {
+                    s.gen = 0u;
+                }
+            }
+        }
+
+        prevNext_.assign(prevDraws.size(), UINT32_MAX);
+        const size_t mask = table_.size() - 1u;
+        for (uint32_t j = 0u; j < static_cast<uint32_t>(prevDraws.size()); ++j) {
+            const ResolveKey key = makeKey(prevDraws[j]);
+            size_t idx = hashKey(key) & mask;
+            while (true) {
+                BucketSlot& slot = table_[idx];
+                if (slot.gen != gen_) {
+                    slot.key = key;
+                    slot.head = j;
+                    slot.tail = j;
+                    slot.gen = gen_;
+                    break;
+                }
+                if (slot.key == key) {
+                    prevNext_[slot.tail] = j;
+                    slot.tail = j;
+                    break;
+                }
+                idx = (idx + 1u) & mask;
+            }
+        }
+
+        for (const auto& cur : curDraws) {
+            const ResolveKey key = makeKey(cur);
+            size_t idx = hashKey(key) & mask;
+            for (size_t probes = 0u; probes <= mask; ++probes) {
+                BucketSlot& slot = table_[idx];
+                if (slot.gen != gen_) break;
+                if (slot.key == key) {
+                    if (slot.head != UINT32_MAX) {
+                        const uint32_t j = slot.head;
+                        slot.head = prevNext_[j];
+                        const WeaponMatchedPair mp{
+                            cur.vertexOffsetBytes,
+                            prevDraws[j].vertexOffsetBytes,
+                            cur.vertexCount,
+                            cur.isSkinnedNpc,
+                            cur.isKnownSkinnedNpc
+                        };
+                        if (cur.isSkinnedNpc) {
+                            outNpcPairs.push_back(mp);
+                        } else {
+                            outWeaponPairs.push_back(mp);
+                        }
+                    }
+                    break;
+                }
+                idx = (idx + 1u) & mask;
+            }
+        }
+    }
+
+private:
+    struct BucketSlot {
+        ResolveKey key{};
+        uint32_t head = UINT32_MAX;
+        uint32_t tail = UINT32_MAX;
+        uint32_t gen = 0u;
+    };
+
+    std::vector<BucketSlot> table_;
+    std::vector<uint32_t> prevNext_;
+    uint32_t gen_ = 1u;
+};
+
 #ifdef _WIN32
 // Pure D3D11 Stream-Output first-person weapon motion & canonical depth tracker.
 // Captures post-VS clip positions for stencil-0x10 depth-writing draws into a bounded
@@ -286,13 +608,7 @@ struct TrackedShipSphere {
 // rasterizes WeaponMotion (R16G16B16A16_FLOAT) for MotionPass consumption.
 class WeaponMotionTracker {
 public:
-    struct CapturedDraw {
-        WeaponDrawIdentity identity{};
-        uint32_t vertexOffsetBytes = 0;
-        uint32_t vertexCount = 0;
-        bool isSkinnedNpc = false;
-        bool isKnownSkinnedNpc = false;
-    };
+    using CapturedDraw = WeaponCapturedDraw;
 
     bool initialize(ID3D11Device* device);
     void shutdown();
@@ -435,6 +751,7 @@ public:
 
 private:
     bool ensureTargets(UINT width, UINT height);
+    bool ensureDrawMetaCapacity(uint32_t required);
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> soBuffers_[2];
@@ -442,7 +759,12 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> zeroSoChunk_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> rasterVs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> rasterPs_;
+    Microsoft::WRL::ComPtr<ID3D11InputLayout> rasterInputLayout_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> drawMetaBuf_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> drawMetaSrv_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> drawIndexVb_;
+    uint32_t drawMetaCapacity_ = 0u;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depthStencilState_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizerState_;
     Microsoft::WRL::ComPtr<ID3D11BlendState> blendState_;
@@ -458,13 +780,7 @@ private:
     static constexpr size_t kMaxTrackedShipInstances = 32u;
     static constexpr size_t kMaxTrackedShipSpheres = 16u;
     static constexpr uint32_t kMaxVb0BounceBytes = 4u * 1024u * 1024u;
-    struct MatchedPair {
-        uint32_t curOffset;
-        uint32_t prevOffset;
-        uint32_t vertexCount;
-        bool isSkinnedNpc;
-        bool isKnownSkinnedNpc;
-    };
+    using MatchedPair = WeaponMatchedPair;
     struct VsFrameCacheEntry {
         ID3D11VertexShader* vs = nullptr;
         uint64_t hash = 0;
@@ -546,9 +862,12 @@ private:
     std::unordered_map<uint64_t, VsMotionClass> vsClassCache_;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11GeometryShader>> soGsCache_;
     std::vector<CapturedDraw> draws_[2];
+    WeaponCaptureOrdinalTable captureOrdinals_;
+    WeaponDrawMatcher resolveMatcher_;
     std::vector<MatchedPair> resolveWeaponPairs_;
     std::vector<MatchedPair> resolveNpcPairs_;
-    std::vector<uint8_t> resolveUsedPrev_;
+    std::vector<WeaponDrawMetaData> resolveMetaBatch_;
+    std::vector<uint32_t> resolveDrawVerts_;
     uint32_t curSlot_ = 0;
     uint32_t writeCursorBytes_ = 0;
     UINT width_ = 0;
