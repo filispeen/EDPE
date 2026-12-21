@@ -15960,6 +15960,13 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         }
                     }
                 }
+                const bool hasNpcOrShipMotion =
+                    (weaponMotionSrv != nullptr) && (s_weapon_motion.matchedNpcDrawCount() > 0u);
+                const bool writeMotionDepthOutput =
+                    !(activeBackend == edpe::UpscalerBackend::BasicTaa &&
+                      !fg_active &&
+                      !want_motion_class_debug &&
+                      !willRunResidualFlow);
                 s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::MotionPass);
                 motionOk = motion_pass->render(motion_depth_view.Get(),
                     s_camera_now, s_camera_previous, depthDesc.Width, depthDesc.Height,
@@ -15980,7 +15987,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     /*keepPrevCanonicalDepth=*/keepPrevCanonical,
                     /*externalOutputs=*/extMotionPtr,
                     /*conservativeReactive=*/isNvidiaBackend,
-                    /*viewmodelNearScale=*/s_last_viewmodel_near_scale);
+                    /*viewmodelNearScale=*/s_last_viewmodel_near_scale,
+                    /*hasNpcOrShipMotion=*/hasNpcOrShipMotion,
+                    /*writeDepthOutput=*/writeMotionDepthOutput);
                 s_gpu_pass_timer.endZone(context, edpe::GpuProfileZone::MotionPass);
                 if (s_celestial_motion.isInitialized()) {
                     s_celestial_motion.beginFrame();
@@ -16350,7 +16359,55 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             ? concreteLdrColorFormat(srcColorDesc.Format)
             : sanitizeUpscalerOutputFormat(bbFormat);
 
+        if (s_cached_backbuffer_ptr != backbuffer || !s_backbuffer_rtv) {
+            s_cached_backbuffer_ptr = backbuffer;
+            s_backbuffer_rtv.Reset();
+            s_backbuffer_uav.Reset();
+            D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+            rtvDesc.Format = bbFormat;
+            rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            device->CreateRenderTargetView(backbuffer, &rtvDesc, &s_backbuffer_rtv);
+            if (backbufferDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
+                D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+                uavDesc.Format = bbFormat;
+                uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+                device->CreateUnorderedAccessView(backbuffer, &uavDesc, &s_backbuffer_uav);
+            }
+        }
+
+        const bool preAllowBackbufferWrite = (s_diag_eval_stage == 1) || chosenIsBackbuffer;
+        const bool hudWasDiverted = (s_hud_draws_replayed_frame > 0 && !isPauseOrModalMenuActive(rendered));
+        const bool visorWasDiverted =
+            (s_visor_diverted_frame == rendered &&
+             s_visor_ldr_ready_frame == rendered &&
+             s_visor_ldr_srv != nullptr &&
+             !isHdrColor &&
+             colorSource != backbuffer &&
+             !isPauseOrModalMenuActive(rendered));
+        const bool hasHudThisFrame =
+            hudWasDiverted ||
+            visorWasDiverted ||
+            s_hud_debug_view.load(std::memory_order_relaxed);
+        const bool willCompositeUi =
+            s_preserve_native_ui.load(std::memory_order_relaxed) &&
+            hasHudThisFrame &&
+            (hudWasDiverted || visorWasDiverted || colorSource != backbuffer);
+        const bool taaDeferredSharpen =
+            (activeBackend == edpe::UpscalerBackend::BasicTaa) && (inputs.sharpness > 0.0f);
+        const bool directTaaToBackbuffer =
+            (activeBackend == edpe::UpscalerBackend::Taa || activeBackend == edpe::UpscalerBackend::BasicTaa) &&
+            !isHdrColor &&
+            !willCompositeUi &&
+            !needsPresentBlit &&
+            preAllowBackbufferWrite &&
+            (s_backbuffer_rtv != nullptr) &&
+            !fg_active &&
+            !s_cmp_seq.active &&
+            !s_hud_debug_view.load(std::memory_order_relaxed) &&
+            !taaDeferredSharpen;
+
         const bool useTaaZeroCopy =
+            !directTaaToBackbuffer &&
             (activeBackend == edpe::UpscalerBackend::Taa || activeBackend == edpe::UpscalerBackend::BasicTaa) &&
             !isHdrColor &&
             (outFormat == edpe::TaaPass::kHistoryFormat) &&
@@ -16375,7 +16432,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             (bbFormat == outFormat) &&
             (activeBackend == edpe::UpscalerBackend::IntelXess ||
              (activeBackend == edpe::UpscalerBackend::AmdFsr && upscaler.isFsr4Running()));
-        const bool needDlssOutputTex = !useTaaZeroCopy && !bridgeZeroCopyActive;
+        const bool needDlssOutputTex = !directTaaToBackbuffer && !useTaaZeroCopy && !bridgeZeroCopyActive;
 
         if (!needDlssOutputTex) {
             s_dlss_output_texture.Reset();
@@ -16481,21 +16538,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             ensureBackbufferCopy(device.Get(), backbufferDesc);
         }
 
-        if (s_cached_backbuffer_ptr != backbuffer || !s_backbuffer_rtv) {
-            s_cached_backbuffer_ptr = backbuffer;
-            s_backbuffer_rtv.Reset();
-            s_backbuffer_uav.Reset();
-            D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
-            rtvDesc.Format = bbFormat;
-            rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-            device->CreateRenderTargetView(backbuffer, &rtvDesc, &s_backbuffer_rtv);
-            if (backbufferDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
-                D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-                uavDesc.Format = bbFormat;
-                uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-                device->CreateUnorderedAccessView(backbuffer, &uavDesc, &s_backbuffer_uav);
-            }
-        }
+        // Backbuffer RTV/UAV already initialized above before directTaaToBackbuffer check.
         if (s_cmp_seq.active && !s_backbuffer_uav) {
             if (s_comp_final_tex) {
                 D3D11_TEXTURE2D_DESC cur{};
@@ -16540,7 +16583,6 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 
         bool compOk = false;
         bool upscalerEvalOk = false;
-        const bool preAllowBackbufferWrite = (s_diag_eval_stage == 1) || chosenIsBackbuffer;
         if (activeBackend == edpe::UpscalerBackend::Taa) {
             static bool s_checked_ldr_aa_warn = false;
             static bool s_checked_checkerboard_warn = false;
@@ -16594,7 +16636,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             edpe::ScopedRenderDocEvent rdocEvent(context, L"EDPE: UpscaleEval");
             s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::UpscaleEval);
             upscalerEvalOk = upscaler.evaluate(
-                context, evalInputs, nullptr, useTaaZeroCopy ? nullptr : evalDestination, true);
+                context, evalInputs,
+                directTaaToBackbuffer ? s_backbuffer_rtv.Get() : nullptr,
+                useTaaZeroCopy ? nullptr : evalDestination, true);
             s_gpu_pass_timer.endZone(context, edpe::GpuProfileZone::UpscaleEval);
         }
         rearmContextHooks();
@@ -16642,18 +16686,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     EdpeLog(missMsg);
                 }
             }
-            const bool hudWasDiverted = (s_hud_draws_replayed_frame > 0 && !isPauseOrModalMenuActive(rendered));
-            const bool visorWasDiverted =
-                (s_visor_diverted_frame == rendered &&
-                 s_visor_ldr_ready_frame == rendered &&
-                 s_visor_ldr_srv != nullptr &&
-                 !isHdrColor &&
-                 colorSource != backbuffer &&
-                 !isPauseOrModalMenuActive(rendered));
-            const bool hasHudThisFrame =
-                hudWasDiverted ||
-                visorWasDiverted ||
-                s_hud_debug_view.load(std::memory_order_relaxed);
+            // hudWasDiverted, visorWasDiverted, hasHudThisFrame computed above.
 
             const bool useBridgeZeroCopy = upscaler.wasLastEvalBridgeZeroCopy();
             ID3D11Texture2D* resolvedWorldTex =
@@ -16745,7 +16778,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         } else {
                             context->CopyResource(backbuffer, resolvedWorldTex);
                         }
-                    } else {
+                    } else if (resolvedWorldTex != backbuffer) {
                         context->CopyResource(backbuffer, resolvedWorldTex);
                     }
                 }

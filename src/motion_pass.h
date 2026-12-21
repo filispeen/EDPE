@@ -60,7 +60,9 @@ public:
         bool keepPrevCanonicalDepth = false,
         const MotionPassExternalOutputs* externalOutputs = nullptr,
         bool conservativeReactive = false,
-        float viewmodelNearScale = 1.0f);
+        float viewmodelNearScale = 1.0f,
+        bool hasNpcOrShipMotion = true,
+        bool writeDepthOutput = true);
     bool renderGpuCameras(ID3D11ShaderResourceView* depth, ID3D11Buffer* now,
         ID3D11Buffer* previous, UINT width, UINT height,
         float jitterX = 0.0f, float jitterY = 0.0f,
@@ -71,6 +73,9 @@ public:
 
     ID3D11ShaderResourceView* output() const {
         return active_output_srv_ ? active_output_srv_ : output_srv_.Get();
+    }
+    ID3D11UnorderedAccessView* outputUav() const {
+        return active_output_uav_ ? active_output_uav_ : output_uav_.Get();
     }
     ID3D11Texture2D* outputTexture() const {
         return active_output_tex_ ? active_output_tex_ : output_texture_.Get();
@@ -165,6 +170,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depth_output_uav_[2];
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depth_output_srv_[2];
     ID3D11Texture2D* active_output_tex_ = nullptr;
+    ID3D11UnorderedAccessView* active_output_uav_ = nullptr;
     ID3D11ShaderResourceView* active_output_srv_ = nullptr;
     ID3D11Texture2D* active_depth_tex_ = nullptr;
     ID3D11ShaderResourceView* active_depth_srv_ = nullptr;

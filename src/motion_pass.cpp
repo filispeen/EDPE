@@ -550,6 +550,7 @@ bool MotionPass::ensureOutputs(UINT width, UINT height, bool needClassOutput, bo
         fg_dilated_h_ = 0;
 
         active_output_tex_ = nullptr;
+        active_output_uav_ = nullptr;
         active_output_srv_ = nullptr;
         active_depth_tex_ = nullptr;
         active_depth_srv_ = nullptr;
@@ -665,8 +666,11 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
     bool keepPrevCanonicalDepth,
     const MotionPassExternalOutputs* externalOutputs,
     bool conservativeReactive,
-    float viewmodelNearScale) {
+    float viewmodelNearScale,
+    bool hasNpcOrShipMotion,
+    bool writeDepthOutput) {
     active_output_tex_ = nullptr;
+    active_output_uav_ = nullptr;
     active_output_srv_ = nullptr;
     active_depth_tex_ = nullptr;
     active_depth_srv_ = nullptr;
@@ -696,7 +700,9 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
         (inSrv ? 1024 : 0) |
         (useEmissive ? 2048 : 0) |
         (holoMask != nullptr ? 4096 : 0) |
-        ((enableReactiveOutput && conservativeReactive) ? 8192 : 0);
+        ((enableReactiveOutput && conservativeReactive) ? 8192 : 0) |
+        ((useWeapon && hasNpcOrShipMotion) ? 16384 : 0) |
+        ((!writeDepthOutput && !keepPrevCanonicalDepth) ? 32768 : 0);
     // Precompute relative view-space transform M_rel = R_prev^T * R_now,
     // t_rel = R_prev^T * (t_now - t_prev) in double precision on CPU to avoid
     // float32 cancellation during translation and halve per-pixel ALU.
@@ -747,8 +753,8 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
     values[35] = prevJitterY;
     values[36] = std::isfinite(viewmodelNearScale) ? std::clamp(viewmodelNearScale, 0.05f, 1.0f) : 1.0f;
     values[37] = (std::isfinite(previous.depthB) && previous.depthB > 0.0f) ? previous.depthB : now.depthB;
-    values[38] = 0.0f;
-    values[39] = 0.0f;
+    values[38] = 1.0f / wf;
+    values[39] = 1.0f / hf;
     return renderInternal(depth,
         (prevDepth && !reset) ? prevDepth : nullptr,
         useWeapon ? weaponMotion : nullptr,
@@ -766,6 +772,7 @@ bool MotionPass::renderGpuCameras(ID3D11ShaderResourceView* depth,
     ID3D11ShaderResourceView* prevDepth,
     bool enableClassOutput) {
     active_output_tex_ = nullptr;
+    active_output_uav_ = nullptr;
     active_output_srv_ = nullptr;
     active_depth_tex_ = nullptr;
     active_depth_srv_ = nullptr;
@@ -814,6 +821,7 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     const CameraProjection* cpuNow,
     const CameraProjection* cpuPrev) {
     active_output_tex_ = nullptr;
+    active_output_uav_ = nullptr;
     active_output_srv_ = nullptr;
     active_depth_tex_ = nullptr;
     active_depth_srv_ = nullptr;
@@ -982,10 +990,12 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
          externalOutputs->depthTex != nullptr &&
          externalOutputs->depthUav != nullptr &&
          externalOutputs->depthSrv != nullptr);
+    const bool skipDepthOutput =
+        ((flags & 32768) != 0) && !keepPrevCanonicalDepth && !useExtDepth;
 
     ID3D11UnorderedAccessView* uavs[4] = {
         useExtMotion ? externalOutputs->motionUav : output_uav_.Get(),
-        useExtDepth ? externalOutputs->depthUav : depth_output_uav_[depth_write_idx_].Get(),
+        skipDepthOutput ? nullptr : (useExtDepth ? externalOutputs->depthUav : depth_output_uav_[depth_write_idx_].Get()),
         (enableClassOutput && class_output_uav_) ? class_output_uav_.Get() : nullptr,
         (enableReactiveOutput && reactive_output_uav_) ? reactive_output_uav_.Get() : nullptr
     };
@@ -1008,12 +1018,13 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     context_->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
     context_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
     active_output_tex_ = useExtMotion ? externalOutputs->motionTex : output_texture_.Get();
+    active_output_uav_ = useExtMotion ? externalOutputs->motionUav : output_uav_.Get();
     active_output_srv_ = useExtMotion ? externalOutputs->motionSrv : output_srv_.Get();
-    active_depth_tex_ = useExtDepth ? externalOutputs->depthTex : depth_output_texture_[depth_write_idx_].Get();
-    active_depth_srv_ = useExtDepth ? externalOutputs->depthSrv : depth_output_srv_[depth_write_idx_].Get();
-    if (!useExtDepth) {
+    active_depth_tex_ = skipDepthOutput ? nullptr : (useExtDepth ? externalOutputs->depthTex : depth_output_texture_[depth_write_idx_].Get());
+    active_depth_srv_ = skipDepthOutput ? nullptr : (useExtDepth ? externalOutputs->depthSrv : depth_output_srv_[depth_write_idx_].Get());
+    if (!useExtDepth && !skipDepthOutput) {
         depth_slot_valid_[depth_write_idx_] = true;
-    } else {
+    } else if (useExtDepth) {
         depth_slot_valid_[0] = false;
         depth_slot_valid_[1] = false;
         has_prev_canonical_depth_ = false;
@@ -1338,6 +1349,7 @@ bool MotionPass::dilateMotionForFg(ID3D11ShaderResourceView* srcDepthSrv,
 
 void MotionPass::clear(ID3D11DeviceContext* context) {
     active_output_tex_ = nullptr;
+    active_output_uav_ = nullptr;
     active_output_srv_ = nullptr;
     active_depth_tex_ = nullptr;
     active_depth_srv_ = nullptr;
