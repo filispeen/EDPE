@@ -1633,15 +1633,33 @@ int testCockpitTilesTwoPass(ID3D11Device* device, ID3D11DeviceContext* context, 
         {"EDPE_NO_LDS", "1"},
         {nullptr, nullptr},
     };
-    ComPtr<ID3DBlob> blobLds, blobNoLds;
+    ComPtr<ID3DBlob> blobLds, blobNoLds, blobNoLdsO3;
     ComPtr<ID3D11ComputeShader> csLds, csNoLds;
     if (FAILED(D3DCompile(edpe::kMotionShader, sizeof(edpe::kMotionShader) - 1, nullptr, macrosLds, nullptr,
             "cs_cockpit_tiles", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &blobLds, nullptr)) ||
         FAILED(D3DCompile(edpe::kMotionShader, sizeof(edpe::kMotionShader) - 1, nullptr, macrosNoLds, nullptr,
             "cs_cockpit_tiles", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &blobNoLds, nullptr)) ||
+        FAILED(D3DCompile(edpe::kMotionShader, sizeof(edpe::kMotionShader) - 1, nullptr, macrosNoLds, nullptr,
+            "cs_cockpit_tiles", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blobNoLdsO3, nullptr)) ||
         FAILED(device->CreateComputeShader(blobLds->GetBufferPointer(), blobLds->GetBufferSize(), nullptr, &csLds)) ||
         FAILED(device->CreateComputeShader(blobNoLds->GetBufferPointer(), blobNoLds->GetBufferSize(), nullptr, &csNoLds))) {
         return 330;
+    }
+    // CORE-OPT-07: verify EDPE_NO_LDS scalar bitmask emits zero dcl_indexableTemp at both -O1 and -O3.
+    {
+        ID3DBlob* checkBlobs[2] = {blobNoLds.Get(), blobNoLdsO3.Get()};
+        for (int b = 0; b < 2; ++b) {
+            ComPtr<ID3DBlob> disasm;
+            if (FAILED(D3DDisassemble(checkBlobs[b]->GetBufferPointer(), checkBlobs[b]->GetBufferSize(),
+                    0, nullptr, &disasm)) || !disasm) {
+                return 340 + b;
+            }
+            const std::string asmText(static_cast<const char*>(disasm->GetBufferPointer()),
+                                      disasm->GetBufferSize());
+            if (asmText.find("dcl_indexableTemp") != std::string::npos) {
+                return 342 + b;
+            }
+        }
     }
 
     D3D11_BUFFER_DESC cbDesc{40 * sizeof(float), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
@@ -1774,6 +1792,53 @@ int testCockpitTilesTwoPass(ID3D11Device* device, ID3D11DeviceContext* context, 
         return 333;
     }
 
+    // Case 5: valid pixels spread across all 8 row pairs (m0..m7, including (0,0) and (15,15)) + outlier.
+    std::array<std::uint16_t, W * H * 4> wmAllPairs{};
+    for (UINT dy = 0u; dy < 16u; ++dy) {
+        const UINT px = dy; // diagonal spans dx=0..15, dy=0..15, covering every pair 0..7
+        const UINT idx = (dy * W + px) * 4u;
+        wmAllPairs[idx + 0] = half(3.0f);
+        wmAllPairs[idx + 1] = half(-1.5f);
+        wmAllPairs[idx + 2] = half(0.25f);
+        wmAllPairs[idx + 3] = half(1.0f);
+    }
+    wmAllPairs[(0u * W + 15u) * 4u + 0] = half(55.0f);
+    wmAllPairs[(0u * W + 15u) * 4u + 1] = half(0.0f);
+    wmAllPairs[(0u * W + 15u) * 4u + 2] = half(0.25f);
+    wmAllPairs[(0u * W + 15u) * 4u + 3] = half(1.0f);
+
+    // Case 6: single valid pixel at (15, 15) -> m7 bit 31 only.
+    std::array<std::uint16_t, W * H * 4> wmCorner{};
+    {
+        const UINT idx = (15u * W + 15u) * 4u;
+        wmCorner[idx + 0] = half(-2.5f);
+        wmCorner[idx + 1] = half(4.0f);
+        wmCorner[idx + 2] = half(0.25f);
+        wmCorner[idx + 3] = half(1.0f);
+    }
+
+    // Case 7: non-multiple-of-16 dimensions (11x13) with poisoned outliers outside [0..10]x[0..12].
+    std::array<std::uint16_t, W * H * 4> wmPartial{};
+    for (UINT py = 0u; py < H; ++py) {
+        for (UINT px = 0u; px < W; ++px) {
+            const UINT idx = (py * W + px) * 4u;
+            if (px < 11u && py < 13u) {
+                if ((px == 0u && py == 0u) || (px == 10u && py == 12u) || (px == 5u && py == 7u)) {
+                    wmPartial[idx + 0] = half(2.0f);
+                    wmPartial[idx + 1] = half(1.0f);
+                    wmPartial[idx + 2] = half(0.25f);
+                    wmPartial[idx + 3] = half(1.0f);
+                }
+            } else {
+                // Out-of-bounds pixels must never be read or included.
+                wmPartial[idx + 0] = half(60.0f);
+                wmPartial[idx + 1] = half(-60.0f);
+                wmPartial[idx + 2] = half(0.25f);
+                wmPartial[idx + 3] = half(1.0f);
+            }
+        }
+    }
+
     ID3D11ComputeShader* variants[2] = {csLds.Get(), csNoLds.Get()};
     for (int v = 0; v < 2; ++v) {
         float t[4]{};
@@ -1811,6 +1876,31 @@ int testCockpitTilesTwoPass(ID3D11Device* device, ID3D11DeviceContext* context, 
         if (t[3] > 0.05f) return 379 + v * 10;
         if (!runTileCs(variants[v], dpFarSrv.Get(), 1024u, wmSkinned, t)) return 390 + v * 10;
         if (t[3] > 0.05f) return 391 + v * 10;
+        // Case 5: all 8 row pairs + outlier -> trimmed to (3, -1.5), cnt=16, w=1.
+        if (!runTileCs(variants[v], dpSrv.Get(), 0u, wmAllPairs, t)) return 392 + v * 10;
+        if (std::fabs(t[0] - 3.0f) > 0.1f || std::fabs(t[1] - (-1.5f)) > 0.1f ||
+            std::fabs(t[2] - 16.0f) > 0.5f || std::fabs(t[3] - 1.0f) > 0.05f) {
+            return 393 + v * 10;
+        }
+        // Case 6: single pixel (15, 15) -> (-2.5, 4.0), cnt=1, w=1.
+        if (!runTileCs(variants[v], dpSrv.Get(), 0u, wmCorner, t)) return 394 + v * 10;
+        if (std::fabs(t[0] - (-2.5f)) > 0.1f || std::fabs(t[1] - 4.0f) > 0.1f ||
+            std::fabs(t[2] - 1.0f) > 0.5f || std::fabs(t[3] - 1.0f) > 0.05f) {
+            return 395 + v * 10;
+        }
+        // Case 7: 11x13 partial edge tile -> (2.0, 1.0), cnt=3, w=1.
+        const float origW = cbVals[29];
+        const float origH = cbVals[30];
+        cbVals[29] = 11.0f;
+        cbVals[30] = 13.0f;
+        const bool partialOk = runTileCs(variants[v], dpSrv.Get(), 0u, wmPartial, t);
+        cbVals[29] = origW;
+        cbVals[30] = origH;
+        if (!partialOk) return 396 + v * 10;
+        if (std::fabs(t[0] - 2.0f) > 0.1f || std::fabs(t[1] - 1.0f) > 0.1f ||
+            std::fabs(t[2] - 3.0f) > 0.5f || std::fabs(t[3] - 1.0f) > 0.05f) {
+            return 397 + v * 10;
+        }
     }
 
     // Also verify end-to-end via MotionPass::render (LDS cockpit tile pass): uncovered cockpit pixel (15,15) gets (4,2).

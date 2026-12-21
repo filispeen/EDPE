@@ -151,27 +151,46 @@ void cs_cockpit_tiles(uint3 gid : SV_GroupID) {
     uint2 baseCoord = gid.xy * 16u;
     uint w = uint(info.y);
     uint h = uint(info.z);
+    // Store the 256-bit valid pixel mask in 8 scalar uint registers (2 rows of 16 px each).
+    // Avoid uint validMask[8] with dynamic indexing, which FXC SM 5.0 spills to dcl_indexableTemp.
+    uint m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u, m4 = 0u, m5 = 0u, m6 = 0u, m7 = 0u;
     [loop]
-    for (uint dy = 0u; dy < 16u; ++dy) {
-        uint py = baseCoord.y + dy;
-        if (py >= h) break;
+    for (uint pair = 0u; pair < 8u; ++pair) {
+        uint dyBase = pair * 2u;
+        if (baseCoord.y + dyBase >= h) break;
+        uint pairMask = 0u;
         [loop]
-        for (uint dx = 0u; dx < 16u; ++dx) {
-            uint px = baseCoord.x + dx;
-            if (px >= w) break;
-            uint st = sceneStencil.Load(int3(px, py, 0)).g;
-            if ((st & kCockpitStencilBit) != 0u) {
-                float4 nwm = weaponMotion.Load(int3(px, py, 0));
-                bool nValid = (nwm.w > 0.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq);
-                if (nValid) {
-                    float nd = sceneDepth.Load(int3(px, py, 0));
-                    nValid = (nd > minCockpitDepth && nd <= 1.0 && isfinite(nd));
-                }
-                if (nValid) {
-                    accum1 += float3(nwm.xy, 1.0);
+        for (uint r = 0u; r < 2u; ++r) {
+            uint py = baseCoord.y + dyBase + r;
+            if (py >= h) break;
+            uint rowShift = r * 16u;
+            [loop]
+            for (uint dx = 0u; dx < 16u; ++dx) {
+                uint px = baseCoord.x + dx;
+                if (px >= w) break;
+                uint st = sceneStencil.Load(int3(px, py, 0)).g;
+                if ((st & kCockpitStencilBit) != 0u) {
+                    float4 nwm = weaponMotion.Load(int3(px, py, 0));
+                    bool nValid = (nwm.w > 0.5 && all(isfinite(nwm.xy)) && dot(nwm.xy, nwm.xy) <= maxCockpitMvSq);
+                    if (nValid) {
+                        float nd = sceneDepth.Load(int3(px, py, 0));
+                        nValid = (nd > minCockpitDepth && nd <= 1.0 && isfinite(nd));
+                    }
+                    if (nValid) {
+                        accum1 += float3(nwm.xy, 1.0);
+                        pairMask |= (1u << (rowShift + dx));
+                    }
                 }
             }
         }
+        if (pair == 0u) m0 = pairMask;
+        else if (pair == 1u) m1 = pairMask;
+        else if (pair == 2u) m2 = pairMask;
+        else if (pair == 3u) m3 = pairMask;
+        else if (pair == 4u) m4 = pairMask;
+        else if (pair == 5u) m5 = pairMask;
+        else if (pair == 6u) m6 = pairMask;
+        else m7 = pairMask;
     }
     float cnt1 = accum1.z;
     if (cnt1 < 0.5) {
@@ -181,26 +200,24 @@ void cs_cockpit_tiles(uint3 gid : SV_GroupID) {
     float2 tileAvg = accum1.xy / cnt1;
     float3 accum2 = float3(0.0, 0.0, 0.0);
     [loop]
-    for (uint dy2 = 0u; dy2 < 16u; ++dy2) {
-        uint py = baseCoord.y + dy2;
-        if (py >= h) break;
+    for (uint pair2 = 0u; pair2 < 8u; ++pair2) {
+        uint mask = (pair2 == 0u) ? m0 :
+                    (pair2 == 1u) ? m1 :
+                    (pair2 == 2u) ? m2 :
+                    (pair2 == 3u) ? m3 :
+                    (pair2 == 4u) ? m4 :
+                    (pair2 == 5u) ? m5 :
+                    (pair2 == 6u) ? m6 : m7;
+        uint dyBase = pair2 * 2u;
         [loop]
-        for (uint dx2 = 0u; dx2 < 16u; ++dx2) {
-            uint px = baseCoord.x + dx2;
-            if (px >= w) break;
-            uint st = sceneStencil.Load(int3(px, py, 0)).g;
-            if ((st & kCockpitStencilBit) != 0u) {
-                float4 nwm = weaponMotion.Load(int3(px, py, 0));
-                bool nValid = (nwm.w > 0.5 && all(isfinite(nwm.xy)) &&
-                    dot(nwm.xy, nwm.xy) <= maxCockpitMvSq &&
-                    length(nwm.xy - tileAvg) <= outlierThresh);
-                if (nValid) {
-                    float nd = sceneDepth.Load(int3(px, py, 0));
-                    nValid = (nd > minCockpitDepth && nd <= 1.0 && isfinite(nd));
-                }
-                if (nValid) {
-                    accum2 += float3(nwm.xy, 1.0);
-                }
+        while (mask != 0u) {
+            uint bit = firstbitlow(mask);
+            mask &= (mask - 1u);
+            uint px = baseCoord.x + (bit & 15u);
+            uint py = baseCoord.y + dyBase + (bit >> 4u);
+            float4 nwm = weaponMotion.Load(int3(px, py, 0));
+            if (length(nwm.xy - tileAvg) <= outlierThresh) {
+                accum2 += float3(nwm.xy, 1.0);
             }
         }
     }
@@ -294,6 +311,7 @@ void cs_cockpit_tiles(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, u
     }
 }
 #endif
+)" R"(
 #else
 Texture2D<float4> cockpitTileTex : register(t5);
 Texture2D<float3> emissiveTex : register(t6);
