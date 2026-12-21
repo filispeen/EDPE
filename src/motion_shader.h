@@ -59,20 +59,47 @@ Texture2D<float> fgDilateDepth : register(t0);
 Texture2D<float2> fgDilateMotion : register(t1);
 RWTexture2D<float2> OutFgMotion : register(u0);
 
+#ifndef EDPE_NO_LDS
+groupshared float gsFgDilateDepth[100];
+#endif
+
 [numthreads(8, 8, 1)]
-void cs_fg_dilate_mvec(uint3 tid : SV_DispatchThreadID) {
+void cs_fg_dilate_mvec(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    int2 maxCoord = int2(max(int(info.y) - 1, 0), max(int(info.z) - 1, 0));
+#ifndef EDPE_NO_LDS
+    int2 tileOrigin = int2(gid.x * 8u, gid.y * 8u) - int2(1, 1);
+    // Explicit 2-step LDS load avoids [unroll] on runtime SV_GroupIndex bounds (Issue #33).
+    int2 lp0 = clamp(tileOrigin + int2(int(gi % 10u), int(gi / 10u)), int2(0, 0), maxCoord);
+    gsFgDilateDepth[gi] = fgDilateDepth.Load(int3(lp0, 0));
+    uint li1 = gi + 64u;
+    if (li1 < 100u) {
+        int2 lp1 = clamp(tileOrigin + int2(int(li1 % 10u), int(li1 / 10u)), int2(0, 0), maxCoord);
+        gsFgDilateDepth[li1] = fgDilateDepth.Load(int3(lp1, 0));
+    }
+    GroupMemoryBarrierWithGroupSync();
+#endif
     if (tid.x >= uint(info.y) || tid.y >= uint(info.z)) return;
     int2 pixCoord = int2(tid.xy);
-    int2 maxCoord = int2(int(info.y) - 1, int(info.z) - 1);
+#ifndef EDPE_NO_LDS
+    int lx = int(gtid.x) + 1;
+    int ly = int(gtid.y) + 1;
+    float centerD = gsFgDilateDepth[ly * 10 + lx];
+#else
     float centerD = fgDilateDepth.Load(int3(pixCoord, 0));
+#endif
     float bestD = (isfinite(centerD) && centerD > 0.0 && centerD <= 1.0) ? centerD : 0.0;
     int2 bestCoord = pixCoord;
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
             int2 sc = clamp(pixCoord + int2(dx, dy), int2(0, 0), maxCoord);
+#ifndef EDPE_NO_LDS
+            float d = gsFgDilateDepth[(ly + dy) * 10 + (lx + dx)];
+#else
             float d = fgDilateDepth.Load(int3(sc, 0));
+#endif
             if (isfinite(d) && d > bestD && d <= 1.0) {
                 bestD = d;
                 bestCoord = sc;

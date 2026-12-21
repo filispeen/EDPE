@@ -323,10 +323,13 @@ bool MotionPass::ensureFgDilateShader() {
             fg_dilate_cs_);
     }
 #endif
-    const D3D_SHADER_MACRO macrosDilate[] = {
-        {"EDPE_FG_DILATE_PASS", "1"},
-        {nullptr, nullptr},
-    };
+    D3D_SHADER_MACRO macrosDilate[3]{};
+    int macroCount = 0;
+    macrosDilate[macroCount++] = {"EDPE_FG_DILATE_PASS", "1"};
+    if (isWineRuntime()) {
+        macrosDilate[macroCount++] = {"EDPE_NO_LDS", "1"};
+    }
+    macrosDilate[macroCount] = {nullptr, nullptr};
     return compileMotionComputeShader(device_.Get(), macrosDilate, "cs_fg_dilate_mvec", L"cs_fg_dilate_mvec", fg_dilate_cs_);
 }
 
@@ -464,6 +467,7 @@ bool MotionPass::ensureFgDilatedOutput(UINT width, UINT height) {
     fg_dilated_srv_.Reset();
     fg_dilated_w_ = 0;
     fg_dilated_h_ = 0;
+    invalidateFgDilateValidationCache();
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
@@ -552,6 +556,7 @@ bool MotionPass::ensureOutputs(UINT width, UINT height, bool needClassOutput, bo
         fg_dilated_srv_.Reset();
         fg_dilated_w_ = 0;
         fg_dilated_h_ = 0;
+        invalidateFgDilateValidationCache();
 
         active_output_tex_ = nullptr;
         active_output_uav_ = nullptr;
@@ -1226,6 +1231,21 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     return true;
 }
 
+void MotionPass::invalidateFgDilateValidationCache() {
+    for (auto& entry : fg_dilate_valid_cache_) {
+        entry.device.Reset();
+        entry.depthSrv.Reset();
+        entry.motionSrv.Reset();
+        entry.outUav.Reset();
+        entry.depthRes.Reset();
+        entry.motionRes.Reset();
+        entry.width = 0;
+        entry.height = 0;
+        entry.valid = false;
+    }
+    fg_dilate_valid_next_ = 0;
+}
+
 bool MotionPass::dilateMotionForFg(ID3D11ShaderResourceView* srcDepthSrv,
                                    ID3D11ShaderResourceView* srcMotionSrv,
                                    UINT width, UINT height,
@@ -1235,58 +1255,90 @@ bool MotionPass::dilateMotionForFg(ID3D11ShaderResourceView* srcDepthSrv,
         return false;
     }
 
-    D3D11_SHADER_RESOURCE_VIEW_DESC depthSrvDesc{};
-    srcDepthSrv->GetDesc(&depthSrvDesc);
-    if (depthSrvDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
-        (depthSrvDesc.Format != DXGI_FORMAT_R32_FLOAT &&
-         depthSrvDesc.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS &&
-         depthSrvDesc.Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)) {
-        return false;
-    }
-
-    D3D11_SHADER_RESOURCE_VIEW_DESC motionSrvDesc{};
-    srcMotionSrv->GetDesc(&motionSrvDesc);
-    if (motionSrvDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
-        motionSrvDesc.Format != DXGI_FORMAT_R16G16_FLOAT) {
-        return false;
-    }
-
-    auto validateTex2d = [&](ID3D11Resource* res) -> bool {
-        if (!res) return false;
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
-        if (FAILED(res->QueryInterface(IID_PPV_ARGS(&tex))) || !tex) return false;
-        Microsoft::WRL::ComPtr<ID3D11Device> owner;
-        tex->GetDevice(&owner);
-        if (owner.Get() != device_.Get()) return false;
-        D3D11_TEXTURE2D_DESC td{};
-        tex->GetDesc(&td);
-        return td.Width == width && td.Height == height &&
-               td.MipLevels == 1 && td.ArraySize == 1 && td.SampleDesc.Count == 1;
-    };
-
     Microsoft::WRL::ComPtr<ID3D11Resource> depthRes;
-    srcDepthSrv->GetResource(&depthRes);
     Microsoft::WRL::ComPtr<ID3D11Resource> motionRes;
-    srcMotionSrv->GetResource(&motionRes);
-    if (!validateTex2d(depthRes.Get()) || !validateTex2d(motionRes.Get())) {
-        return false;
+    bool cacheHit = false;
+    for (const auto& entry : fg_dilate_valid_cache_) {
+        if (entry.valid &&
+            entry.device.Get() == device_.Get() &&
+            entry.depthSrv.Get() == srcDepthSrv &&
+            entry.motionSrv.Get() == srcMotionSrv &&
+            entry.outUav.Get() == externalOutUav &&
+            entry.width == width &&
+            entry.height == height) {
+            depthRes = entry.depthRes;
+            motionRes = entry.motionRes;
+            cacheHit = true;
+            ++fg_dilate_valid_hits_;
+            break;
+        }
     }
 
-    Microsoft::WRL::ComPtr<ID3D11Resource> outRes;
-    if (externalOutUav != nullptr) {
-        D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-        externalOutUav->GetDesc(&uavDesc);
-        if (uavDesc.ViewDimension != D3D11_UAV_DIMENSION_TEXTURE2D ||
-            uavDesc.Format != DXGI_FORMAT_R16G16_FLOAT) {
+    if (!cacheHit) {
+        ++fg_dilate_valid_misses_;
+        D3D11_SHADER_RESOURCE_VIEW_DESC depthSrvDesc{};
+        srcDepthSrv->GetDesc(&depthSrvDesc);
+        if (depthSrvDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
+            (depthSrvDesc.Format != DXGI_FORMAT_R32_FLOAT &&
+             depthSrvDesc.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS &&
+             depthSrvDesc.Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)) {
             return false;
         }
-        externalOutUav->GetResource(&outRes);
-        if (!validateTex2d(outRes.Get())) {
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC motionSrvDesc{};
+        srcMotionSrv->GetDesc(&motionSrvDesc);
+        if (motionSrvDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
+            motionSrvDesc.Format != DXGI_FORMAT_R16G16_FLOAT) {
             return false;
         }
-        if (outRes.Get() == depthRes.Get() || outRes.Get() == motionRes.Get()) {
+
+        auto validateTex2d = [&](ID3D11Resource* res) -> bool {
+            if (!res) return false;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+            if (FAILED(res->QueryInterface(IID_PPV_ARGS(&tex))) || !tex) return false;
+            Microsoft::WRL::ComPtr<ID3D11Device> owner;
+            tex->GetDevice(&owner);
+            if (owner.Get() != device_.Get()) return false;
+            D3D11_TEXTURE2D_DESC td{};
+            tex->GetDesc(&td);
+            return td.Width == width && td.Height == height &&
+                   td.MipLevels == 1 && td.ArraySize == 1 && td.SampleDesc.Count == 1;
+        };
+
+        srcDepthSrv->GetResource(&depthRes);
+        srcMotionSrv->GetResource(&motionRes);
+        if (!validateTex2d(depthRes.Get()) || !validateTex2d(motionRes.Get())) {
             return false;
         }
+
+        if (externalOutUav != nullptr) {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+            externalOutUav->GetDesc(&uavDesc);
+            if (uavDesc.ViewDimension != D3D11_UAV_DIMENSION_TEXTURE2D ||
+                uavDesc.Format != DXGI_FORMAT_R16G16_FLOAT) {
+                return false;
+            }
+            Microsoft::WRL::ComPtr<ID3D11Resource> outRes;
+            externalOutUav->GetResource(&outRes);
+            if (!validateTex2d(outRes.Get())) {
+                return false;
+            }
+            if (outRes.Get() == depthRes.Get() || outRes.Get() == motionRes.Get()) {
+                return false;
+            }
+        }
+
+        FgDilateValidationEntry& slot = fg_dilate_valid_cache_[fg_dilate_valid_next_];
+        slot.device = device_;
+        slot.depthSrv = srcDepthSrv;
+        slot.motionSrv = srcMotionSrv;
+        slot.outUav = externalOutUav;
+        slot.depthRes = depthRes;
+        slot.motionRes = motionRes;
+        slot.width = width;
+        slot.height = height;
+        slot.valid = true;
+        fg_dilate_valid_next_ = (fg_dilate_valid_next_ + 1) % kFgDilateValidationCacheSize;
     }
 
     if (!ensureFgDilateShader()) {
@@ -1359,6 +1411,7 @@ void MotionPass::clear(ID3D11DeviceContext* context) {
     active_depth_srv_ = nullptr;
     depth_slot_valid_[0] = depth_slot_valid_[1] = false;
     has_prev_canonical_depth_ = false;
+    invalidateFgDilateValidationCache();
     if (!context) return;
     const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (fg_dilated_uav_) {

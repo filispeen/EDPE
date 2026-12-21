@@ -100,6 +100,8 @@ public:
                            bool preserveContextState = false);
     ID3D11Texture2D* fgDilatedMotionTexture() const { return fg_dilated_tex_.Get(); }
     ID3D11ShaderResourceView* fgDilatedMotion() const { return fg_dilated_srv_.Get(); }
+    uint64_t fgDilateValidationHits() const { return fg_dilate_valid_hits_; }
+    uint64_t fgDilateValidationMisses() const { return fg_dilate_valid_misses_; }
     void clear(ID3D11DeviceContext* context);
     static bool hasPrecompiledShaders();
     static bool isDiagEnabled();
@@ -118,6 +120,7 @@ private:
         bool needPrevCanonicalDepth = false);
     bool ensureCockpitTileTexture(UINT width, UINT height);
     bool ensureFgDilatedOutput(UINT width, UINT height);
+    void invalidateFgDilateValidationCache();
     bool renderInternal(ID3D11ShaderResourceView* depth,
         ID3D11ShaderResourceView* prevDepth,
         ID3D11ShaderResourceView* weaponMotion,
@@ -192,6 +195,23 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> fg_dilated_srv_;
     UINT fg_dilated_w_ = 0;
     UINT fg_dilated_h_ = 0;
+
+    struct FgDilateValidationEntry {
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depthSrv;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motionSrv;
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> outUav;
+        Microsoft::WRL::ComPtr<ID3D11Resource> depthRes;
+        Microsoft::WRL::ComPtr<ID3D11Resource> motionRes;
+        UINT width = 0;
+        UINT height = 0;
+        bool valid = false;
+    };
+    static constexpr std::size_t kFgDilateValidationCacheSize = 8;
+    FgDilateValidationEntry fg_dilate_valid_cache_[kFgDilateValidationCacheSize]{};
+    std::size_t fg_dilate_valid_next_ = 0;
+    uint64_t fg_dilate_valid_hits_ = 0;
+    uint64_t fg_dilate_valid_misses_ = 0;
 
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cached_stencil_srv_[2];
     ID3D11Resource* cached_stencil_res_[2] = {nullptr, nullptr};

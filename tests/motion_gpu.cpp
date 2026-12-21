@@ -3205,6 +3205,151 @@ int testFgDilateMvec(ID3D11Device* device, ID3D11DeviceContext* context) {
     if (dilatePass.dilateMotionForFg(badSrv.Get(), mSrv.Get(), W, H, nullptr, false)) return 379;
     if (dilatePass.dilateMotionForFg(dSrv.Get(), badSrv.Get(), W, H, nullptr, false)) return 380;
 
+    // 5. Validation cache hit/miss tracking and invalidation across clear() and new UAVs.
+    {
+        dilatePass.clear(context);
+        const uint64_t hitsBefore = dilatePass.fgDilateValidationHits();
+        const uint64_t missesBefore = dilatePass.fgDilateValidationMisses();
+        if (!dilatePass.dilateMotionForFg(dSrv.Get(), mSrv.Get(), W, H, extUav.Get(), false)) return 382;
+        if (dilatePass.fgDilateValidationMisses() != missesBefore + 1 ||
+            dilatePass.fgDilateValidationHits() != hitsBefore) return 383;
+        if (!dilatePass.dilateMotionForFg(dSrv.Get(), mSrv.Get(), W, H, extUav.Get(), false)) return 384;
+        if (dilatePass.fgDilateValidationHits() != hitsBefore + 1 ||
+            dilatePass.fgDilateValidationMisses() != missesBefore + 1) return 385;
+
+        ComPtr<ID3D11Texture2D> extTex2;
+        ComPtr<ID3D11UnorderedAccessView> extUav2;
+        if (FAILED(device->CreateTexture2D(&mDesc, nullptr, &extTex2)) ||
+            FAILED(device->CreateUnorderedAccessView(extTex2.Get(), nullptr, &extUav2))) {
+            return 386;
+        }
+        if (!dilatePass.dilateMotionForFg(dSrv.Get(), mSrv.Get(), W, H, extUav2.Get(), false)) return 387;
+        if (dilatePass.fgDilateValidationMisses() != missesBefore + 2) return 388;
+        if (!dilatePass.dilateMotionForFg(dSrv.Get(), mSrv.Get(), W, H, extUav.Get(), false)) return 389;
+        if (dilatePass.fgDilateValidationHits() != hitsBefore + 2) return 390;
+
+        // clear() must invalidate cached validation entries.
+        dilatePass.clear(context);
+        if (!dilatePass.dilateMotionForFg(dSrv.Get(), mSrv.Get(), W, H, extUav.Get(), false)) return 391;
+        if (dilatePass.fgDilateValidationMisses() != missesBefore + 3) return 392;
+    }
+
+    // 6. Parity between 10x10 LDS and EDPE_NO_LDS=1 (9-load) variants on non-multiple-of-8 size (13x11).
+    {
+        constexpr UINT pW = 13, pH = 11;
+        std::vector<float> pDepth(pW * pH, 0.0f);
+        std::vector<std::uint16_t> pMv(pW * pH * 2, 0);
+        for (UINT y = 0; y < pH; ++y) {
+            for (UINT x = 0; x < pW; ++x) {
+                const UINT idx = y * pW + x;
+                pDepth[idx] = 0.001f * static_cast<float>((x * 7u + y * 13u) % 100u);
+                pMv[idx * 2 + 0] = half(static_cast<float>(x) - 6.0f);
+                pMv[idx * 2 + 1] = half(static_cast<float>(y) - 5.0f);
+            }
+        }
+        // Edge peaks, center min/max, 0 depth, NaN depth, >1 depth, NaN/Inf motion
+        pDepth[0] = 0.99f;
+        pDepth[pW - 1] = 0.0f;
+        pDepth[(pH - 1) * pW + (pW - 1)] = 1.0f;
+        pDepth[5 * pW + 6] = 0.95f;
+        pDepth[2 * pW + 9] = std::numeric_limits<float>::quiet_NaN();
+        pDepth[8 * pW + 10] = 1.5f;
+        pDepth[9 * pW + 2] = 0.0f;
+        pMv[(9 * pW + 2) * 2 + 0] = 0x7E00u; // fp16 NaN
+        pMv[(9 * pW + 2) * 2 + 1] = 0x7C00u; // fp16 +Inf
+
+        D3D11_TEXTURE2D_DESC pdDesc{pW, pH, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                                    D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        D3D11_SUBRESOURCE_DATA pdInit{pDepth.data(), pW * sizeof(float), 0};
+        D3D11_TEXTURE2D_DESC pmDesc{pW, pH, 1, 1, DXGI_FORMAT_R16G16_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0};
+        D3D11_SUBRESOURCE_DATA pmInit{pMv.data(), pW * 2 * sizeof(std::uint16_t), 0};
+        D3D11_TEXTURE2D_DESC prbDesc{pW, pH, 1, 1, DXGI_FORMAT_R16G16_FLOAT, {1, 0}, D3D11_USAGE_STAGING,
+                                     0, D3D11_CPU_ACCESS_READ, 0};
+
+        ComPtr<ID3D11Texture2D> pdTex, pmTex, outLdsTex, outNoLdsTex, prbTex;
+        ComPtr<ID3D11ShaderResourceView> pdSrv, pmSrv;
+        ComPtr<ID3D11UnorderedAccessView> outLdsUav, outNoLdsUav;
+        if (FAILED(device->CreateTexture2D(&pdDesc, &pdInit, &pdTex)) ||
+            FAILED(device->CreateShaderResourceView(pdTex.Get(), nullptr, &pdSrv)) ||
+            FAILED(device->CreateTexture2D(&pmDesc, &pmInit, &pmTex)) ||
+            FAILED(device->CreateShaderResourceView(pmTex.Get(), nullptr, &pmSrv)) ||
+            FAILED(device->CreateTexture2D(&pmDesc, nullptr, &outLdsTex)) ||
+            FAILED(device->CreateUnorderedAccessView(outLdsTex.Get(), nullptr, &outLdsUav)) ||
+            FAILED(device->CreateTexture2D(&pmDesc, nullptr, &outNoLdsTex)) ||
+            FAILED(device->CreateUnorderedAccessView(outNoLdsTex.Get(), nullptr, &outNoLdsUav)) ||
+            FAILED(device->CreateTexture2D(&prbDesc, nullptr, &prbTex))) {
+            return 393;
+        }
+
+        auto compileVariant = [&](bool noLds, ComPtr<ID3D11ComputeShader>& outCs) -> bool {
+            D3D_SHADER_MACRO macros[3]{};
+            int n = 0;
+            macros[n++] = {"EDPE_FG_DILATE_PASS", "1"};
+            if (noLds) macros[n++] = {"EDPE_NO_LDS", "1"};
+            macros[n] = {nullptr, nullptr};
+            ComPtr<ID3DBlob> code, err;
+            if (FAILED(D3DCompile(edpe::kMotionShader, sizeof(edpe::kMotionShader) - 1, nullptr,
+                    macros, nullptr, "cs_fg_dilate_mvec", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err))) {
+                return false;
+            }
+            return SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &outCs));
+        };
+
+        ComPtr<ID3D11ComputeShader> csLds, csNoLds;
+        if (!compileVariant(false, csLds) || !compileVariant(true, csNoLds)) return 394;
+
+        float cbVals[40]{};
+        cbVals[29] = static_cast<float>(pW);
+        cbVals[30] = static_cast<float>(pH);
+        D3D11_BUFFER_DESC cbDesc{sizeof(cbVals), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        D3D11_SUBRESOURCE_DATA cbInit{cbVals, 0, 0};
+        ComPtr<ID3D11Buffer> cb;
+        if (FAILED(device->CreateBuffer(&cbDesc, &cbInit, &cb))) return 395;
+
+        auto runVariant = [&](ID3D11ComputeShader* cs, ID3D11UnorderedAccessView* uav) {
+            ID3D11Buffer* cbs[1] = {cb.Get()};
+            ID3D11ShaderResourceView* srvs[2] = {pdSrv.Get(), pmSrv.Get()};
+            context->CSSetShader(cs, nullptr, 0);
+            context->CSSetConstantBuffers(0, 1, cbs);
+            context->CSSetShaderResources(0, 2, srvs);
+            context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+            context->Dispatch((pW + 7u) / 8u, (pH + 7u) / 8u, 1u);
+            ID3D11UnorderedAccessView* nullUav = nullptr;
+            ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
+            context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+            context->CSSetShaderResources(0, 2, nullSrvs);
+            context->CSSetShader(nullptr, nullptr, 0);
+        };
+        runVariant(csLds.Get(), outLdsUav.Get());
+        runVariant(csNoLds.Get(), outNoLdsUav.Get());
+
+        if (!dilatePass.dilateMotionForFg(pdSrv.Get(), pmSrv.Get(), pW, pH, nullptr, false)) return 396;
+
+        auto readAll = [&](ID3D11Texture2D* tex, std::vector<std::uint32_t>& out) -> bool {
+            context->CopyResource(prbTex.Get(), tex);
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (FAILED(context->Map(prbTex.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+            out.resize(pW * pH);
+            for (UINT y = 0; y < pH; ++y) {
+                std::memcpy(out.data() + y * pW,
+                            static_cast<const std::uint8_t*>(m.pData) + y * m.RowPitch,
+                            pW * sizeof(std::uint32_t));
+            }
+            context->Unmap(prbTex.Get(), 0);
+            return true;
+        };
+
+        std::vector<std::uint32_t> ldsOut, noLdsOut, passOut;
+        if (!readAll(outLdsTex.Get(), ldsOut) ||
+            !readAll(outNoLdsTex.Get(), noLdsOut) ||
+            !readAll(dilatePass.fgDilatedMotionTexture(), passOut)) {
+            return 397;
+        }
+        if (ldsOut != noLdsOut) return 398;
+        if (passOut != ldsOut) return 399;
+    }
+
     return 0;
 }
 
