@@ -14602,6 +14602,20 @@ static DXGI_FORMAT s_direct_color_fmt = DXGI_FORMAT_UNKNOWN;
 static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_direct_color_srv;
 static Microsoft::WRL::ComPtr<ID3D11Texture2D> s_dlss_output_texture;
 static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_dlss_output_srv;
+static Microsoft::WRL::ComPtr<ID3D11DeviceContext> s_cached_ctx4_owner;
+static Microsoft::WRL::ComPtr<ID3D11DeviceContext4> s_cached_ctx4;
+static bool s_cached_ctx4_queried = false;
+
+static ID3D11DeviceContext4* getCachedDeviceContext4(ID3D11DeviceContext* context) {
+    if (!context) return nullptr;
+    if (!s_cached_ctx4_queried || s_cached_ctx4_owner.Get() != context) {
+        s_cached_ctx4.Reset();
+        s_cached_ctx4_owner = context;
+        s_cached_ctx4_queried = true;
+        context->QueryInterface(IID_PPV_ARGS(&s_cached_ctx4));
+    }
+    return s_cached_ctx4.Get();
+}
 static Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_backbuffer_rtv;
 static ID3D11Texture2D* s_cached_backbuffer_ptr = nullptr;
 static Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_debug_backbuffer_rtv;
@@ -15436,6 +15450,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_backbuffer_rtv.Reset();
         s_backbuffer_uav.Reset();
         s_cached_backbuffer_ptr = nullptr;
+        s_cached_ctx4.Reset();
+        s_cached_ctx4_owner.Reset();
+        s_cached_ctx4_queried = false;
         resetTemporalPathDebounce();
         edpe::UiLayer::instance().shutdown();
         resetHudMaskResources(nullptr);
@@ -16036,14 +16053,13 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 edpe::MotionPassExternalOutputs extMotionOut{};
                 const edpe::MotionPassExternalOutputs* extMotionPtr = nullptr;
                 {
-                    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> ctx4;
-                    if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&ctx4))) && ctx4) {
+                    if (ID3D11DeviceContext4* ctx4 = getCachedDeviceContext4(context)) {
                         const bool extFromUpscaler = upscaler.acquireSharedMotionDepthSlot(
-                            ctx4.Get(), depthDesc.Width, depthDesc.Height, &extMotionOut);
+                            ctx4, depthDesc.Width, depthDesc.Height, &extMotionOut);
                         const bool extFromFg =
                             !extFromUpscaler && fgRt.isMotionNeeded() &&
                             edpe::FgRuntime::instance().acquireSharedMotionDepthSlot(
-                                ctx4.Get(), depthDesc.Width, depthDesc.Height, &extMotionOut);
+                                ctx4, depthDesc.Width, depthDesc.Height, &extMotionOut);
                         if (extFromUpscaler || extFromFg) {
                             if (wantFgDilate && extFromFg && extMotionOut.motionUav && extMotionOut.motionTex) {
                                 fgDilateOutUav = extMotionOut.motionUav;
@@ -21387,6 +21403,9 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_observed_display_dsv_height.store(0, std::memory_order_relaxed);
         s_observed_display_dsv_frame.store(~0ull, std::memory_order_relaxed);
         s_cached_backbuffer_ptr = nullptr;
+        s_cached_ctx4.Reset();
+        s_cached_ctx4_owner.Reset();
+        s_cached_ctx4_queried = false;
         s_debug_backbuffer_rtv.Reset();
         s_debug_cached_backbuffer = nullptr;
         s_hud_debug_backbuffer_rtv.Reset();

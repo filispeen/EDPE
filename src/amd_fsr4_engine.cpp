@@ -214,7 +214,27 @@ struct Fsr4Engine::Impl {
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> depthCs;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> ownDepthSrv;
     ID3D11Texture2D* ownDepthSrvSource = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> cachedCtx4Owner;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> cachedCtx4;
+    bool cachedCtx4Queried = false;
     unsigned evalCount = 0;
+
+    void resetCachedContext4() {
+        cachedCtx4.Reset();
+        cachedCtx4Owner.Reset();
+        cachedCtx4Queried = false;
+    }
+
+    ID3D11DeviceContext4* resolveContext4(ID3D11DeviceContext* context) {
+        if (!context) return nullptr;
+        if (!cachedCtx4Queried || cachedCtx4Owner.Get() != context) {
+            cachedCtx4.Reset();
+            cachedCtx4Owner = context;
+            cachedCtx4Queried = true;
+            context->QueryInterface(IID_PPV_ARGS(&cachedCtx4));
+        }
+        return cachedCtx4.Get();
+    }
     bool allowZeroCopyOutput = false;
     bool lastEvalZeroCopy = false;
     uint32_t lastOutputSlot = UINT32_MAX;
@@ -516,7 +536,9 @@ struct Fsr4Engine::Impl {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> keepInMotion(in.motionVectors);
         if (!ensureResources(in, colorDesc, motionDesc, destDesc)) return false;
 
-        if (FAILED(context->QueryInterface(IID_PPV_ARGS(&ctx4)))) { setError(L"ID3D11DeviceContext4 unavailable"); return false; }
+        ID3D11DeviceContext4* resolvedCtx4 = resolveContext4(context);
+        if (!resolvedCtx4) { setError(L"ID3D11DeviceContext4 unavailable"); return false; }
+        ctx4 = resolvedCtx4;
         return true;
     }
 
@@ -683,6 +705,7 @@ void Fsr4Engine::releaseResources() {
     impl_->destroyResources();
     impl_->ownDepthSrv.Reset();
     impl_->ownDepthSrvSource = nullptr;
+    impl_->resetCachedContext4();
     impl_->resetPending = true;
 }
 
@@ -693,6 +716,7 @@ void Fsr4Engine::shutdown() {
     impl_->depthCs.Reset();
     impl_->ownDepthSrv.Reset();
     impl_->ownDepthSrvSource = nullptr;
+    impl_->resetCachedContext4();
     impl_->bridge.shutdown();
     impl_->device.Reset();
     impl_->evalCount = 0;
