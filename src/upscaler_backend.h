@@ -298,6 +298,7 @@ public:
         uint32_t renderWidth, uint32_t renderHeight,
         uint32_t outputWidth, uint32_t outputHeight) const override;
 
+    void setPreferredOutputFormat(DXGI_FORMAT fmt) { preferredOutputFormat_ = fmt; }
     ID3D11Texture2D* latestOutputTexture() const { return pass_.latestOutputTexture(); }
     ID3D11ShaderResourceView* latestOutputSrv() const { return pass_.latestOutputSrv(); }
     ID3D11Texture2D* latestDisplayTexture() const { return pass_.latestDisplayTexture(); }
@@ -305,6 +306,7 @@ public:
 
 private:
     TaaPass pass_;
+    DXGI_FORMAT preferredOutputFormat_ = DXGI_FORMAT_UNKNOWN;
     ID3D11Device* device_ = nullptr;
     ID3D11Texture2D* cachedColorTex_ = nullptr;
     uint32_t cachedColorW_ = 0;
@@ -467,7 +469,10 @@ public:
     void setFsrVelocityFactor(float factor);
     float getFsrVelocityFactor() const;
 
-    void setTaaOutputFormat(DXGI_FORMAT fmt) { taaBackend_.setPreferredOutputFormat(fmt); }
+    void setTaaOutputFormat(DXGI_FORMAT fmt) {
+        taaBackend_.setPreferredOutputFormat(fmt);
+        basicTaaBackend_.setPreferredOutputFormat(fmt);
+    }
     void setTaaSettings(const TaaSettings& settings) { taaBackend_.setSettings(settings); }
     const TaaSettings& getTaaSettings() const { return taaBackend_.getSettings(); }
     void setDittoSrSettings(const DittoSrSettings& settings) { dittoSrBackend_.setSettings(settings); }

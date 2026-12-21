@@ -67,7 +67,8 @@ public:
         bool reset,
         uint32_t renderWidth = 0,
         uint32_t renderHeight = 0,
-        bool callerRestoresState = true);
+        bool callerRestoresState = true,
+        DXGI_FORMAT preferredFormat = DXGI_FORMAT_UNKNOWN);
 
     void resetHistory() {
         resetRequested_ = true;
@@ -100,13 +101,19 @@ private:
     ID3D11Device* device_ = nullptr;
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> prepassCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> prepassSdrCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> patchDivCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> patchDivSdrCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> resolveCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> resolveSdrCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> postRcasCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> postRcasSdrCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> debugCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> basicResolveCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> basicResolveSdrCs_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> blitVs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> blitPs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> blitSdrPs_;
 
     Microsoft::WRL::ComPtr<ID3D11SamplerState> linearSampler_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> pointSampler_;
@@ -117,10 +124,13 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> blitCb_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> basicResolveCb_;
 
-    // Render-resolution buffers (ping-ponged prepass + half-res patch divergence)
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> prepassTex_[2];
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> prepassSrv_[2];
-    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> prepassUav_[2];
+    // Render-resolution buffers (ping-ponged MV prepass + single packed meta + quarter-res patch divergence)
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> prepassMvTex_[2];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> prepassMvSrv_[2];
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> prepassMvUav_[2];
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> prepassMetaTex_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> prepassMetaSrv_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> prepassMetaUav_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> patchDivTex_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> patchDivSrv_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> patchDivUav_;
@@ -165,6 +175,7 @@ private:
     uint32_t cachedColorDescW_ = 0;
     uint32_t cachedColorDescH_ = 0;
     bool cachedColorIsFloat_ = false;
+    bool supportsR10G10B10A2Uav_ = false;
     bool resetRequested_ = true;
     uint32_t framesSinceReset_ = 0;
 };

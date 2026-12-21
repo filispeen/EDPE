@@ -16409,16 +16409,19 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             !s_hud_debug_view.load(std::memory_order_relaxed) &&
             !taaDeferredSharpen;
 
-        const bool useTaaZeroCopy =
-            !directTaaToBackbuffer &&
-            (activeBackend == edpe::UpscalerBackend::Taa || activeBackend == edpe::UpscalerBackend::BasicTaa) &&
-            !isHdrColor &&
-            (outFormat == edpe::TaaPass::kHistoryFormat) &&
-            !s_cmp_seq.active &&
-            !s_hud_debug_view.load(std::memory_order_relaxed);
-        if (useTaaZeroCopy) {
+        const bool isAnyTaa =
+            (activeBackend == edpe::UpscalerBackend::Taa || activeBackend == edpe::UpscalerBackend::BasicTaa);
+        if (isAnyTaa) {
             upscaler.setTaaOutputFormat(outFormat);
         }
+        const bool useTaaZeroCopy =
+            !directTaaToBackbuffer &&
+            isAnyTaa &&
+            !isHdrColor &&
+            !fg_active &&
+            (outFormat == edpe::TaaPass::kHistoryFormat || willCompositeUi) &&
+            !s_cmp_seq.active &&
+            !s_hud_debug_view.load(std::memory_order_relaxed);
         const bool allowBridgeZeroCopy =
             (activeBackend == edpe::UpscalerBackend::AmdFsr || activeBackend == edpe::UpscalerBackend::IntelXess) &&
             !isHdrColor &&

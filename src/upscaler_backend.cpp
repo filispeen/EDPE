@@ -1241,7 +1241,9 @@ bool BasicTaaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
         inputs.jitterY,
         inputs.reset,
         inputs.renderWidth,
-        inputs.renderHeight);
+        inputs.renderHeight,
+        /*callerRestoresState=*/true,
+        preferredOutputFormat_);
 }
 
 void BasicTaaUpscalerBackend::resetHistory() {

@@ -77,7 +77,8 @@ bool isWineRuntimeTaa() {
 
 bool compileTaaShaderBlob(const char* source, size_t sourceLen,
                           const char* entryPoint, const char* profile,
-                          Microsoft::WRL::ComPtr<ID3DBlob>& outBlob) {
+                          Microsoft::WRL::ComPtr<ID3DBlob>& outBlob,
+                          bool sdrFast = false) {
     Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
     // Compile with -O1 on Wine/Proton for d3dcompiler_47 (vkd3d-shader) safety, -O3 on native Windows.
     const UINT compileFlags = isWineRuntimeTaa()
@@ -85,12 +86,17 @@ bool compileTaaShaderBlob(const char* source, size_t sourceLen,
         : D3DCOMPILE_OPTIMIZATION_LEVEL3;
     // vkd3d-shader 1.19 (Wine/Proton) does not yet implement indexed TGSM (groupshared) stores
     // (E5017); disable LDS tile caches under Wine while keeping them active on native Windows (Issue #33).
-    const D3D_SHADER_MACRO wineMacros[] = {
-        {"EDPE_NO_LDS", "1"},
-        {nullptr, nullptr}
-    };
-    const D3D_SHADER_MACRO* macros = isWineRuntimeTaa() ? wineMacros : nullptr;
-    const HRESULT hr = edpe::compileShaderCached(source, sourceLen, nullptr, macros, nullptr,
+    D3D_SHADER_MACRO macros[3]{};
+    int mc = 0;
+    if (isWineRuntimeTaa()) {
+        macros[mc++] = {"EDPE_NO_LDS", "1"};
+    }
+    if (sdrFast) {
+        macros[mc++] = {"EDPE_TAA_SDR", "1"};
+    }
+    macros[mc] = {nullptr, nullptr};
+    const HRESULT hr = edpe::compileShaderCached(source, sourceLen, nullptr,
+        (mc > 0) ? macros : nullptr, nullptr,
         entryPoint, profile, compileFlags, 0, &outBlob, &errBlob);
     if (FAILED(hr) || !outBlob) {
         wchar_t errWide[256]{};
@@ -262,6 +268,44 @@ bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context, boo
         }
     }
 
+    // Optional fast SDR shader variants (fail open to HDR variants if compile fails).
+    {
+        Microsoft::WRL::ComPtr<ID3DBlob> bSdr, psSdr;
+        if (compileTaaShaderBlob(kBasicTaaResolveShader, sizeof(kBasicTaaResolveShader) - 1, "cs_basic_taa_resolve", "cs_5_0", bSdr, true)) {
+            if (FAILED(device->CreateComputeShader(bSdr->GetBufferPointer(), bSdr->GetBufferSize(), nullptr, &basicResolveSdrCs_))) {
+                basicResolveSdrCs_.Reset();
+            }
+        }
+        if (compileTaaShaderBlob(kTaaBlitShader, sizeof(kTaaBlitShader) - 1, "ps_taa_blit", "ps_5_0", psSdr, true)) {
+            if (FAILED(device->CreatePixelShader(psSdr->GetBufferPointer(), psSdr->GetBufferSize(), nullptr, &blitSdrPs_))) {
+                blitSdrPs_.Reset();
+            }
+        }
+        if (!basicOnly) {
+            Microsoft::WRL::ComPtr<ID3DBlob> preSdr, divSdr, resSdr, rcasSdr;
+            if (compileTaaShaderBlob(kTaaPrepassShader, sizeof(kTaaPrepassShader) - 1, "cs_taa_prepass", "cs_5_0", preSdr, true)) {
+                if (FAILED(device->CreateComputeShader(preSdr->GetBufferPointer(), preSdr->GetBufferSize(), nullptr, &prepassSdrCs_))) {
+                    prepassSdrCs_.Reset();
+                }
+            }
+            if (compileTaaShaderBlob(kTaaPatchDivShader, sizeof(kTaaPatchDivShader) - 1, "cs_taa_patch_div", "cs_5_0", divSdr, true)) {
+                if (FAILED(device->CreateComputeShader(divSdr->GetBufferPointer(), divSdr->GetBufferSize(), nullptr, &patchDivSdrCs_))) {
+                    patchDivSdrCs_.Reset();
+                }
+            }
+            if (compileTaaShaderBlob(kTaaResolveShader, sizeof(kTaaResolveShader) - 1, "cs_taa_resolve", "cs_5_0", resSdr, true)) {
+                if (FAILED(device->CreateComputeShader(resSdr->GetBufferPointer(), resSdr->GetBufferSize(), nullptr, &resolveSdrCs_))) {
+                    resolveSdrCs_.Reset();
+                }
+            }
+            if (compileTaaShaderBlob(kTaaPostRcasShader, sizeof(kTaaPostRcasShader) - 1, "cs_taa_post_rcas", "cs_5_0", rcasSdr, true)) {
+                if (FAILED(device->CreateComputeShader(rcasSdr->GetBufferPointer(), rcasSdr->GetBufferSize(), nullptr, &postRcasSdrCs_))) {
+                    postRcasSdrCs_.Reset();
+                }
+            }
+        }
+    }
+
     D3D11_SAMPLER_DESC sampDesc{};
     sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -300,6 +344,16 @@ bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context, boo
         return false;
     }
 
+    UINT r10Sup = 0;
+    supportsR10G10B10A2Uav_ =
+        SUCCEEDED(device->CheckFormatSupport(DXGI_FORMAT_R10G10B10A2_UNORM, &r10Sup)) &&
+        ((r10Sup & (D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW |
+                    D3D11_FORMAT_SUPPORT_SHADER_SAMPLE |
+                    D3D11_FORMAT_SUPPORT_TEXTURE2D)) ==
+         (D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW |
+          D3D11_FORMAT_SUPPORT_SHADER_SAMPLE |
+          D3D11_FORMAT_SUPPORT_TEXTURE2D));
+
     device_ = device;
     resetRequested_ = true;
     hasPrevDepthCopy_ = false;
@@ -311,10 +365,13 @@ bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context, boo
 
 void TaaPass::releaseResources() {
     for (int i = 0; i < 2; ++i) {
-        prepassTex_[i].Reset();
-        prepassSrv_[i].Reset();
-        prepassUav_[i].Reset();
+        prepassMvTex_[i].Reset();
+        prepassMvSrv_[i].Reset();
+        prepassMvUav_[i].Reset();
     }
+    prepassMetaTex_.Reset();
+    prepassMetaSrv_.Reset();
+    prepassMetaUav_.Reset();
     patchDivTex_.Reset();
     patchDivSrv_.Reset();
     patchDivUav_.Reset();
@@ -360,13 +417,19 @@ void TaaPass::releaseResources() {
 
 void TaaPass::shutdown() {
     prepassCs_.Reset();
+    prepassSdrCs_.Reset();
     patchDivCs_.Reset();
+    patchDivSdrCs_.Reset();
     resolveCs_.Reset();
+    resolveSdrCs_.Reset();
     postRcasCs_.Reset();
+    postRcasSdrCs_.Reset();
     debugCs_.Reset();
     basicResolveCs_.Reset();
+    basicResolveSdrCs_.Reset();
     blitVs_.Reset();
     blitPs_.Reset();
+    blitSdrPs_.Reset();
     linearSampler_.Reset();
     pointSampler_.Reset();
     prepassCb_.Reset();
@@ -384,16 +447,19 @@ bool TaaPass::ensureRenderResources(uint32_t renderWidth, uint32_t renderHeight)
     if (!device_ || renderWidth == 0 || renderHeight == 0) return false;
     const uint32_t pW = (renderWidth + 3u) / 4u;
     const uint32_t pH = (renderHeight + 3u) / 4u;
-    if (prepassTex_[0] && prepassTex_[1] && patchDivTex_ &&
+    if (prepassMvTex_[0] && prepassMvTex_[1] && prepassMetaTex_ && patchDivTex_ &&
         renderWidth_ == renderWidth && renderHeight_ == renderHeight &&
         patchWidth_ == pW && patchHeight_ == pH) {
         return true;
     }
     for (int i = 0; i < 2; ++i) {
-        prepassTex_[i].Reset();
-        prepassSrv_[i].Reset();
-        prepassUav_[i].Reset();
+        prepassMvTex_[i].Reset();
+        prepassMvSrv_[i].Reset();
+        prepassMvUav_[i].Reset();
     }
+    prepassMetaTex_.Reset();
+    prepassMetaSrv_.Reset();
+    prepassMetaUav_.Reset();
     patchDivTex_.Reset();
     patchDivSrv_.Reset();
     patchDivUav_.Reset();
@@ -409,31 +475,43 @@ bool TaaPass::ensureRenderResources(uint32_t renderWidth, uint32_t renderHeight)
     td.Height = renderHeight;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.Format = DXGI_FORMAT_R16G16_FLOAT;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 
     for (int i = 0; i < 2; ++i) {
-        if (FAILED(device_->CreateTexture2D(&td, nullptr, &prepassTex_[i])) ||
-            FAILED(device_->CreateShaderResourceView(prepassTex_[i].Get(), nullptr, &prepassSrv_[i])) ||
-            FAILED(device_->CreateUnorderedAccessView(prepassTex_[i].Get(), nullptr, &prepassUav_[i]))) {
+        if (FAILED(device_->CreateTexture2D(&td, nullptr, &prepassMvTex_[i])) ||
+            FAILED(device_->CreateShaderResourceView(prepassMvTex_[i].Get(), nullptr, &prepassMvSrv_[i])) ||
+            FAILED(device_->CreateUnorderedAccessView(prepassMvTex_[i].Get(), nullptr, &prepassMvUav_[i]))) {
             for (int j = 0; j < 2; ++j) {
-                prepassTex_[j].Reset();
-                prepassSrv_[j].Reset();
-                prepassUav_[j].Reset();
+                prepassMvTex_[j].Reset();
+                prepassMvSrv_[j].Reset();
+                prepassMvUav_[j].Reset();
             }
             return false;
         }
-        SetD3D11DebugName(prepassTex_[i].Get(), i == 0 ? "EDPE_TaaPrepass0" : "EDPE_TaaPrepass1");
+        SetD3D11DebugName(prepassMvTex_[i].Get(), i == 0 ? "EDPE_TaaPrepassMv0" : "EDPE_TaaPrepassMv1");
     }
+
+    D3D11_TEXTURE2D_DESC md = td;
+    md.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (FAILED(device_->CreateTexture2D(&md, nullptr, &prepassMetaTex_)) ||
+        FAILED(device_->CreateShaderResourceView(prepassMetaTex_.Get(), nullptr, &prepassMetaSrv_)) ||
+        FAILED(device_->CreateUnorderedAccessView(prepassMetaTex_.Get(), nullptr, &prepassMetaUav_))) {
+        prepassMetaTex_.Reset();
+        prepassMetaSrv_.Reset();
+        prepassMetaUav_.Reset();
+        return false;
+    }
+    SetD3D11DebugName(prepassMetaTex_.Get(), "EDPE_TaaPrepassMeta");
 
     D3D11_TEXTURE2D_DESC pd{};
     pd.Width = pW;
     pd.Height = pH;
     pd.MipLevels = 1;
     pd.ArraySize = 1;
-    pd.Format = DXGI_FORMAT_R16G16_FLOAT;
+    pd.Format = DXGI_FORMAT_R16_FLOAT;
     pd.SampleDesc.Count = 1;
     pd.Usage = D3D11_USAGE_DEFAULT;
     pd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
@@ -590,7 +668,7 @@ bool TaaPass::ensurePostTexture(bool needPost) {
     td.Height = historyHeight_;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = kHistoryFormat;
+    td.Format = (historyFormat_ != DXGI_FORMAT_UNKNOWN) ? historyFormat_ : kHistoryFormat;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
@@ -624,7 +702,7 @@ bool TaaPass::render(ID3D11DeviceContext* context,
     float prevJitterY,
     float depthB,
     ID3D11ShaderResourceView* prevDepthSrv,
-    DXGI_FORMAT /*preferredFormat*/,
+    DXGI_FORMAT preferredFormat,
     ID3D11ShaderResourceView* reactiveMaskSrv,
     ID3D11ShaderResourceView* motionClassSrv,
     const TaaSettings* settings,
@@ -638,11 +716,6 @@ bool TaaPass::render(ID3D11DeviceContext* context,
 
     const uint32_t rW = (renderWidth > 0) ? renderWidth : width;
     const uint32_t rH = (renderHeight > 0) ? renderHeight : height;
-
-    if (!ensureRenderResources(rW, rH) ||
-        !ensureOutputResources(width, height, kHistoryFormat, /*needAux=*/true)) {
-        return false;
-    }
 
     bool effectiveHdr = colorIsHdr;
     if (!effectiveHdr) {
@@ -661,6 +734,17 @@ bool TaaPass::render(ID3D11DeviceContext* context,
             cachedColorDescH_ = rH;
         }
         effectiveHdr = cachedColorIsFloat_;
+    }
+
+    const DXGI_FORMAT desiredHistoryFmt =
+        (!effectiveHdr && preferredFormat != DXGI_FORMAT_UNKNOWN &&
+         !isFloatColorFormat(preferredFormat) && supportsR10G10B10A2Uav_)
+            ? DXGI_FORMAT_R10G10B10A2_UNORM
+            : kHistoryFormat;
+
+    if (!ensureRenderResources(rW, rH) ||
+        !ensureOutputResources(width, height, desiredHistoryFmt, /*needAux=*/true)) {
+        return false;
     }
 
     const TaaSettings cfg = settings ? *settings : TaaSettings{};
@@ -704,6 +788,7 @@ bool TaaPass::render(ID3D11DeviceContext* context,
             ? ((hasPrevDepthCopy_ && prevDepthSrv_) ? prevDepthSrv_.Get() : prevDepthSrv)
             : nullptr;
 
+    const bool useSdrShaders = (!effectiveHdr && historyFormat_ == DXGI_FORMAT_R10G10B10A2_UNORM);
     ScopedTaaPipelineState stateGuard(callerRestoresState ? nullptr : context);
 
     // -------------------------------------------------------------------------
@@ -790,18 +875,21 @@ bool TaaPass::render(ID3D11DeviceContext* context,
             motionClassSrv,
             (!performReset) ? reactiveMaskSrv : nullptr
         };
-        ID3D11UnorderedAccessView* uav = prepassUav_[preWriteIdx].Get();
+        ID3D11UnorderedAccessView* uavs[2] = {
+            prepassMvUav_[preWriteIdx].Get(),
+            prepassMetaUav_.Get()
+        };
 
-        context->CSSetShader(prepassCs_.Get(), nullptr, 0);
+        context->CSSetShader((useSdrShaders && prepassSdrCs_) ? prepassSdrCs_.Get() : prepassCs_.Get(), nullptr, 0);
         context->CSSetConstantBuffers(0, 1, &cb);
         context->CSSetSamplers(0, 1, &smp);
         context->CSSetShaderResources(0, 6, srvs);
-        context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+        context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
         context->Dispatch((rW + 7u) / 8u, (rH + 7u) / 8u, 1u);
 
-        ID3D11UnorderedAccessView* nullUav = nullptr;
+        ID3D11UnorderedAccessView* nullUavs[2]{};
         ID3D11ShaderResourceView* nullSrvs[6]{};
-        context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+        context->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
         context->CSSetShaderResources(0, 6, nullSrvs);
     }
 
@@ -831,24 +919,29 @@ bool TaaPass::render(ID3D11DeviceContext* context,
 
         ID3D11Buffer* cb = patchDivCb_.Get();
         ID3D11SamplerState* smp = linearSampler_.Get();
-        ID3D11ShaderResourceView* srvs[3] = {
+        ID3D11ShaderResourceView* srvs[4] = {
             currentFrameSrv,
             historySrv_[readIdx].Get(),
-            prepassSrv_[preWriteIdx].Get()
+            prepassMvSrv_[preWriteIdx].Get(),
+            prepassMetaSrv_.Get()
         };
         ID3D11UnorderedAccessView* uav = patchDivUav_.Get();
 
-        context->CSSetShader(patchDivCs_.Get(), nullptr, 0);
+        context->CSSetShader((useSdrShaders && patchDivSdrCs_) ? patchDivSdrCs_.Get() : patchDivCs_.Get(), nullptr, 0);
         context->CSSetConstantBuffers(0, 1, &cb);
         context->CSSetSamplers(0, 1, &smp);
-        context->CSSetShaderResources(0, 3, srvs);
+        context->CSSetShaderResources(0, 4, srvs);
         context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-        context->Dispatch((patchWidth_ + 7u) / 8u, (patchHeight_ + 7u) / 8u, 1u);
+        if (isWineRuntimeTaa()) {
+            context->Dispatch((patchWidth_ + 7u) / 8u, (patchHeight_ + 7u) / 8u, 1u);
+        } else {
+            context->Dispatch((rW + 15u) / 16u, (rH + 15u) / 16u, 1u);
+        }
 
         ID3D11UnorderedAccessView* nullUav = nullptr;
-        ID3D11ShaderResourceView* nullSrvs[3]{};
+        ID3D11ShaderResourceView* nullSrvs[4]{};
         context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-        context->CSSetShaderResources(0, 3, nullSrvs);
+        context->CSSetShaderResources(0, 4, nullSrvs);
     }
 
     // -------------------------------------------------------------------------
@@ -890,14 +983,13 @@ bool TaaPass::render(ID3D11DeviceContext* context,
 
         ID3D11Buffer* cb = resolveCb_.Get();
         ID3D11SamplerState* smps[2] = { linearSampler_.Get(), pointSampler_.Get() };
-        ID3D11ShaderResourceView* srvs[8] = {
+        ID3D11ShaderResourceView* srvs[7] = {
             currentFrameSrv,
             historySrv_[readIdx].Get(),
             historyAuxSrv_[readIdx].Get(),
-            prepassSrv_[preWriteIdx].Get(),
-            motionClassSrv,
-            (!performReset) ? reactiveMaskSrv : nullptr,
-            (!performReset && hasPrevPrepass_) ? prepassSrv_[preReadIdx].Get() : nullptr,
+            prepassMvSrv_[preWriteIdx].Get(),
+            prepassMetaSrv_.Get(),
+            (!performReset && hasPrevPrepass_) ? prepassMvSrv_[preReadIdx].Get() : nullptr,
             runPatchDiv ? patchDivSrv_.Get() : nullptr
         };
         ID3D11UnorderedAccessView* uavs[2] = {
@@ -905,19 +997,19 @@ bool TaaPass::render(ID3D11DeviceContext* context,
             historyAuxUav_[writeIdx].Get()
         };
 
-        context->CSSetShader(resolveCs_.Get(), nullptr, 0);
+        context->CSSetShader((useSdrShaders && resolveSdrCs_) ? resolveSdrCs_.Get() : resolveCs_.Get(), nullptr, 0);
         context->CSSetConstantBuffers(0, 1, &cb);
         context->CSSetSamplers(0, 2, smps);
-        context->CSSetShaderResources(0, 8, srvs);
+        context->CSSetShaderResources(0, 7, srvs);
         context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
         context->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
 
         ID3D11UnorderedAccessView* nullUavs[2]{};
-        ID3D11ShaderResourceView* nullSrvs[8]{};
+        ID3D11ShaderResourceView* nullSrvs[7]{};
         ID3D11SamplerState* nullSmps[2]{};
         ID3D11Buffer* nullCb = nullptr;
         context->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
-        context->CSSetShaderResources(0, 8, nullSrvs);
+        context->CSSetShaderResources(0, 7, nullSrvs);
         context->CSSetSamplers(0, 2, nullSmps);
         context->CSSetConstantBuffers(0, 1, &nullCb);
         context->CSSetShader(nullptr, nullptr, 0);
@@ -980,7 +1072,7 @@ bool TaaPass::render(ID3D11DeviceContext* context,
         };
         ID3D11UnorderedAccessView* uav = postUav_.Get();
 
-        context->CSSetShader(postRcasCs_.Get(), nullptr, 0);
+        context->CSSetShader((useSdrShaders && postRcasSdrCs_) ? postRcasSdrCs_.Get() : postRcasCs_.Get(), nullptr, 0);
         context->CSSetConstantBuffers(0, 1, &cb);
         context->CSSetShaderResources(0, 2, srvs);
         context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
@@ -1019,7 +1111,7 @@ bool TaaPass::render(ID3D11DeviceContext* context,
             ID3D11ShaderResourceView* srvs[3] = {
                 historySrv_[historyReadIdx_].Get(),
                 historyAuxSrv_[historyReadIdx_].Get(),
-                prepassSrv_[prepassReadIdx_].Get()
+                prepassMetaSrv_.Get()
             };
             ID3D11UnorderedAccessView* uav = postUav_.Get();
 
@@ -1071,7 +1163,7 @@ bool TaaPass::render(ID3D11DeviceContext* context,
         context->IASetInputLayout(nullptr);
         context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->VSSetShader(blitVs_.Get(), nullptr, 0);
-        context->PSSetShader(blitPs_.Get(), nullptr, 0);
+        context->PSSetShader((useSdrShaders && blitSdrPs_) ? blitSdrPs_.Get() : blitPs_.Get(), nullptr, 0);
         context->GSSetShader(nullptr, nullptr, 0);
 
         ID3D11Buffer* cb = blitCb_.Get();
@@ -1079,7 +1171,7 @@ bool TaaPass::render(ID3D11DeviceContext* context,
         ID3D11ShaderResourceView* srvs[3] = {
             displaySrv_,
             historyAuxSrv_[historyReadIdx_].Get(),
-            prepassSrv_[prepassReadIdx_].Get()
+            prepassMetaSrv_.Get()
         };
         context->PSSetConstantBuffers(0, 1, &cb);
         context->PSSetSamplers(0, 1, &smp);
@@ -1112,7 +1204,8 @@ bool TaaPass::renderBasic(ID3D11DeviceContext* context,
     bool reset,
     uint32_t renderWidth,
     uint32_t renderHeight,
-    bool callerRestoresState) {
+    bool callerRestoresState,
+    DXGI_FORMAT preferredFormat) {
     if (!device_ || !context || !currentFrameSrv || !basicResolveCs_ || width == 0 || height == 0) {
         return false;
     }
@@ -1120,7 +1213,27 @@ bool TaaPass::renderBasic(ID3D11DeviceContext* context,
     const uint32_t rW = (renderWidth > 0) ? renderWidth : width;
     const uint32_t rH = (renderHeight > 0) ? renderHeight : height;
 
-    if (!ensureOutputResources(width, height, kHistoryFormat, /*needAux=*/false)) {
+    if (currentFrameSrv != cachedColorDescSrv_ || rW != cachedColorDescW_ || rH != cachedColorDescH_) {
+        cachedColorIsFloat_ = false;
+        Microsoft::WRL::ComPtr<ID3D11Resource> colorRes;
+        currentFrameSrv->GetResource(&colorRes);
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> colorTex;
+        if (colorRes && SUCCEEDED(colorRes.As(&colorTex))) {
+            D3D11_TEXTURE2D_DESC cd{};
+            colorTex->GetDesc(&cd);
+            cachedColorIsFloat_ = isFloatColorFormat(cd.Format);
+        }
+        cachedColorDescSrv_ = currentFrameSrv;
+        cachedColorDescW_ = rW;
+        cachedColorDescH_ = rH;
+    }
+    const DXGI_FORMAT desiredHistoryFmt =
+        (!cachedColorIsFloat_ && preferredFormat != DXGI_FORMAT_UNKNOWN &&
+         !isFloatColorFormat(preferredFormat) && supportsR10G10B10A2Uav_)
+            ? DXGI_FORMAT_R10G10B10A2_UNORM
+            : kHistoryFormat;
+
+    if (!ensureOutputResources(width, height, desiredHistoryFmt, /*needAux=*/false)) {
         return false;
     }
 
@@ -1180,7 +1293,8 @@ bool TaaPass::renderBasic(ID3D11DeviceContext* context,
     };
     ID3D11UnorderedAccessView* uav = historyUav_[writeIdx].Get();
 
-    context->CSSetShader(basicResolveCs_.Get(), nullptr, 0);
+    const bool useSdrShaders = (!cachedColorIsFloat_ && historyFormat_ == DXGI_FORMAT_R10G10B10A2_UNORM);
+    context->CSSetShader((useSdrShaders && basicResolveSdrCs_) ? basicResolveSdrCs_.Get() : basicResolveCs_.Get(), nullptr, 0);
     context->CSSetConstantBuffers(0, 1, &cb);
     context->CSSetSamplers(0, 1, &smp);
     context->CSSetShaderResources(0, 3, srvs);
@@ -1227,7 +1341,7 @@ bool TaaPass::renderBasic(ID3D11DeviceContext* context,
         context->IASetInputLayout(nullptr);
         context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->VSSetShader(blitVs_.Get(), nullptr, 0);
-        context->PSSetShader(blitPs_.Get(), nullptr, 0);
+        context->PSSetShader((useSdrShaders && blitSdrPs_) ? blitSdrPs_.Get() : blitPs_.Get(), nullptr, 0);
         context->GSSetShader(nullptr, nullptr, 0);
 
         ID3D11Buffer* psCb = blitCb_.Get();
