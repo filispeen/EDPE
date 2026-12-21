@@ -34,7 +34,7 @@ Status tags:
 
 ## 2. Open optimization backlog
 
-Only open items appear here. Shipped subsystems and resolved gates (`GPU-01`, `GPU-02`, `GPU-03`, `GPU-05`, `GPU-06`, `CPU-01`, `MEM-01`, `PLAT-04`, `FG-01`, `VIS-02`, `PRES-01`, `PRES-02`, `PLAT-03`, `VIS-01`, `station_opt`, Waves 1-4, `CORE-OPT-01..08`) are archived in Section 3 and Section 5.
+Only open items appear here. Shipped subsystems and resolved gates (`GPU-01`, `GPU-02`, `GPU-03`, `GPU-05`, `GPU-06`, `CPU-01`, `MEM-01`, `MEM-02`, `PLAT-04`, `FG-01`, `VIS-02`, `PRES-01`, `PRES-02`, `PRES-03`, `PLAT-03`, `VIS-01`, `station_opt`, Waves 1-4, `CORE-OPT-01..11`) are archived in Section 3 and Section 5.
 
 ### 2.1 Open priority matrix
 
@@ -43,11 +43,9 @@ Only open items appear here. Shipped subsystems and resolved gates (`GPU-01`, `G
 | `CULL-01` | Extend `edpe::station_opt` to Station Concourse, settlement interiors, and planetary bases | Scene Culling | `Cobra` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
 | `CULL-02` | Instancing and LOD audit for asteroid rings and planetary scatter | Scene Culling / GPU | `D3D11` / `Cobra` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
 | `ENG-01` | Runtime render-scale switching without restart (below `0.5f`) and DRS foundation | Engine / Upscaling | `Cobra` + `D3D11` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
-| `MEM-02` | 8 GB VRAM census (Upscaler + FG + `UiLayer`), intermediate buffer aliasing, and deferred `CORE-OPT-09` (3-slot ring on FG Off, ~32.8-53.1 MiB) | Memory / VRAM | `D3D11/12` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
 | `VIS-03` | Orbit-line shader fix (AMD RDNA2/3 and analytic AA) | GPU Shading / Quality | `DXBC` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
-| `PRES-03` | Optional 10-bit SDR (`R10G10B10A2_UNORM`) swapchain on top of `PRES-01` | Presentation | `DXGI` + `D3D11` | Tier 3 | Win-Only | `RESEARCH_GATE` |
 
-> Closed `CORE-OPT` items: `CORE-OPT-01..08` are archived as `IMPLEMENTED` in Section 3.1 (`f54acdc..f0ae956`); `CORE-OPT-09` is deferred into `MEM-02` below; `CORE-OPT-10` and `CORE-OPT-11` are closed as `NO-GO` in Section 5.
+> Closed `CORE-OPT` items: `CORE-OPT-01..08` are archived as `IMPLEMENTED` in Section 3.1 (`f54acdc..f0ae956`); `CORE-OPT-09` (closed with `MEM-02`), `CORE-OPT-10`, and `CORE-OPT-11` are closed as `NO-GO` / low-ROI in Section 5.
 
 ### 2.2 Cobra engine and platform research gates (`Tier 3`)
 
@@ -73,26 +71,12 @@ Each item below requires a dedicated Ghidra, RenderDoc, or PIX pass before writi
 - Research gate: After `edpe::rva_resolver` lands, analyze `EliteDangerous64.exe`'s render-scale apply routine in Ghidra to check whether relaxing the `0.5f` floor (down to `0.333f` for Ultra Performance) is safe and whether Cobra, `ContextCensus`, `MotionPass`, `UiLayer`, and `D3D11D3D12Bridge` handle dynamic `renderW x renderH` changes without VRAM leaks or black screens.
 - Fail-open and `GO / NO-GO`: Fall back to `Custom.*.fxcfg` if `matches != 1` or target recreation fails. `GO` if 10 consecutive scale switches (`1.0x`, `0.67x`, `0.50x`, `0.33x`, `1.0x`) across DLSS, FSR, XeSS, TAAv2, and FG pass with 0 crashes, 0 VRAM leaks, and `< 250 ms` switch time.
 
-#### `MEM-02`: 8 GB GPU VRAM census and intermediate buffer aliasing
-
-- Layer: `D3D11/12` | Platform: Windows + Linux/Proton.
-- Evidence: `[VERIFIED: docs/v0.8.2-optimizations.md §3.3]` (Wave 2 cut 350-600+ MB idle VRAM via lazy `sharedUi_` and `WeaponMotionTracker` allocation) / `[HYPOTHESIS: needs profiling]` (remaining peak under Ultra + FSR 4 / XeSS 3 + FG + `UiLayer` + 64 MiB SO pool).
-- Research gate: Run a per-object VRAM census at 1440p and 4K via PIX Memory Profiler and `DXVK_HUD=memory` in Scene E (30 min on an 8 GB GPU). Evaluate: (1) dynamically sizing the `WeaponMotionTracker` SO pool instead of holding 64 MiB in empty scenes; (2) trimming ring depth where `cpuWaitCount() == 0` (deferred `CORE-OPT-09`: 3-slot `Fsr4Slot` / `XessSlot` ring when FG is Off, ~32.8-53.1 MiB VRAM saved, 0.00 ms FPS gain, keeping 4 slots when FG zero-copy borrow is active and verifying `cpuWaitCount() == 0`); (3) checking Cobra's response to `IDXGIAdapter3::QueryVideoMemoryInfo` (`PLAT-01`).
-- Fail-open and `GO / NO-GO`: Opt-in or automatic on `<= 8 GB` GPUs, expanding on overflow. `GO` if `>= 100 MB` of VRAM can be saved at 1440p with zero rise in `cpuWaitCount()` or GPU frametime.
-
 #### `VIS-03`: Orbit-line shader fix (AMD RDNA2/3 and analytic AA)
 
 - Layer: `DXBC` | Platform: Windows + Linux/Proton (`--vkd3d`).
 - Evidence: `[INFERRED: docs/elite_dangerous_optimization_roadmap.md §4.1 VIS-03]` / `[HYPOTHESIS: needs profiling]` (waiting on `gameplay_supercruise.rdc`).
 - Research gate: Capture `gameplay_supercruise.rdc`, check draw topology (`LINELIST`/`LINESTRIP` vs expanded quads), and build an opt-in `[Quality] FixOrbitLines=1` DXBC replacement (`fwidth` smoothstep AA for quads, or AMD-specific fix for 1 px hardware lines) without disturbing `UiLayer` or `MotionPass`.
 - Fail-open and `GO / NO-GO`: Fall back to vanilla shader on hash/signature mismatch. `GO` once topology and hashes are verified in `gameplay_supercruise.rdc` and tested on AMD RDNA2/3 (Windows and RADV).
-
-#### `PRES-03`: Optional 10-bit SDR (`R10G10B10A2_UNORM`) swapchain on top of `PRES-01`
-
-- Layer: `DXGI` + `D3D11` | Platform: Windows-only (`!isRunningUnderWine()`).
-- Evidence: `[VERIFIED: docs/renderdoc-pipeline-analysis.md, src/d3d11_flip_model.h]` (`PRES-01` Flip Model is on `master`; Cobra uses `R8G8B8A8_UNORM` for `Tex#6879` and swapchain `Tex#44`) / `[HYPOTHESIS: needs profiling]` (`Tex#6879` descriptor uniqueness and 2-bit destination alpha usage in `UiLayer`, ImGui, and Pass 54).
-- Research gate: Gate opt-in `[Presentation] TenBitOutput=0|1` on `IDXGIOutput6::GetDesc1().BitsPerColor >= 10` before swapchain creation, audit `DEST_ALPHA` blend states in RenderDoc, and ensure `LinearBlitPass` converts cleanly if FG is toggled on.
-- Fail-open and `GO / NO-GO`: Default `0`; fall back to `R8G8B8A8_UNORM` on 8-bit displays or `CreateSwapChain` failure. `GO` once RenderDoc confirms zero 2-bit alpha artifacts and clean FG transitions in Scene E.
 
 ## 3. Shipped and active baseline
 
@@ -126,10 +110,11 @@ Maps every ID from the `2026-11-15` draft and [elite\_dangerous\_optimization\_r
 | :--- | :--- | :--- | :--- |
 | Shader hash replacement and simplification | `2026-11-15` doc | `GPU-01`, `GPU-06`, `VIS-03` | `IMPLEMENTED` / `RESEARCH_GATE` |
 | D3D11 state caching and redundant call filtering | `2026-11-15` doc | `GPU-02` (`PSSetSamplers` only) + Section 5 (`Clear*` rejected) | `IMPLEMENTED` / `REJECTED` |
-| Resource and streaming optimization (`Create*` / `UpdateSubresource` / `Map`) | `2026-11-15` doc | `MEM-01` (`GPU-04`, `NO-GO`) + `MEM-02` | `NO-GO` / `RESEARCH_GATE` |
+| Resource and streaming optimization (`Create*` / `UpdateSubresource` / `Map`) | `2026-11-15` doc | Section 5 (`MEM-01` / `GPU-04` and `MEM-02`) | `NO-GO` |
 | Geometry and draw call reduction | `2026-11-15` doc | `station_opt`, `GPU-05`, `CULL-01`, `CULL-02` + Section 5 | `IMPLEMENTED` / `RESEARCH_GATE` |
 | `PRES-01`, `PRES-02`, `PLAT-03` | Roadmap | Section 3.1 (Phase 17.1-17.5) | `IMPLEMENTED` |
-| `PRES-03`, `VIS-03` | Roadmap | Section 2.2 (Tier 3) | `RESEARCH_GATE` |
+| `PRES-03` | Roadmap | Section 5 (`NO-GO` / low-ROI) | `NO-GO` |
+| `VIS-03` | Roadmap | Section 2.2 (Tier 3) | `RESEARCH_GATE` |
 | `VIS-01` | Roadmap | Section 3.1 (`BloomDither` shipped; `HighPrecisionTonemapTarget` in roadmap) | `IMPLEMENTED` |
 | `VIS-02` | Roadmap | Section 3.1 (`ShadowAtlasPrecision=2` default) | `IMPLEMENTED` |
 | `VIS-04` | Roadmap | Section 3.1 (Phase 19.2-19.3) | `IN_PROGRESS` |
@@ -149,7 +134,7 @@ No `[HYPOTHESIS]` candidate enters production code without live profiling under 
 | Scene B: Powered On-Foot Settlement | Powered Odyssey surface settlement at night or dusk with active spotlights and NPCs | Worst-case CPU draw calls (2,500-5,000+), Spot Shadows, SSAO (`Pass 14-16`), Deferred Lighting (`Pass 23-24`), Bloom (`Pass 36-45`) | `CORE-OPT-04`, `CORE-OPT-06`, `GPU-01`, `GPU-02`, `CPU-01`, `GPU-05`, `CULL-01` |
 | Scene C: Asteroid Ring (RES) | Dense planetary ring with dust/fog and direct sunlight | Instanced geometry/LOD, `Pass 27` transparent overdraw, `MotionPass`, `ResidualFlow`, `FgDilate` | `CORE-OPT-01`, `CORE-OPT-05`, `CORE-OPT-07`, `GPU-06`, `CULL-02` |
 | Scene D: Planetary Surface (Atmosphere) | Low flight and landing on a thin-atmosphere planet with dense scatter | Atmospheric raymarching, planetary scatter, far shadow cascade (`Pass 06` Cascade 2), viewmodel MV | `CORE-OPT-05`, `CORE-OPT-06`, `GPU-05`, `GPU-06`, `CULL-02` |
-| Scene E: Supercruise and Orbital Glide | Supercruise jump, dark nebula, orbit lines, orbital glide, and settlement landing (15-30 min) | Asset streaming, `Create*`/staging/readback stalls, 8 GB VRAM pressure, orbit lines, 8-bit banding, `eval_reset` | `CORE-OPT-09`, `CORE-OPT-10`, `CORE-OPT-11`, `MEM-02`, `VIS-03`, `PRES-03` |
+| Scene E: Supercruise and Orbital Glide | Supercruise jump, dark nebula, orbit lines, orbital glide, and settlement landing (15-30 min) | Asset streaming, `Create*`/staging/readback stalls, 8 GB VRAM pressure, orbit lines, 8-bit banding, `eval_reset` | `VIS-03` |
 
 ### 4.2 Tools and mandatory checks
 
@@ -232,4 +217,6 @@ RTX 3060, `2560x1440` Native DLAA, `VIS-02 R32`, `3072x1024` sun shadow atlas (`
 | Cutting `Fsr4Slot` / `XessSlot` from 4 to 2 slots (`CORE-OPT-09`) | `waitOnD3D11` is a GPU-side wait; with 2-3 frames queued on the GPU, a 2-slot ring causes CPU stalls in `beginCommandList` (`WaitForSingleObject`). | `[VERIFIED: src/d3d12_bridge.cpp:651-664, 725-728]` |
 | Shared D3D12 queue, deferred `waitOnD3D11`, and conditional post-Present signal (`CORE-OPT-10`) | No live GPUView/WPA proof of an actual stall; high deadlock and incompatibility risk with Streamline queue-wrapping and DXVK; post-Present skip only triggers in menus/passthrough. | `[VERIFIED: src/d3d12_presenter.cpp, src/fg_integration.cpp, src/amd_fsr4_engine.cpp, src/intel_xess_engine.cpp]` |
 | `SampleHistoryCatmullRom` clamp relaxation and `EDPE_NO_GATHER` guards in `taa_shader.h` (`CORE-OPT-11`) | Starfield preservation takes priority; `p00..p11` already hit L1 ~100% alongside `s2`, branching on `mClass == kClassSky` introduces warp divergence and 1 px ringing risk on thin geometry and orbit lines; `EDPE_NO_GATHER` yields 0 gain on Windows and has no confirmed DXVK bug in TAA. | `[VERIFIED: src/taa_shader.h, src/taa_pass.cpp]` |
+| `PRES-03` Optional 10-bit SDR (`R10G10B10A2_UNORM`) swapchain | Windows-only; `BloomDither` (TPDF IGN) already eliminates visible 8-bit banding, while 2-bit alpha adds `DEST_ALPHA` artifact risk for `UiLayer`, ImGui, Pass 54, and FG transitions. | `[VERIFIED: src/tonemap_dither.h, docs/renderdoc-pipeline-analysis.md]` |
+| `MEM-02` 8 GB VRAM census, dynamic 64 MiB SO pool, and 3-slot `CORE-OPT-09` ring | Wave 2 already removed `350-600+ MB` idle VRAM and live settlement usage is `4.5-5.1 GB`; 3-slot `CORE-OPT-09` yields only `~32.8-53.1 MiB` and `0.00 ms` FPS gain, and the 64 MiB SO pool does not justify a separate profiling cycle. | `[VERIFIED: docs/v0.8.2-optimizations.md §3.3, live settlement profiling]` |
 | Optimizing `EliteDangerous64.exe` AI, physics, networking, or P2P instancing | Out of rendering scope, unreachable from D3D11, and carries crash, desync, and ToS/anti-cheat risk. | `[VERIFIED: PLAN.md §1]` |
