@@ -53,28 +53,65 @@ permissions:
   contents: write
 
 jobs:
-  package:
-    name: Build and Package Release
-    runs-on: windows-latest
+  release:
+    name: Package & Publish Release
+    runs-on: ${{ inputs.has-artifact && 'ubuntu-latest' || 'windows-latest' }}
     outputs:
       tag: ${{ steps.package.outputs.tag }}
       clean_version: ${{ steps.package.outputs.clean_version }}
       prerelease: ${{ steps.package.outputs.prerelease }}
-      archive_name: ${{ steps.package.outputs.archive_name }}
-      sha_file: ${{ steps.package.outputs.sha_file }}
-      sha256: ${{ steps.package.outputs.sha256 }}
-      nexus_archive_name: ${{ steps.package.outputs.nexus_archive_name }}
-      symbols_archive_name: ${{ steps.package.outputs.symbols_archive_name }}
-      mode: ${{ steps.package.outputs.mode }}
-      dry_run: ${{ steps.package.outputs.dry_run }}
+      url: ${{ steps.gh_release.outputs.url }}
+      nexus_action: ${{ steps.nexus.outputs.action }}
+      nexus_file_id: ${{ steps.nexus.outputs.file_id }}
+      nexus_version_id: ${{ steps.nexus.outputs.version_id }}
+      nexus_published: ${{ steps.nexus.outputs.published }}
 
     steps:
-      - name: Validate Tag Ref
-        shell: pwsh
+      - name: Validate Tag Ref & Inputs
+        id: meta
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          IS_PRERELEASE: ${{ inputs.prerelease || contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
         run: |
-          if ('${{ github.ref_type }}' -ne 'tag' -or -not ('${{ github.ref_name }}' -like 'v*')) {
-            throw "Release workflow must run on a version tag (vX.Y.Z or vX.Y.Z-rcN). Got: ${{ github.ref_type }}/${{ github.ref_name }}"
-          }
+          set -euo pipefail
+          if [[ "$REF_TYPE" != "tag" || "$REF_NAME" != v* ]]; then
+            echo "::error::Release workflow must run on a version tag (vX.Y.Z or vX.Y.Z-rcN). Got: ${REF_TYPE}/${REF_NAME}"
+            exit 1
+          fi
+
+          mode="${INPUT_MODE:-full}"
+          mode="${mode// /}"
+          if [[ "$mode" != "full" && "$mode" != "nexus-only" ]]; then
+            echo "::error::Unsupported release mode: ${mode} (expected 'full' or 'nexus-only')"
+            exit 1
+          fi
+
+          dry_run="false"
+          if [[ "$INPUT_DRY_RUN" == "true" ]]; then
+            dry_run="true"
+          fi
+
+          prerelease="false"
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            prerelease="true"
+          fi
+
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            python_bin="python"
+          else
+            python_bin="python3"
+          fi
+
+          {
+            echo "mode=$mode"
+            echo "dry_run=$dry_run"
+            echo "prerelease=$prerelease"
+            echo "python_bin=$python_bin"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -84,17 +121,33 @@ jobs:
 
       - name: Checkout submodules (shallow)
         if: ${{ !inputs.has-artifact }}
-        shell: pwsh
+        shell: bash
         run: git submodule update --init --depth 1
 
       - name: Read tag message
-        shell: pwsh
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          PYTHON_BIN: ${{ steps.meta.outputs.python_bin }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          git fetch --depth=1 origin "+refs/tags/${tag}:refs/tags/${tag}"
-          $rawMsg = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
-          if (-not $rawMsg) { $rawMsg = "EDPE Release $tag" }
-          Set-Content -Path "tag-message-raw.md" -Value $rawMsg -Encoding utf8
+          set -euo pipefail
+          git fetch --depth=1 origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          "$PYTHON_BIN" - << 'EOF'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          raw = subprocess.check_output(
+              ["git", "tag", "-l", "--format=%(contents)", tag],
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+          ).strip()
+          if not raw:
+              raw = f"EDPE Release {tag}"
+          Path("tag-message-raw.md").write_text(raw + "\n", encoding="utf-8", newline="\n")
+          EOF
 
       - name: Build EDPE (Release)
         if: ${{ !inputs.has-artifact }}
@@ -114,110 +167,64 @@ jobs:
 
       - name: Prepare Release Packages
         id: package
-        shell: pwsh
+        shell: bash
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-          IS_PRERELEASE: ${{ inputs.prerelease || contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
           NEXUS_WEB_MOD_ID: ${{ vars.NEXUSMODS_WEB_MOD_ID }}
-          INPUT_MODE: ${{ inputs.mode }}
-          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          MODE: ${{ steps.meta.outputs.mode }}
+          PYTHON_BIN: ${{ steps.meta.outputs.python_bin }}
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $mode = if ($env:INPUT_MODE) { $env:INPUT_MODE.Trim() } else { "full" }
-          if ($mode -ne "full" -and $mode -ne "nexus-only") {
-            throw "Unsupported release mode: $mode (expected 'full' or 'nexus-only')"
-          }
-          $dryRun = if ($env:INPUT_DRY_RUN -eq "true") { "true" } else { "false" }
-
-          python .github/scripts/prepare_release.py `
-            --tag "$env:RELEASE_TAG" `
-            --stage-dir "build/stage" `
-            --readme "README.md" `
-            --ini "edpe.ini" `
-            --tag-message-file "tag-message-raw.md" `
-            --out-dir "release-out" `
-            --prerelease "$env:IS_PRERELEASE" `
-            --nexus-web-mod-id "$env:NEXUS_WEB_MOD_ID" `
-            --github-output "$env:GITHUB_OUTPUT"
-
-          "mode=$mode" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "dry_run=$dryRun" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: Upload GitHub Release Package Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: github-release-package
-          retention-days: 7
-          path: |
-            release-out/${{ steps.package.outputs.archive_name }}
-            release-out/${{ steps.package.outputs.sha_file }}
-            release-out/${{ steps.package.outputs.symbols_archive_name }}
-            release-out/release-body.md
-            release-out/discord-changelog.md
-            release-out/release-manifest.json
-
-      - name: Upload Nexus Release Package Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: nexus-release-package
-          retention-days: 7
-          path: release-out/nexus-package/
-
-  github-release:
-    name: Publish GitHub Release
-    needs: package
-    if: needs.package.outputs.mode != 'nexus-only'
-    runs-on: ubuntu-latest
-    outputs:
-      url: ${{ steps.release.outputs.url }}
-
-    steps:
-      - name: Download GitHub Release Package
-        uses: actions/download-artifact@v4
-        with:
-          name: github-release-package
-          path: release-out
+          set -euo pipefail
+          args=(
+            --tag "$RELEASE_TAG"
+            --stage-dir "build/stage"
+            --readme "README.md"
+            --ini "edpe.ini"
+            --tag-message-file "tag-message-raw.md"
+            --out-dir "release-out"
+            --prerelease "$IS_PRERELEASE"
+            --nexus-web-mod-id "$NEXUS_WEB_MOD_ID"
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [[ "$MODE" == "nexus-only" ]]; then
+            args+=(--skip-github)
+          fi
+          "$PYTHON_BIN" .github/scripts/prepare_release.py "${args[@]}"
 
       - name: Publish GitHub Release
-        id: release
+        id: gh_release
+        if: ${{ steps.meta.outputs.mode != 'nexus-only' }}
         uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           files: |
-            release-out/${{ needs.package.outputs.archive_name }}
-            release-out/${{ needs.package.outputs.sha_file }}
-            release-out/${{ needs.package.outputs.symbols_archive_name }}
-          name: ${{ needs.package.outputs.prerelease == 'true' && format('EDPE {0} (Pre-release)', needs.package.outputs.tag) || format('EDPE {0}', needs.package.outputs.tag) }}
-          tag_name: ${{ needs.package.outputs.tag }}
+            release-out/${{ steps.package.outputs.archive_name }}
+            release-out/${{ steps.package.outputs.sha_file }}
+            release-out/${{ steps.package.outputs.symbols_archive_name }}
+          name: ${{ steps.meta.outputs.prerelease == 'true' && format('EDPE {0} (Pre-release)', steps.package.outputs.tag) || format('EDPE {0}', steps.package.outputs.tag) }}
+          tag_name: ${{ steps.package.outputs.tag }}
           body_path: release-out/release-body.md
           generate_release_notes: true
           draft: false
-          prerelease: ${{ needs.package.outputs.prerelease == 'true' }}
-          make_latest: ${{ needs.package.outputs.prerelease == 'true' && 'false' || 'true' }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.meta.outputs.prerelease == 'true' && 'false' || 'true' }}
 
-  publish-nexus:
-    name: Publish to Nexus Mods
-    needs: [package, github-release]
-    if: >-
-      always() && !cancelled() &&
-      needs.package.result == 'success' &&
-      (needs.package.outputs.mode == 'nexus-only' || needs.github-release.result == 'success') &&
-      needs.package.outputs.prerelease != 'true'
-    runs-on: ubuntu-latest
-    outputs:
-      action: ${{ steps.nexus.outputs.action }}
-      file_id: ${{ steps.nexus.outputs.file_id }}
-      version_id: ${{ steps.nexus.outputs.version_id }}
-      published: ${{ steps.nexus.outputs.published }}
-
-    steps:
-      - name: Validate Nexus Mods Configuration
+      - name: Publish Release to Nexus Mods (v3 API)
+        id: nexus
+        if: ${{ steps.meta.outputs.prerelease != 'true' }}
         shell: bash
         env:
           HAS_NEXUSMODS_API_KEY: ${{ secrets.NEXUSMODS_API_KEY != '' }}
+          NEXUSMODS_API_KEY: ${{ secrets.NEXUSMODS_API_KEY }}
           NEXUSMODS_MOD_ID: ${{ vars.NEXUSMODS_MOD_ID }}
+          RELEASE_TAG: ${{ steps.package.outputs.tag }}
+          NEXUS_ARCHIVE_NAME: ${{ steps.package.outputs.nexus_archive_name }}
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+          PYTHON_BIN: ${{ steps.meta.outputs.python_bin }}
         run: |
+          set -euo pipefail
           if [[ "$HAS_NEXUSMODS_API_KEY" != "true" ]]; then
             echo "::error::NEXUSMODS_API_KEY secret is not configured."
             exit 1
@@ -227,71 +234,38 @@ jobs:
             exit 1
           fi
 
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          submodules: false
-          fetch-depth: 1
-
-      - name: Download Nexus Release Package
-        uses: actions/download-artifact@v4
-        with:
-          name: nexus-release-package
-          path: nexus-package
-
-      - name: Publish Release to Nexus Mods (v3 API)
-        id: nexus
-        shell: bash
-        env:
-          NEXUSMODS_API_KEY: ${{ secrets.NEXUSMODS_API_KEY }}
-          NEXUSMODS_MOD_ID: ${{ vars.NEXUSMODS_MOD_ID }}
-          RELEASE_TAG: ${{ needs.package.outputs.tag }}
-          NEXUS_ARCHIVE_NAME: ${{ needs.package.outputs.nexus_archive_name }}
-          DRY_RUN: ${{ needs.package.outputs.dry_run }}
-        run: |
           args=(
             --mod-id "$NEXUSMODS_MOD_ID"
             --version "$RELEASE_TAG"
-            --archive "$NEXUS_ARCHIVE_NAME"
-            --changelog-file "nexus-package/nexus-changelog.txt"
+            --archive "release-out/${NEXUS_ARCHIVE_NAME}"
+            --changelog-file "release-out/nexus-package/nexus-changelog.txt"
           )
           if [[ "$DRY_RUN" == "true" ]]; then
             args+=(--dry-run)
           fi
-          python3 .github/scripts/publish_nexus.py "${args[@]}"
+          "$PYTHON_BIN" .github/scripts/publish_nexus.py "${args[@]}"
 
-  notify-discord:
-    name: Notify Discord (#releases-and-roadmap)
-    needs: [package, github-release, publish-nexus]
-    if: >-
-      always() && !cancelled() &&
-      needs.package.outputs.mode != 'nexus-only' &&
-      needs.github-release.result == 'success'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Download GitHub Release Package
-        uses: actions/download-artifact@v4
-        with:
-          name: github-release-package
-          path: release-out
-
-      - name: Post Release Announcement to Discord
+      - name: Notify Discord (#releases-and-roadmap)
+        if: >-
+          always() && !cancelled() &&
+          steps.meta.outputs.mode != 'nexus-only' &&
+          steps.gh_release.outcome == 'success'
         shell: bash
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_RELEASE_CHANNEL_ID }}
           NOTIFY_ROLE_ID: ${{ env['notify-release-role'] || vars['notify-release-role'] || vars.NOTIFY_RELEASE_ROLE || secrets['notify-release-role'] || secrets.NOTIFY_RELEASE_ROLE }}
-          RELEASE_TAG: ${{ needs.package.outputs.tag }}
-          RELEASE_URL: ${{ needs.github-release.outputs.url }}
-          ARCHIVE_NAME: ${{ needs.package.outputs.archive_name }}
-          ARCHIVE_SHA256: ${{ needs.package.outputs.sha256 }}
-          IS_PRERELEASE: ${{ needs.package.outputs.prerelease }}
-          DRY_RUN: ${{ needs.package.outputs.dry_run }}
+          RELEASE_TAG: ${{ steps.package.outputs.tag }}
+          RELEASE_URL: ${{ steps.gh_release.outputs.url }}
+          ARCHIVE_NAME: ${{ steps.package.outputs.archive_name }}
+          ARCHIVE_SHA256: ${{ steps.package.outputs.sha256 }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
           NEXUS_WEB_MOD_ID: ${{ vars.NEXUSMODS_WEB_MOD_ID }}
-          NEXUS_RESULT: ${{ needs.publish-nexus.result }}
+          NEXUS_RESULT: ${{ steps.nexus.outcome }}
+          PYTHON_BIN: ${{ steps.meta.outputs.python_bin }}
         run: |
-          python3 - << 'EOF'
+          "$PYTHON_BIN" - << 'EOF'
           import json
           import os
           import re

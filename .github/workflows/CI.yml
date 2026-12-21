@@ -133,6 +133,7 @@ jobs:
           name: edpe-stage-binaries
           path: build/stage/
           retention-days: 1
+          compression-level: 1
 
   linux-shader-compat:
     name: Linux / Proton Shader Compatibility
@@ -187,7 +188,7 @@ jobs:
 
   release:
     name: Publish Release
-    needs: CI
+    needs: [CI, linux-shader-compat]
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     uses: ./.github/workflows/release.yml
     with:
