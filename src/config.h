@@ -18,6 +18,7 @@
 #include "atomic_file.h"
 #include "d3d11_flip_model.h"
 #include "renderdoc_support.h"
+#include "keybinds.h"
 
 namespace edpe {
 
@@ -427,6 +428,19 @@ public:
             nexusVal = GetPrivateProfileIntW(L"General", L"Nexus", 0, path.c_str());
         }
         distributionNexus = (nexusVal > 0);
+
+        keybinds.resetToDefaults();
+        for (size_t i = 0; i < kKeybindActionCount; ++i) {
+            const auto action = static_cast<KeybindAction>(i);
+            const auto& meta = keybindActionMeta(action);
+            const std::wstring defStr = formatKeybindW(meta.defaultBind);
+            wchar_t kbBuf[64]{};
+            GetPrivateProfileStringW(L"Keybinds", meta.iniKeyW, defStr.c_str(), kbBuf, 64, path.c_str());
+            const Keybind parsed = parseKeybind(std::wstring_view(kbBuf), meta.defaultBind, meta.allowUnbind);
+            if (!keybinds.set(action, parsed)) {
+                keybinds.reset(action);
+            }
+        }
     }
 
     void save() {
@@ -682,6 +696,23 @@ public:
         appendSection("Update");
         appendBool("CheckForUpdates", checkForUpdates);
         appendBool("Nexus", distributionNexus);
+
+        auto appendStr = [&](const char* key, const std::string& val) {
+            out += key;
+            out += '=';
+            out += val;
+            out += "\r\n";
+        };
+        appendSection("Keybinds");
+        appendStr("ToggleMenu", formatKeybind(keybinds.get(KeybindAction::ToggleMenu)));
+        appendStr("TogglePerfHud", formatKeybind(keybinds.get(KeybindAction::TogglePerfHud)));
+        appendStr("OpenUpdatePage", formatKeybind(keybinds.get(KeybindAction::OpenUpdatePage)));
+        if (devMode || !keybinds.isDefault(KeybindAction::ToggleJitterRecord)) {
+            appendStr("ToggleJitterRecord", formatKeybind(keybinds.get(KeybindAction::ToggleJitterRecord)));
+        }
+        if (devMode || iniJumpDebugTrap || !keybinds.isDefault(KeybindAction::JumpTrapManualDump)) {
+            appendStr("JumpTrapDump", formatKeybind(keybinds.get(KeybindAction::JumpTrapManualDump)));
+        }
 
         return out;
     }
@@ -1250,6 +1281,7 @@ public:
     float menuWidth = -1.0f;
     float menuHeight = -1.0f;
     bool devMode = false;
+    KeybindSet keybinds;
     std::string devDumpShaders; // [Overlay] DumpShaders (DEV=1): "", "all"/"*", "ps", "cs", "vs", "targets", or hex hashes
 
     static uint32_t parseHexRgb(const wchar_t* s, uint32_t fallback) {

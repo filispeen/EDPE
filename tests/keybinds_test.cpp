@@ -1,13 +1,19 @@
 #include "keybinds.h"
 
+#ifdef _WIN32
+#include "config.h"
+#include <filesystem>
+#include <fstream>
+#endif
+
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
-#define CHECK(...)                                                                      \
+#define CHECK(...)                                                                       \
     do {                                                                                 \
-        if (!(__VA_ARGS__)) {                                                                   \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #__VA_ARGS__);         \
+        if (!(__VA_ARGS__)) {                                                            \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #__VA_ARGS__);  \
             std::exit(1);                                                                \
         }                                                                                \
     } while (0)
@@ -255,6 +261,112 @@ void testIsBindableAndModifierVk() {
     CHECK(isBindableVk(0x2Du)); // VK_INSERT
 }
 
+#ifdef _WIN32
+struct TempIniGuard {
+    std::filesystem::path path;
+    explicit TempIniGuard(const wchar_t* tag) {
+        const auto dir = std::filesystem::temp_directory_path();
+        path = dir / (std::wstring(L"edpe_keybinds_test_") + tag + L"_" +
+                      std::to_wstring(GetCurrentProcessId()) + L".ini");
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    ~TempIniGuard() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    void writeRaw(const std::string& content) const {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        CHECK(f.is_open());
+        f.write(content.data(), static_cast<std::streamsize>(content.size()));
+        f.close();
+        CHECK(f.good());
+    }
+};
+
+void testConfigIniPersistence() {
+    // 1. Missing [Keybinds] section falls back to all defaults.
+    {
+        TempIniGuard tmp(L"missing");
+        tmp.writeRaw("[Overlay]\r\nShowPerfOverlay=1\r\n");
+
+        Config cfg;
+        CHECK(cfg.keybinds.set(KeybindAction::ToggleMenu, Keybind{ VK_INSERT, KeyMod::None }));
+        cfg.loadFrom(tmp.path.wstring());
+        CHECK(cfg.keybinds.allDefaults());
+    }
+
+    // 2. saveTo -> loadFrom round-trip with custom combos and None.
+    {
+        TempIniGuard tmp(L"roundtrip");
+        Config saved;
+        saved.devMode = false;
+        saved.iniJumpDebugTrap = false;
+        CHECK(saved.keybinds.set(KeybindAction::ToggleMenu, Keybind{ VK_INSERT, KeyMod::None }));
+        CHECK(saved.keybinds.set(KeybindAction::TogglePerfHud, Keybind{ VK_F8, KeyMod::Alt }));
+        CHECK(saved.keybinds.set(KeybindAction::OpenUpdatePage, Keybind{}));
+        CHECK(saved.saveTo(tmp.path.wstring()));
+
+        const std::string serialized = saved.serializeIni();
+        CHECK(serialized.find("[Keybinds]\r\n") != std::string::npos);
+        CHECK(serialized.find("ToggleMenu=Insert\r\n") != std::string::npos);
+        CHECK(serialized.find("TogglePerfHud=Alt+F8\r\n") != std::string::npos);
+        CHECK(serialized.find("OpenUpdatePage=None\r\n") != std::string::npos);
+        // Default DEV binds omitted when devMode == false and iniJumpDebugTrap == false.
+        CHECK(serialized.find("ToggleJitterRecord=") == std::string::npos);
+        CHECK(serialized.find("JumpTrapDump=") == std::string::npos);
+
+        Config loaded;
+        loaded.loadFrom(tmp.path.wstring());
+        CHECK(loaded.keybinds.get(KeybindAction::ToggleMenu) == Keybind{ VK_INSERT, KeyMod::None });
+        CHECK(loaded.keybinds.get(KeybindAction::TogglePerfHud) == Keybind{ VK_F8, KeyMod::Alt });
+        CHECK(!loaded.keybinds.get(KeybindAction::OpenUpdatePage).isBound());
+        CHECK(loaded.keybinds.isDefault(KeybindAction::ToggleJitterRecord));
+        CHECK(loaded.keybinds.isDefault(KeybindAction::JumpTrapManualDump));
+    }
+
+    // 3. ToggleMenu=None or ToggleMenu=InvalidKey always falls back to F5.
+    {
+        TempIniGuard tmp(L"toggle_guard");
+        tmp.writeRaw("[Keybinds]\r\nToggleMenu=None\r\nTogglePerfHud=None\r\n");
+        Config cfg;
+        cfg.loadFrom(tmp.path.wstring());
+        CHECK(cfg.keybinds.get(KeybindAction::ToggleMenu) == Keybind{ VK_F5, KeyMod::None });
+        CHECK(!cfg.keybinds.get(KeybindAction::TogglePerfHud).isBound());
+
+        tmp.writeRaw("[Keybinds]\r\nToggleMenu=InvalidKey\r\n");
+        cfg.loadFrom(tmp.path.wstring());
+        CHECK(cfg.keybinds.get(KeybindAction::ToggleMenu) == Keybind{ VK_F5, KeyMod::None });
+    }
+
+    // 4. DEV binds persisted when non-default or when DEV=1.
+    {
+        TempIniGuard tmp(L"dev_binds");
+        Config customDev;
+        customDev.devMode = false;
+        CHECK(customDev.keybinds.set(KeybindAction::ToggleJitterRecord, Keybind{ VK_F10, KeyMod::Ctrl }));
+        CHECK(customDev.keybinds.set(KeybindAction::JumpTrapManualDump, Keybind{ VK_F11, static_cast<uint8_t>(KeyMod::Ctrl | KeyMod::Alt) }));
+        CHECK(customDev.saveTo(tmp.path.wstring()));
+
+        const std::string serCustom = customDev.serializeIni();
+        CHECK(serCustom.find("ToggleJitterRecord=Ctrl+F10\r\n") != std::string::npos);
+        CHECK(serCustom.find("JumpTrapDump=Ctrl+Alt+F11\r\n") != std::string::npos);
+
+        Config loadedCustom;
+        loadedCustom.loadFrom(tmp.path.wstring());
+        CHECK(loadedCustom.keybinds.get(KeybindAction::ToggleJitterRecord) == Keybind{ VK_F10, KeyMod::Ctrl });
+        CHECK(loadedCustom.keybinds.get(KeybindAction::JumpTrapManualDump) == Keybind{ VK_F11, static_cast<uint8_t>(KeyMod::Ctrl | KeyMod::Alt) });
+
+        // With DEV=1, default DEV binds are also serialized.
+        Config devDefault;
+        devDefault.devMode = true;
+        const std::string serDev = devDefault.serializeIni();
+        CHECK(serDev.find("ToggleJitterRecord=F9\r\n") != std::string::npos);
+        CHECK(serDev.find("JumpTrapDump=Ctrl+Shift+F9\r\n") != std::string::npos);
+    }
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -264,6 +376,9 @@ int main() {
     testMatchesKeybind();
     testKeybindSetAndConflicts();
     testIsBindableAndModifierVk();
+#ifdef _WIN32
+    testConfigIniPersistence();
+#endif
     std::printf("keybinds_test passed\n");
     return 0;
 }
