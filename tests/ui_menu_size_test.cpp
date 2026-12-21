@@ -343,19 +343,35 @@ int main() {
         ImGui::Spacing();
         ImGui::Separator();
 
-        // Keybinds with token-level wrapping
-        const char* const binds[] = {
-            "F5: menu", "F7: perf HUD",
-            "F8: debug views", "F9: record jitter"
-        };
-        const int bindCount = sizeof(binds) / sizeof(binds[0]);
-        const float sepWidth = ImGui::CalcTextSize(" | ").x;
+        // Dynamic keybinds with token-level wrapping (including long modifier combinations)
+        edpe::KeybindSet customBinds;
+        assert(customBinds.set(edpe::KeybindAction::ToggleMenu, edpe::Keybind{ 0x2Du, static_cast<uint8_t>(edpe::KeyMod::Ctrl | edpe::KeyMod::Alt) })); // Ctrl+Alt+Insert
+        assert(customBinds.set(edpe::KeybindAction::TogglePerfHud, edpe::Keybind{ 0x22u, static_cast<uint8_t>(edpe::KeyMod::Ctrl | edpe::KeyMod::Shift) })); // Ctrl+Shift+PageDown
+        assert(customBinds.set(edpe::KeybindAction::OpenUpdatePage, edpe::Keybind{})); // None (omitted)
+        assert(customBinds.set(edpe::KeybindAction::ToggleJitterRecord, edpe::Keybind{ 0x78u, edpe::KeyMod::None })); // F9
+        assert(customBinds.set(edpe::KeybindAction::JumpTrapManualDump, edpe::Keybind{ 0x78u, static_cast<uint8_t>(edpe::KeyMod::Ctrl | edpe::KeyMod::Shift) })); // Ctrl+Shift+F9
 
-        for (int i = 0; i < bindCount; ++i) {
-            const float itemWidth = ImGui::CalcTextSize(binds[i]).x;
+        std::vector<std::string> binds;
+        auto pushBind = [&](edpe::KeybindAction act, const char* desc) {
+            const auto b = customBinds.get(act);
+            if (b.isBound()) binds.push_back(edpe::formatKeybind(b) + ": " + desc);
+        };
+        pushBind(edpe::KeybindAction::ToggleMenu, "menu");
+        pushBind(edpe::KeybindAction::TogglePerfHud, "perf HUD");
+        pushBind(edpe::KeybindAction::OpenUpdatePage, "update");
+        pushBind(edpe::KeybindAction::ToggleJitterRecord, "record jitter");
+        pushBind(edpe::KeybindAction::JumpTrapManualDump, "jump trap");
+        assert(binds.size() == 4);
+        assert(binds[0] == "Ctrl+Alt+Insert: menu");
+        assert(binds[3] == "Ctrl+Shift+F9: jump trap");
+
+        const float sepWidth = ImGui::CalcTextSize(" | ").x;
+        const float windowRight = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+
+        for (size_t i = 0; i < binds.size(); ++i) {
+            const float itemWidth = ImGui::CalcTextSize(binds[i].c_str()).x;
             if (i > 0) {
                 const float lastRight = ImGui::GetItemRectMax().x;
-                const float windowRight = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
                 const float remaining = windowRight - lastRight;
 
                 if (remaining >= (sepWidth + itemWidth)) {
@@ -364,7 +380,10 @@ int main() {
                     ImGui::SameLine(0.0f, 0.0f);
                 }
             }
-            ImGui::TextUnformatted(binds[i]);
+            ImGui::TextUnformatted(binds[i].c_str());
+            if (frame >= 2) {
+                assert(ImGui::GetItemRectMax().x <= windowRight + 1.0f);
+            }
         }
 
         ImGui::TextDisabled("(Settings auto-saved)");

@@ -2077,7 +2077,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 }
                 ImGui::PopStyleColor(3);
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Close Menu (F5)");
+                    const std::string closeKey = edpe::formatKeybind(cfg.keybinds.get(edpe::KeybindAction::ToggleMenu));
+                    ImGui::SetTooltip("Close Menu (%s)", closeKey.c_str());
                 }
 
                 const float sepY = ImGui::GetCursorScreenPos().y + 2.0f;
@@ -3621,9 +3622,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if ((isDrawer || ui.active_tab == 2)) {
                 const bool showPresetCard   = matchesFilter("preset theme slate amber high contrast sig hybrid minimal glass cockpit rtss sidebar");
                 const bool showHudScaleCard = matchesFilter("performance hud overlay scaling position grid f7 scale");
+                const bool showKeybindsCard = matchesFilter("keybinds hotkeys shortcuts rebind menu hud update jitter jump trap f5 f7 f1 f9");
                 const bool showBuilderCard  = matchesFilter("appearance builder layout corners radius border blur font scanlines switches hud blocks");
                 const bool showColorsCard   = matchesFilter("color accent background opacity overlay hud linked separate theme frost");
-                drawDrawerSection("APPEARANCE", showPresetCard || showHudScaleCard || showBuilderCard || showColorsCard);
+                drawDrawerSection("APPEARANCE", showPresetCard || showHudScaleCard || showKeybindsCard || showBuilderCard || showColorsCard);
 
                 auto renderPresetCard = [&]() {
                     if (!showPresetCard) return;
@@ -3661,7 +3663,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     if (!showHudScaleCard) return;
                     if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_hud_scale", "Performance HUD & Overlay Scaling", mStyle, uiScale)) {
-                        if (toggleSwitch("Show Performance HUD (F7)", &cfg.showPerfOverlay, mStyle.useSwitches, mStyle, uiScale)) {
+                        const auto hudBind = cfg.keybinds.get(edpe::KeybindAction::TogglePerfHud);
+                        const std::string hudToggleLabel = hudBind.isBound()
+                            ? ("Show Performance HUD (" + edpe::formatKeybind(hudBind) + ")##show_perf_hud")
+                            : "Show Performance HUD##show_perf_hud";
+                        if (toggleSwitch(hudToggleLabel.c_str(), &cfg.showPerfOverlay, mStyle.useSwitches, mStyle, uiScale)) {
                             cfg.save();
                         }
                         if (drawPosGrid(cfg, mStyle, uiScale)) {
@@ -3689,6 +3695,122 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     endCard(mStyle, uiScale);
                 };
 
+                auto renderKeybindsCard = [&]() {
+                    if (!showKeybindsCard) return;
+                    if (isDrawer) ++drawerMatchedCards;
+                    const bool allDefaults = cfg.keybinds.allDefaults();
+                    if (beginCard("card_keybinds", "Keybinds", mStyle, uiScale,
+                                  allDefaults ? "Default" : "Custom",
+                                  allDefaults ? pal.textMuted : pal.accentPrimary)) {
+                        const auto capturing = s_keybind_input.captureAction();
+                        static std::string s_ui_reset_conflict;
+
+                        auto drawKeybindRow = [&](edpe::KeybindAction action) {
+                            const auto& meta = edpe::keybindActionMeta(action);
+                            const bool isCap = capturing.has_value() && *capturing == action;
+                            const bool isDef = cfg.keybinds.isDefault(action);
+                            const std::string bindStr = isCap
+                                ? "Press key..."
+                                : edpe::formatKeybind(cfg.keybinds.get(action));
+
+                            ImGui::PushID(static_cast<int>(action));
+                            ImGui::AlignTextToFramePadding();
+                            ImGui::TextUnformatted(meta.label);
+
+                            const float resetW = isDef ? 0.0f : (ImGui::CalcTextSize("Reset").x + 14.0f * uiScale);
+                            const float gap = isDef ? 0.0f : (4.0f * uiScale);
+                            const float avail = ImGui::GetContentRegionAvail().x;
+                            const float minBtnW = 96.0f * uiScale;
+                            const float textBtnW = ImGui::CalcTextSize(bindStr.c_str()).x + 18.0f * uiScale;
+                            const float maxBtnW = (std::max)(40.0f * uiScale, avail - gap - resetW);
+                            const float btnW = (std::min)(maxBtnW, (std::max)(minBtnW, textBtnW));
+                            const float rightGroupW = btnW + gap + resetW;
+                            const float labelW = ImGui::CalcTextSize(meta.label).x;
+                            if (avail > labelW + rightGroupW + 8.0f * uiScale) {
+                                ImGui::SameLine(ImGui::GetCursorPosX() + avail - rightGroupW);
+                            }
+
+                            if (isCap) {
+                                ImGui::PushStyleColor(ImGuiCol_Button, pal.accentPrimary);
+                                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pal.accentPrimary);
+                                ImGui::PushStyleColor(ImGuiCol_Text, pal.textOnAccent);
+                            }
+                            if (ImGui::Button((bindStr + "##kb_btn").c_str(), ImVec2(btnW, 0.0f))) {
+                                s_ui_reset_conflict.clear();
+                                if (isCap) {
+                                    s_keybind_input.cancelCapture();
+                                } else {
+                                    s_keybind_input.startCapture(action);
+                                }
+                            }
+                            if (isCap) {
+                                ImGui::PopStyleColor(3);
+                            }
+
+                            if (!isDef) {
+                                ImGui::SameLine(0.0f, gap);
+                                if (ImGui::Button("Reset##kb_rst", ImVec2(resetW, 0.0f))) {
+                                    s_ui_reset_conflict.clear();
+                                    if (isCap) s_keybind_input.cancelCapture();
+                                    if (const auto conflict = cfg.keybinds.findConflict(action, meta.defaultBind);
+                                        conflict.has_value()) {
+                                        s_ui_reset_conflict = edpe::formatKeybind(meta.defaultBind) +
+                                            " is already bound to " + edpe::keybindActionMeta(*conflict).label;
+                                    } else {
+                                        cfg.keybinds.reset(action);
+                                        s_keybind_input.clearStatus();
+                                        cfg.save();
+                                    }
+                                }
+                            }
+                            ImGui::PopID();
+                        };
+
+                        drawKeybindRow(edpe::KeybindAction::ToggleMenu);
+                        drawKeybindRow(edpe::KeybindAction::TogglePerfHud);
+                        drawKeybindRow(edpe::KeybindAction::OpenUpdatePage);
+
+                        if (cfg.devMode) {
+                            ImGui::Spacing();
+                            ImGui::Separator();
+                            ImGui::Spacing();
+                            drawKeybindRow(edpe::KeybindAction::ToggleJitterRecord);
+                            drawKeybindRow(edpe::KeybindAction::JumpTrapManualDump);
+                        }
+
+                        if (capturing.has_value()) {
+                            ImGui::Spacing();
+                            const auto& capMeta = edpe::keybindActionMeta(*capturing);
+                            if (capMeta.allowUnbind) {
+                                TextDisabledWrapped("Press any key combination (Esc to cancel, Delete to unbind).");
+                            } else {
+                                TextDisabledWrapped("Press any key combination (Esc to cancel).");
+                            }
+                        } else {
+                            bool statusErr = false;
+                            const std::string statusMsg = s_keybind_input.statusMessage(&statusErr);
+                            const std::string& warnMsg = !statusMsg.empty() ? statusMsg : s_ui_reset_conflict;
+                            if (!warnMsg.empty()) {
+                                ImGui::Spacing();
+                                TextColoredWrapped(statusErr || !s_ui_reset_conflict.empty() ? pal.statusWarn : pal.textSecondary,
+                                                   "%s", warnMsg.c_str());
+                            }
+                        }
+
+                        ImGui::Spacing();
+                        if (allDefaults) ImGui::BeginDisabled();
+                        if (ImGui::SmallButton("Reset All Keybinds")) {
+                            s_ui_reset_conflict.clear();
+                            s_keybind_input.cancelCapture();
+                            s_keybind_input.clearStatus();
+                            cfg.keybinds.resetToDefaults();
+                            cfg.save();
+                        }
+                        if (allDefaults) ImGui::EndDisabled();
+                    }
+                    endCard(mStyle, uiScale);
+                };
+
                 auto renderBuilderCard = [&]() {
                     if (!showBuilderCard) return;
                     if (isDrawer) ++drawerMatchedCards;
@@ -3706,7 +3828,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                             if (!hasOverrides) ImGui::EndDisabled();
 
-                            static const char* const kScopeLabels[3] = { "Both Together", "F5 Menu Only", "HUD Only" };
+                            static const char* const kScopeLabels[3] = { "Both Together", "Menu Only", "HUD Only" };
                             drawSegmented("bp_scope", kScopeLabels, 3, ui.builder_scope, mStyle, uiScale);
 
                             const bool editMenu = (ui.builder_scope == 0 || ui.builder_scope == 1);
@@ -3725,7 +3847,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     "Bento 2-Col Grid", "Bottom 3-Col Deck", "Bottom OSB Tabs (MFD)"
                                 };
                                 int mLayout = static_cast<int>(app.menu.menuLayout);
-                                if (ImGui::Combo("F5 Menu Layout", &mLayout, kMenuLayouts, IM_ARRAYSIZE(kMenuLayouts))) {
+                                if (ImGui::Combo("Menu Layout", &mLayout, kMenuLayouts, IM_ARRAYSIZE(kMenuLayouts))) {
                                     cfg.uiMenuLayout = mLayout;
                                     cfg.uiMenuFixed = (mLayout == 2 || mLayout == 4) ? 1 : 0;
                                     cfg.menuPosX = -1.0f;
@@ -3936,7 +4058,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 ImGui::PopID();
                             };
 
-                            drawColorGroup("menu_col", cfg.uiColorMode == 0 ? "Overlay & Performance HUD" : "F5 Menu (Overlay)",
+                            drawColorGroup("menu_col", cfg.uiColorMode == 0 ? "Overlay & Performance HUD" : "Menu (Overlay)",
                                            cfg.uiMenuAccentRgb, cfg.uiMenuBgRgb, cfg.uiMenuAlpha);
                             if (cfg.uiColorMode == 1) {
                                 drawColorGroup("hud_col", "Performance HUD (Independent)",
@@ -3950,7 +4072,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 if (!isDrawer && mStyle.menuLayout == MenuLayout::BottomDeck &&
                     ImGui::BeginTable("##AppDeckCols", 3, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
-                    ImGui::TableSetColumnIndex(0); renderPresetCard(); renderHudScaleCard();
+                    ImGui::TableSetColumnIndex(0); renderPresetCard(); renderHudScaleCard(); renderKeybindsCard();
                     ImGui::TableSetColumnIndex(1); renderBuilderCard();
                     ImGui::TableSetColumnIndex(2); renderColorsCard();
                     ImGui::EndTable();
@@ -3961,11 +4083,13 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         ImGui::TableSetColumnIndex(1); renderHudScaleCard();
                         ImGui::EndTable();
                     }
+                    renderKeybindsCard();
                     renderBuilderCard();
                     renderColorsCard();
                 } else {
                     renderPresetCard();
                     renderHudScaleCard();
+                    renderKeybindsCard();
                     renderBuilderCard();
                     renderColorsCard();
                 }
@@ -4295,7 +4419,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 if (showDbgKeysCard) {
                     if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_dbg_keys", "Profiler & Keybinds", mStyle, uiScale)) {
-                        if (toggleSwitch("Enable CPU/GPU Profiler (shows in F7 HUD)", &cfg.enableProfiler, mStyle.useSwitches, mStyle, uiScale)) {
+                        const auto dbgHudBind = cfg.keybinds.get(edpe::KeybindAction::TogglePerfHud);
+                        const std::string profLabel = dbgHudBind.isBound()
+                            ? ("Enable CPU/GPU Profiler (shows in " + edpe::formatKeybind(dbgHudBind) + " HUD)##enable_profiler")
+                            : "Enable CPU/GPU Profiler (shows in Performance HUD)##enable_profiler";
+                        if (toggleSwitch(profLabel.c_str(), &cfg.enableProfiler, mStyle.useSwitches, mStyle, uiScale)) {
                             edpe::Profiler::instance().setEnabled(cfg.enableProfiler);
                             cfg.save();
                         }
@@ -4326,17 +4454,24 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             TextDisabledWrapped("Profiler overlay is shown in Vertical, Split 2-Col, and Micro HUD layouts.");
                         }
                         ImGui::Spacing();
-                        static const char* const s_devBinds[] = {
-                            "F5: menu", "F7: perf HUD", "F9: record jitter"
+                        std::vector<std::string> activeBindItems;
+                        activeBindItems.reserve(edpe::kKeybindActionCount);
+                        auto pushBindItem = [&](edpe::KeybindAction act, const char* shortDesc) {
+                            const auto b = cfg.keybinds.get(act);
+                            if (b.isBound()) {
+                                activeBindItems.push_back(edpe::formatKeybind(b) + ": " + shortDesc);
+                            }
                         };
-                        static const char* const s_userBinds[] = {
-                            "F5: menu", "F7: perf HUD"
-                        };
-                        const char* const* binds = cfg.devMode ? s_devBinds : s_userBinds;
-                        const int bindCount = cfg.devMode ? IM_ARRAYSIZE(s_devBinds) : IM_ARRAYSIZE(s_userBinds);
+                        pushBindItem(edpe::KeybindAction::ToggleMenu, "menu");
+                        pushBindItem(edpe::KeybindAction::TogglePerfHud, "perf HUD");
+                        pushBindItem(edpe::KeybindAction::OpenUpdatePage, "update");
+                        if (cfg.devMode) {
+                            pushBindItem(edpe::KeybindAction::ToggleJitterRecord, "record jitter");
+                            pushBindItem(edpe::KeybindAction::JumpTrapManualDump, "jump trap");
+                        }
                         const float sepWidth = ImGui::CalcTextSize(" | ").x;
-                        for (int i = 0; i < bindCount; ++i) {
-                            const float itemWidth = ImGui::CalcTextSize(binds[i]).x;
+                        for (size_t i = 0; i < activeBindItems.size(); ++i) {
+                            const float itemWidth = ImGui::CalcTextSize(activeBindItems[i].c_str()).x;
                             if (i > 0) {
                                 const float lastRight = ImGui::GetItemRectMax().x;
                                 const float windowRight = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
@@ -4346,7 +4481,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     ImGui::SameLine(0.0f, 0.0f);
                                 }
                             }
-                            ImGui::TextUnformatted(binds[i]);
+                            ImGui::TextUnformatted(activeBindItems[i].c_str());
                         }
                     }
                     endCard(mStyle, uiScale);
@@ -4534,8 +4669,16 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 ImGui::Dummy(ImVec2(0.0f, 3.0f * uiScale));
 
                 ImGui::PushFont(nullptr, menuBaseFont * 0.90f);
-                ImGui::TextColored(pal.textMuted, "F5: menu  |  F7: HUD  |  Auto-saved");
-                ImGui::SameLine();
+                const auto footerMenuBind = cfg.keybinds.get(edpe::KeybindAction::ToggleMenu);
+                const auto footerHudBind = cfg.keybinds.get(edpe::KeybindAction::TogglePerfHud);
+                std::string footerLeft = edpe::formatKeybind(footerMenuBind) + ": menu";
+                if (footerHudBind.isBound()) {
+                    footerLeft += "  |  " + edpe::formatKeybind(footerHudBind) + ": HUD";
+                }
+                footerLeft += "  |  Auto-saved";
+                const float footerAvailW = ImGui::GetContentRegionAvail().x;
+                const float footerLeftW = ImGui::CalcTextSize(footerLeft.c_str()).x;
+                ImGui::TextColored(pal.textMuted, "%s", footerLeft.c_str());
 
                 const char* donateLabel = "Donate";
                 const char* donateUrl = "https://donatr.ee/filispeen";
@@ -4547,7 +4690,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 const float sepPad = 6.0f * uiScale;
                 const float dotSpan = sepPad * 2.0f + dotR * 2.0f;
                 const float rightBlockWidth = donateWidth + dotSpan + authorWidth;
-                if (ImGui::GetContentRegionAvail().x > rightBlockWidth + 8.0f) {
+                if (footerAvailW > footerLeftW + rightBlockWidth + 12.0f * uiScale) {
+                    ImGui::SameLine();
                     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - rightBlockWidth);
                 }
 
@@ -4807,23 +4951,32 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     snap.currentVersion.c_str(), snap.latestVersion.c_str());
 
                 ImGui::Dummy(ImVec2(0.0f, 4.0f * uiScale));
-                const ImVec2 keyPos = ImGui::GetCursorScreenPos();
-                const ImVec2 keyTextSz = ImGui::CalcTextSize("F1");
-                const float keyPadX = 6.0f * uiScale;
-                const float keyPadY = 2.0f * uiScale;
-                const float keyW = keyTextSz.x + keyPadX * 2.0f;
-                const float keyH = keyTextSz.y + keyPadY * 2.0f;
-                popDl->AddRectFilled(keyPos, ImVec2(keyPos.x + keyW, keyPos.y + keyH),
-                                     ImGui::ColorConvertFloat4ToU32(pp.accentPrimary), 4.0f * uiScale);
-                popDl->AddText(ImVec2(keyPos.x + keyPadX, keyPos.y + keyPadY),
-                               ImGui::ColorConvertFloat4ToU32(pp.textOnAccent), "F1");
-                ImGui::Dummy(ImVec2(keyW, keyH));
-                ImGui::SameLine(0.0f, 7.0f * uiScale);
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + keyPadY);
-                ImGui::PushStyleColor(ImGuiCol_Text, pp.textPrimary);
-                ImGui::TextWrapped("Press F1 to open the mod download page (%s)",
-                    edpe::distributionSourceLabel(snap.source));
-                ImGui::PopStyleColor();
+                const auto updBind = cfg.keybinds.get(edpe::KeybindAction::OpenUpdatePage);
+                if (updBind.isBound()) {
+                    const std::string updKeyStr = edpe::formatKeybind(updBind);
+                    const ImVec2 keyPos = ImGui::GetCursorScreenPos();
+                    const ImVec2 keyTextSz = ImGui::CalcTextSize(updKeyStr.c_str());
+                    const float keyPadX = 6.0f * uiScale;
+                    const float keyPadY = 2.0f * uiScale;
+                    const float keyW = keyTextSz.x + keyPadX * 2.0f;
+                    const float keyH = keyTextSz.y + keyPadY * 2.0f;
+                    popDl->AddRectFilled(keyPos, ImVec2(keyPos.x + keyW, keyPos.y + keyH),
+                                         ImGui::ColorConvertFloat4ToU32(pp.accentPrimary), 4.0f * uiScale);
+                    popDl->AddText(ImVec2(keyPos.x + keyPadX, keyPos.y + keyPadY),
+                                   ImGui::ColorConvertFloat4ToU32(pp.textOnAccent), updKeyStr.c_str());
+                    ImGui::Dummy(ImVec2(keyW, keyH));
+                    ImGui::SameLine(0.0f, 7.0f * uiScale);
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + keyPadY);
+                    ImGui::PushStyleColor(ImGuiCol_Text, pp.textPrimary);
+                    ImGui::TextWrapped("Press %s to open the mod download page (%s)",
+                        updKeyStr.c_str(), edpe::distributionSourceLabel(snap.source));
+                    ImGui::PopStyleColor();
+                } else {
+                    ImGui::PushStyleColor(ImGuiCol_Text, pp.textPrimary);
+                    ImGui::TextWrapped("Update available on %s (download hotkey unbound).",
+                        edpe::distributionSourceLabel(snap.source));
+                    ImGui::PopStyleColor();
+                }
 
                 ImGui::Dummy(ImVec2(0.0f, 6.0f * uiScale));
                 const ImVec2 barPos = ImGui::GetCursorScreenPos();
