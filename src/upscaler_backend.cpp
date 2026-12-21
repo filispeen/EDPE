@@ -1187,7 +1187,7 @@ bool BasicTaaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     const TemporalFrameInputs& inputs,
     ID3D11RenderTargetView* destinationRtv,
     ID3D11Texture2D* destinationTexture) {
-    if (!pass_.isInitialized() || !context || !inputs.color) {
+    if (!pass_.isInitialized() || !context || (!inputs.color && !inputs.colorSrv)) {
         return false;
     }
 
@@ -1243,6 +1243,9 @@ bool BasicTaaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
             }
             motionSrv = cachedMotionSrv_.Get();
         }
+    }
+    if (!useInlineMv && !motionSrv) {
+        return false;
     }
 
     return pass_.renderBasic(context,
@@ -1678,6 +1681,17 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
         return true;
     }
 
+    if (!inputs.motionVectors && !inputs.motionSrv) {
+        if (currentBackendType_ != UpscalerBackend::BasicTaa ||
+            !inputs.inlineBasicTaaMotion ||
+            !inputs.depthSrv ||
+            !isBasicTaaInlineMotionSupported()) {
+            diagnostics_.success = false;
+            swprintf_s(diagnostics_.statusMessage, L"Inputs invalid: motion vectors resource missing");
+            return false;
+        }
+    }
+
     // Evaluate active upscaler backend.
     auto* backend = getBackendInstance(currentBackendType_);
     if (diagnostics_.reset) {
@@ -1822,6 +1836,13 @@ bool UpscalerManager::evaluateBackend(UpscalerBackend backendType,
     auto* backend = getBackendInstance(backendType);
     if (!backend) return false;
     if (!backend->isModeSupported(currentMode_)) return false;
+    if (!inputs.motionVectors && !inputs.motionSrv &&
+        (backendType != UpscalerBackend::BasicTaa ||
+         !inputs.inlineBasicTaaMotion ||
+         !inputs.depthSrv ||
+         !isBasicTaaInlineMotionSupported())) {
+        return false;
+    }
 
     if (inputs.reset) {
         backend->resetHistory();

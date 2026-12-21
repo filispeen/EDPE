@@ -200,7 +200,9 @@ struct TemporalFrameInputs {
             if (outReason) *outReason = L"depth resource missing";
             return false;
         }
-        if (!motionVectors && !motionSrv) {
+        const bool hasMotion = (motionVectors != nullptr) || (motionSrv != nullptr);
+        const bool hasInlineBasicMotion = inlineBasicTaaMotion && (depthSrv != nullptr);
+        if (!hasMotion && !hasInlineBasicMotion) {
             if (outReason) *outReason = L"motion vectors resource missing";
             return false;
         }
@@ -239,6 +241,10 @@ inline bool translateToNvidia(const TemporalFrameInputs& inputs,
         return false;
     }
     if (!inputs.isValid(outReason)) return false;
+    if (!inputs.motionVectors && !inputs.motionSrv) {
+        if (outReason) *outReason = L"motion vectors resource missing";
+        return false;
+    }
 
     // Jitter: NGX expects jitter in input/render pixels (same unit as EDPE Halton).
     outParams->jitterX = inputs.jitterX;
@@ -282,6 +288,10 @@ inline bool translateToAmd(const TemporalFrameInputs& inputs,
         return false;
     }
     if (!inputs.isValid(outReason)) return false;
+    if (!inputs.motionVectors && !inputs.motionSrv) {
+        if (outReason) *outReason = L"motion vectors resource missing";
+        return false;
+    }
 
     // Jitter: AMD FSR expects jitter applied to color/depth in pixel units.
     outParams->jitterX = inputs.jitterX;
@@ -321,6 +331,10 @@ inline bool translateToIntel(const TemporalFrameInputs& inputs,
         return false;
     }
     if (!inputs.isValid(outReason)) return false;
+    if (!inputs.motionVectors && !inputs.motionSrv) {
+        if (outReason) *outReason = L"motion vectors resource missing";
+        return false;
+    }
 
     outParams->jitterX = inputs.jitterX;
     outParams->jitterY = inputs.jitterY;

@@ -723,5 +723,43 @@ int main() {
         { auto p = base(); p.renderWidth = 0;              if (edpe::canInlineBasicTaaMotion(p)) return 141; }
     }
 
+    // -------------------------------------------------------------------------
+    // Test 17: TemporalFrameInputs::isValid and vendor translators with inlineBasicTaaMotion
+    // -------------------------------------------------------------------------
+    {
+        auto in = createValidTestInputs();
+        in.motionVectors = nullptr;
+        in.motionSrv = nullptr;
+        in.inlineBasicTaaMotion = true;
+        in.depthSrv = reinterpret_cast<ID3D11ShaderResourceView*>(0x4000);
+        const wchar_t* r = nullptr;
+        if (!in.isValid(&r)) return 142;
+
+        // Missing depthSrv must still fail when inlineBasicTaaMotion is requested without external MV
+        auto noDepthSrv = in;
+        noDepthSrv.depthSrv = nullptr;
+        r = nullptr;
+        if (noDepthSrv.isValid(&r) || !r) return 143;
+
+        // Without inlineBasicTaaMotion, missing MV must still fail
+        auto noInline = in;
+        noInline.inlineBasicTaaMotion = false;
+        r = nullptr;
+        if (noInline.isValid(&r) || !r) return 144;
+
+        // Vendor translators requiring external MV must reject inline-only inputs
+        edpe::NvidiaDlssInputParams nv{};
+        r = nullptr;
+        if (edpe::translateToNvidia(in, &nv, &r) || !r) return 145;
+
+        edpe::AmdFsrInputParams amd{};
+        r = nullptr;
+        if (edpe::translateToAmd(in, &amd, &r) || !r) return 146;
+
+        edpe::IntelXessInputParams intel{};
+        r = nullptr;
+        if (edpe::translateToIntel(in, &intel, &r) || !r) return 147;
+    }
+
     return 0; // All temporal input layer tests passed
 }

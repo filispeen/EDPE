@@ -1,6 +1,7 @@
 #include "motion_pass.h"
 #include "taa_pass.h"
 #include "temporal_math.h"
+#include "upscaler_backend.h"
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -1508,6 +1509,285 @@ int main() {
     };
 
     allOk &= runBasicTaaInlineMvParityTest();
+
+    auto runBasicTaaUiToggleTransitionTest = [&]() -> bool {
+        constexpr uint32_t kTw = 128u;
+        constexpr uint32_t kTh = 96u;
+        auto& mgr = edpe::UpscalerManager::instance();
+        if (!mgr.initialize(device.Get(), ctx.Get()) ||
+            !mgr.setBackend(edpe::UpscalerBackend::BasicTaa) ||
+            !mgr.setMode(edpe::UpscaleMode::NativeAA)) {
+            std::printf("  [BasicTaaUiToggle] FAIL: UpscalerManager initialize/setBackend failed\n");
+            mgr.shutdown();
+            return false;
+        }
+        mgr.setTaaOutputFormat(DXGI_FORMAT_R8G8B8A8_UNORM);
+        if (!mgr.isBasicTaaInlineMotionSupported()) {
+            std::printf("  [BasicTaaUiToggle] FAIL: inline basic motion not supported\n");
+            mgr.shutdown();
+            return false;
+        }
+
+        // Create offscreen color (fmt=27 / R8G8B8A8_TYPELESS) with concrete UNORM SRV
+        D3D11_TEXTURE2D_DESC offDesc{};
+        offDesc.Width = kTw;
+        offDesc.Height = kTh;
+        offDesc.MipLevels = offDesc.ArraySize = 1;
+        offDesc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        offDesc.SampleDesc.Count = 1;
+        offDesc.Usage = D3D11_USAGE_DEFAULT;
+        offDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        D3D11_SHADER_RESOURCE_VIEW_DESC offSrvDesc{};
+        offSrvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        offSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        offSrvDesc.Texture2D.MipLevels = 1;
+
+        // Create backbuffer color (fmt=28 / R8G8B8A8_UNORM) with SRV, RTV, and staging readback
+        D3D11_TEXTURE2D_DESC bbDesc = offDesc;
+        bbDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        D3D11_TEXTURE2D_DESC stDesc = bbDesc;
+        stDesc.Usage = D3D11_USAGE_STAGING;
+        stDesc.BindFlags = 0;
+        stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+        // Depth texture (R32G8X24_TYPELESS) with float depth SRV
+        D3D11_TEXTURE2D_DESC dd{};
+        dd.Width = kTw;
+        dd.Height = kTh;
+        dd.MipLevels = dd.ArraySize = 1;
+        dd.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+        dd.SampleDesc.Count = 1;
+        dd.Usage = D3D11_USAGE_DEFAULT;
+        dd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SHADER_RESOURCE_VIEW_DESC dsrv{};
+        dsrv.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        dsrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        dsrv.Texture2D.MipLevels = 1;
+
+        // External motion vector texture (R16G16_FLOAT)
+        D3D11_TEXTURE2D_DESC md{};
+        md.Width = kTw;
+        md.Height = kTh;
+        md.MipLevels = md.ArraySize = 1;
+        md.Format = DXGI_FORMAT_R16G16_FLOAT;
+        md.SampleDesc.Count = 1;
+        md.Usage = D3D11_USAGE_DEFAULT;
+        md.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        ComPtr<ID3D11Texture2D> offTex, bbTex, bbStg, depthTex, motionTex;
+        ComPtr<ID3D11ShaderResourceView> offSrv, bbSrv, depthSrv, motionSrv;
+        ComPtr<ID3D11RenderTargetView> bbRtv;
+        if (FAILED(device->CreateTexture2D(&offDesc, nullptr, &offTex)) ||
+            FAILED(device->CreateShaderResourceView(offTex.Get(), &offSrvDesc, &offSrv)) ||
+            FAILED(device->CreateTexture2D(&bbDesc, nullptr, &bbTex)) ||
+            FAILED(device->CreateShaderResourceView(bbTex.Get(), nullptr, &bbSrv)) ||
+            FAILED(device->CreateRenderTargetView(bbTex.Get(), nullptr, &bbRtv)) ||
+            FAILED(device->CreateTexture2D(&stDesc, nullptr, &bbStg)) ||
+            FAILED(device->CreateTexture2D(&dd, nullptr, &depthTex)) ||
+            FAILED(device->CreateShaderResourceView(depthTex.Get(), &dsrv, &depthSrv)) ||
+            FAILED(device->CreateTexture2D(&md, nullptr, &motionTex)) ||
+            FAILED(device->CreateShaderResourceView(motionTex.Get(), nullptr, &motionSrv))) {
+            std::printf("  [BasicTaaUiToggle] FAIL: resource creation failed\n");
+            mgr.shutdown();
+            return false;
+        }
+
+        std::vector<uint32_t> colorPixels(kTw * kTh);
+        for (uint32_t y = 0; y < kTh; ++y) {
+            for (uint32_t x = 0; x < kTw; ++x) {
+                const uint32_t r = 64u + ((x * 160u) / kTw);
+                const uint32_t g = 48u + ((y * 180u) / kTh);
+                const uint32_t b = 96u + (((x + y) & 1u) ? 64u : 0u);
+                colorPixels[y * kTw + x] = r | (g << 8) | (b << 16) | 0xFF000000u;
+            }
+        }
+        ctx->UpdateSubresource(offTex.Get(), 0, nullptr, colorPixels.data(), kTw * sizeof(uint32_t), 0);
+        ctx->UpdateSubresource(bbTex.Get(), 0, nullptr, colorPixels.data(), kTw * sizeof(uint32_t), 0);
+
+        const float depthVal = 0.05f;
+        uint32_t depthBits = 0;
+        std::memcpy(&depthBits, &depthVal, sizeof(depthBits));
+        std::vector<uint64_t> depthPixels(kTw * kTh, static_cast<uint64_t>(depthBits));
+        ctx->UpdateSubresource(depthTex.Get(), 0, nullptr, depthPixels.data(), kTw * sizeof(uint64_t), 0);
+
+        std::vector<uint32_t> zeroMv(kTw * kTh, 0u);
+        ctx->UpdateSubresource(motionTex.Get(), 0, nullptr, zeroMv.data(), kTw * sizeof(uint32_t), 0);
+
+        const auto cam0 = buildCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        const auto cam1 = buildCamera(0.1f, 0.0f, 0.2f, 0.01f, -0.01f, 0.0f);
+        auto makeBaseInputs = [&]() {
+            edpe::TemporalFrameInputs in{};
+            in.depth = depthTex.Get();
+            in.depthSrv = depthSrv.Get();
+            in.renderWidth = kTw;
+            in.renderHeight = kTh;
+            in.outputWidth = kTw;
+            in.outputHeight = kTh;
+            in.jitterX = 0.125f;
+            in.jitterY = -0.25f;
+            in.frameTimeMs = 16.6f;
+            in.sharpness = 0.74f;
+            in.colorIsHdr = false;
+            in.depthInverted = true;
+            in.depthInfinite = false;
+            in.motionIsLowRes = true;
+            in.cameraNow = cam1;
+            in.cameraPrevious = cam0;
+            return in;
+        };
+
+        bool ok = true;
+
+        // Phase 1: UI ON (fmt=27, external MV, zero-copy)
+        {
+            edpe::TaaOutputPathParams pp{};
+            pp.backend = edpe::UpscalerBackend::BasicTaa;
+            pp.willCompositeUi = true;
+            pp.allowBackbufferWrite = true;
+            pp.hasBackbufferRtv = true;
+            pp.renderWidth = pp.outputWidth = kTw;
+            pp.renderHeight = pp.outputHeight = kTh;
+            pp.outFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            pp.sharpness = 0.74f;
+            pp.canApplySharpenToRtv = mgr.isSharpenPassAvailable();
+            const auto path = edpe::selectTaaOutputPath(pp);
+            if (path.directToBackbuffer || !path.useZeroCopy) {
+                std::printf("  [BasicTaaUiToggle] FAIL: Phase 1 unexpected path direct=%d zc=%d\n",
+                    path.directToBackbuffer ? 1 : 0, path.useZeroCopy ? 1 : 0);
+                ok = false;
+            }
+            for (int f = 0; f < 3; ++f) {
+                auto in = makeBaseInputs();
+                in.color = offTex.Get();
+                in.colorSrv = offSrv.Get();
+                in.motionVectors = motionTex.Get();
+                in.motionSrv = motionSrv.Get();
+                in.reset = (f == 0);
+                if (!mgr.evaluate(ctx.Get(), in, nullptr, nullptr, true) || !mgr.getDiagnostics().success) {
+                    std::printf("  [BasicTaaUiToggle] FAIL: Phase 1 frame %d failed\n", f);
+                    ok = false;
+                }
+            }
+        }
+
+        // Phase 2: UI ON -> OFF debounced switch (fmt=27 -> 28, reset=true with inline MV, directToBackbuffer)
+        {
+            edpe::BasicTaaInlineMotionParams ip{};
+            ip.backend = edpe::UpscalerBackend::BasicTaa;
+            ip.hasDepthSrv = true;
+            ip.cameraNow = cam1;
+            ip.cameraPrevious = cam0;
+            ip.renderWidth = kTw;
+            ip.renderHeight = kTh;
+            ip.clampCockpit = false;
+            if (!edpe::canInlineBasicTaaMotion(ip)) {
+                std::printf("  [BasicTaaUiToggle] FAIL: Phase 2 canInlineBasicTaaMotion returned false\n");
+                ok = false;
+            }
+            edpe::TaaOutputPathParams pp{};
+            pp.backend = edpe::UpscalerBackend::BasicTaa;
+            pp.willCompositeUi = false;
+            pp.allowBackbufferWrite = true;
+            pp.hasBackbufferRtv = true;
+            pp.renderWidth = pp.outputWidth = kTw;
+            pp.renderHeight = pp.outputHeight = kTh;
+            pp.outFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            pp.sharpness = 0.74f;
+            pp.canApplySharpenToRtv = mgr.isSharpenPassAvailable();
+            const auto path = edpe::selectTaaOutputPath(pp);
+            if (!path.directToBackbuffer || path.useZeroCopy) {
+                std::printf("  [BasicTaaUiToggle] FAIL: Phase 2 unexpected path direct=%d zc=%d\n",
+                    path.directToBackbuffer ? 1 : 0, path.useZeroCopy ? 1 : 0);
+                ok = false;
+            }
+            // Frame 0: reset with inline MV (previously failed isValid and deadlocked s_camera_reset)
+            // Frames 1-2: steady-state inline MV
+            // Frame 3: steady-state external MV
+            for (int f = 0; f < 4; ++f) {
+                auto in = makeBaseInputs();
+                in.color = bbTex.Get();
+                in.colorSrv = bbSrv.Get();
+                in.reset = (f == 0);
+                if (f < 3) {
+                    in.motionVectors = nullptr;
+                    in.motionSrv = nullptr;
+                    in.inlineBasicTaaMotion = true;
+                } else {
+                    in.motionVectors = motionTex.Get();
+                    in.motionSrv = motionSrv.Get();
+                    in.inlineBasicTaaMotion = false;
+                }
+                if (!mgr.evaluate(ctx.Get(), in, bbRtv.Get(), bbTex.Get(), true) || !mgr.getDiagnostics().success) {
+                    std::printf("  [BasicTaaUiToggle] FAIL: Phase 2 frame %d failed\n", f);
+                    ok = false;
+                }
+            }
+            ctx->CopyResource(bbStg.Get(), bbTex.Get());
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(ctx->Map(bbStg.Get(), 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+                uint64_t rgbSum = 0;
+                for (uint32_t y = 0; y < kTh; ++y) {
+                    const auto* row = reinterpret_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch;
+                    for (uint32_t x = 0; x < kTw; ++x) {
+                        rgbSum += row[x * 4 + 0] + row[x * 4 + 1] + row[x * 4 + 2];
+                    }
+                }
+                ctx->Unmap(bbStg.Get(), 0);
+                if (rgbSum == 0) {
+                    std::printf("  [BasicTaaUiToggle] FAIL: Phase 2 backbuffer readback is all zero\n");
+                    ok = false;
+                }
+            } else {
+                std::printf("  [BasicTaaUiToggle] FAIL: Phase 2 staging map failed\n");
+                ok = false;
+            }
+        }
+
+        // Phase 3: UI OFF -> ON (fmt=28 -> 27, reset with inline MV, then steady-state zero-copy)
+        for (int f = 0; f < 3; ++f) {
+            auto in = makeBaseInputs();
+            in.color = offTex.Get();
+            in.colorSrv = offSrv.Get();
+            in.reset = (f == 0);
+            if (f == 0) {
+                in.motionVectors = nullptr;
+                in.motionSrv = nullptr;
+                in.inlineBasicTaaMotion = true;
+            } else {
+                in.motionVectors = motionTex.Get();
+                in.motionSrv = motionSrv.Get();
+                in.inlineBasicTaaMotion = false;
+            }
+            if (!mgr.evaluate(ctx.Get(), in, nullptr, nullptr, true) || !mgr.getDiagnostics().success) {
+                std::printf("  [BasicTaaUiToggle] FAIL: Phase 3 frame %d failed\n", f);
+                ok = false;
+            }
+        }
+
+        // Phase 4: Negative check - Modded TAA must reject inline-only null MV inputs
+        if (mgr.setBackend(edpe::UpscalerBackend::Taa)) {
+            auto in = makeBaseInputs();
+            in.color = offTex.Get();
+            in.colorSrv = offSrv.Get();
+            in.motionVectors = nullptr;
+            in.motionSrv = nullptr;
+            in.inlineBasicTaaMotion = true;
+            in.reset = true;
+            if (mgr.evaluate(ctx.Get(), in, nullptr, nullptr, true)) {
+                std::printf("  [BasicTaaUiToggle] FAIL: Phase 4 Modded TAA accepted null MV\n");
+                ok = false;
+            }
+        } else {
+            std::printf("  [BasicTaaUiToggle] FAIL: Phase 4 setBackend(Taa) failed\n");
+            ok = false;
+        }
+
+        std::printf("  [BasicTaaUiToggle] %s\n", ok ? "PASS" : "FAIL");
+        mgr.shutdown();
+        return ok;
+    };
+
+    allOk &= runBasicTaaUiToggleTransitionTest();
 
     taaPass.shutdown();
     return allOk ? 0 : 10;
