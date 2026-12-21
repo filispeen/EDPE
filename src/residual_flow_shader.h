@@ -871,14 +871,6 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         return;
     }
 
-    float depth = g_CurrDepth.Load(int3(px, 0));
-    if (!isfinite(depth) || depth <= 1e-6f) {
-#ifndef EDPE_RFLOW_INPLACE
-        g_OutMotion[px] = clamp(baseMv, -65504.0f, 65504.0f);
-#endif
-        return;
-    }
-
     bool hasClass = (flags.z > 0.5f);
     if (hasClass) {
         uint cls = g_MotionClass.Load(int3(px, 0));
@@ -891,6 +883,14 @@ void cs_rflow_apply(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
 #endif
             return;
         }
+    }
+
+    float depth = g_CurrDepth.Load(int3(px, 0));
+    if (!isfinite(depth) || depth <= 1e-6f) {
+#ifndef EDPE_RFLOW_INPLACE
+        g_OutMotion[px] = clamp(baseMv, -65504.0f, 65504.0f);
+#endif
+        return;
     }
 
     int2 qp = clamp(px / 4, int2(0, 0), qMax);
