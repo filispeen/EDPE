@@ -1682,6 +1682,7 @@ struct GpuPassTimer {
         Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
         Microsoft::WRL::ComPtr<ID3D11Query> start[kZoneCount];
         Microsoft::WRL::ComPtr<ID3D11Query> end[kZoneCount];
+        uint32_t startedMask = 0;
         uint32_t activeMask = 0;
         unsigned long long frameId = ~0ull;
         bool open = false;
@@ -1702,6 +1703,7 @@ struct GpuPassTimer {
                 slot.start[z].Reset();
                 slot.end[z].Reset();
             }
+            slot.startedMask = 0;
             slot.activeMask = 0;
             slot.frameId = ~0ull;
             slot.open = false;
@@ -1764,6 +1766,7 @@ struct GpuPassTimer {
                 edpe::Profiler::instance().submitGpuSample(zoneMs);
             }
             slot.submitted = false;
+            slot.startedMask = 0;
             slot.activeMask = 0;
             readIdx = (readIdx + 1) % kRingSize;
             --inFlight;
@@ -1777,6 +1780,7 @@ struct GpuPassTimer {
         auto& slot = ring[writeIdx];
         if (!slot.open) {
             if (slot.submitted || inFlight >= kRingSize) return;
+            slot.startedMask = 0;
             slot.activeMask = 0;
             slot.open = true;
             activeContext = ctx;
@@ -1784,7 +1788,10 @@ struct GpuPassTimer {
         } else if (activeContext != ctx) {
             return;
         }
-        ctx->End(slot.start[static_cast<uint32_t>(zone)].Get());
+        const uint32_t zi = static_cast<uint32_t>(zone);
+        if (zi >= kZoneCount || (slot.startedMask & (1u << zi))) return;
+        slot.startedMask |= (1u << zi);
+        ctx->End(slot.start[zi].Get());
     }
 
     void endZone(ID3D11DeviceContext* ctx, edpe::GpuProfileZone zone) {
@@ -1792,6 +1799,7 @@ struct GpuPassTimer {
         auto& slot = ring[writeIdx];
         if (!slot.open || activeContext != ctx) return;
         const uint32_t zi = static_cast<uint32_t>(zone);
+        if (zi >= kZoneCount || !(slot.startedMask & (1u << zi)) || (slot.activeMask & (1u << zi))) return;
         ctx->End(slot.end[zi].Get());
         slot.activeMask |= (1u << zi);
     }
@@ -1808,6 +1816,21 @@ struct GpuPassTimer {
     }
 };
 static GpuPassTimer s_gpu_pass_timer;
+static void gpuZoneBeginHook(void* ctx, void* dev, edpe::GpuProfileZone zone) {
+    s_gpu_pass_timer.beginZone(
+        static_cast<ID3D11DeviceContext*>(ctx),
+        static_cast<ID3D11Device*>(dev),
+        zone);
+}
+static void gpuZoneEndHook(void* ctx, edpe::GpuProfileZone zone) {
+    s_gpu_pass_timer.endZone(static_cast<ID3D11DeviceContext*>(ctx), zone);
+}
+struct GpuZoneHookRegistrar {
+    GpuZoneHookRegistrar() noexcept {
+        edpe::Profiler::instance().setGpuZoneHooks(gpuZoneBeginHook, gpuZoneEndHook);
+    }
+};
+static GpuZoneHookRegistrar s_gpu_zone_hook_registrar;
 static std::atomic<bool> s_gpu01_timer_active{false};
 
 static std::uint64_t lookupPixelShaderHashForProfiler(ID3D11PixelShader* ps);
@@ -8599,6 +8622,7 @@ static void renderVisorTonemapVariants(ID3D11DeviceContext* context,
         return;
     }
 
+    s_gpu_pass_timer.beginZone(context, dev.Get(), edpe::GpuProfileZone::VisorTonemap);
     ID3D11ShaderResourceView* visorHdrSrv = s_visor_hdr_srv.Get();
     ID3D11RenderTargetView* visorLdrRtv = s_visor_ldr_rtv.Get();
     context->OMSetRenderTargets(1, &visorLdrRtv, nullptr);
@@ -8625,6 +8649,7 @@ static void renderVisorTonemapVariants(ID3D11DeviceContext* context,
     ID3D11RenderTargetView* origRtvPtr = origRtv.Get();
     context->OMSetRenderTargets(1, &origRtvPtr, nullptr);
     context->PSSetShaderResources(static_cast<UINT>(hdrSlot), 1, &origHdrSrv);
+    s_gpu_pass_timer.endZone(context, edpe::GpuProfileZone::VisorTonemap);
     s_visor_ldr_ready_frame = current_frame;
 }
 
@@ -8835,6 +8860,7 @@ bool tryVisorJitterAlignDraw(ID3D11DeviceContext* context, UINT vertex_count, UI
                 UINT origStencilRef = 0;
                 context->OMGetDepthStencilState(origDs.GetAddressOf(), &origStencilRef);
 
+                s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::VisorDivert);
                 context->CopyResource(s_visor_pre_hdr_tex.Get(), srcTex.Get());
                 context->CopyResource(s_visor_hdr_tex.Get(), s_visor_pre_hdr_tex.Get());
 
@@ -8858,6 +8884,7 @@ bool tryVisorJitterAlignDraw(ID3D11DeviceContext* context, UINT vertex_count, UI
                     forward(context, vertex_count, instance_count, start_vertex, start_instance);
                     context->OMSetBlendState(origBlend.Get(), origBlendFactor, origSampleMask);
                 }
+                s_gpu_pass_timer.endZone(context, edpe::GpuProfileZone::VisorDivert);
 
                 s_visor_diverted_frame = motion_color_frame;
                 s_visor_diverted_hdr_res = srcTex.Get();
@@ -13991,7 +14018,9 @@ static void captureEmissiveRtv3ForReactive(ID3D11DeviceContext* context, unsigne
         s_emissive_rtv3_height = td.Height;
     }
 
+    s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::EmissiveCopy);
     context->CopyResource(s_emissive_rtv3_tex.Get(), srcTex.Get());
+    s_gpu_pass_timer.endZone(context, edpe::GpuProfileZone::EmissiveCopy);
     s_emissive_rtv3_frame = current_frame;
 }
 
@@ -15749,9 +15778,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         bool motionOk = true;
         {
             edpe::ScopedRenderDocEvent rdocEvent(context, L"EDPE: MotionPass");
-            s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::MotionPass);
             if (s_zero_motion_vectors.load(std::memory_order_relaxed)) {
+                s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::MotionPass);
                 motion_pass->clear(context);
+                s_gpu_pass_timer.endZone(context, edpe::GpuProfileZone::MotionPass);
                 s_last_viewmodel_near_scale = 1.0f;
                 s_last_fg_on_foot = onFootActive;
                 s_last_fg_weapon_matched = 0u;
@@ -15809,8 +15839,11 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         jx, jy, prev_jx, prev_jy, curVmJit, prevVmJit);
                     const edpe::WeaponResolveJitter worldNpcJit = edpe::makeWeaponResolveJitter(
                         jx, jy, prev_jx, prev_jy, true, true);
-                    if (s_weapon_motion.resolve(context, vmJit.nowX, vmJit.nowY, vmJit.prevX, vmJit.prevY,
-                                                vmJit.apply, motion_depth_view.Get(), &worldNpcJit)) {
+                    s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::WeaponMotion);
+                    const bool wmResolved = s_weapon_motion.resolve(context, vmJit.nowX, vmJit.nowY, vmJit.prevX, vmJit.prevY,
+                                                vmJit.apply, motion_depth_view.Get(), &worldNpcJit);
+                    s_gpu_pass_timer.endZone(context, edpe::GpuProfileZone::WeaponMotion);
+                    if (wmResolved) {
                         weaponMotionSrv = s_weapon_motion.weaponMotionSrv();
                         if (!s_weapon_motion_logged_active) {
                             s_weapon_motion_logged_active = true;
@@ -15927,6 +15960,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         }
                     }
                 }
+                s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::MotionPass);
                 motionOk = motion_pass->render(motion_depth_view.Get(),
                     s_camera_now, s_camera_previous, depthDesc.Width, depthDesc.Height,
                     jx, jy, prev_jx, prev_jy, eval_reset, motionPrevDepthSrv,
@@ -15947,11 +15981,11 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     /*externalOutputs=*/extMotionPtr,
                     /*conservativeReactive=*/isNvidiaBackend,
                     /*viewmodelNearScale=*/s_last_viewmodel_near_scale);
+                s_gpu_pass_timer.endZone(context, edpe::GpuProfileZone::MotionPass);
                 if (s_celestial_motion.isInitialized()) {
                     s_celestial_motion.beginFrame();
                 }
             }
-            s_gpu_pass_timer.endZone(context, edpe::GpuProfileZone::MotionPass);
         }
 
         static bool s_first_motion_dispatch_logged = false;
@@ -16220,6 +16254,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     bool fgMotionDilated = false;
     if (wantFgDilate && motion_pass && useCanonicalDepth && activeDepthSrv && activeMotionView) {
         edpe::ScopedRenderDocEvent rdocDilate(context, L"EDPE: FgDilateMvec");
+        s_gpu_pass_timer.beginZone(context, device.Get(), edpe::GpuProfileZone::FgDilate);
         if (motion_pass->dilateMotionForFg(
                 activeDepthSrv.Get(), activeMotionView.Get(),
                 depthDesc.Width, depthDesc.Height,
@@ -16227,6 +16262,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             fgMotionTex = fgDilateOutTex ? fgDilateOutTex : motion_pass->fgDilatedMotionTexture();
             fgMotionDilated = (fgMotionTex != nullptr);
         }
+        s_gpu_pass_timer.endZone(context, edpe::GpuProfileZone::FgDilate);
     }
 
     s_last_fg_reset = eval_reset || origin_reanchor || s_last_committed_teleport_hold || s_last_committed_camera_fallback;
@@ -20621,20 +20657,40 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             const float cpuDraw = prof.getAvgMs(edpe::ProfileZone::DrawProbe);
             const float cpuUpscale = prof.getAvgMs(edpe::ProfileZone::TemporalUpscale);
             const float gpuDepth = prof.getGpuAvgMs(edpe::GpuProfileZone::DepthCopy);
+            const float gpuWeapon = prof.getGpuAvgMs(edpe::GpuProfileZone::WeaponMotion);
             const float gpuMotion = prof.getGpuAvgMs(edpe::GpuProfileZone::MotionPass);
             const float gpuFlow = prof.getGpuAvgMs(edpe::GpuProfileZone::ResidualFlow);
             const float gpuColor = prof.getGpuAvgMs(edpe::GpuProfileZone::ColorPrep);
             const float gpuEval = prof.getGpuAvgMs(edpe::GpuProfileZone::UpscaleEval);
             const float gpuUi = prof.getGpuAvgMs(edpe::GpuProfileZone::UiComposite);
             const float gpuBloom = prof.getGpuAvgMs(edpe::GpuProfileZone::HudBloom);
-            const float gpuTotal = gpuDepth + gpuMotion + gpuFlow + gpuColor + gpuEval + gpuUi + gpuBloom;
-            wchar_t profMsg[448];
+            const float gpuEmissive = prof.getGpuAvgMs(edpe::GpuProfileZone::EmissiveCopy);
+            const float gpuVisorDiv = prof.getGpuAvgMs(edpe::GpuProfileZone::VisorDivert);
+            const float gpuVisorTm = prof.getGpuAvgMs(edpe::GpuProfileZone::VisorTonemap);
+            const float gpuFgDilate = prof.getGpuAvgMs(edpe::GpuProfileZone::FgDilate);
+            const float gpuTaaPre = prof.getGpuAvgMs(edpe::GpuProfileZone::TaaPrepass);
+            const float gpuTaaDiv = prof.getGpuAvgMs(edpe::GpuProfileZone::TaaPatchDiv);
+            const float gpuTaaRes = prof.getGpuAvgMs(edpe::GpuProfileZone::TaaResolve);
+            const float gpuTaaPost = prof.getGpuAvgMs(edpe::GpuProfileZone::TaaPostBlit);
+            const float gpuRFlowPyr = prof.getGpuAvgMs(edpe::GpuProfileZone::RFlowPyr);
+            const float gpuRFlowSrch = prof.getGpuAvgMs(edpe::GpuProfileZone::RFlowSearch);
+            const float gpuRFlowApp = prof.getGpuAvgMs(edpe::GpuProfileZone::RFlowApply);
+            const float gpuTotal = gpuDepth + gpuWeapon + gpuMotion + gpuFlow + gpuColor + gpuEval +
+                gpuUi + gpuBloom + gpuEmissive + gpuVisorDiv + gpuVisorTm + gpuFgDilate;
+            wchar_t profMsg[512];
             swprintf_s(profMsg,
                 L"EDPE PROFILE (120f avg) frame=%llu | CPU map=%.3f om=%.3f delta=%.3f draw=%.3f upscaleHook=%.3f ms | GPU total=%.3f (depthCopy=%.3f motion=%.3f flow=%.3f colorPrep=%.3f eval=%.3f uiComp=%.3f hudBloom=%.3f) directColor=%u fmt=%u",
                 frame, cpuMap, cpuOm, cpuDelta, cpuDraw, cpuUpscale,
                 gpuTotal, gpuDepth, gpuMotion, gpuFlow, gpuColor, gpuEval, gpuUi, gpuBloom,
                 prof.isDirectColorActive() ? 1u : 0u, prof.getDirectColorFormat());
             EdpeLog(profMsg);
+            wchar_t gpuSubMsg[512];
+            swprintf_s(gpuSubMsg,
+                L"EDPE PROFILE_GPU_SUB (120f avg) frame=%llu | weapon=%.3f emissive=%.3f visorDiv=%.3f visorTm=%.3f fgDilate=%.3f | taa(pre=%.3f div=%.3f res=%.3f post=%.3f) | rflow(pyr=%.3f srch=%.3f app=%.3f)",
+                frame, gpuWeapon, gpuEmissive, gpuVisorDiv, gpuVisorTm, gpuFgDilate,
+                gpuTaaPre, gpuTaaDiv, gpuTaaRes, gpuTaaPost,
+                gpuRFlowPyr, gpuRFlowSrch, gpuRFlowApp);
+            EdpeLog(gpuSubMsg);
 
             double qpcFreq = 0.0;
             {

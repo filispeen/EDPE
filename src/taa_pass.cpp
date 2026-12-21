@@ -1,6 +1,7 @@
 #include "taa_pass.h"
 #include "taa_shader.h"
 #include "log.h"
+#include "profiler.h"
 #include "renderdoc_support.h"
 
 #include <d3dcompiler.h>
@@ -709,6 +710,7 @@ bool TaaPass::render(ID3D11DeviceContext* context,
     // Pass 1: cs_taa_prepass (renderWidth x renderHeight)
     // -------------------------------------------------------------------------
     {
+        ScopedGpuProfileZone gpuZone(context, device_, GpuProfileZone::TaaPrepass);
         TaaPrepassCB pcb{};
         pcb.renderRes[0] = static_cast<float>(rW);
         pcb.renderRes[1] = static_cast<float>(rH);
@@ -808,6 +810,7 @@ bool TaaPass::render(ID3D11DeviceContext* context,
     // -------------------------------------------------------------------------
     const bool runPatchDiv = !performReset && patchDivCs_ && patchDivUav_ && patchDivSrv_;
     if (runPatchDiv) {
+        ScopedGpuProfileZone gpuZone(context, device_, GpuProfileZone::TaaPatchDiv);
         TaaPatchDivCB dcb{};
         dcb.renderRes[0] = static_cast<float>(rW);
         dcb.renderRes[1] = static_cast<float>(rH);
@@ -852,6 +855,7 @@ bool TaaPass::render(ID3D11DeviceContext* context,
     // Pass 2: cs_taa_resolve (outputWidth x outputHeight)
     // -------------------------------------------------------------------------
     {
+        ScopedGpuProfileZone gpuZone(context, device_, GpuProfileZone::TaaResolve);
         TaaResolveCB rcb{};
         rcb.outputRes[0] = static_cast<float>(width);
         rcb.outputRes[1] = static_cast<float>(height);
@@ -955,6 +959,7 @@ bool TaaPass::render(ID3D11DeviceContext* context,
     const bool runRcas =
         zeroCopyPingPong && (debugView == 0) && (rcasSharpness > 1e-4f) && ensurePostTexture(true);
     if (runRcas) {
+        ScopedGpuProfileZone gpuZone(context, device_, GpuProfileZone::TaaPostBlit);
         TaaPostRcasCB rcasCb{};
         rcasCb.resolution[0] = static_cast<float>(width);
         rcasCb.resolution[1] = static_cast<float>(height);
@@ -1039,6 +1044,7 @@ bool TaaPass::render(ID3D11DeviceContext* context,
             displaySrv_ = postSrv_.Get();
         }
     } else {
+        ScopedGpuProfileZone gpuZone(context, device_, GpuProfileZone::TaaPostBlit);
         // Blit final display image (with optional inline PostRCAS or DebugView) to caller's destinationRtv.
         TaaBlitCB bcb{};
         bcb.outputRes[0] = static_cast<float>(width);

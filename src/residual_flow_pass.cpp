@@ -1,6 +1,7 @@
 #include "residual_flow_pass.h"
 #include <cstring>
 #include "residual_flow_shader.h"
+#include "profiler.h"
 #include "renderdoc_support.h"
 #include "log.h"
 
@@ -299,8 +300,11 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
         }
     };
 
-    // Pass 0: Quarter-res pyramid (4x4 render pixels -> LumaQ)
+    // Pass 0+1: Pyramid build (quarter-res LumaQ + eighth-res LumaE)
     {
+        ScopedGpuProfileZone gpuZone(context, device_.Get(), GpuProfileZone::RFlowPyr);
+        // Pass 0: Quarter-res pyramid (4x4 render pixels -> LumaQ)
+        {
         const float cbData[16] = {
             rW, rH, 1.0f / rW, 1.0f / rH,
             qW, qH, 1.0f / qW, 1.0f / qH,
@@ -338,9 +342,13 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
         context->CSSetUnorderedAccessViews(0, 1, emptyUavs, nullptr);
         context->CSSetShaderResources(0, 1, emptySrvs);
     }
+    }
 
-    // Pass 2: Coarse search on eighth-res pyramid (only meaningful when usePrev)
+    // Pass 2+3: Coarse & Fine optical flow search (only meaningful when usePrev)
     if (usePrev) {
+        ScopedGpuProfileZone gpuZone(context, device_.Get(), GpuProfileZone::RFlowSearch);
+        // Pass 2: Coarse search on eighth-res pyramid
+        {
         const float cbData[16] = {
             rW, rH, 1.0f / rW, 1.0f / rH,
             eW, eH, 1.0f / eW, 1.0f / eH,
@@ -382,10 +390,12 @@ bool ResidualFlowPass::render(ID3D11DeviceContext* context,
         context->CSSetUnorderedAccessViews(0, 1, emptyUavs, nullptr);
         context->CSSetShaderResources(0, 4, emptySrvs);
     }
+    }
 
     // Pass 4: Full-res bilateral + consensus + photometric verification application.
     // On reset / first frame (!usePrev), baseMotionSrv is unchanged: skip the full-screen copy dispatch.
     if (usePrev) {
+        ScopedGpuProfileZone gpuZone(context, device_.Get(), GpuProfileZone::RFlowApply);
         const float cbData[16] = {
             rW, rH, 1.0f / rW, 1.0f / rH,
             qW, qH, 1.0f / qW, 1.0f / qH,

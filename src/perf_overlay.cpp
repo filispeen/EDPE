@@ -651,11 +651,25 @@ void PerfTracker::updateCachedStats() {
         profilerDisplay_.gpuUpscaleEvalMs = prof.getGpuAvgMs(GpuProfileZone::UpscaleEval);
         profilerDisplay_.gpuUiCompositeMs = prof.getGpuAvgMs(GpuProfileZone::UiComposite);
         profilerDisplay_.gpuHudBloomMs = prof.getGpuAvgMs(GpuProfileZone::HudBloom);
+        profilerDisplay_.gpuWeaponMs = prof.getGpuAvgMs(GpuProfileZone::WeaponMotion);
+        profilerDisplay_.gpuEmissiveMs = prof.getGpuAvgMs(GpuProfileZone::EmissiveCopy);
+        profilerDisplay_.gpuVisorDivMs = prof.getGpuAvgMs(GpuProfileZone::VisorDivert);
+        profilerDisplay_.gpuVisorTmMs = prof.getGpuAvgMs(GpuProfileZone::VisorTonemap);
+        profilerDisplay_.gpuFgDilateMs = prof.getGpuAvgMs(GpuProfileZone::FgDilate);
+        profilerDisplay_.gpuTaaPreMs = prof.getGpuAvgMs(GpuProfileZone::TaaPrepass);
+        profilerDisplay_.gpuTaaDivMs = prof.getGpuAvgMs(GpuProfileZone::TaaPatchDiv);
+        profilerDisplay_.gpuTaaResMs = prof.getGpuAvgMs(GpuProfileZone::TaaResolve);
+        profilerDisplay_.gpuTaaPostMs = prof.getGpuAvgMs(GpuProfileZone::TaaPostBlit);
+        profilerDisplay_.gpuRFlowPyrMs = prof.getGpuAvgMs(GpuProfileZone::RFlowPyr);
+        profilerDisplay_.gpuRFlowSrchMs = prof.getGpuAvgMs(GpuProfileZone::RFlowSearch);
+        profilerDisplay_.gpuRFlowAppMs = prof.getGpuAvgMs(GpuProfileZone::RFlowApply);
         profilerDisplay_.gpuEdpeTotalMs =
-            profilerDisplay_.gpuDepthCopyMs + profilerDisplay_.gpuMotionMs +
+            profilerDisplay_.gpuDepthCopyMs + profilerDisplay_.gpuWeaponMs + profilerDisplay_.gpuMotionMs +
             profilerDisplay_.gpuResidualFlowMs +
             profilerDisplay_.gpuColorPrepMs + profilerDisplay_.gpuUpscaleEvalMs +
-            profilerDisplay_.gpuUiCompositeMs + profilerDisplay_.gpuHudBloomMs;
+            profilerDisplay_.gpuUiCompositeMs + profilerDisplay_.gpuHudBloomMs +
+            profilerDisplay_.gpuEmissiveMs + profilerDisplay_.gpuVisorDivMs +
+            profilerDisplay_.gpuVisorTmMs + profilerDisplay_.gpuFgDilateMs;
         profilerDisplay_.directColorActive = prof.isDirectColorActive();
     }
 }
@@ -1704,6 +1718,25 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             ImGui::Text("  ColorPrep (%s):   %6.3f ms", profilerDisplay_.directColorActive ? "Direct" : "Copy  ", profilerDisplay_.gpuColorPrepMs);
             ImGui::Text("  UpscaleEval / UI Comp: %6.3f / %6.3f ms", profilerDisplay_.gpuUpscaleEvalMs, profilerDisplay_.gpuUiCompositeMs);
             ImGui::Text("  HudBloom / EDPE Total: %6.3f / %6.3f ms", profilerDisplay_.gpuHudBloomMs, profilerDisplay_.gpuEdpeTotalMs);
+            if (profilerDisplay_.gpuWeaponMs > 0.0005f || profilerDisplay_.gpuEmissiveMs > 0.0005f ||
+                profilerDisplay_.gpuVisorDivMs > 0.0005f || profilerDisplay_.gpuVisorTmMs > 0.0005f ||
+                profilerDisplay_.gpuFgDilateMs > 0.0005f) {
+                ImGui::Text("  Wpn/Em/VDv/VTm/FgD:    %.2f/%.2f/%.2f/%.2f/%.2f",
+                    profilerDisplay_.gpuWeaponMs, profilerDisplay_.gpuEmissiveMs,
+                    profilerDisplay_.gpuVisorDivMs, profilerDisplay_.gpuVisorTmMs,
+                    profilerDisplay_.gpuFgDilateMs);
+            }
+            if (profilerDisplay_.gpuTaaPreMs > 0.0005f || profilerDisplay_.gpuTaaResMs > 0.0005f) {
+                ImGui::Text("  TAA Pre/Div/Res/Post:  %.2f/%.2f/%.2f/%.2f",
+                    profilerDisplay_.gpuTaaPreMs, profilerDisplay_.gpuTaaDivMs,
+                    profilerDisplay_.gpuTaaResMs, profilerDisplay_.gpuTaaPostMs);
+            }
+            if (profilerDisplay_.gpuRFlowPyrMs > 0.0005f || profilerDisplay_.gpuRFlowSrchMs > 0.0005f ||
+                profilerDisplay_.gpuRFlowAppMs > 0.0005f) {
+                ImGui::Text("  RFlow Pyr/Srch/App:    %.2f/%.2f/%.2f",
+                    profilerDisplay_.gpuRFlowPyrMs, profilerDisplay_.gpuRFlowSrchMs,
+                    profilerDisplay_.gpuRFlowAppMs);
+            }
             if (monoFont) ImGui::PopFont();
         }
 

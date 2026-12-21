@@ -172,6 +172,18 @@ private:
         float gpuUpscaleEvalMs = 0.0f;
         float gpuUiCompositeMs = 0.0f;
         float gpuHudBloomMs = 0.0f;
+        float gpuWeaponMs = 0.0f;
+        float gpuEmissiveMs = 0.0f;
+        float gpuVisorDivMs = 0.0f;
+        float gpuVisorTmMs = 0.0f;
+        float gpuFgDilateMs = 0.0f;
+        float gpuTaaPreMs = 0.0f;
+        float gpuTaaDivMs = 0.0f;
+        float gpuTaaResMs = 0.0f;
+        float gpuTaaPostMs = 0.0f;
+        float gpuRFlowPyrMs = 0.0f;
+        float gpuRFlowSrchMs = 0.0f;
+        float gpuRFlowAppMs = 0.0f;
         float gpuEdpeTotalMs = 0.0f;
         bool directColorActive = false;
     };
