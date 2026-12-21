@@ -20671,7 +20671,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             auto& hookMgr = edpe::cobra_camera::EngineHookManager::instance();
             auto& win = edpe::cobra_camera::frameWindow();
             if (jMode != 1 && edpe::isRunningInEliteProcess()) {
-                hookMgr.ensureInstalled();
+                hookMgr.ensureInstalled(edpe::Config::instance().runtimeRvaScan);
             }
             win.renderThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
             win.renderWidth.store(active_render_width, std::memory_order_relaxed);

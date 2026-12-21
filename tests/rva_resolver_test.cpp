@@ -1,4 +1,5 @@
 #include "rva_resolver.h"
+#include "cobra_camera_inject.h"
 
 #include <algorithm>
 #include <array>
@@ -477,6 +478,137 @@ void testCacheSerializationAndInvalidation() {
     std::filesystem::remove(tmpPath, ec);
 }
 
+void testCobraCameraViewConstRefreshResolution() {
+    auto makeRefreshChunks = [](uint32_t rel1, uint32_t rel2, bool includeWitnesses) {
+        std::vector<uint8_t> c0(0x2Bu, 0x90u);
+        std::memcpy(c0.data(), edpe::cobra_camera::kViewConstRefreshBytes45.data(), 0x2Bu);
+        std::memcpy(c0.data() + 5u, &rel1, 4u);
+        std::memcpy(c0.data() + 39u, &rel2, 4u);
+
+        std::vector<uint8_t> c1(0x200u, 0x90u);
+        std::memcpy(c1.data(), edpe::cobra_camera::kViewConstRefreshBytes45.data() + 0x2Bu, 63u - 0x2Bu);
+        if (includeWitnesses) {
+            const uint32_t offFlags = 0x250u;
+            const uint32_t offBounds = 0x28Cu;
+            std::memcpy(c1.data() + 0x80u, &offFlags, 4u);
+            std::memcpy(c1.data() + 0x90u, &offBounds, 4u);
+        }
+        return std::pair<std::vector<uint8_t>, std::vector<uint8_t>>{ c0, c1 };
+    };
+
+    // Note: SyntheticPeBuilder imageSize must cover 0x0594B70 + 0x200000? Keep a custom larger image!
+    struct LargePe {
+        uint32_t textRva = 0x1000u;
+        uint32_t textSize = 0x800000u;
+        uint32_t rdataRva = 0x801000u;
+        uint32_t rdataSize = 0x4000u;
+        uint32_t pdataRva = 0x805000u;
+        uint32_t pdataSize = 0x4000u;
+        uint32_t imageSize = 0x809000u;
+        std::vector<uint8_t> img;
+        std::vector<RuntimeFunctionEntry> entries;
+        uint32_t uwOff = 0u;
+        LargePe() : img(imageSize, 0xCCu) {
+            auto wu16 = [&](size_t o, uint16_t v) { std::memcpy(img.data() + o, &v, 2); };
+            auto wu32 = [&](size_t o, uint32_t v) { std::memcpy(img.data() + o, &v, 4); };
+            wu16(0, kPeDosMagic); wu32(0x3C, 0x80);
+            wu32(0x80, kPeNtSignature); wu16(0x84, kPeMachineAmd64); wu16(0x86, 3);
+            wu32(0x88, 0x6B2311B2u); wu16(0x94, 240);
+            const size_t opt = 0x98;
+            wu16(opt, kPeOptMagicPe32P); wu32(opt + 56, imageSize); wu32(opt + 108, 16);
+            wu32(opt + 112 + 24, pdataRva);
+            auto ws = [&](size_t i, const char n[8], uint32_t r, uint32_t s, uint32_t c) {
+                size_t o = opt + 240 + i * 40;
+                std::memcpy(img.data() + o, n, 8);
+                wu32(o + 8, s); wu32(o + 12, r); wu32(o + 16, s); wu32(o + 20, r); wu32(o + 36, c);
+            };
+            ws(0, ".text\0\0\0", textRva, textSize, kPeScnCntCode | kPeScnMemExecute | kPeScnMemRead);
+            ws(1, ".rdata\0\0", rdataRva, rdataSize, kPeScnMemRead);
+            ws(2, ".pdata\0\0", pdataRva, pdataSize, kPeScnMemRead);
+        }
+        void addChainedRefresh(uint32_t rva, const std::vector<uint8_t>& c0, const std::vector<uint8_t>& c1) {
+            const uint32_t uw0 = rdataRva + uwOff; uwOff += 4;
+            const uint32_t h0 = 0x00000001u;
+            std::memcpy(img.data() + uw0, &h0, 4);
+            std::memcpy(img.data() + rva, c0.data(), c0.size());
+            const uint32_t mid = rva + static_cast<uint32_t>(c0.size());
+            entries.push_back({ rva, mid, uw0 });
+
+            const uint32_t uw1 = rdataRva + uwOff; uwOff += 16;
+            const uint32_t h1 = 0x00000021u;
+            std::memcpy(img.data() + uw1, &h1, 4);
+            std::memcpy(img.data() + uw1 + 4, &rva, 4);
+            std::memcpy(img.data() + uw1 + 8, &mid, 4);
+            std::memcpy(img.data() + uw1 + 12, &uw0, 4);
+            std::memcpy(img.data() + mid, c1.data(), c1.size());
+            entries.push_back({ mid, mid + static_cast<uint32_t>(c1.size()), uw1 });
+        }
+        PeImageView finalize() {
+            std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+                return a.beginAddress < b.beginAddress;
+            });
+            const uint32_t bytes = static_cast<uint32_t>(entries.size() * sizeof(RuntimeFunctionEntry));
+            std::memcpy(img.data() + pdataRva, entries.data(), bytes);
+            std::memcpy(img.data() + 0x98 + 112 + 28, &bytes, 4);
+            PeImageView v{};
+            CHECK(parsePeImageView(img.data(), img.size(), &v));
+            return v;
+        }
+    };
+
+    // 1. Shifted +0x1800 -> Tier 2 finds chained viewConstRefresh with mutated rel32 operands
+    {
+        LargePe pe;
+        auto [c0, c1] = makeRefreshChunks(0x00000777u, 0x00000666u, true);
+        pe.addChainedRefresh(0x0594B70u + 0x1800u, c0, c1);
+        const PeImageView view = pe.finalize();
+        bool camInR8 = false;
+        const ResolveResult r = edpe::cobra_camera::resolveViewConstRefresh(view, 0u, true, true, &camInR8);
+        CHECK(r.status == ResolveStatus::kOk);
+        CHECK(r.tier == ResolveTier::kTier2Window);
+        CHECK(r.rva == 0x0596370u);
+        CHECK(camInR8);
+    }
+
+    // 2. Shifted +0x200000 -> Tier 3 finds
+    {
+        LargePe pe;
+        auto [c0, c1] = makeRefreshChunks(0x00000888u, 0x00000999u, true);
+        pe.addChainedRefresh(0x0594B70u + 0x200000u, c0, c1);
+        const PeImageView view = pe.finalize();
+        bool camInR8 = false;
+        const ResolveResult r = edpe::cobra_camera::resolveViewConstRefresh(view, 0u, true, true, &camInR8);
+        CHECK(r.status == ResolveStatus::kOk);
+        CHECK(r.tier == ResolveTier::kTier3Full);
+        CHECK(r.rva == 0x0794B70u);
+        CHECK(camInR8);
+    }
+
+    // 3. Two matching functions -> kAmbiguous (fail-closed)
+    {
+        LargePe pe;
+        auto [c0a, c1a] = makeRefreshChunks(0x111u, 0x222u, true);
+        auto [c0b, c1b] = makeRefreshChunks(0x333u, 0x444u, true);
+        pe.addChainedRefresh(0x0596000u, c0a, c1a);
+        pe.addChainedRefresh(0x0598000u, c0b, c1b);
+        const PeImageView view = pe.finalize();
+        const ResolveResult r = edpe::cobra_camera::resolveViewConstRefresh(view, 0u, true, true, nullptr);
+        CHECK(r.status == ResolveStatus::kAmbiguous);
+        CHECK(r.matchCount == 2u);
+        CHECK(r.rva == 0u);
+    }
+
+    // 4. Missing +0x250/+0x28C witnesses -> kNotFound
+    {
+        LargePe pe;
+        auto [c0, c1] = makeRefreshChunks(0x111u, 0x222u, false);
+        pe.addChainedRefresh(0x0596000u, c0, c1);
+        const PeImageView view = pe.finalize();
+        const ResolveResult r = edpe::cobra_camera::resolveViewConstRefresh(view, 0u, true, true, nullptr);
+        CHECK(r.status == ResolveStatus::kNotFound);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -486,6 +618,7 @@ int main() {
     testTierFallback();
     testStationOptAtomicityAndCluster();
     testCacheSerializationAndInvalidation();
+    testCobraCameraViewConstRefreshResolution();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "rva_resolver_test: %d/%d checks FAILED\n", g_failures, g_checks);
