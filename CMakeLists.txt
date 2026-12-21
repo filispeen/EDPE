@@ -194,6 +194,7 @@ add_library(EDPE_CORE STATIC
     src/frame_limiter.cpp
     src/hud_debug_pass.cpp
     src/intel_xess_engine.cpp
+    src/keybinds.cpp
     src/latency_manager.cpp
     src/linear_blit_pass.cpp
     src/loading_mesh.cpp
@@ -650,6 +651,14 @@ add_test(NAME discord_rpc COMMAND discord_rpc_test)
 add_executable(update_checker_test tests/update_checker_test.cpp)
 target_link_libraries(update_checker_test PRIVATE EDPE_CORE)
 add_test(NAME update_checker COMMAND update_checker_test)
+
+add_executable(keybinds_test tests/keybinds_test.cpp)
+target_link_libraries(keybinds_test PRIVATE EDPE_CORE)
+add_test(NAME keybinds COMMAND keybinds_test)
+
+add_executable(ui_keybinds_input_test tests/ui_keybinds_input_test.cpp)
+target_link_libraries(ui_keybinds_input_test PRIVATE EDPE_CORE)
+add_test(NAME ui_keybinds_input COMMAND ui_keybinds_input_test)
 if(EDPE_ENABLE_ASAN AND MSVC)
     # crash_logger_test intentionally triggers an access violation to verify SEH crash reporting.
     set_tests_properties(crash_logger PROPERTIES ENVIRONMENT "ASAN_OPTIONS=handle_segv=0")

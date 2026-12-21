@@ -773,9 +773,8 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     }
     if (edpe::Config::instance().jumpDebugTrap) {
         static bool s_jump_trap_hotkey_down = false;
-        const bool comboDown = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
-                               ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) &&
-                               ((GetAsyncKeyState(VK_F9) & 0x8000) != 0);
+        const auto bind = edpe::Config::instance().keybinds.get(edpe::KeybindAction::JumpTrapManualDump);
+        const bool comboDown = edpe::matchesAsyncKeybind(bind);
         if (comboDown && !s_jump_trap_hotkey_down) {
             ContextCensusTriggerJumpTrapManualDump();
         }
