@@ -1494,12 +1494,82 @@ cbuffer BasicTaaCB : register(b0) {
     float4 params;    // x: jitterX, y: jitterY, z: resetFlag, w: hasMotion
 };
 
+#ifdef EDPE_BASIC_TAA_INLINE_MV
+cbuffer BasicTaaInlineMotionCB : register(b1) {
+    float4 mRel0;
+    float4 mRel1;
+    float4 mRel2;
+    float4 mInvProj;          // 2/w, -2/h, 1/now.scaleX, 1/now.scaleY
+    float4 mPrevProjHalf;     // prev.scaleX*0.5*w, -prev.scaleY*0.5*h, 0.5*w, 0.5*h
+    float4 mMotionInfo;       // depthB, celestialDepthThresh, minWeaponDepth, flags (bit0=hasStencil, bit1=clampCockpit)
+    float4 mJitterAndCockpit; // jitterX, jitterY, minCockpitDepth, 0
+};
+#endif
+
 Texture2D<float4>   g_CurrColor     : register(t0);
 Texture2D<float4>   g_HistoryColor  : register(t1);
+#ifdef EDPE_BASIC_TAA_INLINE_MV
+Texture2D<float>    g_SceneDepth    : register(t2);
+Texture2D<uint2>    g_SceneStencil  : register(t3);
+#else
 Texture2D<float2>   g_MotionVectors : register(t2);
+#endif
 RWTexture2D<float4> g_OutColor      : register(u0);
 
 SamplerState g_LinearClamp : register(s0);
+
+#ifdef EDPE_BASIC_TAA_INLINE_MV
+float2 computeInlineBasicMv(int2 baseRenderPx) {
+    float depth = g_SceneDepth.Load(int3(baseRenderPx, 0));
+    float depthB = mMotionInfo.x;
+    float celestialDepthThresh = mMotionInfo.y;
+    float minWeaponDepth = mMotionInfo.z;
+    uint mFlags = (uint)(mMotionInfo.w + 0.1f);
+    bool hasStencil = (mFlags & 1u) != 0u;
+    bool clampCockpit = (mFlags & 2u) != 0u;
+    bool isSkyDepth = (depth <= 0.0f || depth > 1.0f || depth < celestialDepthThresh);
+
+    if (hasStencil && !isSkyDepth && (clampCockpit || depth > minWeaponDepth)) {
+        uint st = g_SceneStencil.Load(int3(baseRenderPx, 0)).g;
+        if (clampCockpit) {
+            if ((st & 0x80u) != 0u && depth > mJitterAndCockpit.z) {
+                return float2(0.0f, 0.0f);
+            }
+        } else {
+            if ((st & 0x80u) == 0u && depth > minWeaponDepth) {
+                return float2(0.0f, 0.0f);
+            }
+        }
+    }
+
+    float2 rawPixel = (float2(baseRenderPx) + 0.5f) - mJitterAndCockpit.xy;
+    float2 ndc = rawPixel * mInvProj.xy + float2(-1.0f, 1.0f);
+    float2 mv = float2(0.0f, 0.0f);
+    if (isSkyDepth) {
+        float3 viewRay = float3(ndc * mInvProj.zw, 1.0f);
+        float3 priorRay = float3(dot(mRel0.xyz, viewRay),
+                                 dot(mRel1.xyz, viewRay),
+                                 dot(mRel2.xyz, viewRay));
+        if (priorRay.z <= 0.0f) {
+            return float2(0.0f, 0.0f);
+        }
+        float2 priorPixel = priorRay.xy * rcp(priorRay.z) * mPrevProjHalf.xy + mPrevProjHalf.zw;
+        mv = priorPixel - rawPixel;
+    } else {
+        float z = depthB / depth;
+        float3 view = float3(ndc * mInvProj.zw * z, z);
+        float3 prior = float3(dot(mRel0.xyz, view) + mRel0.w,
+                              dot(mRel1.xyz, view) + mRel1.w,
+                              dot(mRel2.xyz, view) + mRel2.w);
+        if (prior.z <= 0.0f) {
+            return float2(0.0f, 0.0f);
+        }
+        float2 priorPixel = prior.xy * rcp(prior.z) * mPrevProjHalf.xy + mPrevProjHalf.zw;
+        mv = priorPixel - rawPixel;
+    }
+    return all(abs(mv) <= 3.402823e38f) ? clamp(mv, -65504.0f, 65504.0f) : float2(0.0f, 0.0f);
+}
+#endif
 
 float3 BasicTonemapForward(float3 rgb) {
 #ifdef EDPE_TAA_SDR
@@ -1654,7 +1724,11 @@ void cs_basic_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_Group
         return;
     }
 
+#ifdef EDPE_BASIC_TAA_INLINE_MV
+    float2 mvPx = (params.w > 0.5f) ? computeInlineBasicMv(baseRenderPx) : float2(0.0f, 0.0f);
+#else
     float2 mvPx = (params.w > 0.5f) ? g_MotionVectors.Load(int3(baseRenderPx, 0)) : float2(0.0f, 0.0f);
+#endif
     float2 prevUV = currUV + mvPx * renderRes.zw;
     bool offscreen = any(prevUV < 0.0f) || any(prevUV > 1.0f);
 

@@ -81,6 +81,17 @@ inline TaaOutputPath selectTaaOutputPath(const TaaOutputPathParams& p) noexcept 
     return out;
 }
 
+struct BasicTaaInlineMotionConfig {
+    ID3D11ShaderResourceView* depthSrv = nullptr;
+    ID3D11ShaderResourceView* stencilSrv = nullptr;
+    CameraProjection cameraNow{};
+    CameraProjection cameraPrevious{};
+    bool zeroTranslation = false;
+    bool clampCockpit = true;
+    bool inSrv = false;
+    float viewmodelNearScale = 1.0f;
+};
+
 class TaaPass {
 public:
     static constexpr DXGI_FORMAT kHistoryFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -132,7 +143,12 @@ public:
         uint32_t renderWidth = 0,
         uint32_t renderHeight = 0,
         bool callerRestoresState = true,
-        DXGI_FORMAT preferredFormat = DXGI_FORMAT_UNKNOWN);
+        DXGI_FORMAT preferredFormat = DXGI_FORMAT_UNKNOWN,
+        const BasicTaaInlineMotionConfig* inlineMotion = nullptr);
+
+    bool supportsInlineBasicMotion() const {
+        return basicResolveInlineMvCs_ != nullptr && basicInlineMotionCb_ != nullptr;
+    }
 
     bool blitLatestToRtv(ID3D11DeviceContext* context,
         ID3D11RenderTargetView* targetRtv,
@@ -181,6 +197,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> debugCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> basicResolveCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> basicResolveSdrCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> basicResolveInlineMvCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> basicResolveInlineMvSdrCs_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> blitVs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> blitPs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> blitSdrPs_;
@@ -193,6 +211,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> postRcasCb_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> blitCb_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> basicResolveCb_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> basicInlineMotionCb_;
+
+    ID3D11Resource* cachedInlineStencilRes_[2] = {nullptr, nullptr};
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cachedInlineStencilSrv_[2];
+    int cachedInlineStencilNext_ = 0;
 
     // Render-resolution buffers (ping-ponged MV prepass + single packed meta + quarter-res patch divergence)
     Microsoft::WRL::ComPtr<ID3D11Texture2D> prepassMvTex_[2];

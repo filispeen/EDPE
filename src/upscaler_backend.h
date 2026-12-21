@@ -299,6 +299,7 @@ public:
         uint32_t outputWidth, uint32_t outputHeight) const override;
 
     void setPreferredOutputFormat(DXGI_FORMAT fmt) { preferredOutputFormat_ = fmt; }
+    bool isInlineMotionSupported() const { return pass_.supportsInlineBasicMotion(); }
     ID3D11Texture2D* latestOutputTexture() const { return pass_.latestOutputTexture(); }
     ID3D11ShaderResourceView* latestOutputSrv() const { return pass_.latestOutputSrv(); }
     ID3D11Texture2D* latestDisplayTexture() const { return pass_.latestDisplayTexture(); }
@@ -466,6 +467,7 @@ public:
         float sharpness, bool hdr,
         bool callerRestoresState = false);
     bool isSharpenPassAvailable() const { return sharpenPass_.isInitialized(); }
+    bool isBasicTaaInlineMotionSupported() const { return basicTaaBackend_.isInlineMotionSupported(); }
 
     bool isBackendModeSupported(UpscalerBackend backendType) const;
     void resetBackendHistory(UpscalerBackend backendType);

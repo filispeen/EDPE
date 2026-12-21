@@ -78,7 +78,8 @@ bool isWineRuntimeTaa() {
 bool compileTaaShaderBlob(const char* source, size_t sourceLen,
                           const char* entryPoint, const char* profile,
                           Microsoft::WRL::ComPtr<ID3DBlob>& outBlob,
-                          bool sdrFast = false) {
+                          bool sdrFast = false,
+                          bool inlineMv = false) {
     Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
     // Compile with -O1 on Wine/Proton for d3dcompiler_47 (vkd3d-shader) safety, -O3 on native Windows.
     const UINT compileFlags = isWineRuntimeTaa()
@@ -86,13 +87,16 @@ bool compileTaaShaderBlob(const char* source, size_t sourceLen,
         : D3DCOMPILE_OPTIMIZATION_LEVEL3;
     // vkd3d-shader 1.19 (Wine/Proton) does not yet implement indexed TGSM (groupshared) stores
     // (E5017); disable LDS tile caches under Wine while keeping them active on native Windows (Issue #33).
-    D3D_SHADER_MACRO macros[3]{};
+    D3D_SHADER_MACRO macros[4]{};
     int mc = 0;
     if (isWineRuntimeTaa()) {
         macros[mc++] = {"EDPE_NO_LDS", "1"};
     }
     if (sdrFast) {
         macros[mc++] = {"EDPE_TAA_SDR", "1"};
+    }
+    if (inlineMv) {
+        macros[mc++] = {"EDPE_BASIC_TAA_INLINE_MV", "1"};
     }
     macros[mc] = {nullptr, nullptr};
     const HRESULT hr = edpe::compileShaderCached(source, sourceLen, nullptr,
@@ -268,12 +272,22 @@ bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context, boo
         }
     }
 
-    // Optional fast SDR shader variants (fail open to HDR variants if compile fails).
+    // Optional fast SDR and inline-MV shader variants (fail open if compile fails).
     {
-        Microsoft::WRL::ComPtr<ID3DBlob> bSdr, psSdr;
+        Microsoft::WRL::ComPtr<ID3DBlob> bSdr, bInline, bInlineSdr, psSdr;
         if (compileTaaShaderBlob(kBasicTaaResolveShader, sizeof(kBasicTaaResolveShader) - 1, "cs_basic_taa_resolve", "cs_5_0", bSdr, true)) {
             if (FAILED(device->CreateComputeShader(bSdr->GetBufferPointer(), bSdr->GetBufferSize(), nullptr, &basicResolveSdrCs_))) {
                 basicResolveSdrCs_.Reset();
+            }
+        }
+        if (compileTaaShaderBlob(kBasicTaaResolveShader, sizeof(kBasicTaaResolveShader) - 1, "cs_basic_taa_resolve", "cs_5_0", bInline, false, true)) {
+            if (FAILED(device->CreateComputeShader(bInline->GetBufferPointer(), bInline->GetBufferSize(), nullptr, &basicResolveInlineMvCs_))) {
+                basicResolveInlineMvCs_.Reset();
+            }
+        }
+        if (compileTaaShaderBlob(kBasicTaaResolveShader, sizeof(kBasicTaaResolveShader) - 1, "cs_basic_taa_resolve", "cs_5_0", bInlineSdr, true, true)) {
+            if (FAILED(device->CreateComputeShader(bInlineSdr->GetBufferPointer(), bInlineSdr->GetBufferSize(), nullptr, &basicResolveInlineMvSdrCs_))) {
+                basicResolveInlineMvSdrCs_.Reset();
             }
         }
         if (compileTaaShaderBlob(kTaaBlitShader, sizeof(kTaaBlitShader) - 1, "ps_taa_blit", "ps_5_0", psSdr, true)) {
@@ -336,6 +350,9 @@ bool TaaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context, boo
         !makeCb(sizeof(BasicTaaCB), basicResolveCb_)) {
         return false;
     }
+    if (!makeCb(sizeof(InlineMotionConstants), basicInlineMotionCb_)) {
+        basicInlineMotionCb_.Reset();
+    }
     if (!basicOnly &&
         (!makeCb(sizeof(TaaPrepassCB), prepassCb_) ||
          !makeCb(sizeof(TaaPatchDivCB), patchDivCb_) ||
@@ -397,6 +414,11 @@ void TaaPass::releaseResources() {
     hasPrevPrepass_ = false;
     cachedDestRtv_.Reset();
     cachedDestTexture_ = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        cachedInlineStencilSrv_[i].Reset();
+        cachedInlineStencilRes_[i] = nullptr;
+    }
+    cachedInlineStencilNext_ = 0;
     cachedColorDescSrv_ = nullptr;
     cachedColorDescW_ = 0;
     cachedColorDescH_ = 0;
@@ -427,6 +449,8 @@ void TaaPass::shutdown() {
     debugCs_.Reset();
     basicResolveCs_.Reset();
     basicResolveSdrCs_.Reset();
+    basicResolveInlineMvCs_.Reset();
+    basicResolveInlineMvSdrCs_.Reset();
     blitVs_.Reset();
     blitPs_.Reset();
     blitSdrPs_.Reset();
@@ -438,6 +462,7 @@ void TaaPass::shutdown() {
     postRcasCb_.Reset();
     blitCb_.Reset();
     basicResolveCb_.Reset();
+    basicInlineMotionCb_.Reset();
 
     releaseResources();
     device_ = nullptr;
@@ -1205,7 +1230,8 @@ bool TaaPass::renderBasic(ID3D11DeviceContext* context,
     uint32_t renderWidth,
     uint32_t renderHeight,
     bool callerRestoresState,
-    DXGI_FORMAT preferredFormat) {
+    DXGI_FORMAT preferredFormat,
+    const BasicTaaInlineMotionConfig* inlineMotion) {
     if (!device_ || !context || !currentFrameSrv || !basicResolveCs_ || width == 0 || height == 0) {
         return false;
     }
@@ -1263,6 +1289,48 @@ bool TaaPass::renderBasic(ID3D11DeviceContext* context,
 
     ScopedTaaPipelineState stateGuard(callerRestoresState ? nullptr : context);
 
+    InlineMotionConstants inlineCb{};
+    ID3D11ShaderResourceView* inlineStencilSrv = nullptr;
+    bool useInlineMv = false;
+    if (inlineMotion && inlineMotion->depthSrv && supportsInlineBasicMotion()) {
+        inlineStencilSrv = inlineMotion->stencilSrv;
+        if (!inlineStencilSrv) {
+            Microsoft::WRL::ComPtr<ID3D11Resource> depthRes;
+            inlineMotion->depthSrv->GetResource(&depthRes);
+            if (depthRes) {
+                for (int i = 0; i < 2; ++i) {
+                    if (cachedInlineStencilSrv_[i] && cachedInlineStencilRes_[i] == depthRes.Get()) {
+                        inlineStencilSrv = cachedInlineStencilSrv_[i].Get();
+                        break;
+                    }
+                }
+                if (!inlineStencilSrv) {
+                    D3D11_SHADER_RESOURCE_VIEW_DESC stDesc{};
+                    stDesc.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+                    stDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                    stDesc.Texture2D.MipLevels = 1;
+                    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> createdSrv;
+                    if (SUCCEEDED(device_->CreateShaderResourceView(depthRes.Get(), &stDesc, &createdSrv))) {
+                        const int slot = cachedInlineStencilNext_ & 1;
+                        cachedInlineStencilSrv_[slot] = createdSrv;
+                        cachedInlineStencilRes_[slot] = depthRes.Get();
+                        cachedInlineStencilNext_ = slot ^ 1;
+                        inlineStencilSrv = createdSrv.Get();
+                    }
+                }
+            }
+        }
+        useInlineMv = buildInlineMotionConstants(
+            inlineMotion->cameraNow, inlineMotion->cameraPrevious,
+            rW, rH, jitterX, jitterY,
+            inlineMotion->zeroTranslation,
+            inlineMotion->clampCockpit,
+            inlineMotion->inSrv,
+            inlineMotion->viewmodelNearScale,
+            inlineStencilSrv != nullptr,
+            inlineCb);
+    }
+
     BasicTaaCB bcb{};
     bcb.outputRes[0] = static_cast<float>(width);
     bcb.outputRes[1] = static_cast<float>(height);
@@ -1275,7 +1343,7 @@ bool TaaPass::renderBasic(ID3D11DeviceContext* context,
     bcb.params[0] = jitterX;
     bcb.params[1] = jitterY;
     bcb.params[2] = performReset ? 1.0f : 0.0f;
-    bcb.params[3] = motionVectorsSrv ? 1.0f : 0.0f;
+    bcb.params[3] = (useInlineMv || motionVectorsSrv != nullptr) ? 1.0f : 0.0f;
     {
         D3D11_MAPPED_SUBRESOURCE m{};
         if (SUCCEEDED(context->Map(basicResolveCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
@@ -1283,32 +1351,43 @@ bool TaaPass::renderBasic(ID3D11DeviceContext* context,
             context->Unmap(basicResolveCb_.Get(), 0);
         }
     }
+    if (useInlineMv) {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(context->Map(basicInlineMotionCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
+            std::memcpy(m.pData, &inlineCb, sizeof(inlineCb));
+            context->Unmap(basicInlineMotionCb_.Get(), 0);
+        }
+    }
 
-    ID3D11Buffer* cb = basicResolveCb_.Get();
+    ID3D11Buffer* cbs[2] = { basicResolveCb_.Get(), useInlineMv ? basicInlineMotionCb_.Get() : nullptr };
     ID3D11SamplerState* smp = linearSampler_.Get();
-    ID3D11ShaderResourceView* srvs[3] = {
+    ID3D11ShaderResourceView* srvs[4] = {
         currentFrameSrv,
         historySrv_[readIdx].Get(),
-        motionVectorsSrv
+        useInlineMv ? inlineMotion->depthSrv : motionVectorsSrv,
+        useInlineMv ? inlineStencilSrv : nullptr
     };
     ID3D11UnorderedAccessView* uav = historyUav_[writeIdx].Get();
 
     const bool useSdrShaders = (!cachedColorIsFloat_ && historyFormat_ == DXGI_FORMAT_R10G10B10A2_UNORM);
-    context->CSSetShader((useSdrShaders && basicResolveSdrCs_) ? basicResolveSdrCs_.Get() : basicResolveCs_.Get(), nullptr, 0);
-    context->CSSetConstantBuffers(0, 1, &cb);
+    ID3D11ComputeShader* activeCs = useInlineMv
+        ? ((useSdrShaders && basicResolveInlineMvSdrCs_) ? basicResolveInlineMvSdrCs_.Get() : basicResolveInlineMvCs_.Get())
+        : ((useSdrShaders && basicResolveSdrCs_) ? basicResolveSdrCs_.Get() : basicResolveCs_.Get());
+    context->CSSetShader(activeCs, nullptr, 0);
+    context->CSSetConstantBuffers(0, useInlineMv ? 2u : 1u, cbs);
     context->CSSetSamplers(0, 1, &smp);
-    context->CSSetShaderResources(0, 3, srvs);
+    context->CSSetShaderResources(0, useInlineMv ? 4u : 3u, srvs);
     context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
     context->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
 
     ID3D11UnorderedAccessView* nullUav = nullptr;
-    ID3D11ShaderResourceView* nullSrvs[3]{};
+    ID3D11ShaderResourceView* nullSrvs[4]{};
     ID3D11SamplerState* nullSmp = nullptr;
-    ID3D11Buffer* nullCb = nullptr;
+    ID3D11Buffer* nullCbs[2]{};
     context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-    context->CSSetShaderResources(0, 3, nullSrvs);
+    context->CSSetShaderResources(0, useInlineMv ? 4u : 3u, nullSrvs);
     context->CSSetSamplers(0, 1, &nullSmp);
-    context->CSSetConstantBuffers(0, 1, &nullCb);
+    context->CSSetConstantBuffers(0, useInlineMv ? 2u : 1u, nullCbs);
     context->CSSetShader(nullptr, nullptr, 0);
 
     historyReadIdx_ = writeIdx;

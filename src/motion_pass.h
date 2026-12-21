@@ -102,6 +102,7 @@ public:
     ID3D11ShaderResourceView* fgDilatedMotion() const { return fg_dilated_srv_.Get(); }
     void clear(ID3D11DeviceContext* context);
     static bool hasPrecompiledShaders();
+    static bool isDiagEnabled();
     bool isUsingPrecompiledShaders() const { return using_precompiled_shaders_; }
     bool runDiagSmokeTest(ID3D11ShaderResourceView* depth,
                           ID3D11ShaderResourceView* prevDepth,

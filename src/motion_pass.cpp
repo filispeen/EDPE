@@ -146,6 +146,10 @@ bool createMotionComputeShaderFromDxbc(ID3D11Device* device,
     return true;
 }
 
+bool MotionPass::isDiagEnabled() {
+    return isMotionDiagEnabled();
+}
+
 bool MotionPass::hasPrecompiledShaders() {
 #if defined(EDPE_HAS_PRECOMPILED_MOTION_SHADERS) && EDPE_HAS_PRECOMPILED_MOTION_SHADERS
     return true;

@@ -15741,6 +15741,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     Microsoft::WRL::ComPtr<ID3D11Texture2D> motionTexture;
     ID3D11ShaderResourceView* activeMotionSrv = nullptr;
     ID3D11ShaderResourceView* prevDepthSrv = nullptr;
+    bool useInlineBasicTaaMotion = false;
+    bool inlineZeroTranslation = false;
+    bool inlineClampCockpit = true;
+    bool inlineInSrv = false;
     const bool onFootActive = isEffectiveOnFoot(rendered);
     const bool curVmJit = (onFootActive && s_vm_jittered_cur_frame == rendered)
         ? s_vm_jittered_cur
@@ -15933,6 +15937,45 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 s_last_viewmodel_near_scale = vmNearScale;
                 s_last_fg_on_foot = onFootActive;
                 s_last_fg_weapon_matched = (weaponMotionSrv != nullptr) ? s_weapon_motion.matchedDrawCount() : 0u;
+                const auto& mvTraceCfg = edpe::Config::instance();
+                const bool wantMvTraceReadback =
+                    mvTraceCfg.cameraTraceEnabled &&
+                    mvTraceCfg.cameraTraceMvReadback &&
+                    s_cam_trace.armed &&
+                    !s_cam_trace.flushed &&
+                    !s_cam_trace.mvReadbackDisabled;
+                edpe::BasicTaaInlineMotionParams inlineMvParams{};
+                inlineMvParams.backend = activeBackend;
+                inlineMvParams.fgActive = fg_active || wantFgDilate;
+                inlineMvParams.needsResidualFlow = willRunResidualFlow;
+                inlineMvParams.debugMvOverlay =
+                    s_jitter_debug_view.load(std::memory_order_relaxed) ||
+                    want_motion_class_debug ||
+                    edpe::MotionPass::isDiagEnabled();
+                inlineMvParams.zeroMotionVectors = s_zero_motion_vectors.load(std::memory_order_relaxed);
+                inlineMvParams.cameraTraceMvReadback = wantMvTraceReadback;
+                inlineMvParams.cmpSeqActive = s_cmp_seq.active;
+                inlineMvParams.hasWeaponMotion = (weaponMotionSrv != nullptr);
+                inlineMvParams.hasCelestialMotion = (celestialCount > 0u);
+                inlineMvParams.hasHoloMask = (holoMaskSrv != nullptr);
+                inlineMvParams.clampCockpit = clampCockpit;
+                inlineMvParams.hasPrevDepth = (motionPrevDepthSrv != nullptr);
+                inlineMvParams.hasDepthSrv = (motion_depth_view != nullptr);
+                inlineMvParams.cameraNow = s_camera_now;
+                inlineMvParams.cameraPrevious = s_camera_previous;
+                inlineMvParams.renderWidth = depthDesc.Width;
+                inlineMvParams.renderHeight = depthDesc.Height;
+                inlineMvParams.jitterX = jx;
+                inlineMvParams.jitterY = jy;
+                useInlineBasicTaaMotion =
+                    upscaler.isBasicTaaInlineMotionSupported() &&
+                    edpe::canInlineBasicTaaMotion(inlineMvParams);
+                if (useInlineBasicTaaMotion) {
+                    inlineZeroTranslation = origin_reanchor;
+                    inlineClampCockpit = clampCockpit;
+                    inlineInSrv = inSrvActive;
+                    motionOk = true;
+                } else {
                 edpe::MotionPassExternalOutputs extMotionOut{};
                 const edpe::MotionPassExternalOutputs* extMotionPtr = nullptr;
                 {
@@ -15999,12 +16042,14 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     /*hasNpcOrShipMotion=*/hasNpcOrShipMotion,
                     /*writeDepthOutput=*/writeMotionDepthOutput);
                 s_gpu_pass_timer.endZone(context, edpe::GpuProfileZone::MotionPass);
+                }
                 if (s_celestial_motion.isInitialized()) {
                     s_celestial_motion.beginFrame();
                 }
             }
         }
 
+        if (!useInlineBasicTaaMotion) {
         static bool s_first_motion_dispatch_logged = false;
         if (!s_first_motion_dispatch_logged && motionOk && motion_pass->output()) {
             s_first_motion_dispatch_logged = true;
@@ -16205,10 +16250,12 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         Microsoft::WRL::ComPtr<ID3D11Resource> motionRes;
         activeMotionSrv->GetResource(&motionRes);
         if (!motionRes || FAILED(motionRes.As(&motionTexture))) return;
+        }
     }
 
     const bool useCanonicalDepth =
         need_motion &&
+        !useInlineBasicTaaMotion &&
         !s_zero_motion_vectors.load(std::memory_order_relaxed) &&
         motion_pass &&
         motion_pass->canonicalDepthTexture() &&
@@ -16251,6 +16298,15 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     inputs.depthInverted = true;
     inputs.depthInfinite = false;
     inputs.motionIsLowRes = true;
+    if (useInlineBasicTaaMotion) {
+        inputs.motionVectors = nullptr;
+        inputs.motionSrv = nullptr;
+        inputs.inlineBasicTaaMotion = true;
+        inputs.inlineMotionZeroTranslation = inlineZeroTranslation;
+        inputs.inlineMotionClampCockpit = inlineClampCockpit;
+        inputs.inlineMotionInSrv = inlineInSrv;
+        inputs.inlineMotionViewmodelNearScale = s_last_viewmodel_near_scale;
+    }
     const bool isHdrColor = (hdrInput || (preserveCockpitHud && rawColorChoice == s_clean_hdr_scene_texture.Get())) &&
                             (srcColorDesc.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
                              srcColorDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||

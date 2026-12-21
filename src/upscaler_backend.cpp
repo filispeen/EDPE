@@ -1215,19 +1215,34 @@ bool BasicTaaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
         colorSrv = cachedColorSrv_.Get();
     }
 
-    ID3D11ShaderResourceView* motionSrv = inputs.motionSrv;
-    if (!motionSrv && inputs.motionVectors) {
-        if (cachedMotionTex_ != inputs.motionVectors || cachedMotionW_ != inputs.renderWidth ||
-            cachedMotionH_ != inputs.renderHeight || !cachedMotionSrv_) {
-            cachedMotionSrv_.Reset();
-            cachedMotionTex_ = nullptr;
-            if (SUCCEEDED(device->CreateShaderResourceView(inputs.motionVectors, nullptr, &cachedMotionSrv_))) {
-                cachedMotionTex_ = inputs.motionVectors;
-                cachedMotionW_ = inputs.renderWidth;
-                cachedMotionH_ = inputs.renderHeight;
+    const bool useInlineMv = inputs.inlineBasicTaaMotion &&
+                             inputs.depthSrv != nullptr &&
+                             pass_.supportsInlineBasicMotion();
+    ID3D11ShaderResourceView* motionSrv = nullptr;
+    BasicTaaInlineMotionConfig inlineCfg{};
+    if (useInlineMv) {
+        inlineCfg.depthSrv = inputs.depthSrv;
+        inlineCfg.cameraNow = inputs.cameraNow;
+        inlineCfg.cameraPrevious = inputs.cameraPrevious;
+        inlineCfg.zeroTranslation = inputs.inlineMotionZeroTranslation;
+        inlineCfg.clampCockpit = inputs.inlineMotionClampCockpit;
+        inlineCfg.inSrv = inputs.inlineMotionInSrv;
+        inlineCfg.viewmodelNearScale = inputs.inlineMotionViewmodelNearScale;
+    } else {
+        motionSrv = inputs.motionSrv;
+        if (!motionSrv && inputs.motionVectors) {
+            if (cachedMotionTex_ != inputs.motionVectors || cachedMotionW_ != inputs.renderWidth ||
+                cachedMotionH_ != inputs.renderHeight || !cachedMotionSrv_) {
+                cachedMotionSrv_.Reset();
+                cachedMotionTex_ = nullptr;
+                if (SUCCEEDED(device->CreateShaderResourceView(inputs.motionVectors, nullptr, &cachedMotionSrv_))) {
+                    cachedMotionTex_ = inputs.motionVectors;
+                    cachedMotionW_ = inputs.renderWidth;
+                    cachedMotionH_ = inputs.renderHeight;
+                }
             }
+            motionSrv = cachedMotionSrv_.Get();
         }
-        motionSrv = cachedMotionSrv_.Get();
     }
 
     return pass_.renderBasic(context,
@@ -1243,7 +1258,8 @@ bool BasicTaaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
         inputs.renderWidth,
         inputs.renderHeight,
         /*callerRestoresState=*/true,
-        preferredOutputFormat_);
+        preferredOutputFormat_,
+        useInlineMv ? &inlineCfg : nullptr);
 }
 
 void BasicTaaUpscalerBackend::resetHistory() {

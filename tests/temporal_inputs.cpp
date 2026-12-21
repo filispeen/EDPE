@@ -664,5 +664,64 @@ int main() {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Test 16: canInlineBasicTaaMotion predicate matrix
+    // -------------------------------------------------------------------------
+    {
+        auto makeCam = []() {
+            edpe::CameraProjection c{};
+            c.worldFromView[0] = 1.0f;
+            c.worldFromView[5] = 1.0f;
+            c.worldFromView[10] = 1.0f;
+            c.worldFromView[15] = 1.0f;
+            c.scaleX = 1.5f;
+            c.scaleY = 2.6f;
+            c.depthB = 0.025f;
+            return c;
+        };
+        auto base = [&]() {
+            edpe::BasicTaaInlineMotionParams p{};
+            p.backend = edpe::UpscalerBackend::BasicTaa;
+            p.fgActive = false;
+            p.needsResidualFlow = false;
+            p.debugMvOverlay = false;
+            p.zeroMotionVectors = false;
+            p.cameraTraceMvReadback = false;
+            p.cmpSeqActive = false;
+            p.hasWeaponMotion = false;
+            p.hasCelestialMotion = false;
+            p.hasHoloMask = false;
+            p.clampCockpit = false;
+            p.hasPrevDepth = false;
+            p.hasDepthSrv = true;
+            p.cameraNow = makeCam();
+            p.cameraPrevious = makeCam();
+            p.renderWidth = 2560;
+            p.renderHeight = 1440;
+            p.jitterX = 0.125f;
+            p.jitterY = -0.25f;
+            return p;
+        };
+
+        if (!edpe::canInlineBasicTaaMotion(base())) return 125;
+
+        { auto p = base(); p.clampCockpit = true; p.hasPrevDepth = false; if (!edpe::canInlineBasicTaaMotion(p)) return 126; }
+        { auto p = base(); p.clampCockpit = true; p.hasPrevDepth = true;  if (edpe::canInlineBasicTaaMotion(p)) return 127; }
+        { auto p = base(); p.fgActive = true;              if (edpe::canInlineBasicTaaMotion(p)) return 128; }
+        { auto p = base(); p.needsResidualFlow = true;     if (edpe::canInlineBasicTaaMotion(p)) return 129; }
+        { auto p = base(); p.debugMvOverlay = true;        if (edpe::canInlineBasicTaaMotion(p)) return 130; }
+        { auto p = base(); p.zeroMotionVectors = true;     if (edpe::canInlineBasicTaaMotion(p)) return 131; }
+        { auto p = base(); p.cameraTraceMvReadback = true; if (edpe::canInlineBasicTaaMotion(p)) return 132; }
+        { auto p = base(); p.cmpSeqActive = true;          if (edpe::canInlineBasicTaaMotion(p)) return 133; }
+        { auto p = base(); p.hasWeaponMotion = true;       if (edpe::canInlineBasicTaaMotion(p)) return 134; }
+        { auto p = base(); p.hasCelestialMotion = true;    if (edpe::canInlineBasicTaaMotion(p)) return 135; }
+        { auto p = base(); p.hasHoloMask = true;           if (edpe::canInlineBasicTaaMotion(p)) return 136; }
+        { auto p = base(); p.hasDepthSrv = false;          if (edpe::canInlineBasicTaaMotion(p)) return 137; }
+        { auto p = base(); p.backend = edpe::UpscalerBackend::Taa; if (edpe::canInlineBasicTaaMotion(p)) return 138; }
+        { auto p = base(); p.cameraNow.scaleX = 0.0f;      if (edpe::canInlineBasicTaaMotion(p)) return 139; }
+        { auto p = base(); p.cameraPrevious.worldFromView[3] = std::numeric_limits<float>::quiet_NaN(); if (edpe::canInlineBasicTaaMotion(p)) return 140; }
+        { auto p = base(); p.renderWidth = 0;              if (edpe::canInlineBasicTaaMotion(p)) return 141; }
+    }
+
     return 0; // All temporal input layer tests passed
 }
