@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Unit tests for .github/scripts/parse_issue_logs.py."""
 
+import gzip
+import io
 import os
 import sys
+import tarfile
 import unittest
+import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import parse_issue_logs as pil  # noqa: E402
@@ -256,6 +260,9 @@ class TestParseIssueLogs(unittest.TestCase):
             "Here are my files:\n"
             "[edpe.log](https://github.com/user-attachments/files/12345/edpe.log)\n"
             "[crash_2026.log](https://github.com/filispeen/EDPE/files/999/crash_2026.log)\n"
+            "[edpe logs.zip](https://github.com/user-attachments/files/36683981/edpe.logs.zip)\n"
+            "[logs.tar.gz](https://github.com/user-attachments/files/36683982/logs.tar.gz)\n"
+            "[edpe.log.gz](https://github.com/user-attachments/files/36683983/edpe.log.gz)\n"
             "![shot](https://github.com/user-attachments/assets/abc-123)\n"
             "[video.mp4](https://github.com/user-attachments/files/555/video.mp4)\n"
             "https://github.com/user-attachments/files/777/edpe_extra.txt\n"
@@ -266,9 +273,85 @@ class TestParseIssueLogs(unittest.TestCase):
             [
                 ("edpe.log", "https://github.com/user-attachments/files/12345/edpe.log"),
                 ("crash_2026.log", "https://github.com/filispeen/EDPE/files/999/crash_2026.log"),
+                ("edpe logs.zip", "https://github.com/user-attachments/files/36683981/edpe.logs.zip"),
+                ("logs.tar.gz", "https://github.com/user-attachments/files/36683982/logs.tar.gz"),
+                ("edpe.log.gz", "https://github.com/user-attachments/files/36683983/edpe.log.gz"),
                 ("edpe_extra.txt", "https://github.com/user-attachments/files/777/edpe_extra.txt"),
             ],
         )
+
+    def test_parse_zip_archive_prioritizes_edpe_log_and_newest_crash(self):
+        older_session = SAMPLE_WINDOWS_SESSION.replace("v0.8.4 (a3f9c12", "v0.7.0 (old0000")
+        newer_crash = SAMPLE_CRASH_LOG.replace("Frame Number:       42", "Frame Number:       99")
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("__MACOSX/._edpe.log", older_session)
+            zf.writestr("edpe-v07-old.log", older_session)
+            zf.writestr("edpe-selftest-mode4.txt", "selftest output without EDPE banner")
+            zf.writestr("edpe-selftest-mode4.json", '{"mode": 4}')
+            zf.writestr("logs/crash_2026-11-29_14-31-05.log", SAMPLE_CRASH_LOG)
+            zf.writestr("logs/crash_2026-11-29_16-45-00.log", newer_crash)
+            zf.writestr("edpe.log", SAMPLE_WINDOWS_SESSION)
+
+        parsed_list = pil.parse_archive_bytes(buf.getvalue(), "edpe logs.zip")
+        self.assertEqual(
+            [p.source_name for p in parsed_list],
+            [
+                "edpe logs.zip/edpe.log",
+                "edpe logs.zip/logs/crash_2026-11-29_16-45-00.log",
+                "edpe logs.zip/logs/crash_2026-11-29_14-31-05.log",
+                "edpe logs.zip/edpe-v07-old.log",
+            ],
+        )
+
+        merged, sources = pil.merge_parsed_logs(parsed_list)
+        self.assertIsNotNone(merged)
+        # Primary edpe.log wins over older edpe-v07-old.log and Pending crash GPU
+        self.assertIn("v0.8.4 (a3f9c12", merged.edpe_build)
+        self.assertIn("RTX 4080", merged.gpu)
+        # Newest crash log wins for crash details
+        self.assertEqual(merged.frame_number, "99")
+        self.assertEqual(merged.exception_code, "0xC0000005 (EXCEPTION_ACCESS_VIOLATION)")
+
+        md = pil.render_summary_comment(merged, sources)
+        self.assertIn("`edpe logs.zip/edpe.log`", md)
+        self.assertIn("### 💥 Crash Summary", md)
+        self.assertNotIn(pil.INLINE_LOG_FOOTNOTE, md)
+
+    def test_parse_tar_gz_and_log_gz_archives(self):
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+            for name, text in (
+                ("edpe.log", SAMPLE_PROTON_SESSION),
+                ("logs/crash_2026-11-29.log", SAMPLE_CRASH_LOG),
+            ):
+                data = text.encode("utf-8")
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+
+        tar_parsed = pil.parse_archive_bytes(tar_buf.getvalue(), "proton-logs.tar.gz")
+        self.assertEqual(len(tar_parsed), 2)
+        merged, sources = pil.merge_parsed_logs(tar_parsed)
+        self.assertIsNotNone(merged)
+        self.assertIn("GE-Proton9-20", merged.runtime)
+        self.assertEqual(merged.frame_number, "42")
+        self.assertEqual(
+            sources,
+            ["proton-logs.tar.gz/edpe.log", "proton-logs.tar.gz/logs/crash_2026-11-29.log"],
+        )
+
+        gz_bytes = gzip.compress(SAMPLE_WINDOWS_SESSION.encode("utf-8"))
+        gz_parsed = pil.parse_archive_bytes(gz_bytes, "edpe.log.gz")
+        self.assertEqual(len(gz_parsed), 1)
+        self.assertEqual(gz_parsed[0].source_name, "edpe.log")
+        self.assertIn("RTX 4080", gz_parsed[0].gpu)
+
+    def test_parse_corrupt_archive_returns_empty(self):
+        self.assertEqual(pil.parse_archive_bytes(b"not a valid zip", "broken.zip"), [])
+        self.assertEqual(pil.parse_archive_bytes(b"not a valid tar", "broken.tar.gz"), [])
+        self.assertEqual(pil.parse_archive_bytes(b"not a valid gz", "broken.log.gz"), [])
 
     def test_non_edpe_text_ignored(self):
         self.assertIsNone(pil.parse_log_text("Hello, my game flickers in stations!", "issue"))

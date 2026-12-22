@@ -3,19 +3,26 @@
 
 from __future__ import annotations
 
+import gzip
+import io
 import json
 import os
 import re
 import sys
+import tarfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
+import zlib
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 COMMENT_MARKER = "<!-- edpe-log-summary -->"
 MAX_DOWNLOAD_BYTES = 128 * 1024
+MAX_ARCHIVE_DOWNLOAD_BYTES = 10 * 1024 * 1024
 MAX_ATTACHMENTS = 6
+MAX_ARCHIVE_ENTRIES = 16
 CRASH_SCAN_WINDOW = 250
 SESSION_SCAN_WINDOW = 300
 GPU_SCAN_WINDOW = 30
@@ -29,6 +36,10 @@ BARE_ATTACHMENT_RE = re.compile(
     re.IGNORECASE,
 )
 LOG_EXT_RE = re.compile(r"\.(?:log|txt)$", re.IGNORECASE)
+ARCHIVE_EXT_RE = re.compile(
+    r"\.(?:zip|tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz|tar|(?:log|txt)\.gz)$",
+    re.IGNORECASE,
+)
 LINE_NUMBER_PREFIX_RE = re.compile(r"^\s*\d{1,7}\s*:(?!\d)\s?")
 
 PRIMARY_CATEGORY_LABELS = frozenset({"bug", "enhancement", "question", "documentation"})
@@ -37,6 +48,8 @@ INLINE_LOG_FOOTNOTE = (
     "> ℹ️ *Parsed from an inline log excerpt — if possible, please attach the full "
     "`edpe.log` (and `edpe.ini`) in a comment via the GitHub web UI.*"
 )
+
+_T = TypeVar("_T")
 
 
 @dataclass
@@ -100,6 +113,10 @@ def _is_inline_source(source: str) -> bool:
     return source == "issue description" or source == "inline log" or source.startswith("comment #")
 
 
+def is_archive_name(name: str) -> bool:
+    return bool(ARCHIVE_EXT_RE.search((name or "").strip()))
+
+
 def _escape_md_code(val: str) -> str:
     cleaned = " ".join(val.replace("\r", " ").replace("\n", " ").split())
     cleaned = cleaned.replace("|", "\\|").replace("`", "'")
@@ -109,7 +126,7 @@ def _escape_md_code(val: str) -> str:
 
 
 def extract_log_urls(markdown_text: str) -> list[tuple[str, str]]:
-    """Return list of (display_name, url) for GitHub .log/.txt attachments."""
+    """Return list of (display_name, url) for GitHub .log/.txt or log archive attachments."""
     if not markdown_text:
         return []
 
@@ -123,7 +140,12 @@ def extract_log_urls(markdown_text: str) -> list[tuple[str, str]]:
         parsed_path = urllib.parse.urlparse(clean_url).path
         filename = os.path.basename(parsed_path)
         name = label.strip() or filename
-        if LOG_EXT_RE.search(name) or LOG_EXT_RE.search(filename):
+        if (
+            LOG_EXT_RE.search(name)
+            or LOG_EXT_RE.search(filename)
+            or ARCHIVE_EXT_RE.search(name)
+            or ARCHIVE_EXT_RE.search(filename)
+        ):
             seen_urls.add(clean_url)
             found.append((name, clean_url))
 
@@ -134,6 +156,124 @@ def extract_log_urls(markdown_text: str) -> list[tuple[str, str]]:
         maybe_add("", m.group(1))
 
     return found
+
+
+def _clean_archive_member_path(raw_name: str) -> str:
+    normalized = raw_name.replace("\\", "/").strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized.lstrip("/")
+
+
+def _should_skip_archive_member(raw_name: str) -> bool:
+    clean = _clean_archive_member_path(raw_name)
+    if not clean or clean.endswith("/"):
+        return True
+    parts = [p for p in clean.split("/") if p]
+    if any(p == "__MACOSX" for p in parts):
+        return True
+    basename = parts[-1]
+    if basename.startswith("._"):
+        return True
+    return not bool(LOG_EXT_RE.search(basename))
+
+
+def _sort_archive_members(entries: list[tuple[str, _T]]) -> list[tuple[str, _T]]:
+    """Prioritize primary edpe.log, then newest crash_*.log, then other .log, then .txt."""
+    edpe_logs: list[tuple[str, _T]] = []
+    crash_logs: list[tuple[str, _T]] = []
+    other_logs: list[tuple[str, _T]] = []
+    txt_files: list[tuple[str, _T]] = []
+
+    for clean_path, item in entries:
+        basename_lower = clean_path.rsplit("/", 1)[-1].lower()
+        if basename_lower == "edpe.log":
+            edpe_logs.append((clean_path, item))
+        elif basename_lower.startswith("crash_") and basename_lower.endswith(".log"):
+            crash_logs.append((clean_path, item))
+        elif basename_lower.endswith(".log"):
+            other_logs.append((clean_path, item))
+        else:
+            txt_files.append((clean_path, item))
+
+    edpe_logs.sort(key=lambda pair: (pair[0].count("/"), pair[0].lower()))
+    crash_logs.sort(key=lambda pair: pair[0].rsplit("/", 1)[-1].lower(), reverse=True)
+    other_logs.sort(key=lambda pair: pair[0].lower())
+    txt_files.sort(key=lambda pair: pair[0].lower())
+    return edpe_logs + crash_logs + other_logs + txt_files
+
+
+def parse_archive_bytes(raw_bytes: bytes, archive_name: str) -> list[ParsedLogInfo]:
+    """Parse EDPE logs from an in-memory .zip, .tar.*, or .log.gz/.txt.gz archive."""
+    if not raw_bytes:
+        return []
+
+    lower_name = (archive_name or "").strip().lower()
+    parsed_logs: list[ParsedLogInfo] = []
+
+    if lower_name.endswith(".zip"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                candidates: list[tuple[str, zipfile.ZipInfo]] = []
+                for member in zf.infolist():
+                    if member.is_dir() or _should_skip_archive_member(member.filename):
+                        continue
+                    candidates.append((_clean_archive_member_path(member.filename), member))
+
+                for clean_path, member in _sort_archive_members(candidates)[:MAX_ARCHIVE_ENTRIES]:
+                    try:
+                        with zf.open(member, "r") as fh:
+                            content = fh.read(MAX_DOWNLOAD_BYTES).decode("utf-8", errors="replace")
+                    except (RuntimeError, zipfile.BadZipFile, OSError, EOFError, zlib.error) as exc:
+                        print(f"Warning: failed to read {clean_path} in {archive_name}: {exc}")
+                        continue
+                    parsed = parse_log_text(content, source_name=f"{archive_name}/{clean_path}")
+                    if parsed:
+                        parsed_logs.append(parsed)
+        except (zipfile.BadZipFile, OSError, EOFError, zlib.error) as exc:
+            print(f"Warning: failed to open zip archive {archive_name}: {exc}")
+        return parsed_logs
+
+    if re.search(r"\.(?:tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz|tar)$", lower_name):
+        try:
+            with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:*") as tf:
+                candidates_tar: list[tuple[str, tarfile.TarInfo]] = []
+                for member in tf.getmembers():
+                    if not member.isfile() or _should_skip_archive_member(member.name):
+                        continue
+                    candidates_tar.append((_clean_archive_member_path(member.name), member))
+
+                for clean_path, member in _sort_archive_members(candidates_tar)[:MAX_ARCHIVE_ENTRIES]:
+                    try:
+                        fh = tf.extractfile(member)
+                        if fh is None:
+                            continue
+                        with fh:
+                            content = fh.read(MAX_DOWNLOAD_BYTES).decode("utf-8", errors="replace")
+                    except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
+                        print(f"Warning: failed to read {clean_path} in {archive_name}: {exc}")
+                        continue
+                    parsed = parse_log_text(content, source_name=f"{archive_name}/{clean_path}")
+                    if parsed:
+                        parsed_logs.append(parsed)
+        except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
+            print(f"Warning: failed to open tar archive {archive_name}: {exc}")
+        return parsed_logs
+
+    if lower_name.endswith((".log.gz", ".txt.gz")):
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes), mode="rb") as gf:
+                content = gf.read(MAX_DOWNLOAD_BYTES).decode("utf-8", errors="replace")
+        except (gzip.BadGzipFile, OSError, EOFError, zlib.error) as exc:
+            print(f"Warning: failed to decompress gzip file {archive_name}: {exc}")
+            return []
+        inner_name = archive_name[:-3] if archive_name.lower().endswith(".gz") else archive_name
+        parsed = parse_log_text(content, source_name=inner_name)
+        if parsed:
+            parsed_logs.append(parsed)
+        return parsed_logs
+
+    return parsed_logs
 
 
 def _parse_crash_window(norm_lines: list[str], start: int, info: ParsedLogInfo) -> None:
@@ -428,15 +568,26 @@ class _CrossHostStripAuthRedirect(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
-def download_attachment_prefix(url: str, token: str = "") -> str:
+def _download_attachment_bytes(url: str, token: str = "", max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
     headers = {"User-Agent": "EDPE-Issue-Log-Parser/1.0"}
     if token and urllib.parse.urlparse(url).hostname == "github.com":
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers, method="GET")
     opener = urllib.request.build_opener(_CrossHostStripAuthRedirect())
     with opener.open(req, timeout=15) as resp:
-        raw = resp.read(MAX_DOWNLOAD_BYTES)
+        return resp.read(max_bytes)
+
+
+def download_attachment_prefix(url: str, token: str = "") -> str:
+    raw = _download_attachment_bytes(url, token=token, max_bytes=MAX_DOWNLOAD_BYTES)
     return raw.decode("utf-8", errors="replace")
+
+
+def download_attachment_archive(url: str, token: str = "") -> bytes:
+    raw = _download_attachment_bytes(url, token=token, max_bytes=MAX_ARCHIVE_DOWNLOAD_BYTES + 1)
+    if len(raw) > MAX_ARCHIVE_DOWNLOAD_BYTES:
+        raise ValueError(f"archive exceeds {MAX_ARCHIVE_DOWNLOAD_BYTES} bytes limit")
+    return raw
 
 
 def github_request(
@@ -518,14 +669,24 @@ def main() -> int:
             if url in downloaded_urls or len(downloaded_urls) >= MAX_ATTACHMENTS:
                 continue
             downloaded_urls.add(url)
-            try:
-                content = download_attachment_prefix(url, token)
-            except Exception as exc:
-                print(f"Warning: failed to download attachment {name} ({url}): {exc}")
-                continue
-            parsed = parse_log_text(content, source_name=name)
-            if parsed:
-                parsed_logs.append(parsed)
+            url_filename = os.path.basename(urllib.parse.urlparse(url).path)
+            if is_archive_name(name) or is_archive_name(url_filename):
+                archive_label = name if is_archive_name(name) else url_filename
+                try:
+                    raw_archive = download_attachment_archive(url, token)
+                except Exception as exc:
+                    print(f"Warning: failed to download archive {archive_label} ({url}): {exc}")
+                    continue
+                parsed_logs.extend(parse_archive_bytes(raw_archive, archive_name=archive_label))
+            else:
+                try:
+                    content = download_attachment_prefix(url, token)
+                except Exception as exc:
+                    print(f"Warning: failed to download attachment {name} ({url}): {exc}")
+                    continue
+                parsed = parse_log_text(content, source_name=name)
+                if parsed:
+                    parsed_logs.append(parsed)
 
     merged, sources = merge_parsed_logs(parsed_logs)
 
