@@ -392,7 +392,10 @@ public:
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void shutdown() override;
-    void releaseResources() override { engine_.releaseResources(); }
+    void releaseResources() override {
+        lastEvalDeferredOutput_ = false;
+        engine_.releaseResources();
+    }
 
     bool evaluate(ID3D11DeviceContext* context,
         const TemporalFrameInputs& inputs,
@@ -560,6 +563,7 @@ public:
     void recordBridgeSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value);
 
     void requestReset() { pendingReset_ = true; }
+    void releaseAllResources();
 
     void setTelemetryVisibility(bool needTiming, bool needStatusText) {
         telemetryTimingEnabled_.store(needTiming, std::memory_order_relaxed);

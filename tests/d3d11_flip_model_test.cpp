@@ -286,5 +286,94 @@ int main() {
         }
     }
 
+    // 7. Fullscreen transition classification (Issue #62).
+    {
+        FlipFullscreenTransitionInput redundantFalse{};
+        redundantFalse.flipUpgraded = true;
+        redundantFalse.requestedFullscreen = false;
+        redundantFalse.hasCurrentState = true;
+        redundantFalse.currentlyFullscreen = false;
+        if (classifyFlipFullscreenTransition(redundantFalse) != FlipFullscreenTransitionAction::RedundantNoOp) {
+            return fail(60, "Redundant FALSE->FALSE on upgraded swapchain must be RedundantNoOp");
+        }
+
+        FlipFullscreenTransitionInput redundantTrue{};
+        redundantTrue.flipUpgraded = false;
+        redundantTrue.requestedFullscreen = true;
+        redundantTrue.hasCurrentState = true;
+        redundantTrue.currentlyFullscreen = true;
+        if (classifyFlipFullscreenTransition(redundantTrue) != FlipFullscreenTransitionAction::RedundantNoOp) {
+            return fail(61, "Redundant TRUE->TRUE on non-upgraded swapchain must be RedundantNoOp");
+        }
+
+        FlipFullscreenTransitionInput borderlessFullMon{};
+        borderlessFullMon.flipUpgraded = true;
+        borderlessFullMon.requestedFullscreen = true;
+        borderlessFullMon.hasCurrentState = true;
+        borderlessFullMon.currentlyFullscreen = false;
+        borderlessFullMon.windowAlreadyBorderlessFullMonitor = true;
+        if (classifyFlipFullscreenTransition(borderlessFullMon) != FlipFullscreenTransitionAction::KeepBorderlessFlip) {
+            return fail(62, "Upgraded borderless full-monitor window requesting fullscreen must KeepBorderlessFlip");
+        }
+
+        FlipFullscreenTransitionInput waitableFs{};
+        waitableFs.flipUpgraded = true;
+        waitableFs.waitableEnabled = true;
+        waitableFs.requestedFullscreen = true;
+        waitableFs.hasCurrentState = true;
+        waitableFs.currentlyFullscreen = false;
+        if (classifyFlipFullscreenTransition(waitableFs) != FlipFullscreenTransitionAction::KeepBorderlessFlip) {
+            return fail(63, "Waitable swapchain requesting fullscreen must KeepBorderlessFlip");
+        }
+
+        FlipFullscreenTransitionInput prevResizeFailed{};
+        prevResizeFailed.flipUpgraded = true;
+        prevResizeFailed.fullscreenResizeFailed = true;
+        prevResizeFailed.requestedFullscreen = true;
+        prevResizeFailed.hasCurrentState = true;
+        prevResizeFailed.currentlyFullscreen = false;
+        if (classifyFlipFullscreenTransition(prevResizeFailed) != FlipFullscreenTransitionAction::KeepBorderlessFlip) {
+            return fail(64, "Swapchain with prior fullscreen ResizeBuffers failure must KeepBorderlessFlip");
+        }
+
+        FlipFullscreenTransitionInput borderedWin{};
+        borderedWin.flipUpgraded = true;
+        borderedWin.requestedFullscreen = true;
+        borderedWin.hasCurrentState = true;
+        borderedWin.currentlyFullscreen = false;
+        borderedWin.windowAlreadyBorderlessFullMonitor = false;
+        if (classifyFlipFullscreenTransition(borderedWin) != FlipFullscreenTransitionAction::Forward) {
+            return fail(65, "Upgraded bordered/non-native window requesting fullscreen must Forward");
+        }
+
+        FlipFullscreenTransitionInput exitFs{};
+        exitFs.flipUpgraded = true;
+        exitFs.requestedFullscreen = false;
+        exitFs.hasCurrentState = true;
+        exitFs.currentlyFullscreen = true;
+        if (classifyFlipFullscreenTransition(exitFs) != FlipFullscreenTransitionAction::Forward) {
+            return fail(66, "Exiting fullscreen on upgraded swapchain must Forward");
+        }
+
+        FlipFullscreenTransitionInput nonUpgradedFs{};
+        nonUpgradedFs.flipUpgraded = false;
+        nonUpgradedFs.requestedFullscreen = true;
+        nonUpgradedFs.hasCurrentState = true;
+        nonUpgradedFs.currentlyFullscreen = false;
+        nonUpgradedFs.windowAlreadyBorderlessFullMonitor = true;
+        if (classifyFlipFullscreenTransition(nonUpgradedFs) != FlipFullscreenTransitionAction::Forward) {
+            return fail(67, "Non-upgraded swapchain requesting fullscreen must Forward");
+        }
+
+        FlipFullscreenTransitionInput unknownState{};
+        unknownState.flipUpgraded = true;
+        unknownState.requestedFullscreen = false;
+        unknownState.hasCurrentState = false;
+        unknownState.currentlyFullscreen = false;
+        if (classifyFlipFullscreenTransition(unknownState) != FlipFullscreenTransitionAction::Forward) {
+            return fail(68, "Unknown current state requesting windowed must Forward");
+        }
+    }
+
     return 0;
 }

@@ -21309,6 +21309,9 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     resetSharedBackbufferBridge();
     s_last_final_output_present.Reset();
     s_last_reconstructed_output.Reset();
+    s_direct_color_srv.Reset();
+    s_direct_color_tex = nullptr;
+    s_direct_color_fmt = DXGI_FORMAT_UNKNOWN;
     s_cam_trace.releaseGpuResources();
     s_trap_resized_since_last_eval.store(true, std::memory_order_release);
 }

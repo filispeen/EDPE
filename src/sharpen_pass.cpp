@@ -147,10 +147,7 @@ bool SharpenPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context)
     return true;
 }
 
-void SharpenPass::shutdown() {
-    vertexShader_.Reset();
-    pixelShader_.Reset();
-    constantBuffer_.Reset();
+void SharpenPass::releaseResources() {
     sourceTexture_.Reset();
     sourceSrv_.Reset();
     stagingTarget_.Reset();
@@ -158,11 +155,18 @@ void SharpenPass::shutdown() {
     cachedTarget_ = nullptr;
     cachedRtv_.Reset();
     cachedDesc_ = {};
-    device_ = nullptr;
     width_ = 0;
     height_ = 0;
     format_ = DXGI_FORMAT_UNKNOWN;
     direct_ = false;
+}
+
+void SharpenPass::shutdown() {
+    releaseResources();
+    vertexShader_.Reset();
+    pixelShader_.Reset();
+    constantBuffer_.Reset();
+    device_ = nullptr;
 }
 
 bool SharpenPass::ensureResources(const D3D11_TEXTURE2D_DESC& desc, bool directTarget) {

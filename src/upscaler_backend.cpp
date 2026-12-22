@@ -1560,6 +1560,26 @@ void UpscalerManager::shutdown() {
     swprintf_s(diagnostics_.statusMessage, L"Upscaler shut down");
 }
 
+void UpscalerManager::releaseAllResources() {
+    nullBackend_.releaseResources();
+    nvidiaBackend_.releaseResources();
+    amdBackend_.releaseResources();
+    taaBackend_.releaseResources();
+    basicTaaBackend_.releaseResources();
+    dittoSrBackend_.releaseResources();
+    intelBackend_.releaseResources();
+    sharpenPass_.releaseResources();
+
+    for (auto& slot : timingRing_) {
+        slot.inFlight = false;
+    }
+    timingWriteIndex_ = 0;
+    for (auto& bt : backendTiming_) {
+        bt.slot.inFlight = false;
+    }
+    pendingReset_ = true;
+}
+
 IUpscalerBackend* UpscalerManager::getBackendInstance(UpscalerBackend backend) {
     switch (backend) {
     case UpscalerBackend::None:

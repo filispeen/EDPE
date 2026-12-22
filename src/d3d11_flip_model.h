@@ -267,6 +267,37 @@ inline UINT sanitizeD3d11FlipPresentFlags(bool tearingEnabled,
     return flags;
 }
 
+enum class FlipFullscreenTransitionAction : uint8_t {
+    Forward,
+    RedundantNoOp,
+    KeepBorderlessFlip,
+};
+
+struct FlipFullscreenTransitionInput {
+    bool flipUpgraded = false;
+    bool waitableEnabled = false;
+    bool fullscreenResizeFailed = false;
+    bool requestedFullscreen = false;
+    bool hasCurrentState = false;
+    bool currentlyFullscreen = false;
+    bool windowAlreadyBorderlessFullMonitor = false;
+};
+
+inline FlipFullscreenTransitionAction classifyFlipFullscreenTransition(
+    const FlipFullscreenTransitionInput& in) {
+    if (in.hasCurrentState && in.currentlyFullscreen == in.requestedFullscreen) {
+        return FlipFullscreenTransitionAction::RedundantNoOp;
+    }
+    if (in.flipUpgraded && in.requestedFullscreen) {
+        if (in.waitableEnabled ||
+            in.fullscreenResizeFailed ||
+            in.windowAlreadyBorderlessFullMonitor) {
+            return FlipFullscreenTransitionAction::KeepBorderlessFlip;
+        }
+    }
+    return FlipFullscreenTransitionAction::Forward;
+}
+
 template <typename CreateFn>
 inline HRESULT createSwapChainWithFlipFallback(const DXGI_SWAP_CHAIN_DESC* origDesc,
                                              const D3d11FlipEnv& env,

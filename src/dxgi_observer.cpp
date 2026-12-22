@@ -49,6 +49,8 @@ struct HookTable {
     bool waitableEnabled = false;
     bool presentTearingBlocked = false;
     bool needsResizeAfterFullscreen = false;
+    bool fullscreenResizeFailed = false;
+    bool loggedFullscreenSuppressed = false;
     UINT flipBufferCount = 0;
     uint64_t resizeGen = 0;
     edpe::WaitableSwapChainController waitable;
@@ -285,11 +287,48 @@ struct ScopedFlipOmRestore {
     }
 };
 
+bool isSwapChainWindowBorderlessFullMonitor(IDXGISwapChain* swap_chain) {
+    if (!swap_chain) return false;
+    DXGI_SWAP_CHAIN_DESC scDesc{};
+    if (FAILED(swap_chain->GetDesc(&scDesc)) || !scDesc.OutputWindow || !IsWindow(scDesc.OutputWindow)) {
+        return false;
+    }
+    const LONG_PTR style = GetWindowLongPtrW(scDesc.OutputWindow, GWL_STYLE);
+    if ((style & (WS_CAPTION | WS_THICKFRAME)) != 0) {
+        return false;
+    }
+    HMONITOR hmon = MonitorFromWindow(scDesc.OutputWindow, MONITOR_DEFAULTTONEAREST);
+    if (!hmon) return false;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hmon, &mi)) return false;
+    const LONG monW = mi.rcMonitor.right - mi.rcMonitor.left;
+    const LONG monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    if (monW <= 0 || monH <= 0) return false;
+    if (scDesc.BufferDesc.Width != static_cast<UINT>(monW) ||
+        scDesc.BufferDesc.Height != static_cast<UINT>(monH)) {
+        return false;
+    }
+    if (!IsIconic(scDesc.OutputWindow)) {
+        RECT wndRc{};
+        if (!GetWindowRect(scDesc.OutputWindow, &wndRc) ||
+            (wndRc.right - wndRc.left) != monW ||
+            (wndRc.bottom - wndRc.top) != monH) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool tryRecoverFlipSwapChainAfterFullscreen(IDXGISwapChain* swap_chain, HookTable* tbl, bool& exclusiveFs) {
     if (!swap_chain || !tbl) return false;
 
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
+    edpe::UpscalerManager::instance().releaseAllResources();
+    edpe::FrameLimiter::instance().invalidateDisplayRefresh();
+    edpe::LatencyManager::instance().onResizeOrFgTransition();
+    s_resetPacingQpc.store(true, std::memory_order_release);
     ContextCensusOnResize(swap_chain);
 
     ID3D11Device* dev = nullptr;
@@ -327,6 +366,7 @@ bool tryRecoverFlipSwapChainAfterFullscreen(IDXGISwapChain* swap_chain, HookTabl
     if (tbl->flipUpgraded && exclusiveFs) {
         const auto origSetFs = reinterpret_cast<SetFullscreenStateFn>(tbl->original[kSetFullscreenState]);
         origSetFs(swap_chain, FALSE, nullptr);
+        tbl->fullscreenResizeFailed = true;
         exclusiveFs = false;
         s_observedExclusiveFullscreen.store(false, std::memory_order_release);
         tbl->needsResizeAfterFullscreen = false;
@@ -352,8 +392,41 @@ HRESULT STDMETHODCALLTYPE observedSetFullscreenState(IDXGISwapChain* swap_chain,
     const auto origSetFs = reinterpret_cast<SetFullscreenStateFn>(tbl->original[kSetFullscreenState]);
     const uint64_t rzGenBefore = tbl->resizeGen;
 
+    BOOL currentlyFs = FALSE;
+    const bool hasCurFs = SUCCEEDED(swap_chain->GetFullscreenState(&currentlyFs, nullptr));
+    edpe::FlipFullscreenTransitionInput fsInput{};
+    fsInput.flipUpgraded = tbl->flipUpgraded;
+    fsInput.waitableEnabled = tbl->waitableEnabled;
+    fsInput.fullscreenResizeFailed = tbl->fullscreenResizeFailed;
+    fsInput.requestedFullscreen = (fullscreen != FALSE);
+    fsInput.hasCurrentState = hasCurFs;
+    fsInput.currentlyFullscreen = (currentlyFs != FALSE);
+    fsInput.windowAlreadyBorderlessFullMonitor =
+        (tbl->flipUpgraded && fullscreen != FALSE && !tbl->waitableEnabled && !tbl->fullscreenResizeFailed)
+            ? isSwapChainWindowBorderlessFullMonitor(swap_chain)
+            : false;
+
+    const auto action = edpe::classifyFlipFullscreenTransition(fsInput);
+    if (action == edpe::FlipFullscreenTransitionAction::RedundantNoOp) {
+        const HRESULT hr = origSetFs(swap_chain, fullscreen, target);
+        if (SUCCEEDED(hr)) {
+            s_observedExclusiveFullscreen.store(fullscreen != FALSE, std::memory_order_release);
+        }
+        return hr;
+    }
+    if (action == edpe::FlipFullscreenTransitionAction::KeepBorderlessFlip) {
+        s_observedExclusiveFullscreen.store(false, std::memory_order_release);
+        tbl->needsResizeAfterFullscreen = false;
+        if (!tbl->loggedFullscreenSuppressed) {
+            tbl->loggedFullscreenSuppressed = true;
+            EdpeLog(L"EDPE: PRES-01 kept Flip Model swapchain in Borderless on SetFullscreenState(1) (set [Latency] D3D11FlipModel=0 for legacy Exclusive Fullscreen)");
+        }
+        return S_OK;
+    }
+
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
+    edpe::UpscalerManager::instance().releaseAllResources();
     edpe::FrameLimiter::instance().invalidateDisplayRefresh();
     edpe::LatencyManager::instance().onResizeOrFgTransition();
     s_resetPacingQpc.store(true, std::memory_order_release);
@@ -409,6 +482,7 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers(IDXGISwapChain* swap_chain, UINT
     edpe::sanitizeD3d11FlipResizeParams(flipUpgraded, tearingEnabled, buffer_count, flags, tbl->waitableEnabled);
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
+    edpe::UpscalerManager::instance().releaseAllResources();
     edpe::FrameLimiter::instance().invalidateDisplayRefresh();
     edpe::LatencyManager::instance().onResizeOrFgTransition();
     s_resetPacingQpc.store(true, std::memory_order_release);
@@ -443,6 +517,7 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers1(IDXGISwapChain3* swap_chain, UI
     edpe::sanitizeD3d11FlipResizeParams(flipUpgraded, tearingEnabled, buffer_count, flags, tbl->waitableEnabled);
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
+    edpe::UpscalerManager::instance().releaseAllResources();
     edpe::FrameLimiter::instance().invalidateDisplayRefresh();
     edpe::LatencyManager::instance().onResizeOrFgTransition();
     s_resetPacingQpc.store(true, std::memory_order_release);
@@ -749,6 +824,13 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         edpe::setLastD3D11HResult(result);
         return result;
     }
+    bool recoveredThisFrame = false;
+    if (tbl->needsResizeAfterFullscreen && (flipUpgraded || nativeFlipModel) && !(flags & DXGI_PRESENT_TEST)) {
+        recoveredThisFrame = true;
+        BOOL isFs = FALSE;
+        bool preExclusiveFs = SUCCEEDED(swap_chain->GetFullscreenState(&isFs, nullptr)) && (isFs != FALSE);
+        tryRecoverFlipSwapChainAfterFullscreen(swap_chain, tbl, preExclusiveFs);
+    }
     const auto frame = present_count.fetch_add(1, std::memory_order_relaxed) + 1;
     if (frame <= 8 || (edpe::Config::instance().devMode && frame <= 32768 && frame % 1024 == 0)) {
         logContextDispatch(swap_chain, frame);
@@ -853,13 +935,6 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     } else {
         bool exclusiveFs = false;
         UINT presentFlags = resolvePresentFlags(flags, &exclusiveFs);
-        bool recoveredThisFrame = false;
-        if (tbl->needsResizeAfterFullscreen && (flipUpgraded || nativeFlipModel) && !(flags & DXGI_PRESENT_TEST)) {
-            recoveredThisFrame = true;
-            if (tryRecoverFlipSwapChainAfterFullscreen(swap_chain, tbl, exclusiveFs)) {
-                presentFlags = resolvePresentFlags(flags, &exclusiveFs);
-            }
-        }
         s_observedExclusiveFullscreen.store(exclusiveFs, std::memory_order_release);
 
         ScopedFlipOmRestore omRestore;
