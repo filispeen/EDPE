@@ -77,16 +77,19 @@ void syncConfigOnce() {
             edpe::station_opt::initialize(cfg.optimizedStationsEnabled, cfg.optimizedStationSunShadowsEnabled);
         }
         edpe::installD3D11Hooks();
-        if (cfg.syncEliteGraphicsConfig()) {
-            wchar_t msg[200]{};
+        std::wstring syncedConfigFile;
+        if (cfg.syncEliteGraphicsConfig(&syncedConfigFile)) {
+            wchar_t msg[256]{};
+            const wchar_t* fileLabel = syncedConfigFile.empty() ? L"Custom.fxcfg" : syncedConfigFile.c_str();
             const float targetSsaa = edpe::Config::getTargetSsaaMultiplier(cfg.upscalerBackend, cfg.upscaleMode);
             if (targetSsaa < 1.0f) {
                 swprintf_s(msg,
-                    L"EDPE: synced Elite graphics config (SSAAMultiplier=%.6f, UpscalingQuality=0, AAMode=0)",
-                    targetSsaa);
+                    L"EDPE: synced Elite graphics config [%ls] (SSAAMultiplier=%.6f, UpscalingQuality=0, AAMode=0)",
+                    fileLabel, targetSsaa);
             } else {
                 swprintf_s(msg,
-                    L"EDPE: synced Elite graphics config (preserved SSAAMultiplier, UpscalingQuality=0, AAMode=0)");
+                    L"EDPE: synced Elite graphics config [%ls] (preserved SSAAMultiplier, UpscalingQuality=0, AAMode=0)",
+                    fileLabel);
             }
             EdpeLog(msg);
         }

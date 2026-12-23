@@ -19,6 +19,7 @@
 #include "d3d11_flip_model.h"
 #include "renderdoc_support.h"
 #include "keybinds.h"
+#include "fxcfg_scanner.h"
 
 namespace edpe {
 
@@ -783,47 +784,7 @@ public:
     }
 
     static std::filesystem::path resolveEliteGraphicsConfigPathInDir(const std::filesystem::path& gfxDir) {
-        std::error_code ec;
-        if (!std::filesystem::exists(gfxDir, ec) || !std::filesystem::is_directory(gfxDir, ec)) {
-            return {};
-        }
-
-        auto isVersionGreater = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
-            const size_t n = (std::max)(a.size(), b.size());
-            for (size_t i = 0; i < n; ++i) {
-                const uint32_t va = (i < a.size()) ? a[i] : 0u;
-                const uint32_t vb = (i < b.size()) ? b[i] : 0u;
-                if (va != vb) return va > vb;
-            }
-            return a.size() > b.size();
-        };
-
-        std::filesystem::path bestVersionedPath;
-        std::vector<uint32_t> bestVersion;
-        std::filesystem::path unversionedPath;
-
-        for (const auto& entry : std::filesystem::directory_iterator(gfxDir, ec)) {
-            if (ec) break;
-            std::error_code fileEc;
-            if (!entry.is_regular_file(fileEc)) continue;
-            const std::wstring name = entry.path().filename().wstring();
-            std::vector<uint32_t> ver;
-            if (parseEliteCustomConfigVersion(name, ver)) {
-                if (bestVersionedPath.empty() || isVersionGreater(ver, bestVersion)) {
-                    bestVersion = std::move(ver);
-                    bestVersionedPath = entry.path();
-                }
-                continue;
-            }
-            std::wstring lower = name;
-            for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
-            if (lower == L"custom.fxcfg" && unversionedPath.empty()) {
-                unversionedPath = entry.path();
-            }
-        }
-
-        if (!bestVersionedPath.empty()) return bestVersionedPath;
-        return unversionedPath;
+        return findLatestCustomFxcfg(gfxDir);
     }
 
     static std::filesystem::path resolveEliteGraphicsConfigPath() {
@@ -1139,11 +1100,13 @@ public:
     }
 
     // Synchronizes Elite Dangerous's Custom.*.fxcfg with the active EDPE upscaler configuration.
-    bool syncEliteGraphicsConfig() const {
+    bool syncEliteGraphicsConfig(std::wstring* outSyncedFilename = nullptr) const {
+        if (outSyncedFilename) outSyncedFilename->clear();
         if (!autoSyncEliteConfig || upscalerBackend == 0 || !isRunningInEliteProcess()) return false;
 
         const std::filesystem::path cfgPath = resolveEliteGraphicsConfigPath();
         if (cfgPath.empty()) return false;
+        if (outSyncedFilename) *outSyncedFilename = cfgPath.filename().wstring();
 
         std::ifstream inFile(cfgPath, std::ios::binary);
         if (!inFile) return false;
