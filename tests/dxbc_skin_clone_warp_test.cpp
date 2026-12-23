@@ -69,7 +69,12 @@ bool createBoneBuffer(ID3D11Device* device,
 
 int main() {
     const char* vsSource = R"HLSL(
-        StructuredBuffer<row_major float3x4> g_Bones : register(t38);
+        struct BoneMat {
+            float4 r0;
+            float4 r1;
+            float4 r2;
+        };
+        StructuredBuffer<BoneMat> g_Bones : register(t38);
         cbuffer PerFrame : register(b0) {
             row_major float4x4 g_ViewProj;
         };
@@ -85,9 +90,9 @@ int main() {
             float3 skinned = float3(0.0, 0.0, 0.0);
             [unroll]
             for (int i = 0; i < 4; ++i) {
-                float3x4 m = g_Bones[v.idx[i]];
+                BoneMat m = g_Bones[v.idx[i]];
                 float4 p4 = float4(v.pos, 1.0);
-                float3 p = float3(dot(m[0], p4), dot(m[1], p4), dot(m[2], p4));
+                float3 p = float3(dot(m.r0, p4), dot(m.r1, p4), dot(m.r2, p4));
                 skinned += p * v.wgt[i];
             }
             VSOut o;
