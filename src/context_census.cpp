@@ -15,6 +15,7 @@
 #include "weapon_motion.h"
 #include "context_state_shadow.h"
 #include "vs_cb1_cache.h"
+#include "guarded_call.h"
 #include "gpu_pass_profiler.h"
 #include "celestial_motion.h"
 #include "station_motion.h"
@@ -386,6 +387,15 @@ static uint64_t s_seen_shadow_ds_epoch = 0u;
 static std::atomic<uint64_t> s_shadow_sampler_epoch{1u};
 static uint64_t s_seen_shadow_sampler_epoch = 0u;
 static edpe::VsCb1Cache s_vs_cb1_cache{};
+static edpe::FaultBudget g_cb1ProbeFaultBudget("cb1_probe", 6u);
+static void logCb1ProbeFault(const char* site, const edpe::FaultLocation& loc, bool nowTripped) {
+    wchar_t msg[256]{};
+    edpe::formatFaultBudgetMessage(
+        msg, 256u, site, loc,
+        g_cb1ProbeFaultBudget.faultCount(), g_cb1ProbeFaultBudget.maxFaults(), nowTripped);
+    EdpeLog(msg);
+}
+static std::atomic<bool> s_create_resource_hooks_active{false};
 static std::atomic<uint64_t> s_vs_cb1_create_epoch{1u};
 static uint64_t s_seen_vs_cb1_create_epoch = 0u;
 static std::atomic<uint64_t> s_shadow_combined_epoch{1u};
@@ -9197,51 +9207,64 @@ void STDMETHODCALLTYPE observedVSSetConstantBuffers(ID3D11DeviceContext* context
     if (!vs_buffer_probe_active.load(std::memory_order_acquire)) return;
     vs_buffer_calls.fetch_add(1, std::memory_order_relaxed);
     if (start > 1 || count <= 1 - start) return;
-    ID3D11Buffer* buffer = effective_buffers ? effective_buffers[1 - start] : nullptr;
-    D3D11_BUFFER_DESC desc{};
-    bool scene = false;
-    if (buffer) {
-        const bool canUseCache = isPrimaryCtx && s_create_resource_hooks_active.load(std::memory_order_acquire);
-        const uint64_t frameId = last_present_frame.load(std::memory_order_relaxed);
-        const uint64_t createEpoch = s_vs_cb1_create_epoch.load(std::memory_order_acquire);
-        const uint64_t bindGen = isPrimaryCtx ? s_primary_shadow_state.vsCb1BindGen : 0u;
-        edpe::VsCb1Cache::Entry cached{};
-        if (canUseCache &&
-            s_vs_cb1_cache.lookupFast(reinterpret_cast<uintptr_t>(buffer), bindGen, frameId, createEpoch, cached)) {
-            desc.ByteWidth = cached.byteWidth;
-            desc.Usage = static_cast<D3D11_USAGE>(cached.usage);
-            scene = cached.isScene;
-        } else {
-            buffer->GetDesc(&desc);
-            scene = edpe::isSceneCbByteWidth(desc.ByteWidth) && desc.Usage == D3D11_USAGE_DYNAMIC;
-            if (canUseCache) {
-                s_vs_cb1_cache.insertOrUpdate(
-                    reinterpret_cast<uintptr_t>(buffer),
-                    desc.ByteWidth,
-                    static_cast<uint32_t>(desc.Usage),
-                    scene,
-                    bindGen,
-                    frameId,
-                    createEpoch);
+    if (g_cb1ProbeFaultBudget.isTripped()) return;
+    struct Cb1ProbeCtx {
+        ID3D11DeviceContext* context;
+        ID3D11Buffer* buffer;
+        bool isPrimaryCtx;
+    } probeCtx{context, effective_buffers ? effective_buffers[1 - start] : nullptr, isPrimaryCtx};
+    edpe::runWithSehBudget(
+        g_cb1ProbeFaultBudget,
+        [](void* raw) {
+            auto* p = static_cast<Cb1ProbeCtx*>(raw);
+            ID3D11Buffer* buffer = p->buffer;
+            D3D11_BUFFER_DESC desc{};
+            bool scene = false;
+            if (buffer) {
+                const bool canUseCache = p->isPrimaryCtx && s_create_resource_hooks_active.load(std::memory_order_acquire);
+                const uint64_t frameId = last_present_frame.load(std::memory_order_relaxed);
+                const uint64_t createEpoch = s_vs_cb1_create_epoch.load(std::memory_order_acquire);
+                const uint64_t bindGen = p->isPrimaryCtx ? s_primary_shadow_state.vsCb1BindGen : 0u;
+                edpe::VsCb1Cache::Entry cached{};
+                if (canUseCache &&
+                    s_vs_cb1_cache.lookupFast(reinterpret_cast<uintptr_t>(buffer), bindGen, frameId, createEpoch, cached)) {
+                    desc.ByteWidth = cached.byteWidth;
+                    desc.Usage = static_cast<D3D11_USAGE>(cached.usage);
+                    scene = cached.isScene;
+                } else {
+                    buffer->GetDesc(&desc);
+                    scene = edpe::isSceneCbByteWidth(desc.ByteWidth) && desc.Usage == D3D11_USAGE_DYNAMIC;
+                    if (canUseCache) {
+                        s_vs_cb1_cache.insertOrUpdate(
+                            reinterpret_cast<uintptr_t>(buffer),
+                            desc.ByteWidth,
+                            static_cast<uint32_t>(desc.Usage),
+                            scene,
+                            bindGen,
+                            frameId,
+                            createEpoch);
+                    }
+                }
             }
-        }
-    }
-    vs_scene_buffer_bound.store(scene, std::memory_order_relaxed);
-    if (scene) {
-        s_scene_cb_bytes.store(desc.ByteWidth, std::memory_order_relaxed);
-        const unsigned scene_bind = vs_scene_buffer_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-        ID3D11Buffer* expected = nullptr;
-        if (vs_first_scene_buffer.compare_exchange_strong(expected, buffer, std::memory_order_relaxed)) {
-            scene_map_target.store(buffer, std::memory_order_release);
-            if (vs_probe_bind_ordinal.load(std::memory_order_relaxed) == 3)
-                queueConstantBufferSample(context, buffer, desc, 0); // Existing interval-3 diagnostic.
-        }
-        if (scene_bind == 51 && vs_probe_bind_ordinal.load(std::memory_order_relaxed) == 3)
-            queueConstantBufferSample(context, buffer, desc, 51);
-        auto* previous = vs_scene_buffer.exchange(buffer, std::memory_order_relaxed);
-        if (previous && previous != buffer)
-            vs_scene_buffer_switches.fetch_add(1, std::memory_order_relaxed);
-    }
+            vs_scene_buffer_bound.store(scene, std::memory_order_relaxed);
+            if (scene) {
+                s_scene_cb_bytes.store(desc.ByteWidth, std::memory_order_relaxed);
+                const unsigned scene_bind = vs_scene_buffer_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                ID3D11Buffer* expected = nullptr;
+                if (vs_first_scene_buffer.compare_exchange_strong(expected, buffer, std::memory_order_relaxed)) {
+                    scene_map_target.store(buffer, std::memory_order_release);
+                    if (vs_probe_bind_ordinal.load(std::memory_order_relaxed) == 3)
+                        queueConstantBufferSample(p->context, buffer, desc, 0); // Existing interval-3 diagnostic.
+                }
+                if (scene_bind == 51 && vs_probe_bind_ordinal.load(std::memory_order_relaxed) == 3)
+                    queueConstantBufferSample(p->context, buffer, desc, 51);
+                auto* previous = vs_scene_buffer.exchange(buffer, std::memory_order_relaxed);
+                if (previous && previous != buffer)
+                    vs_scene_buffer_switches.fetch_add(1, std::memory_order_relaxed);
+            }
+        },
+        &probeCtx,
+        &logCb1ProbeFault);
 }
 
 enum class SubZone : size_t {
@@ -11082,8 +11105,6 @@ inline void cacheInstancePoolResource(ID3D11Resource* res, UINT byteWidth) {
     set.bytes[targetWay].store(byteWidth, std::memory_order_release);
     set.ways[targetWay].store(res, std::memory_order_release);
 }
-
-static std::atomic<bool> s_create_resource_hooks_active{false};
 
 inline void invalidateCachedResource(ID3D11Resource* res) {
     if (!res) return;

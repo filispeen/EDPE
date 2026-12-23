@@ -1,4 +1,6 @@
 #include "weapon_motion.h"
+#include "guarded_call.h"
+#include "log.h"
 #include <cstring>
 #include "weapon_motion_shader.h"
 #include "renderdoc_support.h"
@@ -12,6 +14,16 @@
 namespace edpe {
 
 namespace {
+
+edpe::FaultBudget g_weaponMotionFaultBudget("weapon_motion", 4u);
+
+void logWeaponMotionFault(const char* site, const edpe::FaultLocation& loc, bool nowTripped) {
+    wchar_t msg[256]{};
+    edpe::formatFaultBudgetMessage(
+        msg, 256u, site, loc,
+        g_weaponMotionFaultBudget.faultCount(), g_weaponMotionFaultBudget.maxFaults(), nowTripped);
+    EdpeLog(msg);
+}
 
 constexpr uint32_t kWeaponZeroChunkBytes = 1024u * 1024u;
 constexpr uint32_t kInitialDrawMetaCapacity = 256u;
@@ -1327,39 +1339,69 @@ bool WeaponMotionTracker::captureDrawIndexedInstanced(
     bool onFoot,
     ID3D11DepthStencilView* expectedDsv,
     const WeaponCaptureShadowHint* shadowHint) {
-    if (!origDraw || instanceCount == 0u || instanceCount > kSkinnedNpcMaxInstancesPerDraw) return false;
-    return captureDrawCommon(
-        device_.Get(), context, expectedDepthTex, expectedDsv, soBuffers_[curSlot_].Get(), zeroSoChunk_.Get(),
-        captureOrdinals_, indexCount, instanceCount, startIndex, baseVertex, startInstance, onFoot, shadowHint,
-        [](void* t, ID3D11VertexShader* vs, uint64_t& h, VsMotionClass& cls) {
-            return static_cast<WeaponMotionTracker*>(t)->lookupVsFrameCached(vs, h, cls);
+    if (!origDraw || instanceCount == 0u || instanceCount > kSkinnedNpcMaxInstancesPerDraw ||
+        g_weaponMotionFaultBudget.isTripped()) return false;
+    struct CaptureInstCtx {
+        WeaponMotionTracker* self;
+        ID3D11DeviceContext* context;
+        ID3D11Texture2D* expectedDepthTex;
+        UINT indexCount;
+        UINT instanceCount;
+        UINT startIndex;
+        INT baseVertex;
+        UINT startInstance;
+        DrawIndexedInstancedFn origDraw;
+        bool onFoot;
+        ID3D11DepthStencilView* expectedDsv;
+        const WeaponCaptureShadowHint* shadowHint;
+        bool captured;
+    } callCtx{
+        this, context, expectedDepthTex, indexCount, instanceCount,
+        startIndex, baseVertex, startInstance, origDraw, onFoot,
+        expectedDsv, shadowHint, false
+    };
+    const bool ok = edpe::runWithSehBudget(
+        g_weaponMotionFaultBudget,
+        [](void* raw) {
+            auto* c = static_cast<CaptureInstCtx*>(raw);
+            c->captured = captureDrawCommon(
+                c->self->device_.Get(), c->context, c->expectedDepthTex, c->expectedDsv,
+                c->self->soBuffers_[c->self->curSlot_].Get(), c->self->zeroSoChunk_.Get(),
+                c->self->captureOrdinals_, c->indexCount, c->instanceCount, c->startIndex,
+                c->baseVertex, c->startInstance, c->onFoot, c->shadowHint,
+                [](void* t, ID3D11VertexShader* vs, uint64_t& h, VsMotionClass& cls) {
+                    return static_cast<WeaponMotionTracker*>(t)->lookupVsFrameCached(vs, h, cls);
+                },
+                [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool foot, const WeaponCaptureShadowHint* hint) {
+                    return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleViewmodelDrawCached(ctx, depthTex, dsv, foot, hint);
+                },
+                [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool rejectDyn, const WeaponCaptureShadowHint* hint) {
+                    return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleSkinnedNpcDrawCached(ctx, depthTex, dsv, rejectDyn, hint);
+                },
+                [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
+                    return static_cast<WeaponMotionTracker*>(t)->isTrackedShipAttachmentDraw(ctx, sInst, iCnt);
+                },
+                [](void* t, uint32_t inst) {
+                    static_cast<WeaponMotionTracker*>(t)->recordTrackedShipInstance(inst);
+                },
+                [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
+                    static_cast<WeaponMotionTracker*>(t)->observeShipSeedBuffers(ctx, sInst, iCnt);
+                },
+                [](void* t, uint32_t sInst, uint32_t iCnt) {
+                    return static_cast<const WeaponMotionTracker*>(t)->computeObjectKey(sInst, iCnt);
+                },
+                [](void* t, ID3D11VertexShader* vs, uint64_t h) {
+                    return static_cast<WeaponMotionTracker*>(t)->getOrCreateStreamOutGs(vs, h);
+                },
+                [](void* t, const WeaponDrawIdentity& id, uint32_t vc, uint32_t* off, bool isNpc, bool isKnownNpc) {
+                    return static_cast<WeaponMotionTracker*>(t)->recordCapturedDraw(id, vc, off, isNpc, isKnownNpc);
+                },
+                c->self,
+                [&]() { c->origDraw(c->context, c->indexCount, c->instanceCount, c->startIndex, c->baseVertex, c->startInstance); });
         },
-        [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool foot, const WeaponCaptureShadowHint* hint) {
-            return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleViewmodelDrawCached(ctx, depthTex, dsv, foot, hint);
-        },
-        [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool rejectDyn, const WeaponCaptureShadowHint* hint) {
-            return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleSkinnedNpcDrawCached(ctx, depthTex, dsv, rejectDyn, hint);
-        },
-        [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
-            return static_cast<WeaponMotionTracker*>(t)->isTrackedShipAttachmentDraw(ctx, sInst, iCnt);
-        },
-        [](void* t, uint32_t inst) {
-            static_cast<WeaponMotionTracker*>(t)->recordTrackedShipInstance(inst);
-        },
-        [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
-            static_cast<WeaponMotionTracker*>(t)->observeShipSeedBuffers(ctx, sInst, iCnt);
-        },
-        [](void* t, uint32_t sInst, uint32_t iCnt) {
-            return static_cast<const WeaponMotionTracker*>(t)->computeObjectKey(sInst, iCnt);
-        },
-        [](void* t, ID3D11VertexShader* vs, uint64_t h) {
-            return static_cast<WeaponMotionTracker*>(t)->getOrCreateStreamOutGs(vs, h);
-        },
-        [](void* t, const WeaponDrawIdentity& id, uint32_t vc, uint32_t* off, bool isNpc, bool isKnownNpc) {
-            return static_cast<WeaponMotionTracker*>(t)->recordCapturedDraw(id, vc, off, isNpc, isKnownNpc);
-        },
-        this,
-        [&]() { origDraw(context, indexCount, instanceCount, startIndex, baseVertex, startInstance); });
+        &callCtx,
+        &logWeaponMotionFault);
+    return ok && callCtx.captured;
 }
 
 bool WeaponMotionTracker::captureDrawIndexed(
@@ -1372,39 +1414,65 @@ bool WeaponMotionTracker::captureDrawIndexed(
     bool onFoot,
     ID3D11DepthStencilView* expectedDsv,
     const WeaponCaptureShadowHint* shadowHint) {
-    if (!origDraw) return false;
-    return captureDrawCommon(
-        device_.Get(), context, expectedDepthTex, expectedDsv, soBuffers_[curSlot_].Get(), zeroSoChunk_.Get(),
-        captureOrdinals_, indexCount, 1u, startIndex, baseVertex, 0u, onFoot, shadowHint,
-        [](void* t, ID3D11VertexShader* vs, uint64_t& h, VsMotionClass& cls) {
-            return static_cast<WeaponMotionTracker*>(t)->lookupVsFrameCached(vs, h, cls);
+    if (!origDraw || g_weaponMotionFaultBudget.isTripped()) return false;
+    struct CaptureIdxCtx {
+        WeaponMotionTracker* self;
+        ID3D11DeviceContext* context;
+        ID3D11Texture2D* expectedDepthTex;
+        UINT indexCount;
+        UINT startIndex;
+        INT baseVertex;
+        DrawIndexedFn origDraw;
+        bool onFoot;
+        ID3D11DepthStencilView* expectedDsv;
+        const WeaponCaptureShadowHint* shadowHint;
+        bool captured;
+    } callCtx{
+        this, context, expectedDepthTex, indexCount, startIndex,
+        baseVertex, origDraw, onFoot, expectedDsv, shadowHint, false
+    };
+    const bool ok = edpe::runWithSehBudget(
+        g_weaponMotionFaultBudget,
+        [](void* raw) {
+            auto* c = static_cast<CaptureIdxCtx*>(raw);
+            c->captured = captureDrawCommon(
+                c->self->device_.Get(), c->context, c->expectedDepthTex, c->expectedDsv,
+                c->self->soBuffers_[c->self->curSlot_].Get(), c->self->zeroSoChunk_.Get(),
+                c->self->captureOrdinals_, c->indexCount, 1u, c->startIndex, c->baseVertex,
+                0u, c->onFoot, c->shadowHint,
+                [](void* t, ID3D11VertexShader* vs, uint64_t& h, VsMotionClass& cls) {
+                    return static_cast<WeaponMotionTracker*>(t)->lookupVsFrameCached(vs, h, cls);
+                },
+                [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool foot, const WeaponCaptureShadowHint* hint) {
+                    return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleViewmodelDrawCached(ctx, depthTex, dsv, foot, hint);
+                },
+                [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool rejectDyn, const WeaponCaptureShadowHint* hint) {
+                    return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleSkinnedNpcDrawCached(ctx, depthTex, dsv, rejectDyn, hint);
+                },
+                [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
+                    return static_cast<WeaponMotionTracker*>(t)->isTrackedShipAttachmentDraw(ctx, sInst, iCnt);
+                },
+                [](void* t, uint32_t inst) {
+                    static_cast<WeaponMotionTracker*>(t)->recordTrackedShipInstance(inst);
+                },
+                [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
+                    static_cast<WeaponMotionTracker*>(t)->observeShipSeedBuffers(ctx, sInst, iCnt);
+                },
+                [](void* t, uint32_t sInst, uint32_t iCnt) {
+                    return static_cast<const WeaponMotionTracker*>(t)->computeObjectKey(sInst, iCnt);
+                },
+                [](void* t, ID3D11VertexShader* vs, uint64_t h) {
+                    return static_cast<WeaponMotionTracker*>(t)->getOrCreateStreamOutGs(vs, h);
+                },
+                [](void* t, const WeaponDrawIdentity& id, uint32_t vc, uint32_t* off, bool isNpc, bool isKnownNpc) {
+                    return static_cast<WeaponMotionTracker*>(t)->recordCapturedDraw(id, vc, off, isNpc, isKnownNpc);
+                },
+                c->self,
+                [&]() { c->origDraw(c->context, c->indexCount, c->startIndex, c->baseVertex); });
         },
-        [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool foot, const WeaponCaptureShadowHint* hint) {
-            return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleViewmodelDrawCached(ctx, depthTex, dsv, foot, hint);
-        },
-        [](void* t, ID3D11DeviceContext* ctx, ID3D11Texture2D* depthTex, ID3D11DepthStencilView* dsv, bool rejectDyn, const WeaponCaptureShadowHint* hint) {
-            return static_cast<WeaponMotionTracker*>(t)->isOpaqueVisibleSkinnedNpcDrawCached(ctx, depthTex, dsv, rejectDyn, hint);
-        },
-        [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
-            return static_cast<WeaponMotionTracker*>(t)->isTrackedShipAttachmentDraw(ctx, sInst, iCnt);
-        },
-        [](void* t, uint32_t inst) {
-            static_cast<WeaponMotionTracker*>(t)->recordTrackedShipInstance(inst);
-        },
-        [](void* t, ID3D11DeviceContext* ctx, uint32_t sInst, uint32_t iCnt) {
-            static_cast<WeaponMotionTracker*>(t)->observeShipSeedBuffers(ctx, sInst, iCnt);
-        },
-        [](void* t, uint32_t sInst, uint32_t iCnt) {
-            return static_cast<const WeaponMotionTracker*>(t)->computeObjectKey(sInst, iCnt);
-        },
-        [](void* t, ID3D11VertexShader* vs, uint64_t h) {
-            return static_cast<WeaponMotionTracker*>(t)->getOrCreateStreamOutGs(vs, h);
-        },
-        [](void* t, const WeaponDrawIdentity& id, uint32_t vc, uint32_t* off, bool isNpc, bool isKnownNpc) {
-            return static_cast<WeaponMotionTracker*>(t)->recordCapturedDraw(id, vc, off, isNpc, isKnownNpc);
-        },
-        this,
-        [&]() { origDraw(context, indexCount, startIndex, baseVertex); });
+        &callCtx,
+        &logWeaponMotionFault);
+    return ok && callCtx.captured;
 }
 
 bool WeaponMotionTracker::resolve(ID3D11DeviceContext* context,

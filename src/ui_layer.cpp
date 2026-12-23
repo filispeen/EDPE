@@ -1,5 +1,7 @@
 #include "ui_layer.h"
 #include "context_census.h"
+#include "guarded_call.h"
+#include "log.h"
 #include "dxbc_fanout.h"
 #include "renderdoc_support.h"
 #include "shader_probe.h"
@@ -16,6 +18,16 @@
 namespace edpe {
 
 namespace {
+
+edpe::FaultBudget g_uiLayerFaultBudget("ui_layer", 4u);
+
+void logUiLayerFault(const char* site, const edpe::FaultLocation& loc, bool nowTripped) {
+    wchar_t msg[256]{};
+    edpe::formatFaultBudgetMessage(
+        msg, 256u, site, loc,
+        g_uiLayerFaultBudget.faultCount(), g_uiLayerFaultBudget.maxFaults(), nowTripped);
+    EdpeLog(msg);
+}
 
 inline constexpr char kUiLayerCompositeCsHlsl[] = R"hlsl(
 Texture2D<float4>   tWorld      : register(t0); // Апскейлений 3D світ (після DLSS/FSR/TAA)
@@ -1053,7 +1065,62 @@ void UiLayer::beginIntercept(ID3D11DeviceContext* context, float jitterX, float 
                              UINT knownOrigSampleMask,
                              ID3D11DepthStencilState* knownOrigDsState,
                              UINT knownOrigStencilRef) {
-    if (!context || isIntercepting_ || width_ == 0 || height_ == 0) return;
+    if (!context || isIntercepting_ || width_ == 0 || height_ == 0 || g_uiLayerFaultBudget.isTripped()) return;
+    struct BeginInterceptCtx {
+        UiLayer* self;
+        ID3D11DeviceContext* context;
+        float jitterX;
+        float jitterY;
+        UINT renderW;
+        UINT renderH;
+        bool isHdr;
+        ID3D11DepthStencilView* overrideDsv;
+        ID3D11DepthStencilState* overrideDsState;
+        UINT overrideStencilRef;
+        ID3D11BlendState* overrideBlend;
+        ID3D11RenderTargetView* knownOrigRtv;
+        ID3D11DepthStencilView* knownOrigDsv;
+        ID3D11BlendState* knownOrigBlend;
+        const FLOAT* knownOrigBlendFactor;
+        UINT knownOrigSampleMask;
+        ID3D11DepthStencilState* knownOrigDsState;
+        UINT knownOrigStencilRef;
+    } callCtx{
+        this, context, jitterX, jitterY, renderW, renderH, isHdr,
+        overrideDsv, overrideDsState, overrideStencilRef, overrideBlend,
+        knownOrigRtv, knownOrigDsv, knownOrigBlend, knownOrigBlendFactor,
+        knownOrigSampleMask, knownOrigDsState, knownOrigStencilRef
+    };
+    const bool ok = edpe::runWithSehBudget(
+        g_uiLayerFaultBudget,
+        [](void* raw) {
+            auto* c = static_cast<BeginInterceptCtx*>(raw);
+            c->self->beginInterceptImpl(
+                c->context, c->jitterX, c->jitterY, c->renderW, c->renderH, c->isHdr,
+                c->overrideDsv, c->overrideDsState, c->overrideStencilRef, c->overrideBlend,
+                c->knownOrigRtv, c->knownOrigDsv, c->knownOrigBlend, c->knownOrigBlendFactor,
+                c->knownOrigSampleMask, c->knownOrigDsState, c->knownOrigStencilRef);
+        },
+        &callCtx,
+        &logUiLayerFault);
+    if (!ok) {
+        isIntercepting_ = false;
+    }
+}
+
+void UiLayer::beginInterceptImpl(ID3D11DeviceContext* context, float jitterX, float jitterY,
+                                 UINT renderW, UINT renderH, bool isHdr,
+                                 ID3D11DepthStencilView* overrideDsv,
+                                 ID3D11DepthStencilState* overrideDsState,
+                                 UINT overrideStencilRef,
+                                 ID3D11BlendState* overrideBlend,
+                                 ID3D11RenderTargetView* knownOrigRtv,
+                                 ID3D11DepthStencilView* knownOrigDsv,
+                                 ID3D11BlendState* knownOrigBlend,
+                                 const FLOAT* knownOrigBlendFactor,
+                                 UINT knownOrigSampleMask,
+                                 ID3D11DepthStencilState* knownOrigDsState,
+                                 UINT knownOrigStencilRef) {
     if (renderW == 0) renderW = width_;
     if (renderH == 0) renderH = height_;
     EvaluatingUpscalerGuard guard;
@@ -1535,6 +1602,46 @@ bool UiLayer::composite(ID3D11DeviceContext* context,
                         float sharpenStrength,
                         bool dither8Bit,
                         uint32_t ditherFrame) {
+    if (g_uiLayerFaultBudget.isTripped()) return false;
+    struct CompositeCtx {
+        UiLayer* self;
+        ID3D11DeviceContext* context;
+        ID3D11ShaderResourceView* worldReconstruction;
+        ID3D11UnorderedAccessView* backbufferUav;
+        UINT outputWidth;
+        UINT outputHeight;
+        bool debugView;
+        float sharpenStrength;
+        bool dither8Bit;
+        uint32_t ditherFrame;
+        bool result;
+    } callCtx{
+        this, context, worldReconstruction, backbufferUav,
+        outputWidth, outputHeight, debugView, sharpenStrength,
+        dither8Bit, ditherFrame, false
+    };
+    const bool ok = edpe::runWithSehBudget(
+        g_uiLayerFaultBudget,
+        [](void* raw) {
+            auto* c = static_cast<CompositeCtx*>(raw);
+            c->result = c->self->compositeImpl(
+                c->context, c->worldReconstruction, c->backbufferUav,
+                c->outputWidth, c->outputHeight, c->debugView,
+                c->sharpenStrength, c->dither8Bit, c->ditherFrame);
+        },
+        &callCtx,
+        &logUiLayerFault);
+    return ok && callCtx.result;
+}
+
+bool UiLayer::compositeImpl(ID3D11DeviceContext* context,
+                            ID3D11ShaderResourceView* worldReconstruction,
+                            ID3D11UnorderedAccessView* backbufferUav,
+                            UINT outputWidth, UINT outputHeight,
+                            bool debugView,
+                            float sharpenStrength,
+                            bool dither8Bit,
+                            uint32_t ditherFrame) {
     if (!context || !worldReconstruction || !backbufferUav || !compositeCs_ ||
         !hdrLayerSrv_ || !device_) return false;
     if (!matchesDevice(context, device_.Get()) ||
@@ -1610,6 +1717,48 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
                              float sharpenStrength,
                              bool dither8Bit,
                              uint32_t ditherFrame) {
+    if (g_uiLayerFaultBudget.isTripped()) return false;
+    struct CompositeToRtvCtx {
+        UiLayer* self;
+        ID3D11DeviceContext* context;
+        ID3D11ShaderResourceView* worldReconstruction;
+        ID3D11RenderTargetView* targetRtv;
+        UINT outputWidth;
+        UINT outputHeight;
+        bool debugView;
+        bool callerRestoresState;
+        float sharpenStrength;
+        bool dither8Bit;
+        uint32_t ditherFrame;
+        bool result;
+    } callCtx{
+        this, context, worldReconstruction, targetRtv,
+        outputWidth, outputHeight, debugView, callerRestoresState,
+        sharpenStrength, dither8Bit, ditherFrame, false
+    };
+    const bool ok = edpe::runWithSehBudget(
+        g_uiLayerFaultBudget,
+        [](void* raw) {
+            auto* c = static_cast<CompositeToRtvCtx*>(raw);
+            c->result = c->self->compositeToRtvImpl(
+                c->context, c->worldReconstruction, c->targetRtv,
+                c->outputWidth, c->outputHeight, c->debugView,
+                c->callerRestoresState, c->sharpenStrength, c->dither8Bit, c->ditherFrame);
+        },
+        &callCtx,
+        &logUiLayerFault);
+    return ok && callCtx.result;
+}
+
+bool UiLayer::compositeToRtvImpl(ID3D11DeviceContext* context,
+                                 ID3D11ShaderResourceView* worldReconstruction,
+                                 ID3D11RenderTargetView* targetRtv,
+                                 UINT outputWidth, UINT outputHeight,
+                                 bool debugView,
+                                 bool callerRestoresState,
+                                 float sharpenStrength,
+                                 bool dither8Bit,
+                                 uint32_t ditherFrame) {
     if (!context || !worldReconstruction || !targetRtv ||
         !coverageVs_ || !compositePs_ || !hdrLayerSrv_ || !device_) {
         return false;

@@ -206,6 +206,36 @@ private:
     UINT width_ = 0;
     UINT height_ = 0;
 
+    void beginInterceptImpl(ID3D11DeviceContext* context, float jitterX, float jitterY,
+                            UINT renderW, UINT renderH, bool isHdr,
+                            ID3D11DepthStencilView* overrideDsv,
+                            ID3D11DepthStencilState* overrideDsState,
+                            UINT overrideStencilRef,
+                            ID3D11BlendState* overrideBlend,
+                            ID3D11RenderTargetView* knownOrigRtv,
+                            ID3D11DepthStencilView* knownOrigDsv,
+                            ID3D11BlendState* knownOrigBlend,
+                            const FLOAT* knownOrigBlendFactor,
+                            UINT knownOrigSampleMask,
+                            ID3D11DepthStencilState* knownOrigDsState,
+                            UINT knownOrigStencilRef);
+    bool compositeImpl(ID3D11DeviceContext* context,
+                       ID3D11ShaderResourceView* worldReconstruction,
+                       ID3D11UnorderedAccessView* backbufferUav,
+                       UINT outputWidth, UINT outputHeight,
+                       bool debugView,
+                       float sharpenStrength,
+                       bool dither8Bit,
+                       uint32_t ditherFrame);
+    bool compositeToRtvImpl(ID3D11DeviceContext* context,
+                            ID3D11ShaderResourceView* worldReconstruction,
+                            ID3D11RenderTargetView* targetRtv,
+                            UINT outputWidth, UINT outputHeight,
+                            bool debugView,
+                            bool callerRestoresState,
+                            float sharpenStrength,
+                            bool dither8Bit,
+                            uint32_t ditherFrame);
     void updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength, float ditherScale, uint32_t ditherFrame, bool ditherIsSrgb);
     UINT cbWidth_ = 0;
     UINT cbHeight_ = 0;

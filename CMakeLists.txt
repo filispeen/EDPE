@@ -761,6 +761,16 @@ target_compile_features(guarded_call_test PRIVATE cxx_std_20)
 target_include_directories(guarded_call_test PRIVATE src)
 add_test(NAME guarded_call COMMAND guarded_call_test)
 
+# Per-site SEH FaultBudget & module+offset attribution tests.
+add_executable(fault_budget_test tests/fault_budget_test.cpp)
+target_compile_features(fault_budget_test PRIVATE cxx_std_20)
+target_compile_definitions(fault_budget_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(fault_budget_test PRIVATE src)
+add_test(NAME fault_budget COMMAND fault_budget_test)
+if(EDPE_ENABLE_ASAN AND MSVC)
+    set_tests_properties(fault_budget PROPERTIES ENVIRONMENT "ASAN_OPTIONS=handle_segv=0")
+endif()
+
 # FSR 4 engine smoke test (skips cleanly when the signed DLLs are not staged or the GPU does not offer FSR 4).
 add_executable(amd_fsr4_engine_test tests/amd_fsr4_engine_test.cpp)
 target_link_libraries(amd_fsr4_engine_test PRIVATE EDPE_CORE d3d11 dxgi dxguid)
