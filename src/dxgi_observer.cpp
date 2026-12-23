@@ -997,11 +997,13 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         return f;
     }();
     static LARGE_INTEGER s_lastPacingQpc{};
+    static float s_prevPacingWaitMs = 0.0f;
     LARGE_INTEGER nowQpc{};
     QueryPerformanceCounter(&nowQpc);
     float frameDeltaMs = 0.0f;
     if (s_resetPacingQpc.exchange(false, std::memory_order_acq_rel)) {
         frameDeltaMs = 0.0f;
+        s_prevPacingWaitMs = 0.0f;
     } else if (s_lastPacingQpc.QuadPart > 0 && s_qpcFreq.QuadPart > 0) {
         frameDeltaMs = static_cast<float>(
             static_cast<double>(nowQpc.QuadPart - s_lastPacingQpc.QuadPart) * 1000.0 /
@@ -1010,7 +1012,9 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     s_lastPacingQpc = nowQpc;
     if (result == DXGI_STATUS_OCCLUDED) {
         s_resetPacingQpc.store(true, std::memory_order_release);
+        s_prevPacingWaitMs = 0.0f;
     }
+    const float prevPacingWaitMs = s_prevPacingWaitMs;
 
     const edpe::FgRuntimeTelemetry fgTelNow = (fgConfigured || presentedViaFgProxy)
         ? fgRt.telemetry()
@@ -1035,13 +1039,26 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     const bool isExclusiveFsNow = s_observedExclusiveFullscreen.load(std::memory_order_acquire);
     pCtx.waitableSwapChainActive = (tbl->waitableEnabled && tbl->waitable.isActive() && !isExclusiveFsNow);
     pCtx.displayRefreshHz = refreshHz;
+    LARGE_INTEGER pacingStartQpc{};
+    QueryPerformanceCounter(&pacingStartQpc);
     const auto pDec = edpe::LatencyManager::instance().onPostPresent(pCtx, frameDeltaMs);
-    if (pDec.runWaitableSwapChainWait && tbl->waitableEnabled) {
+    const bool ranWaitableWait = (pDec.runWaitableSwapChainWait && tbl->waitableEnabled);
+    if (ranWaitableWait) {
         bool justDisabled = false;
         tbl->waitable.waitIfAllowed(true, (flags & DXGI_PRESENT_TEST) != 0, isExclusiveFsNow, &justDisabled);
         if (justDisabled) {
             EdpeLog(L"EDPE: Waitable SwapChain auto-disabled (timeout watchdog or wait error; fail-open).");
         }
+    }
+    LARGE_INTEGER pacingEndQpc{};
+    QueryPerformanceCounter(&pacingEndQpc);
+    if (!pCtx.isPresentTest && !pCtx.isOccluded && s_qpcFreq.QuadPart > 0 &&
+        (pDec.runCpuFrameLimiter || pDec.runVendorSleep || ranWaitableWait)) {
+        const double waitMs = static_cast<double>(pacingEndQpc.QuadPart - pacingStartQpc.QuadPart) * 1000.0 /
+                              static_cast<double>(s_qpcFreq.QuadPart);
+        s_prevPacingWaitMs = (waitMs > 0.0) ? static_cast<float>(waitMs) : 0.0f;
+    } else {
+        s_prevPacingWaitMs = 0.0f;
     }
 
     {
@@ -1055,7 +1072,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
                                       ub == edpe::UpscalerBackend::DittoSr);
             edpe::DrsFrameInput drsIn{};
             drsIn.frameDeltaMs = frameDeltaMs;
-            drsIn.limiterWaitMs = limiter.getStats().lastWaitMs;
+            drsIn.limiterWaitMs = prevPacingWaitMs;
             drsIn.observedScale = scaleSnap.activeScale;
             drsIn.observedSource = scaleSnap.lastSource;
             drsIn.observedSwitchCount = scaleSnap.switchCount;

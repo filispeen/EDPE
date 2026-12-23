@@ -2419,26 +2419,48 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 }
                                 setItemTooltipAllowDisabled("Automatically targets rendered FPS from Frame Limiter / VRR cap or display refresh (divided by FG multiplier when Frame Generation is active).");
                                 if (!autoTarget) {
-                                    float targetFps = std::clamp(cfg.drsTargetFps, 30.0f, 360.0f);
-                                    if (sliderFloat("DRS Target Rendered FPS", &targetFps, 30.0f, 240.0f, "%.0f FPS", mStyle, uiScale)) {
-                                        cfg.drsTargetFps = std::clamp(targetFps, 30.0f, 360.0f);
+                                    static float s_drsDragTargetFps = 60.0f;
+                                    static bool s_drsDragTargetActive = false;
+                                    if (!s_drsDragTargetActive) {
+                                        s_drsDragTargetFps = std::clamp(cfg.drsTargetFps, 30.0f, 360.0f);
                                     }
-                                    if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                                    sliderFloat("DRS Target Rendered FPS", &s_drsDragTargetFps, 30.0f, 240.0f, "%.0f FPS", mStyle, uiScale);
+                                    s_drsDragTargetActive = ImGui::IsItemActive();
+                                    if (ImGui::IsItemDeactivatedAfterEdit()) {
+                                        cfg.drsTargetFps = std::clamp(s_drsDragTargetFps, 30.0f, 360.0f);
+                                        s_drsDragTargetActive = false;
+                                        cfg.save();
+                                    }
                                     setItemTooltipAllowDisabled("Target rendered (pre-FG) FPS, not Frame Generation presented FPS.");
                                 }
-                                float minScale = std::clamp(cfg.drsMinScale, edpe::kDrsScaleMin, 1.0f);
-                                if (sliderFloat("DRS Min Scale", &minScale, 0.333f, 1.00f, "%.2fx", mStyle, uiScale)) {
-                                    cfg.drsMinScale = std::clamp(minScale, edpe::kDrsScaleMin, 1.0f);
+                                static float s_drsDragMinScale = 0.50f;
+                                static bool s_drsDragMinActive = false;
+                                static float s_drsDragMaxScale = 1.00f;
+                                static bool s_drsDragMaxActive = false;
+                                if (!s_drsDragMinActive) {
+                                    s_drsDragMinScale = std::clamp(cfg.drsMinScale, edpe::kDrsScaleMin, 1.0f);
+                                }
+                                if (!s_drsDragMaxActive) {
+                                    s_drsDragMaxScale = std::clamp(cfg.drsMaxScale, cfg.drsMinScale, 1.0f);
+                                }
+                                sliderFloat("DRS Min Scale", &s_drsDragMinScale, 0.333f, 1.00f, "%.2fx", mStyle, uiScale);
+                                s_drsDragMinActive = ImGui::IsItemActive();
+                                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                                    cfg.drsMinScale = std::clamp(s_drsDragMinScale, edpe::kDrsScaleMin, 1.0f);
                                     if (cfg.drsMaxScale < cfg.drsMinScale) {
                                         cfg.drsMaxScale = cfg.drsMinScale;
+                                        s_drsDragMaxScale = cfg.drsMaxScale;
                                     }
+                                    s_drsDragMinActive = false;
+                                    cfg.save();
                                 }
-                                if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
-                                float maxScale = std::clamp(cfg.drsMaxScale, cfg.drsMinScale, 1.0f);
-                                if (sliderFloat("DRS Max Scale", &maxScale, cfg.drsMinScale, 1.00f, "%.2fx", mStyle, uiScale)) {
-                                    cfg.drsMaxScale = std::clamp(maxScale, cfg.drsMinScale, 1.0f);
+                                sliderFloat("DRS Max Scale", &s_drsDragMaxScale, cfg.drsMinScale, 1.00f, "%.2fx", mStyle, uiScale);
+                                s_drsDragMaxActive = ImGui::IsItemActive();
+                                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                                    cfg.drsMaxScale = std::clamp(s_drsDragMaxScale, cfg.drsMinScale, 1.0f);
+                                    s_drsDragMaxActive = false;
+                                    cfg.save();
                                 }
-                                if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
 
                                 const auto drsDiag = edpe::DrsRuntime::instance().diagnostics();
                                 if (drsDiag.active) {
