@@ -427,6 +427,7 @@ public:
         checkForUpdates = GetPrivateProfileIntW(L"Update", L"CheckForUpdates", 1, path.c_str()) != 0;
         const int vramHeadroom = static_cast<int>(GetPrivateProfileIntW(L"Linux", L"VramHeadroomMB", 0, path.c_str()));
         linuxVramHeadroomMB = static_cast<uint32_t>(std::clamp(vramHeadroom, 0, 65536));
+        amdVendorFix = GetPrivateProfileIntW(L"Linux", L"AmdVendorFix", 1, path.c_str()) != 0;
         int nexusVal = GetPrivateProfileIntW(L"Update", L"Nexus", -1, path.c_str());
         if (nexusVal < 0) {
             nexusVal = GetPrivateProfileIntW(L"General", L"Nexus", 0, path.c_str());
@@ -698,6 +699,7 @@ public:
 
         appendSection("Linux");
         appendUInt("VramHeadroomMB", linuxVramHeadroomMB);
+        appendBool("AmdVendorFix", amdVendorFix);
 
         appendSection("Update");
         appendBool("CheckForUpdates", checkForUpdates);
@@ -1351,6 +1353,7 @@ public:
     bool discordRpcShowDetails = false;
 
     uint32_t linuxVramHeadroomMB = 0u;
+    bool amdVendorFix = true;
     bool checkForUpdates = true;
     bool distributionNexus = false;
 };
