@@ -20702,7 +20702,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             if (jMode != 1 && edpe::isRunningInEliteProcess()) {
                 hookMgr.ensureInstalled(edpe::Config::instance().runtimeRvaScan);
             }
-            if (edpe::Config::instance().liveRenderScale && edpe::isRunningInEliteProcess()) {
+            if (edpe::isRunningInEliteProcess()) {
                 edpe::cobra_render_scale::LiveRenderScaleHook::instance().ensureInstalled(
                     edpe::Config::instance().runtimeRvaScan);
             }

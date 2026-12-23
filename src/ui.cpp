@@ -2338,14 +2338,14 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     const char* idxPrefix = (mStyle.cardStyle == CardStyle::Wireframe) ? "01" : nullptr;
                     if (beginCard("card_upscaler", "Upscaler & Image Quality", mStyle, uiScale, nullptr, ImVec4(), idxPrefix)) {
                         TextDisabledWrapped("Upscaling quality ratios are controlled via in-game Graphics > Supersampling (< 1.0x enables upscaling, 1.0x uses Native AA).");
-                        if (cfg.liveRenderScale) {
+                        {
                             auto& liveScale = edpe::cobra_render_scale::LiveRenderScaleHook::instance();
                             const auto snap = liveScale.snapshot();
                             if (snap.active && snap.layoutValidated) {
                                 const char* presetLabel = (snap.preset == edpe::RenderScalePreset::kCustom)
                                     ? "Custom"
                                     : edpe::renderScalePresetName(snap.preset);
-                                TextDisabledWrappedFmt("Live Render Scale: %s (%.2fx) | %ux%u -> %ux%u (last %.1f ms)",
+                                TextDisabledWrappedFmt("Render Scale: %s (%.2fx) | %ux%u -> %ux%u (last %.1f ms)",
                                     presetLabel,
                                     snap.activeScale,
                                     snap.windowW, snap.windowH,
@@ -2378,7 +2378,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     }
                                 }
                             } else if (snap.failed) {
-                                TextColoredWrapped(pal.statusWarn, "Live Render Scale unavailable (fail-open to Custom.*.fxcfg).");
+                                TextColoredWrapped(pal.statusWarn, "Live Render Scale unavailable (fallback to in-game Supersampling).");
                             } else {
                                 TextDisabledWrapped("Live Render Scale armed; awaiting first Cobra RenderFrame.");
                             }
