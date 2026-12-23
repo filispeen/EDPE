@@ -70,26 +70,27 @@ flowchart TD
 ## 3. Completed Phases (0–16, `v0.0.1`–`v0.9.0`)
 
 Full verified details, shader hashes, GPU timings, and test targets live in `STATUS.md` and `docs/`.
+## Roadmap
 
-| Phase | Scope | Status | Key Outcome / Artifacts |
-|------:|-------|--------|-------------------------|
-| 0 | Reconnaissance | Complete | 2D D3D11 pipeline & MRT layout documented (`docs/render-pipeline-observations.md`). |
-| 1 | D3D11 / DXGI Injection | Verified | `dxgi.dll` proxy, `Present` hook, Win32+DX11 Dear ImGui (`F5`/`F7`), fail-open lifecycle, `ShaderCache`, `ContextShadowState`. |
-| 2 | Resource Census | Complete | `ContextCensus` tracking RT/DSV/SRV binds, 5360/5376B `cb1`, draws, copies (`src/context_census.cpp`). |
-| 3 | Scene Depth | Verified | Authoritative DSV #2 (`R32G8X24_TYPELESS`, reversed-Z, clear `0.0`, $B=0.025$). |
-| 4 | Camera & Projection | Verified | `parseEliteCamera()` (`src/elite_camera.h`) supporting 5360B (Elite 4.5+) and 5376B (`<= 4.4`) `cb1`; primary camera latched once per frame (`docs/camera-reconstruction.md`). |
-| 5 | Projection Jitter | Verified | Halton `(2,3)` subpixel offsets via upstream Cobra hook (`cobra_camera_inject.h`, `4.5+` RVA `0x0594B10` / `<= 4.4` `0x05921F0`) or CB0 fallback; automatic stand-down when inactive. |
-| 6 | Motion Vectors | Verified | FXC-precompiled `MotionPass` (`R16G16_FLOAT` + direct shared UAVs) with skybox, `cs_cockpit_tiles`, `WeaponMotionTracker`, `CelestialMotionTracker`, Kabsch SVD `StationMotionTracker`, and optional `ResidualFlowPass`. |
-| 7 | Shared Temporal Layer | Verified | `TemporalFrameInputs`, `IUpscalerBackend`, `UpscalerManager`, unit-tested convention translations. |
-| 8 | NVIDIA DLAA | Verified | Official NGX SDK (`v310.9.16`), EDPE-owned GUID, ~0.3 ms GPU time at 1440p (`docs/nvidia-dlaa-input-contract.md`). |
-| 9 | NVIDIA DLSS SR | Verified | Low-res scene reconstruction (`Quality`–`UltraPerformance`, presets `Auto`/`E`/`J`/`K`/`L`/`M`). |
-| 10 | True Render Scaling | Verified | Cobra native `<SSAAMultiplier>` auto-sync (preserving `<SSAAMultiplier>` on default `Mode=0`, disabling in-game AA/FSR1) & depth-dimension detection. |
-| 11 | AMD FSR & Native TAA | Verified | Native D3D11 FidelityFX FSR 3.1.2 (`AmdUpscalerBackend`, `docs/amd-fsr-input-contract.md`) + native D3D11 `TaaPass` / `TAAv2`. |
-| 12 | Native-Res HUD & Polish | Verified | Pre-HUD clean scene latch, 3-layer `UiLayer` (`hdr`/`ldr`/`mult`, Elite 4.5 hashes) & linear-light `UiCompositePass`, `flare_stab.h` (#32), and TPDF `BloomDither` (`tonemap_dither.h`). |
-| 13 | D3D11/D3D12 Interop | Verified | Unified shared `ID3D12Device` `D3D11D3D12Bridge` (NT handles + shared fences + direct `MotionPass` UAVs, ~0.08 ms copy) & `D3D12ProxyPresenter` child Flip-model swapchain (`docs/phase-13-d3d11-d3d12-interop-research.md`). |
-| 14 | AMD FSR Frame Gen | Verified | `AmdFsrFgBackend` (DX12 `ffx_api` PrepareV2/FG with `amd_fsr_fg_logic.h` version negotiation), `FgUiPackPass` (`RGBA16F` premultiplied UI), `FgRuntime`, menu stand-down (`docs/phase-14-amd-fsr-frame-generation-research.md`). |
-| 15 | NVIDIA Streamline / DLSS-G | Verified (capability-gated) | `NvidiaStreamlineFgBackend` (Streamline v2.14.16: `Reflex`, `PCL`, `DLSS-G`), dynamic capability probing, on-foot HUD (#50) and skinned viewmodel/cockpit (#51) ghosting fixes; clean fail-open on unsupported GPUs (`docs/phase-15-nvidia-streamline-dlssg-research.md`). |
-| 16 | XeSS 3.0.2, FSR 4.1.2 & DittoSR 0.7.0 | Verified (except Arc XMX) | **AMD FSR 4.1.2** (`Fsr4Engine`, by DoctorEvil) verified in-game; **DittoSR 0.7.0** (`DittoSrPass`) implemented natively on D3D11 SM 5.0; **Intel XeSS 3.0.2** (`IntelXessEngine`, `libxess.dll` over `D3D11D3D12Bridge`, DP4a + XMX) implemented & DP4a-verified (`docs/phase-16-intel-xess-research.md`). |
+| Phase | Milestone | Status | Summary |
+|:---:|:---|:---|:---|
+| 0-2 | Reconnaissance and resource census | Verified | Tracked D3D11 context calls, swapchain layout (`2560x1440 R8G8B8A8`), MRT bindings, and scene CB lifecycle. |
+| 3 | Scene depth extraction | Verified | Confirmed `DSV #2` reversed-Z depth buffer ($B=0.025$) for full-frame geometry. |
+| 4 | Camera and projection tracking | Verified | Parsed the 5360/5376-byte dynamic scene CB (Elite 4.5+ and `<= 4.4`) and latched the primary 3D camera once per frame. |
+| 5 | Projection jitter injection | Verified | Injected Halton `(2,3)` jitter via upstream Cobra hook or scene CB fallback with fail-open bypass when upscaling is off. |
+| 6 | Motion vectors pass | Verified | Multi-source compute `MotionPass` (`OutMotion`/`OutDepth`/`OutClass`/`OutReactive`) with skybox, cockpit, weapon SO, celestial, station, and `ResidualFlowPass`. |
+| 7 | Shared temporal input layer | Verified | Implemented backend-neutral `TemporalFrameInputs`, `IUpscalerBackend`, and native D3D11 TAAv2. |
+| 8 | NVIDIA DLAA | Verified | Integrated official NGX DLAA at native resolution (~0.3 ms GPU time at 1440p). |
+| 9-10 | Render scale and NVIDIA DLSS SR | Verified | Lowered 3D render scale via Cobra `<SSAAMultiplier>` (< 1.0x) with automatic resolution detection and lock-free `MipLODBias`. |
+| 11 | AMD FSR 3.1.2 | Verified | Integrated native D3D11 FidelityFX FSR 3.1.2 for both Native AA and Super Resolution. |
+| 12 | Native-resolution HUD separation | Verified | Redirected cockpit HUD draws into 3-layer native `UiLayer` with tonemap re-issue and composited native UI over the upscaled scene (`UiCompositePass`). |
+| 13 | D3D11/D3D12 interoperability | Verified | Implemented shared NT handle texture/fence bridge (`D3D11D3D12Bridge`) and Flip-model D3D12 child overlay swapchain (`D3D12ProxyPresenter`). |
+| 14 | AMD FSR Frame Generation | Verified | Integrated official FidelityFX Frame Generation DX12 via `AmdFsrFgBackend`; verified in-game with UI packing and automatic menu stand-down. |
+| 15 | NVIDIA Streamline / DLSS-G | Verified | Integrated official Streamline v2.14.16 (`NvidiaStreamlineFgBackend`, Reflex/PCL/DLSS-G) with hardware capability gating and fail-open fallback. |
+| 16 | Intel XeSS, AMD FSR 4 & DittoSR | Verified (Except XMX on Intel ARC) | **AMD FSR 4.1.2** verified in-game via `D3D11D3D12Bridge` ([#27](https://github.com/filispeen/EDPE/issues/27), thanks to **DoctorEvil**); **[DittoSR](https://github.com/Vancete/DittoSR)** implemented natively on D3D11 SM 5.0 (`DittoSrPass`); **Intel XeSS** (`IntelXessEngine`, dynamic `libxess.dll` over `D3D11D3D12Bridge`, XMX on Intel Arc & DP4a everywhere) implemented. |
+| 17 | Low-latency, frame pacing & stability | In Progress | Phased (`17.1`–`17.5`) D3D11 Flip Model (`PRES-01`), `SetMaximumFrameLatency` (`PLAT-03`), VRR auto-cap & loading stand-down, F7 0.1% Low / jitter telemetry, standalone & FG-coupled NVIDIA Reflex / AMD Anti-Lag 2, and D3D12-only Intel XeLL research (`FrameLimiter` and Streamline `sl.reflex`/`sl.pcl` foundations shipped). |
+| 18 | Neural Rendering (DLSS-NR) & G-Buffer Reconstruction | Implemented (`18.1`–`18.3`) | Phased G-Buffer DXBC audit (`18.1`), cross-vendor D3D11 reactive/specular masking & Specular AA gate (`18.2`), and NVIDIA DLSS-NR (`sl.dlss_nr`, initially loaded from user-staged community libraries until official public SDK ships; DLSS-RR rejected). |
+| 19 | Third-party mod compatibility | Implemented (`19.1`–`19.4`) | Hardened `[Proxy] ChainDxgiDll` + `ReShadeDisableLoadingCheck`, cooperative `ChainD3D11Dll` (EDHM/3Dmigoto), `nvapi64.dll` isolation, EDHM Tier-1 & `VIS-04` structural HUD protection, custom `[HUD]` shader allowlists, read-only `d3dx.ini` diagnostics, `F5`/`edpe.log` Mod Ecosystem panel, and Linux/Proton multi-mod coexistence. |
 
 Additional shipped subsystems beyond the original 16 phases:
 - **Waves 1–4 CPU/GPU/VRAM Optimizations (`docs/v0.8.2-optimizations.md`):** Disk DXBC `ShaderCache`, `ContextShadowState`, FXC `MotionPass` precompilation, `UiBlurPass` zero-copy/scissor, packed TAA/DittoSR targets, lazy VRAM release, and unified D3D12 bridge handoff.
