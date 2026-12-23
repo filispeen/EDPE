@@ -70,7 +70,8 @@ std::vector<uint8_t> wrapDxbc(const std::vector<uint8_t>& osgn,
 // Synthetic SM5 VS: loads 3 rows of float3x4 from t38, transforms v0.xyz, projects via cb0[0..3] -> o0.
 std::vector<uint8_t> makeSyntheticSkinningVs(bool includePalette,
                                              bool injectBranchInSlice,
-                                             bool occupyT108) {
+                                             bool occupyT108,
+                                             uint32_t replaceMovOpcode = 0x36u) {
     std::vector<uint32_t> t;
     t.push_back(0x00010050u); // vs_5_0
     t.push_back(0u);          // token count patched below
@@ -110,8 +111,8 @@ std::vector<uint8_t> makeSyntheticSkinningVs(bool includePalette,
         t.insert(t.end(), {0x0304001Fu, 0x0010100Au, 1u});
     }
 
-    // mov r3.xyz, v0.xyzx ; mov r3.w, l(1.0)
-    t.insert(t.end(), {0x05000036u, 0x00100072u, 3u, 0x00101246u, 0u});
+    // mov (or custom unary op) r3.xyz, v0.xyzx ; mov r3.w, l(1.0)
+    t.insert(t.end(), {0x05000000u | (replaceMovOpcode & 0x7FFu), 0x00100072u, 3u, 0x00101246u, 0u});
     t.insert(t.end(), {0x08000036u, 0x00100082u, 3u, 0x00004002u, 0u, 0u, 0u, 0x3F800000u});
 
     // dp4 r4.x, r0.xyzw, r3.xyzw
@@ -254,6 +255,62 @@ int main() {
         if (edpe::cloneSkinningVertexShader(badMagic, cfg, res) != edpe::CloneStatus::MalformedDxbc) {
             std::fprintf(stderr, "FAIL: expected MalformedDxbc for bad magic\n");
             return 12;
+        }
+    }
+
+    // 6b. Whitelist coverage: newly added pure SM5 opcodes allowed; sample_l(72)/if(31)/exp(25)/ld_raw(165) rejected
+    {
+        const uint32_t expectedAllowed[] = {
+            14u, 24u, 26u, 29u, 32u, 33u, 34u, 35u, 36u, 37u, 39u, 40u, 42u,
+            49u, 57u, 59u, 60u, 64u, 65u, 66u, 67u, 75u, 79u, 80u, 82u, 83u,
+            84u, 87u, 129u, 130u, 131u, 134u, 135u, 136u, 137u, 138u, 139u,
+            140u, 141u
+        };
+        for (uint32_t op : expectedAllowed) {
+            if (!edpe::isWhitelistedSkinningOpcode(op)) {
+                std::fprintf(stderr, "FAIL: expected SM5 opcode %u to be whitelisted\n", op);
+                return 13;
+            }
+        }
+        const uint32_t expectedRejected[] = {
+            25u, 31u, 47u, 69u, 72u, 76u, 77u, 163u, 164u, 165u, 168u
+        };
+        for (uint32_t op : expectedRejected) {
+            if (edpe::isWhitelistedSkinningOpcode(op)) {
+                std::fprintf(stderr, "FAIL: expected SM5 opcode %u to be rejected\n", op);
+                return 14;
+            }
+        }
+    }
+
+    // 6c. Newly whitelisted opcode (f16tof32=131, rcp=129) in slice succeeds
+    {
+        for (uint32_t op : {129u, 131u}) {
+            const auto dxbc = makeSyntheticSkinningVs(true, false, false, op);
+            edpe::SkinCloneConfig cfg{};
+            edpe::SkinCloneResult res{};
+            if (edpe::cloneSkinningVertexShader(dxbc, cfg, res) != edpe::CloneStatus::Ok) {
+                std::fprintf(stderr, "FAIL: expected Ok for whitelisted opcode %u, got %s (%s)\n",
+                             op, edpe::cloneStatusName(res.status), res.diagnostic.c_str());
+                return 15;
+            }
+        }
+    }
+
+    // 6d. Non-whitelisted opcode (exp=25) in slice reports exact opcode number/name in diagnostic
+    {
+        const auto dxbc = makeSyntheticSkinningVs(true, false, false, 25u);
+        edpe::SkinCloneConfig cfg{};
+        edpe::SkinCloneResult res{};
+        if (edpe::cloneSkinningVertexShader(dxbc, cfg, res) != edpe::CloneStatus::UnsupportedOpcode) {
+            std::fprintf(stderr, "FAIL: expected UnsupportedOpcode for exp(25), got %s\n",
+                         edpe::cloneStatusName(res.status));
+            return 16;
+        }
+        if (res.diagnostic.find("25(exp)") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: expected diagnostic to include '25(exp)', got '%s'\n",
+                         res.diagnostic.c_str());
+            return 17;
         }
     }
 
