@@ -1,6 +1,8 @@
 #include "skinned_motion_tracker.h"
 
 #include <cstdio>
+#include <iterator>
+#include <string>
 
 namespace {
 
@@ -15,6 +17,10 @@ edpe::SkinnedDrawKey makeKey(uint64_t id, uint32_t byteWidth = 48u * 64u, uint32
     k.paletteByteWidth = byteWidth;
     k.paletteStrideBytes = stride;
     return k;
+}
+
+bool contains(const std::string& haystack, const char* needle) {
+    return haystack.find(needle) != std::string::npos;
 }
 
 } // namespace
@@ -138,6 +144,122 @@ int main() {
         if (badStride.hit || tooLarge.hit || cache.activeSlots() != 0u) {
             std::fprintf(stderr, "FAIL: invalid stride or oversized palette should not allocate slots\n");
             return 16;
+        }
+    }
+
+    // 5. formatSkinnedMotionSummary: empty stats emit compact header with zero rejection noise
+    {
+        const edpe::SkinnedMotionStats empty{};
+        const std::string line = edpe::formatSkinnedMotionSummary(empty);
+        if (!contains(line, "EDPE: SkinnedMotion ") ||
+            !contains(line, "draws=0") ||
+            !contains(line, "active=0") ||
+            !contains(line, "hits=0") ||
+            !contains(line, "misses=0") ||
+            !contains(line, "vs_ok=0") ||
+            !contains(line, "vs_rej=0")) {
+            std::fprintf(stderr, "FAIL: empty summary missing core counters: %s\n", line.c_str());
+            return 17;
+        }
+        if (contains(line, "noBytecode=") || contains(line, "noSig=") ||
+            contains(line, "cloneFail=") || contains(line, "UnsupportedOpcode=") ||
+            contains(line, "CreateVsFailed=") || contains(line, "strideMismatch=") ||
+            contains(line, "prevSrvMissing=") || contains(line, "faults=") ||
+            contains(line, "TRIPPED")) {
+            std::fprintf(stderr, "FAIL: empty summary leaked zero-valued rejection fields: %s\n", line.c_str());
+            return 18;
+        }
+    }
+
+    // 6. formatSkinnedMotionSummary: active hits/misses and non-zero failure breakdown
+    {
+        edpe::SkinnedMotionStats st{};
+        st.drawsChecked = 240u;
+        st.drawsClonedActive = 180u;
+        st.ringHits = 185u;
+        st.ringMisses = 55u;
+        st.vsSupported = 4u;
+        st.vsUnsupported = 7u;
+        st.rejectNoSignature = 2u;
+        st.rejectCloneFailed = 4u;
+        st.rejectByCloneStatus[static_cast<size_t>(edpe::CloneStatus::UnsupportedOpcode)] = 2u;
+        st.rejectByCloneStatus[static_cast<size_t>(edpe::CloneStatus::SliceNotFound)] = 1u;
+        st.rejectByCloneStatus[static_cast<size_t>(edpe::CloneStatus::SlotConflict)] = 1u;
+        st.rejectCreateVsFailed = 1u;
+        st.rejectStrideMismatch = 3u;
+        st.faultCount = 4u;
+        st.faultTripped = true;
+
+        const std::string line = edpe::formatSkinnedMotionSummary(st);
+        if (!contains(line, "draws=240") ||
+            !contains(line, "active=180") ||
+            !contains(line, "hits=185") ||
+            !contains(line, "misses=55") ||
+            !contains(line, "vs_ok=4") ||
+            !contains(line, "vs_rej=7") ||
+            !contains(line, "noSig=2") ||
+            !contains(line, "cloneFail=4") ||
+            !contains(line, "UnsupportedOpcode=2") ||
+            !contains(line, "SliceNotFound=1") ||
+            !contains(line, "SlotConflict=1") ||
+            !contains(line, "CreateVsFailed=1") ||
+            !contains(line, "strideMismatch=3") ||
+            !contains(line, "faults=4 [TRIPPED]")) {
+            std::fprintf(stderr, "FAIL: populated summary missing expected tokens: %s\n", line.c_str());
+            return 19;
+        }
+        // Zero-valued fields must stay omitted.
+        if (contains(line, "noBytecode=") || contains(line, "prevSrvMissing=") ||
+            contains(line, "TempLimitExceeded=") || contains(line, "OutputLimitExceeded=") ||
+            contains(line, "Ok=")) {
+            std::fprintf(stderr, "FAIL: populated summary leaked zero-valued fields: %s\n", line.c_str());
+            return 20;
+        }
+    }
+
+    // 7. rejectByCloneStatus bounds cover every CloneStatus enum value cleanly
+    {
+        constexpr edpe::CloneStatus kAllStatuses[] = {
+            edpe::CloneStatus::Ok,
+            edpe::CloneStatus::MalformedDxbc,
+            edpe::CloneStatus::UnsupportedShaderStage,
+            edpe::CloneStatus::NoSkinningPalette,
+            edpe::CloneStatus::NoSvPosition,
+            edpe::CloneStatus::UnsupportedOpcode,
+            edpe::CloneStatus::SliceNotFound,
+            edpe::CloneStatus::SlotConflict,
+            edpe::CloneStatus::TempLimitExceeded,
+            edpe::CloneStatus::OutputLimitExceeded,
+        };
+        edpe::SkinnedMotionStats st{};
+        if (std::size(kAllStatuses) != std::size(st.rejectByCloneStatus) ||
+            std::size(st.rejectByCloneStatus) != edpe::kSkinnedCloneStatusCount) {
+            std::fprintf(stderr, "FAIL: rejectByCloneStatus array size mismatch (%zu vs %zu)\n",
+                         std::size(st.rejectByCloneStatus), std::size(kAllStatuses));
+            return 21;
+        }
+        for (const auto s : kAllStatuses) {
+            const size_t idx = static_cast<size_t>(s);
+            if (idx >= std::size(st.rejectByCloneStatus)) {
+                std::fprintf(stderr, "FAIL: CloneStatus index %zu out of bounds\n", idx);
+                return 22;
+            }
+            st.rejectByCloneStatus[idx] = static_cast<uint32_t>(idx + 1u);
+        }
+        const std::string line = edpe::formatSkinnedMotionSummary(st);
+        // Ok (index 0) is not a rejection reason; every error status (1..9) must appear with its cloneStatusName.
+        if (contains(line, "Ok=")) {
+            std::fprintf(stderr, "FAIL: CloneStatus::Ok must not be emitted as a rejection reason: %s\n",
+                         line.c_str());
+            return 23;
+        }
+        for (size_t i = 1u; i < std::size(kAllStatuses); ++i) {
+            const std::string expected =
+                std::string(edpe::cloneStatusName(kAllStatuses[i])) + "=" + std::to_string(i + 1u);
+            if (!contains(line, expected.c_str())) {
+                std::fprintf(stderr, "FAIL: missing '%s' in summary: %s\n", expected.c_str(), line.c_str());
+                return 24;
+            }
         }
     }
 

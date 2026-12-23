@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include "skinned_motion_tracker.h"
 
 extern std::atomic<bool> g_is_evaluating_upscaler;
 extern std::atomic<int> g_evaluating_upscaler_depth;
@@ -169,6 +170,7 @@ float ContextCensusGetHudMaskCoverage();
 unsigned ContextCensusGetHudDrawsReplayed();
 void ContextCensusSetAmortizeSunShadowC2(bool enabled);
 bool ContextCensusGetAmortizeSunShadowC2();
+edpe::SkinnedMotionStats ContextCensusGetSkinnedMotionStats();
 
 // MEM-01 Phase 1 (Read-Only DEV=1 stutter & GPU-04 audit telemetry)
 void ContextCensusMem01SetPostSwapChain(bool active);

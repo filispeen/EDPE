@@ -1,5 +1,60 @@
 #include "skinned_motion_tracker.h"
 
+#include <cstdio>
+#include <iterator>
+
+namespace edpe {
+
+std::string formatSkinnedMotionSummary(const SkinnedMotionStats& stats) {
+    char buf[256]{};
+    std::snprintf(
+        buf, sizeof(buf),
+        "EDPE: SkinnedMotion draws=%llu active=%llu hits=%llu misses=%llu vs_ok=%u vs_rej=%u",
+        static_cast<unsigned long long>(stats.drawsChecked),
+        static_cast<unsigned long long>(stats.drawsClonedActive),
+        static_cast<unsigned long long>(stats.ringHits),
+        static_cast<unsigned long long>(stats.ringMisses),
+        stats.vsSupported,
+        stats.vsUnsupported);
+
+    std::string out(buf);
+    auto appendU32 = [&](const char* label, uint32_t value) {
+        if (value == 0u) return;
+        char part[96]{};
+        std::snprintf(part, sizeof(part), " %s=%u", label, value);
+        out += part;
+    };
+    auto appendU64 = [&](const char* label, uint64_t value) {
+        if (value == 0u) return;
+        char part[96]{};
+        std::snprintf(part, sizeof(part), " %s=%llu", label, static_cast<unsigned long long>(value));
+        out += part;
+    };
+
+    appendU32("noBytecode", stats.rejectNoBytecode);
+    appendU32("noSig", stats.rejectNoSignature);
+    appendU32("cloneFail", stats.rejectCloneFailed);
+    for (size_t i = 1u; i < std::size(stats.rejectByCloneStatus); ++i) {
+        if (stats.rejectByCloneStatus[i] > 0u) {
+            appendU32(cloneStatusName(static_cast<CloneStatus>(i)), stats.rejectByCloneStatus[i]);
+        }
+    }
+    appendU32("CreateVsFailed", stats.rejectCreateVsFailed);
+    appendU64("strideMismatch", stats.rejectStrideMismatch);
+    appendU64("prevSrvMissing", stats.rejectPrevSrvMissing);
+
+    if (stats.faultCount > 0u || stats.faultTripped) {
+        char part[64]{};
+        std::snprintf(part, sizeof(part), " faults=%u%s",
+                      stats.faultCount, stats.faultTripped ? " [TRIPPED]" : "");
+        out += part;
+    }
+
+    return out;
+}
+
+} // namespace edpe
+
 #ifdef _WIN32
 
 #include "config.h"
@@ -23,6 +78,16 @@ void logSkinCloneFault(const char* site, const FaultLocation& loc, bool nowTripp
         g_skinCloneFaultBudget.maxFaults(),
         nowTripped);
     EdpeLog(msg);
+}
+
+void logAsciiLine(const std::string& text) {
+    if (text.empty()) return;
+    std::wstring wmsg;
+    wmsg.reserve(text.size());
+    for (unsigned char ch : text) {
+        wmsg.push_back(static_cast<wchar_t>(ch));
+    }
+    EdpeLog(wmsg.c_str());
 }
 
 uint64_t hashBoundIaBuffers(ID3D11DeviceContext* context) noexcept {
@@ -57,8 +122,49 @@ uint64_t hashBoundIaBuffers(ID3D11DeviceContext* context) noexcept {
 } // namespace
 
 void SkinnedMotionTracker::beginFrame(uint64_t frameIndex) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    ringCache_.beginFrame(frameIndex);
+    const bool enabled = Config::instance().skinnedMotionCloneEnabled;
+    std::string enabledLog;
+    std::string summaryLog;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ringCache_.beginFrame(frameIndex);
+
+        if (enabled && !wasEnabled_) {
+            wasEnabled_ = true;
+            hasSummaryFrame_ = true;
+            lastSummaryFrame_ = frameIndex;
+            char buf[128]{};
+            std::snprintf(buf, sizeof(buf),
+                          "EDPE: SkinnedMotion enabled (curSlot=t%u prevSlot=t%u)",
+                          kCurPaletteSlot, kPrevPaletteSlot);
+            enabledLog = buf;
+        } else if (!enabled) {
+            wasEnabled_ = false;
+        }
+
+        if (enabled) {
+            if (!hasSummaryFrame_ || frameIndex < lastSummaryFrame_) {
+                hasSummaryFrame_ = true;
+                lastSummaryFrame_ = frameIndex;
+            }
+            if (stats_.drawsChecked > lastLoggedDrawsChecked_ &&
+                (frameIndex - lastSummaryFrame_) >= kSummaryIntervalFrames) {
+                SkinnedMotionStats snap = stats_;
+                snap.faultCount = g_skinCloneFaultBudget.faultCount();
+                snap.faultTripped = g_skinCloneFaultBudget.isTripped();
+                lastLoggedDrawsChecked_ = stats_.drawsChecked;
+                lastSummaryFrame_ = frameIndex;
+                summaryLog = formatSkinnedMotionSummary(snap);
+            }
+        }
+    }
+
+    if (!enabledLog.empty()) {
+        logAsciiLine(enabledLog);
+    }
+    if (!summaryLog.empty()) {
+        logAsciiLine(summaryLog);
+    }
 }
 
 void SkinnedMotionTracker::notifyVertexShaderCreated() {
@@ -81,6 +187,10 @@ void SkinnedMotionTracker::reset() {
             s.strideBytes[b] = 0u;
         }
     }
+    // Reset transient periodic logger cadence without dropping vsCache_.
+    hasSummaryFrame_ = false;
+    lastSummaryFrame_ = 0u;
+    lastLoggedDrawsChecked_ = stats_.drawsChecked;
 }
 
 void SkinnedMotionTracker::shutdown() {
@@ -95,10 +205,28 @@ void SkinnedMotionTracker::shutdown() {
             s.strideBytes[b] = 0u;
         }
     }
+    stats_ = SkinnedMotionStats{};
+    wasEnabled_ = false;
+    loggedFirstClone_ = false;
+    hasSummaryFrame_ = false;
+    lastSummaryFrame_ = 0u;
+    lastLoggedDrawsChecked_ = 0u;
+    loggedRejectHashes_.clear();
+}
+
+SkinnedMotionStats SkinnedMotionTracker::getStats() const {
+    SkinnedMotionStats snap{};
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        snap = stats_;
+    }
+    snap.faultCount = g_skinCloneFaultBudget.faultCount();
+    snap.faultTripped = g_skinCloneFaultBudget.isTripped();
+    return snap;
 }
 
 const SkinnedMotionTracker::ClonedShaderEntry* SkinnedMotionTracker::lookupOrCloneVs(
-    ID3D11Device* device, ID3D11VertexShader* vs) {
+    ID3D11Device* device, ID3D11VertexShader* vs, std::string* outLogLine) {
     if (!device || !vs) return nullptr;
     const auto it = vsCache_.find(vs);
     if (it != vsCache_.end()) {
@@ -114,26 +242,80 @@ const SkinnedMotionTracker::ClonedShaderEntry* SkinnedMotionTracker::lookupOrClo
         entry.vsHash = reinterpret_cast<uintptr_t>(vs);
     }
 
+    auto maybeLogReject = [&](const char* statusName, const char* diag) {
+        if (!outLogLine || loggedRejectHashes_.size() >= kMaxLoggedRejectVs) return;
+        if (std::find(loggedRejectHashes_.begin(), loggedRejectHashes_.end(), entry.vsHash) !=
+            loggedRejectHashes_.end()) {
+            return;
+        }
+        loggedRejectHashes_.push_back(entry.vsHash);
+        char buf[384]{};
+        std::snprintf(buf, sizeof(buf),
+                      "EDPE: SkinnedMotion VS rejected (vsHash=0x%016llx, status=%s, diag=%s)",
+                      static_cast<unsigned long long>(entry.vsHash),
+                      statusName ? statusName : "Unknown",
+                      (diag && diag[0]) ? diag : "none");
+        *outLogLine = buf;
+    };
+
     UINT bcSize = 0u;
-    if (SUCCEEDED(vs->GetPrivateData(kEdpeVertexBytecodeGuid, &bcSize, nullptr)) &&
-        bcSize >= 32u && bcSize <= 256u * 1024u) {
+    if (FAILED(vs->GetPrivateData(kEdpeVertexBytecodeGuid, &bcSize, nullptr)) ||
+        bcSize < 32u || bcSize > 256u * 1024u) {
+        ++stats_.vsUnsupported;
+        ++stats_.rejectNoBytecode;
+    } else {
         std::vector<uint8_t> bytecode(bcSize);
-        if (SUCCEEDED(vs->GetPrivateData(kEdpeVertexBytecodeGuid, &bcSize, bytecode.data()))) {
+        if (FAILED(vs->GetPrivateData(kEdpeVertexBytecodeGuid, &bcSize, bytecode.data()))) {
+            ++stats_.vsUnsupported;
+            ++stats_.rejectNoBytecode;
+        } else {
             uint32_t stride = 0u;
-            if (hasSkinningPaletteSignature(bytecode, kCurPaletteSlot, &stride)) {
+            if (!hasSkinningPaletteSignature(bytecode, kCurPaletteSlot, &stride)) {
+                ++stats_.vsUnsupported;
+                ++stats_.rejectNoSignature;
+            } else {
                 SkinCloneConfig cfg{};
                 cfg.curPaletteSlot = kCurPaletteSlot;
                 cfg.prevPaletteSlot = kPrevPaletteSlot;
                 SkinCloneResult cloned{};
-                if (cloneSkinningVertexShader(bytecode, cfg, cloned) == CloneStatus::Ok) {
+                const CloneStatus status = cloneSkinningVertexShader(bytecode, cfg, cloned);
+                if (status != CloneStatus::Ok) {
+                    ++stats_.vsUnsupported;
+                    ++stats_.rejectCloneFailed;
+                    const size_t idx = static_cast<size_t>(status);
+                    if (idx < std::size(stats_.rejectByCloneStatus)) {
+                        ++stats_.rejectByCloneStatus[idx];
+                    }
+                    maybeLogReject(cloneStatusName(status), cloned.diagnostic.c_str());
+                } else {
                     Microsoft::WRL::ComPtr<ID3D11VertexShader> clonedVs;
-                    if (SUCCEEDED(device->CreateVertexShader(
-                            cloned.clonedDxbc.data(), cloned.clonedDxbc.size(), nullptr, &clonedVs)) &&
-                        clonedVs) {
+                    const HRESULT hr = device->CreateVertexShader(
+                        cloned.clonedDxbc.data(), cloned.clonedDxbc.size(), nullptr, &clonedVs);
+                    if (FAILED(hr) || !clonedVs) {
+                        ++stats_.vsUnsupported;
+                        ++stats_.rejectCreateVsFailed;
+                        char hrDiag[32]{};
+                        std::snprintf(hrDiag, sizeof(hrDiag), "hr=0x%08lx",
+                                      static_cast<unsigned long>(hr));
+                        maybeLogReject("CreateVsFailed", hrDiag);
+                    } else {
                         entry.state = ShaderCacheState::Supported;
                         entry.clonedVs = std::move(clonedVs);
                         entry.paletteStrideBytes = cloned.paletteStrideBytes;
                         entry.outputRegister = cloned.outputRegister;
+                        ++stats_.vsSupported;
+                        if (!loggedFirstClone_ && outLogLine) {
+                            loggedFirstClone_ = true;
+                            char buf[256]{};
+                            std::snprintf(
+                                buf, sizeof(buf),
+                                "EDPE: SkinnedMotion first VS cloned (vsHash=0x%016llx, stride=%u, outReg=o%u, instr=%u)",
+                                static_cast<unsigned long long>(entry.vsHash),
+                                entry.paletteStrideBytes,
+                                entry.outputRegister,
+                                cloned.clonedInstructionCount);
+                            *outLogLine = buf;
+                        }
                     }
                 }
             }
@@ -228,12 +410,25 @@ bool SkinnedMotionTracker::tryBeginSkinnedDrawImpl(ID3D11DeviceContext* context,
         return false;
     }
 
+    std::string pendingLog;
+    struct PendingLogFlusher {
+        std::string* msg;
+        ~PendingLogFlusher() {
+            if (msg && !msg->empty()) {
+                logAsciiLine(*msg);
+            }
+        }
+    } logFlusher{&pendingLog};
+
     std::lock_guard<std::mutex> lock(mutex_);
-    const ClonedShaderEntry* entry = lookupOrCloneVs(device.Get(), boundVs.Get());
+    ++stats_.drawsChecked;
+
+    const ClonedShaderEntry* entry = lookupOrCloneVs(device.Get(), boundVs.Get(), &pendingLog);
     if (!entry || entry->state != ShaderCacheState::Supported || !entry->clonedVs) {
         return false;
     }
     if (entry->paletteStrideBytes != pDesc.StructureByteStride) {
+        ++stats_.rejectStrideMismatch;
         return false;
     }
 
@@ -248,6 +443,11 @@ bool SkinnedMotionTracker::tryBeginSkinnedDrawImpl(ID3D11DeviceContext* context,
     key.paletteStrideBytes = pDesc.StructureByteStride;
 
     const auto match = ringCache_.recordAndMatch(key);
+    if (match.hit) {
+        ++stats_.ringHits;
+    } else {
+        ++stats_.ringMisses;
+    }
     if (match.slotIndex >= gpuSlots_.size()) {
         return false;
     }
@@ -266,6 +466,7 @@ bool SkinnedMotionTracker::tryBeginSkinnedDrawImpl(ID3D11DeviceContext* context,
 
     auto& prevSrv = gpuSlots_[match.slotIndex].srv[match.prevBufIdx];
     if (!prevSrv || gpuSlots_[match.slotIndex].byteWidth[match.prevBufIdx] != pDesc.ByteWidth) {
+        ++stats_.rejectPrevSrvMissing;
         return false;
     }
 
@@ -277,6 +478,7 @@ bool SkinnedMotionTracker::tryBeginSkinnedDrawImpl(ID3D11DeviceContext* context,
     context->VSSetShaderResources(kPrevPaletteSlot, 1u, &bindPrev);
     context->VSSetShader(entry->clonedVs.Get(), nullptr, 0u);
     outOverride.active = true;
+    ++stats_.drawsClonedActive;
     return true;
 }
 

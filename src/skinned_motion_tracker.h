@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -15,6 +16,35 @@
 #endif
 
 namespace edpe {
+
+// Number of CloneStatus enum values (Ok .. OutputLimitExceeded).
+inline constexpr size_t kSkinnedCloneStatusCount =
+    static_cast<size_t>(CloneStatus::OutputLimitExceeded) + 1u;
+static_assert(kSkinnedCloneStatusCount == 10u,
+              "Update SkinnedMotionStats::rejectByCloneStatus size to match CloneStatus enum");
+
+// Pure CPU POD telemetry snapshot for SkinnedMotionTracker (safe to copy to UI without locks).
+struct SkinnedMotionStats {
+    uint64_t drawsChecked = 0u;
+    uint64_t drawsClonedActive = 0u;
+    uint64_t ringHits = 0u;
+    uint64_t ringMisses = 0u;
+    uint32_t vsSupported = 0u;
+    uint32_t vsUnsupported = 0u;
+    uint32_t rejectNoBytecode = 0u;
+    uint32_t rejectNoSignature = 0u;
+    uint32_t rejectCloneFailed = 0u;
+    uint32_t rejectByCloneStatus[10]{};
+    uint32_t rejectCreateVsFailed = 0u;
+    uint64_t rejectStrideMismatch = 0u;
+    uint64_t rejectPrevSrvMissing = 0u;
+    uint32_t faultCount = 0u;
+    bool faultTripped = false;
+};
+
+// Formats a compact single-line diagnostic summary ("EDPE: SkinnedMotion ...")
+// omitting zero-valued rejection counters and naming non-zero CloneStatus entries via cloneStatusName().
+std::string formatSkinnedMotionSummary(const SkinnedMotionStats& stats);
 
 // Stable draw-identity key used to match a skinned draw's bone palette between frame N-1 and N.
 struct SkinnedDrawKey {
@@ -209,8 +239,10 @@ extern FaultBudget g_skinCloneFaultBudget;
 // transparently to the original vertex shader and residual_flow_pass.
 class SkinnedMotionTracker {
 public:
-    static constexpr uint32_t kCurPaletteSlot  = 38u;
-    static constexpr uint32_t kPrevPaletteSlot = 108u;
+    static constexpr uint32_t kCurPaletteSlot        = 38u;
+    static constexpr uint32_t kPrevPaletteSlot       = 108u;
+    static constexpr uint64_t kSummaryIntervalFrames = 600u;
+    static constexpr size_t   kMaxLoggedRejectVs     = 8u;
 
     struct ActiveOverride {
         bool active = false;
@@ -246,6 +278,8 @@ public:
                              int32_t baseVertex,
                              ActiveOverride& outOverride);
 
+    SkinnedMotionStats getStats() const;
+
     uint32_t frameHits() const noexcept { return ringCache_.frameHits(); }
     uint32_t frameMisses() const noexcept { return ringCache_.frameMisses(); }
 
@@ -270,7 +304,9 @@ private:
         uint32_t strideBytes[2]{};
     };
 
-    const ClonedShaderEntry* lookupOrCloneVs(ID3D11Device* device, ID3D11VertexShader* vs);
+    const ClonedShaderEntry* lookupOrCloneVs(ID3D11Device* device,
+                                             ID3D11VertexShader* vs,
+                                             std::string* outLogLine);
     bool ensureGpuSlotBuffer(ID3D11Device* device,
                              uint32_t slotIndex,
                              uint32_t bufIdx,
@@ -283,11 +319,18 @@ private:
                                  int32_t baseVertex,
                                  ActiveOverride& outOverride);
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     PaletteRingCache ringCache_;
     std::vector<GpuPaletteSlot> gpuSlots_{PaletteRingCache::kDefaultCapacity};
     std::unordered_map<ID3D11VertexShader*, ClonedShaderEntry> vsCache_;
     uint64_t vsGeneration_ = 0u;
+    SkinnedMotionStats stats_{};
+    bool wasEnabled_ = false;
+    bool loggedFirstClone_ = false;
+    bool hasSummaryFrame_ = false;
+    uint64_t lastSummaryFrame_ = 0u;
+    uint64_t lastLoggedDrawsChecked_ = 0u;
+    std::vector<uint64_t> loggedRejectHashes_;
 };
 
 #endif // _WIN32
