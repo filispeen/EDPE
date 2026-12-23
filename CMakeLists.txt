@@ -191,6 +191,7 @@ add_library(EDPE_CORE STATIC
     src/discord_rpc.cpp
     src/dittosr_pass.cpp
     src/dxbc_hash.cpp
+    src/dxbc_skin_clone.cpp
     src/fg_backend.cpp
     src/fg_integration.cpp
     src/fg_ui_pack_pass.cpp
@@ -688,6 +689,10 @@ add_test(NAME sharpen_pass COMMAND sharpen_pass_test)
 add_executable(dxbc_fanout_test tests/dxbc_fanout.cpp)
 target_link_libraries(dxbc_fanout_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME dxbc_fanout COMMAND dxbc_fanout_test)
+
+add_executable(dxbc_skin_clone_test tests/dxbc_skin_clone_test.cpp)
+target_link_libraries(dxbc_skin_clone_test PRIVATE EDPE_CORE)
+add_test(NAME dxbc_skin_clone COMMAND dxbc_skin_clone_test)
 add_executable(flare_stab_test tests/flare_stab_test.cpp)
 target_link_libraries(flare_stab_test PRIVATE EDPE_CORE d3d11 d3dcompiler)
 add_test(NAME flare_stab COMMAND flare_stab_test)
