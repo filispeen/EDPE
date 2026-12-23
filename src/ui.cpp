@@ -2922,6 +2922,26 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     setItemTooltipAllowDisabled(
                                         "Adaptively caches and reuses the distant directional sun-shadow cascade (C2) via CopyResource + SV_Depth restore when near-stationary (1/4 rate), reverting immediately to full 1/1 updates during camera motion or turns. Near/mid cascades (C0/C1) always render every frame.");
 
+                                    bool skinClone = cfg.skinnedMotionCloneEnabled;
+                                    if (toggleSwitch("Skinned Motion VS Clone (Experimental)", &skinClone, mStyle.useSwitches, mStyle, uiScale)) {
+                                        cfg.skinnedMotionCloneEnabled = skinClone;
+                                        cfg.save();
+                                    }
+                                    setItemTooltipAllowDisabled(
+                                        "Clones skinned vertex shaders with bone palette SRV at t38 to evaluate previous-frame bone transforms at t108 (diagnostic/experimental; fail-open on unsupported shaders).");
+                                    if (cfg.skinnedMotionCloneEnabled) {
+                                        const auto smStats = ContextCensusGetSkinnedMotionStats();
+                                        TextDisabledWrappedFmt(
+                                            "SkinnedMotion: vs=%u/%u (ok/rej) | active=%llu | hits=%llu misses=%llu | faults=%u%s",
+                                            smStats.vsSupported,
+                                            smStats.vsUnsupported,
+                                            static_cast<unsigned long long>(smStats.drawsClonedActive),
+                                            static_cast<unsigned long long>(smStats.ringHits),
+                                            static_cast<unsigned long long>(smStats.ringMisses),
+                                            smStats.faultCount,
+                                            smStats.faultTripped ? " [TRIPPED]" : "");
+                                    }
+
                                     const auto st = edpe::shader_opt::getStats();
                                     ImGui::TextDisabled(
                                         "ShaderOpt: compiled=0x%X failed=0x%X swaps=[tube=%llu vol=%llu ssao=%llu ibl=%llu]",
