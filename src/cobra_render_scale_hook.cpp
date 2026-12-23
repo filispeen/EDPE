@@ -134,14 +134,46 @@ struct SavedHdrEyeAdapt {
     float lum8C = 0.0f;
     float lum90 = 0.0f;
     D3D11_TEXTURE2D_DESC desc{};
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> backupTex;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> immCtx;
 };
 
-void captureHdrEyeAdaptation(
+struct EyeAdaptCaptureDiag {
+    uintptr_t hdrEffect = 0u;
+    uintptr_t oldHdrRes = 0u;
+    bool fpOk = false;
+    uintptr_t oldCobraTex = 0u;
+    uintptr_t oldD3dPtr = 0u;
+};
+
+struct PendingEyeAdaptRestore {
+    uint32_t remainingRestores = 0u;
+    uint32_t framesRemaining = 0u;
+    DWORD threadId = 0u;
+    D3D11_TEXTURE2D_DESC desc{};
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> immCtx;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> backupTex;
+
+    void clear() noexcept {
+        remainingRestores = 0u;
+        framesRemaining = 0u;
+        threadId = 0u;
+        desc = {};
+        backupTex.Reset();
+        immCtx.Reset();
+        dev.Reset();
+    }
+};
+
+uint32_t captureHdrEyeAdaptation(
     void* renderSystem,
-    std::array<SavedHdrEyeAdapt, kRenderSystemHdrEffectCount>& saved) noexcept {
-    if (!renderSystem) return;
+    std::array<SavedHdrEyeAdapt, kRenderSystemHdrEffectCount>& saved,
+    EyeAdaptCaptureDiag* outDiag0) noexcept {
+    if (outDiag0) *outDiag0 = {};
+    if (!renderSystem) return 0u;
+    uint32_t capturedTexCount = 0u;
     const uintptr_t rs = reinterpret_cast<uintptr_t>(renderSystem);
     for (size_t i = 0; i < kRenderSystemHdrEffectCount; ++i) {
         uintptr_t hdrEffect = 0u;
@@ -150,8 +182,14 @@ void captureHdrEyeAdaptation(
             !isValidUserPtr(hdrEffect)) {
             continue;
         }
-        if (!sehReadPtr(hdrEffect + kHdrEffectResourcesOff, &oldHdrRes) ||
-            !validateHdrResFingerprint(oldHdrRes)) {
+        if (i == 0u && outDiag0) outDiag0->hdrEffect = hdrEffect;
+        if (!sehReadPtr(hdrEffect + kHdrEffectResourcesOff, &oldHdrRes)) {
+            continue;
+        }
+        if (i == 0u && outDiag0) outDiag0->oldHdrRes = oldHdrRes;
+        const bool fpOk = validateHdrResFingerprint(oldHdrRes);
+        if (i == 0u && outDiag0) outDiag0->fpOk = fpOk;
+        if (!fpOk) {
             continue;
         }
 
@@ -168,10 +206,14 @@ void captureHdrEyeAdaptation(
         uintptr_t oldCobraTex = 0u;
         uintptr_t oldD3dPtr = 0u;
         if (!sehReadPtr(oldHdrRes + kHdrResAdaptedTexOff, &oldCobraTex) ||
-            !isValidUserPtr(oldCobraTex) ||
-            !sehReadPtr(oldCobraTex + kCobraResourceD3dPtrOff, &oldD3dPtr)) {
+            !isValidUserPtr(oldCobraTex)) {
             continue;
         }
+        if (i == 0u && outDiag0) outDiag0->oldCobraTex = oldCobraTex;
+        if (!sehReadPtr(oldCobraTex + kCobraResourceD3dPtrOff, &oldD3dPtr)) {
+            continue;
+        }
+        if (i == 0u && outDiag0) outDiag0->oldD3dPtr = oldD3dPtr;
 
         ID3D11Texture2D* rawOldTex = nullptr;
         D3D11_TEXTURE2D_DESC oldDesc{};
@@ -208,16 +250,18 @@ void captureHdrEyeAdaptation(
 
         immCtx->CopyResource(backupTex.Get(), oldTex.Get());
         s.desc = oldDesc;
+        s.dev = std::move(dev);
         s.backupTex = std::move(backupTex);
         s.immCtx = std::move(immCtx);
+        ++capturedTexCount;
         // oldTex released here before origRebuildRenderTargets destroys Cobra's old resource.
     }
+    return capturedTexCount;
 }
 
-uint32_t restoreHdrEyeAdaptation(
+uint32_t restoreHdrEyeAdaptationCpu(
     const std::array<SavedHdrEyeAdapt, kRenderSystemHdrEffectCount>& saved) noexcept {
-    static std::atomic<bool> s_loggedOnce{false};
-    uint32_t preservedCount = 0u;
+    uint32_t restoredCount = 0u;
     for (size_t i = 0; i < kRenderSystemHdrEffectCount; ++i) {
         const SavedHdrEyeAdapt& s = saved[i];
         if (!s.valid || !isValidUserPtr(s.hdrEffect)) continue;
@@ -242,42 +286,11 @@ uint32_t restoreHdrEyeAdaptation(
             }
         }
 
-        if (s.backupTex && s.immCtx) {
-            uintptr_t newCobraTex = 0u;
-            uintptr_t newD3dPtr = 0u;
-            if (sehReadPtr(newHdrRes + kHdrResAdaptedTexOff, &newCobraTex) &&
-                isValidUserPtr(newCobraTex) &&
-                sehReadPtr(newCobraTex + kCobraResourceD3dPtrOff, &newD3dPtr)) {
-                ID3D11Texture2D* rawNewTex = nullptr;
-                D3D11_TEXTURE2D_DESC newDesc{};
-                if (sehQueryAdaptedTex2D(newD3dPtr, &rawNewTex, &newDesc) && rawNewTex) {
-                    Microsoft::WRL::ComPtr<ID3D11Texture2D> newTex;
-                    newTex.Attach(rawNewTex);
-                    if (newDesc.Width == s.desc.Width &&
-                        newDesc.Height == s.desc.Height &&
-                        newDesc.Format == s.desc.Format &&
-                        newDesc.MipLevels == s.desc.MipLevels &&
-                        newDesc.ArraySize == s.desc.ArraySize) {
-                        s.immCtx->CopyResource(newTex.Get(), s.backupTex.Get());
-                        restoredAny = true;
-                        if (!s_loggedOnce.exchange(true, std::memory_order_acq_rel)) {
-                            wchar_t okMsg[192]{};
-                            swprintf_s(okMsg,
-                                L"EDPE [RenderScale]: eye-adaptation preserved (%ux%u fmt=%u lum=%.4f)",
-                                newDesc.Width, newDesc.Height,
-                                static_cast<unsigned>(newDesc.Format), s.lum8C);
-                            EdpeLog(okMsg);
-                        }
-                    }
-                }
-            }
-        }
-
         if (restoredAny) {
-            ++preservedCount;
+            ++restoredCount;
         }
     }
-    return preservedCount;
+    return restoredCount;
 }
 
 // Builds a 14-byte absolute jump relay (FF 25 00 00 00 00 <abs64>) near `target`
@@ -324,6 +337,8 @@ struct PendingTransition {
 
 struct HookRuntimeState {
     std::mutex mtx;
+    std::mutex eyeAdaptMtx;
+    PendingEyeAdaptRestore pendingEyeAdapt{};
     bool installAttempted = false;
     bool installed = false;
     bool failed = false;
@@ -435,11 +450,12 @@ void logScaleTransition(
     uint32_t renderH,
     double switchMs,
     bool reset,
-    uint32_t eyeAdaptPreserved) noexcept {
+    uint32_t eyeAdaptCpu,
+    uint32_t eyeAdaptCap) noexcept {
     wchar_t msg[256]{};
     swprintf_s(
         msg,
-        L"EDPE [RenderScale]: source=%hs window=%ux%u scale=%.3f->%.3f render=%ux%u switchMs=%.1f reset=%u eyeAdapt=%u",
+        L"EDPE [RenderScale]: source=%hs window=%ux%u scale=%.3f->%.3f render=%ux%u switchMs=%.1f reset=%u eyeAdapt=%u/%u",
         renderScaleSourceName(source),
         winW,
         winH,
@@ -449,13 +465,25 @@ void logScaleTransition(
         renderH,
         switchMs,
         reset ? 1u : 0u,
-        eyeAdaptPreserved);
+        eyeAdaptCpu,
+        eyeAdaptCap);
     EdpeLog(msg);
 }
 
 void __fastcall hookRenderFrame(void* renderSystem, float dt) {
     auto& rt = runtime();
     FnRenderFrame orig = rt.origRenderFrame;
+
+    if (g_eyeAdaptRestorePending.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lock(rt.eyeAdaptMtx);
+        if (rt.pendingEyeAdapt.framesRemaining > 0u) {
+            --rt.pendingEyeAdapt.framesRemaining;
+        }
+        if (rt.pendingEyeAdapt.framesRemaining == 0u || rt.pendingEyeAdapt.remainingRestores == 0u) {
+            rt.pendingEyeAdapt.clear();
+            g_eyeAdaptRestorePending.store(false, std::memory_order_release);
+        }
+    }
 
     if (!rt.stoodDown.load(std::memory_order_acquire) && renderSystem) {
         LiveCobraFields fields{};
@@ -531,8 +559,26 @@ void __fastcall hookRebuildRenderTargets(void* renderSystem) {
 
     const bool stoodDownBefore = rt.stoodDown.load(std::memory_order_acquire);
     std::array<SavedHdrEyeAdapt, kRenderSystemHdrEffectCount> savedEyeAdapt{};
+    EyeAdaptCaptureDiag diag0{};
+    uint32_t capturedTexCount = 0u;
     if (!stoodDownBefore && renderSystem) {
-        captureHdrEyeAdaptation(renderSystem, savedEyeAdapt);
+        capturedTexCount = captureHdrEyeAdaptation(renderSystem, savedEyeAdapt, &diag0);
+        if (capturedTexCount > 0u) {
+            for (size_t i = 0; i < kRenderSystemHdrEffectCount; ++i) {
+                if (savedEyeAdapt[i].backupTex && savedEyeAdapt[i].immCtx && savedEyeAdapt[i].dev) {
+                    std::lock_guard<std::mutex> lock(rt.eyeAdaptMtx);
+                    rt.pendingEyeAdapt.remainingRestores = capturedTexCount;
+                    rt.pendingEyeAdapt.framesRemaining = 4u;
+                    rt.pendingEyeAdapt.threadId = GetCurrentThreadId();
+                    rt.pendingEyeAdapt.desc = savedEyeAdapt[i].desc;
+                    rt.pendingEyeAdapt.dev = savedEyeAdapt[i].dev;
+                    rt.pendingEyeAdapt.immCtx = savedEyeAdapt[i].immCtx;
+                    rt.pendingEyeAdapt.backupTex = savedEyeAdapt[i].backupTex;
+                    g_eyeAdaptRestorePending.store(true, std::memory_order_release);
+                    break;
+                }
+            }
+        }
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -544,7 +590,7 @@ void __fastcall hookRebuildRenderTargets(void* renderSystem) {
         return;
     }
 
-    const uint32_t eyeAdaptPreserved = stoodDownBefore ? 0u : restoreHdrEyeAdaptation(savedEyeAdapt);
+    const uint32_t eyeAdaptCpu = stoodDownBefore ? 0u : restoreHdrEyeAdaptationCpu(savedEyeAdapt);
 
     LiveCobraFields post{};
     if (!readCobraFields(renderSystem, &post)) {
@@ -583,6 +629,22 @@ void __fastcall hookRebuildRenderTargets(void* renderSystem) {
         ++rt.snap.switchCount;
     }
 
+    if (capturedTexCount == 0u && std::fabs(nextScale - prevScale) > 1.0e-4f) {
+        static std::atomic<bool> s_diagLogged{false};
+        if (!s_diagLogged.exchange(true, std::memory_order_acq_rel)) {
+            wchar_t diagMsg[256]{};
+            swprintf_s(
+                diagMsg,
+                L"EDPE [RenderScale]: eyeAdapt capture miss slot0 hdrEffect=0x%llX oldHdrRes=0x%llX fpOk=%u oldCobraTex=0x%llX oldD3dPtr=0x%llX",
+                static_cast<unsigned long long>(diag0.hdrEffect),
+                static_cast<unsigned long long>(diag0.oldHdrRes),
+                diag0.fpOk ? 1u : 0u,
+                static_cast<unsigned long long>(diag0.oldCobraTex),
+                static_cast<unsigned long long>(diag0.oldD3dPtr));
+            EdpeLog(diagMsg);
+        }
+    }
+
     LiveRenderScaleHook::instance().signalTemporalReset();
     logScaleTransition(
         logSource,
@@ -594,7 +656,8 @@ void __fastcall hookRebuildRenderTargets(void* renderSystem) {
         post.renderH,
         switchMs,
         true,
-        eyeAdaptPreserved);
+        eyeAdaptCpu,
+        capturedTexCount);
 }
 
 } // namespace
@@ -756,6 +819,11 @@ bool LiveRenderScaleHook::ensureInstalled(bool allowRuntimeScan) {
 
 void LiveRenderScaleHook::shutdown() {
     auto& rt = runtime();
+    {
+        std::lock_guard<std::mutex> eaLock(rt.eyeAdaptMtx);
+        rt.pendingEyeAdapt.clear();
+        g_eyeAdaptRestorePending.store(false, std::memory_order_release);
+    }
     std::lock_guard<std::mutex> lock(rt.mtx);
     rt.stoodDown.store(true, std::memory_order_release);
     if (rt.renderFrameHook.isInstalled()) {
@@ -767,6 +835,56 @@ void LiveRenderScaleHook::shutdown() {
     rt.installed = false;
     rt.snap.active = false;
     active_.store(false, std::memory_order_release);
+}
+
+void LiveRenderScaleHook::tryRestoreEyeAdaptOnCreateTexture2D(
+    void* devicePtr, const void* descPtr, void* texPtr) noexcept {
+    if (!devicePtr || !descPtr || !texPtr) return;
+    auto& rt = runtime();
+    static std::atomic<uint32_t> s_restoreLogs{0u};
+
+    std::lock_guard<std::mutex> lock(rt.eyeAdaptMtx);
+    auto& p = rt.pendingEyeAdapt;
+    if (p.remainingRestores == 0u || !p.backupTex || !p.immCtx || !p.dev) {
+        p.clear();
+        g_eyeAdaptRestorePending.store(false, std::memory_order_release);
+        return;
+    }
+    if (GetCurrentThreadId() != p.threadId || devicePtr != p.dev.Get()) {
+        return;
+    }
+
+    const auto* desc = static_cast<const D3D11_TEXTURE2D_DESC*>(descPtr);
+    if (desc->Width != p.desc.Width ||
+        desc->Height != p.desc.Height ||
+        desc->Format != p.desc.Format ||
+        desc->MipLevels != p.desc.MipLevels ||
+        desc->ArraySize != p.desc.ArraySize ||
+        desc->SampleDesc.Count != p.desc.SampleDesc.Count ||
+        desc->Usage != D3D11_USAGE_DEFAULT ||
+        (desc->BindFlags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS)) == 0u) {
+        return;
+    }
+
+    auto* newTex = static_cast<ID3D11Texture2D*>(texPtr);
+    p.immCtx->CopyResource(newTex, p.backupTex.Get());
+    --p.remainingRestores;
+    const uint32_t w = desc->Width;
+    const uint32_t h = desc->Height;
+    const unsigned fmt = static_cast<unsigned>(desc->Format);
+    if (p.remainingRestores == 0u) {
+        p.clear();
+        g_eyeAdaptRestorePending.store(false, std::memory_order_release);
+    }
+
+    if (s_restoreLogs.fetch_add(1u, std::memory_order_relaxed) < 5u) {
+        wchar_t msg[192]{};
+        swprintf_s(
+            msg,
+            L"EDPE [RenderScale]: eye-adaptation restored on CreateTexture2D (%ux%u fmt=%u)",
+            w, h, fmt);
+        EdpeLog(msg);
+    }
 }
 
 bool LiveRenderScaleHook::requestScale(float targetScale, RenderScaleSource source) noexcept {
@@ -799,8 +917,12 @@ bool LiveRenderScaleHook::ensureInstalled(bool) {
 }
 
 void LiveRenderScaleHook::shutdown() {
+    g_eyeAdaptRestorePending.store(false, std::memory_order_release);
     active_.store(false, std::memory_order_release);
 }
+
+void LiveRenderScaleHook::tryRestoreEyeAdaptOnCreateTexture2D(
+    void*, const void*, void*) noexcept {}
 
 bool LiveRenderScaleHook::requestScale(float, RenderScaleSource) noexcept {
     return false;

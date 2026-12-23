@@ -179,6 +179,8 @@ struct LiveRenderScaleSnapshot {
     uint32_t rebuildRtRva = 0u;
 };
 
+inline std::atomic<bool> g_eyeAdaptRestorePending{false};
+
 class LiveRenderScaleHook {
 public:
     static LiveRenderScaleHook& instance() noexcept;
@@ -194,6 +196,11 @@ public:
     bool consumeTemporalResetRequested() noexcept {
         return temporalResetRequested_.exchange(false, std::memory_order_acq_rel);
     }
+    static bool hasPendingEyeAdaptRestore() noexcept {
+        return g_eyeAdaptRestorePending.load(std::memory_order_relaxed);
+    }
+    static void tryRestoreEyeAdaptOnCreateTexture2D(
+        void* device, const void* desc, void* texture) noexcept;
     LiveRenderScaleSnapshot snapshot() const noexcept;
 
 private:
