@@ -13,6 +13,7 @@
 #include "motion_pass.h"
 #include "residual_flow_pass.h"
 #include "weapon_motion.h"
+#include "skinned_motion_tracker.h"
 #include "context_state_shadow.h"
 #include "vs_cb1_cache.h"
 #include "guarded_call.h"
@@ -9689,6 +9690,10 @@ void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT co
                 edpe::station_opt::DrawWriteMaskGuard stMask(
                     context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
                 DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
+                edpe::SkinnedMotionTracker::ActiveOverride skinOverride;
+                if (immediate) {
+                    s_skinned_motion.tryBeginSkinnedDraw(context, count, 1u, start, base, skinOverride);
+                }
                 forward(context, count, start, base);
             }
         }
@@ -9834,6 +9839,7 @@ void STDMETHODCALLTYPE observedDraw(ID3D11DeviceContext* context, UINT count, UI
 }
 
 static edpe::WeaponMotionTracker s_weapon_motion;
+static edpe::SkinnedMotionTracker s_skinned_motion;
 static edpe::CelestialMotionTracker s_celestial_motion;
 static edpe::StationMotionTracker s_station_motion;
 static unsigned long long s_weapon_motion_frame = ~0ull;
@@ -9888,6 +9894,7 @@ static void beginWeaponMotionFrameIfNeeded(ID3D11DeviceContext* context, unsigne
         const bool onFoot = isEffectiveOnFoot(cur);
         s_weapon_motion.setCurrentFrame(cur);
         s_weapon_motion.beginFrame(context, w, h, nearM, nearM);
+        s_skinned_motion.beginFrame(cur);
         s_weapon_motion_on_foot = onFoot;
         s_weapon_motion_on_foot_atomic.store(s_weapon_motion_on_foot, std::memory_order_release);
         s_weapon_motion_frame = cur;
@@ -9994,6 +10001,10 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
                 edpe::station_opt::DrawWriteMaskGuard stMask(
                     context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
                 DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
+                edpe::SkinnedMotionTracker::ActiveOverride skinOverride;
+                if (immediate) {
+                    s_skinned_motion.tryBeginSkinnedDraw(context, index_count, instance_count, start_index, base_vertex, skinOverride);
+                }
                 forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
             }
         }
@@ -14486,6 +14497,7 @@ void tryMotionPair(ID3D11DeviceContext* fallback_context, unsigned long long fra
         s_emissive_rtv3_width = s_emissive_rtv3_height = 0;
         s_emissive_rtv3_frame = ~0ull;
         s_weapon_motion.shutdown();
+        s_skinned_motion.shutdown();
         s_celestial_motion.shutdown();
         s_station_motion.shutdown();
         s_weapon_motion_frame = ~0ull;
@@ -15548,6 +15560,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_emissive_rtv3_width = s_emissive_rtv3_height = 0;
         s_emissive_rtv3_frame = ~0ull;
         s_weapon_motion.shutdown();
+        s_skinned_motion.shutdown();
         s_celestial_motion.shutdown();
         s_station_motion.shutdown();
         s_weapon_motion_frame = ~0ull;
@@ -21672,6 +21685,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_emissive_rtv3_width = s_emissive_rtv3_height = 0;
         s_emissive_rtv3_frame = ~0ull;
         s_weapon_motion.shutdown();
+        s_skinned_motion.shutdown();
         s_celestial_motion.shutdown();
         s_station_motion.shutdown();
         s_weapon_motion_frame = ~0ull;
@@ -22935,6 +22949,7 @@ void ContextCensusOnVertexShaderCreated() {
     s_shadow_combined_epoch.fetch_add(1u, std::memory_order_release);
     s_vs_hash_cache_epoch.fetch_add(1u, std::memory_order_release);
     s_weapon_motion.notifyVertexShaderCreated();
+    s_skinned_motion.notifyVertexShaderCreated();
 }
 
 void ContextCensusOnPixelShaderCreated() {

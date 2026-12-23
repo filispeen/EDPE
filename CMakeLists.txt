@@ -215,6 +215,7 @@ add_library(EDPE_CORE STATIC
     src/shader_cache.cpp
     src/shader_opt.cpp
     src/sharpen_pass.cpp
+    src/skinned_motion_tracker.cpp
     src/station_opt.cpp
     src/station_opt_hooks.cpp
     src/system_info.cpp
@@ -697,6 +698,11 @@ add_test(NAME dxbc_skin_clone COMMAND dxbc_skin_clone_test)
 add_executable(dxbc_skin_clone_warp_test tests/dxbc_skin_clone_warp_test.cpp)
 target_link_libraries(dxbc_skin_clone_warp_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME dxbc_skin_clone_warp COMMAND dxbc_skin_clone_warp_test)
+
+add_executable(skinned_motion_tracker_test tests/skinned_motion_tracker_test.cpp)
+target_compile_features(skinned_motion_tracker_test PRIVATE cxx_std_20)
+target_include_directories(skinned_motion_tracker_test PRIVATE src)
+add_test(NAME skinned_motion_tracker COMMAND skinned_motion_tracker_test)
 add_executable(flare_stab_test tests/flare_stab_test.cpp)
 target_link_libraries(flare_stab_test PRIVATE EDPE_CORE d3d11 d3dcompiler)
 add_test(NAME flare_stab COMMAND flare_stab_test)

@@ -237,6 +237,7 @@ public:
         if (motionScale < 0.0f || motionScale > 2.0f) motionScale = 1.0f;
         residualFlowEnabled = GetPrivateProfileIntW(L"Motion", L"ResidualFlow", 0, path.c_str()) != 0;
         stationMotionEnabled = GetPrivateProfileIntW(L"Motion", L"StationMotion", 1, path.c_str()) != 0;
+        skinnedMotionCloneEnabled = GetPrivateProfileIntW(L"Motion", L"SkinnedMotionClone", 0, path.c_str()) != 0;
         optimizedStationsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStations", 1, path.c_str()) != 0;
         optimizedStationSunShadowsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStationSunShadows", 1, path.c_str()) != 0;
         stateFilterEnabled = GetPrivateProfileIntW(L"Optimizations", L"StateFilter", 1, path.c_str()) != 0;
@@ -583,6 +584,7 @@ public:
         appendFloat("Scale", "%.2f", motionScale);
         appendBool("ResidualFlow", residualFlowEnabled);
         appendBool("StationMotion", stationMotionEnabled);
+        appendBool("SkinnedMotionClone", skinnedMotionCloneEnabled);
         appendBool("EmissiveReactive", emissiveReactiveEnabled);
         appendFloat("EmissiveReactiveScale", "%.2f", emissiveReactiveScale);
 
@@ -1227,6 +1229,7 @@ public:
     float motionScale = 1.0f;
     bool residualFlowEnabled = false;
     bool stationMotionEnabled = true;
+    bool skinnedMotionCloneEnabled = false;
     bool optimizedStationsEnabled = true;
     bool optimizedStationSunShadowsEnabled = true;
     bool stateFilterEnabled = true;
