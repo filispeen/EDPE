@@ -51,6 +51,7 @@ constexpr uint32_t kOpContinue        = 7u;
 constexpr uint32_t kOpContinueC       = 8u;
 constexpr uint32_t kOpDefault         = 10u;
 constexpr uint32_t kOpDiscard         = 13u;
+constexpr uint32_t kOpDiv             = 14u;
 constexpr uint32_t kOpDp2             = 15u;
 constexpr uint32_t kOpDp3             = 16u;
 constexpr uint32_t kOpDp4             = 17u;
@@ -58,15 +59,31 @@ constexpr uint32_t kOpElse            = 18u;
 constexpr uint32_t kOpEndIf           = 21u;
 constexpr uint32_t kOpEndLoop         = 22u;
 constexpr uint32_t kOpEndSwitch       = 23u;
+constexpr uint32_t kOpEq              = 24u;
+constexpr uint32_t kOpExp             = 25u;
+constexpr uint32_t kOpFrc             = 26u;
 constexpr uint32_t kOpFtoi            = 27u;
 constexpr uint32_t kOpFtou            = 28u;
+constexpr uint32_t kOpGe              = 29u;
 constexpr uint32_t kOpIadd            = 30u;
 constexpr uint32_t kOpIf              = 31u;
+constexpr uint32_t kOpIeq             = 32u;
+constexpr uint32_t kOpIge             = 33u;
+constexpr uint32_t kOpIlt             = 34u;
+constexpr uint32_t kOpImad            = 35u;
+constexpr uint32_t kOpImax            = 36u;
+constexpr uint32_t kOpImin            = 37u;
 constexpr uint32_t kOpImul            = 38u;
+constexpr uint32_t kOpIne             = 39u;
+constexpr uint32_t kOpIneg            = 40u;
 constexpr uint32_t kOpIshl            = 41u;
+constexpr uint32_t kOpIshr            = 42u;
 constexpr uint32_t kOpItof            = 43u;
 constexpr uint32_t kOpLd              = 45u;
+constexpr uint32_t kOpLdMs            = 46u;
+constexpr uint32_t kOpLog             = 47u;
 constexpr uint32_t kOpLoop            = 48u;
+constexpr uint32_t kOpLt              = 49u;
 constexpr uint32_t kOpMad             = 50u;
 constexpr uint32_t kOpMin             = 51u;
 constexpr uint32_t kOpMax             = 52u;
@@ -74,16 +91,37 @@ constexpr uint32_t kOpCustomData      = 53u;
 constexpr uint32_t kOpMov             = 54u;
 constexpr uint32_t kOpMovc            = 55u;
 constexpr uint32_t kOpMul             = 56u;
+constexpr uint32_t kOpNe              = 57u;
+constexpr uint32_t kOpNop             = 58u;
+constexpr uint32_t kOpNot             = 59u;
+constexpr uint32_t kOpOr              = 60u;
+constexpr uint32_t kOpResinfo         = 61u;
 constexpr uint32_t kOpRet             = 62u;
 constexpr uint32_t kOpRetC            = 63u;
+constexpr uint32_t kOpRoundNe         = 64u;
+constexpr uint32_t kOpRoundNi         = 65u;
+constexpr uint32_t kOpRoundPi         = 66u;
+constexpr uint32_t kOpRoundZ          = 67u;
 constexpr uint32_t kOpRsq             = 68u;
-constexpr uint32_t kOpSincos          = 77u;
-constexpr uint32_t kOpSqrt            = 72u;
+constexpr uint32_t kOpSample          = 69u;
+constexpr uint32_t kOpSampleC         = 70u;
+constexpr uint32_t kOpSampleCLz       = 71u;
+constexpr uint32_t kOpSampleL         = 72u;
+constexpr uint32_t kOpSampleD         = 73u;
+constexpr uint32_t kOpSampleB         = 74u;
+constexpr uint32_t kOpSqrt            = 75u;
 constexpr uint32_t kOpSwitch          = 76u;
+constexpr uint32_t kOpSincos          = 77u;
 constexpr uint32_t kOpUdiv            = 78u;
+constexpr uint32_t kOpUlt             = 79u;
+constexpr uint32_t kOpUge             = 80u;
 constexpr uint32_t kOpUmul            = 81u;
+constexpr uint32_t kOpUmad            = 82u;
+constexpr uint32_t kOpUmax            = 83u;
+constexpr uint32_t kOpUmin            = 84u;
 constexpr uint32_t kOpUshr            = 85u;
 constexpr uint32_t kOpUtof            = 86u;
+constexpr uint32_t kOpXor             = 87u;
 constexpr uint32_t kOpDclResource     = 88u;
 constexpr uint32_t kOpDclConstantBuf  = 89u;
 constexpr uint32_t kOpDclSampler      = 90u;
@@ -96,12 +134,24 @@ constexpr uint32_t kOpDclOutputSiv    = 103u;
 constexpr uint32_t kOpDclTemps        = 104u;
 constexpr uint32_t kOpDclIndexTemp    = 105u;
 constexpr uint32_t kOpDclGlobalFlags  = 106u;
+constexpr uint32_t kOpBufinfo         = 121u;
+constexpr uint32_t kOpRcp             = 129u;
+constexpr uint32_t kOpF32tof16        = 130u;
+constexpr uint32_t kOpF16tof32        = 131u;
 constexpr uint32_t kOpUaddc           = 132u;
 constexpr uint32_t kOpUsubb           = 133u;
-constexpr uint32_t kOpRcp             = 140u;
+constexpr uint32_t kOpCountbits       = 134u;
+constexpr uint32_t kOpFirstbitHi      = 135u;
+constexpr uint32_t kOpFirstbitLo      = 136u;
+constexpr uint32_t kOpFirstbitShi     = 137u;
+constexpr uint32_t kOpUbfe            = 138u;
+constexpr uint32_t kOpIbfe            = 139u;
+constexpr uint32_t kOpBfi             = 140u;
+constexpr uint32_t kOpBfrev           = 141u;
 constexpr uint32_t kOpSwapc           = 142u;
 constexpr uint32_t kOpDclResourceRaw  = 161u;
 constexpr uint32_t kOpDclResourceStr  = 162u;
+constexpr uint32_t kOpLdRaw           = 165u;
 constexpr uint32_t kOpLdStructured    = 167u;
 
 // Operand types
@@ -146,7 +196,119 @@ bool isDeclarationOpcode(uint32_t op) noexcept {
            op == kOpCustomData ||
            op == kOpDclResourceRaw ||
            op == kOpDclResourceStr ||
-           (op >= 147u && op <= 164u);
+           (op >= 143u && op <= 162u);
+}
+
+const char* sm5OpcodeName(uint32_t op) noexcept {
+    switch (op) {
+        case kOpAdd:         return "add";
+        case kOpAnd:         return "and";
+        case kOpBreak:       return "break";
+        case kOpBreakC:      return "breakc";
+        case kOpCall:        return "call";
+        case kOpCallC:       return "callc";
+        case kOpCase:        return "case";
+        case kOpContinue:    return "continue";
+        case kOpContinueC:   return "continuec";
+        case kOpDefault:     return "default";
+        case kOpDiscard:     return "discard";
+        case kOpDiv:         return "div";
+        case kOpDp2:         return "dp2";
+        case kOpDp3:         return "dp3";
+        case kOpDp4:         return "dp4";
+        case kOpElse:        return "else";
+        case kOpEndIf:       return "endif";
+        case kOpEndLoop:     return "endloop";
+        case kOpEndSwitch:   return "endswitch";
+        case kOpEq:          return "eq";
+        case kOpExp:         return "exp";
+        case kOpFrc:         return "frc";
+        case kOpFtoi:        return "ftoi";
+        case kOpFtou:        return "ftou";
+        case kOpGe:          return "ge";
+        case kOpIadd:        return "iadd";
+        case kOpIf:          return "if";
+        case kOpIeq:         return "ieq";
+        case kOpIge:         return "ige";
+        case kOpIlt:         return "ilt";
+        case kOpImad:        return "imad";
+        case kOpImax:        return "imax";
+        case kOpImin:        return "imin";
+        case kOpImul:        return "imul";
+        case kOpIne:         return "ine";
+        case kOpIneg:        return "ineg";
+        case kOpIshl:        return "ishl";
+        case kOpIshr:        return "ishr";
+        case kOpItof:        return "itof";
+        case kOpLd:          return "ld";
+        case kOpLdMs:        return "ld_ms";
+        case kOpLog:         return "log";
+        case kOpLoop:        return "loop";
+        case kOpLt:          return "lt";
+        case kOpMad:         return "mad";
+        case kOpMin:         return "min";
+        case kOpMax:         return "max";
+        case kOpMov:         return "mov";
+        case kOpMovc:        return "movc";
+        case kOpMul:         return "mul";
+        case kOpNe:          return "ne";
+        case kOpNop:         return "nop";
+        case kOpNot:         return "not";
+        case kOpOr:          return "or";
+        case kOpResinfo:     return "resinfo";
+        case kOpRet:         return "ret";
+        case kOpRetC:        return "retc";
+        case kOpRoundNe:     return "round_ne";
+        case kOpRoundNi:     return "round_ni";
+        case kOpRoundPi:     return "round_pi";
+        case kOpRoundZ:      return "round_z";
+        case kOpRsq:         return "rsq";
+        case kOpSample:      return "sample";
+        case kOpSampleC:     return "sample_c";
+        case kOpSampleCLz:   return "sample_c_lz";
+        case kOpSampleL:     return "sample_l";
+        case kOpSampleD:     return "sample_d";
+        case kOpSampleB:     return "sample_b";
+        case kOpSqrt:        return "sqrt";
+        case kOpSwitch:      return "switch";
+        case kOpSincos:      return "sincos";
+        case kOpUdiv:        return "udiv";
+        case kOpUlt:         return "ult";
+        case kOpUge:         return "uge";
+        case kOpUmul:        return "umul";
+        case kOpUmad:        return "umad";
+        case kOpUmax:        return "umax";
+        case kOpUmin:        return "umin";
+        case kOpUshr:        return "ushr";
+        case kOpUtof:        return "utof";
+        case kOpXor:         return "xor";
+        case kOpBufinfo:     return "bufinfo";
+        case kOpRcp:         return "rcp";
+        case kOpF32tof16:    return "f32tof16";
+        case kOpF16tof32:    return "f16tof32";
+        case kOpUaddc:       return "uaddc";
+        case kOpUsubb:       return "usubb";
+        case kOpCountbits:   return "countbits";
+        case kOpFirstbitHi:  return "firstbit_hi";
+        case kOpFirstbitLo:  return "firstbit_lo";
+        case kOpFirstbitShi: return "firstbit_shi";
+        case kOpUbfe:        return "ubfe";
+        case kOpIbfe:        return "ibfe";
+        case kOpBfi:         return "bfi";
+        case kOpBfrev:       return "bfrev";
+        case kOpSwapc:       return "swapc";
+        case kOpLdRaw:       return "ld_raw";
+        case kOpLdStructured:return "ld_structured";
+        default:             return nullptr;
+    }
+}
+
+std::string formatSm5Opcode(uint32_t op) {
+    const char* name = sm5OpcodeName(op);
+    if (name) {
+        return std::to_string(op) + "(" + name + ")";
+    }
+    return std::to_string(op);
 }
 
 bool isControlFlowOpcode(uint32_t op) noexcept {
@@ -527,28 +689,65 @@ bool isWhitelistedSkinningOpcode(uint32_t opcode) noexcept {
     switch (opcode) {
         case kOpAdd:
         case kOpAnd:
+        case kOpDiv:
         case kOpDp2:
         case kOpDp3:
         case kOpDp4:
+        case kOpEq:
+        case kOpFrc:
         case kOpFtoi:
         case kOpFtou:
+        case kOpGe:
         case kOpIadd:
+        case kOpIeq:
+        case kOpIge:
+        case kOpIlt:
+        case kOpImad:
+        case kOpImax:
+        case kOpImin:
         case kOpImul:
+        case kOpIne:
+        case kOpIneg:
         case kOpIshl:
+        case kOpIshr:
         case kOpItof:
         case kOpLd:
+        case kOpLt:
         case kOpMad:
         case kOpMin:
         case kOpMax:
         case kOpMov:
         case kOpMovc:
         case kOpMul:
-        case kOpRcp:
+        case kOpNe:
+        case kOpNot:
+        case kOpOr:
+        case kOpRoundNe:
+        case kOpRoundNi:
+        case kOpRoundPi:
+        case kOpRoundZ:
         case kOpRsq:
         case kOpSqrt:
+        case kOpUlt:
+        case kOpUge:
         case kOpUmul:
+        case kOpUmad:
+        case kOpUmax:
+        case kOpUmin:
         case kOpUshr:
         case kOpUtof:
+        case kOpXor:
+        case kOpRcp:
+        case kOpF32tof16:
+        case kOpF16tof32:
+        case kOpCountbits:
+        case kOpFirstbitHi:
+        case kOpFirstbitLo:
+        case kOpFirstbitShi:
+        case kOpUbfe:
+        case kOpIbfe:
+        case kOpBfi:
+        case kOpBfrev:
         case kOpLdStructured:
             return true;
         default:
@@ -1073,15 +1272,22 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
     std::vector<uint32_t> writtenTemps;
     std::unordered_set<uint32_t> writtenTempSet;
 
+    std::vector<uint32_t> badOpcodes;
+    std::unordered_set<uint32_t> badOpcodeSet;
+    int cfOrOperandFailInst = -1;
+
     for (size_t i = 0u; i < insts.size(); ++i) {
         if (!inSkinSlice[i]) continue;
         if (firstSliceInst < 0) firstSliceInst = static_cast<int>(i);
         const auto& di = insts[i];
         if (!isWhitelistedSkinningOpcode(di.opcode)) {
-            return fail(CloneStatus::UnsupportedOpcode, "Non-whitelisted opcode in skinning slice");
+            if (badOpcodeSet.insert(di.opcode).second) {
+                badOpcodes.push_back(di.opcode);
+            }
+            continue;
         }
-        if (di.cfDepth != 0 || di.hasUnsupportedOperand) {
-            return fail(CloneStatus::UnsupportedOpcode, "Control flow or unsupported operand in skinning slice");
+        if ((di.cfDepth != 0 || di.hasUnsupportedOperand) && cfOrOperandFailInst < 0) {
+            cfOrOperandFailInst = static_cast<int>(i);
         }
         if (di.readsPalette) sliceReadsPalette = true;
         ++sliceInstCount;
@@ -1094,6 +1300,28 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
         }
     }
 
+    if (!badOpcodes.empty()) {
+        std::string msg = "Non-whitelisted opcode in skinning slice: ";
+        constexpr size_t kMaxDiagOpcodes = 8u;
+        const size_t limit = std::min(badOpcodes.size(), kMaxDiagOpcodes);
+        for (size_t k = 0u; k < limit; ++k) {
+            if (k > 0u) msg += ", ";
+            msg += formatSm5Opcode(badOpcodes[k]);
+        }
+        if (badOpcodes.size() > kMaxDiagOpcodes) {
+            msg += ", ...";
+        }
+        return fail(CloneStatus::UnsupportedOpcode, msg.c_str());
+    }
+
+    if (cfOrOperandFailInst >= 0) {
+        const auto& di = insts[static_cast<size_t>(cfOrOperandFailInst)];
+        std::string msg = "Control flow or unsupported operand in skinning slice (op=" +
+            formatSm5Opcode(di.opcode) + ", cfDepth=" + std::to_string(di.cfDepth) +
+            ", unsupOp=" + (di.hasUnsupportedOperand ? "1" : "0") + ")";
+        return fail(CloneStatus::UnsupportedOpcode, msg.c_str());
+    }
+
     if (!sliceReadsPalette || firstSliceInst < 0) {
         return fail(CloneStatus::NoSkinningPalette, "Skinning slice does not read target bone palette");
     }
@@ -1101,7 +1329,8 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
     // Reject any control-flow opcode spanning [firstSliceInst .. anchorInst]
     for (int i = firstSliceInst; i <= anchor.anchorInst; ++i) {
         if (insts[i].isControlFlow) {
-            return fail(CloneStatus::UnsupportedOpcode, "Control flow spans skinning slice");
+            const std::string msg = "Control flow spans skinning slice (op=" + formatSm5Opcode(insts[i].opcode) + ")";
+            return fail(CloneStatus::UnsupportedOpcode, msg.c_str());
         }
     }
 

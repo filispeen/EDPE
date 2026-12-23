@@ -9901,7 +9901,6 @@ static void beginWeaponMotionFrameIfNeeded(ID3D11DeviceContext* context, unsigne
         const bool onFoot = isEffectiveOnFoot(cur);
         s_weapon_motion.setCurrentFrame(cur);
         s_weapon_motion.beginFrame(context, w, h, nearM, nearM);
-        s_skinned_motion.beginFrame(cur);
         s_weapon_motion_on_foot = onFoot;
         s_weapon_motion_on_foot_atomic.store(s_weapon_motion_on_foot, std::memory_order_release);
         s_weapon_motion_frame = cur;
@@ -20340,6 +20339,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         s_pacing_state_bits.store(bits, std::memory_order_release);
         last_present_frame.store(frame, std::memory_order_relaxed);
         edpe::setCrashFrameNumber(frame);
+        s_skinned_motion.beginFrame(frame + 1ull);
     }
     if (!(flags & DXGI_PRESENT_TEST) && observed_swap_chain == swap_chain) {
         int finished_pair = -1;
