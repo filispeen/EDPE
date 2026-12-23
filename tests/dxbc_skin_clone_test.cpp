@@ -147,6 +147,95 @@ std::vector<uint8_t> makeSyntheticSkinningVs(bool includePalette,
     return wrapDxbc(buildMinimalOsgn(), t);
 }
 
+// Synthetic Cobra-style SM5 VS:
+//   mov r4.xyz, l(0,0,0)
+//   if_nz v1.x
+//     loop
+//       breakc_z v1.x
+//       ld_structured r0..r2, v1.x, 0/16/32, t38
+//       dp4 r4.xyz, ...
+//     endloop
+//   else
+//     mov r4.xyz, v0.xyz
+//   endif
+//   add r4.xyz, r4.xyz, l(0,0,0)   <-- anchor at cfDepth == 0
+//   dp4 o0.xyzw, r4, cb0[0..3]
+std::vector<uint8_t> makeSyntheticCobraCfSkinningVs(bool useSwitchInstead) {
+    std::vector<uint32_t> t;
+    t.push_back(0x00010050u); // vs_5_0
+    t.push_back(0u);          // token count patched below
+
+    // dcl_constantbuffer cb0[4], immediateIndexed
+    t.insert(t.end(), {0x04000059u, 0x00208E46u, 0u, 4u});
+    // dcl_resource_structured t38, 48
+    t.insert(t.end(), {0x040000A2u, 0x00107000u, 38u, 48u});
+    // dcl_input v0.xyz; dcl_input v1.x; dcl_output_siv o0.xyzw, position; dcl_temps 6
+    t.insert(t.end(), {0x0300005Fu, 0x00101072u, 0u});
+    t.insert(t.end(), {0x0300005Fu, 0x00101012u, 1u});
+    t.insert(t.end(), {0x04000067u, 0x001020F2u, 0u, 1u});
+    t.insert(t.end(), {0x02000068u, 6u});
+
+    // mov r4.xyz, l(0,0,0,0)
+    t.insert(t.end(), {0x08000036u, 0x00100072u, 4u, 0x00004002u, 0u, 0u, 0u, 0u});
+    // mov r3.xyz, v0.xyzx ; mov r3.w, l(1.0)
+    t.insert(t.end(), {0x05000036u, 0x00100072u, 3u, 0x00101246u, 0u});
+    t.insert(t.end(), {0x08000036u, 0x00100082u, 3u, 0x00004002u, 0u, 0u, 0u, 0x3F800000u});
+
+    if (useSwitchInstead) {
+        // switch v1.x (76) ; case l(1) (5) ; ... ; break (2) ; endswitch (23)
+        t.insert(t.end(), {0x0300004Cu, 0x0010100Au, 1u});
+        t.insert(t.end(), {0x03000005u, 0x00004001u, 1u});
+        t.insert(t.end(), {0x090000A7u, 0x001000F2u, 0u, 0x0010100Au, 1u, 0x00004001u, 0u, 0x00107E46u, 38u});
+        t.insert(t.end(), {0x090000A7u, 0x001000F2u, 1u, 0x0010100Au, 1u, 0x00004001u, 16u, 0x00107E46u, 38u});
+        t.insert(t.end(), {0x090000A7u, 0x001000F2u, 2u, 0x0010100Au, 1u, 0x00004001u, 32u, 0x00107E46u, 38u});
+        t.insert(t.end(), {0x07000011u, 0x00100012u, 4u, 0x00100E46u, 0u, 0x00100E46u, 3u});
+        t.insert(t.end(), {0x07000011u, 0x00100022u, 4u, 0x00100E46u, 1u, 0x00100E46u, 3u});
+        t.insert(t.end(), {0x07000011u, 0x00100042u, 4u, 0x00100E46u, 2u, 0x00100E46u, 3u});
+        t.push_back(0x01000002u); // break
+        t.push_back(0x01000017u); // endswitch
+    } else {
+        // if_nz v1.x (cfDepth=1)
+        t.insert(t.end(), {0x0304001Fu, 0x0010100Au, 1u});
+        //   loop (cfDepth=2)
+        t.push_back(0x01000030u);
+        //     breakc_z v1.x
+        t.insert(t.end(), {0x03000003u, 0x0010100Au, 1u});
+        //     ld_structured r0..r2, v1.x, l(0/16/32), t38.xyzw
+        t.insert(t.end(), {0x090000A7u, 0x001000F2u, 0u, 0x0010100Au, 1u, 0x00004001u, 0u, 0x00107E46u, 38u});
+        t.insert(t.end(), {0x090000A7u, 0x001000F2u, 1u, 0x0010100Au, 1u, 0x00004001u, 16u, 0x00107E46u, 38u});
+        t.insert(t.end(), {0x090000A7u, 0x001000F2u, 2u, 0x0010100Au, 1u, 0x00004001u, 32u, 0x00107E46u, 38u});
+        //     dp4 r5.x/y/z, r0..r2, r3
+        t.insert(t.end(), {0x07000011u, 0x00100012u, 5u, 0x00100E46u, 0u, 0x00100E46u, 3u});
+        t.insert(t.end(), {0x07000011u, 0x00100022u, 5u, 0x00100E46u, 1u, 0x00100E46u, 3u});
+        t.insert(t.end(), {0x07000011u, 0x00100042u, 5u, 0x00100E46u, 2u, 0x00100E46u, 3u});
+        //     add r4.xyz, r4.xyzx, r5.xyzx
+        t.insert(t.end(), {0x07000000u, 0x00100072u, 4u, 0x00100246u, 4u, 0x00100246u, 5u});
+        //   endloop
+        t.push_back(0x01000016u);
+        // else
+        t.push_back(0x01000012u);
+        //   mov r4.xyz, v0.xyzx
+        t.insert(t.end(), {0x05000036u, 0x00100072u, 4u, 0x00101246u, 0u});
+        // endif
+        t.push_back(0x01000015u);
+    }
+
+    // Top-level (cfDepth == 0) anchor: add r4.xyz, r4.xyzx, l(0,0,0,0)
+    t.insert(t.end(), {0x0A000000u, 0x00100072u, 4u, 0x00100246u, 4u, 0x00004002u, 0u, 0u, 0u, 0u});
+    // mov r4.w, l(1.0)
+    t.insert(t.end(), {0x08000036u, 0x00100082u, 4u, 0x00004002u, 0u, 0u, 0u, 0x3F800000u});
+
+    // dp4 o0.xyzw, r4.xyzw, cb0[0..3].xyzw
+    t.insert(t.end(), {0x08000011u, 0x00102012u, 0u, 0x00100E46u, 4u, 0x00208E46u, 0u, 0u});
+    t.insert(t.end(), {0x08000011u, 0x00102022u, 0u, 0x00100E46u, 4u, 0x00208E46u, 0u, 1u});
+    t.insert(t.end(), {0x08000011u, 0x00102042u, 0u, 0x00100E46u, 4u, 0x00208E46u, 0u, 2u});
+    t.insert(t.end(), {0x08000011u, 0x00102082u, 0u, 0x00100E46u, 4u, 0x00208E46u, 0u, 3u});
+    t.push_back(0x0100003Eu); // ret
+
+    t[1] = static_cast<uint32_t>(t.size());
+    return wrapDxbc(buildMinimalOsgn(), t);
+}
+
 bool verifyDxbcMd5(const std::vector<uint8_t>& dxbc) {
     if (dxbc.size() < 32u) return false;
     unsigned char digest[16]{};
@@ -348,6 +437,40 @@ int main() {
         }
     }
 
+    // 6e. Cobra-style structured CF (if/else + loop/breakc at depth 2, anchorCfDepth == 0) succeeds
+    {
+        const auto dxbc = makeSyntheticCobraCfSkinningVs(false);
+        edpe::SkinCloneConfig cfg{};
+        edpe::SkinCloneResult res{};
+        const auto st = edpe::cloneSkinningVertexShader(dxbc, cfg, res);
+        if (st != edpe::CloneStatus::Ok) {
+            std::fprintf(stderr, "FAIL: expected Ok for Cobra-style CF skinning VS, got %s (%s)\n",
+                         edpe::cloneStatusName(st), res.diagnostic.c_str());
+            return 27;
+        }
+        if (!verifyDxbcMd5(res.clonedDxbc)) {
+            std::fprintf(stderr, "FAIL: cloned Cobra-style CF VS MD5 mismatch\n");
+            return 28;
+        }
+        if (!containsAscii(res.clonedDxbc, "EDPE_SKIN_DELTA")) {
+            std::fprintf(stderr, "FAIL: cloned Cobra-style CF VS missing EDPE_SKIN_DELTA\n");
+            return 29;
+        }
+    }
+
+    // 6f. Negative: switch/case inside slice even at anchorCfDepth == 0 -> UnsupportedOpcode
+    {
+        const auto dxbc = makeSyntheticCobraCfSkinningVs(true);
+        edpe::SkinCloneConfig cfg{};
+        edpe::SkinCloneResult res{};
+        const auto st = edpe::cloneSkinningVertexShader(dxbc, cfg, res);
+        if (st != edpe::CloneStatus::UnsupportedOpcode) {
+            std::fprintf(stderr, "FAIL: expected UnsupportedOpcode for switch in slice, got %s\n",
+                         edpe::cloneStatusName(st));
+            return 30;
+        }
+    }
+
 #ifdef _WIN32
     // 7. Real D3DCompile + D3DDisassemble 4-bone skinning VS test
     {
@@ -365,6 +488,7 @@ int main() {
                 float3 pos : POSITION;
                 uint4  idx : BLENDINDICES;
                 float4 wgt : BLENDWEIGHT;
+                float3 offset : TEXCOORD0;
             };
             struct VSOut {
                 float4 svPos : SV_Position;
@@ -378,6 +502,7 @@ int main() {
                     float3 p = float3(dot(m.r0, p4), dot(m.r1, p4), dot(m.r2, p4));
                     skinned += p * v.wgt[i];
                 }
+                skinned += v.offset;
                 VSOut o;
                 o.svPos = mul(float4(skinned, 1.0), g_ViewProj);
                 return o;
@@ -442,6 +567,83 @@ int main() {
         if (edpe::cloneSkinningVertexShader(inSpan, cfg, res) != edpe::CloneStatus::NoSkinningPalette) {
             std::fprintf(stderr, "FAIL: D3DCompile rigid VS should return NoSkinningPalette\n");
             return 26;
+        }
+    }
+
+    // 9. Real D3DCompile + D3DDisassemble Cobra-style [branch] if / [loop] for skinning VS
+    {
+        const char* hlslCfSkin = R"HLSL(
+            struct BoneMat {
+                float4 r0;
+                float4 r1;
+                float4 r2;
+            };
+            StructuredBuffer<BoneMat> g_Bones : register(t38);
+            cbuffer PerFrame : register(b0) {
+                float4x4 g_ViewProj;
+            };
+            struct VSIn {
+                float3 pos : POSITION;
+                uint   packedIdx : BLENDINDICES0;
+                uint   boneCount : BLENDINDICES1;
+                float4 wgt : BLENDWEIGHT;
+            };
+            struct VSOut {
+                float4 svPos : SV_Position;
+            };
+            VSOut main(VSIn v) {
+                float3 skinned = float3(0.0, 0.0, 0.0);
+                [branch]
+                if (v.boneCount > 0u) {
+                    [loop]
+                    for (uint i = 0u; i < v.boneCount; ++i) {
+                        uint idx = (v.packedIdx >> (i * 8u)) & 0xFFu;
+                        BoneMat m = g_Bones[idx];
+                        float4 p4 = float4(v.pos, 1.0);
+                        float3 p = float3(dot(m.r0, p4), dot(m.r1, p4), dot(m.r2, p4));
+                        skinned += p * v.wgt[i & 3u];
+                    }
+                } else {
+                    skinned = v.pos;
+                }
+                VSOut o;
+                o.svPos = mul(float4(skinned, 1.0), g_ViewProj);
+                return o;
+            }
+        )HLSL";
+
+        ComPtr<ID3DBlob> vsBlob, errBlob;
+        if (FAILED(D3DCompile(hlslCfSkin, std::strlen(hlslCfSkin), nullptr, nullptr, nullptr,
+                              "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vsBlob, &errBlob))) {
+            std::fprintf(stderr, "FAIL: D3DCompile CF skin VS failed\n");
+            return 31;
+        }
+        const std::span<const uint8_t> inSpan(
+            static_cast<const uint8_t*>(vsBlob->GetBufferPointer()),
+            vsBlob->GetBufferSize());
+        edpe::SkinCloneConfig cfg{};
+        edpe::SkinCloneResult res{};
+        const auto st = edpe::cloneSkinningVertexShader(inSpan, cfg, res);
+        if (st != edpe::CloneStatus::Ok) {
+            std::fprintf(stderr, "FAIL: D3DCompile CF skin VS clone failed: %s (%s)\n",
+                         edpe::cloneStatusName(st), res.diagnostic.c_str());
+            return 32;
+        }
+        if (!verifyDxbcMd5(res.clonedDxbc)) {
+            std::fprintf(stderr, "FAIL: cloned D3DCompile CF VS MD5 mismatch\n");
+            return 33;
+        }
+        ComPtr<ID3DBlob> disasm;
+        if (FAILED(D3DDisassemble(res.clonedDxbc.data(), res.clonedDxbc.size(), 0, nullptr, &disasm)) || !disasm) {
+            std::fprintf(stderr, "FAIL: D3DDisassemble rejected cloned CF DXBC\n");
+            return 34;
+        }
+        const std::string asmText(static_cast<const char*>(disasm->GetBufferPointer()),
+                                  disasm->GetBufferSize());
+        if (asmText.find("t108") == std::string::npos ||
+            asmText.find("EDPE_SKIN_DELTA") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: CF disassembly missing t108 or EDPE_SKIN_DELTA:\n%s\n", asmText.c_str());
+            return 35;
         }
     }
 #endif
