@@ -146,6 +146,7 @@ Replaces simple diff-only UI extraction with live native-resolution draw redirec
 | `[RenderDoc]` | `EnableAnnotations` / `ForceAnnotations` | `1` / `0` | D3D11/D3D12/Vulkan debug markers (`ForceAnnotations=1` forces markers even without `renderdoc.dll`) |
 | `[Input]` | `WrapDirectInputMouse` / `WrapDirectInputKeyboard` | `1` / `1` (`0` on Wine) | DirectInput8 isolation when ImGui menu is open |
 | `[Proxy]` | `ChainDxgiDll` | *(empty)* | Optional chained DXGI DLL (e.g. `dxgi_reshade.dll`) loaded via `LoadChainedOrSystemDll` |
+| `[Proxy]` | `ChainD3D11Dll` | `1` | Create the game device through a `d3d11.dll` in the game folder (EDHM / 3Dmigoto) and hook the real device underneath it; `0` = always use the system DLL |
 | `[LoadingScreen]` | `DancerEnabled` / `DancerSpin` / `DancerAllHolograms` / `DancerSpeed` | `1` / `1` / `0` / `1.0` | Custom animated loading-screen hologram mesh replacer controls |
 | `[Diagnostics]` | `CameraTrace` / `CameraTraceMaxFrames` / `CameraTraceMvReadback` / `CameraTraceOnFootOnly` | `0` / `300` / `0` / `1` | Frame-by-frame camera/MV trace logging (also overridable via `EDPE_CAMERA_TRACE*` env vars) |
 | `[Discord]` | `Enabled` / `ShowDetails` | `1` / `0` | Discord Rich Presence integration and upscaler/resolution detail toggle |

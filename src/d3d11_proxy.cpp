@@ -450,6 +450,79 @@ void maybeDumpDevShader(edpe::ShaderDumpStage stage, uint64_t hash,
     EdpeLog(msg);
 }
 
+// Cooperative chaining with a d3d11.dll wrapper in the game folder (EDHM / 3Dmigoto).
+// The wrapper sits between the game and EDPE: the game talks to the wrapper, and EDPE
+// hooks the real device underneath it, so every device pointer EDPE compares is real.
+std::atomic<void*> s_local_create_device{nullptr};
+std::atomic<void*> s_local_create_device_and_swap_chain{nullptr};
+
+bool localD3D11Chained() {
+    return s_local_create_device.load(std::memory_order_acquire) != nullptr ||
+        s_local_create_device_and_swap_chain.load(std::memory_order_acquire) != nullptr;
+}
+
+// True when `proc` lives in a DLL located in the game executable's own folder.
+bool isGameFolderProc(void* proc) {
+    HMODULE owner = nullptr;
+    if (!proc || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(proc), &owner)) return false;
+    wchar_t dll[MAX_PATH]{};
+    wchar_t exe[MAX_PATH]{};
+    const DWORD dllLen = GetModuleFileNameW(owner, dll, MAX_PATH);
+    const DWORD exeLen = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (!dllLen || dllLen >= MAX_PATH || !exeLen || exeLen >= MAX_PATH) return false;
+    wchar_t* dllName = wcsrchr(dll, L'\\');
+    wchar_t* exeName = wcsrchr(exe, L'\\');
+    if (!dllName || !exeName) return false;
+    *dllName = L'\0';
+    *exeName = L'\0';
+    return _wcsicmp(dll, exe) == 0;
+}
+
+// 3Dmigoto forwards IDXGIDevice to the real device, whose identity is the real ID3D11Device.
+Microsoft::WRL::ComPtr<ID3D11Device> unwrapD3D11Device(ID3D11Device* device) {
+    Microsoft::WRL::ComPtr<ID3D11Device> real(device);
+    if (!device || !localD3D11Chained()) return real;
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+    Microsoft::WRL::ComPtr<ID3D11Device> inner;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && dxgi &&
+        SUCCEEDED(dxgi.As(&inner)) && inner) {
+        real = inner;
+    }
+    return real;
+}
+
+// EDHM substitutes HUD pixel shaders. Remember the hash of the shader the game asked for so
+// EDPE's HUD classification still recognises it; bytecode and digest tags stay the real ones.
+thread_local std::uint64_t t_game_pixel_shader_hash = 0;
+std::atomic<CreatePixelShaderFn> original_wrapper_create_pixel_shader{nullptr};
+
+HRESULT STDMETHODCALLTYPE wrapperCreatePixelShader(ID3D11Device* device,
+    const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
+    ID3D11PixelShader** shader) {
+    const std::uint64_t previous = t_game_pixel_shader_hash;
+    t_game_pixel_shader_hash = (bytecode && size) ? EdpeShaderHash(bytecode, size) : 0;
+    const HRESULT result = original_wrapper_create_pixel_shader.load(std::memory_order_acquire)(
+        device, bytecode, size, linkage, shader);
+    t_game_pixel_shader_hash = previous;
+    return result;
+}
+
+void hookWrapperPixelShaderCreation(ID3D11Device* wrapper) {
+    constexpr size_t pixel_slot = 15;
+    void** table = *reinterpret_cast<void***>(wrapper);
+    auto forward = reinterpret_cast<CreatePixelShaderFn>(table[pixel_slot]);
+    if (forward == &wrapperCreatePixelShader) return;
+    original_wrapper_create_pixel_shader.store(forward, std::memory_order_release);
+    DWORD old_protection = 0;
+    if (!VirtualProtect(table + pixel_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) return;
+    InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(table + pixel_slot),
+        reinterpret_cast<void*>(&wrapperCreatePixelShader));
+    DWORD ignored = 0;
+    VirtualProtect(table + pixel_slot, sizeof(void*), old_protection, &ignored);
+}
+
 HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
     const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
     ID3D11PixelShader** shader) {
@@ -472,7 +545,9 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
             (*shader)->SetPrivateData(kEdpeLoadingHoloPsGuid, sizeof(tag), &tag);
         }
         const auto hash = EdpeShaderHash(bytecode, size);
-        (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
+        // HUD classification keys on the shader the game asked for; everything else on the real bytecode.
+        const std::uint64_t tagHash = t_game_pixel_shader_hash ? t_game_pixel_shader_hash : hash;
+        (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(tagHash), &tagHash);
         maybeDumpDevShader(edpe::ShaderDumpStage::Pixel, hash, bytecode, size);
         edpe::shader_opt::onPixelShaderCreated(
             device, hash, *shader, original_create_pixel_shader.load(std::memory_order_acquire));
@@ -725,6 +800,11 @@ void ResetPrimaryD3D11Device() {
 
 void hookShaderCreation(ID3D11Device* device) {
     if (!device) return;
+    const auto real = unwrapD3D11Device(device);
+    if (real.Get() != device) {
+        hookWrapperPixelShaderCreation(device);
+        device = real.Get();
+    }
     void** table = *reinterpret_cast<void***>(device);
     if (!retain_vertex_bytecode.load(std::memory_order_relaxed) && armShaderProbe()) {
         retain_vertex_bytecode.store(true, std::memory_order_relaxed);
@@ -941,6 +1021,12 @@ void hookShaderCreation(ID3D11Device* device) {
 
 void processDeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, UINT flags, D3D_FEATURE_LEVEL featureLevel) {
     if (!device) return;
+    const auto real = unwrapD3D11Device(device);
+    if (real.Get() != device) {
+        hookShaderCreation(device);
+        device = real.Get();
+        context = nullptr; // the caller's context is the wrapper's; use the real immediate context
+    }
 
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> immContext;
     if (context) {
@@ -1089,10 +1175,18 @@ void installD3D11Hooks() {
             reinterpret_cast<void*>(&EdpeD3D11CreateDevice), &s_orig_d3d11)) {
         EdpeLog(L"EDPE: D3D11CreateDevice IAT hook installed in main executable");
     }
+    const bool chainLocal = edpe::Config::instance().chainD3D11Dll;
+    if (chainLocal && isGameFolderProc(s_orig_d3d11)) {
+        s_local_create_device.store(s_orig_d3d11, std::memory_order_release);
+        EdpeLog(L"EDPE: chaining game-folder d3d11.dll (EDHM / 3Dmigoto)");
+    }
     static void* s_orig_d3d11_sc = nullptr;
     if (patchIatEntry(gameExe, "d3d11.dll", "D3D11CreateDeviceAndSwapChain",
             reinterpret_cast<void*>(&EdpeD3D11CreateDeviceAndSwapChain), &s_orig_d3d11_sc)) {
         EdpeLog(L"EDPE: D3D11CreateDeviceAndSwapChain IAT hook installed in main executable");
+    }
+    if (chainLocal && isGameFolderProc(s_orig_d3d11_sc)) {
+        s_local_create_device_and_swap_chain.store(s_orig_d3d11_sc, std::memory_order_release);
     }
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
@@ -1170,8 +1264,12 @@ extern "C" HRESULT WINAPI EdpeD3D11CreateDevice(
     const HMODULE system_d3d11 = resolveRealSystemD3D11();
     if (!system_d3d11) return HRESULT_FROM_WIN32(GetLastError());
 
-    const auto create_device = resolveD3D11CreateProc<decltype(&D3D11CreateDevice)>(
+    auto create_device = resolveD3D11CreateProc<decltype(&D3D11CreateDevice)>(
         system_d3d11, "D3D11CreateDevice", fromRenderDoc);
+    // Outer call only: the wrapper's own nested call must reach the system DLL.
+    if (void* local = s_local_create_device.load(std::memory_order_acquire); local && !fromRenderDoc) {
+        create_device = reinterpret_cast<decltype(create_device)>(local);
+    }
     if (!create_device) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
 
     if (fromRenderDoc) {
@@ -1226,8 +1324,11 @@ extern "C" HRESULT WINAPI EdpeD3D11CreateDeviceAndSwapChain(
     const HMODULE system_d3d11 = resolveRealSystemD3D11();
     if (!system_d3d11) return HRESULT_FROM_WIN32(GetLastError());
 
-    const auto create_device_and_swap_chain = resolveD3D11CreateProc<decltype(&D3D11CreateDeviceAndSwapChain)>(
+    auto create_device_and_swap_chain = resolveD3D11CreateProc<decltype(&D3D11CreateDeviceAndSwapChain)>(
         system_d3d11, "D3D11CreateDeviceAndSwapChain", fromRenderDoc);
+    if (void* local = s_local_create_device_and_swap_chain.load(std::memory_order_acquire); local && !fromRenderDoc) {
+        create_device_and_swap_chain = reinterpret_cast<decltype(create_device_and_swap_chain)>(local);
+    }
     if (!create_device_and_swap_chain) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
 
     if (fromRenderDoc) {

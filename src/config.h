@@ -376,6 +376,7 @@ public:
         while (!chainVal.empty() && std::iswspace(chainVal.front())) chainVal.erase(chainVal.begin());
         while (!chainVal.empty() && std::iswspace(chainVal.back())) chainVal.pop_back();
         chainDxgiDll = std::move(chainVal);
+        chainD3D11Dll = GetPrivateProfileIntW(L"Proxy", L"ChainD3D11Dll", 1, path.c_str()) != 0;
 
         loadingScreenDancer = GetPrivateProfileIntW(L"LoadingScreen", L"DancerEnabled", 1, path.c_str()) != 0;
         loadingScreenDancerSpin = GetPrivateProfileIntW(L"LoadingScreen", L"DancerSpin", 1, path.c_str()) != 0;
@@ -666,6 +667,7 @@ public:
 
         appendSection("Proxy");
         appendWide("ChainDxgiDll", chainDxgiDll.c_str());
+        appendBool("ChainD3D11Dll", chainD3D11Dll);
 
         appendSection("LoadingScreen");
         appendBool("DancerEnabled", loadingScreenDancer);
@@ -1359,6 +1361,7 @@ public:
     bool wrapDirectInputKeyboard = !isRunningUnderWine();
 
     std::wstring chainDxgiDll;
+    bool chainD3D11Dll = true; // Forward device creation to a d3d11.dll in the game folder (EDHM / 3Dmigoto)
 
     bool loadingScreenDancer = true;
     bool loadingScreenDancerSpin = true;

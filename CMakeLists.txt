@@ -781,6 +781,23 @@ add_test(NAME proxy_smoke COMMAND proxy_smoke $<TARGET_FILE:EDPE_DXGI> $<TARGET_
 add_test(NAME proxy_shader_probe COMMAND proxy_smoke $<TARGET_FILE:EDPE_DXGI> $<TARGET_FILE_DIR:proxy_smoke>/edpe.log shader-probe)
 set_tests_properties(proxy_smoke proxy_shader_probe PROPERTIES RUN_SERIAL TRUE)
 
+# [Proxy] ChainD3D11Dll: a stand-in wrapper d3d11.dll sits next to the test executable, as EDHM does in game.
+add_library(d3d11_chain_wrapper SHARED tests/d3d11_chain_wrapper.cpp)
+target_link_libraries(d3d11_chain_wrapper PRIVATE d3dcompiler)
+target_link_options(d3d11_chain_wrapper PRIVATE "/EXPORT:D3D11CreateDevice=ChainTestCreateDevice")
+add_executable(d3d11_chain_test tests/d3d11_chain_test.cpp)
+target_include_directories(d3d11_chain_test PRIVATE src)
+target_link_libraries(d3d11_chain_test PRIVATE d3d11 d3dcompiler)
+add_dependencies(d3d11_chain_test d3d11_chain_wrapper)
+set_target_properties(d3d11_chain_wrapper PROPERTIES OUTPUT_NAME d3d11
+    ARCHIVE_OUTPUT_NAME d3d11_chain_wrapper)
+set_target_properties(d3d11_chain_test PROPERTIES OUTPUT_NAME elitedangerous_d3d11_chain_test)
+set_target_properties(d3d11_chain_wrapper d3d11_chain_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/d3d11_chain$<0:>")
+add_test(NAME d3d11_chain COMMAND d3d11_chain_test $<TARGET_FILE:EDPE_DXGI> chain)
+add_test(NAME d3d11_chain_off COMMAND d3d11_chain_test $<TARGET_FILE:EDPE_DXGI> off)
+set_tests_properties(d3d11_chain d3d11_chain_off PROPERTIES RUN_SERIAL TRUE)
+
 set(EDPE_STAGE "${CMAKE_CURRENT_BINARY_DIR}/stage")
 add_custom_target(proxy_stage ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "${EDPE_STAGE}"
