@@ -69,7 +69,7 @@ bool createBoneBuffer(ID3D11Device* device,
 
 int main() {
     const char* vsSource = R"HLSL(
-        StructuredBuffer<float3x4> g_Bones : register(t38);
+        StructuredBuffer<row_major float3x4> g_Bones : register(t38);
         cbuffer PerFrame : register(b0) {
             row_major float4x4 g_ViewProj;
         };

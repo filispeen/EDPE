@@ -261,7 +261,7 @@ int main() {
     // 7. Real D3DCompile + D3DDisassemble 4-bone skinning VS test
     {
         const char* hlslSkin = R"HLSL(
-            StructuredBuffer<float3x4> g_Bones : register(t38);
+            StructuredBuffer<row_major float3x4> g_Bones : register(t38);
             cbuffer PerFrame : register(b0) {
                 float4x4 g_ViewProj;
             };
