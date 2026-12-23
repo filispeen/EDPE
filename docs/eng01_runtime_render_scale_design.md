@@ -131,9 +131,9 @@ Opt-in прапорець: `[Experimental] LiveRenderScale=1` у `edpe.ini`.
 - **Виявлена причина ~1-секундного спалаху яскравості при перемиканні:**
   - Усередині `RebuildRenderTargets` (`0x28D70A0`) Cobra викликає `HdrEffect::resize` (`0x3595B60`) для кожного `HdrEffect*` у `renderSystem + 0x118 + i*8` (`i = 0..3`).
   - При зміні розмірів `HdrEffect::resize` знищує старий `HdrPostProcessResources` (`0xB40` B за `*(hdrEffect + 0xD8)`) і створює новий (`0x358D9B0`), скидаючи:
-    - CPU `m_currentLuminance` (`+0x8C`) і `m_adaptedLuminance` (`+0x90`) у `0.0001f` (`0x38D1B717`).
-    - GPU 24-байтний `ID3D11Buffer` eye adaptation (`*(hdrRes + 0xA60)` → `*(cobraBuf + 0x140)`) у нулі (`0x557C530`).
+    - CPU `m_currentLuminance` (`+0x8C`) і `m_adaptedLuminance` (`+0x90`, лишається `0.0001f` за замовчуванням) у `0.0001f` (`0x38D1B717`).
+    - GPU **`6×1` `ID3D11Texture2D`** eye adaptation (`*(hdrRes + 0xA60)` → `*(cobraTex + 0x140)`, `SysMemPitch=24B`, створена за `0x359291C..0x35929B5`) у нулі (`0x557C530`).
 - **Виправлення (`src/cobra_render_scale_hook.h/.cpp`, zero new hooks, fail-open):**
-  - До `origRebuildRenderTargets` зберігаються `+0x8C`, `+0x90` та GPU-копія 24-байтного буфера (`CopyResource` у тимчасовий `D3D11_USAGE_DEFAULT` буфер; `oldBuf` відпускається до виклику `orig`) після перевірки відбитка `+0x80=0.0001f`, `+0x84=10000.0f`, `+0x88=5000.0f`.
-  - Після `origRebuildRenderTargets`, якщо `newHdrRes != oldHdrRes` і відбиток збігається, відновлюються `+0x8C`, `+0x90` та вміст 24-байтного GPU-буфера; у лог додано `eyeAdapt=%u`.
+  - До `origRebuildRenderTargets` зберігаються `+0x8C`, `+0x90` та GPU-копія `6×1` `ID3D11Texture2D` (`CopyResource` у тимчасову `D3D11_USAGE_DEFAULT` текстуру; `oldTex` відпускається до виклику `orig`) після перевірки відбитка `+0x80=0.0001f`, `+0x84=10000.0f`, `+0x88=5000.0f`.
+  - Після `origRebuildRenderTargets`, якщо `newHdrRes != oldHdrRes` і відбиток збігається, незалежно відновлюються `+0x8C` (якщо `> 0.0001f`), `+0x90` (якщо `> 0.0001f`) та вміст `6×1` `ID3D11Texture2D`; у лог додано `eyeAdapt=%u` і одноразовий запис `eye-adaptation preserved (...)`.
   - Будь-яка невідповідність відбитка чи SEH-помилка тихо пропускає відновлення без інкременту лічильника fault'ів.

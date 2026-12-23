@@ -78,27 +78,32 @@ bool sehWriteU8(uintptr_t addr, uint8_t val) noexcept {
     }
 }
 
-bool sehQueryBuffer24(
+bool sehQueryAdaptedTex2D(
     uintptr_t d3dResAddr,
-    ID3D11Buffer** outBuf,
-    D3D11_BUFFER_DESC* outDesc) noexcept {
-    if (!outBuf || !outDesc || !isValidUserPtr(d3dResAddr)) return false;
-    *outBuf = nullptr;
+    ID3D11Texture2D** outTex,
+    D3D11_TEXTURE2D_DESC* outDesc) noexcept {
+    if (!outTex || !outDesc || !isValidUserPtr(d3dResAddr)) return false;
+    *outTex = nullptr;
     *outDesc = {};
     __try {
         IUnknown* unk = reinterpret_cast<IUnknown*>(d3dResAddr);
-        ID3D11Buffer* buf = nullptr;
-        const HRESULT hr = unk->QueryInterface(__uuidof(ID3D11Buffer), reinterpret_cast<void**>(&buf));
-        if (FAILED(hr) || !buf) {
+        ID3D11Texture2D* tex = nullptr;
+        const HRESULT hr = unk->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex));
+        if (FAILED(hr) || !tex) {
             return false;
         }
-        D3D11_BUFFER_DESC desc{};
-        buf->GetDesc(&desc);
-        if (desc.ByteWidth != kHdrAdaptedBufBytes || desc.Usage != D3D11_USAGE_DEFAULT) {
-            buf->Release();
+        D3D11_TEXTURE2D_DESC desc{};
+        tex->GetDesc(&desc);
+        if (desc.Width < 1u || desc.Width > 16u ||
+            desc.Height < 1u || desc.Height > 16u ||
+            desc.MipLevels != 1u ||
+            desc.ArraySize != 1u ||
+            desc.SampleDesc.Count != 1u ||
+            desc.Usage != D3D11_USAGE_DEFAULT) {
+            tex->Release();
             return false;
         }
-        *outBuf = buf;
+        *outTex = tex;
         *outDesc = desc;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -128,8 +133,8 @@ struct SavedHdrEyeAdapt {
     uintptr_t oldHdrRes = 0u;
     float lum8C = 0.0f;
     float lum90 = 0.0f;
-    D3D11_BUFFER_DESC desc{};
-    Microsoft::WRL::ComPtr<ID3D11Buffer> backupBuf;
+    D3D11_TEXTURE2D_DESC desc{};
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> backupTex;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> immCtx;
 };
 
@@ -160,36 +165,40 @@ void captureHdrEyeAdaptation(
             s.hasLum = true;
         }
 
-        uintptr_t oldCobraBuf = 0u;
+        uintptr_t oldCobraTex = 0u;
         uintptr_t oldD3dPtr = 0u;
-        if (!sehReadPtr(oldHdrRes + kHdrResAdaptedBufOff, &oldCobraBuf) ||
-            !isValidUserPtr(oldCobraBuf) ||
-            !sehReadPtr(oldCobraBuf + kCobraResourceD3dPtrOff, &oldD3dPtr)) {
+        if (!sehReadPtr(oldHdrRes + kHdrResAdaptedTexOff, &oldCobraTex) ||
+            !isValidUserPtr(oldCobraTex) ||
+            !sehReadPtr(oldCobraTex + kCobraResourceD3dPtrOff, &oldD3dPtr)) {
             continue;
         }
 
-        ID3D11Buffer* rawOldBuf = nullptr;
-        D3D11_BUFFER_DESC oldDesc{};
-        if (!sehQueryBuffer24(oldD3dPtr, &rawOldBuf, &oldDesc) || !rawOldBuf) {
+        ID3D11Texture2D* rawOldTex = nullptr;
+        D3D11_TEXTURE2D_DESC oldDesc{};
+        if (!sehQueryAdaptedTex2D(oldD3dPtr, &rawOldTex, &oldDesc) || !rawOldTex) {
             continue;
         }
-        Microsoft::WRL::ComPtr<ID3D11Buffer> oldBuf;
-        oldBuf.Attach(rawOldBuf);
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> oldTex;
+        oldTex.Attach(rawOldTex);
 
         Microsoft::WRL::ComPtr<ID3D11Device> dev;
-        oldBuf->GetDevice(&dev);
+        oldTex->GetDevice(&dev);
         if (!dev) continue;
 
-        D3D11_BUFFER_DESC backupDesc{};
-        backupDesc.ByteWidth = oldDesc.ByteWidth;
+        D3D11_TEXTURE2D_DESC backupDesc{};
+        backupDesc.Width = oldDesc.Width;
+        backupDesc.Height = oldDesc.Height;
+        backupDesc.MipLevels = oldDesc.MipLevels;
+        backupDesc.ArraySize = oldDesc.ArraySize;
+        backupDesc.Format = oldDesc.Format;
+        backupDesc.SampleDesc = oldDesc.SampleDesc;
         backupDesc.Usage = D3D11_USAGE_DEFAULT;
         backupDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         backupDesc.CPUAccessFlags = 0u;
-        backupDesc.MiscFlags = oldDesc.MiscFlags;
-        backupDesc.StructureByteStride = oldDesc.StructureByteStride;
+        backupDesc.MiscFlags = 0u;
 
-        Microsoft::WRL::ComPtr<ID3D11Buffer> backupBuf;
-        if (FAILED(dev->CreateBuffer(&backupDesc, nullptr, &backupBuf)) || !backupBuf) {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> backupTex;
+        if (FAILED(dev->CreateTexture2D(&backupDesc, nullptr, &backupTex)) || !backupTex) {
             continue;
         }
 
@@ -197,16 +206,17 @@ void captureHdrEyeAdaptation(
         dev->GetImmediateContext(&immCtx);
         if (!immCtx) continue;
 
-        immCtx->CopyResource(backupBuf.Get(), oldBuf.Get());
+        immCtx->CopyResource(backupTex.Get(), oldTex.Get());
         s.desc = oldDesc;
-        s.backupBuf = std::move(backupBuf);
+        s.backupTex = std::move(backupTex);
         s.immCtx = std::move(immCtx);
-        // oldBuf released here before origRebuildRenderTargets destroys Cobra's old resource.
+        // oldTex released here before origRebuildRenderTargets destroys Cobra's old resource.
     }
 }
 
 uint32_t restoreHdrEyeAdaptation(
     const std::array<SavedHdrEyeAdapt, kRenderSystemHdrEffectCount>& saved) noexcept {
+    static std::atomic<bool> s_loggedOnce{false};
     uint32_t preservedCount = 0u;
     for (size_t i = 0; i < kRenderSystemHdrEffectCount; ++i) {
         const SavedHdrEyeAdapt& s = saved[i];
@@ -221,30 +231,43 @@ uint32_t restoreHdrEyeAdaptation(
         }
 
         bool restoredAny = false;
-        if (s.hasLum &&
-            std::isfinite(s.lum8C) && s.lum8C > 0.0001f &&
-            std::isfinite(s.lum90) && s.lum90 > 0.0001f) {
-            const bool w8C = sehWriteFloat(newHdrRes + kHdrResCurrentLumOff, s.lum8C);
-            const bool w90 = sehWriteFloat(newHdrRes + kHdrResAdaptedLumOff, s.lum90);
-            restoredAny = (w8C && w90);
+        if (s.hasLum && std::isfinite(s.lum8C) && s.lum8C > 0.0001f) {
+            if (sehWriteFloat(newHdrRes + kHdrResCurrentLumOff, s.lum8C)) {
+                restoredAny = true;
+            }
+        }
+        if (s.hasLum && std::isfinite(s.lum90) && s.lum90 > 0.0001f) {
+            if (sehWriteFloat(newHdrRes + kHdrResAdaptedLumOff, s.lum90)) {
+                restoredAny = true;
+            }
         }
 
-        if (s.backupBuf && s.immCtx) {
-            uintptr_t newCobraBuf = 0u;
+        if (s.backupTex && s.immCtx) {
+            uintptr_t newCobraTex = 0u;
             uintptr_t newD3dPtr = 0u;
-            if (sehReadPtr(newHdrRes + kHdrResAdaptedBufOff, &newCobraBuf) &&
-                isValidUserPtr(newCobraBuf) &&
-                sehReadPtr(newCobraBuf + kCobraResourceD3dPtrOff, &newD3dPtr)) {
-                ID3D11Buffer* rawNewBuf = nullptr;
-                D3D11_BUFFER_DESC newDesc{};
-                if (sehQueryBuffer24(newD3dPtr, &rawNewBuf, &newDesc) && rawNewBuf) {
-                    Microsoft::WRL::ComPtr<ID3D11Buffer> newBuf;
-                    newBuf.Attach(rawNewBuf);
-                    if (newDesc.ByteWidth == s.desc.ByteWidth &&
-                        newDesc.MiscFlags == s.desc.MiscFlags &&
-                        newDesc.StructureByteStride == s.desc.StructureByteStride) {
-                        s.immCtx->CopyResource(newBuf.Get(), s.backupBuf.Get());
+            if (sehReadPtr(newHdrRes + kHdrResAdaptedTexOff, &newCobraTex) &&
+                isValidUserPtr(newCobraTex) &&
+                sehReadPtr(newCobraTex + kCobraResourceD3dPtrOff, &newD3dPtr)) {
+                ID3D11Texture2D* rawNewTex = nullptr;
+                D3D11_TEXTURE2D_DESC newDesc{};
+                if (sehQueryAdaptedTex2D(newD3dPtr, &rawNewTex, &newDesc) && rawNewTex) {
+                    Microsoft::WRL::ComPtr<ID3D11Texture2D> newTex;
+                    newTex.Attach(rawNewTex);
+                    if (newDesc.Width == s.desc.Width &&
+                        newDesc.Height == s.desc.Height &&
+                        newDesc.Format == s.desc.Format &&
+                        newDesc.MipLevels == s.desc.MipLevels &&
+                        newDesc.ArraySize == s.desc.ArraySize) {
+                        s.immCtx->CopyResource(newTex.Get(), s.backupTex.Get());
                         restoredAny = true;
+                        if (!s_loggedOnce.exchange(true, std::memory_order_acq_rel)) {
+                            wchar_t okMsg[192]{};
+                            swprintf_s(okMsg,
+                                L"EDPE [RenderScale]: eye-adaptation preserved (%ux%u fmt=%u lum=%.4f)",
+                                newDesc.Width, newDesc.Height,
+                                static_cast<unsigned>(newDesc.Format), s.lum8C);
+                            EdpeLog(okMsg);
+                        }
                     }
                 }
             }

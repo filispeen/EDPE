@@ -31,9 +31,8 @@ inline constexpr size_t kHdrResMaxLumConstOff       = 0x84u;  // float maxLum (1
 inline constexpr size_t kHdrResKneeLumConstOff      = 0x88u;  // float kneeLum (5000.0f)
 inline constexpr size_t kHdrResCurrentLumOff        = 0x8Cu;  // float m_currentLuminance
 inline constexpr size_t kHdrResAdaptedLumOff        = 0x90u;  // float m_adaptedLuminance
-inline constexpr size_t kHdrResAdaptedBufOff        = 0xA60u; // CobraResource* adapted luminance buf
-inline constexpr size_t kCobraResourceD3dPtrOff     = 0x140u; // IUnknown* ID3D11Buffer
-inline constexpr uint32_t kHdrAdaptedBufBytes       = 24u;    // 6 x float initial zeroed buffer (0x557C530)
+inline constexpr size_t kHdrResAdaptedTexOff        = 0xA60u; // CobraResource* 6x1 adapted luminance Texture2D
+inline constexpr size_t kCobraResourceD3dPtrOff     = 0x140u; // IUnknown* ID3D11Texture2D (SysMemPitch=24B)
 
 // gfxState offsets
 inline constexpr size_t kGfxStateRequestedSsaaOff = 0x3564u; // float requestedSSAAMultiplier
