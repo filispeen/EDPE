@@ -113,7 +113,6 @@ inline constexpr UiCompositeEarlyOutResult evaluateUiCompositeEarlyOut(
     const bool multNeutral = (mult[0] >= 0.999f && mult[1] >= 0.999f && mult[2] >= 0.999f);
 
     if (hasUiSmaa) {
-        res.transmittance = sat(ui[3]);
         res.uiRaw[0] = max0(ui[0] - blackFloor[0] * res.transmittance);
         res.uiRaw[1] = max0(ui[1] - blackFloor[1] * res.transmittance);
         res.uiRaw[2] = max0(ui[2] - blackFloor[2] * res.transmittance);

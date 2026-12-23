@@ -232,7 +232,6 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     bool earlyOut = false;
     if (hasUiSmaa != 0u) {
         ui = tUi.Load(p);
-        transmittance = saturate(ui.a);
 #ifndef EDPE_NO_LDS
         float3 blackFloor = gsUiBlackFloor;
 #else
@@ -502,7 +501,6 @@ float4 ps_main(VSOut pin) : SV_Target {
     bool earlyOut = false;
     if (hasUiSmaa != 0u) {
         ui = tUi.Load(p);
-        transmittance = saturate(ui.a);
         float3 blackFloor = sampleUiBlackFloor();
         uiRaw = max(ui.rgb - blackFloor * transmittance, 0.0);
         earlyOut = (debugView == 0 && all(uiRaw <= 1e-4) && all(hdrUi.rgb <= 1e-5) && transmittance >= 0.999 && all(mult >= 0.999));

@@ -123,13 +123,13 @@ void testCompositeEarlyOutForUiSmaa() {
     const float blackFloor[3] = {0.02f, 0.02f, 0.02f};
     const float emptyHdr[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 
-    // 1. Outer SMAA-blended HUD pixel: raw tHdrUi is empty (0,0,0,1), tUi has blended color & alpha.
+    // 1. Outer SMAA-blended HUD pixel: raw tHdrUi is empty (0,0,0,1), tUi has blended RGB (tUi.a is always 1.0 from tonemap).
     // Must NOT early-out when hasUiSmaa=true, MUST early-out when hasUiSmaa=false.
     {
-        const float smaaUi[4] = {0.35f, 0.15f, 0.0f, 0.75f};
+        const float smaaUi[4] = {0.35f, 0.15f, 0.0f, 1.0f};
         const auto withSmaa = evaluateUiCompositeEarlyOut(emptyHdr, smaaUi, blackFloor, neutralMult, true, false);
         expect(!withSmaa.earlyOut, "SMAA outer pixel must not early-out when hasUiSmaa=1");
-        expect(std::fabs(withSmaa.transmittance - 0.75f) < 1e-6f, "hasUiSmaa=1 uses saturate(tUi.a) as transmittance");
+        expect(std::fabs(withSmaa.transmittance - 1.0f) < 1e-6f, "hasUiSmaa=1 preserves saturate(hdrUi.a) transmittance");
         expect(withSmaa.uiRaw[0] > 0.3f && withSmaa.uiRaw[1] > 0.1f, "hasUiSmaa=1 preserves blended uiRaw");
 
         const auto withoutSmaa = evaluateUiCompositeEarlyOut(emptyHdr, smaaUi, blackFloor, neutralMult, false, false);
@@ -137,14 +137,18 @@ void testCompositeEarlyOutForUiSmaa() {
         expect(std::fabs(withoutSmaa.transmittance - 1.0f) < 1e-6f, "hasUiSmaa=0 uses saturate(hdrUi.a)");
     }
 
-    // 2. Outer SMAA-blended emissive edge where alpha remains 1.0 (RGB-only anti-aliasing).
+    // 2. Translucent HUD backdrop (e.g. station menu): hdrUi.a < 1.0 while tUi.a == 1.0 from tonemap reissue.
+    // Must NOT early-out and MUST preserve hdrUi.a transmittance in both modes.
     {
-        const float smaaRgbOnly[4] = {0.35f, 0.15f, 0.0f, 1.0f};
-        const auto withSmaa = evaluateUiCompositeEarlyOut(emptyHdr, smaaRgbOnly, blackFloor, neutralMult, true, false);
-        expect(!withSmaa.earlyOut, "SMAA RGB-only outer edge must not early-out when hasUiSmaa=1");
+        const float backdropHdr[4] = {0.0f, 0.0f, 0.0f, 0.35f};
+        const float backdropUi[4] = {blackFloor[0], blackFloor[1], blackFloor[2], 1.0f};
+        const auto withSmaa = evaluateUiCompositeEarlyOut(backdropHdr, backdropUi, blackFloor, neutralMult, true, false);
+        expect(!withSmaa.earlyOut, "translucent HUD backdrop must not early-out when hasUiSmaa=1");
+        expect(std::fabs(withSmaa.transmittance - 0.35f) < 1e-6f, "hasUiSmaa=1 keeps hdrUi.a transmittance (does not overwrite with tUi.a=1)");
 
-        const auto withoutSmaa = evaluateUiCompositeEarlyOut(emptyHdr, smaaRgbOnly, blackFloor, neutralMult, false, false);
-        expect(withoutSmaa.earlyOut, "hasUiSmaa=0 still early-outs on RGB-only outer edge");
+        const auto withoutSmaa = evaluateUiCompositeEarlyOut(backdropHdr, backdropUi, blackFloor, neutralMult, false, false);
+        expect(!withoutSmaa.earlyOut, "translucent HUD backdrop must not early-out when hasUiSmaa=0");
+        expect(std::fabs(withoutSmaa.transmittance - 0.35f) < 1e-6f, "hasUiSmaa=0 keeps hdrUi.a transmittance");
     }
 
     // 3. Empty pixel with tUi == (blackFloor, 1.0) must early-out in BOTH modes (no background noise).
@@ -159,16 +163,17 @@ void testCompositeEarlyOutForUiSmaa() {
         expect(withoutSmaa.earlyOut, "empty pixel at blackFloor must early-out when hasUiSmaa=0");
     }
 
-    // 4. debugView bypasses early-out in both modes and reports SMAA transmittance when hasUiSmaa=1.
+    // 4. debugView bypasses early-out in both modes and preserves hdrUi.a transmittance.
     {
-        const float smaaUi[4] = {0.35f, 0.15f, 0.0f, 0.75f};
-        const auto dbgSmaa = evaluateUiCompositeEarlyOut(emptyHdr, smaaUi, blackFloor, neutralMult, true, true);
+        const float backdropHdr[4] = {0.0f, 0.0f, 0.0f, 0.40f};
+        const float smaaUi[4] = {0.35f, 0.15f, 0.0f, 1.0f};
+        const auto dbgSmaa = evaluateUiCompositeEarlyOut(backdropHdr, smaaUi, blackFloor, neutralMult, true, true);
         expect(!dbgSmaa.earlyOut, "debugView never early-outs with hasUiSmaa=1");
-        expect(std::fabs(dbgSmaa.transmittance - 0.75f) < 1e-6f, "debugView with hasUiSmaa=1 uses tUi.a");
+        expect(std::fabs(dbgSmaa.transmittance - 0.40f) < 1e-6f, "debugView with hasUiSmaa=1 preserves hdrUi.a");
 
-        const auto dbgNoSmaa = evaluateUiCompositeEarlyOut(emptyHdr, smaaUi, blackFloor, neutralMult, false, true);
+        const auto dbgNoSmaa = evaluateUiCompositeEarlyOut(backdropHdr, smaaUi, blackFloor, neutralMult, false, true);
         expect(!dbgNoSmaa.earlyOut, "debugView never early-outs with hasUiSmaa=0");
-        expect(std::fabs(dbgNoSmaa.transmittance - 1.0f) < 1e-6f, "debugView with hasUiSmaa=0 uses hdrUi.a");
+        expect(std::fabs(dbgNoSmaa.transmittance - 0.40f) < 1e-6f, "debugView with hasUiSmaa=0 preserves hdrUi.a");
     }
 }
 
