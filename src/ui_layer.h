@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include "ui_smaa_pass.h"
 
 #ifdef _WIN32
 #include <d3d11.h>
@@ -287,10 +286,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> weaponsLdrSrv_;
     WeaponsLayerFrameState weaponsState_{};
     bool isWeaponsTonemapReissuing_ = false;
-
-    // Compute SMAA 1x для ізольованого шару HUD:
-    UiSmaaPass uiSmaa_;
-    bool smaaReadyThisFrame_ = false;
 
     // Збережений контекст для відновлення:
     D3D11_VIEWPORT savedViewports_[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};

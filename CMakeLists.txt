@@ -411,8 +411,6 @@ add_library(EDPE_DXGI SHARED
     src/station_motion.cpp
     src/ui_layer.cpp
     src/ui_layer.h
-    src/ui_smaa_pass.cpp
-    src/ui_smaa_pass.h
     src/shaders/ui_layer_composite_cs.hlsl
     src/jitter_logger.cpp
     src/jitter_debug_pass.cpp
@@ -678,12 +676,6 @@ add_executable(ui_composite_test tests/ui_composite_test.cpp)
 target_compile_definitions(ui_composite_test PRIVATE EDPE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(ui_composite_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME ui_composite COMMAND ui_composite_test)
-add_executable(ui_smaa_pass_test tests/ui_smaa_pass_test.cpp)
-target_compile_features(ui_smaa_pass_test PRIVATE cxx_std_20)
-target_compile_definitions(ui_smaa_pass_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_include_directories(ui_smaa_pass_test PRIVATE src)
-target_link_libraries(ui_smaa_pass_test PRIVATE d3dcompiler)
-add_test(NAME ui_smaa_pass COMMAND ui_smaa_pass_test)
 
 add_executable(ui_weapons_layer_test tests/ui_weapons_layer_test.cpp)
 target_compile_features(ui_weapons_layer_test PRIVATE cxx_std_20)

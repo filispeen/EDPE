@@ -844,7 +844,6 @@ bool UiLayer::initialize(ID3D11Device* device) {
         device_->CreateDepthStencilState(&dsd, &noDepthState_);
     }
 
-    uiSmaa_.initialize(device);
     return true;
 }
 
@@ -880,8 +879,6 @@ void UiLayer::shutdown() {
     zeroBloomTex_.Reset();
     zeroBloomSrv_.Reset();
 
-    uiSmaa_.shutdown();
-    smaaReadyThisFrame_ = false;
 
     hdrLayerTex_.Reset();
     hdrLayerRtv_.Reset();
@@ -947,8 +944,6 @@ void UiLayer::resize(ID3D11Device* device, UINT width, UINT height) {
     width_ = width;
     height_ = height;
 
-    uiSmaa_.resize(width, height);
-    smaaReadyThisFrame_ = false;
 
     hdrLayerTex_.Reset(); hdrLayerRtv_.Reset(); hdrLayerSrv_.Reset();
     ldrLayerTex_.Reset(); ldrLayerRtv_.Reset(); ldrLayerSrv_.Reset();
@@ -1043,7 +1038,6 @@ void UiLayer::resetVisorDelta() {
 
 void UiLayer::beginFrame(ID3D11DeviceContext* context) {
     resetVisorDelta();
-    smaaReadyThisFrame_ = false;
     weaponsState_.beginFrame();
     if (!context || !hdrLayerRtv_) return;
     EvaluatingUpscalerGuard guard;
@@ -1663,12 +1657,6 @@ void UiLayer::endTonemapReissue(ID3D11DeviceContext* context) {
     for (auto& s : savedToneSrvs_) s.Reset();
     savedToneExposureCb_.Reset();
     savedToneBlend_.Reset();
-
-    // Compute SMAA 1x по тонемапнутому шару HUD (нуль запусків на порожньому HUD або коли вимкнено).
-    smaaReadyThisFrame_ = false;
-    if (Config::instance().uiSmaa && hasHdrDraws_ && ldrLayerSrv_ && width_ > 0 && height_ > 0) {
-        smaaReadyThisFrame_ = uiSmaa_.execute(context, ldrLayerSrv_.Get(), width_, height_);
-    }
 }
 
 bool UiLayer::beginWeaponsTonemapReissue(ID3D11DeviceContext* context,
@@ -1924,11 +1912,9 @@ bool UiLayer::compositeImpl(ID3D11DeviceContext* context,
     updateCompositeConstants(context, outputWidth, outputHeight, debugView, sharpenStrength, ditherScale, ditherFrame, false);
 
     // Біндимо ресурси (t0 = world, t1 = ldrUi, t2 = mult, t3 = hdrUi, t4 = visorLdr, t5 = cleanLdr, t6 = weaponsLdr)
-    ID3D11ShaderResourceView* activeUiLdrSrv =
-        (Config::instance().uiSmaa && smaaReadyThisFrame_ && uiSmaa_.outputSrv()) ? uiSmaa_.outputSrv() : ldrLayerSrv_.Get();
     ID3D11ShaderResourceView* srvs[7] = {
         worldReconstruction,
-        activeUiLdrSrv,
+        ldrLayerSrv_.Get(),
         multLayerSrv_.Get(),
         hdrLayerSrv_.Get(),
         visorLdrSrv_.Get(),
@@ -2097,11 +2083,9 @@ bool UiLayer::compositeToRtvImpl(ID3D11DeviceContext* context,
     context->PSSetShader(compositePs_.Get(), nullptr, 0);
     context->GSSetShader(nullptr, nullptr, 0);
 
-    ID3D11ShaderResourceView* activeUiLdrSrv =
-        (Config::instance().uiSmaa && smaaReadyThisFrame_ && uiSmaa_.outputSrv()) ? uiSmaa_.outputSrv() : ldrLayerSrv_.Get();
     ID3D11ShaderResourceView* srvs[7] = {
         worldReconstruction,
-        activeUiLdrSrv,
+        ldrLayerSrv_.Get(),
         multLayerSrv_.Get(),
         hdrLayerSrv_.Get(),
         visorLdrSrv_.Get(),
