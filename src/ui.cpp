@@ -22,6 +22,7 @@
 #include "shader_opt.h"
 #include "shadow_atlas_upgrade.h"
 #include "station_opt.h"
+#include "cobra_render_scale_hook.h"
 #include "perf_overlay.h"
 #include "input_hook.h"
 #include "jitter_logger.h"
@@ -2337,6 +2338,51 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                     const char* idxPrefix = (mStyle.cardStyle == CardStyle::Wireframe) ? "01" : nullptr;
                     if (beginCard("card_upscaler", "Upscaler & Image Quality", mStyle, uiScale, nullptr, ImVec4(), idxPrefix)) {
                         TextDisabledWrapped("Upscaling quality ratios are controlled via in-game Graphics > Supersampling (< 1.0x enables upscaling, 1.0x uses Native AA).");
+                        if (cfg.liveRenderScale) {
+                            auto& liveScale = edpe::cobra_render_scale::LiveRenderScaleHook::instance();
+                            const auto snap = liveScale.snapshot();
+                            if (snap.active && snap.layoutValidated) {
+                                const char* presetLabel = (snap.preset == edpe::RenderScalePreset::kCustom)
+                                    ? "Custom"
+                                    : edpe::renderScalePresetName(snap.preset);
+                                TextDisabledWrappedFmt("Live Render Scale: %s (%.2fx) | %ux%u -> %ux%u (last %.1f ms)",
+                                    presetLabel,
+                                    snap.activeScale,
+                                    snap.windowW, snap.windowH,
+                                    snap.renderW, snap.renderH,
+                                    snap.lastSwitchMs);
+                                static const struct {
+                                    const char* label;
+                                    edpe::RenderScalePreset preset;
+                                } kLivePresets[] = {
+                                    { "1.00x", edpe::RenderScalePreset::kNativeAA },
+                                    { "0.67x", edpe::RenderScalePreset::kQuality },
+                                    { "0.58x", edpe::RenderScalePreset::kBalanced },
+                                    { "0.50x", edpe::RenderScalePreset::kPerformance },
+                                    { "0.33x", edpe::RenderScalePreset::kUltraPerformance },
+                                };
+                                for (size_t i = 0; i < IM_ARRAYSIZE(kLivePresets); ++i) {
+                                    if (i > 0) ImGui::SameLine();
+                                    const bool selected = (snap.preset == kLivePresets[i].preset);
+                                    if (selected) {
+                                        ImGui::PushStyleColor(ImGuiCol_Button, pal.accentPrimary);
+                                        ImGui::PushStyleColor(ImGuiCol_Text, pal.textOnAccent);
+                                    }
+                                    if (ImGui::SmallButton(kLivePresets[i].label)) {
+                                        liveScale.requestScale(
+                                            edpe::presetToRenderScale(kLivePresets[i].preset),
+                                            edpe::RenderScaleSource::kEdpeUi);
+                                    }
+                                    if (selected) {
+                                        ImGui::PopStyleColor(2);
+                                    }
+                                }
+                            } else if (snap.failed) {
+                                TextColoredWrapped(pal.statusWarn, "Live Render Scale unavailable (fail-open to Custom.*.fxcfg).");
+                            } else {
+                                TextDisabledWrapped("Live Render Scale armed; awaiting first Cobra RenderFrame.");
+                            }
+                        }
                         ImGui::Spacing();
 
                         const bool fsr4_available = upscaler.isFsr4Available();

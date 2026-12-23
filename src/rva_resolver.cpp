@@ -167,6 +167,14 @@ std::string serializeRvaCache(const RvaCacheData& cache) {
         out += line;
     }
 
+    if (cache.hasRenderScale && cache.renderScale.allNonZero()) {
+        out += "\r\n[RenderScale]\r\n";
+        std::snprintf(line, sizeof(line), "RenderFrame=0x%08X\r\n", cache.renderScale.renderFrame);
+        out += line;
+        std::snprintf(line, sizeof(line), "RebuildRenderTargets=0x%08X\r\n", cache.renderScale.rebuildRenderTargets);
+        out += line;
+    }
+
     return out;
 }
 
@@ -177,7 +185,7 @@ bool parseRvaCache(
     if (!outCache || !expectedIdentity.valid() || text.empty()) return false;
     *outCache = {};
 
-    enum class Section : uint8_t { kNone, kExecutable, kCobraCamera, kStationOpt };
+    enum class Section : uint8_t { kNone, kExecutable, kCobraCamera, kStationOpt, kRenderScale };
     Section sec = Section::kNone;
 
     bool hasSchema = false;
@@ -190,6 +198,8 @@ bool parseRvaCache(
     uint32_t camInR8 = 1u;
     StationOptRvaSet station{};
     uint32_t stationMask = 0u;
+    RenderScaleRvaSet renderScale{};
+    uint32_t renderScaleMask = 0u;
 
     size_t pos = 0u;
     while (pos < text.size()) {
@@ -207,6 +217,8 @@ bool parseRvaCache(
                 sec = Section::kCobraCamera;
             } else if (name == "StationOpt") {
                 sec = Section::kStationOpt;
+            } else if (name == "RenderScale") {
+                sec = Section::kRenderScale;
             } else {
                 sec = Section::kNone;
             }
@@ -247,6 +259,10 @@ bool parseRvaCache(
             else if (key == "PadReader1") { station.padReader[1] = num;   stationMask |= (1u << 5); }
             else if (key == "PadReader2") { station.padReader[2] = num;   stationMask |= (1u << 6); }
             else if (key == "PadReader3") { station.padReader[3] = num;   stationMask |= (1u << 7); }
+        } else if (sec == Section::kRenderScale) {
+            if (!parseU32Token(val, &num) || num == 0u) continue;
+            if (key == "RenderFrame")               { renderScale.renderFrame = num;          renderScaleMask |= (1u << 0); }
+            else if (key == "RebuildRenderTargets") { renderScale.rebuildRenderTargets = num; renderScaleMask |= (1u << 1); }
         }
     }
 
@@ -265,6 +281,10 @@ bool parseRvaCache(
     if (stationMask == 0xFFu && station.allNonZero()) {
         res.hasStationOpt = true;
         res.stationOpt = station;
+    }
+    if (renderScaleMask == 0x03u && renderScale.allNonZero()) {
+        res.hasRenderScale = true;
+        res.renderScale = renderScale;
     }
     *outCache = res;
     return true;
@@ -436,6 +456,24 @@ bool updateDefaultRvaCacheStationOpt(const PeIdentity& id, const StationOptRvaSe
     return saveRvaCacheFile(path, data);
 }
 
+bool updateDefaultRvaCacheRenderScale(const PeIdentity& id, const RenderScaleRvaSet& set) {
+    if (!id.valid() || !set.allNonZero()) return false;
+    std::lock_guard<std::mutex> lock(cacheFileMutex());
+    const std::filesystem::path path = getDefaultRvaCachePath();
+    RvaCacheData data{};
+    if (!loadRvaCacheFile(path, id, &data)) {
+        data = {};
+        data.schemaVersion = kCacheSchemaVersion;
+        data.identity = id;
+    }
+    if (data.hasRenderScale && data.renderScale == set) {
+        return true;
+    }
+    data.hasRenderScale = true;
+    data.renderScale = set;
+    return saveRvaCacheFile(path, data);
+}
+
 #else // !_WIN32 stubs
 
 bool getCurrentExecutablePeView(PeImageView* outView) noexcept {
@@ -470,6 +508,10 @@ bool updateDefaultRvaCacheCobraCamera(const PeIdentity&, uint32_t, bool) {
 }
 
 bool updateDefaultRvaCacheStationOpt(const PeIdentity&, const StationOptRvaSet&) {
+    return false;
+}
+
+bool updateDefaultRvaCacheRenderScale(const PeIdentity&, const RenderScaleRvaSet&) {
     return false;
 }
 

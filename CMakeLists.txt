@@ -210,6 +210,7 @@ add_library(EDPE_CORE STATIC
     src/renderdoc_support.cpp
     src/residual_flow_pass.cpp
     src/rva_resolver.cpp
+    src/cobra_render_scale_hook.cpp
     src/sampler_bias_manager.cpp
     src/shader_cache.cpp
     src/shader_opt.cpp

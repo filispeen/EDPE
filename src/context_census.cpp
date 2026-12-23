@@ -9,6 +9,7 @@
 #include "tonemap_dither.h"
 #include "elite_camera.h"
 #include "cobra_camera_inject.h"
+#include "cobra_render_scale_hook.h"
 #include "render_scale_sync.h"
 #include "log.h"
 #include "motion_pass.h"
@@ -15788,7 +15789,9 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         edpe::isFloatingOriginReanchor(s_camera_previous, s_camera_now);
     const bool teleport_cut = !origin_reanchor && (moveDist > 5000.0f);
     const bool phase_count_reset = s_phase_count_changed_reset.exchange(false, std::memory_order_acq_rel);
+    const bool live_scale_reset = edpe::cobra_render_scale::LiveRenderScaleHook::instance().consumeTemporalResetRequested();
     const bool render_size_changed =
+        live_scale_reset ||
         (s_prev_eval_render_width != 0 && s_prev_eval_render_height != 0 &&
          (depthDesc.Width != s_prev_eval_render_width || depthDesc.Height != s_prev_eval_render_height)) ||
         (s_prev_eval_output_width != 0 && s_prev_eval_output_height != 0 &&
@@ -20698,6 +20701,10 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             auto& win = edpe::cobra_camera::frameWindow();
             if (jMode != 1 && edpe::isRunningInEliteProcess()) {
                 hookMgr.ensureInstalled(edpe::Config::instance().runtimeRvaScan);
+            }
+            if (edpe::Config::instance().liveRenderScale && edpe::isRunningInEliteProcess()) {
+                edpe::cobra_render_scale::LiveRenderScaleHook::instance().ensureInstalled(
+                    edpe::Config::instance().runtimeRvaScan);
             }
             win.renderThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
             win.renderWidth.store(active_render_width, std::memory_order_relaxed);

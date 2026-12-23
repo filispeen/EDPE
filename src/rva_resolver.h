@@ -189,6 +189,36 @@ struct StationOptRvaSet {
     }
 };
 
+struct RenderScaleRvaSet {
+    uint32_t renderFrame = 0u;
+    uint32_t rebuildRenderTargets = 0u;
+
+    constexpr bool allNonZero() const noexcept {
+        return renderFrame != 0u && rebuildRenderTargets != 0u;
+    }
+
+    constexpr bool operator==(const RenderScaleRvaSet& rhs) const noexcept {
+        return renderFrame == rhs.renderFrame &&
+               rebuildRenderTargets == rhs.rebuildRenderTargets;
+    }
+
+    constexpr uint32_t at(size_t index) const noexcept {
+        switch (index) {
+        case 0: return renderFrame;
+        case 1: return rebuildRenderTargets;
+        default: return 0u;
+        }
+    }
+
+    constexpr void setAt(size_t index, uint32_t rva) noexcept {
+        switch (index) {
+        case 0: renderFrame = rva; break;
+        case 1: rebuildRenderTargets = rva; break;
+        default: break;
+        }
+    }
+};
+
 struct RvaCacheData {
     uint32_t schemaVersion = kCacheSchemaVersion;
     PeIdentity identity{};
@@ -197,6 +227,8 @@ struct RvaCacheData {
     bool cameraInR8 = true;
     bool hasStationOpt = false;
     StationOptRvaSet stationOpt{};
+    bool hasRenderScale = false;
+    RenderScaleRvaSet renderScale{};
 };
 
 // ============================================================================
@@ -989,6 +1021,141 @@ inline StationOptResolveResult resolveStationOptAtomic(
 }
 
 // ============================================================================
+// Pure RenderScale Atomic 2-Hook Resolver (ENG-01)
+// ============================================================================
+
+inline constexpr size_t kRenderScaleMaxChainedSpan = 0x3000u; // RenderFrame is 0x17E2 bytes
+
+struct RenderScaleHookSpec {
+    const char* name = "";
+    uint32_t anchorRva = 0u;
+    MaskedPattern pattern{};
+    bool (*extraVerify)(const uint8_t* code, size_t span) noexcept = nullptr;
+};
+
+struct RenderScaleProfile {
+    uint32_t buildNumber = 0u;
+    RenderScaleRvaSet rvas{};
+};
+
+struct RenderScaleResolveResult {
+    ResolveStatus status = ResolveStatus::kNotFound;
+    ResolveTier tier = ResolveTier::kNone;
+    uint32_t matchedBuild = 0u;
+    RenderScaleRvaSet rvas{};
+    int failedHookIndex = -1;
+    const char* failedHookName = nullptr;
+    ResolveResult failedHookResult{};
+    double elapsedMs = 0.0;
+};
+
+inline RenderScaleResolveResult resolveRenderScaleAtomic(
+    const PeImageView& view,
+    const RenderScaleRvaSet* cachedSetOpt,
+    const RenderScaleProfile* profiles,
+    size_t profileCount,
+    const std::array<RenderScaleHookSpec, 2>& specs,
+    bool allowRuntimeScan,
+    bool tier1RequireMaskedPatterns = true,
+    uint32_t windowBytes = kDefaultWindowBytes,
+    size_t maxSpanBytes = kRenderScaleMaxChainedSpan) noexcept {
+    const auto t0 = std::chrono::steady_clock::now();
+    RenderScaleResolveResult out{};
+    if (!view.valid()) {
+        out.status = ResolveStatus::kInvalidImage;
+        return out;
+    }
+
+    auto verifySet = [&](const RenderScaleRvaSet& set, bool requirePattern, int* outFailIdx) -> bool {
+        if (!set.allNonZero()) {
+            if (outFailIdx) *outFailIdx = 0;
+            return false;
+        }
+        for (size_t i = 0; i < 2u; ++i) {
+            const uint32_t rva = set.at(i);
+            const MaskedPattern* patPtr = (requirePattern && specs[i].pattern.length > 0u)
+                ? &specs[i].pattern
+                : nullptr;
+            auto pred = [&](const uint8_t* code, size_t span) noexcept -> bool {
+                return specs[i].extraVerify ? specs[i].extraVerify(code, span) : true;
+            };
+            if (!verifyCandidateAtRva(view, rva, patPtr, pred, nullptr, maxSpanBytes)) {
+                if (outFailIdx) *outFailIdx = static_cast<int>(i);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Tier 0: Disk cache hint (strictly re-verified with full MaskedPatterns + verifiers)
+    if (allowRuntimeScan && cachedSetOpt && cachedSetOpt->allNonZero()) {
+        int failIdx = -1;
+        if (verifySet(*cachedSetOpt, true, &failIdx)) {
+            out.status = ResolveStatus::kOk;
+            out.tier = ResolveTier::kTier0Cache;
+            out.rvas = *cachedSetOpt;
+            out.elapsedMs = detail::elapsedMsSince(t0);
+            return out;
+        }
+    }
+
+    // Tier 1: Built-in verified build profiles
+    if (profiles && profileCount > 0u) {
+        for (size_t p = 0; p < profileCount; ++p) {
+            int failIdx = -1;
+            if (verifySet(profiles[p].rvas, tier1RequireMaskedPatterns, &failIdx)) {
+                out.status = ResolveStatus::kOk;
+                out.tier = ResolveTier::kTier1Profile;
+                out.matchedBuild = profiles[p].buildNumber;
+                out.rvas = profiles[p].rvas;
+                out.elapsedMs = detail::elapsedMsSince(t0);
+                return out;
+            }
+        }
+    }
+
+    if (!allowRuntimeScan) {
+        out.status = ResolveStatus::kScanDisabled;
+        out.tier = ResolveTier::kTier1Profile;
+        out.elapsedMs = detail::elapsedMsSince(t0);
+        return out;
+    }
+
+    // Tier 2 -> Tier 3: All-or-nothing atomic resolution for both RenderScale hooks
+    RenderScaleRvaSet resolved{};
+    ResolveTier maxTier = ResolveTier::kTier2Window;
+    for (size_t i = 0; i < 2u; ++i) {
+        const MaskedPattern* patPtr = (specs[i].pattern.length > 0u) ? &specs[i].pattern : nullptr;
+        auto pred = [&](const uint8_t* code, size_t span) noexcept -> bool {
+            return specs[i].extraVerify ? specs[i].extraVerify(code, span) : true;
+        };
+        const ResolveResult r = resolveFunction(
+            view, 0u, nullptr, 0u, specs[i].anchorRva, patPtr, pred,
+            /*allowRuntimeScan=*/true, windowBytes, maxSpanBytes);
+        if (r.status != ResolveStatus::kOk) {
+            out.status = r.status;
+            out.tier = r.tier;
+            out.rvas = {};
+            out.failedHookIndex = static_cast<int>(i);
+            out.failedHookName = specs[i].name;
+            out.failedHookResult = r;
+            out.elapsedMs = detail::elapsedMsSince(t0);
+            return out;
+        }
+        resolved.setAt(i, r.rva);
+        if (static_cast<uint8_t>(r.tier) > static_cast<uint8_t>(maxTier)) {
+            maxTier = r.tier;
+        }
+    }
+
+    out.status = ResolveStatus::kOk;
+    out.tier = maxTier;
+    out.rvas = resolved;
+    out.elapsedMs = detail::elapsedMsSince(t0);
+    return out;
+}
+
+// ============================================================================
 // Pure Disk Cache Serialization (edpe_rva_cache.ini)
 // ============================================================================
 
@@ -1006,5 +1173,6 @@ bool saveRvaCacheFile(const std::filesystem::path& path, const RvaCacheData& cac
 bool loadDefaultRvaCache(const PeIdentity& expectedId, RvaCacheData* outCache);
 bool updateDefaultRvaCacheCobraCamera(const PeIdentity& id, uint32_t rva, bool cameraInR8);
 bool updateDefaultRvaCacheStationOpt(const PeIdentity& id, const StationOptRvaSet& set);
+bool updateDefaultRvaCacheRenderScale(const PeIdentity& id, const RenderScaleRvaSet& set);
 
 } // namespace edpe::rva_resolver
