@@ -71,7 +71,8 @@ std::vector<uint8_t> wrapDxbc(const std::vector<uint8_t>& osgn,
 std::vector<uint8_t> makeSyntheticSkinningVs(bool includePalette,
                                              bool injectBranchInSlice,
                                              bool occupyT108,
-                                             uint32_t replaceMovOpcode = 0x36u) {
+                                             uint32_t replaceMovOpcode = 0x36u,
+                                             bool injectLoopInSlice = false) {
     std::vector<uint32_t> t;
     t.push_back(0x00010050u); // vs_5_0
     t.push_back(0u);          // token count patched below
@@ -109,6 +110,10 @@ std::vector<uint8_t> makeSyntheticSkinningVs(bool includePalette,
     if (injectBranchInSlice) {
         // if_nz v1.x  ...  endif
         t.insert(t.end(), {0x0304001Fu, 0x0010100Au, 1u});
+    } else if (injectLoopInSlice) {
+        // loop ; breakc_z v1.x
+        t.push_back(0x01000030u); // loop (48)
+        t.insert(t.end(), {0x03000003u, 0x0010100Au, 1u}); // breakc_z (3)
     }
 
     // mov (or custom unary op) r3.xyz, v0.xyzx ; mov r3.w, l(1.0)
@@ -124,6 +129,8 @@ std::vector<uint8_t> makeSyntheticSkinningVs(bool includePalette,
 
     if (injectBranchInSlice) {
         t.push_back(0x01000015u); // endif
+    } else if (injectLoopInSlice) {
+        t.push_back(0x01000016u); // endloop (22)
     }
 
     // mov r4.w, l(1.0)
@@ -205,7 +212,7 @@ int main() {
         }
     }
 
-    // 3. Negative: control-flow branch inside slice -> UnsupportedOpcode
+    // 3. Negative: control-flow branch inside slice -> UnsupportedOpcode with CF diagnostics
     {
         const auto dxbc = makeSyntheticSkinningVs(true, true, false);
         edpe::SkinCloneConfig cfg{};
@@ -214,6 +221,33 @@ int main() {
             std::fprintf(stderr, "FAIL: expected UnsupportedOpcode for branched slice, got %s\n",
                          edpe::cloneStatusName(res.status));
             return 8;
+        }
+        if (res.diagnostic.find("enclosing=31(if)") == std::string::npos ||
+            res.diagnostic.find("anchorCfDepth=1") == std::string::npos ||
+            res.diagnostic.find("anchorCf=31(if)") == std::string::npos ||
+            res.diagnostic.find("spanCf=[31(if)]") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: unexpected branch CF diagnostic: '%s'\n",
+                         res.diagnostic.c_str());
+            return 8;
+        }
+    }
+
+    // 3b. Negative: loop/breakc inside slice -> UnsupportedOpcode with loop CF diagnostics
+    {
+        const auto dxbc = makeSyntheticSkinningVs(true, false, false, 0x36u, true);
+        edpe::SkinCloneConfig cfg{};
+        edpe::SkinCloneResult res{};
+        if (edpe::cloneSkinningVertexShader(dxbc, cfg, res) != edpe::CloneStatus::UnsupportedOpcode) {
+            std::fprintf(stderr, "FAIL: expected UnsupportedOpcode for looped slice, got %s\n",
+                         edpe::cloneStatusName(res.status));
+            return 18;
+        }
+        if (res.diagnostic.find("enclosing=48(loop)") == std::string::npos ||
+            res.diagnostic.find("anchorCfDepth=1") == std::string::npos ||
+            res.diagnostic.find("spanCf=[48(loop),3(breakc)]") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: unexpected loop CF diagnostic: '%s'\n",
+                         res.diagnostic.c_str());
+            return 19;
         }
     }
 

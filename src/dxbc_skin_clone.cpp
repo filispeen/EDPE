@@ -489,6 +489,8 @@ struct DecodedInst {
     uint32_t tokenLen = 0u;
     uint32_t opcode = 0u;
     int cfDepth = 0;
+    uint32_t cfBlockOp = 0u;
+    int cfBlockStart = -1;
     bool isDecl = false;
     bool isControlFlow = false;
     bool isRet = false;
@@ -944,7 +946,11 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
     uint32_t origTemps = 0u;
     bool hasTempsDecl = false;
     int retCount = 0;
-    int cfDepth = 0;
+    struct CfFrame {
+        uint32_t op = 0u;
+        int startInst = -1;
+    };
+    std::vector<CfFrame> cfStack;
 
     for (size_t p = 2u; p < tokens.size();) {
         uint32_t len = 0u;
@@ -960,12 +966,16 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
         di.isRet = (di.opcode == kOpRet);
 
         if (di.opcode == kOpEndIf || di.opcode == kOpEndLoop || di.opcode == kOpEndSwitch) {
-            --cfDepth;
-            if (cfDepth < 0) return fail(CloneStatus::MalformedDxbc, "Unbalanced control flow");
+            if (cfStack.empty()) return fail(CloneStatus::MalformedDxbc, "Unbalanced control flow");
+            cfStack.pop_back();
         }
-        di.cfDepth = cfDepth;
+        di.cfDepth = static_cast<int>(cfStack.size());
+        if (!cfStack.empty()) {
+            di.cfBlockOp = cfStack.back().op;
+            di.cfBlockStart = cfStack.back().startInst;
+        }
         if (di.opcode == kOpIf || di.opcode == kOpLoop || di.opcode == kOpSwitch) {
-            ++cfDepth;
+            cfStack.push_back({di.opcode, static_cast<int>(insts.size())});
         }
 
         if (di.isDecl) {
@@ -1275,11 +1285,13 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
     std::vector<uint32_t> badOpcodes;
     std::unordered_set<uint32_t> badOpcodeSet;
     int cfOrOperandFailInst = -1;
+    int sliceMaxCfDepth = 0;
 
     for (size_t i = 0u; i < insts.size(); ++i) {
         if (!inSkinSlice[i]) continue;
         if (firstSliceInst < 0) firstSliceInst = static_cast<int>(i);
         const auto& di = insts[i];
+        if (di.cfDepth > sliceMaxCfDepth) sliceMaxCfDepth = di.cfDepth;
         if (!isWhitelistedSkinningOpcode(di.opcode)) {
             if (badOpcodeSet.insert(di.opcode).second) {
                 badOpcodes.push_back(di.opcode);
@@ -1314,10 +1326,46 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
         return fail(CloneStatus::UnsupportedOpcode, msg.c_str());
     }
 
+    auto formatSpanCf = [&](int startIdx, int endIdx) -> std::string {
+        if (insts.empty()) return "none";
+        const int lo = std::max(0, startIdx);
+        const int hi = std::min(static_cast<int>(insts.size()) - 1, endIdx);
+        std::vector<uint32_t> cfOps;
+        std::unordered_set<uint32_t> cfOpSet;
+        for (int idx = lo; idx <= hi; ++idx) {
+            const auto& inst = insts[static_cast<size_t>(idx)];
+            if (inst.isControlFlow && cfOpSet.insert(inst.opcode).second) {
+                cfOps.push_back(inst.opcode);
+            }
+        }
+        if (cfOps.empty()) return "none";
+        constexpr size_t kMaxSpanCf = 8u;
+        const size_t limit = std::min(cfOps.size(), kMaxSpanCf);
+        std::string out;
+        for (size_t k = 0u; k < limit; ++k) {
+            if (k > 0u) out += ",";
+            out += formatSm5Opcode(cfOps[k]);
+        }
+        if (cfOps.size() > kMaxSpanCf) out += ",...";
+        return out;
+    };
+
     if (cfOrOperandFailInst >= 0) {
         const auto& di = insts[static_cast<size_t>(cfOrOperandFailInst)];
+        const auto& anchorDi = insts[static_cast<size_t>(anchor.anchorInst)];
+        const std::string enclosingStr = di.cfBlockOp != 0u ? formatSm5Opcode(di.cfBlockOp) : "none";
+        const std::string anchorCfStr = anchorDi.cfBlockOp != 0u ? formatSm5Opcode(anchorDi.cfBlockOp) : "none";
+        const int spanStart = (di.cfBlockStart >= 0 && firstSliceInst >= 0)
+            ? std::min(firstSliceInst, di.cfBlockStart)
+            : std::max(0, firstSliceInst);
+        const std::string spanCf = formatSpanCf(spanStart, anchor.anchorInst);
         std::string msg = "Control flow or unsupported operand in skinning slice (op=" +
             formatSm5Opcode(di.opcode) + ", cfDepth=" + std::to_string(di.cfDepth) +
+            ", enclosing=" + enclosingStr +
+            ", anchorCfDepth=" + std::to_string(anchorDi.cfDepth) +
+            ", anchorCf=" + anchorCfStr +
+            ", sliceMaxCf=" + std::to_string(sliceMaxCfDepth) +
+            ", spanCf=[" + spanCf + "]" +
             ", unsupOp=" + (di.hasUnsupportedOperand ? "1" : "0") + ")";
         return fail(CloneStatus::UnsupportedOpcode, msg.c_str());
     }
@@ -1329,7 +1377,11 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
     // Reject any control-flow opcode spanning [firstSliceInst .. anchorInst]
     for (int i = firstSliceInst; i <= anchor.anchorInst; ++i) {
         if (insts[i].isControlFlow) {
-            const std::string msg = "Control flow spans skinning slice (op=" + formatSm5Opcode(insts[i].opcode) + ")";
+            const auto& anchorDi = insts[static_cast<size_t>(anchor.anchorInst)];
+            const std::string msg = "Control flow spans skinning slice (op=" +
+                formatSm5Opcode(insts[i].opcode) +
+                ", anchorCfDepth=" + std::to_string(anchorDi.cfDepth) +
+                ", spanCf=[" + formatSpanCf(firstSliceInst, anchor.anchorInst) + "])";
             return fail(CloneStatus::UnsupportedOpcode, msg.c_str());
         }
     }
