@@ -1847,7 +1847,9 @@ void NvidiaStreamlineFgBackend::setDlssgPreset(DlssgPreset preset) {
         impl_->snapshot.requestedPreset = clean;
         if (impl_->initialized) {
             impl_->presetRecreatePending = true;
+#if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
             impl_->hasCachedDlssgOpts = false;
+#endif
             impl_->forceResetNext = true;
         }
     }
