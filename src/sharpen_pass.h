@@ -12,6 +12,7 @@ public:
     ~SharpenPass() = default;
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context);
+    void releaseResources();
     void shutdown();
 
     bool apply(ID3D11DeviceContext* context, ID3D11Texture2D* target, float sharpness, bool hdr,
