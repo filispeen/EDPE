@@ -964,18 +964,31 @@ if(EDPE_BUILD_TEST_MODULE)
     add_test(NAME test_module_report COMMAND test_module_report_test $<TARGET_FILE:edpe_debug>)
 endif()
 
-# Limit concurrent multi-threaded WARP GPU tests to prevent CPU oversubscription
-# and schedule the longest tests first under `ctest --parallel`.
-set_tests_properties(upscaler_dejitter PROPERTIES COST 100 PROCESSORS 2)
-set_tests_properties(residual_flow PROPERTIES COST 95 PROCESSORS 2)
-set_tests_properties(taa_motion_ghosting PROPERTIES COST 90 PROCESSORS 2)
-set_tests_properties(amd_fsr_fg PROPERTIES COST 80 PROCESSORS 2)
-set_tests_properties(fg_integration PROPERTIES COST 60 PROCESSORS 2)
-set_tests_properties(d3d11_d3d12_bridge PROPERTIES COST 50 PROCESSORS 2)
-set_tests_properties(nvidia_sl_fg PROPERTIES COST 30 PROCESSORS 2)
-set_tests_properties(d3d12_presenter PROPERTIES COST 20 PROCESSORS 2)
-set_tests_properties(motion_gpu PROPERTIES COST 15 PROCESSORS 2)
-set_tests_properties(dxbc_skin_clone_warp PROPERTIES COST 15 PROCESSORS 2)
+# Schedule tests in exact registration/numerical order (1..N) under `ctest --parallel`.
+# Explicit descending COST overrides persisted CTestCostData.txt ordering.
+get_property(_edpe_all_tests DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY TESTS)
+set(_edpe_test_cost 100000)
+foreach(_edpe_test IN LISTS _edpe_all_tests)
+    set_tests_properties(${_edpe_test} PROPERTIES COST ${_edpe_test_cost})
+    math(EXPR _edpe_test_cost "${_edpe_test_cost} - 1000")
+endforeach()
+
+# Isolate real-time 120 FPS wall-clock pacing checks from parallel WARP CPU contention.
+set_tests_properties(frame_limiter PROPERTIES RUN_SERIAL TRUE)
+
+# Limit concurrent multi-threaded WARP GPU tests to prevent CPU oversubscription.
+set_tests_properties(
+    upscaler_dejitter
+    residual_flow
+    taa_motion_ghosting
+    amd_fsr_fg
+    fg_integration
+    d3d11_d3d12_bridge
+    nvidia_sl_fg
+    d3d12_presenter
+    motion_gpu
+    dxbc_skin_clone_warp
+    PROPERTIES PROCESSORS 2)
 
 # === NGX PROBE (standalone, never part of EDPE.dll or the proxy) ===
 # ngx_probe       child: real NGX SDK calls on a hardware adapter, one log line per stage
