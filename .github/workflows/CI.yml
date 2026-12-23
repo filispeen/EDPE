@@ -126,6 +126,11 @@ jobs:
           Invoke-TestWithRetry "tests/test_compile_motion_shaders.py"
           Invoke-TestWithRetry "tests/check_linux_shaders.py"
 
+      - name: Run Mutation Tests
+        shell: pwsh
+        run: |
+          python tests/mutants_runner.py --build-dir build --config Release --suite all
+
       - name: Upload Staged Binaries
         if: (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || inputs.publish_test_build == true
         uses: actions/upload-artifact@v4
