@@ -3448,7 +3448,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             // TAB 2: HUD & VISUALS
             // =========================================================================
             if ((isDrawer || ui.active_tab == 1)) {
-                const bool showTonemapCard = matchesFilter("ingame cockpit hud tonemapping uilayer brightness contrast gamma backdrop atten");
+                const bool showTonemapCard = matchesFilter("ingame cockpit hud tonemapping uilayer brightness contrast gamma backdrop atten smaa antialiasing anti-aliasing");
                 const bool showDancerCard = matchesFilter("dancer gangnam loading screen hologram spin speed");
                 const bool showDiscordCard = matchesFilter("discord rpc rich presence activity status details upscaler");
                 const bool showUpdateCard = matchesFilter("update notification version github nexus download f1 check");
@@ -3466,6 +3466,15 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             TextDisabledWrapped("Tunes native Elite Dangerous UI & cockpit HUD compositing when Preserve Native UI is active.");
                         }
                         if (!preserveUiActive) ImGui::BeginDisabled();
+                        bool uiSmaaEnabled = cfg.uiSmaa;
+                        if (toggleSwitch("HUD Anti-Aliasing (SMAA)", &uiSmaaEnabled, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.uiSmaa = uiSmaaEnabled;
+                            cfg.save();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                            ImGui::SetTooltip("Smooths jagged edges on thin isolated HUD lines without affecting the 3D scene.");
+                        }
+                        ImGui::Spacing();
                         auto tuning = edpe::UiLayer::instance().getTonemapTuning();
                         bool changed = false;
                         changed |= sliderFloat("UI Brightness", &tuning.uiBrightness, 0.50f, 1.50f, "%.2f", mStyle, uiScale);
