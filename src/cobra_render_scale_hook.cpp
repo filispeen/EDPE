@@ -10,7 +10,9 @@
 #ifdef _WIN32
 #include "code_hook.h"
 #include "log.h"
+#include <d3d11.h>
 #include <windows.h>
+#include <wrl/client.h>
 #endif
 
 namespace edpe::cobra_render_scale {
@@ -74,6 +76,185 @@ bool sehWriteU8(uintptr_t addr, uint8_t val) noexcept {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+bool sehQueryBuffer24(
+    uintptr_t d3dResAddr,
+    ID3D11Buffer** outBuf,
+    D3D11_BUFFER_DESC* outDesc) noexcept {
+    if (!outBuf || !outDesc || !isValidUserPtr(d3dResAddr)) return false;
+    *outBuf = nullptr;
+    *outDesc = {};
+    __try {
+        IUnknown* unk = reinterpret_cast<IUnknown*>(d3dResAddr);
+        ID3D11Buffer* buf = nullptr;
+        const HRESULT hr = unk->QueryInterface(__uuidof(ID3D11Buffer), reinterpret_cast<void**>(&buf));
+        if (FAILED(hr) || !buf) {
+            return false;
+        }
+        D3D11_BUFFER_DESC desc{};
+        buf->GetDesc(&desc);
+        if (desc.ByteWidth != kHdrAdaptedBufBytes || desc.Usage != D3D11_USAGE_DEFAULT) {
+            buf->Release();
+            return false;
+        }
+        *outBuf = buf;
+        *outDesc = desc;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool validateHdrResFingerprint(uintptr_t hdrRes) noexcept {
+    if (!isValidUserPtr(hdrRes)) return false;
+    float v80 = 0.0f;
+    float v84 = 0.0f;
+    float v88 = 0.0f;
+    if (!sehReadFloat(hdrRes + kHdrResMinLumConstOff, &v80) ||
+        !sehReadFloat(hdrRes + kHdrResMaxLumConstOff, &v84) ||
+        !sehReadFloat(hdrRes + kHdrResKneeLumConstOff, &v88)) {
+        return false;
+    }
+    return std::fabs(v80 - 0.0001f) < 1.0e-6f &&
+           std::fabs(v84 - 10000.0f) < 1.0f &&
+           std::fabs(v88 - 5000.0f) < 1.0f;
+}
+
+struct SavedHdrEyeAdapt {
+    bool valid = false;
+    bool hasLum = false;
+    uintptr_t hdrEffect = 0u;
+    uintptr_t oldHdrRes = 0u;
+    float lum8C = 0.0f;
+    float lum90 = 0.0f;
+    D3D11_BUFFER_DESC desc{};
+    Microsoft::WRL::ComPtr<ID3D11Buffer> backupBuf;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> immCtx;
+};
+
+void captureHdrEyeAdaptation(
+    void* renderSystem,
+    std::array<SavedHdrEyeAdapt, kRenderSystemHdrEffectCount>& saved) noexcept {
+    if (!renderSystem) return;
+    const uintptr_t rs = reinterpret_cast<uintptr_t>(renderSystem);
+    for (size_t i = 0; i < kRenderSystemHdrEffectCount; ++i) {
+        uintptr_t hdrEffect = 0u;
+        uintptr_t oldHdrRes = 0u;
+        if (!sehReadPtr(rs + kRenderSystemHdrEffectsOff + i * sizeof(uintptr_t), &hdrEffect) ||
+            !isValidUserPtr(hdrEffect)) {
+            continue;
+        }
+        if (!sehReadPtr(hdrEffect + kHdrEffectResourcesOff, &oldHdrRes) ||
+            !validateHdrResFingerprint(oldHdrRes)) {
+            continue;
+        }
+
+        SavedHdrEyeAdapt& s = saved[i];
+        s.valid = true;
+        s.hdrEffect = hdrEffect;
+        s.oldHdrRes = oldHdrRes;
+
+        if (sehReadFloat(oldHdrRes + kHdrResCurrentLumOff, &s.lum8C) &&
+            sehReadFloat(oldHdrRes + kHdrResAdaptedLumOff, &s.lum90)) {
+            s.hasLum = true;
+        }
+
+        uintptr_t oldCobraBuf = 0u;
+        uintptr_t oldD3dPtr = 0u;
+        if (!sehReadPtr(oldHdrRes + kHdrResAdaptedBufOff, &oldCobraBuf) ||
+            !isValidUserPtr(oldCobraBuf) ||
+            !sehReadPtr(oldCobraBuf + kCobraResourceD3dPtrOff, &oldD3dPtr)) {
+            continue;
+        }
+
+        ID3D11Buffer* rawOldBuf = nullptr;
+        D3D11_BUFFER_DESC oldDesc{};
+        if (!sehQueryBuffer24(oldD3dPtr, &rawOldBuf, &oldDesc) || !rawOldBuf) {
+            continue;
+        }
+        Microsoft::WRL::ComPtr<ID3D11Buffer> oldBuf;
+        oldBuf.Attach(rawOldBuf);
+
+        Microsoft::WRL::ComPtr<ID3D11Device> dev;
+        oldBuf->GetDevice(&dev);
+        if (!dev) continue;
+
+        D3D11_BUFFER_DESC backupDesc{};
+        backupDesc.ByteWidth = oldDesc.ByteWidth;
+        backupDesc.Usage = D3D11_USAGE_DEFAULT;
+        backupDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        backupDesc.CPUAccessFlags = 0u;
+        backupDesc.MiscFlags = oldDesc.MiscFlags;
+        backupDesc.StructureByteStride = oldDesc.StructureByteStride;
+
+        Microsoft::WRL::ComPtr<ID3D11Buffer> backupBuf;
+        if (FAILED(dev->CreateBuffer(&backupDesc, nullptr, &backupBuf)) || !backupBuf) {
+            continue;
+        }
+
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> immCtx;
+        dev->GetImmediateContext(&immCtx);
+        if (!immCtx) continue;
+
+        immCtx->CopyResource(backupBuf.Get(), oldBuf.Get());
+        s.desc = oldDesc;
+        s.backupBuf = std::move(backupBuf);
+        s.immCtx = std::move(immCtx);
+        // oldBuf released here before origRebuildRenderTargets destroys Cobra's old resource.
+    }
+}
+
+uint32_t restoreHdrEyeAdaptation(
+    const std::array<SavedHdrEyeAdapt, kRenderSystemHdrEffectCount>& saved) noexcept {
+    uint32_t preservedCount = 0u;
+    for (size_t i = 0; i < kRenderSystemHdrEffectCount; ++i) {
+        const SavedHdrEyeAdapt& s = saved[i];
+        if (!s.valid || !isValidUserPtr(s.hdrEffect)) continue;
+
+        uintptr_t newHdrRes = 0u;
+        if (!sehReadPtr(s.hdrEffect + kHdrEffectResourcesOff, &newHdrRes) ||
+            newHdrRes == 0u ||
+            newHdrRes == s.oldHdrRes ||
+            !validateHdrResFingerprint(newHdrRes)) {
+            continue;
+        }
+
+        bool restoredAny = false;
+        if (s.hasLum &&
+            std::isfinite(s.lum8C) && s.lum8C > 0.0001f &&
+            std::isfinite(s.lum90) && s.lum90 > 0.0001f) {
+            const bool w8C = sehWriteFloat(newHdrRes + kHdrResCurrentLumOff, s.lum8C);
+            const bool w90 = sehWriteFloat(newHdrRes + kHdrResAdaptedLumOff, s.lum90);
+            restoredAny = (w8C && w90);
+        }
+
+        if (s.backupBuf && s.immCtx) {
+            uintptr_t newCobraBuf = 0u;
+            uintptr_t newD3dPtr = 0u;
+            if (sehReadPtr(newHdrRes + kHdrResAdaptedBufOff, &newCobraBuf) &&
+                isValidUserPtr(newCobraBuf) &&
+                sehReadPtr(newCobraBuf + kCobraResourceD3dPtrOff, &newD3dPtr)) {
+                ID3D11Buffer* rawNewBuf = nullptr;
+                D3D11_BUFFER_DESC newDesc{};
+                if (sehQueryBuffer24(newD3dPtr, &rawNewBuf, &newDesc) && rawNewBuf) {
+                    Microsoft::WRL::ComPtr<ID3D11Buffer> newBuf;
+                    newBuf.Attach(rawNewBuf);
+                    if (newDesc.ByteWidth == s.desc.ByteWidth &&
+                        newDesc.MiscFlags == s.desc.MiscFlags &&
+                        newDesc.StructureByteStride == s.desc.StructureByteStride) {
+                        s.immCtx->CopyResource(newBuf.Get(), s.backupBuf.Get());
+                        restoredAny = true;
+                    }
+                }
+            }
+        }
+
+        if (restoredAny) {
+            ++preservedCount;
+        }
+    }
+    return preservedCount;
 }
 
 // Builds a 14-byte absolute jump relay (FF 25 00 00 00 00 <abs64>) near `target`
@@ -230,11 +411,12 @@ void logScaleTransition(
     uint32_t renderW,
     uint32_t renderH,
     double switchMs,
-    bool reset) noexcept {
+    bool reset,
+    uint32_t eyeAdaptPreserved) noexcept {
     wchar_t msg[256]{};
     swprintf_s(
         msg,
-        L"EDPE [RenderScale]: source=%hs window=%ux%u scale=%.3f->%.3f render=%ux%u switchMs=%.1f reset=%u",
+        L"EDPE [RenderScale]: source=%hs window=%ux%u scale=%.3f->%.3f render=%ux%u switchMs=%.1f reset=%u eyeAdapt=%u",
         renderScaleSourceName(source),
         winW,
         winH,
@@ -243,7 +425,8 @@ void logScaleTransition(
         renderW,
         renderH,
         switchMs,
-        reset ? 1u : 0u);
+        reset ? 1u : 0u,
+        eyeAdaptPreserved);
     EdpeLog(msg);
 }
 
@@ -323,6 +506,12 @@ void __fastcall hookRebuildRenderTargets(void* renderSystem) {
     FnRebuildRenderTargets orig = rt.origRebuildRt;
     if (!orig) return;
 
+    const bool stoodDownBefore = rt.stoodDown.load(std::memory_order_acquire);
+    std::array<SavedHdrEyeAdapt, kRenderSystemHdrEffectCount> savedEyeAdapt{};
+    if (!stoodDownBefore && renderSystem) {
+        captureHdrEyeAdaptation(renderSystem, savedEyeAdapt);
+    }
+
     const auto t0 = std::chrono::steady_clock::now();
     orig(renderSystem);
     const double switchMs = std::chrono::duration<double, std::milli>(
@@ -331,6 +520,8 @@ void __fastcall hookRebuildRenderTargets(void* renderSystem) {
     if (rt.stoodDown.load(std::memory_order_acquire) || !renderSystem) {
         return;
     }
+
+    const uint32_t eyeAdaptPreserved = stoodDownBefore ? 0u : restoreHdrEyeAdaptation(savedEyeAdapt);
 
     LiveCobraFields post{};
     if (!readCobraFields(renderSystem, &post)) {
@@ -379,7 +570,8 @@ void __fastcall hookRebuildRenderTargets(void* renderSystem) {
         post.renderW,
         post.renderH,
         switchMs,
-        true);
+        true,
+        eyeAdaptPreserved);
 }
 
 } // namespace

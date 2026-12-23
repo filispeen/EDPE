@@ -18,9 +18,22 @@ namespace edpe::cobra_render_scale {
 // ============================================================================
 
 // RenderSystem offsets
-inline constexpr size_t kRenderSystemDirtyFlagOff = 0x10C8u; // uint8_t m_dirtyRenderTargets
-inline constexpr size_t kRenderSystemGfxStateOff  = 0x1180u; // void* gfxState
-inline constexpr size_t kRenderSystemResMgrOff    = 0x11C8u; // void* resMgr
+inline constexpr size_t kRenderSystemHdrEffectsOff  = 0x118u; // HdrEffect*[4]
+inline constexpr size_t kRenderSystemHdrEffectCount = 4u;
+inline constexpr size_t kRenderSystemDirtyFlagOff   = 0x10C8u; // uint8_t m_dirtyRenderTargets
+inline constexpr size_t kRenderSystemGfxStateOff    = 0x1180u; // void* gfxState
+inline constexpr size_t kRenderSystemResMgrOff      = 0x11C8u; // void* resMgr
+
+// HdrEffect / HdrPostProcessResources offsets (eye-adaptation preservation across rebuilds)
+inline constexpr size_t kHdrEffectResourcesOff      = 0xD8u;  // HdrPostProcessResources* (0xB40 bytes)
+inline constexpr size_t kHdrResMinLumConstOff       = 0x80u;  // float minLum (0.0001f)
+inline constexpr size_t kHdrResMaxLumConstOff       = 0x84u;  // float maxLum (10000.0f)
+inline constexpr size_t kHdrResKneeLumConstOff      = 0x88u;  // float kneeLum (5000.0f)
+inline constexpr size_t kHdrResCurrentLumOff        = 0x8Cu;  // float m_currentLuminance
+inline constexpr size_t kHdrResAdaptedLumOff        = 0x90u;  // float m_adaptedLuminance
+inline constexpr size_t kHdrResAdaptedBufOff        = 0xA60u; // CobraResource* adapted luminance buf
+inline constexpr size_t kCobraResourceD3dPtrOff     = 0x140u; // IUnknown* ID3D11Buffer
+inline constexpr uint32_t kHdrAdaptedBufBytes       = 24u;    // 6 x float initial zeroed buffer (0x557C530)
 
 // gfxState offsets
 inline constexpr size_t kGfxStateRequestedSsaaOff = 0x3564u; // float requestedSSAAMultiplier

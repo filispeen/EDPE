@@ -122,3 +122,18 @@ Opt-in прапорець: `[Experimental] LiveRenderScale=1` у `edpe.ini`.
 3. Підтвердити за `edpe.log`:
    - `EDPE [RenderScale]: source=game_menu|edpe_ui|drs window=WxH scale=prev->next render=rWxH switchMs=X.X reset=1`
    - `switchMs < 250 ms`, `0` крашів, `0` чорних екранів, `0` витоків VRAM, коректна двостороння синхронізація з меню `Graphics > Supersampling`.
+
+## 7. Результати живого тесту (build `337764`) і фікс спалаху експозиції
+
+- **Перший живий тест (`a565dbf`, PID `10904`, `2560x1440`, RTX 3060):**
+  - Встановлено `tier=1 (profile)` (`RenderFrame=0x28D0100`, `RebuildRenderTargets=0x28D70A0`) за `0.02 ms` через near jump relay stubs (`FF 25 <abs64>` — усунуто `> 2 GB` rel32 відмову `commitPatch`).
+  - **30+ живих перемикань** (`1.000 -> 0.667 -> 0.580 -> 0.500 -> 0.333 -> 1.000`, включно з `853x479` на DLSS і FSR 3.1) виконані за **`25.2–28.9 ms`** (`<< 250 ms`), **0 fault'ів / stand-down**, коректна двостороння синхронізація (`game_menu` і `edpe_ui`).
+- **Виявлена причина ~1-секундного спалаху яскравості при перемиканні:**
+  - Усередині `RebuildRenderTargets` (`0x28D70A0`) Cobra викликає `HdrEffect::resize` (`0x3595B60`) для кожного `HdrEffect*` у `renderSystem + 0x118 + i*8` (`i = 0..3`).
+  - При зміні розмірів `HdrEffect::resize` знищує старий `HdrPostProcessResources` (`0xB40` B за `*(hdrEffect + 0xD8)`) і створює новий (`0x358D9B0`), скидаючи:
+    - CPU `m_currentLuminance` (`+0x8C`) і `m_adaptedLuminance` (`+0x90`) у `0.0001f` (`0x38D1B717`).
+    - GPU 24-байтний `ID3D11Buffer` eye adaptation (`*(hdrRes + 0xA60)` → `*(cobraBuf + 0x140)`) у нулі (`0x557C530`).
+- **Виправлення (`src/cobra_render_scale_hook.h/.cpp`, zero new hooks, fail-open):**
+  - До `origRebuildRenderTargets` зберігаються `+0x8C`, `+0x90` та GPU-копія 24-байтного буфера (`CopyResource` у тимчасовий `D3D11_USAGE_DEFAULT` буфер; `oldBuf` відпускається до виклику `orig`) після перевірки відбитка `+0x80=0.0001f`, `+0x84=10000.0f`, `+0x88=5000.0f`.
+  - Після `origRebuildRenderTargets`, якщо `newHdrRes != oldHdrRes` і відбиток збігається, відновлюються `+0x8C`, `+0x90` та вміст 24-байтного GPU-буфера; у лог додано `eyeAdapt=%u`.
+  - Будь-яка невідповідність відбитка чи SEH-помилка тихо пропускає відновлення без інкременту лічильника fault'ів.
