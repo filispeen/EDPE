@@ -1,8 +1,8 @@
 # Design Doc: Runtime `.pdata` RVA Resolver для EDPE
 
-**Статус:** Draft  
+**Статус:** Implemented (`5f54e38`, `7d4958c`, `5cd7a4e`)  
 **Цільовий проєкт:** EDPE (`src/rva_resolver.h`, `src/rva_resolver.cpp`, `src/cobra_camera_inject.h`, `src/station_opt_hooks.h/.cpp`)  
-**Дата:** 2026-12-17  
+**Дата:** 2026-12-21  
 
 ## 1. Контекст і проблема
 
@@ -166,3 +166,24 @@ PadReader3=0x012F8130
 - **Stage 2 (Cobra Camera):** підключити `rva_resolver` у `src/cobra_camera_inject.h` (використовуючи вже існуючий `verifyRefreshFunctionBytes()`), перевірити в грі при штучно зіпсованому Tier 1 RVA.
 - **Stage 3 (StationOpt Signatures):** запустити `tools/extract_hook_signatures.py` на `EliteDangerous64.exe` (build `337764`), верифікувати `matches == 1` на всіх 8 функціях, підключити в `src/station_opt_hooks.h/.cpp`.
 - **Stage 4 (Docs & Checklist):** оновити `docs/game_update_checklist.md` (кроки перевірки після хотфіксу скорочуються до перевірки `edpe.log` та `*.arc` SHA-256).
+
+## 8. Верифіковані результати на реальному `EliteDangerous64.exe` (build `337764`)
+
+Прогін `python tools/extract_hook_signatures.py --no-cpp "<EliteDangerous64.exe>"`:
+
+- PE32+: `TimeDateStamp=0x6B2311B2`, `SizeOfImage=0x064DC000`, `.text=0x1000..0x4E63F3E`, `.pdata=256286` записів.
+- Усі 9 engine-хуків дали **строго `matches == 1`** на повному скані `.pdata` без раннього виходу:
+
+| Хук | RVA | Chained Span | Чанків (`CHAININFO`) | Довжина паттерна | `Matches` | Примітки |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `ViewConstRefresh` | `0x0594B70` | `0x583` | `9` | `63B` | `1` | `verifyRefreshFunctionBytes()` + `kViewConstRefreshPattern45` (`0x250@+0x57`, `0x230@+0x6B`, `0x220@+0x87`); без паттерна було 13 у Tier 2 / 893 у Tier 3 |
+| `AdmissionStore` | `0x439FEA0` | `0x63D` | `7` | `59B` | `1` | `verifyStoreInstall()` (`storeWitness=OK`) |
+| `RigVeto` | `0x43A8E80` | `0x2BB` | `7` | `64B` | `1` | `0x3A8@+0xE`, `0x370@+0x140`, `0x629@+0x21E` |
+| `ProducerB0` | `0x43A0C60` | `0x3D9` | `3` | `60B` | `1` | `kProducerB0Pattern` |
+| `ProducerB1` | `0x370ED20` | `0x630` | `5` | `64B` | `1` | `kProducerB1Pattern` |
+| `PadReader0` | `0x12F0900` | `0x97` | `1` | `62B` | `1` | `verifyPadInstall()` + `kPadReader0Pattern` |
+| `PadReader1` | `0x12F7D90` | `0x4D` | `1` | `63B` | `1` | `verifyPadInstall()` + `kPadReader1Pattern` |
+| `PadReader2` | `0x12F7BF0` | `0x36` | `1` | `54B` | `1` | Кламповано до повного розміру функції `54B` |
+| `PadReader3` | `0x12F8130` | `0x5F` | `1` | `63B` | `1` | `verifyPadInstall()` + `kPadReader3Pattern` |
+
+- Кластер `PadReader r1/r2/r3`: `0x12F8130 - 0x12F7BF0 = 0x540 <= 0x2000` -> `OK`.

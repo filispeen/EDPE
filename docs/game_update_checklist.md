@@ -6,11 +6,16 @@ An Elite Dangerous patch can change the `EliteDangerous64.exe` binary, constant 
 
 Launch the game with the current EDPE build and inspect `edpe.log`. The most common signs of a build mismatch show up right on the loading screen and main menu:
 
-- `Cobra refresh candidate RVA 0x... rejected` means the camera refresh function moved or its `.pdata`/`UNWIND_INFO` layout changed.
+- `EDPE: RvaResolver PE stamp=0x... imageSize=0x... pdataEntries=...` confirms direct PE32+ `.pdata` indexing is active (`[Diagnostics] RuntimeRvaScan=1` by default).
+- `EDPE: Cobra view-constant refresh resolved via tier=...` confirms automatic Tier 0-3 resolution (`edpe_rva_cache.ini` stores hints keyed by `TimeDateStamp`/`SizeOfImage`/`SchemaVersion=1`).
+- `EDPE [StationOpt]: resolved 8/8 hooks via tier=...` confirms all 8 hooks resolved with strict `matches == 1` and `r1/r2/r3` spread `<= 0x2000`.
+- `Cobra view-constant refresh stand-down` means the camera refresh function changed ABI/bytes or became ambiguous (`matches >= 2`); D3D11 CB fallback activates automatically.
 - Missing camera detection or shifted motion vectors point to a change in `cb1` byte width or row layout.
 - `LoadingMeshReplacer indexCount=... shader tag mismatch` indicates new DXBC digests for the loading screen hologram shaders.
-- `EDPE [StationOpt]: stand-down` means the Optimized Stations RVAs or byte witnesses no longer match.
+- `EDPE [StationOpt]: stand-down` means at least one of the 8 hooks failed uniqueness (`0` or `>= 2`), body witnesses, or the `r1/r2/r3` cluster spread check (all-or-nothing, 0 bytes patched).
 - Missing HUD transparency, artifacts on 3D holograms, broken ESC menu detection, or smeared NPCs point to changed FNV-1a-64 shader hashes.
+
+After a minor hotfix, most launches self-heal via Tier 2 (`±256 KB` window) or Tier 3 (full `.pdata` scan) and persist the verified hints to `edpe_rva_cache.ini`. Set `[Diagnostics] RuntimeRvaScan=0` in `edpe.ini` to restrict matching to built-in Tier 1 build profiles during debugging. For a major engine patch that changes ABI or prologues, re-run `python tools/extract_hook_signatures.py "<path/to/EliteDangerous64.exe>"` to regenerate and verify `matches == 1` for all 9 `MaskedPattern`s.
 
 For exact verification, take two RenderDoc captures with Frame Generation turned off: one in live flight or docked in a station cockpit, and one on the loading screen (both ship and Commander). If hook addresses changed, open the new `EliteDangerous64.exe` in Ghidra and diff the target functions against the previous build. You can also cross-check shader hash remaps against `characterecho-sean/ed-unofficial-patch` if a remap table for the new build has already been published.
 
