@@ -76,6 +76,38 @@ bool sehWriteU8(uintptr_t addr, uint8_t val) noexcept {
     }
 }
 
+// Builds a 14-byte absolute jump relay (FF 25 00 00 00 00 <abs64>) near `target`
+// so CodeHook's 5-byte rel32 patch stays within INT32_MAX - 0x10000 even when
+// EliteDangerous64.exe and dxgi.dll are loaded more than 2 GB apart.
+void* buildNearRelay(void* target, void* detour, uint8_t** outRelayPage) noexcept {
+    constexpr size_t kRelaySize = 64u;
+    auto* page = static_cast<uint8_t*>(CodeHook::allocateNear(target, kRelaySize));
+    if (!page) return nullptr;
+
+    const intptr_t delta =
+        reinterpret_cast<intptr_t>(page) - (reinterpret_cast<intptr_t>(target) + 5);
+    constexpr intptr_t kMaxDelta = static_cast<intptr_t>(INT32_MAX) - 0x10000;
+    if (delta < -kMaxDelta || delta > kMaxDelta) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        return nullptr;
+    }
+
+    const uintptr_t absDetour = reinterpret_cast<uintptr_t>(detour);
+    page[0] = 0xFF;
+    page[1] = 0x25;
+    page[2] = 0x00;
+    page[3] = 0x00;
+    page[4] = 0x00;
+    page[5] = 0x00;
+    std::memcpy(page + 6, &absDetour, sizeof(absDetour));
+
+    DWORD oldProt = 0;
+    VirtualProtect(page, kRelaySize, PAGE_EXECUTE_READ, &oldProt);
+    FlushInstructionCache(GetCurrentProcess(), page, kRelaySize);
+    if (outRelayPage) *outRelayPage = page;
+    return page;
+}
+
 using FnRenderFrame = void(__fastcall*)(void* renderSystem, float dt);
 using FnRebuildRenderTargets = void(__fastcall*)(void* renderSystem);
 
@@ -97,6 +129,8 @@ struct HookRuntimeState {
 
     CodeHook renderFrameHook;
     CodeHook rebuildRtHook;
+    uint8_t* renderFrameRelay = nullptr;
+    uint8_t* rebuildRtRelay = nullptr;
     FnRenderFrame origRenderFrame = nullptr;
     FnRebuildRenderTargets origRebuildRt = nullptr;
     uint32_t renderFrameRva = 0u;
@@ -410,9 +444,12 @@ bool LiveRenderScaleHook::ensureInstalled(bool allowRuntimeScan) {
     void* targetRf = base + res.rvas.renderFrame;
     void* targetRt = base + res.rvas.rebuildRenderTargets;
 
-    // Two-phase gate-first install: prepare both trampolines before committing either patch.
+    // Two-phase gate-first install: prepare both trampolines and near jump relays
+    // before committing either patch.
     void* origRf = nullptr;
     void* origRt = nullptr;
+    uint8_t* rfRelay = nullptr;
+    uint8_t* rtRelay = nullptr;
     if (!rt.renderFrameHook.prepareTrampoline(targetRf, &origRf)) {
         rt.failed = true;
         rt.snap.failed = true;
@@ -426,14 +463,40 @@ bool LiveRenderScaleHook::ensureInstalled(bool allowRuntimeScan) {
         EdpeLog(L"EDPE [RenderScale]: fail-open (prepareTrampoline RebuildRenderTargets failed)");
         return false;
     }
+    void* rfRelayTarget = buildNearRelay(targetRf, reinterpret_cast<void*>(&hookRenderFrame), &rfRelay);
+    if (!rfRelayTarget) {
+        rt.renderFrameHook.discardPrepared();
+        rt.rebuildRtHook.discardPrepared();
+        rt.failed = true;
+        rt.snap.failed = true;
+        EdpeLog(L"EDPE [RenderScale]: fail-open (buildNearRelay RenderFrame failed)");
+        return false;
+    }
+    void* rtRelayTarget = buildNearRelay(targetRt, reinterpret_cast<void*>(&hookRebuildRenderTargets), &rtRelay);
+    if (!rtRelayTarget) {
+        VirtualFree(rfRelay, 0, MEM_RELEASE);
+        rt.renderFrameHook.discardPrepared();
+        rt.rebuildRtHook.discardPrepared();
+        rt.failed = true;
+        rt.snap.failed = true;
+        EdpeLog(L"EDPE [RenderScale]: fail-open (buildNearRelay RebuildRenderTargets failed)");
+        return false;
+    }
 
     rt.origRenderFrame = reinterpret_cast<FnRenderFrame>(origRf);
     rt.origRebuildRt = reinterpret_cast<FnRebuildRenderTargets>(origRt);
+    rt.renderFrameRelay = rfRelay;
+    rt.rebuildRtRelay = rtRelay;
     rt.renderFrameHook.setHoldOpen(true);
     rt.rebuildRtHook.setHoldOpen(true);
+    std::atomic_thread_fence(std::memory_order_release);
 
-    if (!rt.rebuildRtHook.commitPatch(reinterpret_cast<void*>(&hookRebuildRenderTargets))) {
+    if (!rt.rebuildRtHook.commitPatch(rtRelayTarget)) {
         rt.renderFrameHook.discardPrepared();
+        VirtualFree(rfRelay, 0, MEM_RELEASE);
+        VirtualFree(rtRelay, 0, MEM_RELEASE);
+        rt.renderFrameRelay = nullptr;
+        rt.rebuildRtRelay = nullptr;
         rt.origRenderFrame = nullptr;
         rt.origRebuildRt = nullptr;
         rt.failed = true;
@@ -442,8 +505,11 @@ bool LiveRenderScaleHook::ensureInstalled(bool allowRuntimeScan) {
         return false;
     }
 
-    if (!rt.renderFrameHook.commitPatch(reinterpret_cast<void*>(&hookRenderFrame))) {
+    if (!rt.renderFrameHook.commitPatch(rfRelayTarget)) {
         rt.rebuildRtHook.remove();
+        // Keep rtRelay held open in case another thread entered before rollback.
+        VirtualFree(rfRelay, 0, MEM_RELEASE);
+        rt.renderFrameRelay = nullptr;
         rt.origRenderFrame = nullptr;
         rt.origRebuildRt = nullptr;
         rt.failed = true;
