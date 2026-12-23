@@ -1,4 +1,7 @@
+#include "ui_layer.h"
 #include "ui_smaa_pass.h"
+
+#include <cmath>
 
 #include <cstdio>
 #include <cstdlib>
@@ -113,6 +116,62 @@ void testLifecycleStateMachine() {
            "reset restores Uninitialized 0x0");
 }
 
+void testCompositeEarlyOutForUiSmaa() {
+    using edpe::evaluateUiCompositeEarlyOut;
+
+    const float neutralMult[3] = {1.0f, 1.0f, 1.0f};
+    const float blackFloor[3] = {0.02f, 0.02f, 0.02f};
+    const float emptyHdr[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+    // 1. Outer SMAA-blended HUD pixel: raw tHdrUi is empty (0,0,0,1), tUi has blended color & alpha.
+    // Must NOT early-out when hasUiSmaa=true, MUST early-out when hasUiSmaa=false.
+    {
+        const float smaaUi[4] = {0.35f, 0.15f, 0.0f, 0.75f};
+        const auto withSmaa = evaluateUiCompositeEarlyOut(emptyHdr, smaaUi, blackFloor, neutralMult, true, false);
+        expect(!withSmaa.earlyOut, "SMAA outer pixel must not early-out when hasUiSmaa=1");
+        expect(std::fabs(withSmaa.transmittance - 0.75f) < 1e-6f, "hasUiSmaa=1 uses saturate(tUi.a) as transmittance");
+        expect(withSmaa.uiRaw[0] > 0.3f && withSmaa.uiRaw[1] > 0.1f, "hasUiSmaa=1 preserves blended uiRaw");
+
+        const auto withoutSmaa = evaluateUiCompositeEarlyOut(emptyHdr, smaaUi, blackFloor, neutralMult, false, false);
+        expect(withoutSmaa.earlyOut, "hasUiSmaa=0 preserves legacy early-out on empty tHdrUi");
+        expect(std::fabs(withoutSmaa.transmittance - 1.0f) < 1e-6f, "hasUiSmaa=0 uses saturate(hdrUi.a)");
+    }
+
+    // 2. Outer SMAA-blended emissive edge where alpha remains 1.0 (RGB-only anti-aliasing).
+    {
+        const float smaaRgbOnly[4] = {0.35f, 0.15f, 0.0f, 1.0f};
+        const auto withSmaa = evaluateUiCompositeEarlyOut(emptyHdr, smaaRgbOnly, blackFloor, neutralMult, true, false);
+        expect(!withSmaa.earlyOut, "SMAA RGB-only outer edge must not early-out when hasUiSmaa=1");
+
+        const auto withoutSmaa = evaluateUiCompositeEarlyOut(emptyHdr, smaaRgbOnly, blackFloor, neutralMult, false, false);
+        expect(withoutSmaa.earlyOut, "hasUiSmaa=0 still early-outs on RGB-only outer edge");
+    }
+
+    // 3. Empty pixel with tUi == (blackFloor, 1.0) must early-out in BOTH modes (no background noise).
+    {
+        const float emptyUi[4] = {blackFloor[0], blackFloor[1], blackFloor[2], 1.0f};
+        const auto withSmaa = evaluateUiCompositeEarlyOut(emptyHdr, emptyUi, blackFloor, neutralMult, true, false);
+        expect(withSmaa.earlyOut, "empty pixel at blackFloor must early-out when hasUiSmaa=1");
+        expect(withSmaa.uiRaw[0] <= 1e-6f && withSmaa.uiRaw[1] <= 1e-6f && withSmaa.uiRaw[2] <= 1e-6f,
+               "empty pixel uiRaw is zero after blackFloor subtraction");
+
+        const auto withoutSmaa = evaluateUiCompositeEarlyOut(emptyHdr, emptyUi, blackFloor, neutralMult, false, false);
+        expect(withoutSmaa.earlyOut, "empty pixel at blackFloor must early-out when hasUiSmaa=0");
+    }
+
+    // 4. debugView bypasses early-out in both modes and reports SMAA transmittance when hasUiSmaa=1.
+    {
+        const float smaaUi[4] = {0.35f, 0.15f, 0.0f, 0.75f};
+        const auto dbgSmaa = evaluateUiCompositeEarlyOut(emptyHdr, smaaUi, blackFloor, neutralMult, true, true);
+        expect(!dbgSmaa.earlyOut, "debugView never early-outs with hasUiSmaa=1");
+        expect(std::fabs(dbgSmaa.transmittance - 0.75f) < 1e-6f, "debugView with hasUiSmaa=1 uses tUi.a");
+
+        const auto dbgNoSmaa = evaluateUiCompositeEarlyOut(emptyHdr, smaaUi, blackFloor, neutralMult, false, true);
+        expect(!dbgNoSmaa.earlyOut, "debugView never early-outs with hasUiSmaa=0");
+        expect(std::fabs(dbgNoSmaa.transmittance - 1.0f) < 1e-6f, "debugView with hasUiSmaa=0 uses hdrUi.a");
+    }
+}
+
 #ifdef _WIN32
 void testShaderCompilation() {
     auto compileCs = [](const char* src, const char* entry, const char* label) {
@@ -142,6 +201,7 @@ void testShaderCompilation() {
 int main() {
     testTileGridMath();
     testLifecycleStateMachine();
+    testCompositeEarlyOutForUiSmaa();
 #ifdef _WIN32
     testShaderCompilation();
 #endif

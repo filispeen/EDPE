@@ -58,7 +58,8 @@ cbuffer CompositeParams : register(b0) {
     uint   ditherIsSrgb;
     uint   hasHdrUi;
     uint   hasWeaponsLayer;
-    uint3  padWeapons;
+    uint   hasUiSmaa;
+    uint2  padWeapons;
 };
 
 float3 ditherLinearToSrgb(float3 c) {
@@ -224,8 +225,35 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     }
 
     // Якщо піксель не містить ні емісійного UI, ні напівпрозорої підкладки (transmittance == 1),
-    // повертаємо піксель 3D-світу (плюс дельта шолома, якщо активна) без читання tUi:
-    if (debugView == 0 && all(hdrUi.rgb <= 1e-5) && transmittance >= 0.999 && all(mult >= 0.999)) {
+    // повертаємо піксель 3D-світу (плюс дельта шолома, якщо активна). Коли активний UiSmaa,
+    // враховуємо згладжені зовнішні краї в tUi до early-out.
+    float4 ui = float4(0.0, 0.0, 0.0, 1.0);
+    float3 uiRaw = float3(0.0, 0.0, 0.0);
+    bool earlyOut = false;
+    if (hasUiSmaa != 0u) {
+        ui = tUi.Load(p);
+        transmittance = saturate(ui.a);
+#ifndef EDPE_NO_LDS
+        float3 blackFloor = gsUiBlackFloor;
+#else
+        float3 blackFloor = sampleUiBlackFloor();
+#endif
+        uiRaw = max(ui.rgb - blackFloor * transmittance, 0.0);
+        earlyOut = (debugView == 0 && all(uiRaw <= 1e-4) && all(hdrUi.rgb <= 1e-5) && transmittance >= 0.999 && all(mult >= 0.999));
+    } else {
+        earlyOut = (debugView == 0 && all(hdrUi.rgb <= 1e-5) && transmittance >= 0.999 && all(mult >= 0.999));
+        if (!earlyOut) {
+            ui = tUi.Load(p);
+#ifndef EDPE_NO_LDS
+            float3 blackFloor = gsUiBlackFloor;
+#else
+            float3 blackFloor = sampleUiBlackFloor();
+#endif
+            uiRaw = max(ui.rgb - blackFloor * transmittance, 0.0);
+        }
+    }
+
+    if (earlyOut) {
         float4 worldOnly = loadWorldSharpenedLds(p.xy, int2(gtid.xy));
         if (hasWeaponsLayer != 0u) {
             worldOnly.rgb = saturate(worldOnly.rgb + tWeaponsLdr.Load(p).rgb);
@@ -236,14 +264,6 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
         uOut[id.xy] = float4(applyOutputDither(worldOnly.rgb, float2(id.xy) + 0.5), worldOnly.a);
         return;
     }
-
-    float4 ui = tUi.Load(p);
-#ifndef EDPE_NO_LDS
-    float3 blackFloor = gsUiBlackFloor;
-#else
-    float3 blackFloor = sampleUiBlackFloor();
-#endif
-    float3 uiRaw = max(ui.rgb - blackFloor * transmittance, 0.0);
 
     float effUiBrightness = (uiBrightness > 0.0) ? uiBrightness : 1.0;
     float effUiGamma      = (uiGamma > 0.0) ? uiGamma : 1.0;
@@ -346,7 +366,8 @@ cbuffer CompositeParams : register(b0) {
     uint   ditherIsSrgb;
     uint   hasHdrUi;
     uint   hasWeaponsLayer;
-    uint3  padWeapons;
+    uint   hasUiSmaa;
+    uint2  padWeapons;
 };
 
 float3 ditherLinearToSrgb(float3 c) {
@@ -476,7 +497,25 @@ float4 ps_main(VSOut pin) : SV_Target {
         visorDelta = tVisorLdr.SampleLevel(sLinear, uv, 0).rgb - tCleanLdr.SampleLevel(sLinear, uv, 0).rgb;
     }
 
-    if (debugView == 0 && all(hdrUi.rgb <= 1e-5) && transmittance >= 0.999 && all(mult >= 0.999)) {
+    float4 ui = float4(0.0, 0.0, 0.0, 1.0);
+    float3 uiRaw = float3(0.0, 0.0, 0.0);
+    bool earlyOut = false;
+    if (hasUiSmaa != 0u) {
+        ui = tUi.Load(p);
+        transmittance = saturate(ui.a);
+        float3 blackFloor = sampleUiBlackFloor();
+        uiRaw = max(ui.rgb - blackFloor * transmittance, 0.0);
+        earlyOut = (debugView == 0 && all(uiRaw <= 1e-4) && all(hdrUi.rgb <= 1e-5) && transmittance >= 0.999 && all(mult >= 0.999));
+    } else {
+        earlyOut = (debugView == 0 && all(hdrUi.rgb <= 1e-5) && transmittance >= 0.999 && all(mult >= 0.999));
+        if (!earlyOut) {
+            ui = tUi.Load(p);
+            float3 blackFloor = sampleUiBlackFloor();
+            uiRaw = max(ui.rgb - blackFloor * transmittance, 0.0);
+        }
+    }
+
+    if (earlyOut) {
         float4 worldOnly = loadWorldSharpened(p.xy);
         if (hasWeaponsLayer != 0u) {
             worldOnly.rgb = saturate(worldOnly.rgb + tWeaponsLdr.Load(p).rgb);
@@ -486,10 +525,6 @@ float4 ps_main(VSOut pin) : SV_Target {
         }
         return float4(applyOutputDither(worldOnly.rgb, pin.pos.xy), worldOnly.a);
     }
-
-    float4 ui = tUi.Load(p);
-    float3 blackFloor = sampleUiBlackFloor();
-    float3 uiRaw = max(ui.rgb - blackFloor * transmittance, 0.0);
 
     float effUiBrightness = (uiBrightness > 0.0) ? uiBrightness : 1.0;
     float effUiGamma      = (uiGamma > 0.0) ? uiGamma : 1.0;
@@ -922,6 +957,7 @@ void UiLayer::shutdown() {
     cbVisorMode_ = 0;
     cbHasHdrDraws_ = false;
     cbHasWeaponsLayer_ = false;
+    cbHasUiSmaa_ = false;
     cbValid_ = false;
     device_.Reset();
 
@@ -1786,6 +1822,7 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
     const uint32_t effDitherFrame = (ditherScale > 0.0f) ? (ditherFrame & 63u) : 0u;
     const bool effDitherSrgb = (ditherScale > 0.0f) && ditherIsSrgb;
     const bool effHasWeapons = hasWeaponsLayer();
+    const bool effHasUiSmaa = Config::instance().uiSmaa && smaaReadyThisFrame_ && (uiSmaa_.outputSrv() != nullptr);
     if (cbValid_ && cbWidth_ == outputWidth && cbHeight_ == outputHeight &&
         cbHasMult_ == hasMultiplyDraws_ && cbDebugView_ == debugView &&
         cbVisorMode_ == visorMode && cbHasHdrDraws_ == hasHdrDraws_ &&
@@ -1796,7 +1833,8 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
         cbDitherScale_ == ditherScale &&
         cbDitherFrame_ == effDitherFrame &&
         cbDitherIsSrgb_ == effDitherSrgb &&
-        cbHasWeaponsLayer_ == effHasWeapons) {
+        cbHasWeaponsLayer_ == effHasWeapons &&
+        cbHasUiSmaa_ == effHasUiSmaa) {
         return;
     }
     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -1820,7 +1858,7 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
         data[14] = effDitherSrgb ? 1u : 0u;
         data[15] = hasHdrDraws_ ? 1u : 0u;
         data[16] = effHasWeapons ? 1u : 0u;
-        data[17] = 0u;
+        data[17] = effHasUiSmaa ? 1u : 0u;
         data[18] = 0u;
         data[19] = 0u;
         context->Unmap(constantBuffer_.Get(), 0);
@@ -1840,6 +1878,7 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
         cbDitherFrame_ = effDitherFrame;
         cbDitherIsSrgb_ = effDitherSrgb;
         cbHasWeaponsLayer_ = effHasWeapons;
+        cbHasUiSmaa_ = effHasUiSmaa;
         cbValid_ = true;
     }
 }
