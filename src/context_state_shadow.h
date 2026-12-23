@@ -5,6 +5,7 @@
 #include <cstdint>
 
 struct ID3D11BlendState;
+struct ID3D11Buffer;
 struct ID3D11DepthStencilState;
 struct ID3D11PixelShader;
 struct ID3D11RasterizerState;
@@ -70,11 +71,28 @@ struct ContextShadowState {
     uint16_t psSamplerValidMask = 0u;
     ID3D11SamplerState* psSamplers[kMaxPsSamplers]{};
 
+    bool vsCb1Valid = false;
+    ID3D11Buffer* vsCb1 = nullptr;
+    uint64_t vsCb1BindGen = 0u;
+
     StateBindStats bindStats{};
 
     void onVSSetShader(ID3D11VertexShader* shader) noexcept {
         vs = shader;
         vsValid = true;
+    }
+
+    void onVSSetConstantBuffers(uint32_t startSlot, uint32_t numBuffers,
+                                ID3D11Buffer* const* buffers) noexcept {
+        if (numBuffers == 0u || startSlot > 1u || numBuffers <= (1u - startSlot)) {
+            return;
+        }
+        ID3D11Buffer* incoming = buffers ? buffers[1u - startSlot] : nullptr;
+        if (!vsCb1Valid || vsCb1 != incoming) {
+            vsCb1 = incoming;
+            ++vsCb1BindGen;
+        }
+        vsCb1Valid = true;
     }
 
     void onOMSetDepthStencilState(const ID3D11DepthStencilState* state, uint32_t ref, uint8_t flags = 0u) noexcept {
@@ -233,6 +251,11 @@ struct ContextShadowState {
         }
     }
 
+    void invalidateVsCb1() noexcept {
+        vsCb1Valid = false;
+        vsCb1 = nullptr;
+    }
+
     void invalidate() noexcept {
         vsValid = false;
         vs = nullptr;
@@ -242,6 +265,7 @@ struct ContextShadowState {
         invalidateRs();
         invalidateBs();
         invalidatePsSamplers();
+        invalidateVsCb1();
     }
 
     StateBindStats takeBindStats() noexcept {
