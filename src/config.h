@@ -225,7 +225,6 @@ public:
         if (hudDebugThreshold < 0.001f || hudDebugThreshold > 0.5f) hudDebugThreshold = 0.02f;
         hudDebugMode = GetPrivateProfileIntW(L"HUD", L"DebugMode", 0, path.c_str());
         if (hudDebugMode < 0 || hudDebugMode > 4) hudDebugMode = 0;
-        uiSmaa = GetPrivateProfileIntW(L"HUD", L"UiSmaa", 1, path.c_str()) != 0;
         isolateWeaponsFire = GetPrivateProfileIntW(L"HUD", L"IsolateWeaponsFire", 1, path.c_str()) != 0;
 
         zeroMotionVectors = GetPrivateProfileIntW(L"Motion", L"ZeroMotion", 0, path.c_str()) != 0;
@@ -574,7 +573,6 @@ public:
         appendFloat("DebugOpacity", "%.2f", hudDebugOpacity);
         appendFloat("DebugThreshold", "%.3f", hudDebugThreshold);
         appendInt("DebugMode", hudDebugMode);
-        appendBool("UiSmaa", uiSmaa);
         appendBool("IsolateWeaponsFire", isolateWeaponsFire);
 
         appendSection("Motion");
@@ -1220,7 +1218,6 @@ public:
     float hudDebugOpacity = 1.0f;
     float hudDebugThreshold = 0.02f;
     int hudDebugMode = 0;
-    bool uiSmaa = true;
     bool isolateWeaponsFire = true;
 
     bool zeroMotionVectors = false;

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include "ui_smaa_pass.h"
 
 #ifdef _WIN32
 #include <d3d11.h>
@@ -89,45 +88,6 @@ struct WeaponsLayerFrameState {
         return dirty && tonemapped;
     }
 };
-
-// Чиста CPU-модель early-out та вибору transmittance для композитингу UiLayer (дзеркалить HLSL CS/PS).
-struct UiCompositeEarlyOutResult {
-    bool earlyOut = false;
-    float transmittance = 1.0f;
-    float uiRaw[3]{0.0f, 0.0f, 0.0f};
-};
-
-inline constexpr UiCompositeEarlyOutResult evaluateUiCompositeEarlyOut(
-    const float hdrUi[4],
-    const float ui[4],
-    const float blackFloor[3],
-    const float mult[3],
-    bool hasUiSmaa,
-    bool debugView) noexcept {
-    auto sat = [](float v) noexcept { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
-    auto max0 = [](float v) noexcept { return v > 0.0f ? v : 0.0f; };
-
-    UiCompositeEarlyOutResult res{};
-    res.transmittance = sat(hdrUi[3]);
-    const bool hdrEmpty = (hdrUi[0] <= 1e-5f && hdrUi[1] <= 1e-5f && hdrUi[2] <= 1e-5f);
-    const bool multNeutral = (mult[0] >= 0.999f && mult[1] >= 0.999f && mult[2] >= 0.999f);
-
-    if (hasUiSmaa) {
-        res.uiRaw[0] = max0(ui[0] - blackFloor[0] * res.transmittance);
-        res.uiRaw[1] = max0(ui[1] - blackFloor[1] * res.transmittance);
-        res.uiRaw[2] = max0(ui[2] - blackFloor[2] * res.transmittance);
-        const bool uiEmpty = (res.uiRaw[0] <= 1e-4f && res.uiRaw[1] <= 1e-4f && res.uiRaw[2] <= 1e-4f);
-        res.earlyOut = (!debugView && uiEmpty && hdrEmpty && res.transmittance >= 0.999f && multNeutral);
-    } else {
-        res.earlyOut = (!debugView && hdrEmpty && res.transmittance >= 0.999f && multNeutral);
-        if (!res.earlyOut) {
-            res.uiRaw[0] = max0(ui[0] - blackFloor[0] * res.transmittance);
-            res.uiRaw[1] = max0(ui[1] - blackFloor[1] * res.transmittance);
-            res.uiRaw[2] = max0(ui[2] - blackFloor[2] * res.transmittance);
-        }
-    }
-    return res;
-}
 
 #ifdef _WIN32
 
@@ -327,10 +287,6 @@ private:
     WeaponsLayerFrameState weaponsState_{};
     bool isWeaponsTonemapReissuing_ = false;
 
-    // Compute SMAA 1x для ізольованого шару HUD:
-    UiSmaaPass uiSmaa_;
-    bool smaaReadyThisFrame_ = false;
-
     // Збережений контекст для відновлення:
     D3D11_VIEWPORT savedViewports_[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
     UINT savedViewportCount_ = 0;
@@ -417,7 +373,6 @@ private:
     uint32_t cbDitherFrame_ = 0;
     bool cbDitherIsSrgb_ = false;
     bool cbHasWeaponsLayer_ = false;
-    bool cbHasUiSmaa_ = false;
     bool cbValid_ = false;
 };
 
