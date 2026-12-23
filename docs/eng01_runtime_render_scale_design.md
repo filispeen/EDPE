@@ -138,3 +138,19 @@ Opt-in прапорець: `[Experimental] LiveRenderScale=1` у `edpe.ini`.
   - Після `origRebuildRenderTargets`, якщо `newHdrRes != oldHdrRes` і відбиток збігається, незалежно відновлюються `+0x8C` (якщо `> 0.0001f`) і `+0x90` (якщо `> 0.0001f`).
   - Оскільки `HdrPostProcessResources::ctor` (`0x358D9B0`) залишає `[newHdrRes + 0xA60] = nullptr`, а сама `6×1` `ID3D11Texture2D` створюється **ліниво на першому кадрі** всередині `0x35919E0` (`span=0x29E3`), GPU-копія відновлюється через відкладений гард у вже існуючому `observedCreateTexture2D` (hot path — один relaxed atomic load) до першого звернення compute-шейдера eye adaptation. У лог виводиться `eyeAdapt=%u/%u` (`cpu/captured`) і `eye-adaptation restored on CreateTexture2D (...)`.
   - Будь-яка невідповідність відбитка чи SEH-помилка тихо пропускає відновлення без інкременту лічильника fault'ів.
+
+## 8. Dynamic Resolution Scaling (DRS)
+
+- **Статус:** `LiveRenderScale` переведено в режим за замовчуванням без тогла `[Experimental] LiveRenderScale` (fail-open збережено). Над ним реалізовано чистий контролер DRS ([src/drs_controller.h](../src/drs_controller.h)) із тестами ([tests/drs_controller_test.cpp](../tests/drs_controller_test.cpp)).
+- **Дискретна драбина масштабів:** `{ 0.333333, 0.40, 0.45, 0.50, 0.58, 0.666667, 0.75, 0.85, 1.00 }` (фільтрується до `[MinScale, MaxScale]`). Це запобігає тротлінгу `RebuildRenderTargets` (~24–29 мс на RTX 3060) від дрібних флуктуацій часу кадру.
+- **Імунітет до спайку перебудови:** після будь-якої зміни масштабу перші `6` кадрів (`kDrsPostSwitchSettleFrames`) ігноруються, щоб ~25 мс stall не спричинив каскадного падіння роздільної здатності.
+- **Виключення паузи FrameLimiter:** час реальної роботи рахується як `max(0.5, frameDeltaMs - lastWaitMs)`, тому активний лімітер FPS не сприймається як навантаження GPU.
+- **Цільовий FPS — завжди відрендерений (pre-FG):** ручний `TargetFps` (`[30, 360]`) або `Auto` (`0.0`): бере `effectiveGameCapFps` (уже з урахуванням VRR і FG-множника) або `displayRefreshHz / fgMultiplier` при активному FG, fallback `60 FPS`.
+- **Гістерезис, CPU-bound захист та anti-ping-pong:**
+  - Асиметрична EMA (`alphaDown = 0.20`, `alphaUp = 0.10`), мертва зона `[0.80, 1.05] * budgetMs`.
+  - Вниз: `> 1.05x` протягом `0.50 с` (cooldown `1.50 с`; `2` сходинки при `> 1.35x`).
+  - Вгору: `< 0.80x` протягом `2.00 с` (cooldown `3.00 с`, подвоюється до `10.0 с` при реверсі протягом `6.0 с`).
+  - CPU-bound hold: якщо після зменшення масштабу `emaWorkMs` покращився менш ніж на `3%` за `0.50 с` після стабілізації, подальші зниження блокуються на `8.0 с`.
+- **Конфігурація (`edpe.ini`, секція `[DRS]`):** `Enabled=0`, `TargetFps=0.0`, `MinScale=0.500`, `MaxScale=1.000`.
+- **Умови паузи (stand-down):** вимкнений DRS, неактивний/невалідний `LiveRenderScale`, не-SR бекенд (`None` / `TAA` / `BasicTaa`), меню/завантаження, режим карти, оклюзія, відсутність scene depth. Зовнішня зміна `game_menu` переякорює DRS із cooldown `3.0 с`.
+- **Інваріант без подвійного масштабування:** кожен запит `DrsController` передає один множник відносно `windowW x windowH` у `LiveRenderScaleHook::requestScale(..., RenderScaleSource::kDrs)`.

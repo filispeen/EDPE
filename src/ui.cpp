@@ -23,6 +23,7 @@
 #include "shadow_atlas_upgrade.h"
 #include "station_opt.h"
 #include "cobra_render_scale_hook.h"
+#include "drs_controller.h"
 #include "perf_overlay.h"
 #include "input_hook.h"
 #include "jitter_logger.h"
@@ -2341,7 +2342,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         {
                             auto& liveScale = edpe::cobra_render_scale::LiveRenderScaleHook::instance();
                             const auto snap = liveScale.snapshot();
-                            if (snap.active && snap.layoutValidated) {
+                            const bool liveReady = (snap.active && snap.layoutValidated);
+                            const bool srBackendSupported = (nvidia_active || amd_active || intel_active || dittosr_active);
+                            const bool manualScaleLocked = (cfg.drsEnabled && liveReady && srBackendSupported);
+                            if (liveReady) {
                                 const char* presetLabel = (snap.preset == edpe::RenderScalePreset::kCustom)
                                     ? "Custom"
                                     : edpe::renderScalePresetName(snap.preset);
@@ -2361,6 +2365,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     { "0.50x", edpe::RenderScalePreset::kPerformance },
                                     { "0.33x", edpe::RenderScalePreset::kUltraPerformance },
                                 };
+                                ImGui::BeginDisabled(manualScaleLocked);
                                 for (size_t i = 0; i < IM_ARRAYSIZE(kLivePresets); ++i) {
                                     if (i > 0) ImGui::SameLine();
                                     const bool selected = (snap.preset == kLivePresets[i].preset);
@@ -2376,11 +2381,79 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     if (selected) {
                                         ImGui::PopStyleColor(2);
                                     }
+                                    if (manualScaleLocked) {
+                                        setItemTooltipAllowDisabled("Disable Dynamic Resolution Scaling (DRS) to pick a fixed scale preset.");
+                                    }
                                 }
+                                ImGui::EndDisabled();
                             } else if (snap.failed) {
                                 TextColoredWrapped(pal.statusWarn, "Live Render Scale unavailable (fallback to in-game Supersampling).");
                             } else {
                                 TextDisabledWrapped("Live Render Scale armed; awaiting first Cobra RenderFrame.");
+                            }
+
+                            const bool canUseDrs = (liveReady && srBackendSupported);
+                            ImGui::BeginDisabled(!canUseDrs);
+                            bool drsOn = cfg.drsEnabled;
+                            if (toggleSwitch("Dynamic Resolution Scaling (DRS)", &drsOn, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.drsEnabled = drsOn;
+                                if (!drsOn) {
+                                    edpe::DrsRuntime::instance().reset();
+                                }
+                                cfg.save();
+                            }
+                            if (!canUseDrs) {
+                                setItemTooltipAllowDisabled(!liveReady
+                                    ? "Requires active Live Render Scale hook (awaiting first Cobra RenderFrame or fallback active)."
+                                    : "DRS requires an active Super Resolution upscaler (DLSS, FSR, XeSS, or DittoSR).");
+                            } else {
+                                setItemTooltipAllowDisabled("Automatically steps render scale along a discrete ladder to maintain the target rendered FPS (pre-FG).");
+                            }
+                            ImGui::EndDisabled();
+
+                            if (cfg.drsEnabled) {
+                                bool autoTarget = (cfg.drsTargetFps <= 0.0f);
+                                if (toggleSwitch("DRS Auto Target FPS", &autoTarget, mStyle.useSwitches, mStyle, uiScale)) {
+                                    cfg.drsTargetFps = autoTarget ? 0.0f : 60.0f;
+                                    cfg.save();
+                                }
+                                setItemTooltipAllowDisabled("Automatically targets rendered FPS from Frame Limiter / VRR cap or display refresh (divided by FG multiplier when Frame Generation is active).");
+                                if (!autoTarget) {
+                                    float targetFps = std::clamp(cfg.drsTargetFps, 30.0f, 360.0f);
+                                    if (sliderFloat("DRS Target Rendered FPS", &targetFps, 30.0f, 240.0f, "%.0f FPS", mStyle, uiScale)) {
+                                        cfg.drsTargetFps = std::clamp(targetFps, 30.0f, 360.0f);
+                                    }
+                                    if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                                    setItemTooltipAllowDisabled("Target rendered (pre-FG) FPS, not Frame Generation presented FPS.");
+                                }
+                                float minScale = std::clamp(cfg.drsMinScale, edpe::kDrsScaleMin, 1.0f);
+                                if (sliderFloat("DRS Min Scale", &minScale, 0.333f, 1.00f, "%.2fx", mStyle, uiScale)) {
+                                    cfg.drsMinScale = std::clamp(minScale, edpe::kDrsScaleMin, 1.0f);
+                                    if (cfg.drsMaxScale < cfg.drsMinScale) {
+                                        cfg.drsMaxScale = cfg.drsMinScale;
+                                    }
+                                }
+                                if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                                float maxScale = std::clamp(cfg.drsMaxScale, cfg.drsMinScale, 1.0f);
+                                if (sliderFloat("DRS Max Scale", &maxScale, cfg.drsMinScale, 1.00f, "%.2fx", mStyle, uiScale)) {
+                                    cfg.drsMaxScale = std::clamp(maxScale, cfg.drsMinScale, 1.0f);
+                                }
+                                if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+
+                                const auto drsDiag = edpe::DrsRuntime::instance().diagnostics();
+                                if (drsDiag.active) {
+                                    TextDisabledWrappedFmt(
+                                        "DRS: Active | Target %.0f FPS (%.1f ms) | Work %.1f ms | Scale %.2fx | %u down / %u up%s",
+                                        drsDiag.effectiveTargetFps,
+                                        drsDiag.budgetMs,
+                                        drsDiag.emaWorkMs,
+                                        drsDiag.currentScale,
+                                        drsDiag.switchesDown,
+                                        drsDiag.switchesUp,
+                                        drsDiag.cpuBoundHold ? " | CPU-bound hold" : "");
+                                } else {
+                                    TextDisabledWrappedFmt("DRS: Paused (%s)", edpe::drsPauseReasonName(drsDiag.pauseReason));
+                                }
                             }
                         }
                         ImGui::Spacing();
