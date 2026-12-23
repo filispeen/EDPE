@@ -9,6 +9,7 @@
 #include "tonemap_dither.h"
 #include "elite_camera.h"
 #include "cobra_camera_inject.h"
+#include "render_scale_sync.h"
 #include "log.h"
 #include "motion_pass.h"
 #include "residual_flow_pass.h"
@@ -1086,6 +1087,10 @@ static unsigned long long s_jitter_standdown_len = 60;
 static edpe::ProjectionJitter s_last_rendered_jitter{};
 static float s_prev_eval_jitter_x = 0.0f;
 static float s_prev_eval_jitter_y = 0.0f;
+static UINT s_prev_eval_render_width = 0;
+static UINT s_prev_eval_render_height = 0;
+static UINT s_prev_eval_output_width = 0;
+static UINT s_prev_eval_output_height = 0;
 
 inline bool isSceneCameraAspect(float scaleX, float scaleY, UINT width, UINT height) {
     if (scaleX <= 0.0f || scaleY <= 0.0f) return false;
@@ -15783,7 +15788,18 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         edpe::isFloatingOriginReanchor(s_camera_previous, s_camera_now);
     const bool teleport_cut = !origin_reanchor && (moveDist > 5000.0f);
     const bool phase_count_reset = s_phase_count_changed_reset.exchange(false, std::memory_order_acq_rel);
-    scene_cut = scene_cut || (s_camera_previous_frame == ~0ull) || teleport_cut || phase_count_reset || is_loading_hologram_frame;
+    const bool render_size_changed =
+        (s_prev_eval_render_width != 0 && s_prev_eval_render_height != 0 &&
+         (depthDesc.Width != s_prev_eval_render_width || depthDesc.Height != s_prev_eval_render_height)) ||
+        (s_prev_eval_output_width != 0 && s_prev_eval_output_height != 0 &&
+         (outW != s_prev_eval_output_width || outH != s_prev_eval_output_height));
+    if (render_size_changed) {
+        s_motion_prev_depth.Reset();
+        s_motion_prev_depth_view.Reset();
+        s_has_motion_prev_depth = false;
+        s_residual_flow_reset_pending.store(true, std::memory_order_release);
+    }
+    scene_cut = scene_cut || (s_camera_previous_frame == ~0ull) || teleport_cut || phase_count_reset || render_size_changed || is_loading_hologram_frame;
 
     const bool eval_reset = edpe::shouldResetTemporalEval({
         s_camera_reset,
@@ -15792,6 +15808,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_last_committed_teleport_hold,
         s_last_committed_camera_fallback,
     });
+    s_prev_eval_render_width = depthDesc.Width;
+    s_prev_eval_render_height = depthDesc.Height;
+    s_prev_eval_output_width = outW;
+    s_prev_eval_output_height = outH;
     if (eval_reset || !has_fresh_scene_jitter || !ContextCensusIsJitterActive()) {
         s_phase_pair_auditor.reset();
     }
@@ -17673,14 +17693,8 @@ void logSnapshotColorTarget(size_t depth_index, unsigned bind_ordinal, UINT coun
 
 bool isMainSceneMrtDepth(const D3D11_TEXTURE2D_DESC& dd, UINT outW, UINT outH, bool sameFrame) {
     if (dd.Format != DXGI_FORMAT_R32G8X24_TYPELESS || dd.SampleDesc.Count != 1) return false;
-    if (!dd.Width || !dd.Height) return false;
+    if (!edpe::isMainSceneDepthSizeValid(dd.Width, dd.Height, outW, outH)) return false;
     if (outW > 0 && outH > 0) {
-        if (dd.Width > outW || dd.Height > outH) return false;
-        if (outW > outH && dd.Width == dd.Height) return false;
-        const float dsvAspect = static_cast<float>(dd.Width) / static_cast<float>(dd.Height);
-        const float outAspect = static_cast<float>(outW) / static_cast<float>(outH);
-        if (std::fabs(dsvAspect - outAspect) > 0.05f) return false;
-        if (outW >= 640 && (dd.Width < outW / 3 || dd.Height < outH / 3)) return false;
         // Within the same frame, never downgrade an already established main scene depth buffer to a lower-resolution reflection/probe buffer
         const UINT currentW = s_observed_scene_width.load(std::memory_order_relaxed);
         if (sameFrame && scene_depth_source && currentW > 0 && dd.Width < currentW) return false;
@@ -18188,8 +18202,20 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                     s_scene_depth_dsv_ptr = dsv;
                     s_scene_depth_dsv_raw.store(dsv, std::memory_order_release);
                     s_scene_depth_bound.store(true, std::memory_order_release);
-                    s_observed_scene_width.store(dd.Width, std::memory_order_relaxed);
-                    s_observed_scene_height.store(dd.Height, std::memory_order_relaxed);
+                    const UINT prevObsW = s_observed_scene_width.exchange(dd.Width, std::memory_order_relaxed);
+                    const UINT prevObsH = s_observed_scene_height.exchange(dd.Height, std::memory_order_relaxed);
+                    if ((prevObsW != dd.Width || prevObsH != dd.Height) && dd.Width > 0 && dd.Height > 0) {
+                        auto& win = edpe::cobra_camera::frameWindow();
+                        win.renderWidth.store(dd.Width, std::memory_order_relaxed);
+                        win.renderHeight.store(dd.Height, std::memory_order_relaxed);
+                        if (outW == 0 || dd.Width <= outW) {
+                            active_render_width = dd.Width;
+                        }
+                        if (outH == 0 || dd.Height <= outH) {
+                            active_render_height = dd.Height;
+                        }
+                        s_scene_jitter_consumed.store(true, std::memory_order_release);
+                    }
                     s_observed_scene_frame = current_frame;
                 }
             }
@@ -21353,6 +21379,10 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     s_direct_color_tex = nullptr;
     s_direct_color_fmt = DXGI_FORMAT_UNKNOWN;
     s_cam_trace.releaseGpuResources();
+    s_prev_eval_render_width = 0;
+    s_prev_eval_render_height = 0;
+    s_prev_eval_output_width = 0;
+    s_prev_eval_output_height = 0;
     s_trap_resized_since_last_eval.store(true, std::memory_order_release);
 }
 
@@ -21502,6 +21532,10 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_gbuffer_resources = {};
         s_observed_scene_width.store(0, std::memory_order_relaxed);
         s_observed_scene_height.store(0, std::memory_order_relaxed);
+        s_prev_eval_render_width = 0;
+        s_prev_eval_render_height = 0;
+        s_prev_eval_output_width = 0;
+        s_prev_eval_output_height = 0;
         s_observed_scene_frame = ~0ull;
         s_swapchain_backbuffer.store(nullptr, std::memory_order_relaxed);
         motion_color_source.Reset();

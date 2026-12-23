@@ -477,23 +477,32 @@ bool TaaPass::ensureRenderResources(uint32_t renderWidth, uint32_t renderHeight)
         patchWidth_ == pW && patchHeight_ == pH) {
         return true;
     }
-    for (int i = 0; i < 2; ++i) {
-        prepassMvTex_[i].Reset();
-        prepassMvSrv_[i].Reset();
-        prepassMvUav_[i].Reset();
+    const bool hadPrevRenderSize = (renderWidth_ != 0 || renderHeight_ != 0);
+    auto releaseAllRenderResources = [&]() {
+        for (int i = 0; i < 2; ++i) {
+            prepassMvTex_[i].Reset();
+            prepassMvSrv_[i].Reset();
+            prepassMvUav_[i].Reset();
+        }
+        prepassMetaTex_.Reset();
+        prepassMetaSrv_.Reset();
+        prepassMetaUav_.Reset();
+        patchDivTex_.Reset();
+        patchDivSrv_.Reset();
+        patchDivUav_.Reset();
+        renderWidth_ = 0;
+        renderHeight_ = 0;
+        patchWidth_ = 0;
+        patchHeight_ = 0;
+        prepassReadIdx_ = 0;
+        hasPrevPrepass_ = false;
+    };
+    releaseAllRenderResources();
+    if (hadPrevRenderSize) {
+        resetRequested_ = true;
+        framesSinceReset_ = 0;
+        hasPrevDepthCopy_ = false;
     }
-    prepassMetaTex_.Reset();
-    prepassMetaSrv_.Reset();
-    prepassMetaUav_.Reset();
-    patchDivTex_.Reset();
-    patchDivSrv_.Reset();
-    patchDivUav_.Reset();
-    renderWidth_ = 0;
-    renderHeight_ = 0;
-    patchWidth_ = 0;
-    patchHeight_ = 0;
-    prepassReadIdx_ = 0;
-    hasPrevPrepass_ = false;
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = renderWidth;
@@ -509,11 +518,7 @@ bool TaaPass::ensureRenderResources(uint32_t renderWidth, uint32_t renderHeight)
         if (FAILED(device_->CreateTexture2D(&td, nullptr, &prepassMvTex_[i])) ||
             FAILED(device_->CreateShaderResourceView(prepassMvTex_[i].Get(), nullptr, &prepassMvSrv_[i])) ||
             FAILED(device_->CreateUnorderedAccessView(prepassMvTex_[i].Get(), nullptr, &prepassMvUav_[i]))) {
-            for (int j = 0; j < 2; ++j) {
-                prepassMvTex_[j].Reset();
-                prepassMvSrv_[j].Reset();
-                prepassMvUav_[j].Reset();
-            }
+            releaseAllRenderResources();
             return false;
         }
         SetD3D11DebugName(prepassMvTex_[i].Get(), i == 0 ? "EDPE_TaaPrepassMv0" : "EDPE_TaaPrepassMv1");
@@ -524,9 +529,7 @@ bool TaaPass::ensureRenderResources(uint32_t renderWidth, uint32_t renderHeight)
     if (FAILED(device_->CreateTexture2D(&md, nullptr, &prepassMetaTex_)) ||
         FAILED(device_->CreateShaderResourceView(prepassMetaTex_.Get(), nullptr, &prepassMetaSrv_)) ||
         FAILED(device_->CreateUnorderedAccessView(prepassMetaTex_.Get(), nullptr, &prepassMetaUav_))) {
-        prepassMetaTex_.Reset();
-        prepassMetaSrv_.Reset();
-        prepassMetaUav_.Reset();
+        releaseAllRenderResources();
         return false;
     }
     SetD3D11DebugName(prepassMetaTex_.Get(), "EDPE_TaaPrepassMeta");
@@ -543,9 +546,7 @@ bool TaaPass::ensureRenderResources(uint32_t renderWidth, uint32_t renderHeight)
     if (FAILED(device_->CreateTexture2D(&pd, nullptr, &patchDivTex_)) ||
         FAILED(device_->CreateShaderResourceView(patchDivTex_.Get(), nullptr, &patchDivSrv_)) ||
         FAILED(device_->CreateUnorderedAccessView(patchDivTex_.Get(), nullptr, &patchDivUav_))) {
-        patchDivTex_.Reset();
-        patchDivSrv_.Reset();
-        patchDivUav_.Reset();
+        releaseAllRenderResources();
         return false;
     }
     SetD3D11DebugName(patchDivTex_.Get(), "EDPE_TaaPatchDiv");

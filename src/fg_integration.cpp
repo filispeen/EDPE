@@ -1326,6 +1326,11 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     FgSceneSnapshot snap{};
     const bool hasSnap = ContextCensusGetFgSnapshot(&snap) && snap.valid;
 
+    const bool fgRenderSizeChanged =
+        hasSnap && snap.renderWidth > 0 && snap.renderHeight > 0 &&
+        lastValidRenderW_ > 0 && lastValidRenderH_ > 0 &&
+        (snap.renderWidth != lastValidRenderW_ || snap.renderHeight != lastValidRenderH_);
+
     if (hasSnap && snap.renderWidth > 0 && snap.renderHeight > 0) {
         lastValidRenderW_ = snap.renderWidth;
         lastValidRenderH_ = snap.renderHeight;
@@ -1366,7 +1371,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     in.overlayMenuVisible = overlayMenuVisible;
     in.frameTimeMs = (hasSnap && snap.frameTimeMs > 0.0f) ? snap.frameTimeMs : 16.6667f;
     in.frameIndex = monotonicFrameIndex_;
-    in.reset = !hasSnap || snap.reset || (monotonicFrameIndex_ == 1);
+    in.reset = !hasSnap || snap.reset || fgRenderSizeChanged || (monotonicFrameIndex_ == 1);
     in.isHdr = hasSnap ? snap.colorIsHdr : false;
     in.isPauseOrMenu = !canGenerateThisFrame;
 
