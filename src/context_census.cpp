@@ -9673,6 +9673,8 @@ static inline StationOptDrawAction evaluateStationOptDrawGate(
     return StationOptDrawAction::Pass;
 }
 
+static edpe::SkinnedMotionTracker s_skinned_motion;
+
 void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT count,
     UINT start, INT base) {
     const auto forward = resolveOriginalDrawIndexed(context);
@@ -9839,7 +9841,6 @@ void STDMETHODCALLTYPE observedDraw(ID3D11DeviceContext* context, UINT count, UI
 }
 
 static edpe::WeaponMotionTracker s_weapon_motion;
-static edpe::SkinnedMotionTracker s_skinned_motion;
 static edpe::CelestialMotionTracker s_celestial_motion;
 static edpe::StationMotionTracker s_station_motion;
 static unsigned long long s_weapon_motion_frame = ~0ull;
