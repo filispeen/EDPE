@@ -6,6 +6,8 @@
 // throws. Kept free of the FidelityFX headers so it can be tested without a GPU or the SDK.
 #pragma once
 
+#include "seh_fault_budget.h"
+
 #include <atomic>
 #include <exception>
 

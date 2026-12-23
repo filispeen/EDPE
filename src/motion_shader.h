@@ -365,10 +365,30 @@ float2 sanitizeMotion(float2 mv) {
     return all(isfinite(mv)) ? clamp(mv, -kFp16Max, kFp16Max) : float2(0.0, 0.0);
 }
 
-// Two-level history depth validation:
+bool tryPrevDepthTriangle(
+    bool vAnchor, bool v1, bool v2, bool vOut,
+    float dAnchor, float d1, float d2, float eOut,
+    float u, float v, float expectedDepth, float tol, float maxGrad,
+    inout float bestErr) {
+    if (!vAnchor || !v1 || !v2) return false;
+    if (u + v > 1.0) return false;
+    if (vOut && eOut <= 4.0 * tol) return false;
+    if (abs(d1 - dAnchor) > maxGrad || abs(d2 - dAnchor) > maxGrad) return false;
+    float plane = dAnchor + (d1 - dAnchor) * u + (d2 - dAnchor) * v;
+    float err = abs(plane - expectedDepth);
+    if (err <= tol) {
+        bestErr = min(bestErr, err);
+        return true;
+    }
+    return false;
+}
+
+// Three-level history depth validation:
 //   1. 2x2 GatherRed best-of-4 around (prevRasterPx - 0.5) with 1% relative tolerance.
-//   2. Planar bilinear footprint when all 4 texels are in-bounds, finite, and > 0:
+//   2. 4-of-4 planar bilinear footprint when all 4 texels are in-bounds, finite, and in (0, 1]:
 //      verifies planarity |d00 + d11 - d10 - d01| <= tol and |bilinear - expected| <= tol.
+//   3. 3-of-4 silhouette-edge triangle plane when one corner is invalid or an obvious outlier
+//      (|d_outlier - expected| > 4 * tol) and (f.x, f.y) lies inside the valid triangle.
 bool prevDepthMatchesEx(float2 prevRasterPx, float expectedDepth, int2 maxCoord, out float outBestErr, out float outMaxPrevD) {
     outBestErr = 1e30;
     outMaxPrevD = 0.0;
@@ -396,30 +416,41 @@ bool prevDepthMatchesEx(float2 prevRasterPx, float expectedDepth, int2 maxCoord,
     float d01 = g.x;
     float d11 = g.y;
 #endif
-    float s00 = (d00 > 0.0 && d00 <= 1.0 && isfinite(d00)) ? d00 : 0.0;
-    float s10 = (d10 > 0.0 && d10 <= 1.0 && isfinite(d10)) ? d10 : 0.0;
-    float s01 = (d01 > 0.0 && d01 <= 1.0 && isfinite(d01)) ? d01 : 0.0;
-    float s11 = (d11 > 0.0 && d11 <= 1.0 && isfinite(d11)) ? d11 : 0.0;
+    bool v00 = (d00 > 0.0 && d00 <= 1.0 && isfinite(d00));
+    bool v10 = (d10 > 0.0 && d10 <= 1.0 && isfinite(d10));
+    bool v01 = (d01 > 0.0 && d01 <= 1.0 && isfinite(d01));
+    bool v11 = (d11 > 0.0 && d11 <= 1.0 && isfinite(d11));
+
+    float s00 = v00 ? d00 : 0.0;
+    float s10 = v10 ? d10 : 0.0;
+    float s01 = v01 ? d01 : 0.0;
+    float s11 = v11 ? d11 : 0.0;
     outMaxPrevD = max(max(s00, s10), max(s01, s11));
 
-    float e00 = (d00 > 0.0 && d00 <= 1.0 && isfinite(d00)) ? abs(d00 - expectedDepth) : 1e30;
-    float e10 = (d10 > 0.0 && d10 <= 1.0 && isfinite(d10)) ? abs(d10 - expectedDepth) : 1e30;
-    float e01 = (d01 > 0.0 && d01 <= 1.0 && isfinite(d01)) ? abs(d01 - expectedDepth) : 1e30;
-    float e11 = (d11 > 0.0 && d11 <= 1.0 && isfinite(d11)) ? abs(d11 - expectedDepth) : 1e30;
+    float e00 = v00 ? abs(d00 - expectedDepth) : 1e30;
+    float e10 = v10 ? abs(d10 - expectedDepth) : 1e30;
+    float e01 = v01 ? abs(d01 - expectedDepth) : 1e30;
+    float e11 = v11 ? abs(d11 - expectedDepth) : 1e30;
     float best = min(min(e00, e10), min(e01, e11));
     outBestErr = best;
     if (best <= tol) return true;
 
     if (any(base < 0) || any(base >= maxCoord)) return false;
-    float4 quad = float4(d00, d10, d01, d11);
-    if (!all(isfinite(quad)) || !all(quad > 0.0) || !all(quad <= 1.0)) return false;
     float2 f = raster - float2(base);
-    float bilinear = lerp(lerp(d00, d10, f.x), lerp(d01, d11, f.x), f.y);
-    float biErr = abs(bilinear - expectedDepth);
-    if (biErr <= tol && abs(d00 + d11 - d10 - d01) <= tol) {
-        outBestErr = min(outBestErr, biErr);
-        return true;
+    if (v00 && v10 && v01 && v11) {
+        float bilinear = lerp(lerp(d00, d10, f.x), lerp(d01, d11, f.x), f.y);
+        float biErr = abs(bilinear - expectedDepth);
+        if (biErr <= tol && abs(d00 + d11 - d10 - d01) <= tol) {
+            outBestErr = min(outBestErr, biErr);
+            return true;
+        }
     }
+
+    float maxGrad = 25.0 * tol;
+    if (tryPrevDepthTriangle(v00, v10, v01, v11, s00, s10, s01, e11, f.x, f.y, expectedDepth, tol, maxGrad, outBestErr)) return true;
+    if (tryPrevDepthTriangle(v10, v00, v11, v01, s10, s00, s11, e01, 1.0 - f.x, f.y, expectedDepth, tol, maxGrad, outBestErr)) return true;
+    if (tryPrevDepthTriangle(v01, v11, v00, v10, s01, s11, s00, e10, f.x, 1.0 - f.y, expectedDepth, tol, maxGrad, outBestErr)) return true;
+    if (tryPrevDepthTriangle(v11, v01, v10, v00, s11, s01, s10, e00, 1.0 - f.x, 1.0 - f.y, expectedDepth, tol, maxGrad, outBestErr)) return true;
     return false;
 }
 

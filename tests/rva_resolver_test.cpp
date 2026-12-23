@@ -930,6 +930,27 @@ void testRenderScaleRealSignatures() {
     }
 }
 
+void testPdataTextBoundsRejection() {
+    SyntheticPeBuilder pe;
+    const std::vector<uint8_t> sig = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30 };
+    static constexpr uint8_t kMask[10] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    const MaskedPattern pat{ sig.data(), kMask, 10u, 0u, 0u };
+
+    // Place a matching byte sequence + valid root UNWIND_INFO inside .rdata (outside .text).
+    pe.addFunction(pe.rdataRva + 0x400u, sig);
+    // Also place one before .text (inside headers region).
+    pe.addFunction(0x600u, sig);
+    const PeImageView view = pe.finalize();
+
+    const ResolveResult r = scanPdataRange(
+        view, { 0u, view.pdataCount }, &pat, [](const uint8_t*, size_t) { return true; });
+    CHECK(r.status == ResolveStatus::kNotFound);
+    CHECK(r.matchCount == 0u);
+    CHECK(r.rva == 0u);
+    CHECK(resolveChainedFunctionSpan(view, 0u) == 0u);
+    CHECK(resolveChainedFunctionSpan(view, 1u) == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -942,6 +963,7 @@ int main() {
     testCobraCameraViewConstRefreshResolution();
     testStationOptRealSignatures();
     testRenderScaleRealSignatures();
+    testPdataTextBoundsRejection();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "rva_resolver_test: %d/%d checks FAILED\n", g_failures, g_checks);

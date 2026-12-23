@@ -19,6 +19,7 @@
 #include "d3d11_flip_model.h"
 #include "renderdoc_support.h"
 #include "keybinds.h"
+#include "fxcfg_scanner.h"
 
 namespace edpe {
 
@@ -242,6 +243,8 @@ public:
         if (hudDebugThreshold < 0.001f || hudDebugThreshold > 0.5f) hudDebugThreshold = 0.02f;
         hudDebugMode = GetPrivateProfileIntW(L"HUD", L"DebugMode", 0, path.c_str());
         if (hudDebugMode < 0 || hudDebugMode > 4) hudDebugMode = 0;
+        uiSmaa = GetPrivateProfileIntW(L"HUD", L"UiSmaa", 1, path.c_str()) != 0;
+        isolateWeaponsFire = GetPrivateProfileIntW(L"HUD", L"IsolateWeaponsFire", 1, path.c_str()) != 0;
 
         zeroMotionVectors = GetPrivateProfileIntW(L"Motion", L"ZeroMotion", 0, path.c_str()) != 0;
         motionInvertX = GetPrivateProfileIntW(L"Motion", L"InvertX", 0, path.c_str()) != 0;
@@ -252,6 +255,7 @@ public:
         if (motionScale < 0.0f || motionScale > 2.0f) motionScale = 1.0f;
         residualFlowEnabled = GetPrivateProfileIntW(L"Motion", L"ResidualFlow", 0, path.c_str()) != 0;
         stationMotionEnabled = GetPrivateProfileIntW(L"Motion", L"StationMotion", 1, path.c_str()) != 0;
+        skinnedMotionCloneEnabled = GetPrivateProfileIntW(L"Motion", L"SkinnedMotionClone", 0, path.c_str()) != 0;
         optimizedStationsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStations", 1, path.c_str()) != 0;
         optimizedStationSunShadowsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStationSunShadows", 1, path.c_str()) != 0;
         stateFilterEnabled = GetPrivateProfileIntW(L"Optimizations", L"StateFilter", 1, path.c_str()) != 0;
@@ -444,6 +448,7 @@ public:
         checkForUpdates = GetPrivateProfileIntW(L"Update", L"CheckForUpdates", 1, path.c_str()) != 0;
         const int vramHeadroom = static_cast<int>(GetPrivateProfileIntW(L"Linux", L"VramHeadroomMB", 0, path.c_str()));
         linuxVramHeadroomMB = static_cast<uint32_t>(std::clamp(vramHeadroom, 0, 65536));
+        amdVendorFix = GetPrivateProfileIntW(L"Linux", L"AmdVendorFix", 1, path.c_str()) != 0;
         int nexusVal = GetPrivateProfileIntW(L"Update", L"Nexus", -1, path.c_str());
         if (nexusVal < 0) {
             nexusVal = GetPrivateProfileIntW(L"General", L"Nexus", 0, path.c_str());
@@ -593,6 +598,8 @@ public:
         appendFloat("DebugOpacity", "%.2f", hudDebugOpacity);
         appendFloat("DebugThreshold", "%.3f", hudDebugThreshold);
         appendInt("DebugMode", hudDebugMode);
+        appendBool("UiSmaa", uiSmaa);
+        appendBool("IsolateWeaponsFire", isolateWeaponsFire);
 
         appendSection("Motion");
         appendBool("ZeroMotion", zeroMotionVectors);
@@ -601,6 +608,7 @@ public:
         appendFloat("Scale", "%.2f", motionScale);
         appendBool("ResidualFlow", residualFlowEnabled);
         appendBool("StationMotion", stationMotionEnabled);
+        appendBool("SkinnedMotionClone", skinnedMotionCloneEnabled);
         appendBool("EmissiveReactive", emissiveReactiveEnabled);
         appendFloat("EmissiveReactiveScale", "%.2f", emissiveReactiveScale);
 
@@ -721,6 +729,7 @@ public:
 
         appendSection("Linux");
         appendUInt("VramHeadroomMB", linuxVramHeadroomMB);
+        appendBool("AmdVendorFix", amdVendorFix);
 
         appendSection("Update");
         appendBool("CheckForUpdates", checkForUpdates);
@@ -807,47 +816,7 @@ public:
     }
 
     static std::filesystem::path resolveEliteGraphicsConfigPathInDir(const std::filesystem::path& gfxDir) {
-        std::error_code ec;
-        if (!std::filesystem::exists(gfxDir, ec) || !std::filesystem::is_directory(gfxDir, ec)) {
-            return {};
-        }
-
-        auto isVersionGreater = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
-            const size_t n = (std::max)(a.size(), b.size());
-            for (size_t i = 0; i < n; ++i) {
-                const uint32_t va = (i < a.size()) ? a[i] : 0u;
-                const uint32_t vb = (i < b.size()) ? b[i] : 0u;
-                if (va != vb) return va > vb;
-            }
-            return a.size() > b.size();
-        };
-
-        std::filesystem::path bestVersionedPath;
-        std::vector<uint32_t> bestVersion;
-        std::filesystem::path unversionedPath;
-
-        for (const auto& entry : std::filesystem::directory_iterator(gfxDir, ec)) {
-            if (ec) break;
-            std::error_code fileEc;
-            if (!entry.is_regular_file(fileEc)) continue;
-            const std::wstring name = entry.path().filename().wstring();
-            std::vector<uint32_t> ver;
-            if (parseEliteCustomConfigVersion(name, ver)) {
-                if (bestVersionedPath.empty() || isVersionGreater(ver, bestVersion)) {
-                    bestVersion = std::move(ver);
-                    bestVersionedPath = entry.path();
-                }
-                continue;
-            }
-            std::wstring lower = name;
-            for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
-            if (lower == L"custom.fxcfg" && unversionedPath.empty()) {
-                unversionedPath = entry.path();
-            }
-        }
-
-        if (!bestVersionedPath.empty()) return bestVersionedPath;
-        return unversionedPath;
+        return findLatestCustomFxcfg(gfxDir);
     }
 
     static std::filesystem::path resolveEliteGraphicsConfigPath() {
@@ -1163,11 +1132,13 @@ public:
     }
 
     // Synchronizes Elite Dangerous's Custom.*.fxcfg with the active EDPE upscaler configuration.
-    bool syncEliteGraphicsConfig() const {
+    bool syncEliteGraphicsConfig(std::wstring* outSyncedFilename = nullptr) const {
+        if (outSyncedFilename) outSyncedFilename->clear();
         if (!autoSyncEliteConfig || upscalerBackend == 0 || !isRunningInEliteProcess()) return false;
 
         const std::filesystem::path cfgPath = resolveEliteGraphicsConfigPath();
         if (cfgPath.empty()) return false;
+        if (outSyncedFilename) *outSyncedFilename = cfgPath.filename().wstring();
 
         std::ifstream inFile(cfgPath, std::ios::binary);
         if (!inFile) return false;
@@ -1273,6 +1244,8 @@ public:
     float hudDebugOpacity = 1.0f;
     float hudDebugThreshold = 0.02f;
     int hudDebugMode = 0;
+    bool uiSmaa = true;
+    bool isolateWeaponsFire = true;
 
     bool zeroMotionVectors = false;
     bool motionInvertX = false;
@@ -1280,6 +1253,7 @@ public:
     float motionScale = 1.0f;
     bool residualFlowEnabled = false;
     bool stationMotionEnabled = true;
+    bool skinnedMotionCloneEnabled = false;
     bool optimizedStationsEnabled = true;
     bool optimizedStationSunShadowsEnabled = true;
     bool stateFilterEnabled = true;
@@ -1416,6 +1390,7 @@ public:
     bool discordRpcShowDetails = false;
 
     uint32_t linuxVramHeadroomMB = 0u;
+    bool amdVendorFix = true;
     bool checkForUpdates = true;
     bool distributionNexus = false;
 };

@@ -1,6 +1,7 @@
 #include "d3d11_proxy.h"
 #include "d3d11_flip_model.h"
 #include "config.h"
+#include "dxgi_vendor_fix.h"
 #include "gpu_vendor.h"
 #include "crash_logger.h"
 #include "log.h"
@@ -1330,6 +1331,11 @@ void ObserveDxgiFactory(REFIID iid, void* factory) {
         iid != __uuidof(IDXGIFactory2) && iid != __uuidof(IDXGIFactory3) &&
         iid != __uuidof(IDXGIFactory4) && iid != __uuidof(IDXGIFactory5) &&
         iid != __uuidof(IDXGIFactory6) && iid != __uuidof(IDXGIFactory7)) return;
+    edpe::dxgi_vendor_fix::applyToFactory(
+        static_cast<IUnknown*>(factory),
+        edpe::Config::instance().amdVendorFix,
+        edpe::isRunningUnderWine(),
+        &EdpeLog);
     auto* object = static_cast<IDXGIFactory1*>(factory);
     void** current_vtable = *reinterpret_cast<void***>(object);
     if (current_vtable && current_vtable[kCreateSwapChain] == reinterpret_cast<void*>(&observedCreateSwapChain)) {

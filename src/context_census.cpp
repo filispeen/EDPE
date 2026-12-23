@@ -15,7 +15,10 @@
 #include "motion_pass.h"
 #include "residual_flow_pass.h"
 #include "weapon_motion.h"
+#include "skinned_motion_tracker.h"
 #include "context_state_shadow.h"
+#include "vs_cb1_cache.h"
+#include "guarded_call.h"
 #include "gpu_pass_profiler.h"
 #include "celestial_motion.h"
 #include "station_motion.h"
@@ -386,6 +389,18 @@ static std::atomic<uint64_t> s_shadow_ds_epoch{1u};
 static uint64_t s_seen_shadow_ds_epoch = 0u;
 static std::atomic<uint64_t> s_shadow_sampler_epoch{1u};
 static uint64_t s_seen_shadow_sampler_epoch = 0u;
+static edpe::VsCb1Cache s_vs_cb1_cache{};
+static edpe::FaultBudget g_cb1ProbeFaultBudget("cb1_probe", 6u);
+static void logCb1ProbeFault(const char* site, const edpe::FaultLocation& loc, bool nowTripped) {
+    wchar_t msg[256]{};
+    edpe::formatFaultBudgetMessage(
+        msg, 256u, site, loc,
+        g_cb1ProbeFaultBudget.faultCount(), g_cb1ProbeFaultBudget.maxFaults(), nowTripped);
+    EdpeLog(msg);
+}
+static std::atomic<bool> s_create_resource_hooks_active{false};
+static std::atomic<uint64_t> s_vs_cb1_create_epoch{1u};
+static uint64_t s_seen_vs_cb1_create_epoch = 0u;
 static std::atomic<uint64_t> s_shadow_combined_epoch{1u};
 static uint64_t s_seen_shadow_combined_epoch = 0u;
 
@@ -404,6 +419,11 @@ static inline void syncPrimaryShadowEpoch() noexcept {
         s_seen_shadow_bs_epoch = s_shadow_bs_epoch.load(std::memory_order_acquire);
         s_seen_shadow_ds_epoch = s_shadow_ds_epoch.load(std::memory_order_acquire);
         s_seen_shadow_sampler_epoch = s_shadow_sampler_epoch.load(std::memory_order_acquire);
+        const uint64_t cb1EpochOnVs = s_vs_cb1_create_epoch.load(std::memory_order_acquire);
+        if (s_seen_vs_cb1_create_epoch != cb1EpochOnVs) {
+            s_vs_cb1_cache.invalidateAll();
+            s_seen_vs_cb1_create_epoch = cb1EpochOnVs;
+        }
         return;
     }
     const uint64_t psEpoch = s_shadow_ps_epoch.load(std::memory_order_acquire);
@@ -431,6 +451,12 @@ static inline void syncPrimaryShadowEpoch() noexcept {
         s_primary_shadow_state.invalidatePsSamplers();
         s_seen_shadow_sampler_epoch = sampEpoch;
     }
+    const uint64_t cb1Epoch = s_vs_cb1_create_epoch.load(std::memory_order_acquire);
+    if (s_seen_vs_cb1_create_epoch != cb1Epoch) {
+        s_primary_shadow_state.invalidateVsCb1();
+        s_vs_cb1_cache.invalidateAll();
+        s_seen_vs_cb1_create_epoch = cb1Epoch;
+    }
 }
 
 static inline void invalidatePrimaryShadowOmIfCtx(ID3D11DeviceContext* context) noexcept {
@@ -442,6 +468,7 @@ static inline void invalidatePrimaryShadowOmIfCtx(ID3D11DeviceContext* context) 
 static inline void invalidatePrimaryShadowIfCtx(ID3D11DeviceContext* context) noexcept {
     if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
         s_primary_shadow_state.invalidate();
+        s_vs_cb1_cache.invalidateAll();
     }
 }
 
@@ -5975,10 +6002,19 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
              vsProjCb == edpe::VsProjectionCb::Both ||
              vsProjCb == edpe::VsProjectionCb::Unknown);
         if (vsUsesCb1Proj) {
-            context->VSGetConstantBuffers(1, 1, orig_cb1.GetAddressOf());
             ID3D11Resource* jitteredRes = s_jittered_cb1_buffer.load(std::memory_order_acquire);
-            cb1_is_jittered = (orig_cb1 && jitteredRes && orig_cb1.Get() == jitteredRes &&
-                               s_jitter_injected_frame == motion_color_frame && ContextCensusIsJitterActive());
+            const bool isPrimaryCtx = (context == s_primary_hook_ctx.load(std::memory_order_acquire));
+            if (isPrimaryCtx) {
+                syncPrimaryShadowEpoch();
+            }
+            const bool shadowRejectsJittered =
+                isPrimaryCtx && s_primary_shadow_state.vsCb1Valid &&
+                (!jitteredRes || static_cast<ID3D11Resource*>(s_primary_shadow_state.vsCb1) != jitteredRes);
+            if (!shadowRejectsJittered && jitteredRes &&
+                s_jitter_injected_frame == motion_color_frame && ContextCensusIsJitterActive()) {
+                context->VSGetConstantBuffers(1, 1, orig_cb1.GetAddressOf());
+                cb1_is_jittered = (orig_cb1 && orig_cb1.Get() == jitteredRes);
+            }
             if (cb1_is_jittered && s_has_clean_cb1_data && s_clean_camera_frame == motion_color_frame) {
                 const UINT cleanBytes = edpe::isSceneCbByteWidth(s_last_clean_cb1_bytes)
                     ? s_last_clean_cb1_bytes
@@ -6016,6 +6052,9 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
                     ID3D11Buffer* clean_buf = s_clean_camera_cb.Get();
                     if (auto* vs_set = resolveOriginalVSSetConstantBuffers(context)) {
                         vs_set(context, 1, 1, &clean_buf);
+                        if (isPrimaryCtx) {
+                            s_primary_shadow_state.onVSSetConstantBuffers(1u, 1u, &clean_buf);
+                        }
                     } else {
                         context->VSSetConstantBuffers(1, 1, &clean_buf);
                     }
@@ -6072,6 +6111,9 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
             ID3D11Buffer* restore_buf = orig_cb1.Get();
             if (auto* vs_set = resolveOriginalVSSetConstantBuffers(context)) {
                 vs_set(context, 1, 1, &restore_buf);
+                if (context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+                    s_primary_shadow_state.onVSSetConstantBuffers(1u, 1u, &restore_buf);
+                }
             } else {
                 context->VSSetConstantBuffers(1, 1, &restore_buf);
             }
@@ -6083,6 +6125,24 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
     const bool needViewportJitterCancel = cb0_is_jittered || (cb1_is_jittered && !cb1_substituted);
     const float jitterX = needViewportJitterCancel ? s_injected_jitter.pixelX : 0.0f;
     const float jitterY = needViewportJitterCancel ? s_injected_jitter.pixelY : 0.0f;
+
+    if (edpe::Config::instance().isolateWeaponsFire &&
+        edpe::isWeaponsFireDraw(s_current_hud_vs_hash, s_current_hud_ps_hash)) {
+        ID3D11DepthStencilState* roDs = depth_to_bind
+            ? getHudReadOnlyDepthState(context, original_ds.Get(), origDsDesc, false)
+            : nullptr;
+        edpe::UiLayer::instance().beginWeaponsIntercept(
+            context, jitterX, jitterY, srcW, srcH,
+            depth_to_bind, roDs, original_stencil_ref,
+            orig_rtv0, depth.Get(), original_blend.Get(), original_blend_factor,
+            original_sample_mask, original_ds.Get(), original_stencil_ref);
+        issueDraw();
+        edpe::UiLayer::instance().endWeaponsIntercept(context);
+        restoreSubstitutedBindings();
+        orig_rtv0->Release();
+        abandonAmortizedAndRearmHudProbe(context);
+        return HudReplayResult::Redirected;
+    }
 
     bool isStencilOnly = false;
     bool isDarkenBlend = false;
@@ -6565,6 +6625,14 @@ HudDrawResult observeHudDrawImpl(ID3D11DeviceContext* context, char kind, UINT i
             return HudDrawResult::None;
         }
         return HudDrawResult::GlassReplay;
+    }
+
+    if (s_hud_mask_active_pass &&
+        edpe::Config::instance().isolateWeaponsFire &&
+        edpe::isWeaponsFireDraw(vs_hash, ps_hash)) {
+        s_current_hud_vs_hash = vs_hash;
+        s_current_hud_ps_hash = ps_hash;
+        return HudDrawResult::HudReplay;
     }
 
     if (isHudShaderPair(vs_hash, ps_hash)) {
@@ -8248,7 +8316,8 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
 
     const bool hasDivertedHud = (s_hud_draws_replayed_frame > 0);
     const bool hasDivertedVisor = (s_visor_diverted_frame == current_frame && s_visor_hdr_srv != nullptr);
-    if (!hasDivertedHud && !hasDivertedVisor) {
+    const bool hasDivertedWeapons = edpe::UiLayer::instance().isWeaponsLayerDirty();
+    if (!hasDivertedHud && !hasDivertedVisor && !hasDivertedWeapons) {
         const bool didDither = issueDitheredTonemapDrawIfEnabled(
             context, curRtv.Get(), sceneW, sceneH, current_frame, issueDraw);
         if (didDither || stableBloomSrv) {
@@ -8304,6 +8373,23 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
             rearmHudDrawProbe(context);
             edpe::UiLayer::instance().endTonemapReissue(context);
             s_hud_tonemapped_valid_frame = current_frame;
+        }
+    }
+
+    // 2b. Weapons Fire Tonemap Re-issue: ізольований тонемап адитивного шару спалахів зброї
+    //     із нульовим bloom-слотом (без SMAA, без впливу на Transmittance основного HUD).
+    if (hasDivertedWeapons && !edpe::UiLayer::instance().hasWeaponsLayer()) {
+        if (!shadersFetched) {
+            getFastBoundShaderHashes(context, vs_hash, ps_hash);
+            shadersFetched = true;
+        }
+        Microsoft::WRL::ComPtr<ID3D11Buffer> gameExposureCb;
+        context->PSGetConstantBuffers(2, 1, gameExposureCb.GetAddressOf());
+        if (edpe::UiLayer::instance().beginWeaponsTonemapReissue(
+                context, psSrvs[0], gameExposureCb.Get(), hdrSlot, ps_hash)) {
+            issueDraw();
+            rearmHudDrawProbe(context);
+            edpe::UiLayer::instance().endWeaponsTonemapReissue(context);
         }
     }
 
@@ -9163,30 +9249,73 @@ void STDMETHODCALLTYPE observedVSSetConstantBuffers(ID3D11DeviceContext* context
     ID3D11Buffer* const* effective_buffers = buffers;
     forward(context, start, count, buffers);
     if (!immediate) return;
+    const bool isPrimaryCtx = (context == s_primary_hook_ctx.load(std::memory_order_acquire));
+    if (isPrimaryCtx) {
+        syncPrimaryShadowEpoch();
+        s_primary_shadow_state.onVSSetConstantBuffers(start, count, effective_buffers);
+    }
     rearmHudDrawProbeFast(context);
     if (!vs_buffer_probe_active.load(std::memory_order_acquire)) return;
     vs_buffer_calls.fetch_add(1, std::memory_order_relaxed);
     if (start > 1 || count <= 1 - start) return;
-    ID3D11Buffer* buffer = effective_buffers ? effective_buffers[1 - start] : nullptr;
-    D3D11_BUFFER_DESC desc{};
-    if (buffer) buffer->GetDesc(&desc);
-    const bool scene = edpe::isSceneCbByteWidth(desc.ByteWidth) && desc.Usage == D3D11_USAGE_DYNAMIC;
-    vs_scene_buffer_bound.store(scene, std::memory_order_relaxed);
-    if (scene) {
-        s_scene_cb_bytes.store(desc.ByteWidth, std::memory_order_relaxed);
-        const unsigned scene_bind = vs_scene_buffer_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-        ID3D11Buffer* expected = nullptr;
-        if (vs_first_scene_buffer.compare_exchange_strong(expected, buffer, std::memory_order_relaxed)) {
-            scene_map_target.store(buffer, std::memory_order_release);
-            if (vs_probe_bind_ordinal.load(std::memory_order_relaxed) == 3)
-                queueConstantBufferSample(context, buffer, desc, 0); // Existing interval-3 diagnostic.
-        }
-        if (scene_bind == 51 && vs_probe_bind_ordinal.load(std::memory_order_relaxed) == 3)
-            queueConstantBufferSample(context, buffer, desc, 51);
-        auto* previous = vs_scene_buffer.exchange(buffer, std::memory_order_relaxed);
-        if (previous && previous != buffer)
-            vs_scene_buffer_switches.fetch_add(1, std::memory_order_relaxed);
-    }
+    if (g_cb1ProbeFaultBudget.isTripped()) return;
+    struct Cb1ProbeCtx {
+        ID3D11DeviceContext* context;
+        ID3D11Buffer* buffer;
+        bool isPrimaryCtx;
+    } probeCtx{context, effective_buffers ? effective_buffers[1 - start] : nullptr, isPrimaryCtx};
+    edpe::runWithSehBudget(
+        g_cb1ProbeFaultBudget,
+        [](void* raw) {
+            auto* p = static_cast<Cb1ProbeCtx*>(raw);
+            ID3D11Buffer* buffer = p->buffer;
+            D3D11_BUFFER_DESC desc{};
+            bool scene = false;
+            if (buffer) {
+                const bool canUseCache = p->isPrimaryCtx && s_create_resource_hooks_active.load(std::memory_order_acquire);
+                const uint64_t frameId = last_present_frame.load(std::memory_order_relaxed);
+                const uint64_t createEpoch = s_vs_cb1_create_epoch.load(std::memory_order_acquire);
+                const uint64_t bindGen = p->isPrimaryCtx ? s_primary_shadow_state.vsCb1BindGen : 0u;
+                edpe::VsCb1Cache::Entry cached{};
+                if (canUseCache &&
+                    s_vs_cb1_cache.lookupFast(reinterpret_cast<uintptr_t>(buffer), bindGen, frameId, createEpoch, cached)) {
+                    desc.ByteWidth = cached.byteWidth;
+                    desc.Usage = static_cast<D3D11_USAGE>(cached.usage);
+                    scene = cached.isScene;
+                } else {
+                    buffer->GetDesc(&desc);
+                    scene = edpe::isSceneCbByteWidth(desc.ByteWidth) && desc.Usage == D3D11_USAGE_DYNAMIC;
+                    if (canUseCache) {
+                        s_vs_cb1_cache.insertOrUpdate(
+                            reinterpret_cast<uintptr_t>(buffer),
+                            desc.ByteWidth,
+                            static_cast<uint32_t>(desc.Usage),
+                            scene,
+                            bindGen,
+                            frameId,
+                            createEpoch);
+                    }
+                }
+            }
+            vs_scene_buffer_bound.store(scene, std::memory_order_relaxed);
+            if (scene) {
+                s_scene_cb_bytes.store(desc.ByteWidth, std::memory_order_relaxed);
+                const unsigned scene_bind = vs_scene_buffer_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                ID3D11Buffer* expected = nullptr;
+                if (vs_first_scene_buffer.compare_exchange_strong(expected, buffer, std::memory_order_relaxed)) {
+                    scene_map_target.store(buffer, std::memory_order_release);
+                    if (vs_probe_bind_ordinal.load(std::memory_order_relaxed) == 3)
+                        queueConstantBufferSample(p->context, buffer, desc, 0); // Existing interval-3 diagnostic.
+                }
+                if (scene_bind == 51 && vs_probe_bind_ordinal.load(std::memory_order_relaxed) == 3)
+                    queueConstantBufferSample(p->context, buffer, desc, 51);
+                auto* previous = vs_scene_buffer.exchange(buffer, std::memory_order_relaxed);
+                if (previous && previous != buffer)
+                    vs_scene_buffer_switches.fetch_add(1, std::memory_order_relaxed);
+            }
+        },
+        &probeCtx,
+        &logCb1ProbeFault);
 }
 
 enum class SubZone : size_t {
@@ -9550,6 +9679,8 @@ static inline StationOptDrawAction evaluateStationOptDrawGate(
     return StationOptDrawAction::Pass;
 }
 
+static edpe::SkinnedMotionTracker s_skinned_motion;
+
 void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT count,
     UINT start, INT base) {
     const auto forward = resolveOriginalDrawIndexed(context);
@@ -9567,6 +9698,10 @@ void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT co
                 edpe::station_opt::DrawWriteMaskGuard stMask(
                     context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
                 DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
+                edpe::SkinnedMotionTracker::ActiveOverride skinOverride;
+                if (immediate) {
+                    s_skinned_motion.tryBeginSkinnedDraw(context, count, 1u, start, base, skinOverride);
+                }
                 forward(context, count, start, base);
             }
         }
@@ -9766,6 +9901,7 @@ static void beginWeaponMotionFrameIfNeeded(ID3D11DeviceContext* context, unsigne
         const bool onFoot = isEffectiveOnFoot(cur);
         s_weapon_motion.setCurrentFrame(cur);
         s_weapon_motion.beginFrame(context, w, h, nearM, nearM);
+        s_skinned_motion.beginFrame(cur);
         s_weapon_motion_on_foot = onFoot;
         s_weapon_motion_on_foot_atomic.store(s_weapon_motion_on_foot, std::memory_order_release);
         s_weapon_motion_frame = cur;
@@ -9872,6 +10008,10 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
                 edpe::station_opt::DrawWriteMaskGuard stMask(
                     context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
                 DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
+                edpe::SkinnedMotionTracker::ActiveOverride skinOverride;
+                if (immediate) {
+                    s_skinned_motion.tryBeginSkinnedDraw(context, index_count, instance_count, start_index, base_vertex, skinOverride);
+                }
                 forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
             }
         }
@@ -10231,10 +10371,18 @@ void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
                      flareVsProj == edpe::VsProjectionCb::Unknown);
                 bool flareCb1Jit = false;
                 if (flareUsesCb1Proj) {
-                    context->VSGetConstantBuffers(1, 1, flareOrigCb1.GetAddressOf());
                     ID3D11Resource* jitRes = s_jittered_cb1_buffer.load(std::memory_order_acquire);
-                    flareCb1Jit = (flareOrigCb1 && jitRes && flareOrigCb1.Get() == jitRes &&
-                                   s_jitter_injected_frame == motion_color_frame);
+                    const bool isPrimaryCtx = (context == s_primary_hook_ctx.load(std::memory_order_acquire));
+                    if (isPrimaryCtx) {
+                        syncPrimaryShadowEpoch();
+                    }
+                    const bool shadowRejectsJittered =
+                        isPrimaryCtx && s_primary_shadow_state.vsCb1Valid &&
+                        (!jitRes || static_cast<ID3D11Resource*>(s_primary_shadow_state.vsCb1) != jitRes);
+                    if (!shadowRejectsJittered && jitRes && s_jitter_injected_frame == motion_color_frame) {
+                        context->VSGetConstantBuffers(1, 1, flareOrigCb1.GetAddressOf());
+                        flareCb1Jit = (flareOrigCb1 && flareOrigCb1.Get() == jitRes);
+                    }
                     const UINT flareCleanBytes = edpe::isSceneCbByteWidth(s_last_clean_cb1_bytes)
                         ? s_last_clean_cb1_bytes
                         : s_scene_cb_bytes.load(std::memory_order_relaxed);
@@ -11019,8 +11167,6 @@ inline void cacheInstancePoolResource(ID3D11Resource* res, UINT byteWidth) {
     set.bytes[targetWay].store(byteWidth, std::memory_order_release);
     set.ways[targetWay].store(res, std::memory_order_release);
 }
-
-static std::atomic<bool> s_create_resource_hooks_active{false};
 
 inline void invalidateCachedResource(ID3D11Resource* res) {
     if (!res) return;
@@ -14358,6 +14504,7 @@ void tryMotionPair(ID3D11DeviceContext* fallback_context, unsigned long long fra
         s_emissive_rtv3_width = s_emissive_rtv3_height = 0;
         s_emissive_rtv3_frame = ~0ull;
         s_weapon_motion.shutdown();
+        s_skinned_motion.shutdown();
         s_celestial_motion.shutdown();
         s_station_motion.shutdown();
         s_weapon_motion_frame = ~0ull;
@@ -14932,6 +15079,9 @@ struct ScopedD3D11PipelineState {
         ctx->CSSetShader(cs, nullptr, 0);
         if (rawSetVsCb) {
             rawSetVsCb(ctx, 0, 4, vsCbs);
+            if (ctx == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+                s_primary_shadow_state.onVSSetConstantBuffers(0u, 4u, vsCbs);
+            }
         } else {
             ctx->VSSetConstantBuffers(0, 4, vsCbs);
         }
@@ -15417,6 +15567,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_emissive_rtv3_width = s_emissive_rtv3_height = 0;
         s_emissive_rtv3_frame = ~0ull;
         s_weapon_motion.shutdown();
+        s_skinned_motion.shutdown();
         s_celestial_motion.shutdown();
         s_station_motion.shutdown();
         s_weapon_motion_frame = ~0ull;
@@ -16547,14 +16698,17 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
              !isHdrColor &&
              colorSource != backbuffer &&
              !isPauseOrModalMenuActive(rendered));
+        const bool weaponsWasDiverted =
+            (edpe::UiLayer::instance().hasWeaponsLayer() && !isPauseOrModalMenuActive(rendered));
         const bool hasHudThisFrame =
             hudWasDiverted ||
             visorWasDiverted ||
+            weaponsWasDiverted ||
             s_hud_debug_view.load(std::memory_order_relaxed);
         const bool willCompositeUi =
             s_preserve_native_ui.load(std::memory_order_relaxed) &&
             hasHudThisFrame &&
-            (hudWasDiverted || visorWasDiverted || colorSource != backbuffer);
+            (hudWasDiverted || visorWasDiverted || weaponsWasDiverted || colorSource != backbuffer);
         const bool isAnyTaa =
             (activeBackend == edpe::UpscalerBackend::Taa || activeBackend == edpe::UpscalerBackend::BasicTaa);
         if (isAnyTaa) {
@@ -16879,7 +17033,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         s_recon_composite_srv != nullptr && s_backbuffer_rtv != nullptr &&
                         s_linear_blit_pass != nullptr)
                      : ((allowBackbufferWrite && s_backbuffer_rtv) || s_backbuffer_uav || s_comp_final_uav)) &&
-                 (hudWasDiverted || visorWasDiverted || colorSource != backbuffer));
+                 (hudWasDiverted || visorWasDiverted || weaponsWasDiverted || colorSource != backbuffer));
             s_diag_composite_path = canCompositeUi ? 1 : 2;
             {
                 edpe::ScopedRenderDocEvent rdocUiEvent(context, L"EDPE: UiComposite");
@@ -16962,7 +17116,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     edpe::UiLayer::instance().height() != outH) {
                     edpe::UiLayer::instance().resize(device.Get(), outW, outH);
                 }
-                if (!hudWasDiverted && !s_hud_debug_view.load(std::memory_order_relaxed)) {
+                if (!hudWasDiverted && !weaponsWasDiverted && !s_hud_debug_view.load(std::memory_order_relaxed)) {
                     edpe::UiLayer::instance().beginFrame(context);
                 }
                 if (visorWasDiverted) {
@@ -21390,11 +21544,15 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     s_prev_eval_render_height = 0;
     s_prev_eval_output_width = 0;
     s_prev_eval_output_height = 0;
+    s_vs_cb1_create_epoch.fetch_add(1u, std::memory_order_release);
+    s_shadow_combined_epoch.fetch_add(1u, std::memory_order_release);
     s_trap_resized_since_last_eval.store(true, std::memory_order_release);
 }
 
 void ContextCensusOnSwapChainRelease(IUnknown* object) {
     if (object != observed_swap_chain) return;
+    s_vs_cb1_create_epoch.fetch_add(1u, std::memory_order_release);
+    s_shadow_combined_epoch.fetch_add(1u, std::memory_order_release);
     std::vector<std::wstring> camTraceToFlush;
     {
         std::lock_guard<std::recursive_mutex> sceneLock(g_scene_ctx_mutex);
@@ -21569,6 +21727,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_emissive_rtv3_width = s_emissive_rtv3_height = 0;
         s_emissive_rtv3_frame = ~0ull;
         s_weapon_motion.shutdown();
+        s_skinned_motion.shutdown();
         s_celestial_motion.shutdown();
         s_station_motion.shutdown();
         s_weapon_motion_frame = ~0ull;
@@ -22723,6 +22882,8 @@ ContextCensusPacingState ContextCensusGetPacingState() {
 
 void ContextCensusOnResourceCreated(ID3D11Resource* resource) {
     if (!resource) return;
+    s_vs_cb1_create_epoch.fetch_add(1u, std::memory_order_release);
+    s_shadow_combined_epoch.fetch_add(1u, std::memory_order_release);
     ID3D11Buffer* expectedTarget = static_cast<ID3D11Buffer*>(resource);
     scene_map_target.compare_exchange_strong(expectedTarget, nullptr, std::memory_order_acq_rel);
     invalidateCachedResource(resource);
@@ -22830,6 +22991,7 @@ void ContextCensusOnVertexShaderCreated() {
     s_shadow_combined_epoch.fetch_add(1u, std::memory_order_release);
     s_vs_hash_cache_epoch.fetch_add(1u, std::memory_order_release);
     s_weapon_motion.notifyVertexShaderCreated();
+    s_skinned_motion.notifyVertexShaderCreated();
 }
 
 void ContextCensusOnPixelShaderCreated() {
