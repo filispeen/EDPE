@@ -275,6 +275,13 @@ void cs_smaa_weights(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         float eRightTop   = loadEdgeR(int2(rightX, p.y - 1), hi);
         float eRightBot   = loadEdgeR(int2(rightX, p.y), hi);
 
+        // Preserve sharp 90-degree HUD box corners and text stems: if the crossing
+        // perpendicular edge continues past 1 pixel, suppress rounding on that end.
+        if (eLeftTop  > 0.5 && loadEdgeR(int2(leftX,  p.y - 2), hi) > 0.5) eLeftTop  = 0.0;
+        if (eLeftBot  > 0.5 && loadEdgeR(int2(leftX,  p.y + 1), hi) > 0.5) eLeftBot  = 0.0;
+        if (eRightTop > 0.5 && loadEdgeR(int2(rightX, p.y - 2), hi) > 0.5) eRightTop = 0.0;
+        if (eRightBot > 0.5 && loadEdgeR(int2(rightX, p.y + 1), hi) > 0.5) eRightBot = 0.0;
+
         weights.rg = computeSmaaArea(float(distL), float(distR), eLeftTop, eLeftBot, eRightTop, eRightBot);
     }
 
@@ -300,6 +307,12 @@ void cs_smaa_weights(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         float eTopRight = loadEdgeG(int2(p.x, topY), hi);
         float eBotLeft  = loadEdgeG(int2(p.x - 1, botY), hi);
         float eBotRight = loadEdgeG(int2(p.x, botY), hi);
+
+        // Preserve sharp 90-degree HUD box corners and text stems.
+        if (eTopLeft  > 0.5 && loadEdgeG(int2(p.x - 2, topY), hi) > 0.5) eTopLeft  = 0.0;
+        if (eTopRight > 0.5 && loadEdgeG(int2(p.x + 1, topY), hi) > 0.5) eTopRight = 0.0;
+        if (eBotLeft  > 0.5 && loadEdgeG(int2(p.x - 2, botY), hi) > 0.5) eBotLeft  = 0.0;
+        if (eBotRight > 0.5 && loadEdgeG(int2(p.x + 1, botY), hi) > 0.5) eBotRight = 0.0;
 
         weights.ba = computeSmaaArea(float(distU), float(distD), eTopLeft, eTopRight, eBotLeft, eBotRight);
     }
@@ -337,11 +350,13 @@ void cs_smaa_blend(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     int2 pB = min(p + int2(0, 1), hi);
 
     float4 wC = tWeights.Load(int3(p, 0));
-    float wRight  = ((pix.x + 1u) < texSize.x && tEdges.Load(int3(pR, 0)).r > 0.5) ? tWeights.Load(int3(pR, 0)).a : 0.0;
-    float wBottom = ((pix.y + 1u) < texSize.y && tEdges.Load(int3(pB, 0)).g > 0.5) ? tWeights.Load(int3(pB, 0)).g : 0.0;
+    // weights.rg = (areaNeg [top pixel p-(0,1)], areaPos [bottom pixel p]) for horizontal edge at top of p.
+    // weights.ba = (areaNeg [left pixel p-(1,0)], areaPos [right pixel p]) for vertical edge at left of p.
+    float wRight  = ((pix.x + 1u) < texSize.x && tEdges.Load(int3(pR, 0)).r > 0.5) ? tWeights.Load(int3(pR, 0)).b : 0.0;
+    float wBottom = ((pix.y + 1u) < texSize.y && tEdges.Load(int3(pB, 0)).g > 0.5) ? tWeights.Load(int3(pB, 0)).r : 0.0;
 
     // a = (right, bottom, left, top)
-    float4 a = float4(wRight, wBottom, wC.b, wC.r);
+    float4 a = float4(wRight, wBottom, wC.a, wC.g);
     if (dot(a, float4(1.0, 1.0, 1.0, 1.0)) < 1e-5) {
         return;
     }
