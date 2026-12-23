@@ -97,7 +97,7 @@ Texture2D<float4>        tColor        : register(t0);
 RWTexture2D<float2>      uEdges        : register(u0);
 RWTexture2D<float4>      uOut          : register(u1);
 RWStructuredBuffer<uint> uActiveTiles  : register(u2);
-RWByteAddressBuffer      uIndirectArgs : register(u3);
+RWBuffer<uint>           uIndirectArgs : register(u3);
 
 cbuffer SmaaParams : register(b0) {
     uint2  texSize;
@@ -178,7 +178,7 @@ void cs_smaa_edges(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
 
     if (gi == 0u && gsTileHasEdge != 0u) {
         uint slot = 0u;
-        uIndirectArgs.InterlockedAdd(0u, 1u, slot);
+        InterlockedAdd(uIndirectArgs[0], 1u, slot);
         uActiveTiles[slot] = ((gid.y & 0xFFFFu) << 16u) | (gid.x & 0xFFFFu);
     }
 }
