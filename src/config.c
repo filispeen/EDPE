@@ -120,6 +120,7 @@ public:
         const int vramHeadroom = static_cast<int>(GetPrivateProfileIntW(L"Linux", L"VramHeadroomMB", 0, path.c_str()));
         linuxVramHeadroomMB = static_cast<uint32_t>(vramHeadroom > 0 ? (vramHeadroom > 65536 ? 65536 : vramHeadroom) : 0);
         uiSmaa = GetPrivateProfileIntW(L"HUD", L"UiSmaa", 1, path.c_str()) != 0;
+        isolateWeaponsFire = GetPrivateProfileIntW(L"HUD", L"IsolateWeaponsFire", 1, path.c_str()) != 0;
         amdVendorFix = GetPrivateProfileIntW(L"Linux", L"AmdVendorFix", 1, path.c_str()) != 0;
         runtimeRvaScan = GetPrivateProfileIntW(L"Diagnostics", L"RuntimeRvaScan", 1, path.c_str()) != 0;
     }
@@ -186,6 +187,7 @@ public:
         WritePrivateProfileStringW(L"Pipeline", L"DebugView", debugViewActive ? L"1" : L"0", path.c_str());
         WritePrivateProfileStringW(L"Linux", L"VramHeadroomMB", std::to_wstring(linuxVramHeadroomMB).c_str(), path.c_str());
         WritePrivateProfileStringW(L"HUD", L"UiSmaa", uiSmaa ? L"1" : L"0", path.c_str());
+        WritePrivateProfileStringW(L"HUD", L"IsolateWeaponsFire", isolateWeaponsFire ? L"1" : L"0", path.c_str());
         WritePrivateProfileStringW(L"Linux", L"AmdVendorFix", amdVendorFix ? L"1" : L"0", path.c_str());
         WritePrivateProfileStringW(L"Diagnostics", L"RuntimeRvaScan", runtimeRvaScan ? L"1" : L"0", path.c_str());
     }
@@ -310,6 +312,7 @@ public:
     uint32_t linuxVramHeadroomMB = 0u;
     bool amdVendorFix = true;
     bool uiSmaa = true;
+    bool isolateWeaponsFire = true;
 };
 
 } // namespace edpe

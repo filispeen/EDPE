@@ -664,6 +664,12 @@ target_compile_definitions(ui_smaa_pass_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMA
 target_include_directories(ui_smaa_pass_test PRIVATE src)
 target_link_libraries(ui_smaa_pass_test PRIVATE d3dcompiler)
 add_test(NAME ui_smaa_pass COMMAND ui_smaa_pass_test)
+
+add_executable(ui_weapons_layer_test tests/ui_weapons_layer_test.cpp)
+target_compile_features(ui_weapons_layer_test PRIVATE cxx_std_20)
+target_compile_definitions(ui_weapons_layer_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(ui_weapons_layer_test PRIVATE src)
+add_test(NAME ui_weapons_layer COMMAND ui_weapons_layer_test)
 add_executable(hud_debug_test tests/hud_debug_test.cpp)
 target_link_libraries(hud_debug_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME hud_debug COMMAND hud_debug_test)

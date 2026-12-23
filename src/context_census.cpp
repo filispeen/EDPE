@@ -6119,6 +6119,24 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
     const float jitterX = needViewportJitterCancel ? s_injected_jitter.pixelX : 0.0f;
     const float jitterY = needViewportJitterCancel ? s_injected_jitter.pixelY : 0.0f;
 
+    if (edpe::Config::instance().isolateWeaponsFire &&
+        edpe::isWeaponsFireDraw(s_current_hud_vs_hash, s_current_hud_ps_hash)) {
+        ID3D11DepthStencilState* roDs = depth_to_bind
+            ? getHudReadOnlyDepthState(context, original_ds.Get(), origDsDesc, false)
+            : nullptr;
+        edpe::UiLayer::instance().beginWeaponsIntercept(
+            context, jitterX, jitterY, srcW, srcH,
+            depth_to_bind, roDs, original_stencil_ref,
+            orig_rtv0, depth.Get(), original_blend.Get(), original_blend_factor,
+            original_sample_mask, original_ds.Get(), original_stencil_ref);
+        issueDraw();
+        edpe::UiLayer::instance().endWeaponsIntercept(context);
+        restoreSubstitutedBindings();
+        orig_rtv0->Release();
+        abandonAmortizedAndRearmHudProbe(context);
+        return HudReplayResult::Redirected;
+    }
+
     bool isStencilOnly = false;
     bool isDarkenBlend = false;
     D3D11_BLEND_DESC origBlendDesc{};
@@ -6600,6 +6618,14 @@ HudDrawResult observeHudDrawImpl(ID3D11DeviceContext* context, char kind, UINT i
             return HudDrawResult::None;
         }
         return HudDrawResult::GlassReplay;
+    }
+
+    if (s_hud_mask_active_pass &&
+        edpe::Config::instance().isolateWeaponsFire &&
+        edpe::isWeaponsFireDraw(vs_hash, ps_hash)) {
+        s_current_hud_vs_hash = vs_hash;
+        s_current_hud_ps_hash = ps_hash;
+        return HudDrawResult::HudReplay;
     }
 
     if (isHudShaderPair(vs_hash, ps_hash)) {
@@ -8283,7 +8309,8 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
 
     const bool hasDivertedHud = (s_hud_draws_replayed_frame > 0);
     const bool hasDivertedVisor = (s_visor_diverted_frame == current_frame && s_visor_hdr_srv != nullptr);
-    if (!hasDivertedHud && !hasDivertedVisor) {
+    const bool hasDivertedWeapons = edpe::UiLayer::instance().isWeaponsLayerDirty();
+    if (!hasDivertedHud && !hasDivertedVisor && !hasDivertedWeapons) {
         const bool didDither = issueDitheredTonemapDrawIfEnabled(
             context, curRtv.Get(), sceneW, sceneH, current_frame, issueDraw);
         if (didDither || stableBloomSrv) {
@@ -8339,6 +8366,23 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
             rearmHudDrawProbe(context);
             edpe::UiLayer::instance().endTonemapReissue(context);
             s_hud_tonemapped_valid_frame = current_frame;
+        }
+    }
+
+    // 2b. Weapons Fire Tonemap Re-issue: ізольований тонемап адитивного шару спалахів зброї
+    //     із нульовим bloom-слотом (без SMAA, без впливу на Transmittance основного HUD).
+    if (hasDivertedWeapons && !edpe::UiLayer::instance().hasWeaponsLayer()) {
+        if (!shadersFetched) {
+            getFastBoundShaderHashes(context, vs_hash, ps_hash);
+            shadersFetched = true;
+        }
+        Microsoft::WRL::ComPtr<ID3D11Buffer> gameExposureCb;
+        context->PSGetConstantBuffers(2, 1, gameExposureCb.GetAddressOf());
+        if (edpe::UiLayer::instance().beginWeaponsTonemapReissue(
+                context, psSrvs[0], gameExposureCb.Get(), hdrSlot, ps_hash)) {
+            issueDraw();
+            rearmHudDrawProbe(context);
+            edpe::UiLayer::instance().endWeaponsTonemapReissue(context);
         }
     }
 
@@ -16617,14 +16661,17 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
              !isHdrColor &&
              colorSource != backbuffer &&
              !isPauseOrModalMenuActive(rendered));
+        const bool weaponsWasDiverted =
+            (edpe::UiLayer::instance().hasWeaponsLayer() && !isPauseOrModalMenuActive(rendered));
         const bool hasHudThisFrame =
             hudWasDiverted ||
             visorWasDiverted ||
+            weaponsWasDiverted ||
             s_hud_debug_view.load(std::memory_order_relaxed);
         const bool willCompositeUi =
             s_preserve_native_ui.load(std::memory_order_relaxed) &&
             hasHudThisFrame &&
-            (hudWasDiverted || visorWasDiverted || colorSource != backbuffer);
+            (hudWasDiverted || visorWasDiverted || weaponsWasDiverted || colorSource != backbuffer);
         const bool isAnyTaa =
             (activeBackend == edpe::UpscalerBackend::Taa || activeBackend == edpe::UpscalerBackend::BasicTaa);
         if (isAnyTaa) {
@@ -16949,7 +16996,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         s_recon_composite_srv != nullptr && s_backbuffer_rtv != nullptr &&
                         s_linear_blit_pass != nullptr)
                      : ((allowBackbufferWrite && s_backbuffer_rtv) || s_backbuffer_uav || s_comp_final_uav)) &&
-                 (hudWasDiverted || visorWasDiverted || colorSource != backbuffer));
+                 (hudWasDiverted || visorWasDiverted || weaponsWasDiverted || colorSource != backbuffer));
             s_diag_composite_path = canCompositeUi ? 1 : 2;
             {
                 edpe::ScopedRenderDocEvent rdocUiEvent(context, L"EDPE: UiComposite");
@@ -17032,7 +17079,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     edpe::UiLayer::instance().height() != outH) {
                     edpe::UiLayer::instance().resize(device.Get(), outW, outH);
                 }
-                if (!hudWasDiverted && !s_hud_debug_view.load(std::memory_order_relaxed)) {
+                if (!hudWasDiverted && !weaponsWasDiverted && !s_hud_debug_view.load(std::memory_order_relaxed)) {
                     edpe::UiLayer::instance().beginFrame(context);
                 }
                 if (visorWasDiverted) {
