@@ -178,3 +178,8 @@ void ContextCensusMem01RecordCreateBuffer(const D3D11_BUFFER_DESC& desc, double 
 
 // Read-only jump/micro-teleport diagnostic trap manual dump (Ctrl+Shift+F9)
 void ContextCensusTriggerJumpTrapManualDump();
+
+#ifdef EDPE_TEST_EXPORTS
+// Bounce-state summary for the developer test module timeline marker (tools/test_module).
+void EdpeDebugBounceSummary(wchar_t* out, size_t count);
+#endif

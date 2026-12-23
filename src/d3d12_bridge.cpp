@@ -9,6 +9,10 @@
 #include "renderdoc_support.h"
 #include "system_dll.h"
 
+#ifdef EDPE_TEST_EXPORTS
+#include "debug_dred.h"  // DRED enable/register/unregister wrappers (no-ops when [Test] Dred=0)
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -31,6 +35,13 @@ struct SharedD3D12Device {
     ~SharedD3D12Device() {
         // ID3D12SDKConfiguration1::FreeUnusedSDKs() is deliberately not called here (known d3d12.dll crash
         // on subsequent ID3D12DeviceFactory::CreateDevice calls). Release device before factory.
+#ifdef EDPE_TEST_EXPORTS
+        // Unconditional: must run even when [Test] Dred is now off, or the raw device pointer stays
+        // in the tracked list and a later re-enable polls it after free.
+        if (device12) {
+            EdpeDredUnregister(device12.Get());
+        }
+#endif
         device12.Reset();
         deviceFactory.Reset();
     }
@@ -203,7 +214,6 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
         shutdown();
         return false;
     }
-
     const bool wantsAgility = (agilitySdkDir && agilitySdkDir[0]);
     {
         std::lock_guard<std::mutex> lock(sharedDeviceRegistryMutex());
@@ -270,6 +280,9 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
                 const HRESULT fhr = sdkConfig->CreateDeviceFactory(
                     sdkVersion, sdkPathUtf8.c_str(), IID_PPV_ARGS(&created->deviceFactory));
                 if (SUCCEEDED(fhr)) {
+#ifdef EDPE_TEST_EXPORTS
+                    EdpeDredEnableForFactory(created->deviceFactory.Get());
+#endif
                     const HRESULT dhr = created->deviceFactory->CreateDevice(
                         adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&created->device12));
                     if (SUCCEEDED(dhr)) {
@@ -295,6 +308,10 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
         }
 
         if (!created->device12) {
+#ifdef EDPE_TEST_EXPORTS
+            // DRED must be configured before the device is created (FORCED_ON works without app opt-in).
+            EdpeDredEnableForSystem(d3d12Module_);
+#endif
             hr = createDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&created->device12));
             if (FAILED(hr)) {
                 logBridgeFailure(L"D3D12CreateDevice(FL_12_0)", hr);
@@ -302,6 +319,12 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
                 return false;
             }
         }
+
+#ifdef EDPE_TEST_EXPORTS
+        // DRED enable happens above (before device creation); this tracks the live device so a
+        // removal is reported with breadcrumbs. Both are no-ops when [Test] Dred is off.
+        EdpeDredRegister(created->device12.Get(), d3d11Device);
+#endif
 
         sharedDevice_ = std::move(created);
         sharedDeviceId_ = sharedDevice_->id;

@@ -1,4 +1,7 @@
 #include "ui.h"
+#ifdef EDPE_TEST_EXPORTS
+#include "debug_hook.h"  // developer test module host hook (EDPE_BUILD_TEST_MODULE=ON)
+#endif
 #include "log.h"
 #include "context_census.h"
 #include "ui_layer.h"
@@ -1838,7 +1841,15 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     updateChecker.tickOnPresent(depthFound);
     const bool show_update_popup = updateChecker.isPopupVisible() && !overlay_capture_pending;
 
-    if (!show_menu && !show_perf && !show_update_popup && !show_debug_view && !show_flash_box) {
+#ifdef EDPE_TEST_EXPORTS
+    EdpeDebugTick(cfg.devMode, show_menu);
+    // The module wants the frame while a capture banner / self-test is live, even with menu and perf overlay closed.
+    const bool debug_wants_frame = EdpeDebugWantsFrame(cfg.devMode);
+#else
+    const bool debug_wants_frame = false;
+#endif
+
+    if (!show_menu && !show_perf && !show_update_popup && !show_debug_view && !show_flash_box && !debug_wants_frame) {
         ui.blur_pass.releaseTargets();
         std::lock_guard lock(input_mutex);
         pending_input.clear();
@@ -4846,6 +4857,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             ImGui::End();
         }
     } // if (draw_menu)
+
+#ifdef EDPE_TEST_EXPORTS
+    EdpeDebugFrame(cfg.devMode, draw_menu);
+#endif
 
     if (show_update_popup) {
         const auto snap = updateChecker.getPopupSnapshot();
