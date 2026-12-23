@@ -37,22 +37,32 @@ Fn resolveDxgiFactoryProc(HMODULE systemDxgi, const char* name, bool bypassHooks
     return reinterpret_cast<Fn>(GetProcAddress(systemDxgi, name));
 }
 
+// Lazily resolved strictly after DllMain (inside syncConfigOnce / EdpeCreateDXGIFactory*).
+// Preloads and caches system dxgi.dll before loading any chained module, then patches the
+// chained module's local IAT LoadLibrary* imports to prevent recursive dxgi.dll deadlocks.
 HMODULE resolveBackendDxgi() {
     static const HMODULE s_backendDxgi = []() -> HMODULE {
+        HMODULE sysDxgi = LoadSystemDll(L"dxgi.dll");
         const auto& chainPath = edpe::Config::instance().chainDxgiDll;
         if (!chainPath.empty()) {
             std::wstring resolvedPath;
             HMODULE mod = LoadChainedOrSystemDll(L"dxgi.dll", chainPath.c_str(), &resolvedPath);
             if (mod && !resolvedPath.empty()) {
-                std::wstring msg = L"EDPE: chained dxgi.dll -> " + resolvedPath;
+                const int guardedSlots = edpe::dxgi_chain_guard::installChainLoadLibraryGuard(mod, sysDxgi);
+                std::wstring msg = L"EDPE: chained dxgi.dll -> " + resolvedPath +
+                                   L" (IAT LoadLibrary guard slots=" + std::to_wstring(guardedSlots) + L")";
                 EdpeLog(msg.c_str());
                 return mod;
             }
+            if (mod && sysDxgi && mod == sysDxgi) {
+                FreeLibrary(mod);
+                mod = nullptr;
+            }
             std::wstring warn = L"EDPE: failed to chain dxgi.dll (" + chainPath + L"); falling back to system dxgi.dll";
             EdpeLog(warn.c_str());
-            return mod;
+            return sysDxgi ? sysDxgi : mod;
         }
-        return LoadSystemDll(L"dxgi.dll");
+        return sysDxgi;
     }();
     return s_backendDxgi;
 }
