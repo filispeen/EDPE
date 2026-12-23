@@ -22451,6 +22451,10 @@ bool ContextCensusGetAmortizeSunShadowC2() {
     return s_gpu05_amortize_enabled.load(std::memory_order_acquire);
 }
 
+edpe::SkinnedMotionStats ContextCensusGetSkinnedMotionStats() {
+    return s_skinned_motion.getStats();
+}
+
 // Bounce-state summary for the developer test module timeline marker (tools/test_module): the
 // census owns the process-wide bounce object, so this is the only honest source for those
 // counters. Reads s_cb_map_bounce without touching it; mode/autoState/lastTripReason reflect
