@@ -898,7 +898,7 @@ inline edpe::rva_resolver::ResolveResult resolveViewConstRefresh(
             res.funcSpan = span;
             res.matchCount = 1u;
             res.scannedEntries = 1u;
-            res.elapsedMs = detail::elapsedMsSince(t0);
+            res.elapsedMs = edpe::rva_resolver::detail::elapsedMsSince(t0);
             if (outCameraInR8) *outCameraInR8 = cachedCameraInR8;
             return res;
         }
@@ -924,7 +924,7 @@ inline edpe::rva_resolver::ResolveResult resolveViewConstRefresh(
             res.funcSpan = span;
             res.matchCount = 1u;
             res.scannedEntries = i + 1u;
-            res.elapsedMs = detail::elapsedMsSince(t0);
+            res.elapsedMs = edpe::rva_resolver::detail::elapsedMsSince(t0);
             if (outCameraInR8) *outCameraInR8 = kCandidates[i].cameraInR8;
             return res;
         }
@@ -933,7 +933,7 @@ inline edpe::rva_resolver::ResolveResult resolveViewConstRefresh(
     if (!allowRuntimeScan) {
         res.status = ResolveStatus::kScanDisabled;
         res.tier = ResolveTier::kTier1Profile;
-        res.elapsedMs = detail::elapsedMsSince(t0);
+        res.elapsedMs = edpe::rva_resolver::detail::elapsedMsSince(t0);
         return res;
     }
 
@@ -945,7 +945,7 @@ inline edpe::rva_resolver::ResolveResult resolveViewConstRefresh(
         witnessPred,
         /*allowRuntimeScan=*/true,
         windowBytes);
-    scanned.elapsedMs = detail::elapsedMsSince(t0);
+    scanned.elapsedMs = edpe::rva_resolver::detail::elapsedMsSince(t0);
     if (outCameraInR8) *outCameraInR8 = true;
     return scanned;
 }

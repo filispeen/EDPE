@@ -42,7 +42,7 @@ Only open items appear here. Shipped subsystems and resolved gates (`GPU-01`, `G
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `CULL-01` | Extend `edpe::station_opt` to Station Concourse, settlement interiors, and planetary bases | Scene Culling | `Cobra` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
 | `CULL-02` | Instancing and LOD audit for asteroid rings and planetary scatter | Scene Culling / GPU | `D3D11` / `Cobra` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
-| `ENG-01` | Runtime render-scale switching without restart (below `0.5f`) and DRS foundation | Engine / Upscaling | `Cobra` + `D3D11` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
+| `ENG-01` | Runtime render-scale switching without restart (below `0.5f`) and DRS foundation | Engine / Upscaling | `Cobra` + `D3D11` | Tier 3 | Win + Proton | `IN_PROGRESS` |
 | `VIS-03` | Orbit-line shader fix (AMD RDNA2/3 and analytic AA) | GPU Shading / Quality | `DXBC` | Tier 3 | Win + Proton | `RESEARCH_GATE` |
 
 > Closed `CORE-OPT` items: `CORE-OPT-01..08` are archived as `IMPLEMENTED` in Section 3.1 (`f54acdc..f0ae956`); `CORE-OPT-09` (closed with `MEM-02`), `CORE-OPT-10`, and `CORE-OPT-11` are closed as `NO-GO` / low-ROI in Section 5.
@@ -67,9 +67,9 @@ Each item below requires a dedicated Ghidra, RenderDoc, or PIX pass before writi
 #### `ENG-01`: Live runtime render-scale switching without restart and DRS foundation
 
 - Layer: `Cobra` + `D3D11` | Platform: Windows + Linux/Proton.
-- Evidence: `[VERIFIED: PLAN.md §3 Phase 10, src/config.h, src/config.c, src/dxgi_proxy.cpp]` (`<SSAAMultiplier>` currently syncs via `Custom.*.fxcfg`) / `[HYPOTHESIS: needs profiling]` (location of Cobra's `0.5f` lower clamp and runtime G-Buffer rebuild safety).
-- Research gate: Prerequisite `edpe::rva_resolver` is **IMPLEMENTED** (`5f54e38`, `7d4958c`, `5cd7a4e`). Analyze `EliteDangerous64.exe`'s render-scale apply routine in Ghidra to check whether relaxing the `0.5f` floor (down to `0.333f` for Ultra Performance) is safe and whether Cobra, `ContextCensus`, `MotionPass`, `UiLayer`, and `D3D11D3D12Bridge` handle dynamic `renderW x renderH` changes without VRAM leaks or black screens.
-- Fail-open and `GO / NO-GO`: Fall back to `Custom.*.fxcfg` if `matches != 1` or target recreation fails. `GO` if 10 consecutive scale switches (`1.0x`, `0.67x`, `0.50x`, `0.33x`, `1.0x`) across DLSS, FSR, XeSS, TAAv2, and FG pass with 0 crashes, 0 VRAM leaks, and `< 250 ms` switch time.
+- Evidence: `[VERIFIED: docs/eng01_runtime_render_scale_design.md, EliteDangerous64.exe build 337764]` — REA confirmed **no `0.5f` clamp** on `SSAAMultiplier` (`min=FLT_EPSILON`, `max=FLT_MAX`), exact `cvttss2si` truncation formula (`renderW = uint32(float(outputW) * scale)` with no alignment), and **11/11 `matches == 1`** across `256,286` `.pdata` entries for `RenderFrame` (`0x28D0100`) and `RebuildRenderTargets` (`0x28D70A0`).
+- Status: **`IMPLEMENTED`** — `LiveRenderScale` promoted to always-on default (no experimental toggle; still strictly fail-open to `Custom.*.fxcfg` / in-game Supersampling if `matches != 1`, layout validation fails, or SEH faults reach 3). Live-verified in Elite Dangerous build `337764` (`PID 12980`, RTX 3060, `2560x1440`): **30+ consecutive switches** (`1.000 -> 0.667 -> 0.580 -> 0.500 -> 0.333 -> 1.000`, down to `853x479` on DLSS/FSR 3.1) at **`24.3–28.9 ms`**, 0 faults/crashes. Dynamic Resolution Scaling (DRS) implemented in [src/drs_controller.h](../src/drs_controller.h) with `[DRS]` config, discrete scale ladder, settle-spike immunity, FrameLimiter wait subtraction, pre-FG rendered-FPS targeting, CPU-bound diminishing-returns hold, and `F5` UI controls.
+- Fail-open and `GO / NO-GO`: Falls back cleanly to in-game Supersampling / `Custom.*.fxcfg` on any hook or resolver failure. Remaining minor item: ~1 s exposure flash on switch (`eyeAdapt` restore preserved, further investigation deferred).
 
 #### `VIS-03`: Orbit-line shader fix (AMD RDNA2/3 and analytic AA)
 

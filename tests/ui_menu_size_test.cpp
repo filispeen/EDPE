@@ -295,6 +295,52 @@ void testStage1TokensAndWcag() {
 
 } // namespace
 
+void testRenderScalePresetTiles() {
+    using namespace edpe;
+    using namespace edpe::ui_theme;
+
+    ImGuiContext* ctx = ImGui::CreateContext();
+    assert(ctx != nullptr);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(1280.0f, 720.0f);
+    unsigned char* pixels = nullptr;
+    int texW = 0, texH = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &texW, &texH);
+
+    static const PresetTileItem kTiles[5] = {
+        { "DLAA", "DLAA", "100%", "DLAA (100%)" },
+        { "Quality", "Qual", "67%", "Quality (67%)" },
+        { "Balanced", "Bal", "58%", "Balanced (58%)" },
+        { "Performance", "Perf", "50%", "Performance (50%)" },
+        { "Ultra Perf", "Ultra", "33%", "Ultra Performance (33%)" },
+    };
+
+    const CornerShape shapes[3] = { CornerShape::Rounded, CornerShape::Sharp, CornerShape::Chamfer };
+    const float widths[2] = { 600.0f, 340.0f };
+    const int selectedValues[2] = { 1, -1 };
+
+    Config cfg{};
+    ResolvedAppearance app = resolveAppearance(cfg);
+    for (CornerShape shape : shapes) {
+        app.menu.shape = shape;
+        for (float w : widths) {
+            for (int sel : selectedValues) {
+                io.DeltaTime = 1.0f / 60.0f;
+                ImGui::NewFrame();
+                ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f));
+                ImGui::SetNextWindowSize(ImVec2(w + 32.0f, 180.0f));
+                ImGui::Begin("PresetTilesTest");
+                const int clicked = drawPresetTiles("rs_test", kTiles, 5, sel, app.menu, 1.0f, w);
+                assert(clicked == -1);
+                ImGui::End();
+                ImGui::Render();
+            }
+        }
+    }
+
+    ImGui::DestroyContext(ctx);
+}
+
 int main() {
     testPresetsAndContrast();
     testHeadlessThemedRender();
@@ -412,6 +458,7 @@ int main() {
     }
 
     ImGui::DestroyContext(ctx);
-    printf("Exact EDPE Menu auto-size, theme presets, contrast, polygon, and keybind wrapping tests passed!\n");
+    testRenderScalePresetTiles();
+    printf("Exact EDPE Menu auto-size, theme presets, contrast, polygon, preset tiles, and keybind wrapping tests passed!\n");
     return 0;
 }

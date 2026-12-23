@@ -210,6 +210,7 @@ add_library(EDPE_CORE STATIC
     src/renderdoc_support.cpp
     src/residual_flow_pass.cpp
     src/rva_resolver.cpp
+    src/cobra_render_scale_hook.cpp
     src/sampler_bias_manager.cpp
     src/shader_cache.cpp
     src/shader_opt.cpp
@@ -500,6 +501,14 @@ add_test(NAME station_opt COMMAND station_opt_test)
 add_executable(rva_resolver_test tests/rva_resolver_test.cpp)
 target_link_libraries(rva_resolver_test PRIVATE EDPE_CORE)
 add_test(NAME rva_resolver COMMAND rva_resolver_test)
+add_executable(render_scale_sync_test tests/render_scale_sync_test.cpp)
+target_compile_features(render_scale_sync_test PRIVATE cxx_std_20)
+target_include_directories(render_scale_sync_test PRIVATE src)
+add_test(NAME render_scale_sync COMMAND render_scale_sync_test)
+add_executable(drs_controller_test tests/drs_controller_test.cpp)
+target_compile_features(drs_controller_test PRIVATE cxx_std_20)
+target_include_directories(drs_controller_test PRIVATE src)
+add_test(NAME drs_controller COMMAND drs_controller_test)
 add_executable(capture_format_test tests/capture_format.cpp)
 target_compile_features(capture_format_test PRIVATE cxx_std_20)
 target_include_directories(capture_format_test PRIVATE src)

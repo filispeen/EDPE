@@ -233,28 +233,36 @@ bool ResidualFlowPass::ensureTargets(uint32_t width, uint32_t height) {
     const uint32_t eW = (qW + 1u) / 2u;
     const uint32_t eH = (qH + 1u) / 2u;
 
-    for (int i = 0; i < 2; ++i) {
-        lumaFullTex_[i].Reset();
-        lumaFullSrv_[i].Reset();
-        lumaFullUav_[i].Reset();
-        lumaQTex_[i].Reset();
-        lumaQSrv_[i].Reset();
-        lumaQUav_[i].Reset();
-        lumaETex_[i].Reset();
-        lumaESrv_[i].Reset();
-        lumaEUav_[i].Reset();
-    }
-    coarseTex_.Reset();
-    coarseSrv_.Reset();
-    coarseUav_.Reset();
-    refineTex_.Reset();
-    refineSrv_.Reset();
-    refineUav_.Reset();
-    outMotionTex_.Reset();
-    outMotionSrv_.Reset();
-    outMotionUav_.Reset();
-    activeOutputSrv_ = nullptr;
-    activeOutputTex_.Reset();
+    auto releaseTargets = [&]() {
+        for (int i = 0; i < 2; ++i) {
+            lumaFullTex_[i].Reset();
+            lumaFullSrv_[i].Reset();
+            lumaFullUav_[i].Reset();
+            lumaQTex_[i].Reset();
+            lumaQSrv_[i].Reset();
+            lumaQUav_[i].Reset();
+            lumaETex_[i].Reset();
+            lumaESrv_[i].Reset();
+            lumaEUav_[i].Reset();
+        }
+        coarseTex_.Reset();
+        coarseSrv_.Reset();
+        coarseUav_.Reset();
+        refineTex_.Reset();
+        refineSrv_.Reset();
+        refineUav_.Reset();
+        outMotionTex_.Reset();
+        outMotionSrv_.Reset();
+        outMotionUav_.Reset();
+        activeOutputSrv_ = nullptr;
+        activeOutputTex_.Reset();
+        width_ = height_ = 0;
+        qWidth_ = qHeight_ = 0;
+        eWidth_ = eHeight_ = 0;
+        curSlot_ = 0;
+        hasPrev_ = false;
+    };
+    releaseTargets();
 
     for (int i = 0; i < 2; ++i) {
         if (!createRwTex2D(device_.Get(), width, height, DXGI_FORMAT_R8_UNORM,
@@ -263,6 +271,7 @@ bool ResidualFlowPass::ensureTargets(uint32_t width, uint32_t height) {
                 "EDPE_RFlowLumaQ", lumaQTex_[i], lumaQSrv_[i], lumaQUav_[i]) ||
             !createRwTex2D(device_.Get(), eW, eH, DXGI_FORMAT_R16G16B16A16_FLOAT,
                 "EDPE_RFlowLumaE", lumaETex_[i], lumaESrv_[i], lumaEUav_[i])) {
+            releaseTargets();
             return false;
         }
     }
@@ -272,6 +281,7 @@ bool ResidualFlowPass::ensureTargets(uint32_t width, uint32_t height) {
             "EDPE_RFlowRefine", refineTex_, refineSrv_, refineUav_) ||
         !createRwTex2D(device_.Get(), width, height, DXGI_FORMAT_R16G16_FLOAT,
             "EDPE_RFlowOutMotion", outMotionTex_, outMotionSrv_, outMotionUav_)) {
+        releaseTargets();
         return false;
     }
 

@@ -40,6 +40,7 @@ class HookTarget:
     witnesses_u32: Tuple[int, ...] = ()
     any_witnesses_u32: Tuple[int, ...] = ()
     is_station_opt: bool = True
+    is_eng01: bool = False
 
 
 # Build 337764 (Elite Dangerous Odyssey 4.5.x) verified RVAs
@@ -119,6 +120,28 @@ TARGETS_337764: Tuple[HookTarget, ...] = (
         preferred_len=64,
         min_func_size=0x0038,
         max_func_size=0x0200,
+    ),
+    HookTarget(
+        name="RenderFrame",
+        cpp_prefix="kRenderFrame",
+        rva=0x28D0100,
+        preferred_len=58,
+        min_func_size=0x1000,
+        max_func_size=0x2800,
+        witnesses_u32=(0x3564, 0x10C8),
+        is_station_opt=False,
+        is_eng01=True,
+    ),
+    HookTarget(
+        name="RebuildRenderTargets",
+        cpp_prefix="kRebuildRenderTargets",
+        rva=0x28D70A0,
+        preferred_len=62,
+        min_func_size=0x0400,
+        max_func_size=0x1000,
+        witnesses_u32=(0x10C8, 0x3564, 0x359C),
+        is_station_opt=False,
+        is_eng01=True,
     ),
 )
 
@@ -443,7 +466,7 @@ def scan_full_pdata(
         if max_func_size and span > max_func_size:
             continue
         if w_bytes or any_w_bytes:
-            body = data[off : off + min(span, 1024)]
+            body = data[off : off + min(span, 2048)]
             if w_bytes and not all(wb in body for wb in w_bytes):
                 continue
             if any_w_bytes and not any(wb in body for wb in any_w_bytes):
@@ -551,6 +574,9 @@ def main() -> int:
         elif target.name == "RigVeto":
             w_offs = [code.find(struct.pack("<I", w)) for w in target.witnesses_u32]
             extra_note = " witnesses=" + "/".join(f"0x{w:X}@+0x{o:X}" for w, o in zip(target.witnesses_u32, w_offs))
+        elif target.is_eng01:
+            w_offs = [code.find(struct.pack("<I", w)) for w in target.witnesses_u32]
+            extra_note = " eng01=" + "/".join(f"0x{w:X}@+0x{o:X}" for w, o in zip(target.witnesses_u32, w_offs))
         elif target.name in ("PadReader1", "PadReader2", "PadReader3"):
             pad_rvas[target.name] = target.rva
 
@@ -563,7 +589,7 @@ def main() -> int:
             f"{len(hits):<8d} {scan_ms:<8.1f} {status}"
         )
 
-        if target.is_station_opt and ok:
+        if (target.is_station_opt or target.is_eng01) and ok:
             cpp_blocks.append(
                 "\n".join(
                     [

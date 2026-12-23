@@ -8,7 +8,10 @@
 #include "system_dll.h"
 #include "ui.h"
 #include "context_census.h"
+#include "cobra_camera_inject.h"
+#include "cobra_render_scale_hook.h"
 #include "discord_rpc.h"
+#include "drs_controller.h"
 #include "fg_integration.h"
 #include "frame_limiter.h"
 #include "latency_manager.h"
@@ -485,6 +488,7 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers(IDXGISwapChain* swap_chain, UINT
     edpe::UpscalerManager::instance().releaseAllResources();
     edpe::FrameLimiter::instance().invalidateDisplayRefresh();
     edpe::LatencyManager::instance().onResizeOrFgTransition();
+    edpe::DrsRuntime::instance().onSwapchainOrFgTransition();
     s_resetPacingQpc.store(true, std::memory_order_release);
     ContextCensusOnResize(swap_chain);
     const HRESULT hr = original(swap_chain, buffer_count, width, height, format, flags);
@@ -520,6 +524,7 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers1(IDXGISwapChain3* swap_chain, UI
     edpe::UpscalerManager::instance().releaseAllResources();
     edpe::FrameLimiter::instance().invalidateDisplayRefresh();
     edpe::LatencyManager::instance().onResizeOrFgTransition();
+    edpe::DrsRuntime::instance().onSwapchainOrFgTransition();
     s_resetPacingQpc.store(true, std::memory_order_release);
     ContextCensusOnResize(swap_chain);
     const HRESULT hr = original(swap_chain, buffer_count, width, height, format, flags,
@@ -982,6 +987,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     if (presentedViaFgProxy != s_lastFgPresented) {
         s_lastFgPresented = presentedViaFgProxy;
         edpe::LatencyManager::instance().onResizeOrFgTransition();
+        edpe::DrsRuntime::instance().onSwapchainOrFgTransition();
         s_resetPacingQpc.store(true, std::memory_order_release);
     }
 
@@ -991,11 +997,13 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         return f;
     }();
     static LARGE_INTEGER s_lastPacingQpc{};
+    static float s_prevPacingWaitMs = 0.0f;
     LARGE_INTEGER nowQpc{};
     QueryPerformanceCounter(&nowQpc);
     float frameDeltaMs = 0.0f;
     if (s_resetPacingQpc.exchange(false, std::memory_order_acq_rel)) {
         frameDeltaMs = 0.0f;
+        s_prevPacingWaitMs = 0.0f;
     } else if (s_lastPacingQpc.QuadPart > 0 && s_qpcFreq.QuadPart > 0) {
         frameDeltaMs = static_cast<float>(
             static_cast<double>(nowQpc.QuadPart - s_lastPacingQpc.QuadPart) * 1000.0 /
@@ -1004,7 +1012,9 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     s_lastPacingQpc = nowQpc;
     if (result == DXGI_STATUS_OCCLUDED) {
         s_resetPacingQpc.store(true, std::memory_order_release);
+        s_prevPacingWaitMs = 0.0f;
     }
+    const float prevPacingWaitMs = s_prevPacingWaitMs;
 
     const edpe::FgRuntimeTelemetry fgTelNow = (fgConfigured || presentedViaFgProxy)
         ? fgRt.telemetry()
@@ -1029,12 +1039,63 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     const bool isExclusiveFsNow = s_observedExclusiveFullscreen.load(std::memory_order_acquire);
     pCtx.waitableSwapChainActive = (tbl->waitableEnabled && tbl->waitable.isActive() && !isExclusiveFsNow);
     pCtx.displayRefreshHz = refreshHz;
+    LARGE_INTEGER pacingStartQpc{};
+    QueryPerformanceCounter(&pacingStartQpc);
     const auto pDec = edpe::LatencyManager::instance().onPostPresent(pCtx, frameDeltaMs);
-    if (pDec.runWaitableSwapChainWait && tbl->waitableEnabled) {
+    const bool ranWaitableWait = (pDec.runWaitableSwapChainWait && tbl->waitableEnabled);
+    if (ranWaitableWait) {
         bool justDisabled = false;
         tbl->waitable.waitIfAllowed(true, (flags & DXGI_PRESENT_TEST) != 0, isExclusiveFsNow, &justDisabled);
         if (justDisabled) {
             EdpeLog(L"EDPE: Waitable SwapChain auto-disabled (timeout watchdog or wait error; fail-open).");
+        }
+    }
+    LARGE_INTEGER pacingEndQpc{};
+    QueryPerformanceCounter(&pacingEndQpc);
+    if (!pCtx.isPresentTest && !pCtx.isOccluded && s_qpcFreq.QuadPart > 0 &&
+        (pDec.runCpuFrameLimiter || pDec.runVendorSleep || ranWaitableWait)) {
+        const double waitMs = static_cast<double>(pacingEndQpc.QuadPart - pacingStartQpc.QuadPart) * 1000.0 /
+                              static_cast<double>(s_qpcFreq.QuadPart);
+        s_prevPacingWaitMs = (waitMs > 0.0) ? static_cast<float>(waitMs) : 0.0f;
+    } else {
+        s_prevPacingWaitMs = 0.0f;
+    }
+
+    {
+        const edpe::DrsConfig drsCfg{ cfg.drsEnabled, cfg.drsTargetFps, cfg.drsMinScale, cfg.drsMaxScale };
+        if (drsCfg.enabled || edpe::DrsRuntime::instance().diagnostics().active) {
+            const auto scaleSnap = edpe::cobra_render_scale::LiveRenderScaleHook::instance().snapshot();
+            const auto ub = edpe::UpscalerManager::instance().getBackend();
+            const bool srSupported = (ub == edpe::UpscalerBackend::NvidiaDlss ||
+                                      ub == edpe::UpscalerBackend::AmdFsr ||
+                                      ub == edpe::UpscalerBackend::IntelXess ||
+                                      ub == edpe::UpscalerBackend::DittoSr);
+            edpe::DrsFrameInput drsIn{};
+            drsIn.frameDeltaMs = frameDeltaMs;
+            drsIn.limiterWaitMs = prevPacingWaitMs;
+            drsIn.observedScale = scaleSnap.activeScale;
+            drsIn.observedSource = scaleSnap.lastSource;
+            drsIn.observedSwitchCount = scaleSnap.switchCount;
+            drsIn.windowW = scaleSnap.windowW;
+            drsIn.windowH = scaleSnap.windowH;
+            drsIn.effectiveGameCapFps = preCap.effectiveGameFps;
+            drsIn.displayRefreshHz = refreshHz;
+            drsIn.fgActive = fgTelNow.active && !fgTelNow.pausedForMenu;
+            drsIn.fgMultiplier = pCtx.fgMultiplier;
+            drsIn.liveHookActive = scaleSnap.active && !scaleSnap.failed;
+            drsIn.layoutValidated = scaleSnap.layoutValidated;
+            drsIn.srBackendSupported = srSupported;
+            drsIn.hasPrimarySceneDepth = censusPacing.hasPrimarySceneDepth;
+            drsIn.isPauseOrModalMenu = censusPacing.isPauseOrModalMenu;
+            drsIn.isLoadingHologram = censusPacing.isLoadingHologram;
+            drsIn.isMapMode = edpe::cobra_camera::MapFocusPoller::isMapGuiFocusActive();
+            drsIn.isPresentTest = pCtx.isPresentTest;
+            drsIn.isOccluded = pCtx.isOccluded;
+            const auto drsDec = edpe::DrsRuntime::instance().update(drsCfg, drsIn);
+            if (drsDec.requestScaleChange) {
+                edpe::cobra_render_scale::LiveRenderScaleHook::instance().requestScale(
+                    drsDec.targetScale, edpe::RenderScaleSource::kDrs);
+            }
         }
     }
 

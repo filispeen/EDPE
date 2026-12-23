@@ -12,6 +12,7 @@
 #include "shader_probe.h"
 #include "shadow_atlas_probe.h"
 #include "shadow_atlas_upgrade.h"
+#include "cobra_render_scale_hook.h"
 #include "system_dll.h"
 #include "vtable_hook.h"
 
@@ -168,6 +169,10 @@ HRESULT STDMETHODCALLTYPE observedCreateTexture2D(ID3D11Device* device,
 
     if (SUCCEEDED(result) && texture && *texture) {
         ContextCensusOnResourceCreated(*texture);
+        if (desc && edpe::cobra_render_scale::LiveRenderScaleHook::hasPendingEyeAdaptRestore()) {
+            edpe::cobra_render_scale::LiveRenderScaleHook::tryRestoreEyeAdaptOnCreateTexture2D(
+                device, desc, *texture);
+        }
         if (edpe::Config::instance().devMode && desc) {
             const edpe::vis02::Texture2DProbeDesc probeDesc{
                 desc->Width,

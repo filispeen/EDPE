@@ -1,4 +1,5 @@
 #include "rva_resolver.h"
+#include "cobra_render_scale_hook.h"
 #include "cobra_camera_inject.h"
 #include "station_opt_hooks.h"
 
@@ -779,6 +780,156 @@ void testStationOptRealSignatures() {
     }
 }
 
+void testRenderScaleRealSignatures() {
+    using namespace edpe::cobra_render_scale;
+
+    auto makeRenderFrameBody = [](bool includeWitnesses) {
+        std::vector<uint8_t> body(0x17E2u, 0x90u);
+        std::memcpy(body.data(), kRenderFrameBytes.data(), kRenderFrameBytes.size());
+        if (includeWitnesses) {
+            const uint8_t d3564[4] = { 0x64u, 0x35u, 0x00u, 0x00u };
+            const uint8_t d10C8[4] = { 0xC8u, 0x10u, 0x00u, 0x00u };
+            std::memcpy(body.data() + 0x159u, d3564, 4u);
+            std::memcpy(body.data() + 0x7B5u, d10C8, 4u);
+        }
+        return body;
+    };
+
+    auto makeRebuildRtBody = [](bool includeWitnesses) {
+        std::vector<uint8_t> body(0x632u, 0x90u);
+        std::memcpy(body.data(), kRebuildRenderTargetsBytes.data(), kRebuildRenderTargetsBytes.size());
+        if (includeWitnesses) {
+            const uint8_t d10C8[4] = { 0xC8u, 0x10u, 0x00u, 0x00u };
+            const uint8_t d3564[4] = { 0x64u, 0x35u, 0x00u, 0x00u };
+            const uint8_t d359C[4] = { 0x9Cu, 0x35u, 0x00u, 0x00u };
+            std::memcpy(body.data() + 0x024u, d10C8, 4u);
+            std::memcpy(body.data() + 0x11Au, d3564, 4u);
+            std::memcpy(body.data() + 0x122u, d359C, 4u);
+        }
+        return body;
+    };
+
+    auto makePe = [&](uint32_t rfRva, uint32_t rtRva, bool rfWitness, bool rtWitness, uint32_t dupRtRva = 0u) {
+        SyntheticPeBuilder b(0x6B2311B2u);
+        const auto rfBody = makeRenderFrameBody(rfWitness);
+        const auto rtBody = makeRebuildRtBody(rtWitness);
+        b.addFunction(rfRva, rfBody);
+        b.addFunction(rtRva, rtBody);
+        if (dupRtRva != 0u) {
+            b.addFunction(dupRtRva, rtBody);
+        }
+        return b;
+    };
+
+    // Tier 1 profile hit (shifted into synthetic small .text via local anchor spec)
+    const uint32_t rfAnchor = 0x1200u;
+    const uint32_t rtAnchor = 0x3000u;
+    const std::array<RenderScaleHookSpec, 2> specs = {{
+        { "RenderFrame", rfAnchor,
+          { kRenderFrameBytes.data(), kRenderFrameMask.data(),
+            static_cast<uint16_t>(kRenderFrameBytes.size()), 0x1000u, 0x2800u },
+          &verifyRenderFrameWitnesses },
+        { "RebuildRenderTargets", rtAnchor,
+          { kRebuildRenderTargetsBytes.data(), kRebuildRenderTargetsMask.data(),
+            static_cast<uint16_t>(kRebuildRenderTargetsBytes.size()), 0x0400u, 0x1000u },
+          &verifyRebuildRenderTargetsWitnesses },
+    }};
+    const std::array<RenderScaleProfile, 1> prof = {{
+        { 337764u, { rfAnchor, rtAnchor } },
+    }};
+
+    {
+        auto pe = makePe(rfAnchor, rtAnchor, true, true);
+        const PeImageView view = pe.finalize();
+        const RenderScaleResolveResult r1 = resolveRenderScaleAtomic(
+            view, nullptr, prof.data(), prof.size(), specs, false, true);
+        CHECK(r1.status == ResolveStatus::kOk);
+        CHECK(r1.tier == ResolveTier::kTier1Profile);
+        CHECK(r1.rvas.renderFrame == rfAnchor);
+        CHECK(r1.rvas.rebuildRenderTargets == rtAnchor);
+
+        // Tier 0 cache hit
+        const RenderScaleRvaSet cached{ rfAnchor, rtAnchor };
+        const RenderScaleResolveResult r0 = resolveRenderScaleAtomic(
+            view, &cached, prof.data(), prof.size(), specs, true, true);
+        CHECK(r0.status == ResolveStatus::kOk);
+        CHECK(r0.tier == ResolveTier::kTier0Cache);
+    }
+
+    // Tier 2 window hit (shifted by +0x400 within +/- 256 KB window)
+    {
+        auto pe = makePe(rfAnchor + 0x400u, rtAnchor + 0x400u, true, true);
+        const PeImageView view = pe.finalize();
+        const RenderScaleResolveResult r = resolveRenderScaleAtomic(
+            view, nullptr, prof.data(), prof.size(), specs, true, true);
+        CHECK(r.status == ResolveStatus::kOk);
+        CHECK(r.tier == ResolveTier::kTier2Window);
+        CHECK(r.rvas.renderFrame == rfAnchor + 0x400u);
+        CHECK(r.rvas.rebuildRenderTargets == rtAnchor + 0x400u);
+    }
+
+    // Tier 3 full scan (outside +/- 0x1000 window)
+    {
+        auto pe = makePe(rfAnchor + 0x2000u, rtAnchor + 0x2000u, true, true);
+        const PeImageView view = pe.finalize();
+        const RenderScaleResolveResult r = resolveRenderScaleAtomic(
+            view, nullptr, prof.data(), prof.size(), specs, true, true, 0x0800u);
+        CHECK(r.status == ResolveStatus::kOk);
+        CHECK(r.tier == ResolveTier::kTier3Full);
+        CHECK(r.rvas.renderFrame == rfAnchor + 0x2000u);
+        CHECK(r.rvas.rebuildRenderTargets == rtAnchor + 0x2000u);
+    }
+
+    // Negative: duplicate RebuildRenderTargets -> kAmbiguous fail-open
+    {
+        auto pe = makePe(rfAnchor + 0x200u, rtAnchor + 0x200u, true, true, rtAnchor + 0x1200u);
+        const PeImageView view = pe.finalize();
+        const RenderScaleResolveResult r = resolveRenderScaleAtomic(
+            view, nullptr, prof.data(), prof.size(), specs, true, true);
+        CHECK(r.status == ResolveStatus::kAmbiguous);
+        CHECK(r.failedHookIndex == 1);
+        CHECK(!r.rvas.allNonZero());
+    }
+
+    // Negative: missing witness -> kNotFound fail-open
+    {
+        auto pe = makePe(rfAnchor, rtAnchor, true, false);
+        const PeImageView view = pe.finalize();
+        const RenderScaleResolveResult r = resolveRenderScaleAtomic(
+            view, nullptr, prof.data(), prof.size(), specs, true, true);
+        CHECK(r.status == ResolveStatus::kNotFound);
+        CHECK(r.failedHookIndex == 1);
+        CHECK(!r.rvas.allNonZero());
+    }
+
+    // Cache [RenderScale] round-trip + backward compatibility for legacy SchemaVersion=1 INI
+    {
+        const PeIdentity id{ 0x6B2311B2u, 0x064DC000u };
+        RvaCacheData withRs{};
+        withRs.schemaVersion = kCacheSchemaVersion;
+        withRs.identity = id;
+        withRs.hasRenderScale = true;
+        withRs.renderScale = { 0x028D0100u, 0x028D70A0u };
+        const std::string ini = serializeRvaCache(withRs);
+        RvaCacheData parsed{};
+        CHECK(parseRvaCache(ini, id, &parsed));
+        CHECK(parsed.hasRenderScale && parsed.renderScale == withRs.renderScale);
+
+        const std::string legacyIni =
+            "[Executable]\r\n"
+            "SchemaVersion=1\r\n"
+            "TimeDateStamp=0x6B2311B2\r\n"
+            "SizeOfImage=0x064DC000\r\n"
+            "\r\n[CobraCamera]\r\n"
+            "ViewConstRefresh=0x00594B70\r\n"
+            "CameraInR8=1\r\n";
+        RvaCacheData legacyParsed{};
+        CHECK(parseRvaCache(legacyIni, id, &legacyParsed));
+        CHECK(legacyParsed.hasCobraCamera && legacyParsed.viewConstRefreshRva == 0x00594B70u);
+        CHECK(!legacyParsed.hasRenderScale);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -790,6 +941,7 @@ int main() {
     testCacheSerializationAndInvalidation();
     testCobraCameraViewConstRefreshResolution();
     testStationOptRealSignatures();
+    testRenderScaleRealSignatures();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "rva_resolver_test: %d/%d checks FAILED\n", g_failures, g_checks);

@@ -157,6 +157,24 @@ public:
         frameGenDlssgPreset = GetPrivateProfileIntW(L"FrameGeneration", L"DlssgPreset", 3, path.c_str());
         if (frameGenDlssgPreset < 1 || frameGenDlssgPreset > 3) frameGenDlssgPreset = 3;
 
+        drsEnabled = GetPrivateProfileIntW(L"DRS", L"Enabled", 0, path.c_str()) != 0;
+        wchar_t drsBuf[64]{};
+        GetPrivateProfileStringW(L"DRS", L"TargetFps", L"0.0", drsBuf, 64, path.c_str());
+        drsTargetFps = static_cast<float>(_wtof(drsBuf));
+        if (!std::isfinite(drsTargetFps) || drsTargetFps <= 0.0f) {
+            drsTargetFps = 0.0f;
+        } else {
+            drsTargetFps = std::clamp(drsTargetFps, 30.0f, 360.0f);
+        }
+        GetPrivateProfileStringW(L"DRS", L"MinScale", L"0.50", drsBuf, 64, path.c_str());
+        drsMinScale = static_cast<float>(_wtof(drsBuf));
+        if (!std::isfinite(drsMinScale)) drsMinScale = 0.50f;
+        drsMinScale = std::clamp(drsMinScale, 0.333333f, 1.0f);
+        GetPrivateProfileStringW(L"DRS", L"MaxScale", L"1.00", drsBuf, 64, path.c_str());
+        drsMaxScale = static_cast<float>(_wtof(drsBuf));
+        if (!std::isfinite(drsMaxScale)) drsMaxScale = 1.0f;
+        drsMaxScale = std::clamp(drsMaxScale, drsMinScale, 1.0f);
+
         wchar_t fpsLimitBuf[64]{};
         GetPrivateProfileStringW(L"FrameLimiter", L"GameFpsLimit", L"0.0", fpsLimitBuf, 64, path.c_str());
         gameFpsLimit = static_cast<float>(_wtof(fpsLimitBuf));
@@ -534,6 +552,12 @@ public:
         appendBool("ReflexBoost", frameGenReflexBoost);
         appendBool("DilateMvec", frameGenDilateMvec);
         appendInt("DlssgPreset", frameGenDlssgPreset);
+
+        appendSection("DRS");
+        appendBool("Enabled", drsEnabled);
+        appendFloat("TargetFps", "%.1f", drsTargetFps);
+        appendFloat("MinScale", "%.3f", drsMinScale);
+        appendFloat("MaxScale", "%.3f", drsMaxScale);
 
         appendSection("FrameLimiter");
         appendFloat("GameFpsLimit", "%.1f", gameFpsLimit);
@@ -1376,6 +1400,10 @@ public:
     bool cameraTraceOnFootOnly = true;
     bool jumpDebugTrap = false;
     bool runtimeRvaScan = true;
+    bool drsEnabled = false;
+    float drsTargetFps = 0.0f;    // 0 = Auto (refresh/cap-derived rendered FPS), else [30, 360]
+    float drsMinScale = 0.50f;    // [0.333333, 1.00]
+    float drsMaxScale = 1.00f;    // [drsMinScale, 1.00]
 
     bool iniCameraTraceEnabled = false;
     unsigned iniCameraTraceMaxFrames = 300;

@@ -22,6 +22,8 @@
 #include "shader_opt.h"
 #include "shadow_atlas_upgrade.h"
 #include "station_opt.h"
+#include "cobra_render_scale_hook.h"
+#include "drs_controller.h"
 #include "perf_overlay.h"
 #include "input_hook.h"
 #include "jitter_logger.h"
@@ -2280,7 +2282,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             // TAB 1: UPSCALING & FPS
             // =========================================================================
             if ((isDrawer || ui.active_tab == 0)) {
-                const bool showUpCard = matchesFilter("upscaler dlss dlaa fsr xess intel dittosr taa sharpening mip native ui cockpit");
+                const bool showUpCard = matchesFilter("upscaler dlss dlaa fsr xess intel dittosr taa sharpening mip native ui cockpit drs dynamic resolution scale quality balanced performance ultra preset");
                 const bool showFgCard = matchesFilter("frame generation fg dlss-g fsr reflex mfg");
                 const bool showLimCard = matchesFilter("fps limiter cap async timer presets latency reflex antilag flip vrr frame");
                 drawDrawerSection("UPSCALING & FPS", showUpCard || showFgCard || showLimCard);
@@ -2334,11 +2336,45 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 auto renderUpscalerCard = [&]() {
                     if (!showUpCard) return;
                     if (isDrawer) ++drawerMatchedCards;
+                    auto& liveScale = edpe::cobra_render_scale::LiveRenderScaleHook::instance();
+                    const auto snap = liveScale.snapshot();
+                    const bool liveReady = (snap.active && snap.layoutValidated);
+                    const auto drsDiag = edpe::DrsRuntime::instance().diagnostics();
+                    char upBadge[48]{};
+                    ImVec4 upBadgeCol = pal.textMuted;
+                    if (cfg.drsEnabled && drsDiag.active) {
+                        std::snprintf(upBadge, sizeof(upBadge), "DRS %.0f%%", drsDiag.currentScale * 100.0f);
+                        upBadgeCol = drsDiag.cpuBoundHold ? pal.statusWarn : pal.statusGood;
+                    } else if (cfg.drsEnabled) {
+                        std::snprintf(upBadge, sizeof(upBadge), "DRS Paused");
+                        upBadgeCol = pal.statusWarn;
+                    } else if (liveReady) {
+                        switch (snap.preset) {
+                        case edpe::RenderScalePreset::kNativeAA:
+                            std::snprintf(upBadge, sizeof(upBadge), "%s 100%%", nvidia_active ? "DLAA" : "Native AA");
+                            break;
+                        case edpe::RenderScalePreset::kQuality:
+                            std::snprintf(upBadge, sizeof(upBadge), "Quality 67%%");
+                            break;
+                        case edpe::RenderScalePreset::kBalanced:
+                            std::snprintf(upBadge, sizeof(upBadge), "Balanced 58%%");
+                            break;
+                        case edpe::RenderScalePreset::kPerformance:
+                            std::snprintf(upBadge, sizeof(upBadge), "Perf 50%%");
+                            break;
+                        case edpe::RenderScalePreset::kUltraPerformance:
+                            std::snprintf(upBadge, sizeof(upBadge), "Ultra Perf 33%%");
+                            break;
+                        case edpe::RenderScalePreset::kCustom:
+                        default:
+                            std::snprintf(upBadge, sizeof(upBadge), "Custom %.0f%%", snap.activeScale * 100.0f);
+                            break;
+                        }
+                        upBadgeCol = backend_active ? pal.accentPrimary : pal.textSecondary;
+                    }
                     const char* idxPrefix = (mStyle.cardStyle == CardStyle::Wireframe) ? "01" : nullptr;
-                    if (beginCard("card_upscaler", "Upscaler & Image Quality", mStyle, uiScale, nullptr, ImVec4(), idxPrefix)) {
-                        TextDisabledWrapped("Upscaling quality ratios are controlled via in-game Graphics > Supersampling (< 1.0x enables upscaling, 1.0x uses Native AA).");
-                        ImGui::Spacing();
-
+                    if (beginCard("card_upscaler", "Upscaler & Image Quality", mStyle, uiScale,
+                                  upBadge[0] ? upBadge : nullptr, upBadgeCol, idxPrefix)) {
                         const bool fsr4_available = upscaler.isFsr4Available();
                         const char* upscaler_items[] = {
                             "Native (Bypass)",
@@ -2508,6 +2544,350 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         } else if (intel_active) {
                             TextDisabledWrappedFmt("Active Intel provider: %s", upscaler.describeIntelProvider().c_str());
                         }
+
+                        ImGui::Spacing();
+                        ImGui::Separator();
+                        ImGui::Spacing();
+
+                        {
+                            const bool srBackendSupported = (nvidia_active || amd_active || intel_active || dittosr_active);
+                            const bool manualScaleLocked = (cfg.drsEnabled && liveReady && srBackendSupported);
+
+                            ImGui::TextColored(pal.textSecondary, "Quality Preset & Render Scale");
+                            if (liveReady && snap.windowW > 0u && snap.windowH > 0u) {
+                                char resReadout[64]{};
+                                std::snprintf(resReadout, sizeof(resReadout), "%ux%u -> %ux%u (%.0f%%)",
+                                    snap.renderW, snap.renderH,
+                                    snap.windowW, snap.windowH,
+                                    snap.activeScale * 100.0f);
+                                const float textW = ImGui::CalcTextSize(resReadout).x;
+                                const float availX = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+                                const float prevMaxX = ImGui::GetItemRectMax().x;
+                                if (prevMaxX + 12.0f * uiScale + textW <= availX) {
+                                    ImGui::SameLine(0.0f, 0.0f);
+                                    ImGui::SetCursorScreenPos(ImVec2(availX - textW, ImGui::GetItemRectMin().y));
+                                }
+                                ImGui::TextDisabled("%s", resReadout);
+                            }
+
+                            if (liveReady) {
+                                static constexpr float kPresetScales[5] = {
+                                    1.000000f, 0.666667f, 0.580000f, 0.500000f, 0.333333f
+                                };
+                                const char* fullNames[5] = {
+                                    nvidia_active ? "DLAA" : "Native AA",
+                                    "Quality",
+                                    "Balanced",
+                                    "Performance",
+                                    "Ultra Performance"
+                                };
+                                const char* tileTitles[5] = {
+                                    nvidia_active ? "DLAA" : "Native AA",
+                                    "Quality",
+                                    "Balanced",
+                                    "Performance",
+                                    "Ultra Perf"
+                                };
+                                const char* tileCompact[5] = {
+                                    nvidia_active ? "DLAA" : "Native",
+                                    "Qual",
+                                    "Bal",
+                                    "Perf",
+                                    "Ultra"
+                                };
+                                const char* tileSubs[5] = { "100%", "67%", "58%", "50%", "33%" };
+                                char tipBuf[5][192]{};
+                                edpe::ui_theme::PresetTileItem tiles[5]{};
+                                for (int i = 0; i < 5; ++i) {
+                                    const auto sz = edpe::computeCobraRenderSize(snap.windowW, snap.windowH, kPresetScales[i]);
+                                    if (manualScaleLocked) {
+                                        std::snprintf(tipBuf[i], sizeof(tipBuf[i]),
+                                            "%s (%s)\n%ux%u -> %ux%u\nLive switch (no restart)\nControlled by DRS (disable DRS to pick a fixed preset).",
+                                            fullNames[i], tileSubs[i],
+                                            sz.width, sz.height, snap.windowW, snap.windowH);
+                                    } else {
+                                        std::snprintf(tipBuf[i], sizeof(tipBuf[i]),
+                                            "%s (%s)\n%ux%u -> %ux%u\nLive switch (no restart)",
+                                            fullNames[i], tileSubs[i],
+                                            sz.width, sz.height, snap.windowW, snap.windowH);
+                                    }
+                                    tiles[i].title = tileTitles[i];
+                                    tiles[i].compactTitle = tileCompact[i];
+                                    tiles[i].subtitle = tileSubs[i];
+                                    tiles[i].tooltip = tipBuf[i];
+                                }
+
+                                int selectedIdx = -1;
+                                switch (snap.preset) {
+                                case edpe::RenderScalePreset::kNativeAA:         selectedIdx = 0; break;
+                                case edpe::RenderScalePreset::kQuality:          selectedIdx = 1; break;
+                                case edpe::RenderScalePreset::kBalanced:         selectedIdx = 2; break;
+                                case edpe::RenderScalePreset::kPerformance:      selectedIdx = 3; break;
+                                case edpe::RenderScalePreset::kUltraPerformance: selectedIdx = 4; break;
+                                case edpe::RenderScalePreset::kCustom:
+                                default:                                         selectedIdx = -1; break;
+                                }
+
+                                ImGui::BeginDisabled(manualScaleLocked);
+                                const int clickedTile = edpe::ui_theme::drawPresetTiles(
+                                    "rs_presets", tiles, 5, selectedIdx, mStyle, uiScale);
+                                if (clickedTile >= 0 && clickedTile < 5) {
+                                    liveScale.requestScale(
+                                        kPresetScales[clickedTile],
+                                        edpe::RenderScaleSource::kEdpeUi);
+                                }
+                                ImGui::Spacing();
+
+                                static float s_rsDragPct = 100.0f;
+                                static bool s_rsDragActive = false;
+                                if (!s_rsDragActive) {
+                                    s_rsDragPct = std::clamp(snap.activeScale * 100.0f, 33.3333f, 200.0f);
+                                }
+                                const float previewScale = std::clamp(
+                                    s_rsDragPct * 0.01f, edpe::kRenderScaleMin, edpe::kRenderScaleMax);
+                                const auto previewSz = edpe::computeCobraRenderSize(
+                                    snap.windowW, snap.windowH, previewScale);
+                                char scaleFmt[48]{};
+                                if (previewSz.width > 0u && previewSz.height > 0u) {
+                                    std::snprintf(scaleFmt, sizeof(scaleFmt), "%%.0f%%%% (%ux%u)",
+                                        previewSz.width, previewSz.height);
+                                } else {
+                                    std::snprintf(scaleFmt, sizeof(scaleFmt), "%%.0f%%%%");
+                                }
+                                sliderFloat("Custom Render Scale", &s_rsDragPct, 33.3333f, 100.0f, scaleFmt, mStyle, uiScale);
+                                s_rsDragActive = ImGui::IsItemActive();
+                                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                                    liveScale.requestScale(
+                                        std::clamp(s_rsDragPct * 0.01f, edpe::kRenderScaleMin, edpe::kRenderScaleMax),
+                                        edpe::RenderScaleSource::kEdpeUi);
+                                    s_rsDragActive = false;
+                                }
+                                setItemTooltipAllowDisabled(manualScaleLocked
+                                    ? "Controlled by DRS (disable DRS to pick a fixed render scale)."
+                                    : "Fine-tune render scale (33%-100%, Ctrl+Click up to 200%). Applied live on release.");
+                                ImGui::EndDisabled();
+
+                                if (!manualScaleLocked && std::fabs(snap.activeScale - 1.0f) > 0.005f) {
+                                    ImGui::SameLine();
+                                    if (ImGui::SmallButton("100%##RsReset")) {
+                                        liveScale.requestScale(1.0f, edpe::RenderScaleSource::kEdpeUi);
+                                    }
+                                }
+
+                                if (!srBackendSupported && snap.activeScale < 0.995f) {
+                                    TextColoredWrapped(pal.statusWarn,
+                                        "Sub-native render scale active without an SR upscaler - select DLSS, FSR, XeSS, or DittoSR for temporal upscaling.");
+                                } else {
+                                    const char* srcLabel = "Synced";
+                                    switch (snap.lastSource) {
+                                    case edpe::RenderScaleSource::kGameMenu: srcLabel = "Game Menu"; break;
+                                    case edpe::RenderScaleSource::kEdpeUi:   srcLabel = "EDPE"; break;
+                                    case edpe::RenderScaleSource::kDrs:      srcLabel = "DRS"; break;
+                                    case edpe::RenderScaleSource::kNone:
+                                    default:                                 srcLabel = "Synced"; break;
+                                    }
+                                    if (cfg.devMode) {
+                                        const char* presetLabel = (snap.preset == edpe::RenderScalePreset::kCustom)
+                                            ? "Custom"
+                                            : edpe::renderScalePresetName(snap.preset);
+                                        TextDisabledWrappedFmt("Synced (%s) | %s (%.2fx) | last switch %.1f ms",
+                                            srcLabel, presetLabel, snap.activeScale, snap.lastSwitchMs);
+                                    } else {
+                                        TextDisabledWrappedFmt("Synced with in-game Supersampling (%s)", srcLabel);
+                                    }
+                                }
+                            } else if (snap.failed) {
+                                TextColoredWrapped(pal.statusWarn,
+                                    "Live Render Scale unavailable - adjust Graphics > Supersampling in Elite's menu (fallback active).");
+                            } else {
+                                TextDisabledWrapped(
+                                    "Live Render Scale armed - awaiting first scene frame (or use in-game Graphics > Supersampling).");
+                            }
+
+                            ImGui::Spacing();
+                            ImGui::Separator();
+                            ImGui::Spacing();
+
+                            const bool canUseDrs = (liveReady && srBackendSupported);
+                            ImGui::BeginDisabled(!canUseDrs);
+                            bool drsOn = cfg.drsEnabled;
+                            if (toggleSwitch("Dynamic Resolution Scaling (DRS)", &drsOn, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.drsEnabled = drsOn;
+                                if (!drsOn) {
+                                    edpe::DrsRuntime::instance().reset();
+                                }
+                                cfg.save();
+                            }
+                            if (!canUseDrs) {
+                                setItemTooltipAllowDisabled(!liveReady
+                                    ? "Requires active Live Render Scale hook (awaiting first scene frame or fallback active)."
+                                    : "DRS requires an active Super Resolution upscaler (DLSS, FSR, XeSS, or DittoSR).");
+                            } else {
+                                setItemTooltipAllowDisabled("Automatically steps render scale along a discrete ladder to maintain the target rendered FPS (pre-FG).");
+                            }
+                            ImGui::EndDisabled();
+
+                            if (cfg.drsEnabled) {
+                                if (drsDiag.active) {
+                                    const float budgetMs = (std::max)(1.0f, drsDiag.budgetMs);
+                                    const float loadFrac = std::clamp(drsDiag.emaWorkMs / budgetMs, 0.0f, 1.0f);
+                                    const ImVec4 loadCol = drsDiag.cpuBoundHold
+                                        ? pal.statusWarn
+                                        : (drsDiag.emaWorkMs > budgetMs * edpe::kDrsDownTriggerRatio
+                                            ? pal.statusWarn
+                                            : (drsDiag.emaWorkMs < budgetMs * edpe::kDrsUpTriggerRatio
+                                                ? pal.statusGood
+                                                : pal.accentPrimary));
+                                    ImGui::TextColored(drsDiag.cpuBoundHold ? pal.statusWarn : pal.statusGood,
+                                        "Target %.0f FPS (%.1f ms) | Work %.1f ms | Scale %.0f%%%s",
+                                        drsDiag.effectiveTargetFps,
+                                        drsDiag.budgetMs,
+                                        drsDiag.emaWorkMs,
+                                        drsDiag.currentScale * 100.0f,
+                                        drsDiag.cpuBoundHold ? " | CPU-bound hold" : "");
+                                    drawLoadBar(loadFrac, ImGui::ColorConvertFloat4ToU32(loadCol), mStyle, uiScale);
+                                    if (cfg.devMode) {
+                                        TextDisabledWrappedFmt("DRS telemetry: %u down / %u up | range %.0f%%-%.0f%%",
+                                            drsDiag.switchesDown,
+                                            drsDiag.switchesUp,
+                                            drsDiag.minScale * 100.0f,
+                                            drsDiag.maxScale * 100.0f);
+                                    }
+                                } else {
+                                    ImGui::TextColored(pal.statusWarn, "DRS Paused: %s",
+                                        edpe::drsPauseReasonName(drsDiag.pauseReason));
+                                }
+
+                                ImGui::Spacing();
+
+                                int drsTargetMode = (cfg.drsTargetFps <= 0.0f) ? 0 : 1;
+                                static const char* const kDrsModeLabels[2] = {
+                                    "Auto Target (Cap / Hz)",
+                                    "Custom Target FPS"
+                                };
+                                if (drawSegmented("drs_target_mode", kDrsModeLabels, 2, drsTargetMode, mStyle, uiScale)) {
+                                    cfg.drsTargetFps = (drsTargetMode == 0) ? 0.0f : 60.0f;
+                                    cfg.save();
+                                }
+
+                                if (drsTargetMode == 0) {
+                                    TextDisabledWrappedFmt(
+                                        "Auto targets %.0f rendered FPS (%.1f ms budget, pre-FG; follows Frame Limiter / VRR cap or display Hz).",
+                                        drsDiag.effectiveTargetFps, drsDiag.budgetMs);
+                                } else {
+                                    static float s_drsDragTargetFps = 60.0f;
+                                    static bool s_drsDragTargetActive = false;
+                                    if (!s_drsDragTargetActive) {
+                                        s_drsDragTargetFps = std::clamp(cfg.drsTargetFps, 30.0f, 360.0f);
+                                    }
+                                    sliderFloat("DRS Target Rendered FPS", &s_drsDragTargetFps, 30.0f, 240.0f, "%.0f FPS", mStyle, uiScale);
+                                    s_drsDragTargetActive = ImGui::IsItemActive();
+                                    if (ImGui::IsItemDeactivatedAfterEdit()) {
+                                        cfg.drsTargetFps = std::clamp(s_drsDragTargetFps, 30.0f, 360.0f);
+                                        s_drsDragTargetActive = false;
+                                        cfg.save();
+                                    }
+                                    setItemTooltipAllowDisabled("Target rendered (pre-FG) FPS, not Frame Generation presented FPS. Applied on release.");
+
+                                    static constexpr int kDrsFpsPresets[] = { 60, 72, 90, 120, 144 };
+                                    const float winRight = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+                                    const float framePadX = ImGui::GetStyle().FramePadding.x;
+                                    const float itemGapX = ImGui::GetStyle().ItemSpacing.x;
+                                    const int curTargetInt = static_cast<int>(std::lround(cfg.drsTargetFps));
+                                    for (int i = 0; i < IM_ARRAYSIZE(kDrsFpsPresets); ++i) {
+                                        char dispBuf[16]{};
+                                        char btnLabel[24]{};
+                                        std::snprintf(dispBuf, sizeof(dispBuf), "%d", kDrsFpsPresets[i]);
+                                        std::snprintf(btnLabel, sizeof(btnLabel), "%d##DrsFps", kDrsFpsPresets[i]);
+                                        const float nextBtnW = ImGui::CalcTextSize(dispBuf).x + framePadX * 2.0f;
+                                        if (i > 0 && (ImGui::GetItemRectMax().x + itemGapX + nextBtnW) <= winRight) {
+                                            ImGui::SameLine();
+                                        }
+                                        const bool active = (curTargetInt == kDrsFpsPresets[i]);
+                                        if (active) {
+                                            ImGui::PushStyleColor(ImGuiCol_Button, pal.accentPrimary);
+                                            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pal.accentHover);
+                                            ImGui::PushStyleColor(ImGuiCol_Text, pal.textOnAccent);
+                                        }
+                                        if (ImGui::SmallButton(btnLabel)) {
+                                            cfg.drsTargetFps = static_cast<float>(kDrsFpsPresets[i]);
+                                            s_drsDragTargetFps = cfg.drsTargetFps;
+                                            s_drsDragTargetActive = false;
+                                            cfg.save();
+                                        }
+                                        if (active) ImGui::PopStyleColor(3);
+                                    }
+                                }
+
+                                static float s_drsDragMinPct = 50.0f;
+                                static bool s_drsDragMinActive = false;
+                                static float s_drsDragMaxPct = 100.0f;
+                                static bool s_drsDragMaxActive = false;
+                                if (!s_drsDragMinActive) {
+                                    s_drsDragMinPct = std::clamp(cfg.drsMinScale, edpe::kDrsScaleMin, 1.0f) * 100.0f;
+                                }
+                                if (!s_drsDragMaxActive) {
+                                    s_drsDragMaxPct = std::clamp(cfg.drsMaxScale, cfg.drsMinScale, 1.0f) * 100.0f;
+                                }
+
+                                const auto minPrevSz = edpe::computeCobraRenderSize(
+                                    snap.windowW, snap.windowH,
+                                    std::clamp(s_drsDragMinPct * 0.01f, edpe::kDrsScaleMin, 1.0f));
+                                char minFmt[48]{};
+                                if (minPrevSz.width > 0u && minPrevSz.height > 0u) {
+                                    std::snprintf(minFmt, sizeof(minFmt), "%%.0f%%%% (%ux%u)",
+                                        minPrevSz.width, minPrevSz.height);
+                                } else {
+                                    std::snprintf(minFmt, sizeof(minFmt), "%%.0f%%%%");
+                                }
+                                sliderFloat("DRS Min Scale", &s_drsDragMinPct, 33.3333f, 100.0f, minFmt, mStyle, uiScale);
+                                s_drsDragMinActive = ImGui::IsItemActive();
+                                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                                    cfg.drsMinScale = std::clamp(s_drsDragMinPct * 0.01f, edpe::kDrsScaleMin, 1.0f);
+                                    if (cfg.drsMaxScale < cfg.drsMinScale) {
+                                        cfg.drsMaxScale = cfg.drsMinScale;
+                                        s_drsDragMaxPct = cfg.drsMaxScale * 100.0f;
+                                    }
+                                    s_drsDragMinActive = false;
+                                    cfg.save();
+                                }
+
+                                const auto maxPrevSz = edpe::computeCobraRenderSize(
+                                    snap.windowW, snap.windowH,
+                                    std::clamp(s_drsDragMaxPct * 0.01f, cfg.drsMinScale, 1.0f));
+                                char maxFmt[48]{};
+                                if (maxPrevSz.width > 0u && maxPrevSz.height > 0u) {
+                                    std::snprintf(maxFmt, sizeof(maxFmt), "%%.0f%%%% (%ux%u)",
+                                        maxPrevSz.width, maxPrevSz.height);
+                                } else {
+                                    std::snprintf(maxFmt, sizeof(maxFmt), "%%.0f%%%%");
+                                }
+                                sliderFloat("DRS Max Scale", &s_drsDragMaxPct, cfg.drsMinScale * 100.0f, 100.0f, maxFmt, mStyle, uiScale);
+                                s_drsDragMaxActive = ImGui::IsItemActive();
+                                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                                    cfg.drsMaxScale = std::clamp(s_drsDragMaxPct * 0.01f, cfg.drsMinScale, 1.0f);
+                                    s_drsDragMaxActive = false;
+                                    cfg.save();
+                                }
+
+                                if (std::fabs(cfg.drsMinScale - 0.50f) > 0.005f ||
+                                    std::fabs(cfg.drsMaxScale - 1.00f) > 0.005f) {
+                                    if (ImGui::SmallButton("Reset (50%-100%)##DrsRange")) {
+                                        cfg.drsMinScale = 0.50f;
+                                        cfg.drsMaxScale = 1.00f;
+                                        s_drsDragMinPct = 50.0f;
+                                        s_drsDragMaxPct = 100.0f;
+                                        s_drsDragMinActive = false;
+                                        s_drsDragMaxActive = false;
+                                        cfg.save();
+                                    }
+                                }
+                            }
+                        }
+
+                        ImGui::Spacing();
+                        ImGui::Separator();
+                        ImGui::Spacing();
 
                         if (nvidia_active) {
                             const char* preset_items[] = {

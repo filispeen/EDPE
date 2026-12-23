@@ -327,6 +327,8 @@ struct AmdUpscalerBackend::Impl {
 
     uint32_t maxRenderWidth = 0;
     uint32_t maxRenderHeight = 0;
+    uint32_t lastRenderWidth = 0;
+    uint32_t lastRenderHeight = 0;
     uint32_t maxOutputWidth = 0;
     uint32_t maxOutputHeight = 0;
     bool currentIsHdr = false;
@@ -507,6 +509,8 @@ struct AmdUpscalerBackend::Impl {
         dilatedMotionVectorsTexture.Reset();
         reconstructedPrevNearestDepthTexture.Reset();
         appliedVelocityFactor = -1.0f;
+        lastRenderWidth = 0;
+        lastRenderHeight = 0;
         if (contextCreated) {
             ffxFsr3UpscalerContextDestroy(&fsrContext);
             contextCreated = false;
@@ -522,6 +526,11 @@ struct AmdUpscalerBackend::Impl {
             outputW == maxOutputWidth && outputH == maxOutputHeight &&
             currentIsHdr == isHdr && currentDepthInfinite == depthInfinite &&
             dilatedDepthTexture && dilatedMotionVectorsTexture && reconstructedPrevNearestDepthTexture) {
+            if (lastRenderWidth != renderW || lastRenderHeight != renderH) {
+                lastRenderWidth = renderW;
+                lastRenderHeight = renderH;
+                resetRequested = true;
+            }
             return true;
         }
 
@@ -587,6 +596,8 @@ struct AmdUpscalerBackend::Impl {
         }
 
         applyVelocityFactorIfNeeded();
+        lastRenderWidth = renderW;
+        lastRenderHeight = renderH;
         resetRequested = true;
         return true;
 #else
