@@ -135,6 +135,66 @@ HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
     return result;
 }
 
+std::atomic<bool> s_d3d11_chained_active{false};
+
+// 3Dmigoto / EDHM forwards IDXGIDevice to the real device, whose identity is the real ID3D11Device.
+// Wrappers that also wrap IDXGIDevice (e.g. ReShade) return themselves and keep per-vtable hooking.
+Microsoft::WRL::ComPtr<ID3D11Device> unwrapD3D11Device(ID3D11Device* device) {
+    Microsoft::WRL::ComPtr<ID3D11Device> real(device);
+    if (!device || !s_d3d11_chained_active.load(std::memory_order_acquire)) return real;
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+    Microsoft::WRL::ComPtr<ID3D11Device> inner;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && dxgi &&
+        SUCCEEDED(dxgi.As(&inner)) && inner) {
+        real = inner;
+    }
+    return real;
+}
+
+// EDHM substitutes HUD pixel shaders. Remember the hash of the shader the game asked for so
+// HUD classification still recognises it; bytecode and digest tags stay the real ones.
+thread_local std::uint64_t t_game_pixel_shader_hash = 0;
+
+struct ScopedGamePixelShaderHash {
+    std::uint64_t previous;
+    explicit ScopedGamePixelShaderHash(std::uint64_t hash) noexcept
+        : previous(t_game_pixel_shader_hash) {
+        t_game_pixel_shader_hash = hash;
+    }
+    ~ScopedGamePixelShaderHash() noexcept {
+        t_game_pixel_shader_hash = previous;
+    }
+};
+
+struct WrapperPsVTableEntry {
+    void** vtable = nullptr;
+    std::atomic<CreatePixelShaderFn> create_pixel_shader{nullptr};
+};
+
+WrapperPsVTableEntry s_wrapper_ps_vtables[kMaxDeviceVTables];
+std::atomic<size_t> s_wrapper_ps_vtable_count{0};
+
+CreatePixelShaderFn findWrapperCreatePixelShader(ID3D11Device* device) noexcept {
+    if (!device) return nullptr;
+    void** vt = *reinterpret_cast<void***>(device);
+    const size_t count = s_wrapper_ps_vtable_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count; ++i) {
+        if (s_wrapper_ps_vtables[i].vtable == vt) {
+            return s_wrapper_ps_vtables[i].create_pixel_shader.load(std::memory_order_acquire);
+        }
+    }
+    return nullptr;
+}
+
+HRESULT STDMETHODCALLTYPE wrapperCreatePixelShader(ID3D11Device* device,
+    const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
+    ID3D11PixelShader** shader) {
+    const auto forward = findWrapperCreatePixelShader(device);
+    if (!forward) return E_FAIL;
+    ScopedGamePixelShaderHash scope((bytecode && size) ? EdpeShaderHash(bytecode, size) : 0);
+    return forward(device, bytecode, size, linkage, shader);
+}
+
 HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
     const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
     ID3D11PixelShader** shader) {
@@ -151,15 +211,64 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
             const uint8_t tag = 1u;
             (*shader)->SetPrivateData(kEdpeLoadingHoloPsGuid, sizeof(tag), &tag);
         }
+        const auto hash = EdpeShaderHash(bytecode, size);
+        // HUD classification keys on the shader the game asked for; bytecode/digest tags stay the real ones.
+        const std::uint64_t tagHash = t_game_pixel_shader_hash ? t_game_pixel_shader_hash : hash;
+        (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(tagHash), &tagHash);
         if (size <= 65536) {
-            const auto hash = EdpeShaderHash(bytecode, size);
-            (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
             (*shader)->SetPrivateData(kEdpePixelBytecodeGuid, static_cast<UINT>(size), bytecode);
             const uint8_t frostedBackdrop = edpe::isFrostedBackdropPixelShader(bytecode, size) ? 1u : 0u;
             (*shader)->SetPrivateData(kEdpePsFrostedBackdropGuid, sizeof(frostedBackdrop), &frostedBackdrop);
         }
     }
     return result;
+}
+
+void hookWrapperPixelShaderCreation(ID3D11Device* wrapper) {
+    if (!wrapper) return;
+    void** table = *reinterpret_cast<void***>(wrapper);
+    if (!table) return;
+    constexpr size_t pixel_slot = 15;
+
+    std::lock_guard lock(s_device_vtable_mutex);
+    auto forward = reinterpret_cast<CreatePixelShaderFn>(table[pixel_slot]);
+    if (!forward || forward == &wrapperCreatePixelShader || forward == &observedCreatePixelShader) {
+        return;
+    }
+
+    WrapperPsVTableEntry* entry = nullptr;
+    const size_t curCount = s_wrapper_ps_vtable_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < curCount; ++i) {
+        if (s_wrapper_ps_vtables[i].vtable == table) {
+            entry = &s_wrapper_ps_vtables[i];
+            break;
+        }
+    }
+    bool isNewEntry = false;
+    if (!entry) {
+        if (curCount >= kMaxDeviceVTables) {
+            EdpeLog(L"EDPE: wrapper PS vtable table full; skipping additional wrapper hook");
+            return;
+        }
+        entry = &s_wrapper_ps_vtables[curCount];
+        entry->vtable = table;
+        isNewEntry = true;
+    }
+    if (!entry->create_pixel_shader.load(std::memory_order_relaxed)) {
+        entry->create_pixel_shader.store(forward, std::memory_order_release);
+    }
+    if (isNewEntry) {
+        s_wrapper_ps_vtable_count.store(curCount + 1, std::memory_order_release);
+    }
+
+    DWORD old_protection = 0;
+    if (!VirtualProtect(table + pixel_slot, sizeof(void*), PAGE_READWRITE, &old_protection)) return;
+    InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID volatile*>(table + pixel_slot),
+        reinterpret_cast<void*>(&wrapperCreatePixelShader),
+        reinterpret_cast<void*>(forward));
+    DWORD ignored = 0;
+    VirtualProtect(table + pixel_slot, sizeof(void*), old_protection, &ignored);
 }
 
 HRESULT STDMETHODCALLTYPE observedCreateSamplerState(ID3D11Device* device,
@@ -320,17 +429,22 @@ void ResetPrimaryD3D11Device() {
 
 void hookShaderCreation(ID3D11Device* device) {
     if (!device) return;
-    void** table = *reinterpret_cast<void***>(device);
-    if (!table) return;
-    if (!retain_vertex_bytecode.load(std::memory_order_relaxed) && armShaderProbe()) {
-        retain_vertex_bytecode.store(true, std::memory_order_relaxed);
-    }
     HMODULE self = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
             GET_MODULE_HANDLE_EX_FLAG_PIN,
             reinterpret_cast<LPCWSTR>(&observedCreateVertexShader), &self)) {
         EdpeLog(L"EDPE: shader signatures unavailable (proxy lifetime cannot be pinned)");
         return;
+    }
+    const auto real = unwrapD3D11Device(device);
+    if (real.Get() != device) {
+        hookWrapperPixelShaderCreation(device);
+        device = real.Get();
+    }
+    void** table = *reinterpret_cast<void***>(device);
+    if (!table) return;
+    if (!retain_vertex_bytecode.load(std::memory_order_relaxed) && armShaderProbe()) {
+        retain_vertex_bytecode.store(true, std::memory_order_relaxed);
     }
 
     std::lock_guard lock(s_device_vtable_mutex);
@@ -458,6 +572,20 @@ void hookShaderCreation(ID3D11Device* device) {
 
 void processDeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, UINT flags, D3D_FEATURE_LEVEL featureLevel) {
     if (!device) return;
+    const auto real = unwrapD3D11Device(device);
+    if (real.Get() != device) {
+        static std::atomic<bool> s_logged_unwrap{false};
+        if (!s_logged_unwrap.exchange(true, std::memory_order_acq_rel)) {
+            wchar_t unwrapMsg[160]{};
+            swprintf_s(unwrapMsg,
+                L"EDPE: unwrapped chained D3D11 device wrapper=%p -> real=%p",
+                device, real.Get());
+            EdpeLog(unwrapMsg);
+        }
+        hookShaderCreation(device);
+        device = real.Get();
+        context = nullptr; // caller's context is the wrapper's; hook the real immediate context
+    }
 
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> immContext;
     if (context) {
@@ -848,6 +976,7 @@ extern "C" HRESULT WINAPI EdpeD3D11CreateDevice(
             result = create_device(adapter, driver_type, software, flags,
                 feature_levels, feature_level_count, sdk_version, device, feature_level, context);
         } else if (usedChained && SUCCEEDED(result)) {
+            s_d3d11_chained_active.store(true, std::memory_order_release);
             edpe::mod_compat::recordD3D11Chain(true, chainedD3d11Path, false);
         }
     }
@@ -937,6 +1066,7 @@ extern "C" HRESULT WINAPI EdpeD3D11CreateDeviceAndSwapChain(
             result = create_device_and_swap_chain(pAdapter, DriverType, Software, Flags,
                 pFeatureLevels, FeatureLevels, SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
         } else if (usedChained && SUCCEEDED(result)) {
+            s_d3d11_chained_active.store(true, std::memory_order_release);
             edpe::mod_compat::recordD3D11Chain(true, chainedD3d11Path, false);
         }
     }
