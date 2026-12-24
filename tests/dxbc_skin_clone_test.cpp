@@ -301,41 +301,34 @@ int main() {
         }
     }
 
-    // 3. Negative: control-flow branch inside slice -> UnsupportedOpcode with CF diagnostics
+    // 3. Positive: balanced depth-1 if branch enclosing slice -> Ok (delta emitted after endif)
     {
         const auto dxbc = makeSyntheticSkinningVs(true, true, false);
         edpe::SkinCloneConfig cfg{};
         edpe::SkinCloneResult res{};
-        if (edpe::cloneSkinningVertexShader(dxbc, cfg, res) != edpe::CloneStatus::UnsupportedOpcode) {
-            std::fprintf(stderr, "FAIL: expected UnsupportedOpcode for branched slice, got %s\n",
-                         edpe::cloneStatusName(res.status));
+        if (edpe::cloneSkinningVertexShader(dxbc, cfg, res) != edpe::CloneStatus::Ok) {
+            std::fprintf(stderr, "FAIL: expected Ok for balanced depth-1 branched slice, got %s (%s)\n",
+                         edpe::cloneStatusName(res.status), res.diagnostic.c_str());
             return 8;
         }
-        if (res.diagnostic.find("enclosing=31(if)") == std::string::npos ||
-            res.diagnostic.find("anchorCfDepth=1") == std::string::npos ||
-            res.diagnostic.find("anchorCf=31(if)") == std::string::npos ||
-            res.diagnostic.find("spanCf=[31(if)]") == std::string::npos) {
-            std::fprintf(stderr, "FAIL: unexpected branch CF diagnostic: '%s'\n",
-                         res.diagnostic.c_str());
+        if (!verifyDxbcMd5(res.clonedDxbc) || !containsAscii(res.clonedDxbc, "EDPE_SKIN_DELTA")) {
+            std::fprintf(stderr, "FAIL: invalid cloned DXBC for balanced depth-1 branched slice\n");
             return 8;
         }
     }
 
-    // 3b. Negative: loop/breakc inside slice -> UnsupportedOpcode with loop CF diagnostics
+    // 3b. Positive: balanced depth-1 loop/breakc enclosing slice -> Ok (delta emitted after endloop)
     {
         const auto dxbc = makeSyntheticSkinningVs(true, false, false, 0x36u, true);
         edpe::SkinCloneConfig cfg{};
         edpe::SkinCloneResult res{};
-        if (edpe::cloneSkinningVertexShader(dxbc, cfg, res) != edpe::CloneStatus::UnsupportedOpcode) {
-            std::fprintf(stderr, "FAIL: expected UnsupportedOpcode for looped slice, got %s\n",
-                         edpe::cloneStatusName(res.status));
+        if (edpe::cloneSkinningVertexShader(dxbc, cfg, res) != edpe::CloneStatus::Ok) {
+            std::fprintf(stderr, "FAIL: expected Ok for balanced depth-1 looped slice, got %s (%s)\n",
+                         edpe::cloneStatusName(res.status), res.diagnostic.c_str());
             return 18;
         }
-        if (res.diagnostic.find("enclosing=48(loop)") == std::string::npos ||
-            res.diagnostic.find("anchorCfDepth=1") == std::string::npos ||
-            res.diagnostic.find("spanCf=[48(loop),3(breakc)]") == std::string::npos) {
-            std::fprintf(stderr, "FAIL: unexpected loop CF diagnostic: '%s'\n",
-                         res.diagnostic.c_str());
+        if (!verifyDxbcMd5(res.clonedDxbc) || !containsAscii(res.clonedDxbc, "EDPE_SKIN_DELTA")) {
+            std::fprintf(stderr, "FAIL: invalid cloned DXBC for balanced depth-1 looped slice\n");
             return 19;
         }
     }
@@ -467,6 +460,12 @@ int main() {
         if (st != edpe::CloneStatus::UnsupportedOpcode) {
             std::fprintf(stderr, "FAIL: expected UnsupportedOpcode for switch in slice, got %s\n",
                          edpe::cloneStatusName(st));
+            return 30;
+        }
+        if (res.diagnostic.find("op=76(switch)") == std::string::npos ||
+            res.diagnostic.find("anchorCfDepth=0") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: unexpected switch CF diagnostic: '%s'\n",
+                         res.diagnostic.c_str());
             return 30;
         }
     }

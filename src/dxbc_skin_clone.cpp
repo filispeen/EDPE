@@ -1402,12 +1402,20 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
         return out;
     };
 
-    // Expand inSkinSlice to include whole balanced top-level CF blocks when anchorCfDepth == 0
+    // Expand inSkinSlice to include whole balanced top-level CF blocks (depth <= 2).
+    // If anchor is inside a balanced top-level CF block, emit delta output right after that block ends (cfDepth == 0).
     constexpr int kMaxCloneCfDepth = 2;
     std::vector<bool> topCfBlockInSlice(topCfBlocks.size(), false);
     const auto& anchorDi = insts[static_cast<size_t>(anchor.anchorInst)];
+    int deltaEmitInst = anchor.anchorInst;
+    if (anchorDi.topCfBlockIdx >= 0) {
+        const auto& anchorBlk = topCfBlocks[static_cast<size_t>(anchorDi.topCfBlockIdx)];
+        if (anchorBlk.endInst >= anchor.anchorInst) {
+            deltaEmitInst = anchorBlk.endInst;
+        }
+    }
 
-    if (anchorDi.cfDepth == 0) {
+    if (anchorDi.cfDepth <= kMaxCloneCfDepth) {
         std::queue<int> expandQ;
         for (size_t i = 0u; i < insts.size(); ++i) {
             if (inSkinSlice[i]) expandQ.push(static_cast<int>(i));
@@ -1418,7 +1426,20 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
             const auto& di = insts[static_cast<size_t>(idx)];
             if (di.topCfBlockIdx >= 0 && !topCfBlockInSlice[static_cast<size_t>(di.topCfBlockIdx)]) {
                 const auto& blk = topCfBlocks[static_cast<size_t>(di.topCfBlockIdx)];
-                if (blk.startInst >= 0 && blk.endInst >= blk.startInst && blk.endInst < anchor.anchorInst) {
+                bool writesSvInBlk = false;
+                if (blk.startInst >= 0 && blk.endInst >= blk.startInst) {
+                    for (int k = blk.startInst; k <= blk.endInst; ++k) {
+                        if (insts[static_cast<size_t>(k)].writesSvPos) {
+                            writesSvInBlk = true;
+                            break;
+                        }
+                    }
+                }
+                if (!writesSvInBlk &&
+                    blk.startInst >= 0 &&
+                    blk.endInst >= blk.startInst &&
+                    blk.endInst <= deltaEmitInst &&
+                    blk.maxDepth <= kMaxCloneCfDepth) {
                     topCfBlockInSlice[static_cast<size_t>(di.topCfBlockIdx)] = true;
                     for (int k = blk.startInst; k <= blk.endInst; ++k) {
                         if (!inSkinSlice[static_cast<size_t>(k)]) {
@@ -1458,7 +1479,6 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
         if (di.isControlFlow) {
             if (!isCloneableControlFlowOpcode(di.opcode) ||
                 di.cfDepth > kMaxCloneCfDepth ||
-                anchorDi.cfDepth != 0 ||
                 di.topCfBlockIdx < 0 ||
                 !topCfBlockInSlice[static_cast<size_t>(di.topCfBlockIdx)] ||
                 di.hasUnsupportedOperand) {
@@ -1489,8 +1509,7 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
 
         const bool cfAllowed =
             (di.cfDepth == 0) ||
-            (anchorDi.cfDepth == 0 &&
-             di.cfDepth <= kMaxCloneCfDepth &&
+            (di.cfDepth <= kMaxCloneCfDepth &&
              di.topCfBlockIdx >= 0 &&
              topCfBlockInSlice[static_cast<size_t>(di.topCfBlockIdx)]);
         if ((!cfAllowed || di.hasUnsupportedOperand) && cfOrOperandFailInst < 0) {
@@ -1544,14 +1563,14 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
         return fail(CloneStatus::NoSkinningPalette, "Skinning slice does not read target bone palette");
     }
 
-    // Verify no uncloned control-flow opcode spans [firstSliceInst .. anchorInst]
-    for (int i = firstSliceInst; i <= anchor.anchorInst; ++i) {
+    // Verify no uncloned control-flow opcode spans [firstSliceInst .. deltaEmitInst]
+    for (int i = firstSliceInst; i <= deltaEmitInst; ++i) {
         const auto& di = insts[static_cast<size_t>(i)];
         if (di.isControlFlow && !inSkinSlice[static_cast<size_t>(i)]) {
             const std::string msg = "Control flow spans skinning slice (op=" +
                 formatSm5Opcode(di.opcode) +
                 ", anchorCfDepth=" + std::to_string(anchorDi.cfDepth) +
-                ", spanCf=[" + formatSpanCf(firstSliceInst, anchor.anchorInst) + "])";
+                ", spanCf=[" + formatSpanCf(firstSliceInst, deltaEmitInst) + "])";
             return fail(CloneStatus::UnsupportedOpcode, msg.c_str());
         }
     }
@@ -1717,6 +1736,18 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
                 emitClonedInst(ki);
             }
 
+            if (blk.endInst == deltaEmitInst) {
+                if (!anchor.singleReg) {
+                    for (uint8_t c = 0u; c < 3u; ++c) {
+                        emitMovScalar(outTokens, curPosReg, c, anchor.reg[c], anchor.comp[c]);
+                        const auto it = cloneRegMap.find(anchor.reg[c]);
+                        const uint32_t prevR = (it != cloneRegMap.end()) ? it->second : anchor.reg[c];
+                        emitMovScalar(outTokens, prevPosReg, c, prevR, anchor.comp[c]);
+                    }
+                }
+                emitDeltaOutput(outTokens, nextOutReg, prevPosReg, curPosReg);
+            }
+
             i = static_cast<size_t>(blk.endInst);
             continue;
         }
@@ -1750,7 +1781,7 @@ CloneStatus cloneSkinningVertexShader(std::span<const uint8_t> dxbc,
             emitClonedInst(di);
         }
 
-        if (static_cast<int>(i) == anchor.anchorInst) {
+        if (static_cast<int>(i) == deltaEmitInst) {
             if (!anchor.singleReg) {
                 for (uint8_t c = 0u; c < 3u; ++c) {
                     emitMovScalar(outTokens, curPosReg, c, anchor.reg[c], anchor.comp[c]);
