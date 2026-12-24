@@ -323,7 +323,6 @@ public:
         showPerfOverlay = GetPrivateProfileIntW(L"Overlay", L"ShowPerfOverlay", 0, path.c_str()) != 0;
         captureOverlayInComparison = GetPrivateProfileIntW(L"Overlay", L"CaptureOverlayInComparison", 0, path.c_str()) != 0;
         enableProfiler = GetPrivateProfileIntW(L"Overlay", L"EnableProfiler", 0, path.c_str()) != 0;
-        Profiler::instance().setEnabled(enableProfiler);
         perfOverlayCorner = GetPrivateProfileIntW(L"Overlay", L"Corner", 0, path.c_str());
         if (perfOverlayCorner < 0 || perfOverlayCorner > 7) perfOverlayCorner = 0;
 
@@ -356,6 +355,7 @@ public:
             GetPrivateProfileStringW(L"General", L"DEV", L"", devBuf, 32, path.c_str());
         }
         devMode = edpe::parseDevModeValue(std::wstring_view(devBuf));
+        Profiler::instance().setEnabled(isProfilerEnabled());
         wchar_t dumpBuf[512]{};
         GetPrivateProfileStringW(L"Overlay", L"DumpShaders", L"", dumpBuf, 512, path.c_str());
         devDumpShaders.clear();
@@ -862,7 +862,7 @@ public:
 
     bool saveTo(const std::wstring& path) {
         if (path.empty()) return false;
-        Profiler::instance().setEnabled(enableProfiler);
+        Profiler::instance().setEnabled(isProfilerEnabled());
         RenderDocBridge::instance().setAnnotationsEnabled(renderDocAnnotations);
         return writeFileAtomic(path, serializeIni());
     }
@@ -1402,6 +1402,16 @@ public:
     float menuHeight = -1.0f;
     bool devMode = false;
     bool isDevModeEnabled() const noexcept { return edpe::isDevModeEnabled(devMode); }
+    bool isProfilerEnabled() const noexcept { return edpe::isDevFeatureActive(isDevModeEnabled(), enableProfiler); }
+    int effectiveTaaDebugView() const noexcept { return edpe::effectiveDevDebugView(isDevModeEnabled(), taaDebugView, 4); }
+    int effectiveDittoSrDebugView() const noexcept { return edpe::effectiveDevDebugView(isDevModeEnabled(), dittoSrDebugView, 4); }
+    bool isJitterLogEnabled() const noexcept { return edpe::isDevFeatureActive(isDevModeEnabled(), jitterLogEnabled); }
+    bool isJitterDebugViewEnabled() const noexcept { return edpe::isDevFeatureActive(isDevModeEnabled(), jitterDebugView); }
+    bool isHudDebugViewEnabled() const noexcept { return edpe::isDevFeatureActive(isDevModeEnabled(), hudDebugView); }
+    bool isZeroMotionVectorsEnabled() const noexcept { return edpe::isDevFeatureActive(isDevModeEnabled(), zeroMotionVectors); }
+    bool isLatencyFlashIndicatorEnabled() const noexcept { return edpe::isDevFeatureActive(isDevModeEnabled(), latencyFlashIndicator); }
+    bool isPipelineDebugViewEnabled() const noexcept { return edpe::isDevFeatureActive(isDevModeEnabled(), debugViewActive); }
+    bool isCaptureOverlayInComparisonEnabled() const noexcept { return edpe::isDevFeatureActive(isDevModeEnabled(), captureOverlayInComparison); }
     KeybindSet keybinds;
     std::string devDumpShaders; // [Overlay] DumpShaders (DEV=1): "", "all"/"*", "ps", "cs", "vs", "targets", or hex hashes
 

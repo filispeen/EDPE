@@ -82,6 +82,8 @@ int main() {
     if (effectiveDevDebugView(true, 3, 4) != 3)   return fail(45, "DEV=1 with view=3 must return 3");
     if (effectiveDevDebugView(true, 9, 4) != 4)   return fail(46, "DEV=1 with view>max must clamp to max");
     if (effectiveDevDebugView(true, 2, 0) != 0)   return fail(47, "maxView<=0 must return 0");
+    if (effectiveDevDebugView(true, 2, -1) != 0)  return fail(48, "negative maxView must return 0");
+    if (effectiveDevDebugView(false, 9, 4) != 0)  return fail(49, "DEV=0 with out-of-range view must return 0");
 
     std::printf("dev_mode_test PASSED\n");
     return 0;

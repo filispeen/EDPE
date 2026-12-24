@@ -542,6 +542,91 @@ int main() {
             return fail(67, "explicit Performance mode must set SSAAMultiplier=0.500000 and zero AA/FSR1");
         }
     }
+
+    // 11. Legacy debug INI keys stay inactive when DEV != 1 without corrupting saved INI.
+    {
+        const std::filesystem::path dir = std::filesystem::temp_directory_path();
+        const std::filesystem::path iniPath = dir / L"edpe_dev_isolation_test.ini";
+        std::error_code ec;
+        std::filesystem::remove(iniPath, ec);
+
+        const std::string legacyDebugIni =
+            "[Overlay]\r\n"
+            "DEV=0\r\n"
+            "EnableProfiler=1\r\n"
+            "CaptureOverlayInComparison=1\r\n"
+            "\r\n"
+            "[TAA]\r\n"
+            "DebugView=2\r\n"
+            "\r\n"
+            "[DittoSR]\r\n"
+            "DebugView=3\r\n"
+            "\r\n"
+            "[Latency]\r\n"
+            "FlashIndicator=1\r\n"
+            "\r\n"
+            "[Jitter]\r\n"
+            "LogEnabled=1\r\n"
+            "DebugView=1\r\n"
+            "\r\n"
+            "[HUD]\r\n"
+            "DebugView=1\r\n"
+            "\r\n"
+            "[Motion]\r\n"
+            "ZeroMotion=1\r\n"
+            "\r\n"
+            "[Pipeline]\r\n"
+            "DebugView=1\r\n";
+        if (!writeFileAtomic(iniPath, legacyDebugIni)) {
+            return fail(93, "writeFileAtomically for legacyDebugIni failed");
+        }
+
+        Config prodCfg{};
+        prodCfg.loadFrom(iniPath.wstring());
+#if defined(DEV) && (DEV == 1)
+        if (!prodCfg.isDevModeEnabled()) return fail(94, "DEV=1 build must force isDevModeEnabled()");
+        if (!prodCfg.isProfilerEnabled()) return fail(95, "DEV=1 build must honor EnableProfiler=1");
+        if (prodCfg.effectiveTaaDebugView() != 2) return fail(96, "DEV=1 build must honor TAA DebugView=2");
+        if (prodCfg.effectiveDittoSrDebugView() != 3) return fail(97, "DEV=1 build must honor DittoSR DebugView=3");
+        if (!prodCfg.isZeroMotionVectorsEnabled()) return fail(98, "DEV=1 build must honor ZeroMotion=1");
+        if (!prodCfg.isLatencyFlashIndicatorEnabled()) return fail(99, "DEV=1 build must honor FlashIndicator=1");
+        if (!prodCfg.isJitterLogEnabled()) return fail(100, "DEV=1 build must honor Jitter LogEnabled=1");
+        if (!prodCfg.isCaptureOverlayInComparisonEnabled()) return fail(101, "DEV=1 build must honor CaptureOverlayInComparison=1");
+        if (!Profiler::instance().isEnabled()) return fail(102, "DEV=1 build must enable Profiler singleton");
+#else
+        if (prodCfg.isDevModeEnabled()) return fail(94, "DEV=0 INI must keep isDevModeEnabled() false");
+        if (prodCfg.isProfilerEnabled()) return fail(95, "DEV=0 must keep isProfilerEnabled() false");
+        if (prodCfg.effectiveTaaDebugView() != 0) return fail(96, "DEV=0 must force effectiveTaaDebugView() to 0");
+        if (prodCfg.effectiveDittoSrDebugView() != 0) return fail(97, "DEV=0 must force effectiveDittoSrDebugView() to 0");
+        if (prodCfg.isZeroMotionVectorsEnabled()) return fail(98, "DEV=0 must keep isZeroMotionVectorsEnabled() false");
+        if (prodCfg.isLatencyFlashIndicatorEnabled()) return fail(99, "DEV=0 must keep isLatencyFlashIndicatorEnabled() false");
+        if (prodCfg.isJitterLogEnabled()) return fail(100, "DEV=0 must keep isJitterLogEnabled() false");
+        if (prodCfg.isJitterDebugViewEnabled()) return fail(101, "DEV=0 must keep isJitterDebugViewEnabled() false");
+        if (prodCfg.isHudDebugViewEnabled()) return fail(102, "DEV=0 must keep isHudDebugViewEnabled() false");
+        if (prodCfg.isPipelineDebugViewEnabled()) return fail(103, "DEV=0 must keep isPipelineDebugViewEnabled() false");
+        if (prodCfg.isCaptureOverlayInComparisonEnabled()) return fail(104, "DEV=0 must keep isCaptureOverlayInComparisonEnabled() false");
+        if (Profiler::instance().isEnabled()) return fail(105, "DEV=0 must keep Profiler singleton disabled");
+#endif
+        // Saving in DEV=0 must succeed and preserve non-debug INI structure without corruption.
+        prodCfg.sharpness = 0.35f;
+        if (!prodCfg.saveTo(iniPath.wstring())) return fail(106, "saveTo in DEV=0 failed");
+        Config reloaded{};
+        reloaded.loadFrom(iniPath.wstring());
+        if (std::fabs(reloaded.sharpness - 0.35f) > 0.01f) return fail(107, "sharpness lost after DEV=0 save");
+
+        // Enabling DEV=1 in INI activates the persisted debug keys cleanly.
+        reloaded.devMode = true;
+        if (!reloaded.saveTo(iniPath.wstring())) return fail(108, "saveTo with DEV=1 failed");
+        Config devCfg{};
+        devCfg.loadFrom(iniPath.wstring());
+        std::filesystem::remove(iniPath, ec);
+        if (!devCfg.isDevModeEnabled()) return fail(109, "DEV=1 INI must enable isDevModeEnabled()");
+        if (!devCfg.isProfilerEnabled()) return fail(110, "DEV=1 INI must enable isProfilerEnabled()");
+        if (devCfg.effectiveTaaDebugView() != 2) return fail(111, "DEV=1 INI must restore TAA DebugView=2");
+        if (devCfg.effectiveDittoSrDebugView() != 3) return fail(112, "DEV=1 INI must restore DittoSR DebugView=3");
+        if (!devCfg.isZeroMotionVectorsEnabled()) return fail(113, "DEV=1 INI must restore ZeroMotion=1");
+        Profiler::instance().setEnabled(false);
+    }
 #endif
 
     std::printf("atomic_file_test PASSED\n");

@@ -20617,7 +20617,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         s_hud_debug_opacity.store(cfg.hudDebugOpacity, std::memory_order_relaxed);
         s_hud_debug_threshold.store(cfg.hudDebugThreshold, std::memory_order_relaxed);
         s_hud_debug_mode.store(cfg.hudDebugMode, std::memory_order_relaxed);
-        s_zero_motion_vectors.store(cfg.zeroMotionVectors, std::memory_order_relaxed);
+        s_zero_motion_vectors.store(cfg.isZeroMotionVectorsEnabled(), std::memory_order_relaxed);
         s_motion_invert_x.store(cfg.motionInvertX, std::memory_order_relaxed);
         s_motion_invert_y.store(cfg.motionInvertY, std::memory_order_relaxed);
         s_motion_scale.store(cfg.motionScale, std::memory_order_relaxed);
@@ -20633,7 +20633,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         edpe::UpscalerManager::instance().setFsrVelocityFactor(cfg.fsrVelocityFactor);
         edpe::JitterLogger::instance().setSampleInterval(cfg.jitterLogInterval);
         edpe::JitterLogger::instance().setFlushIntervalMs(cfg.jitterLogFlushMs);
-        edpe::JitterLogger::instance().setLoggingEnabled(cfg.isDevModeEnabled() && cfg.jitterLogEnabled);
+        edpe::JitterLogger::instance().setLoggingEnabled(cfg.isJitterLogEnabled());
 
         // Backend ids: 1 DLSS, 2 AMD FSR 3.1.2, 3 Modded TAA, 4 TAA, 5 AMD FSR 4.1.2, 6 DittoSR, 7 Intel XeSS.
         if (cfg.upscalerBackend >= 1 && cfg.upscalerBackend <= 7) {
@@ -22699,7 +22699,7 @@ void ContextCensusApplyTaaSettings() {
     ts.baseGamma = cfg.taaBaseGamma;
     ts.lockMaxGamma = cfg.taaLockMaxGamma;
     ts.rcasSharpness = cfg.taaRcasSharpness;
-    ts.debugView = cfg.isDevModeEnabled() ? std::clamp(cfg.taaDebugView, 0, 4) : 0;
+    ts.debugView = cfg.effectiveTaaDebugView();
     edpe::UpscalerManager::instance().setTaaSettings(ts);
     ContextCensusRefreshMipLodBias();
 }
@@ -22713,7 +22713,7 @@ void ContextCensusApplyDittoSrSettings() {
     ds.sharpenMode = cfg.dittoSrSharpenMode;
     ds.antiShimmer = cfg.dittoSrAntiShimmer;
     ds.history10Bit = cfg.dittoSrHistory10Bit;
-    ds.debugView = cfg.isDevModeEnabled() ? std::clamp(cfg.dittoSrDebugView, 0, 4) : 0;
+    ds.debugView = cfg.effectiveDittoSrDebugView();
     edpe::UpscalerManager::instance().setDittoSrSettings(ds);
 }
 

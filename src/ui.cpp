@@ -380,7 +380,7 @@ LRESULT CALLBACK edpeWndProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     if (message == WM_LBUTTONDOWN && !menu_visible.load(std::memory_order_acquire)) {
         const auto& cfg = edpe::Config::instance();
-        if (cfg.isDevModeEnabled() && cfg.latencyFlashIndicator) {
+        if (cfg.isLatencyFlashIndicatorEnabled()) {
             edpe::LatencyManager::instance().triggerFlashIndicator();
         }
     }
@@ -636,7 +636,7 @@ void queueComparisonItemInternal(ID3D11DeviceContext* context, const wchar_t* na
     } else {
         GetLocalTime(&now);
     }
-    if (edpe::Config::instance().captureOverlayInComparison && ui.overlay_items.size() < 8) {
+    if (edpe::Config::instance().isCaptureOverlayInComparisonEnabled() && ui.overlay_items.size() < 8) {
         ID3D11Device* texDevice = nullptr;
         texture->GetDevice(&texDevice);
         const bool sameDevice = texDevice && texDevice == ui.device;
@@ -1851,7 +1851,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool show_menu = menu_visible.load();
     const bool overlay_capture_pending = !ui.overlay_items.empty();
     const bool show_perf = cfg.showPerfOverlay || overlay_capture_pending;
-    const bool show_flash_box = cfg.isDevModeEnabled() && cfg.latencyFlashIndicator;
+    const bool show_flash_box = cfg.isLatencyFlashIndicatorEnabled();
 
     auto& updateChecker = edpe::UpdateChecker::instance();
     const bool depthFound = updateChecker.needsDepthCheck() && (ContextCensusSceneDepthCandidate() >= 0);
@@ -3962,7 +3962,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
 
                         static std::string s_nrProbeSummary;
-                        if (nrSnap.faulted || cfg.devMode) {
+                        if (nrSnap.faulted || devMode) {
                             ImGui::Spacing();
                             const char* actionLabel = nrSnap.faulted ? "Retry Neural Rendering" : "Re-check DLL (DEV)";
                             if (ImGui::SmallButton(actionLabel)) {
@@ -3993,7 +3993,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                         }
 
-                        if (cfg.devMode) {
+                        if (devMode) {
                             ImGui::Spacing();
                             ImGui::Separator();
                             ImGui::TextDisabled("DEV (%s): Eval=%llu | Skip=%llu",
@@ -5297,7 +5297,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 ? ("Enable CPU/GPU Profiler (shows in " + edpe::formatKeybind(dbgHudBind) + " HUD)##enable_profiler")
                                 : "Enable CPU/GPU Profiler (shows in Performance HUD)##enable_profiler";
                             if (toggleSwitch(profLabel.c_str(), &cfg.enableProfiler, mStyle.useSwitches, mStyle, uiScale)) {
-                                edpe::Profiler::instance().setEnabled(cfg.enableProfiler);
+                                edpe::Profiler::instance().setEnabled(cfg.isProfilerEnabled());
                                 cfg.save();
                             }
                             if (toggleSwitch("Reflex Flash Indicator (DEV)", &cfg.latencyFlashIndicator, mStyle.useSwitches, mStyle, uiScale)) {

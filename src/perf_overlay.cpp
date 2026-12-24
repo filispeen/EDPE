@@ -168,7 +168,7 @@ void PerfTracker::onPresentStart(IDXGISwapChain* swapChain) {
 
     const auto& cfg = Config::instance();
     const bool menuOpen = UiMenuVisible();
-    const bool uiOrStatsNeeded = cfg.showPerfOverlay || menuOpen || cfg.enableProfiler || cfg.captureOverlayInComparison;
+    const bool uiOrStatsNeeded = cfg.showPerfOverlay || menuOpen || cfg.isProfilerEnabled() || cfg.isCaptureOverlayInComparisonEnabled();
     upscaler.setTelemetryVisibility(uiOrStatsNeeded, menuOpen);
     edpe::FgRuntime::instance().setTelemetryTimingEnabled(uiOrStatsNeeded);
     if (!uiOrStatsNeeded) {
@@ -1045,7 +1045,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
     hashCombine(curHudSig, style.modGraph ? 1ull : 0ull);
     hashCombine(curHudSig, style.modSpecs ? 1ull : 0ull);
     hashCombine(curHudSig, style.modMeters ? 1ull : 0ull);
-    hashCombine(curHudSig, cfg.enableProfiler ? 1ull : 0ull);
+    hashCombine(curHudSig, cfg.isProfilerEnabled() ? 1ull : 0ull);
     hashCombine(curHudSig, static_cast<uint64_t>(curBackend));
     hashCombine(curHudSig, cachedStats_.fgActive ? 1ull : 0ull);
     hashCombine(curHudSig, cachedStats_.fpsLimitActive ? 1ull : 0ull);
@@ -1701,7 +1701,7 @@ void PerfTracker::renderOverlay(bool isMenuOpen, int corner, float scale,
             }
         }
 
-        if (cfg.enableProfiler && style.hudLayout != ui_theme::HudLayout::Pill &&
+        if (cfg.isProfilerEnabled() && style.hudLayout != ui_theme::HudLayout::Pill &&
             style.hudLayout != ui_theme::HudLayout::BarBottom) {
             ImGui::Separator();
             if (monoFont) ImGui::PushFont(monoFont, 0.0f);
