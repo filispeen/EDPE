@@ -726,6 +726,7 @@ bool isWhitelistedSkinningOpcode(uint32_t opcode) noexcept {
         case kOpDp3:
         case kOpDp4:
         case kOpEq:
+        case kOpExp:
         case kOpFrc:
         case kOpFtoi:
         case kOpFtou:
@@ -744,6 +745,7 @@ bool isWhitelistedSkinningOpcode(uint32_t opcode) noexcept {
         case kOpIshr:
         case kOpItof:
         case kOpLd:
+        case kOpLog:
         case kOpLt:
         case kOpMad:
         case kOpMin:
@@ -759,6 +761,7 @@ bool isWhitelistedSkinningOpcode(uint32_t opcode) noexcept {
         case kOpRoundPi:
         case kOpRoundZ:
         case kOpRsq:
+        case kOpSincos:
         case kOpSqrt:
         case kOpUlt:
         case kOpUge:

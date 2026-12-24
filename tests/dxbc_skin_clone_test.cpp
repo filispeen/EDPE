@@ -374,11 +374,11 @@ int main() {
         }
     }
 
-    // 6b. Whitelist coverage: newly added pure SM5 opcodes allowed; sample_l(72)/if(31)/exp(25)/ld_raw(165) rejected
+    // 6b. Whitelist coverage: pure SM5 ALU opcodes (including exp/log/sincos) allowed; sample_l(72)/if(31)/ld_raw(165) rejected
     {
         const uint32_t expectedAllowed[] = {
-            14u, 24u, 26u, 29u, 32u, 33u, 34u, 35u, 36u, 37u, 39u, 40u, 42u,
-            49u, 57u, 59u, 60u, 64u, 65u, 66u, 67u, 75u, 79u, 80u, 82u, 83u,
+            14u, 24u, 25u, 26u, 29u, 32u, 33u, 34u, 35u, 36u, 37u, 39u, 40u, 42u,
+            47u, 49u, 57u, 59u, 60u, 64u, 65u, 66u, 67u, 75u, 77u, 79u, 80u, 82u, 83u,
             84u, 87u, 129u, 130u, 131u, 134u, 135u, 136u, 137u, 138u, 139u,
             140u, 141u
         };
@@ -389,7 +389,7 @@ int main() {
             }
         }
         const uint32_t expectedRejected[] = {
-            25u, 31u, 47u, 69u, 72u, 76u, 77u, 163u, 164u, 165u, 168u
+            31u, 69u, 72u, 76u, 163u, 164u, 165u, 168u
         };
         for (uint32_t op : expectedRejected) {
             if (edpe::isWhitelistedSkinningOpcode(op)) {
@@ -399,9 +399,9 @@ int main() {
         }
     }
 
-    // 6c. Newly whitelisted opcode (f16tof32=131, rcp=129) in slice succeeds
+    // 6c. Newly whitelisted opcodes (exp=25, log=47, rcp=129, f16tof32=131) in slice succeed
     {
-        for (uint32_t op : {129u, 131u}) {
+        for (uint32_t op : {25u, 47u, 129u, 131u}) {
             const auto dxbc = makeSyntheticSkinningVs(true, false, false, op);
             edpe::SkinCloneConfig cfg{};
             edpe::SkinCloneResult res{};
@@ -413,18 +413,18 @@ int main() {
         }
     }
 
-    // 6d. Non-whitelisted opcode (exp=25) in slice reports exact opcode number/name in diagnostic
+    // 6d. Non-whitelisted opcode (sample_l=72) in slice reports exact opcode number/name in diagnostic
     {
-        const auto dxbc = makeSyntheticSkinningVs(true, false, false, 25u);
+        const auto dxbc = makeSyntheticSkinningVs(true, false, false, 72u);
         edpe::SkinCloneConfig cfg{};
         edpe::SkinCloneResult res{};
         if (edpe::cloneSkinningVertexShader(dxbc, cfg, res) != edpe::CloneStatus::UnsupportedOpcode) {
-            std::fprintf(stderr, "FAIL: expected UnsupportedOpcode for exp(25), got %s\n",
+            std::fprintf(stderr, "FAIL: expected UnsupportedOpcode for sample_l(72), got %s\n",
                          edpe::cloneStatusName(res.status));
             return 16;
         }
-        if (res.diagnostic.find("25(exp)") == std::string::npos) {
-            std::fprintf(stderr, "FAIL: expected diagnostic to include '25(exp)', got '%s'\n",
+        if (res.diagnostic.find("72(sample_l)") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: expected diagnostic to include '72(sample_l)', got '%s'\n",
                          res.diagnostic.c_str());
             return 17;
         }
