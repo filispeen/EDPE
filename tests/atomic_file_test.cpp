@@ -627,6 +627,25 @@ int main() {
         if (!devCfg.isZeroMotionVectorsEnabled()) return fail(113, "DEV=1 INI must restore ZeroMotion=1");
         Profiler::instance().setEnabled(false);
     }
+
+    // 12. Clean-start production defaults for Phase 19 mod-compatibility settings (missing INI).
+    {
+        const std::filesystem::path dir = std::filesystem::temp_directory_path();
+        const std::filesystem::path missingIni = dir / L"edpe_nonexistent_phase19_defaults.ini";
+        std::error_code ec;
+        std::filesystem::remove(missingIni, ec);
+
+        Config fresh{};
+        fresh.loadFrom(missingIni.wstring());
+        if (!fresh.reShadeDisableLoadingCheck) return fail(114, "reShadeDisableLoadingCheck default must be true");
+        if (fresh.autoDiscoverProxy) return fail(115, "autoDiscoverProxy default must be false");
+        if (fresh.chainD3D11Dll != L"Auto") return fail(116, "chainD3D11Dll default must be Auto");
+        if (fresh.edhmCompatMode != 0) return fail(117, "edhmCompatMode default must be 0 (Auto)");
+        if (!fresh.structuralHudMatch) return fail(118, "structuralHudMatch default must be true");
+        if (!fresh.customHudPixelShaders.empty() || !fresh.customHudVertexShaders.empty() || !fresh.customHudAllowlist.empty()) {
+            return fail(119, "custom HUD shader allowlists must be empty by default");
+        }
+    }
 #endif
 
     std::printf("atomic_file_test PASSED\n");

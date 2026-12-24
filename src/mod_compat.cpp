@@ -181,7 +181,10 @@ HMODULE loadSystemNvapi64() {
             localDetected = g_snapshot.localNvapiDetected;
         }
         if (localDetected) {
-            EdpeLog(L"EDPE: detected local nvapi64.dll (3Dmigoto/EDHM); pinned NVAPI to System32\\nvapi64.dll");
+            static std::atomic<bool> s_logged_nvapi_pin{false};
+            if (!s_logged_nvapi_pin.exchange(true, std::memory_order_acq_rel)) {
+                EdpeLog(L"EDPE: detected local nvapi64.dll (3Dmigoto/EDHM); pinned NVAPI to System32\\nvapi64.dll");
+            }
         }
     }
     return mod;

@@ -427,7 +427,6 @@ public:
         renderDocForceAnnotations = GetPrivateProfileIntW(L"RenderDoc", L"ForceAnnotations", 0, path.c_str()) != 0;
         RenderDocBridge::instance().setAnnotationsEnabled(renderDocAnnotations);
         RenderDocBridge::instance().setForceAnnotations(renderDocForceAnnotations);
-        RenderDocBridge::instance().setForceAnnotations(renderDocForceAnnotations);
 
         wrapDirectInputMouse = GetPrivateProfileIntW(L"Input", L"WrapDirectInputMouse", 1, path.c_str()) != 0;
         // Default SysKeyboard proxy off under Proton/Wine on Linux so remapped/virtual keys work reliably.
