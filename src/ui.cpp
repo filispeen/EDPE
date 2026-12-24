@@ -3267,11 +3267,12 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             // TAB: NEURAL RENDERING (DLSS 5 NR — clickable only when nvngx_dlssnr.dll is available)
             // =========================================================================
             if (nrTabState.clickable && (isDrawer || ui.active_tab == edpe::kUiTabNeuralRendering)) {
-                const bool showNrSettingsCard = matchesFilter("neural rendering dlss 5 nr nvngx hook point detail stability style preset intensity local structure tone");
+                const bool showNrSettingsCard = matchesFilter("neural rendering dlss 5 nr nvngx pipeline stage hook point detail stability style preset intensity local structure tone reset");
                 const bool showNrStatusCard = matchesFilter("neural rendering dlss 5 nr status telemetry probe retry nvngx dll version");
                 drawDrawerSection("NEURAL RENDERING", showNrSettingsCard || showNrStatusCard);
 
-                if (showNrSettingsCard) {
+                auto renderNrSettingsCard = [&]() {
+                    if (!showNrSettingsCard) return;
                     if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_neural_rendering", "NVIDIA DLSS 5 Neural Rendering", mStyle, uiScale)) {
                         if (toggleSwitch("Enable DLSS 5 Neural Rendering", &cfg.neuralRenderingEnabled, mStyle.useSwitches, mStyle, uiScale)) {
@@ -3283,20 +3284,21 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             cfg.save();
                         }
                         setItemTooltipWrappedAllowDisabled(
-                            "Applies user-staged NVIDIA DLSS 5 Neural Rendering (nvngx_dlssnr.dll, NGX Feature 18) before HUD compositing. Strictly opt-in and fail-open.");
+                            "Applies user-staged NVIDIA DLSS 5 Neural Rendering (nvngx_dlssnr.dll) before HUD compositing. Opt-in and fail-open.");
 
                         const bool nrControlsDisabled = !cfg.neuralRenderingEnabled;
                         if (nrControlsDisabled) ImGui::BeginDisabled(true);
+
                         static const char* const kNrHookItems[] = {
-                            "Render (Pre-Upscale, RTX 20-50)",
-                            "Upscaled (Post-Upscale, Pre-HUD)"
+                            "Pre-Upscale (Render Res - Faster)",
+                            "Post-Upscale (Output Res - Sharper)"
                         };
-                        if (ImGui::Combo("Hook Point", &cfg.neuralRenderingHookPoint, kNrHookItems, IM_ARRAYSIZE(kNrHookItems))) {
+                        if (ImGui::Combo("Pipeline Stage", &cfg.neuralRenderingHookPoint, kNrHookItems, IM_ARRAYSIZE(kNrHookItems))) {
                             cfg.neuralRenderingHookPoint = std::clamp(cfg.neuralRenderingHookPoint, 0, 1);
                             cfg.save();
                         }
                         setItemTooltipWrappedAllowDisabled(
-                            "Render runs NR at internal render resolution (lower GPU cost); Upscaled runs NR at full output resolution before HUD.");
+                            "Pre-Upscale runs at internal render resolution for lower GPU cost; Post-Upscale runs at full output resolution before HUD.");
 
                         static const char* const kNrStabItems[] = { "Off", "Auto", "Always" };
                         if (ImGui::Combo("Detail Stability", &cfg.neuralRenderingDetailStability, kNrStabItems, IM_ARRAYSIZE(kNrStabItems))) {
@@ -3304,19 +3306,23 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             cfg.save();
                         }
                         setItemTooltipWrappedAllowDisabled(
-                            "Controls temporal detail stabilization (Auto enables on Upscaled hook point, Always enables on both).");
+                            "Temporal stabilization for fine textures and edges. Auto enables it on Post-Upscale; Always enables it on both stages.");
 
                         static const char* const kNrStyleItems[] = { "Default", "Natural", "Cinematic" };
                         if (ImGui::Combo("Style", &cfg.neuralRenderingStyle, kNrStyleItems, IM_ARRAYSIZE(kNrStyleItems))) {
                             cfg.neuralRenderingStyle = std::clamp(cfg.neuralRenderingStyle, 0, 2);
                             cfg.save();
                         }
+                        setItemTooltipWrappedAllowDisabled(
+                            "Selects the DLSS 5 Neural Rendering tonal and contrast profile (Default = strongest local contrast, Natural = balanced, Cinematic = softer highlights).");
 
                         static const char* const kNrPresetItems[] = { "Preset 0 (Default)", "Preset 1", "Preset 2", "Preset 3" };
                         if (ImGui::Combo("Preset", &cfg.neuralRenderingPreset, kNrPresetItems, IM_ARRAYSIZE(kNrPresetItems))) {
                             cfg.neuralRenderingPreset = std::clamp(cfg.neuralRenderingPreset, 0, 3);
                             cfg.save();
                         }
+                        setItemTooltipWrappedAllowDisabled(
+                            "Selects the internal NGX Neural Rendering model preset (0..3).");
 
                         static float s_nrIntensityEdit = -1.0f;
                         static float s_nrStructEdit = -1.0f;
@@ -3325,7 +3331,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         if (s_nrStructEdit < 0.0f) s_nrStructEdit = cfg.neuralRenderingLocalStructure;
                         if (s_nrToneEdit < 0.0f) s_nrToneEdit = cfg.neuralRenderingLocalTone;
 
-                        ImGui::SliderFloat("Intensity", &s_nrIntensityEdit, 0.0f, 2.0f, "%.2f");
+                        sliderFloat("Intensity", &s_nrIntensityEdit, 0.0f, 2.0f, "%.2f", mStyle, uiScale);
                         if (ImGui::IsItemDeactivatedAfterEdit()) {
                             s_nrIntensityEdit = std::clamp(s_nrIntensityEdit, 0.0f, 2.0f);
                             cfg.neuralRenderingIntensity = s_nrIntensityEdit;
@@ -3333,8 +3339,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         } else if (!ImGui::IsItemActive()) {
                             s_nrIntensityEdit = cfg.neuralRenderingIntensity;
                         }
+                        setItemTooltipWrappedAllowDisabled(
+                            "Overall strength of Neural Rendering enhancement (1.00 = default). Applied when you release the slider.");
 
-                        ImGui::SliderFloat("Local Structure", &s_nrStructEdit, 0.0f, 2.0f, "%.2f");
+                        sliderFloat("Local Structure", &s_nrStructEdit, 0.0f, 2.0f, "%.2f", mStyle, uiScale);
                         if (ImGui::IsItemDeactivatedAfterEdit()) {
                             s_nrStructEdit = std::clamp(s_nrStructEdit, 0.0f, 2.0f);
                             cfg.neuralRenderingLocalStructure = s_nrStructEdit;
@@ -3342,8 +3350,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         } else if (!ImGui::IsItemActive()) {
                             s_nrStructEdit = cfg.neuralRenderingLocalStructure;
                         }
+                        setItemTooltipWrappedAllowDisabled(
+                            "Controls micro-detail and surface texture emphasis (1.00 = default). Applied when you release the slider.");
 
-                        ImGui::SliderFloat("Local Tone", &s_nrToneEdit, 0.0f, 2.0f, "%.2f");
+                        sliderFloat("Local Tone", &s_nrToneEdit, 0.0f, 2.0f, "%.2f", mStyle, uiScale);
                         if (ImGui::IsItemDeactivatedAfterEdit()) {
                             s_nrToneEdit = std::clamp(s_nrToneEdit, 0.0f, 2.0f);
                             cfg.neuralRenderingLocalTone = s_nrToneEdit;
@@ -3351,62 +3361,142 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         } else if (!ImGui::IsItemActive()) {
                             s_nrToneEdit = cfg.neuralRenderingLocalTone;
                         }
+                        setItemTooltipWrappedAllowDisabled(
+                            "Controls local tonal contrast and lighting micro-balance (1.00 = default). Applied when you release the slider.");
+
+                        ImGui::Spacing();
+                        if (ImGui::Button("Reset Defaults")) {
+                            cfg.neuralRenderingHookPoint = 0;
+                            cfg.neuralRenderingDetailStability = 1;
+                            cfg.neuralRenderingStyle = 0;
+                            cfg.neuralRenderingPreset = 0;
+                            cfg.neuralRenderingIntensity = 1.0f;
+                            cfg.neuralRenderingLocalStructure = 1.0f;
+                            cfg.neuralRenderingLocalTone = 1.0f;
+                            s_nrIntensityEdit = 1.0f;
+                            s_nrStructEdit = 1.0f;
+                            s_nrToneEdit = 1.0f;
+                            cfg.save();
+                        }
+                        setItemTooltipWrappedAllowDisabled(
+                            "Restores all Neural Rendering stage, style, preset, and slider settings to their defaults.");
+
                         if (nrControlsDisabled) ImGui::EndDisabled();
                     }
                     endCard(mStyle, uiScale);
-                }
+                };
 
-                if (showNrStatusCard) {
+                auto renderNrStatusCard = [&]() {
+                    if (!showNrStatusCard) return;
                     if (isDrawer) ++drawerMatchedCards;
                     if (beginCard("card_neural_rendering_status", "Neural Rendering Status", mStyle, uiScale)) {
+                        const auto nrSnap = edpe::NvidiaDlssNrBackend::instance().statusSnapshot();
+                        const char* statusText = "Disabled";
+                        ImVec4 statusCol = pal.textSecondary;
+                        if (nrSnap.initialized) {
+                            statusText = "Active";
+                            statusCol = pal.statusGood;
+                        } else if (nrSnap.faulted) {
+                            statusText = "Faulted (Fail-Open)";
+                            statusCol = pal.statusCrit;
+                        } else if (cfg.neuralRenderingEnabled) {
+                            statusText = "Standby (Waiting for Frame)";
+                            statusCol = pal.statusWarn;
+                        }
+
+                        ImGui::TextUnformatted("Status:");
+                        ImGui::SameLine();
+                        ImGui::TextColored(statusCol, "%s", statusText);
+
+                        if (nrSnap.initialized) {
+                            ImGui::TextDisabled("Resolution: %ux%u  |  GPU: %.2f ms",
+                                nrSnap.activeWidth,
+                                nrSnap.activeHeight,
+                                nrSnap.lastGpuTimeMs);
+                        }
+
+                        const char* dllVer = (nrSnap.detectedDllVersion[0] != '\0')
+                            ? nrSnap.detectedDllVersion
+                            : nrAvail.detectedDllVersion;
+                        if (dllVer && dllVer[0] != '\0') {
+                            ImGui::TextDisabled("Library: nvngx_dlssnr.dll (v%s)", dllVer);
+                        } else {
+                            ImGui::TextDisabled("Library: nvngx_dlssnr.dll (detected)");
+                        }
+
+                        if (nrSnap.faulted && nrSnap.unavailableReason[0] != '\0') {
+                            ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
+                            ImGui::TextWrapped("%s", nrSnap.unavailableReason);
+                            ImGui::PopStyleColor();
+                        }
+
                         static std::string s_nrProbeSummary;
-                        if (ImGui::SmallButton("Probe / Retry nvngx_dlssnr.dll")) {
-                            std::string reqUtf8;
-                            if (!cfg.neuralRenderingLibraryPath.empty()) {
-                                const int n = WideCharToMultiByte(
-                                    CP_UTF8, 0, cfg.neuralRenderingLibraryPath.c_str(), -1, nullptr, 0, nullptr, nullptr);
-                                if (n > 1) {
-                                    reqUtf8.resize(static_cast<size_t>(n - 1));
-                                    WideCharToMultiByte(
-                                        CP_UTF8, 0, cfg.neuralRenderingLibraryPath.c_str(), -1,
-                                        reqUtf8.data(), n, nullptr, nullptr);
+                        if (nrSnap.faulted || cfg.devMode) {
+                            ImGui::Spacing();
+                            const char* actionLabel = nrSnap.faulted ? "Retry Neural Rendering" : "Re-check DLL (DEV)";
+                            if (ImGui::SmallButton(actionLabel)) {
+                                std::string reqUtf8;
+                                if (!cfg.neuralRenderingLibraryPath.empty()) {
+                                    const int n = WideCharToMultiByte(
+                                        CP_UTF8, 0, cfg.neuralRenderingLibraryPath.c_str(), -1, nullptr, 0, nullptr, nullptr);
+                                    if (n > 1) {
+                                        reqUtf8.resize(static_cast<size_t>(n - 1));
+                                        WideCharToMultiByte(
+                                            CP_UTF8, 0, cfg.neuralRenderingLibraryPath.c_str(), -1,
+                                            reqUtf8.data(), n, nullptr, nullptr);
+                                    }
+                                }
+                                const auto refreshed = edpe::NvidiaDlssNrBackend::instance().refreshAvailabilityCache(
+                                    reqUtf8, edpe::isRunningUnderWine());
+                                if (cfg.neuralRenderingEnabled && refreshed.available) {
+                                    edpe::NvidiaDlssNrBackend::instance().clearFaultAndRetry();
+                                }
+                                if (refreshed.available) {
+                                    const std::string verStr = refreshed.detectedDllVersion[0] != '\0'
+                                        ? std::string(refreshed.detectedDllVersion)
+                                        : std::string("unknown");
+                                    s_nrProbeSummary = "Found (" + verStr + "): " + std::string(refreshed.resolvedPath);
+                                } else {
+                                    s_nrProbeSummary = refreshed.unavailableReason;
                                 }
                             }
-                            const auto refreshed = edpe::NvidiaDlssNrBackend::instance().refreshAvailabilityCache(
-                                reqUtf8, edpe::isRunningUnderWine());
-                            if (cfg.neuralRenderingEnabled && refreshed.available) {
-                                edpe::NvidiaDlssNrBackend::instance().clearFaultAndRetry();
-                            }
-                            if (refreshed.available) {
-                                const std::string verStr = refreshed.detectedDllVersion[0] != '\0'
-                                    ? std::string(refreshed.detectedDllVersion)
-                                    : std::string("unknown");
-                                s_nrProbeSummary = "Found (" + verStr + "): " + std::string(refreshed.resolvedPath);
-                            } else {
-                                s_nrProbeSummary = refreshed.unavailableReason;
-                            }
                         }
-                        const auto nrSnap = edpe::NvidiaDlssNrBackend::instance().statusSnapshot();
-                        ImGui::TextDisabled("DLSS 5 NR (%s): %s | %ux%u | %.2f ms | Eval=%llu | Skip=%llu",
-                            nrSnap.usingDirectNgx ? "Direct NGX F18" : "C-ABI/Idle",
-                            nrSnap.initialized ? "Active" : (nrSnap.faulted ? "Faulted (Fail-Open)" : "Inactive (Fail-Open)"),
-                            nrSnap.activeWidth,
-                            nrSnap.activeHeight,
-                            nrSnap.lastGpuTimeMs,
-                            static_cast<unsigned long long>(nrSnap.evaluatedFrames),
-                            static_cast<unsigned long long>(nrSnap.skippedInvalidFrames));
-                        if (nrSnap.detectedDllVersion[0] != '\0') {
-                            ImGui::TextDisabled("NR DLL: v%s (%s)", nrSnap.detectedDllVersion, nrSnap.resolvedPath);
-                        } else if (nrAvail.detectedDllVersion[0] != '\0') {
-                            ImGui::TextDisabled("NR DLL: v%s (%s)", nrAvail.detectedDllVersion, nrAvail.resolvedPath);
-                        } else if (!s_nrProbeSummary.empty()) {
-                            TextDisabledWrapped(s_nrProbeSummary.c_str());
-                        }
-                        if (nrSnap.unavailableReason[0] != '\0') {
-                            TextDisabledWrapped(nrSnap.unavailableReason);
+
+                        if (cfg.devMode) {
+                            ImGui::Spacing();
+                            ImGui::Separator();
+                            ImGui::TextDisabled("DEV (%s): Eval=%llu | Skip=%llu",
+                                nrSnap.usingDirectNgx ? "Direct NGX F18" : "C-ABI/Idle",
+                                static_cast<unsigned long long>(nrSnap.evaluatedFrames),
+                                static_cast<unsigned long long>(nrSnap.skippedInvalidFrames));
+                            const char* resolvedPath = (nrSnap.resolvedPath[0] != '\0')
+                                ? nrSnap.resolvedPath
+                                : nrAvail.resolvedPath;
+                            if (resolvedPath && resolvedPath[0] != '\0') {
+                                TextDisabledWrapped(resolvedPath);
+                            }
+                            if (!s_nrProbeSummary.empty()) {
+                                TextDisabledWrapped(s_nrProbeSummary.c_str());
+                            }
+                            if (!nrSnap.faulted && nrSnap.unavailableReason[0] != '\0') {
+                                TextDisabledWrapped(nrSnap.unavailableReason);
+                            }
                         }
                     }
                     endCard(mStyle, uiScale);
+                };
+
+                if (!isDrawer &&
+                    (mStyle.menuLayout == MenuLayout::Bento || mStyle.menuLayout == MenuLayout::BottomDeck) &&
+                    showNrSettingsCard && showNrStatusCard &&
+                    ImGui::BeginTable("##NrCols", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0); renderNrSettingsCard();
+                    ImGui::TableSetColumnIndex(1); renderNrStatusCard();
+                    ImGui::EndTable();
+                } else {
+                    renderNrSettingsCard();
+                    renderNrStatusCard();
                 }
             }
 
