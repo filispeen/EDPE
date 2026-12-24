@@ -1,5 +1,6 @@
 #include "nvidia_dlss_nr_backend.h"
 #include "dlss_nr_config_logic.h"
+#include "dlss_nr_ui_logic.h"
 #include <limits>
 
 #include <cstdio>
@@ -490,6 +491,51 @@ void testAvailabilityModelAndCachedState() {
           "cached Available state must have empty reason");
 }
 
+
+void testNeuralRenderingTabGatingAndFallback() {
+    // Available DLL -> tab is clickable, disabledTooltip is null, active tab preserved.
+    const auto availOk = makeDlssNrAvailabilityInfo(
+        DlssNrAvailabilityStatus::Available,
+        "F:\\Games\\EliteDangerous64\\nvngx_dlssnr.dll",
+        "5.0.0.1",
+        nullptr);
+    const auto stOk = evaluateDlssNrTabUiState(availOk);
+    check(stOk.clickable, "Neural Rendering tab must be clickable when nvngx_dlssnr.dll is available");
+    check(stOk.disabledTooltip == nullptr, "Clickable tab must not have a disabled tooltip");
+    check(sanitizeActiveTabForNeuralRendering(kUiTabNeuralRendering, stOk.clickable, 0) == kUiTabNeuralRendering,
+          "Active Neural Rendering tab must remain selected when available");
+
+    // Missing DLL -> tab is disabled (not clickable), tooltip explains missing nvngx_dlssnr.dll, active tab falls back to 0.
+    const auto availMissing = makeDlssNrAvailabilityInfo(
+        DlssNrAvailabilityStatus::MissingDll,
+        "F:\\Games\\EliteDangerous64\\nvngx_dlssnr.dll",
+        nullptr,
+        nullptr);
+    const auto stMissing = evaluateDlssNrTabUiState(availMissing);
+    check(!stMissing.clickable, "Neural Rendering tab must be disabled when nvngx_dlssnr.dll is missing");
+    check(stMissing.disabledTooltip != nullptr && std::strstr(stMissing.disabledTooltip, "nvngx_dlssnr.dll") != nullptr,
+          "Disabled tab tooltip must explicitly mention nvngx_dlssnr.dll");
+    check(sanitizeActiveTabForNeuralRendering(kUiTabNeuralRendering, stMissing.clickable, 0) == 0,
+          "Focused/saved Neural Rendering tab must fall back to tab 0 when DLL is missing");
+    check(sanitizeActiveTabForNeuralRendering(1, stMissing.clickable, 0) == 1,
+          "Other active tabs must remain unaffected when NR DLL is missing");
+
+    // Load/init failure -> tab is disabled, tooltip surfaces load failure + nvngx_dlssnr.dll.
+    const auto availFail = makeDlssNrAvailabilityInfo(
+        DlssNrAvailabilityStatus::LoadOrInitFailed,
+        "F:\\Games\\EliteDangerous64\\nvngx_dlssnr.dll",
+        nullptr,
+        "LoadLibraryExW failed");
+    const auto stFail = evaluateDlssNrTabUiState(availFail);
+    check(!stFail.clickable, "Neural Rendering tab must be disabled when DLL fails to load/init");
+    check(stFail.disabledTooltip != nullptr &&
+              std::strstr(stFail.disabledTooltip, "nvngx_dlssnr.dll") != nullptr &&
+              std::strstr(stFail.disabledTooltip, "LoadLibraryExW failed") != nullptr,
+          "Load failure tooltip must contain nvngx_dlssnr.dll and failure detail");
+    check(sanitizeActiveTabForNeuralRendering(kUiTabNeuralRendering, stFail.clickable, 0) == 0,
+          "Active Neural Rendering tab must fall back to tab 0 on load failure");
+}
+
 int main() {
     testFailOpenWhenDisabledOrMissingDll();
     testFailOpenOnAbiMismatchAndWine();
@@ -499,6 +545,7 @@ int main() {
     testConfigSanitizationAndClamping();
     testLiveTuningAndDeactivateFeature();
     testAvailabilityModelAndCachedState();
+    testNeuralRenderingTabGatingAndFallback();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "nvidia_dlss_nr_test: %d failure(s)\n", g_failures);

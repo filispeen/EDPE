@@ -1586,6 +1586,19 @@ void drawNavIcon(ImDrawList* dl, int tabId, ImVec2 center, float size, ImU32 col
         dl->AddCircleFilled(center, r * 0.15f, col, 8);
         break;
     }
+    case 5: { // Neural Rendering: 3-node neural triad
+        const ImVec2 top(center.x, center.y - r * 0.78f);
+        const ImVec2 bl(center.x - r * 0.72f, center.y + r * 0.56f);
+        const ImVec2 br(center.x + r * 0.72f, center.y + r * 0.56f);
+        dl->AddLine(top, bl, col, thick);
+        dl->AddLine(top, br, col, thick);
+        dl->AddLine(bl, br, col, thick);
+        const float nr = r * 0.28f;
+        dl->AddCircleFilled(top, nr, col, 12);
+        dl->AddCircleFilled(bl, nr, col, 12);
+        dl->AddCircleFilled(br, nr, col, 12);
+        break;
+    }
     case 4: // Debug: looped square (command glyph)
     default: {
         const float d = r * 0.54f;
