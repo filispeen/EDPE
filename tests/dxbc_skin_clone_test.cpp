@@ -502,7 +502,7 @@ int main() {
                     float3 p = float3(dot(m.r0, p4), dot(m.r1, p4), dot(m.r2, p4));
                     skinned += p * v.wgt[i];
                 }
-                skinned += v.offset;
+                skinned = max(skinned, v.offset);
                 VSOut o;
                 o.svPos = mul(float4(skinned, 1.0), g_ViewProj);
                 return o;
