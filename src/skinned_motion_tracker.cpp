@@ -44,6 +44,7 @@ std::string formatSkinnedMotionSummary(const SkinnedMotionStats& stats) {
     appendU64("prevSrvMissing", stats.rejectPrevSrvMissing);
     appendU64("evict", stats.ringEvictions);
     appendU64("allocs", stats.gpuBufferAllocs);
+    appendU64("sharedCopies", stats.sharedPoolCopies);
     appendU32("maxBuf", stats.maxPaletteBytes);
 
     if (stats.faultCount > 0u || stats.faultTripped) {
@@ -131,6 +132,7 @@ void SkinnedMotionTracker::beginFrame(uint64_t frameIndex) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         ringCache_.beginFrame(frameIndex);
+        sharedPoolCache_.beginFrame(frameIndex);
 
         if (enabled && !wasEnabled_) {
             wasEnabled_ = true;
@@ -197,16 +199,22 @@ void SkinnedMotionTracker::notifyVertexShaderCreated() {
 void SkinnedMotionTracker::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
     ringCache_.reset();
-    for (auto& s : gpuSlots_) {
-        for (int b = 0; b < 2; ++b) {
-            s.srv[b].Reset();
-            s.buf[b].Reset();
-            s.capacityBytes[b] = 0u;
-            s.byteWidth[b] = 0u;
-            s.strideBytes[b] = 0u;
+    sharedPoolCache_.reset();
+    auto resetGpuSlots = [](std::vector<GpuPaletteSlot>& slots) {
+        for (auto& s : slots) {
+            for (int b = 0; b < 2; ++b) {
+                s.srv[b].Reset();
+                s.buf[b].Reset();
+                s.capacityBytes[b] = 0u;
+                s.byteWidth[b] = 0u;
+                s.strideBytes[b] = 0u;
+            }
         }
-    }
+    };
+    resetGpuSlots(gpuSlots_);
     totalGpuPoolBytes_ = 0u;
+    resetGpuSlots(sharedGpuSlots_);
+    totalSharedGpuPoolBytes_ = 0u;
     // Reset transient periodic logger cadence without dropping vsCache_.
     hasSummaryFrame_ = false;
     lastSummaryFrame_ = 0u;
@@ -216,17 +224,23 @@ void SkinnedMotionTracker::reset() {
 void SkinnedMotionTracker::shutdown() {
     std::lock_guard<std::mutex> lock(mutex_);
     ringCache_.reset();
+    sharedPoolCache_.reset();
     vsCache_.clear();
-    for (auto& s : gpuSlots_) {
-        for (int b = 0; b < 2; ++b) {
-            s.srv[b].Reset();
-            s.buf[b].Reset();
-            s.capacityBytes[b] = 0u;
-            s.byteWidth[b] = 0u;
-            s.strideBytes[b] = 0u;
+    auto resetGpuSlots = [](std::vector<GpuPaletteSlot>& slots) {
+        for (auto& s : slots) {
+            for (int b = 0; b < 2; ++b) {
+                s.srv[b].Reset();
+                s.buf[b].Reset();
+                s.capacityBytes[b] = 0u;
+                s.byteWidth[b] = 0u;
+                s.strideBytes[b] = 0u;
+            }
         }
-    }
+    };
+    resetGpuSlots(gpuSlots_);
     totalGpuPoolBytes_ = 0u;
+    resetGpuSlots(sharedGpuSlots_);
+    totalSharedGpuPoolBytes_ = 0u;
     stats_ = SkinnedMotionStats{};
     wasEnabled_ = false;
     loggedFirstClone_ = false;
@@ -353,15 +367,18 @@ const SkinnedMotionTracker::ClonedShaderEntry* SkinnedMotionTracker::lookupOrClo
 }
 
 bool SkinnedMotionTracker::ensureGpuSlotBuffer(ID3D11Device* device,
+                                               std::vector<GpuPaletteSlot>& slots,
+                                               size_t& poolBytes,
+                                               size_t maxPoolBytes,
                                                uint32_t slotIndex,
                                                uint32_t bufIdx,
                                                uint32_t byteWidth,
                                                uint32_t strideBytes) {
-    if (!device || slotIndex >= gpuSlots_.size() || bufIdx >= 2u ||
+    if (!device || slotIndex >= slots.size() || bufIdx >= 2u ||
         byteWidth == 0u || strideBytes == 0u || (byteWidth % strideBytes) != 0u) {
         return false;
     }
-    auto& slot = gpuSlots_[slotIndex];
+    auto& slot = slots[slotIndex];
     // Grow-only reuse: avoid destroying/recreating GPU buffers when a smaller palette reuses a slot.
     if (slot.buf[bufIdx] && slot.srv[bufIdx] &&
         slot.capacityBytes[bufIdx] >= byteWidth &&
@@ -372,17 +389,17 @@ bool SkinnedMotionTracker::ensureGpuSlotBuffer(ID3D11Device* device,
 
     const size_t oldCap = slot.capacityBytes[bufIdx];
     const size_t nextPoolBytes =
-        (totalGpuPoolBytes_ >= oldCap ? (totalGpuPoolBytes_ - oldCap) : 0u) + byteWidth;
-    if (nextPoolBytes > PaletteRingCache::kDefaultMaxPoolBytes) {
+        (poolBytes >= oldCap ? (poolBytes - oldCap) : 0u) + byteWidth;
+    if (nextPoolBytes > maxPoolBytes) {
         return false;
     }
 
     slot.srv[bufIdx].Reset();
     slot.buf[bufIdx].Reset();
-    if (totalGpuPoolBytes_ >= oldCap) {
-        totalGpuPoolBytes_ -= oldCap;
+    if (poolBytes >= oldCap) {
+        poolBytes -= oldCap;
     } else {
-        totalGpuPoolBytes_ = 0u;
+        poolBytes = 0u;
     }
     slot.capacityBytes[bufIdx] = 0u;
     slot.byteWidth[bufIdx] = 0u;
@@ -416,7 +433,7 @@ bool SkinnedMotionTracker::ensureGpuSlotBuffer(ID3D11Device* device,
     slot.capacityBytes[bufIdx] = byteWidth;
     slot.byteWidth[bufIdx] = byteWidth;
     slot.strideBytes[bufIdx] = strideBytes;
-    totalGpuPoolBytes_ += byteWidth;
+    poolBytes += byteWidth;
     ++stats_.gpuBufferAllocs;
     return true;
 }
@@ -477,65 +494,124 @@ bool SkinnedMotionTracker::tryBeginSkinnedDrawImpl(ID3D11DeviceContext* context,
         return false;
     }
 
-    SkinnedDrawKey key{};
-    key.vsHash = entry->vsHash;
-    key.vbIbHash = hashBoundIaBuffers(context);
-    key.indexCount = indexCount;
-    key.startIndex = startIndex;
-    key.baseVertex = baseVertex;
-    key.instanceCount = instanceCount;
-    key.paletteByteWidth = pDesc.ByteWidth;
-    key.paletteStrideBytes = pDesc.StructureByteStride;
-
     if (pDesc.ByteWidth > stats_.maxPaletteBytes) {
         stats_.maxPaletteBytes = pDesc.ByteWidth;
     }
-    const auto match = ringCache_.recordAndMatch(key);
-    if (match.hit) {
-        ++stats_.ringHits;
+
+    ID3D11ShaderResourceView* bindPrev = nullptr;
+    if (pDesc.ByteWidth >= SharedPalettePoolCache::kMinSharedByteWidth) {
+        // Large shared bone-palette pool (e.g. Cobra's 8 MiB t38 StructuredBuffer):
+        // snapshot once per frame per pool and reuse the frame N-1 snapshot across all draws.
+        SharedPoolKey spKey{};
+        spKey.bufferId = reinterpret_cast<uintptr_t>(paletteBuf.Get());
+        spKey.byteWidth = pDesc.ByteWidth;
+        spKey.strideBytes = pDesc.StructureByteStride;
+
+        const auto match = sharedPoolCache_.recordAndMatch(spKey);
+        if (match.hit) {
+            ++stats_.ringHits;
+        } else {
+            ++stats_.ringMisses;
+        }
+        if (match.evicted) {
+            ++stats_.ringEvictions;
+        }
+        if (!match.valid || match.slotIndex >= sharedGpuSlots_.size()) {
+            return false;
+        }
+
+        if (match.needsCopy) {
+            if (!ensureGpuSlotBuffer(device.Get(), sharedGpuSlots_, totalSharedGpuPoolBytes_,
+                                     SharedPalettePoolCache::kDefaultMaxPoolBytes,
+                                     match.slotIndex, match.curBufIdx,
+                                     pDesc.ByteWidth, pDesc.StructureByteStride)) {
+                sharedPoolCache_.invalidateSlot(match.slotIndex);
+                return false;
+            }
+            D3D11_BOX srcBox{};
+            srcBox.left = 0u;
+            srcBox.top = 0u;
+            srcBox.front = 0u;
+            srcBox.right = pDesc.ByteWidth;
+            srcBox.bottom = 1u;
+            srcBox.back = 1u;
+            context->CopySubresourceRegion(
+                sharedGpuSlots_[match.slotIndex].buf[match.curBufIdx].Get(), 0u,
+                0u, 0u, 0u,
+                paletteBuf.Get(), 0u, &srcBox);
+            ++stats_.sharedPoolCopies;
+        }
+
+        if (!match.hit) {
+            return false;
+        }
+        auto& prevSrv = sharedGpuSlots_[match.slotIndex].srv[match.prevBufIdx];
+        if (!prevSrv || sharedGpuSlots_[match.slotIndex].byteWidth[match.prevBufIdx] != pDesc.ByteWidth) {
+            ++stats_.rejectPrevSrvMissing;
+            return false;
+        }
+        bindPrev = prevSrv.Get();
     } else {
-        ++stats_.ringMisses;
-    }
-    if (match.evicted) {
-        ++stats_.ringEvictions;
-    }
-    if (match.slotIndex >= gpuSlots_.size()) {
-        return false;
-    }
+        // Small per-character bone-palette buffer: key by draw identity in PaletteRingCache.
+        SkinnedDrawKey key{};
+        key.vsHash = entry->vsHash;
+        key.vbIbHash = hashBoundIaBuffers(context);
+        key.indexCount = indexCount;
+        key.startIndex = startIndex;
+        key.baseVertex = baseVertex;
+        key.instanceCount = instanceCount;
+        key.paletteByteWidth = pDesc.ByteWidth;
+        key.paletteStrideBytes = pDesc.StructureByteStride;
 
-    // Snapshot current-frame bone palette for next frame (N+1).
-    if (!ensureGpuSlotBuffer(device.Get(), match.slotIndex, match.curBufIdx,
-                             pDesc.ByteWidth, pDesc.StructureByteStride)) {
-        return false;
-    }
-    D3D11_BOX srcBox{};
-    srcBox.left = 0u;
-    srcBox.top = 0u;
-    srcBox.front = 0u;
-    srcBox.right = pDesc.ByteWidth;
-    srcBox.bottom = 1u;
-    srcBox.back = 1u;
-    context->CopySubresourceRegion(
-        gpuSlots_[match.slotIndex].buf[match.curBufIdx].Get(), 0u,
-        0u, 0u, 0u,
-        paletteBuf.Get(), 0u, &srcBox);
+        const auto match = ringCache_.recordAndMatch(key);
+        if (match.hit) {
+            ++stats_.ringHits;
+        } else {
+            ++stats_.ringMisses;
+        }
+        if (match.evicted) {
+            ++stats_.ringEvictions;
+        }
+        if (match.slotIndex >= gpuSlots_.size()) {
+            return false;
+        }
 
-    // First frame or mismatch -> fail-open (original VS + residual_flow_pass handles frame 0).
-    if (!match.hit) {
-        return false;
-    }
+        // Snapshot current-frame bone palette for next frame (N+1).
+        if (!ensureGpuSlotBuffer(device.Get(), gpuSlots_, totalGpuPoolBytes_,
+                                 PaletteRingCache::kDefaultMaxPoolBytes,
+                                 match.slotIndex, match.curBufIdx,
+                                 pDesc.ByteWidth, pDesc.StructureByteStride)) {
+            return false;
+        }
+        D3D11_BOX srcBox{};
+        srcBox.left = 0u;
+        srcBox.top = 0u;
+        srcBox.front = 0u;
+        srcBox.right = pDesc.ByteWidth;
+        srcBox.bottom = 1u;
+        srcBox.back = 1u;
+        context->CopySubresourceRegion(
+            gpuSlots_[match.slotIndex].buf[match.curBufIdx].Get(), 0u,
+            0u, 0u, 0u,
+            paletteBuf.Get(), 0u, &srcBox);
 
-    auto& prevSrv = gpuSlots_[match.slotIndex].srv[match.prevBufIdx];
-    if (!prevSrv || gpuSlots_[match.slotIndex].byteWidth[match.prevBufIdx] != pDesc.ByteWidth) {
-        ++stats_.rejectPrevSrvMissing;
-        return false;
+        // First frame or mismatch -> fail-open (original VS + residual_flow_pass handles frame 0).
+        if (!match.hit) {
+            return false;
+        }
+
+        auto& prevSrv = gpuSlots_[match.slotIndex].srv[match.prevBufIdx];
+        if (!prevSrv || gpuSlots_[match.slotIndex].byteWidth[match.prevBufIdx] != pDesc.ByteWidth) {
+            ++stats_.rejectPrevSrvMissing;
+            return false;
+        }
+        bindPrev = prevSrv.Get();
     }
 
     outOverride.context = context;
     outOverride.originalVs = boundVs;
     context->VSGetShaderResources(kPrevPaletteSlot, 1u, &outOverride.originalPrevSrv);
 
-    ID3D11ShaderResourceView* bindPrev = prevSrv.Get();
     context->VSSetShaderResources(kPrevPaletteSlot, 1u, &bindPrev);
     context->VSSetShader(entry->clonedVs.Get(), nullptr, 0u);
     outOverride.active = true;
