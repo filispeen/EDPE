@@ -9,8 +9,19 @@ void SetPrimaryD3D11Device(ID3D11Device* device, ID3D11DeviceContext* context = 
 void ResetPrimaryD3D11Device();
 void ObserveDxgiFactory(REFIID iid, void* factory);
 void ObserveDxgiSwapChain(IDXGISwapChain* swap_chain);
+void ObserveDxgiFactory(REFIID iid, void* factory);
 void EnsureRenderDocFactoryHooked();
 void syncConfigOnce();
+
+struct ObservedSwapChainPresentInfo {
+    bool flipUpgraded = false;
+    bool nativeFlipModel = false;
+    bool tearingEnabled = false;
+    UINT bufferCount = 0;
+    bool exclusiveFullscreen = false;
+};
+ObservedSwapChainPresentInfo GetObservedSwapChainPresentInfo();
+int& edpeSwapChainFlipMutationDepth();
 
 namespace edpe {
 void installD3D11Hooks();

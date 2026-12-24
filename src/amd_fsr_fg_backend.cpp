@@ -1,5 +1,6 @@
 #include "amd_fsr_fg_backend.h"
 
+#include "amd_antilag2_dx12_backend.h"
 #include "amd_fsr_fg_logic.h"
 #include "guarded_call.h"
 #include "log.h"
@@ -77,11 +78,16 @@ struct AmdFsrFgBackend::Impl {
     bool debugTearLines = false;
     bool debugPacingLines = false;
     bool debugView = false;
+    AmdAntiLag2D3D12Backend* antiLag2 = nullptr;
+    bool antiLag2Enabled = false;
+    std::atomic<bool> antiLag2Abandoned{false};
 
     uint32_t activeWidth = 0;
     uint32_t activeHeight = 0;
     uint32_t fgMaxRenderW = 0;
     uint32_t fgMaxRenderH = 0;
+    uint32_t lastRenderW = 0;
+    uint32_t lastRenderH = 0;
     DXGI_FORMAT activeBackbufferFmt = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT activeHudlessFmt = DXGI_FORMAT_UNKNOWN;
     bool activeIsHdr = false;
@@ -159,6 +165,8 @@ struct AmdFsrFgBackend::Impl {
             activeHeight = 0;
             fgMaxRenderW = 0;
             fgMaxRenderH = 0;
+            lastRenderW = 0;
+            lastRenderH = 0;
             activeHudlessFmt = DXGI_FORMAT_UNKNOWN;
             asyncWorkloadsSupported = false;
             hasRegisteredUiState = false;
@@ -176,6 +184,11 @@ struct AmdFsrFgBackend::Impl {
         cfg.HUDLessColor = FfxApiResource{};
         callFfxGuarded(L"ffxConfigure(FrameGeneration disable)", &faulted,
                        [&] { return ffx.Configure(&fgCtx, &cfg.header); });
+
+        if (!antiLag2Abandoned.load(std::memory_order_acquire) &&
+            antiLag2 && presenter && presenter->swapChain()) {
+            antiLag2->registerWithFsrSwapChain(presenter->swapChain(), false);
+        }
 
         if (swapChainCtx && !faulted) {
             ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 uiCfg{};
@@ -195,6 +208,8 @@ struct AmdFsrFgBackend::Impl {
         activeHeight = 0;
         fgMaxRenderW = 0;
         fgMaxRenderH = 0;
+        lastRenderW = 0;
+        lastRenderH = 0;
         activeHudlessFmt = DXGI_FORMAT_UNKNOWN;
         asyncWorkloadsSupported = false;
         hasRegisteredUiState = false;
@@ -613,6 +628,9 @@ bool AmdFsrFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->initialized || !impl_->presenter || !cmdList || impl_->faulted) return false;
     if (!enabled) {
+        if (impl_->antiLag2 && impl_->presenter && impl_->presenter->swapChain()) {
+            impl_->antiLag2->registerWithFsrSwapChain(impl_->presenter->swapChain(), false);
+        }
         if (!impl_->fgCtx) {
             return true;
         }
@@ -718,6 +736,14 @@ bool AmdFsrFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     prep.jitterOffset = {inputs.jitterX, inputs.jitterY};
     prep.motionVectorScale = {inputs.motionScaleX, inputs.motionScaleY};
     prep.frameTimeDelta = inputs.frameTimeMs;
+    const bool renderSizeChanged =
+        (impl_->lastRenderW != 0 && impl_->lastRenderH != 0) &&
+        (impl_->lastRenderW != inputs.renderWidth || impl_->lastRenderH != inputs.renderHeight);
+    if (renderSizeChanged) {
+        impl_->forceResetNext = true;
+    }
+    impl_->lastRenderW = inputs.renderWidth;
+    impl_->lastRenderH = inputs.renderHeight;
     prep.reset = inputs.reset || impl_->forceResetNext;
     // FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED | FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE:
     // FidelityFX swaps near/far for reversed-infinite depth (cameraNear=FLT_MAX, cameraFar=nearPlane).
@@ -740,6 +766,13 @@ bool AmdFsrFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     prep.cameraForward[0] = camMats.forward.x;
     prep.cameraForward[1] = camMats.forward.y;
     prep.cameraForward[2] = camMats.forward.z;
+
+    if (impl_->antiLag2 && impl_->presenter && impl_->presenter->swapChain()) {
+        impl_->antiLag2->registerWithFsrSwapChain(impl_->presenter->swapChain(), impl_->antiLag2Enabled);
+        if (impl_->antiLag2Enabled) {
+            impl_->antiLag2->markEndOfFrameRendering();
+        }
+    }
 
     const ffxReturnCode_t prepRc = callFfxGuarded(L"ffxDispatch(PrepareV2)", &impl_->faulted,
                                                   [&] { return impl_->ffx.Dispatch(&impl_->fgCtx, &prep.header); });
@@ -775,6 +808,23 @@ void AmdFsrFgBackend::setDebugFlags(bool tearLines, bool pacingLines, bool debug
     impl_->debugTearLines = tearLines;
     impl_->debugPacingLines = pacingLines;
     impl_->debugView = debugView;
+}
+
+void AmdFsrFgBackend::abandonAntiLag2ForProcessExit() {
+    if (!impl_) return;
+    impl_->antiLag2Abandoned.store(true, std::memory_order_release);
+}
+
+void AmdFsrFgBackend::setAntiLag2Backend(AmdAntiLag2D3D12Backend* backend, bool enabled) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->antiLag2 && impl_->antiLag2 != backend && impl_->presenter && impl_->presenter->swapChain()) {
+        impl_->antiLag2->registerWithFsrSwapChain(impl_->presenter->swapChain(), false);
+    }
+    impl_->antiLag2 = backend;
+    impl_->antiLag2Enabled = (backend != nullptr) && enabled;
+    if (!impl_->antiLag2Enabled && backend && impl_->presenter && impl_->presenter->swapChain()) {
+        backend->registerWithFsrSwapChain(impl_->presenter->swapChain(), false);
+    }
 }
 
 void AmdFsrFgBackend::setDebugView(bool enabled) {

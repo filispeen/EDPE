@@ -1,8 +1,8 @@
 # EDPE Runtime Subsystems, Platform Hardening & Configuration Reference
 
-**Date:** 2026-11-28  
-**Scope:** Upstream Cobra Camera Injection, CB Map Bounce Pool, Sampler Mip Bias, Post-Upscale Sharpening, Native 3-Layer `UiLayer`, Async Game FPS Limiter, Custom Loading Screen Mesh, Platform Hardening, and complete `edpe.ini` reference.  
-**Status:** `VERIFIED` (Directly audited against `src/` on branch `feat/TAAv2`).
+**Updated:** 2026-12-18 (initial audit: 2026-11-28)  
+**Scope:** Upstream Cobra Camera Injection, CB Map Bounce Pool, Sampler Mip Bias, Post-Upscale Sharpening, Native 3-Layer `UiLayer`, Low-Latency Framework & Game FPS Limiter, Custom Loading Screen Mesh, Platform Hardening, and complete `edpe.ini` reference.  
+**Status:** `VERIFIED` (Directly audited against `src/` on branch `feat/phase-17`).
 
 ---
 
@@ -11,8 +11,10 @@
 Alongside D3D11 constant-buffer jitter injection (`observedUnmap` on 5376-byte `CB0` and 192/208-byte `cb0`), EDPE supports an optional **upstream Cobra engine camera injection route** controlled by `[Jitter] Mode = auto | d3d11 | upstream`:
 
 - **Target Sites (`EliteDangerous64.exe`):**
-  - Odyssey 4.5.0.0 ("Law & Disorder", build 337337): `kViewConstRefreshEntryRva45 = 0x0594B10` (view-constant refresh entry, camera in `R8`)
-  - Odyssey <= 4.4 (legacy fallback): `kViewConstRefreshEntryRvaLegacy = 0x05921F0` (view-constant refresh entry, camera in `RCX`) and `kViewConstRefreshSiteRva = 0x0592300`
+  - Odyssey 4.5.x (build `337764`, primary): `kViewConstRefreshEntryRva337764 = 0x0594B70` (view-constant refresh entry, camera in `R8`)
+  - Odyssey 4.5.x (build `337574`): `kViewConstRefreshEntryRva337574 = 0x0594BB0` (camera in `R8`)
+  - Odyssey 4.5.0.0 ("Law & Disorder", build `337337`): `kViewConstRefreshEntryRva45 = 0x0594B10` (camera in `R8`)
+  - Odyssey `<= 4.4` (legacy fallback): `kViewConstRefreshEntryRvaLegacy = 0x05921F0` (camera in `RCX`) and `kViewConstRefreshSiteRva = 0x0592300`
 - **Fail-Open Safety (`WriteFaultTracker`):** Tracks write faults across a sliding **5,000 ms** window. Reaching `kThreshold = 8` faults permanently stands down upstream injection (`g_gate = 0`) and automatically falls back to the D3D11 constant-buffer injection path.
 - **Clean Unjitter Flush (`InjectedCameraSet`):** A zero-allocation bounded set (`kCapacity = 16`) records every camera pointer that received transient upstream jitter. On the first non-injected refresh (jitter off, stand-down, or map/FSS `GuiFocus 6..9`), `consumeForFlush()` raises Cobra's dirty bits (`0x4 | 0x8` at `camera + 0x250`) once so Cobra recomputes a clean unjittered projection matrix.
 - **Shader Classification Constants:** Identifies deferred lighting (`VS 0x7E38A6AA1269C901`, `PS 0x7CECABDE34FFBE9E`) and full-screen map/holo-canvas shaders (`VS 0xF576B509683F05FC` / legacy `0x12382D2EA45E9632`, `PS 0x855C469156AB997F`, `VS 0x9B1195D037242B7A` / legacy `0xC31238331D8AC3D4`).
@@ -66,11 +68,11 @@ Replaces simple diff-only UI extraction with live native-resolution draw redirec
 
 ---
 
-## 5. Asynchronous Post-`Present` Game FPS Limiter (`src/frame_limiter.h/.cpp`)
+## 5. Low-Latency Framework & Post-`Present` Game FPS Limiter (`src/latency_manager.h/.cpp`, `src/frame_limiter.h/.cpp`)
 
-- **Purpose:** Caps rendered simulation/game FPS (`[FrameLimiter] GameFpsLimit`, range `10.0..500.0` FPS, `0 = Off`) cleanly without interfering with Frame Generation interpolation or causing stutter catch-up bursts.
-- **Placement:** Runs at the tail of `Present()` so the GPU and any Frame Generation pass work on frame $N$ while the game thread sleeps until the next frame $N+1$ input/simulation boundary.
-- **Precision Pacing:** Uses Win32 `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` (spin margin `1.5 ms`; fallback `2.5 ms`; minimum kernel sleep `0.5 ms`; periodic phase rebase every `65,536` frames). Exposes live telemetry via `FrameLimiterStats` (`lastWaitMs`, `lastFrameOverrun`, `highResTimer`, `pacedFramesTotal`, `overrunFramesTotal`).
+- **Single-Owner Pacing Arbiter (`LatencyManager`):** Resolves one authoritative sleep/cap owner per frame (zero double-sleep invariant) across Streamline Reflex (`DLSS-G`), standalone `ILatencyBackend` (`NvidiaReflexD3D11Backend` via dynamic `nvapi64.dll` and `AmdAntiLag2D3D11Backend` via header-only `ffx_antilag2_dx11.h`), `FrameLimiter`, and automatic stand-down (`DXGI_PRESENT_TEST`, loading screens, pause/modal menus, occluded windows, and sustained `< 15 FPS` watchdog).
+- **Native D3D11 Flip Model (`src/d3d11_flip_model.h`) & Queue Cap (`src/max_frame_latency.h/.cpp`):** Upgrades Borderless D3D11 swapchains to `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `ALLOW_TEARING` by default on supported Windows 10 1607+/11 (`[Latency] D3D11FlipModel=1`, `FlipBufferCount=2..3`, auto-bypassed on older Windows, Wine/Proton, and RenderDoc) and provides a fallback `IDXGIDevice1::SetMaximumFrameLatency` hook (`[Latency] MaxFrameLatency=0..3`, automatically restored to Cobra's value when Reflex, Anti-Lag 2, or FG is active).
+- **Precision Game FPS Limiter & VRR Auto-Cap (`FrameLimiter`):** Caps rendered simulation/game FPS (`[FrameLimiter] GameFpsLimit`, range `10.0..500.0` FPS, `0 = Off`) using Win32 `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` (spin margin `1.5 ms`; fallback `2.5 ms`; minimum kernel sleep `0.5 ms`; periodic phase rebase every `65,536` frames), with optional VRR-safe auto-capping (`[FrameLimiter] VrrAutoCap=1`, dividing by FG multiplier) and loading stand-down (`StandDownOnLoading=1`).
 
 ---
 
@@ -100,40 +102,51 @@ Replaces simple diff-only UI extraction with live native-resolution draw redirec
 
 | Section | Key | Default | Description |
 | :--- | :--- | :---: | :--- |
-| `[Upscaler]` | `Backend` | `0` | `0`=Native (Bypass), `1`=NVIDIA DLSS/DLAA, `2`=AMD FSR 3.1.2, `3`=TAAv2 |
+| `[Upscaler]` | `Backend` | `0` | `0`=Native (Bypass), `1`=NVIDIA DLSS/DLAA, `2`=AMD FSR 3.1.2, `3`=Modded TAA (TAAv2), `4`=TAA, `5`=AMD FSR 4.1.2, `6`=DittoSR 0.7.0, `7`=Intel XeSS 3.0.2 |
 | `[Upscaler]` | `Mode` | `0` | `0`=Native, `1`=Native AA, `2`=Quality, `3`=Balanced, `4`=Performance, `5`=Ultra Performance |
-| `[Upscaler]` | `Preset` | `0` | NVIDIA DLSS preset (`0`=Auto, `E`, `J`, `K`, `L`, `M`) |
-| `[Upscaler]` | `AutoSyncEliteConfig` | `1` | Auto-sync Elite `Custom.4.4.fxcfg` `<SSAAMultiplier>` |
+| `[Upscaler]` | `Preset` | `0` | NVIDIA DLSS preset (`0`=Auto, `5`=E, `10`=J, `11`=K, `12`=L, `13`=M) |
+| `[Upscaler]` | `AutoSyncEliteConfig` | `1` | Auto-sync Elite `Custom.*.fxcfg` `<SSAAMultiplier>` |
 | `[Upscaler]` | `PreserveNativeUi` | `1` | Separate and composite native-resolution UI (`UiLayer` / `UiCompositePass`) |
 | `[Upscaler]` | `PreserveCockpitHud` | `1` | Intercept and composite cockpit holographic HUD at native resolution |
+| `[Upscaler]` | `BloomDither` | `1` | TPDF IGN bloom dithering before 8-bit output (`tonemap_dither.h`) |
 | `[Upscaler]` | `HdrInput` | `0` | Feed linear HDR pre-tonemap scene color to upscaler when supported |
-| `[Upscaler]` | `Sharpness` | `0.0` | Post-upscale sharpening strength |
+| `[Upscaler]` | `Sharpness` | `0.0` | Post-upscale sharpening strength (`0.0..1.0`) |
 | `[Upscaler]` | `FsrVelocityFactor` | `0.50` | AMD FSR 3.1.2 `FVELOCITYFACTOR` (`0.0..1.0`) |
 | `[Upscaler]` | `MipLodBiasOffset` | `0.00` | Additional user offset added to automatic `MipLODBias` (`-2.0..+2.0`) |
 | `[TAA]` | `MinAlpha` / `MaxAlpha` | `0.045` / `0.25` | TAAv2 temporal blend weight bounds |
 | `[TAA]` | `BaseGamma` / `LockMaxGamma` | `1.25` / `2.25` | TAAv2 variance-clipping bounds |
 | `[TAA]` | `RcasSharpness` | `0.30` | TAAv2 non-feedback Post-RCAS sharpness |
 | `[TAA]` | `ForceAniso16x` | `1` | Force 16× anisotropic filtering on eligible samplers while TAAv2 is active |
-| `[TAA]` | `DebugView` | `0` | TAAv2 debug view (`0`=Off, `1`=Disocclusion, `2`=ThinFeatureLock, `3`=LumaInstability, `4`=SampleCount) |
+| `[TAA]` | `DebugView` | `0` | TAAv2 debug view (`DEV=1`: `0`=Off, `1`=Disocclusion, `2`=ThinFeatureLock, `3`=LumaInstability, `4`=SampleCount) |
+| `[DittoSR]` | `Preset` / `FrameWeight` / `Sharpness` / `SharpenMode` / `AntiShimmer` / `History10Bit` / `DebugView` | `0` / `1.00` / `0.60` / `0` / `-1.00` / `0` / `0` | Native D3D11 SM 5.0 DittoSR 0.7.0 reconstruction, sharpening (`0`=CAS, `1`=RCAS, `2`=Off), and `DEV=1` debug view controls |
 | `[FrameGeneration]` | `Backend` | `0` | `0`=Off, `1`=AMD FSR Frame Generation, `2`=NVIDIA DLSS-G |
-| `[FrameGeneration]` | `Multiplier` | `2` | Target FG multiplier (`2`..capability max) |
-| `[FrameGeneration]` | `DynamicMfg` / `DynamicTargetFps` | `0` / `0.0` | NVIDIA Dynamic Multi Frame Generation toggle & target FPS |
-| `[FrameGeneration]` | `ReflexBoost` | `0` | Enable Reflex Boost when Streamline FG is active |
+| `[FrameGeneration]` | `Multiplier` | `2` | Target FG multiplier (`2..4`, capability-gated) |
+| `[FrameGeneration]` | `DynamicMfg` / `DynamicTargetFps` | `0` / `0.0` | NVIDIA Dynamic Multi Frame Generation toggle & target FPS (`0..1000`) |
+| `[FrameGeneration]` | `ReflexBoost` / `DilateMvec` / `DlssgPreset` | `0` / `0` / `3` | Streamline Reflex Boost, FG motion-vector dilation, and DLSS-G preset (`1`=A, `2`=B, `3`=C default) |
 | `[FrameLimiter]` | `GameFpsLimit` | `0.0` | Async post-`Present` Game FPS cap (`0`=Off, `10..500`) |
+| `[FrameLimiter]` | `VrrAutoCap` / `StandDownOnLoading` | `0` / `1` | Automatic VRR-safe cap below display refresh rate (divided by FG multiplier) and loading-screen stand-down |
+| `[Latency]` | `Mode` | `0` | Standalone Low Latency (`0`=Off, `1`=On [NVAPI Reflex / AMD Anti-Lag 2], `2`=On+Boost [NVIDIA; syncs `ReflexBoost=1`]) |
+| `[Latency]` | `D3D11FlipModel` / `FlipBufferCount` | `1` (Win10 1607+/11) / `2` | Native D3D11 Flip Model (`PRES-01`) in Borderless (auto-bypassed on older Windows/Wine/RenderDoc) & buffer count (`2..3`) |
+| `[Latency]` | `MaxFrameLatency` / `FlashIndicator` | `0` / `0` | `IDXGIDevice1::SetMaximumFrameLatency` fallback (`0`=game default, `1..3`, Windows-only) & `DEV=1` Reflex Flash Indicator |
 | `[Jitter]` | `Enabled` / `InvertX` / `InvertY` / `SwapXY` / `Scale` | `1` / `0` / `0` / `0` / `1.0` | Subpixel Halton jitter controls |
 | `[Jitter]` | `PhaseCount` | `8` | Base Halton phase count (auto-scaled upward for Super Resolution / TAAv2) |
 | `[Jitter]` | `Mode` | `auto` | Injection route: `auto` (Upstream Cobra -> D3D11 CB fallback), `d3d11`, `upstream` |
 | `[Jitter]` | `LogEnabled` / `LogInterval` / `LogFlushMs` | `0` / `10` / `1000` | Jitter logger controls |
-| `[Jitter]` | `DebugView` / `DebugSensitivity` / `DebugThreshold` / `DebugMode` | `0` / `1.5` / `0.02` / `0` | Subpixel jitter debug pass settings (`F8`/`F9`) |
+| `[Jitter]` | `DebugView` / `DebugSensitivity` / `DebugThreshold` / `DebugMode` | `0` / `1.5` / `0.02` / `0` | Subpixel jitter debug pass settings (`F5 -> Debug -> Debug View` / `F9` when `DEV=1`) |
 | `[HUD]` | `DebugView` / `DebugOpacity` / `DebugThreshold` / `DebugMode` | `0` / `1.0` / `0.02` / `0` | Cockpit HUD & UI debug view (`0..4`) |
 | `[Motion]` | `ZeroMotion` / `InvertX` / `InvertY` / `Scale` | `0` / `0` / `0` / `1.0` | Motion vector debug/tuning overrides |
-| `[Motion]` | `ResidualFlow` | `0` | Enable sparse coarse-to-fine residual optical flow pass (Modded TAA / AMD FSR only; bypassed on DLSS) |
+| `[Motion]` | `ResidualFlow` / `StationMotion` | `0` / `1` | Sparse coarse-to-fine residual optical flow (Modded TAA / AMD FSR only) and rotating starport motion tracking |
 | `[Motion]` | `EmissiveReactive` / `EmissiveReactiveScale` | `1` / `0.85` | Enable and scale emissive RTV3 reactive mask contribution |
+| `[Optimizations]` | `OptimizedStations` / `OptimizedStationSunShadows` | `1` / `1` | Build-gated hangar exterior culling and D16 sun shadow cascade skip while sealed inside a closed hangar |
 | `[Overlay]` | `ShowPerfOverlay` / `Corner` / `Scale` / `UiScale` / `PosX` / `PosY` | `0` / `0` / `1.0` / `1.0` / `-1` / `-1` | Performance Telemetry HUD (`F7`) & Dear ImGui (`F5`) scaling/position |
 | `[Overlay]` | `MenuPosX` / `MenuPosY` / `MenuWidth` / `MenuHeight` | `-1.0` | Persisted `F5` menu geometry |
-| `[Overlay]` | `CaptureOverlayInComparison` / `EnableProfiler` / `DEV` | `0` / `0` / `0` | Benchmark HUD stamp, sub-pass profiler, Developer Mode (`F8`/`F9`) |
+| `[Overlay]` | `CaptureOverlayInComparison` / `EnableProfiler` / `DEV` | `0` / `0` / `0` | Benchmark HUD stamp, sub-pass profiler, Developer Mode (`F5 -> Tuning`, `F5 -> Debug -> Debug View`, `F9`) |
+| `[Appearance]` | `Preset` / `ColorTheme` / `ColorMode` / `CustomColors` / `Menu*` / `Hud*` / `Frost*` | `0` / `1` / `0` / `0` | F5/F7 UI appearance presets, colors, Kawase frosted-glass blur, and modular layout overrides (`ui_theme.cpp`) |
 | `[Pipeline]` | `DebugView` / `MapBounceMode` | `0` / `auto` | Pipeline debug view & CB `Map(WRITE_DISCARD)` bounce mode (`auto`/`on`/`off`) |
 | `[RenderDoc]` | `EnableAnnotations` / `ForceAnnotations` | `1` / `0` | D3D11/D3D12/Vulkan debug markers (`ForceAnnotations=1` forces markers even without `renderdoc.dll`) |
 | `[Input]` | `WrapDirectInputMouse` / `WrapDirectInputKeyboard` | `1` / `1` (`0` on Wine) | DirectInput8 isolation when ImGui menu is open |
-| `[Proxy]` | `ChainDxgiDll` | *(empty)* | Optional chained DXGI DLL (e.g. `ReShade64.dll`) loaded via `LoadChainedOrSystemDll` |
+| `[Proxy]` | `ChainDxgiDll` | *(empty)* | Optional chained DXGI DLL (e.g. `dxgi_reshade.dll`) loaded via `LoadChainedOrSystemDll` |
 | `[LoadingScreen]` | `DancerEnabled` / `DancerSpin` / `DancerAllHolograms` / `DancerSpeed` | `1` / `1` / `0` / `1.0` | Custom animated loading-screen hologram mesh replacer controls |
+| `[Diagnostics]` | `CameraTrace` / `CameraTraceMaxFrames` / `CameraTraceMvReadback` / `CameraTraceOnFootOnly` | `0` / `300` / `0` / `1` | Frame-by-frame camera/MV trace logging (also overridable via `EDPE_CAMERA_TRACE*` env vars) |
+| `[Discord]` | `Enabled` / `ShowDetails` | `1` / `0` | Discord Rich Presence integration and upscaler/resolution detail toggle |
+| `[Update]` | `CheckForUpdates` / `Nexus` | `1` / `0` | Startup update checker (`0`=GitHub Releases, `1`=Nexus Mods; `F1` opens download page during 7s popup) |

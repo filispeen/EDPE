@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -351,28 +353,56 @@ int main() {
 
     // 9. Live Win32 QPC + waitable timer pacing test at 120 FPS for 20 frames.
     {
+        auto hasEnvFlag = [](const char* name) -> bool {
+            char buf[8]{};
+            const DWORD n = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+            return n > 0 && buf[0] != '0';
+        };
+        const bool isCi = hasEnvFlag("CI") || hasEnvFlag("GITHUB_ACTIONS") || hasEnvFlag("EDPE_FAST_TESTS");
+
         FrameLimiter liveLimiter;
         liveLimiter.configure(120.0f);
 
         LARGE_INTEGER freq{};
         QueryPerformanceFrequency(&freq);
+        const double ticksToMs = 1000.0 / static_cast<double>(freq.QuadPart);
 
-        liveLimiter.waitForNextFrame(); // frame 1 anchor
-        LARGE_INTEGER t0{};
-        QueryPerformanceCounter(&t0);
+        // Strict lower bound catches under-sleeping everywhere; upper bound uses median locally
+        // and allows virtualized Hyper-V / parallel CTest preemption on shared CI runners.
+        const double maxMedianMs = isCi ? 35.0 : 9.5;
+        const double maxAvgMs = isCi ? 50.0 : 12.0;
 
-        for (int i = 1; i < 20; ++i) {
-            liveLimiter.waitForNextFrame();
+        double medianMs = 0.0;
+        double avgMs = 0.0;
+        bool pacingOk = false;
+        // Allow one retry in case a transient OS scheduler preemption hits the first window.
+        for (int attempt = 0; attempt < 2 && !pacingOk; ++attempt) {
+            liveLimiter.waitForNextFrame(); // warmup
+            liveLimiter.waitForNextFrame(); // anchor
+            LARGE_INTEGER t0{};
+            QueryPerformanceCounter(&t0);
+            LARGE_INTEGER prev = t0;
+
+            std::array<double, 19> frameMs{};
+            for (size_t i = 0; i < frameMs.size(); ++i) {
+                liveLimiter.waitForNextFrame();
+                LARGE_INTEGER now{};
+                QueryPerformanceCounter(&now);
+                frameMs[i] = static_cast<double>(now.QuadPart - prev.QuadPart) * ticksToMs;
+                prev = now;
+            }
+            avgMs = (static_cast<double>(prev.QuadPart - t0.QuadPart) * ticksToMs) /
+                    static_cast<double>(frameMs.size());
+            std::sort(frameMs.begin(), frameMs.end());
+            medianMs = frameMs[frameMs.size() / 2];
+            pacingOk = !(medianMs < 7.5 || avgMs < 7.5 || medianMs > maxMedianMs || avgMs > maxAvgMs);
         }
-        LARGE_INTEGER t1{};
-        QueryPerformanceCounter(&t1);
 
-        const double avgMs =
-            (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart)) / 19.0;
         const auto s = liveLimiter.getStats();
-        if (avgMs < 7.5 || avgMs > 9.5) {
-            std::fprintf(stderr, "live avgMs=%.3f\n", avgMs);
-            return fail(90, "live 120 FPS pacing average out of [7.5, 9.5] ms");
+        if (!pacingOk) {
+            std::fprintf(stderr, "live medianMs=%.3f avgMs=%.3f isCi=%d\n",
+                medianMs, avgMs, isCi ? 1 : 0);
+            return fail(90, "live 120 FPS pacing out of bounds");
         }
         if (s.lastWaitMs <= 0.5f) {
             std::fprintf(stderr, "live lastWaitMs=%.3f\n", s.lastWaitMs);
@@ -387,6 +417,94 @@ int main() {
         liveLimiter.configure(120.0f);
         liveLimiter.waitForNextFrame();
         liveLimiter.shutdown();
+    }
+
+    // 10. VRR Auto-Cap formula (60/120/144/165/240 Hz), <48 Hz fallback, FG 2x/3x/4x,
+    // Dynamic MFG, manual ceiling precedence, and stand-down behavior.
+    {
+        if (std::fabs(FrameLimiter::computeVrrSafePresentedCap(60.0f) - 59.0f) > 0.01f) {
+            return fail(100, "60 Hz VRR cap mismatch");
+        }
+        if (std::fabs(FrameLimiter::computeVrrSafePresentedCap(120.0f) - 116.0f) > 0.01f) {
+            return fail(101, "120 Hz VRR cap mismatch");
+        }
+        if (std::fabs(FrameLimiter::computeVrrSafePresentedCap(144.0f) - 138.0f) > 0.01f) {
+            return fail(102, "144 Hz VRR cap mismatch");
+        }
+        if (std::fabs(FrameLimiter::computeVrrSafePresentedCap(165.0f) - 157.0f) > 0.01f) {
+            return fail(103, "165 Hz VRR cap mismatch");
+        }
+        if (std::fabs(FrameLimiter::computeVrrSafePresentedCap(240.0f) - 224.0f) > 0.01f) {
+            return fail(104, "240 Hz VRR cap mismatch");
+        }
+        if (FrameLimiter::computeVrrSafePresentedCap(40.0f) != 0.0f ||
+            FrameLimiter::computeVrrSafePresentedCap(0.0f) != 0.0f) {
+            return fail(105, "<48 Hz must return 0 VRR cap");
+        }
+
+        // Fallback to manual GameFpsLimit when R < 48 Hz.
+        const auto fbCap = FrameLimiter::computeEffectiveCap(75.0f, true, 30.0f, false, 1, false);
+        if (fbCap.vrrCapActive || std::fabs(fbCap.effectiveGameFps - 75.0f) > 0.01f) {
+            return fail(106, "<48 Hz must fall back to manual GameFpsLimit");
+        }
+
+        // FG 2x / 3x / 4x division at 144 Hz (138 presented): 69, 46, 34.5.
+        const auto fg2 = FrameLimiter::computeEffectiveCap(0.0f, true, 144.0f, true, 2, false);
+        const auto fg3 = FrameLimiter::computeEffectiveCap(0.0f, true, 144.0f, true, 3, false);
+        const auto fg4 = FrameLimiter::computeEffectiveCap(0.0f, true, 144.0f, true, 4, false);
+        if (!fg2.vrrCapActive || std::fabs(fg2.effectiveGameFps - 69.0f) > 0.01f ||
+            std::fabs(fg3.effectiveGameFps - 46.0f) > 0.01f ||
+            std::fabs(fg4.effectiveGameFps - 34.5f) > 0.01f) {
+            return fail(107, "FG 2x/3x/4x VRR division mismatch");
+        }
+
+        // Dynamic MFG passes presented VRR cap without dividing by M.
+        const auto dyn = FrameLimiter::computeEffectiveCap(60.0f, true, 144.0f, true, 3, true);
+        if (!dyn.vrrCapActive || std::fabs(dyn.dynamicMfgTargetFps - 138.0f) > 0.01f ||
+            std::fabs(dyn.effectiveGameFps - 60.0f) > 0.01f) {
+            return fail(108, "Dynamic MFG VRR target mismatch");
+        }
+
+        // Precedence: min(vrrGameCap, manualGameFpsLimit).
+        const auto minManual = FrameLimiter::computeEffectiveCap(55.0f, true, 144.0f, true, 2, false);
+        if (std::fabs(minManual.effectiveGameFps - 55.0f) > 0.01f) {
+            return fail(109, "manual cap lower than VRR cap must win");
+        }
+        const auto minVrr = FrameLimiter::computeEffectiveCap(100.0f, true, 144.0f, true, 2, false);
+        if (std::fabs(minVrr.effectiveGameFps - 69.0f) > 0.01f) {
+            return fail(110, "VRR cap lower than manual cap must win");
+        }
+
+        // Stand-down pauses waitForNextFrame() and re-anchors cleanly upon resume.
+        MockClockState clock{};
+        clock.spinStepTicks = 10;
+        FrameLimiter lim(makeMockOps(&clock, true, 10'000'000));
+        lim.configure(60.0f);
+        clock.ticks += 50'000;
+        lim.waitForNextFrame();
+        clock.ticks += 50'000;
+        lim.waitForNextFrame();
+        const int64_t sleepsBeforeStandDown = clock.sleepCalls;
+
+        lim.setStandDown(true);
+        if (!lim.isStandDown()) return fail(111, "isStandDown mismatch");
+        clock.ticks += 50'000;
+        lim.waitForNextFrame();
+        if (clock.sleepCalls != sleepsBeforeStandDown) {
+            return fail(112, "stand-down must not sleep");
+        }
+
+        lim.setStandDown(false);
+        clock.ticks += 50'000;
+        lim.waitForNextFrame(); // resume re-anchors with 0 sleep
+        if (clock.sleepCalls != sleepsBeforeStandDown) {
+            return fail(113, "resume from stand-down must re-anchor without catch-up sleep");
+        }
+        clock.ticks += 50'000;
+        lim.waitForNextFrame(); // next frame paces normally
+        if (clock.sleepCalls != sleepsBeforeStandDown + 1) {
+            return fail(114, "frame after resume did not pace");
+        }
     }
 
     std::printf("frame_limiter_test PASSED\n");

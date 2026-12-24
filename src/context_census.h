@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include "skinned_motion_tracker.h"
 
 extern std::atomic<bool> g_is_evaluating_upscaler;
 extern std::atomic<int> g_evaluating_upscaler_depth;
@@ -30,6 +31,7 @@ bool ContextCensusIsObservedSwapChain(IDXGISwapChain* swap_chain);
 void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame, UINT flags);
 void ContextCensusAfterPresent(IDXGISwapChain* swap_chain, UINT flags);
 void ContextCensusAfterOverlay(IDXGISwapChain* swap_chain, UINT flags);
+bool ContextCensusSetInternalOmBypass(bool active);
 void ContextCensusHookDeferredContext(ID3D11DeviceContext* context);
 void ContextCensusHookContext(ID3D11DeviceContext* context);
 void ContextCensusRegisterDevice(ID3D11Device* device, ID3D11DeviceContext* immContext);
@@ -43,6 +45,11 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain);
 void ContextCensusOnResourceCreated(ID3D11Resource* resource);
 void ContextCensusSetResourceCreateHooksActive(bool active);
 void ContextCensusOnVertexShaderCreated();
+void ContextCensusOnPixelShaderCreated();
+void ContextCensusOnSamplerStateCreated();
+void ContextCensusOnRasterizerStateCreated();
+void ContextCensusOnBlendStateCreated();
+void ContextCensusOnDepthStencilStateCreated();
 bool ContextCensusRequestBindSequence();
 bool ContextCensusBindSequenceAvailable();
 bool ContextCensusRequestDepthSnapshot(unsigned index);
@@ -136,8 +143,16 @@ int ContextCensusGetJitterDebugMode();
 
 namespace edpe {
 struct FgSceneSnapshot;
+struct GBufferTrackerDiagnostics;
 }
 bool ContextCensusGetFgSnapshot(edpe::FgSceneSnapshot* outSnapshot);
+
+struct ContextCensusPacingState {
+    bool hasPrimarySceneDepth = false;
+    bool isPauseOrModalMenu = false;
+    bool isLoadingHologram = false;
+};
+ContextCensusPacingState ContextCensusGetPacingState();
 
 // Cockpit HUD & UI Mask Debug View (Full-screen grayscale game scene + amber HUD & cyan UI mask pixels)
 void ContextCensusSetHudDebugView(bool enable);
@@ -154,4 +169,29 @@ void ContextCensusSetHudDebugMode(int mode);
 int ContextCensusGetHudDebugMode();
 float ContextCensusGetHudMaskCoverage();
 unsigned ContextCensusGetHudDrawsReplayed();
+void ContextCensusSetAmortizeSunShadowC2(bool enabled);
+bool ContextCensusGetAmortizeSunShadowC2();
+edpe::SkinnedMotionStats ContextCensusGetSkinnedMotionStats();
 
+// Phase 18.1: DEV=1 G-Buffer Audit Debug View
+void ContextCensusSetGBufferDebugView(bool enable);
+bool ContextCensusGetGBufferDebugView();
+void ContextCensusSetGBufferDebugMode(int mode);
+int ContextCensusGetGBufferDebugMode();
+void ContextCensusSetGBufferNormalEncoding(int encoding);
+int ContextCensusGetGBufferNormalEncoding();
+bool ContextCensusGetGBufferDiagnostics(edpe::GBufferTrackerDiagnostics* outDiag);
+
+// MEM-01 Phase 1 (Read-Only DEV=1 stutter & GPU-04 audit telemetry)
+void ContextCensusMem01SetPostSwapChain(bool active);
+void ContextCensusMem01RecordCreateShader(uint8_t stageKind, size_t bytecodeBytes, double ms);
+void ContextCensusMem01RecordCreateTexture2D(const D3D11_TEXTURE2D_DESC& desc, double ms);
+void ContextCensusMem01RecordCreateBuffer(const D3D11_BUFFER_DESC& desc, double ms);
+
+// Read-only jump/micro-teleport diagnostic trap manual dump (Ctrl+Shift+F9)
+void ContextCensusTriggerJumpTrapManualDump();
+
+#ifdef EDPE_TEST_EXPORTS
+// Bounce-state summary for the developer test module timeline marker (tools/test_module).
+void EdpeDebugBounceSummary(wchar_t* out, size_t count);
+#endif

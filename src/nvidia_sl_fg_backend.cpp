@@ -4,6 +4,7 @@
 #include "guarded_call.h"
 #include "log.h"
 #include "renderdoc_support.h"
+#include "sl_reflex_telemetry.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -36,6 +37,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -718,6 +720,8 @@ struct NvidiaStreamlineFgBackend::Impl {
     bool presetRecreatePending = false;
     bool debugView = false;
     bool forceResetNext = true;
+    uint32_t lastRenderW = 0;
+    uint32_t lastRenderH = 0;
     bool activeInLastEvaluate = false;
     bool renderSubmitActive = false;
     bool probeAttempted = false;
@@ -739,6 +743,11 @@ struct NvidiaStreamlineFgBackend::Impl {
     sl::FrameToken* pendingNextToken = nullptr;
     uint32_t pendingNextFrameIdx = 0;
     bool hasPendingNextToken = false;
+    SlInputSampleGate inputSampleGate;
+    std::atomic<PFun_slPCLSetMarker*> pclSetMarkerForInput{nullptr};
+    mutable std::mutex telemetryMutex;
+    LatencyTelemetry reflexTelemetry{};
+    uint64_t lastReflexStatePollTickMs = 0;
     bool hasCachedDlssgOpts = false;
     sl::DLSSGOptions cachedDlssgOpts{};
     uint64_t setOptionsCount = 0;
@@ -795,6 +804,7 @@ struct NvidiaStreamlineFgBackend::Impl {
                                    : sl::PCLMarker::eSimulationEnd,
                     *self->pendingNextToken);
             }
+            self->inputSampleGate.clearToken();
             self->hasPendingNextToken = false;
             self->pendingNextToken = nullptr;
         }
@@ -880,6 +890,56 @@ struct NvidiaStreamlineFgBackend::Impl {
                     self->pendingNextToken = nextTok;
                     self->pendingNextFrameIdx = nextIdx;
                     self->hasPendingNextToken = true;
+                    // Publish token for lock-free off-thread eInputSample (nextIdx+1 avoids 0).
+                    self->inputSampleGate.publishToken(nextTok, static_cast<uint64_t>(nextIdx) + 1ULL);
+                }
+            }
+        }
+        // Rate-limited slReflexGetState() telemetry poll (every 100 ms on present thread under mutex).
+        if (!self->faulted.load(std::memory_order_acquire) &&
+            self->sl.slReflexGetState && self->snapshot.reflexSupported) {
+            const uint64_t nowTick = GetTickCount64();
+            if (self->lastReflexStatePollTickMs == 0 ||
+                (nowTick - self->lastReflexStatePollTickMs) >= 100ULL) {
+                self->lastReflexStatePollTickMs = nowTick;
+                sl::ReflexState rState{};
+                const sl::Result rRc = callSlGuarded(L"slReflexGetState", &self->faulted, [&] {
+                    return self->sl.slReflexGetState(rState);
+                });
+                if (rRc == sl::Result::eOk) {
+                    constexpr size_t kReportCount = std::size(rState.frameReport);
+                    SlReflexFrameReportSample samples[kReportCount]{};
+                    for (size_t i = 0; i < kReportCount; ++i) {
+                        const auto& src = rState.frameReport[i];
+                        auto& dst = samples[i];
+                        dst.frameID = src.frameID;
+                        dst.inputSampleTime = src.inputSampleTime;
+                        dst.simStartTime = src.simStartTime;
+                        dst.simEndTime = src.simEndTime;
+                        dst.renderSubmitStartTime = src.renderSubmitStartTime;
+                        dst.renderSubmitEndTime = src.renderSubmitEndTime;
+                        dst.presentStartTime = src.presentStartTime;
+                        dst.presentEndTime = src.presentEndTime;
+                        dst.driverStartTime = src.driverStartTime;
+                        dst.driverEndTime = src.driverEndTime;
+                        dst.osRenderQueueStartTime = src.osRenderQueueStartTime;
+                        dst.osRenderQueueEndTime = src.osRenderQueueEndTime;
+                        dst.gpuRenderStartTime = src.gpuRenderStartTime;
+                        dst.gpuRenderEndTime = src.gpuRenderEndTime;
+                        dst.gpuActiveRenderTimeUs = src.gpuActiveRenderTimeUs;
+                        dst.gpuFrameTimeUs = src.gpuFrameTimeUs;
+                    }
+                    LatencyTelemetry tel{};
+                    tel.activeBackend = LatencyBackendKind::NvidiaStreamlineReflex;
+                    tel.available = rState.lowLatencyAvailable;
+                    tel.active = rState.lowLatencyAvailable;
+                    tel.activeMode = self->lowLatencyBoost ? LatencyMode::OnBoost : LatencyMode::On;
+                    tel.ownsFrameCap = self->reflexFrameLimiterActive.load(std::memory_order_relaxed);
+                    tel.flashIndicatorSupported = !rState.flashIndicatorDriverControlled;
+                    parseStreamlineReflexTelemetry(
+                        samples, kReportCount, rState.latencyReportAvailable, tel);
+                    std::lock_guard<std::mutex> tLock(self->telemetryMutex);
+                    self->reflexTelemetry = tel;
                 }
             }
         }
@@ -1218,8 +1278,19 @@ bool NvidiaStreamlineFgBackend::initialize(D3D12ProxyPresenter* presenter) {
     impl_->hasPendingNextToken = false;
     impl_->presenter = presenter;
     impl_->swapChainWrapped = true;
+    impl_->pclSetMarkerForInput.store(
+        impl_->snapshot.pclSupported ? impl_->sl.slPCLSetMarker : nullptr,
+        std::memory_order_release);
+    impl_->inputSampleGate.arm();
+    impl_->lastReflexStatePollTickMs = 0;
+    {
+        std::lock_guard<std::mutex> tLock(impl_->telemetryMutex);
+        impl_->reflexTelemetry = {};
+    }
     impl_->initialized = true;
     impl_->forceResetNext = true;
+    impl_->lastRenderW = 0;
+    impl_->lastRenderH = 0;
     impl_->presetRecreatePending = false;
     g_dlssgRequestedPreset.store(static_cast<uint32_t>(impl_->dlssgPreset), std::memory_order_release);
     impl_->snapshot.requestedPreset = impl_->dlssgPreset;
@@ -1238,6 +1309,12 @@ bool NvidiaStreamlineFgBackend::initialize(D3D12ProxyPresenter* presenter) {
 void NvidiaStreamlineFgBackend::shutdown() {
 #if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->inputSampleGate.beginTeardown();
+    impl_->pclSetMarkerForInput.store(nullptr, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> tLock(impl_->telemetryMutex);
+        impl_->reflexTelemetry = {};
+    }
     if (!impl_->initialized) return;
 
     if (impl_->presenter) {
@@ -1320,6 +1397,8 @@ void NvidiaStreamlineFgBackend::shutdown() {
     impl_->currentToken = nullptr;
     impl_->currentFrameIdx = 0;
     impl_->hasCurrentFrameIdx = false;
+    impl_->lastRenderW = 0;
+    impl_->lastRenderH = 0;
     impl_->pendingNextToken = nullptr;
     impl_->pendingNextFrameIdx = 0;
     impl_->hasPendingNextToken = false;
@@ -1364,6 +1443,7 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     if (impl_->hasPendingNextToken && impl_->pendingNextToken &&
         impl_->pendingNextFrameIdx == frameIdx32) {
         token = impl_->pendingNextToken;
+        impl_->inputSampleGate.clearToken();
         impl_->pendingNextToken = nullptr;
         impl_->hasPendingNextToken = false;
         usedPendingToken = true;
@@ -1498,6 +1578,14 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     consts.depthInverted = sl::Boolean::eTrue;
     consts.cameraMotionIncluded = sl::Boolean::eTrue;
     consts.motionVectors3D = sl::Boolean::eFalse;
+    const bool renderSizeChanged =
+        (impl_->lastRenderW != 0 && impl_->lastRenderH != 0) &&
+        (impl_->lastRenderW != inputs.renderWidth || impl_->lastRenderH != inputs.renderHeight);
+    if (renderSizeChanged) {
+        impl_->forceResetNext = true;
+    }
+    impl_->lastRenderW = inputs.renderWidth;
+    impl_->lastRenderH = inputs.renderHeight;
     consts.reset = (inputs.reset || impl_->forceResetNext) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     consts.orthographicProjection = sl::Boolean::eFalse;
     consts.motionVectorsDilated = mvecDilated ? sl::Boolean::eTrue : sl::Boolean::eFalse;
@@ -1773,7 +1861,9 @@ void NvidiaStreamlineFgBackend::setDlssgPreset(DlssgPreset preset) {
         impl_->snapshot.requestedPreset = clean;
         if (impl_->initialized) {
             impl_->presetRecreatePending = true;
+#if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
             impl_->hasCachedDlssgOpts = false;
+#endif
             impl_->forceResetNext = true;
         }
     }
@@ -1848,12 +1938,51 @@ void NvidiaStreamlineFgBackend::markRenderSubmitStart() {
         return;
     }
     if (!impl_->renderSubmitStartedThisFrame.exchange(true, std::memory_order_acq_rel)) {
+        impl_->inputSampleGate.clearToken();
         callSlGuarded(L"slPCLSetMarker(markRenderSubmitStart)", &impl_->faulted, [&] {
             const sl::Result r1 = impl_->sl.slPCLSetMarker(sl::PCLMarker::eSimulationEnd, *impl_->pendingNextToken);
             if (r1 != sl::Result::eOk) return r1;
             return impl_->sl.slPCLSetMarker(sl::PCLMarker::eRenderSubmitStart, *impl_->pendingNextToken);
         });
     }
+#endif
+}
+
+void NvidiaStreamlineFgBackend::notifyInputSample() {
+#if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
+    if (!impl_ || impl_->faulted.load(std::memory_order_acquire)) {
+        return;
+    }
+    PFun_slPCLSetMarker* fn = impl_->pclSetMarkerForInput.load(std::memory_order_acquire);
+    if (!fn) {
+        return;
+    }
+    impl_->inputSampleGate.dispatchOncePerFrame([&](void* tok, uint64_t /*fid*/) {
+        auto* slTok = static_cast<sl::FrameToken*>(tok);
+        if (slTok && !impl_->faulted.load(std::memory_order_acquire)) {
+            callSlGuarded(L"slPCLSetMarker(eControllerInputSample)", &impl_->faulted, [&] {
+                return fn(sl::PCLMarker::eControllerInputSample, *slTok);
+            });
+        }
+    });
+#endif
+}
+
+LatencyTelemetry NvidiaStreamlineFgBackend::latencyTelemetry() const {
+#if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> tLock(impl_->telemetryMutex);
+    return impl_->reflexTelemetry;
+#else
+    return {};
+#endif
+}
+
+void NvidiaStreamlineFgBackend::abandonForProcessExit() {
+#if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
+    if (!impl_) return;
+    impl_->pclSetMarkerForInput.store(nullptr, std::memory_order_release);
+    impl_->inputSampleGate.abandonForProcessExit();
 #endif
 }
 

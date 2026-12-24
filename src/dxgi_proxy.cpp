@@ -4,6 +4,7 @@
 #include "discord_rpc.h"
 #include "frame_limiter.h"
 #include "log.h"
+#include "max_frame_latency.h"
 #include "mod_compat.h"
 #include "renderdoc_support.h"
 #include "system_dll.h"
@@ -37,8 +38,17 @@ Fn resolveDxgiFactoryProc(HMODULE systemDxgi, const char* name, bool bypassHooks
     return reinterpret_cast<Fn>(GetProcAddress(systemDxgi, name));
 }
 
+// Lazily resolved strictly after DllMain (inside syncConfigOnce / EdpeCreateDXGIFactory*).
+// Preloads and caches system dxgi.dll before loading any chained module, then patches the
+// chained module's local IAT LoadLibrary* imports to prevent recursive dxgi.dll deadlocks.
 HMODULE resolveBackendDxgi() {
     static const HMODULE s_backendDxgi = []() -> HMODULE {
+        // Preload real System32 dxgi.dll before loading a chained DLL. When ReShade is loaded
+        // under a non-"dxgi.dll" filename (e.g. reshade.dll / ReShade64.dll), its DllMain skips
+        // export-module registration and only installs MinHook hooks on System32\dxgi.dll if
+        // System32\dxgi.dll is already loaded; otherwise reshade::hooks::call(CreateDXGIFactory1)
+        // returns nullptr and crashes on RIP=0x0.
+        HMODULE systemDxgi = LoadSystemDll(L"dxgi.dll");
         const auto& cfg = edpe::Config::instance();
         std::wstring chainPath = cfg.chainDxgiDll;
         bool autoDiscovered = false;
@@ -47,12 +57,6 @@ HMODULE resolveBackendDxgi() {
             autoDiscovered = !chainPath.empty();
         }
         if (!chainPath.empty()) {
-            // Preload real System32 dxgi.dll before loading a chained DLL. When ReShade is loaded
-            // under a non-"dxgi.dll" filename (e.g. reshade.dll / ReShade64.dll), its DllMain skips
-            // export-module registration and only installs MinHook hooks on System32\dxgi.dll if
-            // System32\dxgi.dll is already loaded; otherwise reshade::hooks::call(CreateDXGIFactory1)
-            // returns nullptr and crashes on RIP=0x0.
-            HMODULE systemDxgi = LoadSystemDll(L"dxgi.dll");
             bool setReShadeEnv = false;
             if (cfg.reShadeDisableLoadingCheck) {
                 SetEnvironmentVariableW(L"RESHADE_DISABLE_LOADING_CHECK", L"1");
@@ -61,9 +65,11 @@ HMODULE resolveBackendDxgi() {
             std::wstring resolvedPath;
             HMODULE mod = LoadChainedOrSystemDll(L"dxgi.dll", chainPath.c_str(), &resolvedPath);
             if (mod && !resolvedPath.empty()) {
+                const int guardedSlots = edpe::dxgi_chain_guard::installChainLoadLibraryGuard(mod, systemDxgi);
                 const bool isReShade = (GetProcAddress(mod, "ReShadeVersion") != nullptr);
                 edpe::mod_compat::recordDxgiChain(true, resolvedPath, setReShadeEnv, autoDiscovered);
-                std::wstring msg = L"EDPE: chained dxgi.dll -> " + resolvedPath;
+                std::wstring msg = L"EDPE: chained dxgi.dll -> " + resolvedPath +
+                                   L" (IAT LoadLibrary guard slots=" + std::to_wstring(guardedSlots) + L")";
                 if (autoDiscovered) msg += L" (auto-discovered)";
                 if (setReShadeEnv) msg += L" [RESHADE_DISABLE_LOADING_CHECK=1]";
                 if (isReShade && systemDxgi) msg += L" [via System32 hook]";
@@ -72,13 +78,17 @@ HMODULE resolveBackendDxgi() {
                 // systemDxgi enters ReShade's hooks when active and fails open cleanly if hooks were skipped.
                 return (isReShade && systemDxgi) ? systemDxgi : mod;
             }
+            if (mod && systemDxgi && mod == systemDxgi) {
+                FreeLibrary(mod);
+                mod = nullptr;
+            }
             edpe::mod_compat::recordDxgiChain(false, L"", false, false);
             std::wstring warn = L"EDPE: failed to chain dxgi.dll (" + chainPath + L"); falling back to system dxgi.dll";
             EdpeLog(warn.c_str());
-            return mod ? mod : systemDxgi;
+            return systemDxgi ? systemDxgi : mod;
         }
         edpe::mod_compat::recordDxgiChain(false, L"", false, false);
-        return LoadSystemDll(L"dxgi.dll");
+        return systemDxgi;
     }();
     return s_backendDxgi;
 }
@@ -90,6 +100,7 @@ void syncConfigOnce() {
         auto& cfg = edpe::Config::instance();
         cfg.load();
         edpe::FrameLimiter::instance().configure(cfg.gameFpsLimit);
+        edpe::MaxFrameLatencyController::instance().setConfiguredLatency(cfg.latencyMaxFrameLatency);
         edpe::RenderDocBridge::instance().refresh();
         // Preload backend/system DLLs before patching IATs so RenderDoc's LoadLibrary hook
         // does not immediately overwrite EDPE's D3D11 IAT entries.
@@ -103,16 +114,19 @@ void syncConfigOnce() {
         }
         edpe::installD3D11Hooks();
         edpe::mod_compat::scanRuntimeEcosystem(edpe::isRunningUnderWine());
-        if (cfg.syncEliteGraphicsConfig()) {
-            wchar_t msg[200]{};
+        std::wstring syncedConfigFile;
+        if (cfg.syncEliteGraphicsConfig(&syncedConfigFile)) {
+            wchar_t msg[256]{};
+            const wchar_t* fileLabel = syncedConfigFile.empty() ? L"Custom.fxcfg" : syncedConfigFile.c_str();
             const float targetSsaa = edpe::Config::getTargetSsaaMultiplier(cfg.upscalerBackend, cfg.upscaleMode);
             if (targetSsaa < 1.0f) {
                 swprintf_s(msg,
-                    L"EDPE: synced Elite graphics config (SSAAMultiplier=%.6f, UpscalingQuality=0, AAMode=0)",
-                    targetSsaa);
+                    L"EDPE: synced Elite graphics config [%ls] (SSAAMultiplier=%.6f, UpscalingQuality=0, AAMode=0)",
+                    fileLabel, targetSsaa);
             } else {
                 swprintf_s(msg,
-                    L"EDPE: synced Elite graphics config (preserved SSAAMultiplier, UpscalingQuality=0, AAMode=0)");
+                    L"EDPE: synced Elite graphics config [%ls] (preserved SSAAMultiplier, UpscalingQuality=0, AAMode=0)",
+                    fileLabel);
             }
             EdpeLog(msg);
         }

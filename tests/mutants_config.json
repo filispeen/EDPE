@@ -1,0 +1,165 @@
+{
+  "version": 1,
+  "mutants": [
+    {
+      "id": "cam_jitter_sign_x",
+      "suite": "camera_delta",
+      "file": "src/temporal_math.h",
+      "target": "temporal_math_test",
+      "test": "temporal_math",
+      "description": "Invert projectionJitter ndcX sign",
+      "search": "static_cast<float>(2.0 * x / static_cast<double>(width)),",
+      "replace": "static_cast<float>(-2.0 * x / static_cast<double>(width)),"
+    },
+    {
+      "id": "cam_jitter_sign_y",
+      "suite": "camera_delta",
+      "file": "src/temporal_math.h",
+      "target": "temporal_math_test",
+      "test": "temporal_math",
+      "description": "Invert projectionJitter ndcY sign",
+      "search": "static_cast<float>(-2.0 * y / static_cast<double>(height))",
+      "replace": "static_cast<float>(2.0 * y / static_cast<double>(height))"
+    },
+    {
+      "id": "cam_skip_unjitter",
+      "suite": "camera_delta",
+      "file": "src/temporal_math.h",
+      "target": "temporal_math_test",
+      "test": "temporal_math",
+      "description": "Skip X jitter shift in jitterEliteProjectionBlock",
+      "search": "result[base] += jitter.ndcX * source[base + 3];",
+      "replace": "result[base] += 0.0f * source[base + 3];"
+    },
+    {
+      "id": "cam_ndc_y_axis_flip",
+      "suite": "camera_delta",
+      "file": "src/temporal_math.h",
+      "target": "temporal_math_test",
+      "test": "temporal_math",
+      "description": "Flip NDC Y axis in cameraDepthMotion",
+      "search": "const double y = (1.0 - 2.0 * (pixelY + 0.5) / height) * z / now.scaleY;",
+      "replace": "const double y = (2.0 * (pixelY + 0.5) / height - 1.0) * z / now.scaleY;"
+    },
+    {
+      "id": "cam_discontinuity_proj_cut",
+      "suite": "camera_delta",
+      "file": "src/camera_delta.h",
+      "target": "camera_delta_test",
+      "test": "camera_delta",
+      "description": "Break projection-cut reset detection in isCommittedCameraDiscontinuity",
+      "search": "    if (isCameraProjectionCut(current, previous)) return true;",
+      "replace": "    if (isCameraProjectionCut(current, previous)) return false;"
+    },
+    {
+      "id": "cam_discontinuity_rot_cut",
+      "suite": "camera_delta",
+      "file": "src/camera_delta.h",
+      "target": "camera_delta_test",
+      "test": "camera_delta",
+      "description": "Break rotation-cut reset detection in isCommittedCameraDiscontinuity",
+      "search": "    return cameraRotationTrace(current, previous) < 2.414f;",
+      "replace": "    return cameraRotationTrace(current, previous) < -2.414f;"
+    },
+    {
+      "id": "cb_skip_remap_trip",
+      "suite": "cb_map_bounce",
+      "file": "src/cb_map_bounce.h",
+      "target": "cb_map_bounce_test",
+      "test": "cb_map_bounce",
+      "description": "Skip Remap trip on duplicate Map of an already-open resource",
+      "search": "                    tripAndFlushAll(MapBounceTrip::Remap);",
+      "replace": "                    (void)MapBounceTrip::Remap;"
+    },
+    {
+      "id": "cb_wrong_byte_width",
+      "suite": "cb_map_bounce",
+      "file": "src/cb_map_bounce.h",
+      "target": "cb_map_bounce_test",
+      "test": "cb_map_bounce",
+      "description": "Corrupt 5376-byte CB eligibility check in isEligibleByteWidth",
+      "search": "               byteWidth == 5376u;",
+      "replace": "               byteWidth == 5377u;"
+    },
+    {
+      "id": "cb_skip_present_trip",
+      "suite": "cb_map_bounce",
+      "file": "src/cb_map_bounce.h",
+      "target": "cb_map_bounce_test",
+      "test": "cb_map_bounce",
+      "description": "Skip Present trip when mapped slots remain open at frame end",
+      "search": "            tripAndFlushAll(MapBounceTrip::Present);",
+      "replace": "            (void)MapBounceTrip::Present;"
+    },
+    {
+      "id": "cb_skip_unmap_memcpy",
+      "suite": "cb_map_bounce",
+      "file": "src/cb_map_bounce.h",
+      "target": "cb_map_bounce_test",
+      "test": "cb_map_bounce",
+      "description": "Skip flushing cached RAM slot to realPtr in onUnmap",
+      "search": "                const bool contextMismatch = (slot.context != context);\n                void* const dst = slot.realPtr;\n                const uint32_t width = slot.byteWidth;\n                if (base && dst && width > 0 && width <= kMaxByteWidth) {\n                    std::memcpy(dst, base + i * kSlotStride, width);\n                }",
+      "replace": "                const bool contextMismatch = (slot.context != context);\n                void* const dst = slot.realPtr;\n                const uint32_t width = slot.byteWidth;\n                if (base && dst && width > 0 && width <= kMaxByteWidth) {\n                    (void)dst;\n                }"
+    },
+    {
+      "id": "cb_skip_context_mismatch",
+      "suite": "cb_map_bounce",
+      "file": "src/cb_map_bounce.h",
+      "target": "cb_map_bounce_test",
+      "test": "cb_map_bounce",
+      "description": "Ignore Map/Unmap device-context mismatch in onUnmap",
+      "search": "                const bool contextMismatch = (slot.context != context);",
+      "replace": "                const bool contextMismatch = false;"
+    },
+    {
+      "id": "rva_offset_plus_one",
+      "suite": "rva_resolver",
+      "file": "src/rva_resolver.h",
+      "target": "rva_resolver_test",
+      "test": "rva_resolver",
+      "description": "Shift resolved RVA by +1 in scanPdataRange",
+      "search": "        res.rva = lastRva;",
+      "replace": "        res.rva = lastRva + 1u;"
+    },
+    {
+      "id": "rva_skip_pdata_bounds",
+      "suite": "rva_resolver",
+      "file": "src/rva_resolver.h",
+      "target": "rva_resolver_test",
+      "test": "rva_resolver",
+      "description": "Bypass .pdata .text boundary guard in resolveChainedFunctionSpan",
+      "search": "    if (primary.beginAddress < textStart ||\n        primary.endAddress <= primary.beginAddress ||\n        primary.endAddress > textEnd) {\n        return 0u;\n    }",
+      "replace": "    if (false && (primary.beginAddress < textStart ||\n        primary.endAddress <= primary.beginAddress ||\n        primary.endAddress > textEnd)) {\n        return 0u;\n    }"
+    },
+    {
+      "id": "rva_wrong_pattern_mask",
+      "suite": "rva_resolver",
+      "file": "src/rva_resolver.h",
+      "target": "rva_resolver_test",
+      "test": "rva_resolver",
+      "description": "Corrupt masked byte check in matchMaskedPattern",
+      "search": "        if ((code[i] & m) != (pat.bytes[i] & m)) {",
+      "replace": "        if ((code[i] & m) != (pat.bytes[i] & 0x00u)) {"
+    },
+    {
+      "id": "rva_skip_uniqueness_gate",
+      "suite": "rva_resolver",
+      "file": "src/rva_resolver.h",
+      "target": "rva_resolver_test",
+      "test": "rva_resolver",
+      "description": "Disable fail-closed kAmbiguous gate when matchCount >= 2",
+      "search": "    } else if (res.matchCount >= 2u) {",
+      "replace": "    } else if (res.matchCount >= 999u) {"
+    },
+    {
+      "id": "rva_skip_chained_check",
+      "suite": "rva_resolver",
+      "file": "src/rva_resolver.h",
+      "target": "rva_resolver_test",
+      "test": "rva_resolver",
+      "description": "Allow UNW_FLAG_CHAININFO tail chunks to match as primary hooks",
+      "search": "        if (!unwindReadable || chained) {\n            continue;\n        }",
+      "replace": "        if (!unwindReadable && chained) {\n            continue;\n        }"
+    }
+  ]
+}

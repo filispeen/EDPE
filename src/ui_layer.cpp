@@ -1,6 +1,9 @@
 #include "ui_layer.h"
+#include "config.h"
 #include "edhm_hud_compat.h"
 #include "context_census.h"
+#include "guarded_call.h"
+#include "log.h"
 #include "dxbc_fanout.h"
 #include "renderdoc_support.h"
 #include "shader_probe.h"
@@ -18,6 +21,16 @@ namespace edpe {
 
 namespace {
 
+edpe::FaultBudget g_uiLayerFaultBudget("ui_layer", 4u);
+
+void logUiLayerFault(const char* site, const edpe::FaultLocation& loc, bool nowTripped) {
+    wchar_t msg[256]{};
+    edpe::formatFaultBudgetMessage(
+        msg, 256u, site, loc,
+        g_uiLayerFaultBudget.faultCount(), g_uiLayerFaultBudget.maxFaults(), nowTripped);
+    EdpeLog(msg);
+}
+
 inline constexpr char kUiLayerCompositeCsHlsl[] = R"hlsl(
 Texture2D<float4>   tWorld      : register(t0); // Апскейлений 3D світ (після DLSS/FSR/TAA)
 Texture2D<float4>   tUi         : register(t1); // Тонемаплений колір UI (LdrLayer.rgb = T(H))
@@ -25,6 +38,7 @@ Texture2D<float4>   tMult       : register(t2); // Шар мультипліка
 Texture2D<float4>   tHdrUi      : register(t3); // Лінійний HDR-шар UI (RGB = емісія, A = Transmittance T = prod(1 - alpha))
 Texture2D<float4>   tVisorLdr   : register(t4); // Тонемаплена сцена + наекранний шолом (для дельта-композиту)
 Texture2D<float4>   tCleanLdr   : register(t5); // Тонемаплена сцена без шолома
+Texture2D<float4>   tWeaponsLdr : register(t6); // Тонемаплений адитивний шар спалахів зброї та щитів
 SamplerState        sLinear     : register(s0);
 RWTexture2D<float4> uOut        : register(u0); // Вихідний буфер
 
@@ -43,7 +57,9 @@ cbuffer CompositeParams : register(b0) {
     float  ditherScale;
     uint   ditherFrame;
     uint   ditherIsSrgb;
-    float  _ditherPad;
+    uint   hasHdrUi;
+    uint   hasWeaponsLayer;
+    uint3  padWeapons;
 };
 
 float3 ditherLinearToSrgb(float3 c) {
@@ -103,6 +119,7 @@ float3 sampleUiBlackFloor() {
 
 #ifndef EDPE_NO_LDS
 groupshared float4 gsUiWorld[340];
+groupshared float3 gsUiBlackFloor;
 #endif
 
 float4 loadWorldSharpenedLds(int2 p, int2 gtid) {
@@ -154,6 +171,9 @@ float4 loadWorldSharpenedLds(int2 p, int2 gtid) {
 [numthreads(32, 8, 1)]
 void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
 #ifndef EDPE_NO_LDS
+    if (gi == 0u) {
+        gsUiBlackFloor = sampleUiBlackFloor();
+    }
     if (sharpenStrength > 1e-4 && debugView == 0) {
         int2 hi = max(int2(outputSize) - int2(1, 1), int2(0, 0));
         int2 tileOrigin = int2(gid.x * 32u, gid.y * 8u) - int2(1, 1);
@@ -176,12 +196,30 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     if (id.x >= outputSize.x || id.y >= outputSize.y) return;
     int3 p = int3(id.xy, 0);
 
+    // Fast path for visor-only frames (no HDR HUD draws and no multiply layer): skip tHdrUi.Load.
+    if (debugView == 0 && hasHdrUi == 0 && hasMultiply == 0) {
+        float4 worldOnly = loadWorldSharpenedLds(p.xy, int2(gtid.xy));
+        if (hasWeaponsLayer != 0u) {
+            worldOnly.rgb = saturate(worldOnly.rgb + tWeaponsLdr.Load(p).rgb);
+        }
+        if (hasVisorDelta == 2u) {
+            worldOnly.rgb = saturate(worldOnly.rgb + (tVisorLdr.Load(p).rgb - tCleanLdr.Load(p).rgb));
+        } else if (hasVisorDelta != 0u) {
+            float2 uv = (float2(p.xy) + 0.5) / float2(outputSize);
+            worldOnly.rgb = saturate(worldOnly.rgb + (tVisorLdr.SampleLevel(sLinear, uv, 0).rgb - tCleanLdr.SampleLevel(sLinear, uv, 0).rgb));
+        }
+        uOut[id.xy] = float4(applyOutputDither(worldOnly.rgb, float2(id.xy) + 0.5), worldOnly.a);
+        return;
+    }
+
     float4 hdrUi = tHdrUi.Load(p);
     float transmittance = saturate(hdrUi.a);
     float3 mult = (hasMultiply != 0) ? tMult.Load(p).rgb : float3(1.0, 1.0, 1.0);
 
     float3 visorDelta = float3(0.0, 0.0, 0.0);
-    if (debugView == 0 && hasVisorDelta != 0) {
+    if (debugView == 0 && hasVisorDelta == 2u) {
+        visorDelta = tVisorLdr.Load(p).rgb - tCleanLdr.Load(p).rgb;
+    } else if (debugView == 0 && hasVisorDelta != 0u) {
         float2 uv = (float2(p.xy) + 0.5) / float2(outputSize);
         visorDelta = tVisorLdr.SampleLevel(sLinear, uv, 0).rgb - tCleanLdr.SampleLevel(sLinear, uv, 0).rgb;
     }
@@ -190,7 +228,10 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     // повертаємо піксель 3D-світу (плюс дельта шолома, якщо активна) без читання tUi:
     if (debugView == 0 && all(hdrUi.rgb <= 1e-5) && transmittance >= 0.999 && all(mult >= 0.999)) {
         float4 worldOnly = loadWorldSharpenedLds(p.xy, int2(gtid.xy));
-        if (hasVisorDelta != 0) {
+        if (hasWeaponsLayer != 0u) {
+            worldOnly.rgb = saturate(worldOnly.rgb + tWeaponsLdr.Load(p).rgb);
+        }
+        if (hasVisorDelta != 0u) {
             worldOnly.rgb = saturate(worldOnly.rgb + visorDelta);
         }
         uOut[id.xy] = float4(applyOutputDither(worldOnly.rgb, float2(id.xy) + 0.5), worldOnly.a);
@@ -198,7 +239,11 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     }
 
     float4 ui = tUi.Load(p);
+#ifndef EDPE_NO_LDS
+    float3 blackFloor = gsUiBlackFloor;
+#else
     float3 blackFloor = sampleUiBlackFloor();
+#endif
     float3 uiRaw = max(ui.rgb - blackFloor * transmittance, 0.0);
 
     float effUiBrightness = (uiBrightness > 0.0) ? uiBrightness : 1.0;
@@ -220,6 +265,9 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     }
 
     float4 world = loadWorldSharpenedLds(p.xy, int2(gtid.xy));
+    if (hasWeaponsLayer != 0u) {
+        world.rgb = saturate(world.rgb + tWeaponsLdr.Load(p).rgb);
+    }
     float3 cleanMult = all(mult >= 0.999) ? float3(1.0, 1.0, 1.0) : mult;
     float3 atten = transmittance * cleanMult;
     float  minAtten = min(atten.r, min(atten.g, atten.b));
@@ -279,6 +327,7 @@ Texture2D<float4> tMult       : register(t2);
 Texture2D<float4> tHdrUi      : register(t3);
 Texture2D<float4> tVisorLdr   : register(t4);
 Texture2D<float4> tCleanLdr   : register(t5);
+Texture2D<float4> tWeaponsLdr : register(t6);
 SamplerState      sLinear     : register(s0);
 
 cbuffer CompositeParams : register(b0) {
@@ -296,7 +345,9 @@ cbuffer CompositeParams : register(b0) {
     float  ditherScale;
     uint   ditherFrame;
     uint   ditherIsSrgb;
-    float  _ditherPad;
+    uint   hasHdrUi;
+    uint   hasWeaponsLayer;
+    uint3  padWeapons;
 };
 
 float3 ditherLinearToSrgb(float3 c) {
@@ -399,19 +450,39 @@ float4 loadWorldSharpened(int2 p) {
 float4 ps_main(VSOut pin) : SV_Target {
     int3 p = int3(pin.pos.xy, 0);
 
+    // Fast path for visor-only frames (no HDR HUD draws and no multiply layer): skip tHdrUi.Load.
+    if (debugView == 0 && hasHdrUi == 0 && hasMultiply == 0) {
+        float4 worldOnly = loadWorldSharpened(p.xy);
+        if (hasWeaponsLayer != 0u) {
+            worldOnly.rgb = saturate(worldOnly.rgb + tWeaponsLdr.Load(p).rgb);
+        }
+        if (hasVisorDelta == 2u) {
+            worldOnly.rgb = saturate(worldOnly.rgb + (tVisorLdr.Load(p).rgb - tCleanLdr.Load(p).rgb));
+        } else if (hasVisorDelta != 0u) {
+            float2 uv = (float2(p.xy) + 0.5) / float2(outputSize);
+            worldOnly.rgb = saturate(worldOnly.rgb + (tVisorLdr.SampleLevel(sLinear, uv, 0).rgb - tCleanLdr.SampleLevel(sLinear, uv, 0).rgb));
+        }
+        return float4(applyOutputDither(worldOnly.rgb, pin.pos.xy), worldOnly.a);
+    }
+
     float4 hdrUi = tHdrUi.Load(p);
     float transmittance = saturate(hdrUi.a);
     float3 mult = (hasMultiply != 0) ? tMult.Load(p).rgb : float3(1.0, 1.0, 1.0);
 
     float3 visorDelta = float3(0.0, 0.0, 0.0);
-    if (debugView == 0 && hasVisorDelta != 0) {
+    if (debugView == 0 && hasVisorDelta == 2u) {
+        visorDelta = tVisorLdr.Load(p).rgb - tCleanLdr.Load(p).rgb;
+    } else if (debugView == 0 && hasVisorDelta != 0u) {
         float2 uv = (float2(p.xy) + 0.5) / float2(outputSize);
         visorDelta = tVisorLdr.SampleLevel(sLinear, uv, 0).rgb - tCleanLdr.SampleLevel(sLinear, uv, 0).rgb;
     }
 
     if (debugView == 0 && all(hdrUi.rgb <= 1e-5) && transmittance >= 0.999 && all(mult >= 0.999)) {
         float4 worldOnly = loadWorldSharpened(p.xy);
-        if (hasVisorDelta != 0) {
+        if (hasWeaponsLayer != 0u) {
+            worldOnly.rgb = saturate(worldOnly.rgb + tWeaponsLdr.Load(p).rgb);
+        }
+        if (hasVisorDelta != 0u) {
             worldOnly.rgb = saturate(worldOnly.rgb + visorDelta);
         }
         return float4(applyOutputDither(worldOnly.rgb, pin.pos.xy), worldOnly.a);
@@ -438,6 +509,9 @@ float4 ps_main(VSOut pin) : SV_Target {
     }
 
     float4 world = loadWorldSharpened(p.xy);
+    if (hasWeaponsLayer != 0u) {
+        world.rgb = saturate(world.rgb + tWeaponsLdr.Load(p).rgb);
+    }
     float3 cleanMult = all(mult >= 0.999) ? float3(1.0, 1.0, 1.0) : mult;
     float3 atten = transmittance * cleanMult;
     float  minAtten = min(atten.r, min(atten.g, atten.b));
@@ -659,7 +733,7 @@ bool UiLayer::initialize(ID3D11Device* device) {
         }
     }
     D3D11_BUFFER_DESC cbd{};
-    cbd.ByteWidth = sizeof(uint32_t) * 16;
+    cbd.ByteWidth = sizeof(uint32_t) * 20;
     cbd.Usage = D3D11_USAGE_DYNAMIC;
     cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -806,6 +880,7 @@ void UiLayer::shutdown() {
     zeroBloomTex_.Reset();
     zeroBloomSrv_.Reset();
 
+
     hdrLayerTex_.Reset();
     hdrLayerRtv_.Reset();
     hdrLayerSrv_.Reset();
@@ -815,6 +890,14 @@ void UiLayer::shutdown() {
     multLayerTex_.Reset();
     multLayerRtv_.Reset();
     multLayerSrv_.Reset();
+    weaponsHdrTex_.Reset();
+    weaponsHdrRtv_.Reset();
+    weaponsHdrSrv_.Reset();
+    weaponsLdrTex_.Reset();
+    weaponsLdrRtv_.Reset();
+    weaponsLdrSrv_.Reset();
+    weaponsState_.beginFrame();
+    isWeaponsTonemapReissuing_ = false;
 
     toneRgbOnlyBlend_.Reset();
     coverageAlphaOnlyBlend_.Reset();
@@ -834,16 +917,20 @@ void UiLayer::shutdown() {
     visorSampler_.Reset();
     visorLdrSrv_.Reset();
     cleanLdrSrv_.Reset();
-    cbHasVisorDelta_ = false;
+    cbVisorMode_ = 0;
     cbHasHdrDraws_ = false;
+    cbHasWeaponsLayer_ = false;
     cbValid_ = false;
     device_.Reset();
 
     isIntercepting_ = false;
     isTonemapReissuing_ = false;
     hasHdrDraws_ = false;
+    hdrLayerCleared_ = false;
     hasMultiplyDraws_ = false;
     multLayerCleared_ = false;
+    visorW_ = 0;
+    visorH_ = 0;
     viewportModified_ = false;
     width_ = 0;
     height_ = 0;
@@ -858,9 +945,13 @@ void UiLayer::resize(ID3D11Device* device, UINT width, UINT height) {
     width_ = width;
     height_ = height;
 
+
     hdrLayerTex_.Reset(); hdrLayerRtv_.Reset(); hdrLayerSrv_.Reset();
     ldrLayerTex_.Reset(); ldrLayerRtv_.Reset(); ldrLayerSrv_.Reset();
     multLayerTex_.Reset(); multLayerRtv_.Reset(); multLayerSrv_.Reset();
+    weaponsHdrTex_.Reset(); weaponsHdrRtv_.Reset(); weaponsHdrSrv_.Reset();
+    weaponsLdrTex_.Reset(); weaponsLdrRtv_.Reset(); weaponsLdrSrv_.Reset();
+    weaponsState_.beginFrame();
 
     // 1. Створюємо HDR шар для Pass 35 Cockpit HUD
     D3D11_TEXTURE2D_DESC desc{};
@@ -890,6 +981,21 @@ void UiLayer::resize(ID3D11Device* device, UINT width, UINT height) {
     device->CreateRenderTargetView(multLayerTex_.Get(), nullptr, &multLayerRtv_);
     device->CreateShaderResourceView(multLayerTex_.Get(), nullptr, &multLayerSrv_);
 
+    // 4. Окремий адитивний HDR/LDR шар спалахів зброї та ударів по щитах
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &weaponsHdrTex_)) && weaponsHdrTex_) {
+        SetD3D11DebugName(weaponsHdrTex_.Get(), "EDPE_UiLayer_WeaponsHDR");
+        device->CreateRenderTargetView(weaponsHdrTex_.Get(), nullptr, &weaponsHdrRtv_);
+        device->CreateShaderResourceView(weaponsHdrTex_.Get(), nullptr, &weaponsHdrSrv_);
+    }
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &weaponsLdrTex_)) && weaponsLdrTex_) {
+        SetD3D11DebugName(weaponsLdrTex_.Get(), "EDPE_UiLayer_WeaponsLDR");
+        device->CreateRenderTargetView(weaponsLdrTex_.Get(), nullptr, &weaponsLdrRtv_);
+        device->CreateShaderResourceView(weaponsLdrTex_.Get(), nullptr, &weaponsLdrSrv_);
+    }
+
+    hdrLayerCleared_ = false;
     multLayerCleared_ = false;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> immCtx;
     device->GetImmediateContext(&immCtx);
@@ -897,7 +1003,10 @@ void UiLayer::resize(ID3D11Device* device, UINT width, UINT height) {
         EvaluatingUpscalerGuard guard;
         const float clearTransparent[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         const float clearMult[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-        if (hdrLayerRtv_) immCtx->ClearRenderTargetView(hdrLayerRtv_.Get(), clearTransparent);
+        if (hdrLayerRtv_) {
+            immCtx->ClearRenderTargetView(hdrLayerRtv_.Get(), clearTransparent);
+            hdrLayerCleared_ = true;
+        }
         if (ldrLayerRtv_) immCtx->ClearRenderTargetView(ldrLayerRtv_.Get(), clearTransparent);
         if (multLayerRtv_) {
             immCtx->ClearRenderTargetView(multLayerRtv_.Get(), clearMult);
@@ -906,31 +1015,42 @@ void UiLayer::resize(ID3D11Device* device, UINT width, UINT height) {
     }
 }
 
-void UiLayer::setVisorDeltaSrvs(ID3D11ShaderResourceView* visorLdr, ID3D11ShaderResourceView* cleanLdr) {
+void UiLayer::setVisorDeltaSrvs(ID3D11ShaderResourceView* visorLdr, ID3D11ShaderResourceView* cleanLdr,
+                                UINT visorW, UINT visorH) {
     if (visorLdr && cleanLdr) {
         visorLdrSrv_ = visorLdr;
         cleanLdrSrv_ = cleanLdr;
+        visorW_ = visorW;
+        visorH_ = visorH;
     } else {
         visorLdrSrv_.Reset();
         cleanLdrSrv_.Reset();
+        visorW_ = 0;
+        visorH_ = 0;
     }
 }
 
 void UiLayer::resetVisorDelta() {
     visorLdrSrv_.Reset();
     cleanLdrSrv_.Reset();
+    visorW_ = 0;
+    visorH_ = 0;
 }
 
 void UiLayer::beginFrame(ID3D11DeviceContext* context) {
     resetVisorDelta();
+    weaponsState_.beginFrame();
     if (!context || !hdrLayerRtv_) return;
     EvaluatingUpscalerGuard guard;
 
-    // Очищуємо тільки HdrLayer (колір 0, пропускання = 1.0).
+    // Очищуємо HdrLayer лише якщо у попередньому кадрі були HDR-виклики (або після resize).
     // LdrLayer повністю перезаписується під час Tonemap Re-issue (BlendEnable=FALSE),
     // а MultLayer очищується лише якщо в попередньому кадрі були мультиплікативні виклики.
-    const float clearTransparent[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    context->ClearRenderTargetView(hdrLayerRtv_.Get(), clearTransparent);
+    if (hasHdrDraws_ || !hdrLayerCleared_) {
+        const float clearTransparent[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        context->ClearRenderTargetView(hdrLayerRtv_.Get(), clearTransparent);
+        hdrLayerCleared_ = true;
+    }
 
     if ((hasMultiplyDraws_ || !multLayerCleared_) && multLayerRtv_) {
         const float clearMult[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -942,7 +1062,7 @@ void UiLayer::beginFrame(ID3D11DeviceContext* context) {
 }
 
 bool UiLayer::shouldInterceptDraw(uint64_t vsHash, uint64_t psHash, bool isHdrTarget) {
-    if (!isHdrTarget) {
+    if (!isHdrTarget || isWeaponsFireDraw(vsHash, psHash)) {
         return false;
     }
     return edpe::edhm_hud::isHudShaderPairExact(vsHash, psHash);
@@ -961,7 +1081,62 @@ void UiLayer::beginIntercept(ID3D11DeviceContext* context, float jitterX, float 
                              UINT knownOrigSampleMask,
                              ID3D11DepthStencilState* knownOrigDsState,
                              UINT knownOrigStencilRef) {
-    if (!context || isIntercepting_ || width_ == 0 || height_ == 0) return;
+    if (!context || isIntercepting_ || width_ == 0 || height_ == 0 || g_uiLayerFaultBudget.isTripped()) return;
+    struct BeginInterceptCtx {
+        UiLayer* self;
+        ID3D11DeviceContext* context;
+        float jitterX;
+        float jitterY;
+        UINT renderW;
+        UINT renderH;
+        bool isHdr;
+        ID3D11DepthStencilView* overrideDsv;
+        ID3D11DepthStencilState* overrideDsState;
+        UINT overrideStencilRef;
+        ID3D11BlendState* overrideBlend;
+        ID3D11RenderTargetView* knownOrigRtv;
+        ID3D11DepthStencilView* knownOrigDsv;
+        ID3D11BlendState* knownOrigBlend;
+        const FLOAT* knownOrigBlendFactor;
+        UINT knownOrigSampleMask;
+        ID3D11DepthStencilState* knownOrigDsState;
+        UINT knownOrigStencilRef;
+    } callCtx{
+        this, context, jitterX, jitterY, renderW, renderH, isHdr,
+        overrideDsv, overrideDsState, overrideStencilRef, overrideBlend,
+        knownOrigRtv, knownOrigDsv, knownOrigBlend, knownOrigBlendFactor,
+        knownOrigSampleMask, knownOrigDsState, knownOrigStencilRef
+    };
+    const bool ok = edpe::runWithSehBudget(
+        g_uiLayerFaultBudget,
+        [](void* raw) {
+            auto* c = static_cast<BeginInterceptCtx*>(raw);
+            c->self->beginInterceptImpl(
+                c->context, c->jitterX, c->jitterY, c->renderW, c->renderH, c->isHdr,
+                c->overrideDsv, c->overrideDsState, c->overrideStencilRef, c->overrideBlend,
+                c->knownOrigRtv, c->knownOrigDsv, c->knownOrigBlend, c->knownOrigBlendFactor,
+                c->knownOrigSampleMask, c->knownOrigDsState, c->knownOrigStencilRef);
+        },
+        &callCtx,
+        &logUiLayerFault);
+    if (!ok) {
+        isIntercepting_ = false;
+    }
+}
+
+void UiLayer::beginInterceptImpl(ID3D11DeviceContext* context, float jitterX, float jitterY,
+                                 UINT renderW, UINT renderH, bool isHdr,
+                                 ID3D11DepthStencilView* overrideDsv,
+                                 ID3D11DepthStencilState* overrideDsState,
+                                 UINT overrideStencilRef,
+                                 ID3D11BlendState* overrideBlend,
+                                 ID3D11RenderTargetView* knownOrigRtv,
+                                 ID3D11DepthStencilView* knownOrigDsv,
+                                 ID3D11BlendState* knownOrigBlend,
+                                 const FLOAT* knownOrigBlendFactor,
+                                 UINT knownOrigSampleMask,
+                                 ID3D11DepthStencilState* knownOrigDsState,
+                                 UINT knownOrigStencilRef) {
     if (renderW == 0) renderW = width_;
     if (renderH == 0) renderH = height_;
     EvaluatingUpscalerGuard guard;
@@ -1045,6 +1220,7 @@ void UiLayer::beginIntercept(ID3D11DeviceContext* context, float jitterX, float 
 
     if (isHdr) {
         hasHdrDraws_ = true;
+        hdrLayerCleared_ = false;
     }
     ID3D11RenderTargetView* targetRtv = isHdr ? hdrLayerRtv_.Get() : ldrLayerRtv_.Get();
     ID3D11BlendState* layerBlend = overrideBlend;
@@ -1126,6 +1302,131 @@ void UiLayer::endIntercept(ID3D11DeviceContext* context) {
     savedDsv_.Reset();
     savedBlend_.Reset();
     savedDsState_.Reset();
+}
+
+void UiLayer::beginWeaponsIntercept(ID3D11DeviceContext* context, float jitterX, float jitterY,
+                                    UINT renderW, UINT renderH,
+                                    ID3D11DepthStencilView* overrideDsv,
+                                    ID3D11DepthStencilState* overrideDsState,
+                                    UINT overrideStencilRef,
+                                    ID3D11RenderTargetView* knownOrigRtv,
+                                    ID3D11DepthStencilView* knownOrigDsv,
+                                    ID3D11BlendState* knownOrigBlend,
+                                    const FLOAT* knownOrigBlendFactor,
+                                    UINT knownOrigSampleMask,
+                                    ID3D11DepthStencilState* knownOrigDsState,
+                                    UINT knownOrigStencilRef) {
+    if (!context || !weaponsHdrRtv_ || isIntercepting_) return;
+    if (renderW == 0) renderW = width_;
+    if (renderH == 0) renderH = height_;
+    EvaluatingUpscalerGuard guard;
+    isIntercepting_ = true;
+
+    if (knownOrigRtv) {
+        savedRtv_ = knownOrigRtv;
+        savedDsv_ = knownOrigDsv;
+    } else {
+        context->OMGetRenderTargets(1, savedRtv_.GetAddressOf(), savedDsv_.GetAddressOf());
+    }
+
+    if (knownOrigBlendFactor) {
+        savedBlend_ = knownOrigBlend;
+        savedBlendFactor_[0] = knownOrigBlendFactor[0];
+        savedBlendFactor_[1] = knownOrigBlendFactor[1];
+        savedBlendFactor_[2] = knownOrigBlendFactor[2];
+        savedBlendFactor_[3] = knownOrigBlendFactor[3];
+        savedSampleMask_ = knownOrigSampleMask;
+    } else {
+        context->OMGetBlendState(savedBlend_.GetAddressOf(), savedBlendFactor_, &savedSampleMask_);
+    }
+
+    if (knownOrigDsState || knownOrigRtv) {
+        savedDsState_ = knownOrigDsState;
+        savedStencilRef_ = knownOrigStencilRef;
+    } else {
+        context->OMGetDepthStencilState(savedDsState_.GetAddressOf(), &savedStencilRef_);
+    }
+
+    // Ліниве очищення HDR-шару зброї лише при першому перехопленому виклику в кадрі:
+    if (weaponsState_.markDrawAndNeedsClear()) {
+        const float clearBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        context->ClearRenderTargetView(weaponsHdrRtv_.Get(), clearBlack);
+    }
+
+    const bool needViewportTransform =
+        (renderW != width_ || renderH != height_ ||
+         std::fabs(jitterX) > 1e-4f || std::fabs(jitterY) > 1e-4f);
+    viewportModified_ = needViewportTransform;
+    if (needViewportTransform) {
+        savedViewportCount_ = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        context->RSGetViewports(&savedViewportCount_, savedViewports_);
+        savedScissorCount_ = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        context->RSGetScissorRects(&savedScissorCount_, savedScissors_);
+
+        const float ax = static_cast<float>(width_) / static_cast<float>(renderW);
+        const float ay = static_cast<float>(height_) / static_cast<float>(renderH);
+        const float cancelX = -jitterX * ax;
+        const float cancelY = -jitterY * ay;
+
+        if (savedViewportCount_ > 0) {
+            D3D11_VIEWPORT layerVps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+            for (UINT i = 0; i < savedViewportCount_; ++i) {
+                layerVps[i].TopLeftX = savedViewports_[i].TopLeftX * ax + cancelX;
+                layerVps[i].TopLeftY = savedViewports_[i].TopLeftY * ay + cancelY;
+                layerVps[i].Width    = savedViewports_[i].Width * ax;
+                layerVps[i].Height   = savedViewports_[i].Height * ay;
+                layerVps[i].MinDepth = savedViewports_[i].MinDepth;
+                layerVps[i].MaxDepth = savedViewports_[i].MaxDepth;
+            }
+            context->RSSetViewports(savedViewportCount_, layerVps);
+        } else {
+            const D3D11_VIEWPORT layerVp{cancelX, cancelY, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
+            context->RSSetViewports(1, &layerVp);
+        }
+
+        if (savedScissorCount_ > 0) {
+            D3D11_RECT layerScissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+            const LONG maxW = static_cast<LONG>(width_);
+            const LONG maxH = static_cast<LONG>(height_);
+            for (UINT i = 0; i < savedScissorCount_; ++i) {
+                const double l = static_cast<double>(savedScissors_[i].left) * ax + cancelX;
+                const double t = static_cast<double>(savedScissors_[i].top) * ay + cancelY;
+                const double r = static_cast<double>(savedScissors_[i].right) * ax + cancelX;
+                const double b = static_cast<double>(savedScissors_[i].bottom) * ay + cancelY;
+                LONG L = std::clamp(static_cast<LONG>(std::floor(l + 1e-3)), 0L, maxW);
+                LONG T = std::clamp(static_cast<LONG>(std::floor(t + 1e-3)), 0L, maxH);
+                LONG R = std::clamp(static_cast<LONG>(std::ceil(r - 1e-3)), L, maxW);
+                LONG B = std::clamp(static_cast<LONG>(std::ceil(b - 1e-3)), T, maxH);
+                layerScissors[i] = {L, T, R, B};
+            }
+            context->RSSetScissorRects(savedScissorCount_, layerScissors);
+        }
+    }
+
+    ID3D11DepthStencilView* dsvToBind = overrideDsv;
+    if (!dsvToBind && savedDsv_ && renderW == width_ && renderH == height_) {
+        dsvToBind = savedDsv_.Get();
+    }
+
+    if (overrideDsState) {
+        if (overrideDsState != savedDsState_.Get() || overrideStencilRef != savedStencilRef_) {
+            context->OMSetDepthStencilState(overrideDsState, overrideStencilRef);
+        }
+    } else if (!dsvToBind && noDepthState_) {
+        context->OMSetDepthStencilState(noDepthState_.Get(), 0);
+    }
+
+    const FLOAT blendFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    if (addBlend_) {
+        context->OMSetBlendState(addBlend_.Get(), blendFactor, 0xFFFFFFFF);
+    }
+
+    ID3D11RenderTargetView* targetRtv = weaponsHdrRtv_.Get();
+    context->OMSetRenderTargets(1, &targetRtv, dsvToBind);
+}
+
+void UiLayer::endWeaponsIntercept(ID3D11DeviceContext* context) {
+    endIntercept(context);
 }
 
 bool UiLayer::beginHoloRemap(ID3D11DeviceContext* context, uint64_t psHash,
@@ -1362,6 +1663,100 @@ void UiLayer::endTonemapReissue(ID3D11DeviceContext* context) {
     savedToneBlend_.Reset();
 }
 
+bool UiLayer::beginWeaponsTonemapReissue(ID3D11DeviceContext* context,
+                                         ID3D11ShaderResourceView* gameLut,
+                                         ID3D11Buffer* gameExposureCb,
+                                         int hdrSlot,
+                                         uint64_t psHash) {
+    if (!context || !weaponsState_.dirty || !weaponsHdrSrv_ || !weaponsLdrRtv_ ||
+        !toneRgbOnlyBlend_ || isTonemapReissuing_ || isWeaponsTonemapReissuing_) {
+        return false;
+    }
+    EvaluatingUpscalerGuard guard;
+    isWeaponsTonemapReissuing_ = true;
+
+    savedToneViewportCount_ = 1;
+    context->RSGetViewports(&savedToneViewportCount_, &savedToneViewport_);
+    savedToneScissorCount_ = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    context->RSGetScissorRects(&savedToneScissorCount_, savedToneScissors_);
+    context->OMGetRenderTargets(1, savedToneRtv_.GetAddressOf(), savedToneDsv_.GetAddressOf());
+    for (int i = 0; i < 5; ++i) {
+        context->PSGetShaderResources(static_cast<UINT>(i), 1, savedToneSrvs_[i].GetAddressOf());
+    }
+    context->PSGetConstantBuffers(2, 1, savedToneExposureCb_.GetAddressOf());
+    context->OMGetBlendState(savedToneBlend_.GetAddressOf(), savedToneBlendFactor_, &savedToneSampleMask_);
+
+    if (gameExposureCb) {
+        context->PSSetConstantBuffers(2, 1, &gameExposureCb);
+    }
+
+    ID3D11ShaderResourceView* weapHdrSrv = weaponsHdrSrv_.Get();
+    ID3D11ShaderResourceView* zeroSrv = zeroBloomSrv_.Get();
+
+    if (hdrSlot == 0) {
+        context->PSSetShaderResources(0, 1, &weapHdrSrv);
+        context->PSSetShaderResources(1, 1, &zeroSrv);
+    } else {
+        if (gameLut) {
+            context->PSSetShaderResources(0, 1, &gameLut);
+        }
+        context->PSSetShaderResources(1, 1, &weapHdrSrv);
+        const bool isDofTonemap =
+            (psHash == 0xDE65D1AC161643F4ull || psHash == 0xDE65BF04523B41F8ull || hdrSlot == 3);
+        if (isDofTonemap) {
+            context->PSSetShaderResources(3, 1, &weapHdrSrv);
+            context->PSSetShaderResources(2, 1, &zeroSrv);
+            context->PSSetShaderResources(4, 1, &zeroSrv);
+        } else {
+            ID3D11ShaderResourceView* zeroSlots[3] = {zeroSrv, zeroSrv, zeroSrv};
+            context->PSSetShaderResources(2, 3, zeroSlots);
+        }
+    }
+
+    ID3D11RenderTargetView* outRtv = weaponsLdrRtv_.Get();
+    context->OMSetRenderTargets(1, &outRtv, nullptr);
+
+    const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
+    context->RSSetViewports(1, &vp);
+    const D3D11_RECT fullScissor{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
+    context->RSSetScissorRects(1, &fullScissor);
+
+    const FLOAT blendFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    context->OMSetBlendState(toneRgbOnlyBlend_.Get(), blendFactor, 0xFFFFFFFF);
+    return true;
+}
+
+void UiLayer::endWeaponsTonemapReissue(ID3D11DeviceContext* context) {
+    if (!context || !isWeaponsTonemapReissuing_) return;
+    EvaluatingUpscalerGuard guard;
+    isWeaponsTonemapReissuing_ = false;
+
+    ID3D11ShaderResourceView* origSrvs[5] = {
+        savedToneSrvs_[0].Get(),
+        savedToneSrvs_[1].Get(),
+        savedToneSrvs_[2].Get(),
+        savedToneSrvs_[3].Get(),
+        savedToneSrvs_[4].Get()
+    };
+    context->PSSetShaderResources(0, 5, origSrvs);
+    ID3D11Buffer* origExposureCb = savedToneExposureCb_.Get();
+    context->PSSetConstantBuffers(2, 1, &origExposureCb);
+    context->OMSetBlendState(savedToneBlend_.Get(), savedToneBlendFactor_, savedToneSampleMask_);
+    context->RSSetViewports(savedToneViewportCount_, &savedToneViewport_);
+    if (savedToneScissorCount_ > 0) {
+        context->RSSetScissorRects(savedToneScissorCount_, savedToneScissors_);
+    }
+    context->OMSetRenderTargets(1, savedToneRtv_.GetAddressOf(), savedToneDsv_.Get());
+
+    savedToneRtv_.Reset();
+    savedToneDsv_.Reset();
+    for (auto& s : savedToneSrvs_) s.Reset();
+    savedToneExposureCb_.Reset();
+    savedToneBlend_.Reset();
+
+    weaponsState_.markTonemapped();
+}
+
 namespace {
 
 bool matchesDevice(ID3D11DeviceChild* child, ID3D11Device* expectedDevice) {
@@ -1374,21 +1769,26 @@ bool matchesDevice(ID3D11DeviceChild* child, ID3D11Device* expectedDevice) {
 } // namespace
 
 void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength, float ditherScale, uint32_t ditherFrame, bool ditherIsSrgb) {
-    const bool hasVisorDelta = (visorLdrSrv_ != nullptr && cleanLdrSrv_ != nullptr);
+    uint32_t visorMode = 0u;
+    if (visorLdrSrv_ != nullptr && cleanLdrSrv_ != nullptr) {
+        visorMode = (visorW_ > 0u && visorW_ == outputWidth && visorH_ == outputHeight) ? 2u : 1u;
+    }
     const TonemapTuning t = tonemapTuning_;
     const float clampedSharpen = std::clamp(sharpenStrength, 0.0f, 1.0f);
     const uint32_t effDitherFrame = (ditherScale > 0.0f) ? (ditherFrame & 63u) : 0u;
     const bool effDitherSrgb = (ditherScale > 0.0f) && ditherIsSrgb;
+    const bool effHasWeapons = hasWeaponsLayer();
     if (cbValid_ && cbWidth_ == outputWidth && cbHeight_ == outputHeight &&
         cbHasMult_ == hasMultiplyDraws_ && cbDebugView_ == debugView &&
-        cbHasVisorDelta_ == hasVisorDelta && cbHasHdrDraws_ == hasHdrDraws_ &&
+        cbVisorMode_ == visorMode && cbHasHdrDraws_ == hasHdrDraws_ &&
         cbUiBrightness_ == t.uiBrightness && cbUiGamma_ == t.uiGamma &&
         cbBgBrightness_ == t.bgBrightness && cbBgGamma_ == t.bgGamma &&
         cbBgAttenGamma_ == t.bgAttenGamma &&
         cbSharpenStrength_ == clampedSharpen &&
         cbDitherScale_ == ditherScale &&
         cbDitherFrame_ == effDitherFrame &&
-        cbDitherIsSrgb_ == effDitherSrgb) {
+        cbDitherIsSrgb_ == effDitherSrgb &&
+        cbHasWeaponsLayer_ == effHasWeapons) {
         return;
     }
     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -1398,7 +1798,7 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
         data[1] = outputHeight;
         data[2] = hasMultiplyDraws_ ? 1 : 0;
         data[3] = debugView ? 1 : 0;
-        data[4] = hasVisorDelta ? 1 : 0;
+        data[4] = visorMode;
         auto* fdata = reinterpret_cast<float*>(mapped.pData);
         fdata[5] = t.bgBrightness;
         fdata[6] = t.bgGamma;
@@ -1410,13 +1810,17 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
         fdata[12] = ditherScale;
         data[13] = effDitherFrame;
         data[14] = effDitherSrgb ? 1u : 0u;
-        fdata[15] = 0.0f;
+        data[15] = hasHdrDraws_ ? 1u : 0u;
+        data[16] = effHasWeapons ? 1u : 0u;
+        data[17] = 0u;
+        data[18] = 0u;
+        data[19] = 0u;
         context->Unmap(constantBuffer_.Get(), 0);
         cbWidth_ = outputWidth;
         cbHeight_ = outputHeight;
         cbHasMult_ = hasMultiplyDraws_;
         cbDebugView_ = debugView;
-        cbHasVisorDelta_ = hasVisorDelta;
+        cbVisorMode_ = visorMode;
         cbHasHdrDraws_ = hasHdrDraws_;
         cbUiBrightness_ = t.uiBrightness;
         cbUiGamma_ = t.uiGamma;
@@ -1427,6 +1831,7 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
         cbDitherScale_ = ditherScale;
         cbDitherFrame_ = effDitherFrame;
         cbDitherIsSrgb_ = effDitherSrgb;
+        cbHasWeaponsLayer_ = effHasWeapons;
         cbValid_ = true;
     }
 }
@@ -1439,6 +1844,46 @@ bool UiLayer::composite(ID3D11DeviceContext* context,
                         float sharpenStrength,
                         bool dither8Bit,
                         uint32_t ditherFrame) {
+    if (g_uiLayerFaultBudget.isTripped()) return false;
+    struct CompositeCtx {
+        UiLayer* self;
+        ID3D11DeviceContext* context;
+        ID3D11ShaderResourceView* worldReconstruction;
+        ID3D11UnorderedAccessView* backbufferUav;
+        UINT outputWidth;
+        UINT outputHeight;
+        bool debugView;
+        float sharpenStrength;
+        bool dither8Bit;
+        uint32_t ditherFrame;
+        bool result;
+    } callCtx{
+        this, context, worldReconstruction, backbufferUav,
+        outputWidth, outputHeight, debugView, sharpenStrength,
+        dither8Bit, ditherFrame, false
+    };
+    const bool ok = edpe::runWithSehBudget(
+        g_uiLayerFaultBudget,
+        [](void* raw) {
+            auto* c = static_cast<CompositeCtx*>(raw);
+            c->result = c->self->compositeImpl(
+                c->context, c->worldReconstruction, c->backbufferUav,
+                c->outputWidth, c->outputHeight, c->debugView,
+                c->sharpenStrength, c->dither8Bit, c->ditherFrame);
+        },
+        &callCtx,
+        &logUiLayerFault);
+    return ok && callCtx.result;
+}
+
+bool UiLayer::compositeImpl(ID3D11DeviceContext* context,
+                            ID3D11ShaderResourceView* worldReconstruction,
+                            ID3D11UnorderedAccessView* backbufferUav,
+                            UINT outputWidth, UINT outputHeight,
+                            bool debugView,
+                            float sharpenStrength,
+                            bool dither8Bit,
+                            uint32_t ditherFrame) {
     if (!context || !worldReconstruction || !backbufferUav || !compositeCs_ ||
         !hdrLayerSrv_ || !device_) return false;
     if (!matchesDevice(context, device_.Get()) ||
@@ -1470,16 +1915,17 @@ bool UiLayer::composite(ID3D11DeviceContext* context,
     // Оновлюємо константи композитингу
     updateCompositeConstants(context, outputWidth, outputHeight, debugView, sharpenStrength, ditherScale, ditherFrame, false);
 
-    // Біндимо ресурси (t0 = world, t1 = ldrUi, t2 = mult, t3 = hdrUi, t4 = visorLdr, t5 = cleanLdr)
-    ID3D11ShaderResourceView* srvs[6] = {
+    // Біндимо ресурси (t0 = world, t1 = ldrUi, t2 = mult, t3 = hdrUi, t4 = visorLdr, t5 = cleanLdr, t6 = weaponsLdr)
+    ID3D11ShaderResourceView* srvs[7] = {
         worldReconstruction,
         ldrLayerSrv_.Get(),
         multLayerSrv_.Get(),
         hdrLayerSrv_.Get(),
         visorLdrSrv_.Get(),
-        cleanLdrSrv_.Get()
+        cleanLdrSrv_.Get(),
+        hasWeaponsLayer() ? weaponsLdrSrv_.Get() : nullptr
     };
-    context->CSSetShaderResources(0, 6, srvs);
+    context->CSSetShaderResources(0, 7, srvs);
     ID3D11SamplerState* smp = visorSampler_.Get();
     context->CSSetSamplers(0, 1, &smp);
     context->CSSetUnorderedAccessViews(0, 1, &backbufferUav, nullptr);
@@ -1492,10 +1938,10 @@ bool UiLayer::composite(ID3D11DeviceContext* context,
     context->Dispatch(groupsX, groupsY, 1);
 
     // Розбіндинг
-    ID3D11ShaderResourceView* nullSrvs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    ID3D11ShaderResourceView* nullSrvs[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     ID3D11SamplerState* nullSmp = nullptr;
     ID3D11UnorderedAccessView* nullUav = nullptr;
-    context->CSSetShaderResources(0, 6, nullSrvs);
+    context->CSSetShaderResources(0, 7, nullSrvs);
     context->CSSetSamplers(0, 1, &nullSmp);
     context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
 
@@ -1514,6 +1960,48 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
                              float sharpenStrength,
                              bool dither8Bit,
                              uint32_t ditherFrame) {
+    if (g_uiLayerFaultBudget.isTripped()) return false;
+    struct CompositeToRtvCtx {
+        UiLayer* self;
+        ID3D11DeviceContext* context;
+        ID3D11ShaderResourceView* worldReconstruction;
+        ID3D11RenderTargetView* targetRtv;
+        UINT outputWidth;
+        UINT outputHeight;
+        bool debugView;
+        bool callerRestoresState;
+        float sharpenStrength;
+        bool dither8Bit;
+        uint32_t ditherFrame;
+        bool result;
+    } callCtx{
+        this, context, worldReconstruction, targetRtv,
+        outputWidth, outputHeight, debugView, callerRestoresState,
+        sharpenStrength, dither8Bit, ditherFrame, false
+    };
+    const bool ok = edpe::runWithSehBudget(
+        g_uiLayerFaultBudget,
+        [](void* raw) {
+            auto* c = static_cast<CompositeToRtvCtx*>(raw);
+            c->result = c->self->compositeToRtvImpl(
+                c->context, c->worldReconstruction, c->targetRtv,
+                c->outputWidth, c->outputHeight, c->debugView,
+                c->callerRestoresState, c->sharpenStrength, c->dither8Bit, c->ditherFrame);
+        },
+        &callCtx,
+        &logUiLayerFault);
+    return ok && callCtx.result;
+}
+
+bool UiLayer::compositeToRtvImpl(ID3D11DeviceContext* context,
+                                 ID3D11ShaderResourceView* worldReconstruction,
+                                 ID3D11RenderTargetView* targetRtv,
+                                 UINT outputWidth, UINT outputHeight,
+                                 bool debugView,
+                                 bool callerRestoresState,
+                                 float sharpenStrength,
+                                 bool dither8Bit,
+                                 uint32_t ditherFrame) {
     if (!context || !worldReconstruction || !targetRtv ||
         !coverageVs_ || !compositePs_ || !hdrLayerSrv_ || !device_) {
         return false;
@@ -1564,7 +2052,7 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> origRs;
     D3D11_VIEWPORT origVp{};
     UINT origVpCount = 1;
-    ID3D11ShaderResourceView* origSrvs[6]{};
+    ID3D11ShaderResourceView* origSrvs[7]{};
     Microsoft::WRL::ComPtr<ID3D11SamplerState> origSampler;
     Microsoft::WRL::ComPtr<ID3D11Buffer> origPsCb0;
 
@@ -1579,7 +2067,7 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
         context->OMGetDepthStencilState(origDs.GetAddressOf(), &origStencilRef);
         context->RSGetState(origRs.GetAddressOf());
         context->RSGetViewports(&origVpCount, &origVp);
-        context->PSGetShaderResources(0, 6, origSrvs);
+        context->PSGetShaderResources(0, 7, origSrvs);
         context->PSGetSamplers(0, 1, origSampler.GetAddressOf());
         context->PSGetConstantBuffers(0, 1, origPsCb0.GetAddressOf());
     }
@@ -1599,15 +2087,16 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
     context->PSSetShader(compositePs_.Get(), nullptr, 0);
     context->GSSetShader(nullptr, nullptr, 0);
 
-    ID3D11ShaderResourceView* srvs[6] = {
+    ID3D11ShaderResourceView* srvs[7] = {
         worldReconstruction,
         ldrLayerSrv_.Get(),
         multLayerSrv_.Get(),
         hdrLayerSrv_.Get(),
         visorLdrSrv_.Get(),
-        cleanLdrSrv_.Get()
+        cleanLdrSrv_.Get(),
+        hasWeaponsLayer() ? weaponsLdrSrv_.Get() : nullptr
     };
-    context->PSSetShaderResources(0, 6, srvs);
+    context->PSSetShaderResources(0, 7, srvs);
     ID3D11SamplerState* smp = visorSampler_.Get();
     context->PSSetSamplers(0, 1, &smp);
     ID3D11Buffer* cb0 = constantBuffer_.Get();
@@ -1616,12 +2105,12 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
     context->Draw(3, 0);
 
     if (!callerRestoresState) {
-        ID3D11ShaderResourceView* nullSrvs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-        context->PSSetShaderResources(0, 6, nullSrvs);
+        ID3D11ShaderResourceView* nullSrvs[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        context->PSSetShaderResources(0, 7, nullSrvs);
         ID3D11RenderTargetView* nullRtv = nullptr;
         context->OMSetRenderTargets(1, &nullRtv, nullptr);
-        context->PSSetShaderResources(0, 6, origSrvs);
-        for (int i = 0; i < 6; ++i) {
+        context->PSSetShaderResources(0, 7, origSrvs);
+        for (int i = 0; i < 7; ++i) {
             if (origSrvs[i]) origSrvs[i]->Release();
         }
         ID3D11SamplerState* restoreSmp = origSampler.Get();
@@ -1640,6 +2129,10 @@ bool UiLayer::compositeToRtv(ID3D11DeviceContext* context,
         context->OMSetBlendState(origBlend.Get(), origBlendFactor, origSampleMask);
         context->OMSetDepthStencilState(origDs.Get(), origStencilRef);
         context->OMSetRenderTargets(1, origRtv.GetAddressOf(), origDsv.Get());
+    } else {
+        // Гарантуємо відв'язування t6 (weaponsLdrSrv_), навіть якщо caller відновлює лише t0..t5.
+        ID3D11ShaderResourceView* nullT6 = nullptr;
+        context->PSSetShaderResources(6, 1, &nullT6);
     }
 
     return true;

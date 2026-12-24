@@ -386,95 +386,79 @@ bool installHooks(const HookCallbacks& cb) noexcept {
     if (!exeMod) return false;
     const auto base = reinterpret_cast<uintptr_t>(exeMod);
 
-    // 1. Fail-closed verification BEFORE patching a single byte of game memory.
-    const EngineRvaProfile* matchedProfile = nullptr;
-    wchar_t firstFailure[192]{};
-    for (const auto& prof : kBuildProfiles) {
-        const uintptr_t storeAddr = base + prof.storeHookRva;
-        size_t storeAvail = 0;
-        if (!queryExecutableSpan(storeAddr, kStoreMinVerifySpan, &storeAvail)) {
-            if (firstFailure[0] == L'\0') {
-                swprintf_s(firstFailure,
-                    L"EDPE [StationOpt]: stand-down - admission store RVA 0x%llX unreadable (build %u)",
-                    static_cast<unsigned long long>(prof.storeHookRva), prof.buildNumber);
-            }
-            continue;
-        }
-        const auto storeVer = verifyStoreInstall(reinterpret_cast<const uint8_t*>(storeAddr), storeAvail);
-        if (storeVer.verdict != HookInstallVerdict::kOk) {
-            if (firstFailure[0] == L'\0') {
-                swprintf_s(firstFailure,
-                    L"EDPE [StationOpt]: stand-down - admission store pin/witness mismatch (build %u verdict=%u mask=0x%X)",
-                    prof.buildNumber, static_cast<unsigned>(storeVer.verdict), storeVer.failedWitnessMask);
-            }
-            continue;
-        }
-
-        bool padsOk = true;
-        for (size_t i = 0; i < prof.padReaderRvas.size(); ++i) {
-            const uintptr_t padAddr = base + prof.padReaderRvas[i];
-            size_t avail = 0;
-            if (!queryExecutableSpan(padAddr, kPadProloguePin.size(), &avail)) {
-                if (firstFailure[0] == L'\0') {
-                    swprintf_s(firstFailure,
-                        L"EDPE [StationOpt]: stand-down - pad reader r%zu unreadable (build %u)",
-                        i, prof.buildNumber);
-                }
-                padsOk = false;
-                break;
-            }
-            const auto padVer = verifyPadInstall(reinterpret_cast<const uint8_t*>(padAddr), avail);
-            if (padVer != HookInstallVerdict::kOk) {
-                if (firstFailure[0] == L'\0') {
-                    swprintf_s(firstFailure,
-                        L"EDPE [StationOpt]: stand-down - pad reader r%zu prologue mismatch (build %u)",
-                        i, prof.buildNumber);
-                }
-                padsOk = false;
-                break;
-            }
-        }
-        if (!padsOk) continue;
-
-        const uintptr_t rigAddr = base + prof.rigVetoHookRva;
-        size_t rigAvail = 0;
-        if (!queryExecutableSpan(rigAddr, 16u, &rigAvail)) {
-            if (firstFailure[0] == L'\0') {
-                swprintf_s(firstFailure,
-                    L"EDPE [StationOpt]: stand-down - rig veto RVA 0x%llX unreadable (build %u)",
-                    static_cast<unsigned long long>(prof.rigVetoHookRva), prof.buildNumber);
-            }
-            continue;
-        }
-
-        bool prodBOk = true;
-        for (size_t i = 0; i < prof.producerBVetoRvas.size(); ++i) {
-            size_t pAvail = 0;
-            if (!queryExecutableSpan(base + prof.producerBVetoRvas[i], 16u, &pAvail)) {
-                if (firstFailure[0] == L'\0') {
-                    swprintf_s(firstFailure,
-                        L"EDPE [StationOpt]: stand-down - producer-B[%zu] unreadable (build %u)",
-                        i, prof.buildNumber);
-                }
-                prodBOk = false;
-                break;
-            }
-        }
-        if (!prodBOk) continue;
-
-        matchedProfile = &prof;
-        break;
-    }
-
-    if (!matchedProfile) {
-        EdpeLog(firstFailure[0] != L'\0'
-            ? firstFailure
-            : L"EDPE [StationOpt]: stand-down - no matching Elite build RVA profile");
+    // 1. Atomic Tier 0 -> Tier 1 -> Tier 2 -> Tier 3 resolution BEFORE patching a single byte.
+    using namespace edpe::rva_resolver;
+    PeImageView peView{};
+    if (!getCurrentExecutablePeView(&peView)) {
+        EdpeLog(L"EDPE [StationOpt]: stand-down - PE/.pdata view invalid");
         return false;
     }
 
-    const uintptr_t storeAddr = base + matchedProfile->storeHookRva;
-    const uintptr_t rigAddr = base + matchedProfile->rigVetoHookRva;
+    const bool allowRuntimeScan = edpe::Config::instance().runtimeRvaScan;
+    RvaCacheData cache{};
+    const bool haveCache = allowRuntimeScan && loadDefaultRvaCache(peView.identity, &cache);
+    const StationOptRvaSet* cachedSetPtr = (haveCache && cache.hasStationOpt) ? &cache.stationOpt : nullptr;
+
+    const StationOptResolveResult resolved = resolveStationOptHooks(peView, cachedSetPtr, allowRuntimeScan);
+    if (resolved.status != ResolveStatus::kOk) {
+        wchar_t msg[256]{};
+        if (resolved.clusterFailed) {
+            swprintf_s(msg,
+                L"EDPE [StationOpt]: stand-down - PadReader r1/r2/r3 cluster spread 0x%X exceeds 0x%X (tier=%hs)",
+                resolved.clusterSpread,
+                kPadClusterMaxSpread,
+                resolveTierName(resolved.tier));
+        } else if (resolved.status == ResolveStatus::kAmbiguous) {
+            swprintf_s(msg,
+                L"EDPE [StationOpt]: stand-down - hook %hs ambiguous (matches=%zu, tier=%hs)",
+                resolved.failedHookName ? resolved.failedHookName : "unknown",
+                resolved.failedHookResult.matchCount,
+                resolveTierName(resolved.failedHookResult.tier));
+        } else if (resolved.status == ResolveStatus::kScanDisabled) {
+            swprintf_s(msg,
+                L"EDPE [StationOpt]: stand-down - no matching Tier 1 build profile and RuntimeRvaScan=0");
+        } else if (resolved.failedHookName) {
+            swprintf_s(msg,
+                L"EDPE [StationOpt]: stand-down - hook %hs not found (tier=%hs, scanned=%zu entries in %.1f ms)",
+                resolved.failedHookName,
+                resolveTierName(resolved.failedHookResult.tier),
+                resolved.failedHookResult.scannedEntries,
+                resolved.failedHookResult.elapsedMs);
+        } else {
+            swprintf_s(msg,
+                L"EDPE [StationOpt]: stand-down - failed to resolve 8/8 hooks (status=%u, tier=%hs)",
+                static_cast<unsigned>(resolved.status),
+                resolveTierName(resolved.tier));
+        }
+        EdpeLog(msg);
+        return false;
+    }
+
+    const uintptr_t storeAddr = base + resolved.rvas.admissionStore;
+    const uintptr_t rigAddr = base + resolved.rvas.rigVeto;
+
+    // Pre-validate executable page spans for all 8 resolved addresses before patching any byte.
+    size_t avail = 0;
+    if (!queryExecutableSpan(storeAddr, kStoreMinVerifySpan, &avail)) {
+        EdpeLog(L"EDPE [StationOpt]: stand-down - resolved admission store target unreadable");
+        return false;
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        if (!queryExecutableSpan(base + resolved.rvas.padReader[i], kPadProloguePin.size(), &avail)) {
+            EdpeLog(L"EDPE [StationOpt]: stand-down - resolved pad reader target unreadable");
+            return false;
+        }
+    }
+    if (!queryExecutableSpan(rigAddr, 16u, &avail)) {
+        EdpeLog(L"EDPE [StationOpt]: stand-down - resolved rig veto target unreadable");
+        return false;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        if (!queryExecutableSpan(base + resolved.rvas.producerB[i], 16u, &avail)) {
+            EdpeLog(L"EDPE [StationOpt]: stand-down - resolved producer-B target unreadable");
+            return false;
+        }
+    }
 
     // 2. Keep all gates closed during installation (gate-first).
     g_storeGate.store(0u, std::memory_order_release);
@@ -499,7 +483,7 @@ bool installHooks(const HookCallbacks& cb) noexcept {
     };
     for (size_t i = 0; i < 4; ++i) {
         if (!installOneWithRelay(g_padHooks[i], &g_padRelays[i],
-                reinterpret_cast<void*>(base + matchedProfile->padReaderRvas[i]),
+                reinterpret_cast<void*>(base + resolved.rvas.padReader[i]),
                 padDetours[i],
                 reinterpret_cast<void**>(&g_origPad[i]))) {
             EdpeLog(L"EDPE [StationOpt]: stand-down - failed to patch pad reader hook");
@@ -523,7 +507,7 @@ bool installHooks(const HookCallbacks& cb) noexcept {
     };
     for (size_t i = 0; i < 2; ++i) {
         if (!installOneWithRelay(g_prodBHooks[i], &g_prodBRelays[i],
-                reinterpret_cast<void*>(base + matchedProfile->producerBVetoRvas[i]),
+                reinterpret_cast<void*>(base + resolved.rvas.producerB[i]),
                 prodBDetours[i],
                 reinterpret_cast<void**>(&g_origProdB[i]))) {
             EdpeLog(L"EDPE [StationOpt]: stand-down - failed to patch producer-B hook");
@@ -533,9 +517,18 @@ bool installHooks(const HookCallbacks& cb) noexcept {
     }
 
     g_installed.store(true, std::memory_order_release);
-    wchar_t okMsg[128]{};
-    swprintf_s(okMsg, L"EDPE [StationOpt]: engine hooks installed (build %u verified, gate-first)",
-        matchedProfile->buildNumber);
+    const bool cacheUpdated =
+        (resolved.tier != ResolveTier::kTier0Cache) &&
+        updateDefaultRvaCacheStationOpt(peView.identity, resolved.rvas);
+
+    wchar_t okMsg[224]{};
+    swprintf_s(okMsg,
+        L"EDPE [StationOpt]: resolved 8/8 hooks via tier=%hs in %.1f ms (build=%u, rSpread=0x%X, gate-first%hs)",
+        resolveTierName(resolved.tier),
+        resolved.elapsedMs,
+        resolved.matchedBuild,
+        resolved.clusterSpread,
+        cacheUpdated ? "; cache updated" : "");
     EdpeLog(okMsg);
     return true;
 }

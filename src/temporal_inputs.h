@@ -1,6 +1,7 @@
 #pragma once
 
 #include "temporal_math.h"
+#include "gbuffer_inputs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -139,6 +140,9 @@ struct TemporalFrameInputs {
     ID3D11Texture2D* exposure = nullptr;
     ID3D11ShaderResourceView* exposureSrv = nullptr;
 
+    // Optional vendor-neutral G-Buffer handles latched at Pass 10 exit (Phase 18.1).
+    GBufferFrameInputs gbuffer{};
+
     // Dimensions.
     uint32_t renderWidth = 0;
     uint32_t renderHeight = 0;
@@ -168,6 +172,13 @@ struct TemporalFrameInputs {
     bool motionJittered = false; // EDPE motion excludes subpixel projection jitter
     bool motionIsLowRes = true;  // Motion generated at render resolution
     bool colorIsHdr = true;      // True for linear HDR scene targets, false for tone-mapped LDR backbuffer
+
+    // Optional inline MV reprojection for Classic TAA (BasicTaa) when no external MV consumer exists.
+    bool inlineBasicTaaMotion = false;
+    bool inlineMotionZeroTranslation = false;
+    bool inlineMotionClampCockpit = true;
+    bool inlineMotionInSrv = false;
+    float inlineMotionViewmodelNearScale = 1.0f;
     float motionScaleX = 1.0f;   // Motion scale multiplier (supports sign inversion for debug/tuning)
     float motionScaleY = 1.0f;
 
@@ -193,7 +204,9 @@ struct TemporalFrameInputs {
             if (outReason) *outReason = L"depth resource missing";
             return false;
         }
-        if (!motionVectors && !motionSrv) {
+        const bool hasMotion = (motionVectors != nullptr) || (motionSrv != nullptr);
+        const bool hasInlineBasicMotion = inlineBasicTaaMotion && (depthSrv != nullptr);
+        if (!hasMotion && !hasInlineBasicMotion) {
             if (outReason) *outReason = L"motion vectors resource missing";
             return false;
         }
@@ -232,6 +245,10 @@ inline bool translateToNvidia(const TemporalFrameInputs& inputs,
         return false;
     }
     if (!inputs.isValid(outReason)) return false;
+    if (!inputs.motionVectors && !inputs.motionSrv) {
+        if (outReason) *outReason = L"motion vectors resource missing";
+        return false;
+    }
 
     // Jitter: NGX expects jitter in input/render pixels (same unit as EDPE Halton).
     outParams->jitterX = inputs.jitterX;
@@ -275,6 +292,10 @@ inline bool translateToAmd(const TemporalFrameInputs& inputs,
         return false;
     }
     if (!inputs.isValid(outReason)) return false;
+    if (!inputs.motionVectors && !inputs.motionSrv) {
+        if (outReason) *outReason = L"motion vectors resource missing";
+        return false;
+    }
 
     // Jitter: AMD FSR expects jitter applied to color/depth in pixel units.
     outParams->jitterX = inputs.jitterX;
@@ -314,6 +335,10 @@ inline bool translateToIntel(const TemporalFrameInputs& inputs,
         return false;
     }
     if (!inputs.isValid(outReason)) return false;
+    if (!inputs.motionVectors && !inputs.motionSrv) {
+        if (outReason) *outReason = L"motion vectors resource missing";
+        return false;
+    }
 
     outParams->jitterX = inputs.jitterX;
     outParams->jitterY = inputs.jitterY;
@@ -377,6 +402,151 @@ inline ReconstructionOutputTarget resolveReconstructionOutputTarget(
         out.needsPresentBlit = (gameDisplayW != swapchainW || gameDisplayH != swapchainH);
     }
     return out;
+}
+
+struct InlineMotionConstants {
+    float rel0[4];             // R_prev^T * R_now row 0 + t_rel.x
+    float rel1[4];             // R_prev^T * R_now row 1 + t_rel.y
+    float rel2[4];             // R_prev^T * R_now row 2 + t_rel.z
+    float invProj[4];          // 2/w, -2/h, 1/now.scaleX, 1/now.scaleY
+    float prevProjHalf[4];     // prev.scaleX*0.5*w, -prev.scaleY*0.5*h, 0.5*w, 0.5*h
+    float motionInfo[4];       // depthB, celestialDepthThresh, minWeaponDepth, flags (bit0=hasStencil, bit1=clampCockpit)
+    float jitterAndCockpit[4]; // jitterX, jitterY, minCockpitDepth, 0
+};
+static_assert(sizeof(InlineMotionConstants) == 112u, "InlineMotionConstants must be 112 bytes");
+
+inline bool hasValidMotionCameras(const CameraProjection& now,
+                                  const CameraProjection& previous,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  float jitterX,
+                                  float jitterY) noexcept {
+    if (width == 0u || height == 0u) return false;
+    if (!(now.scaleX > 0.0f && now.scaleY > 0.0f && now.depthB > 0.0f &&
+          previous.scaleX > 0.0f && previous.scaleY > 0.0f)) {
+        return false;
+    }
+    if (!std::isfinite(now.scaleX) || !std::isfinite(now.scaleY) ||
+        !std::isfinite(now.depthB) || !std::isfinite(previous.scaleX) ||
+        !std::isfinite(previous.scaleY) ||
+        !std::isfinite(jitterX) || !std::isfinite(jitterY)) {
+        return false;
+    }
+    for (float v : now.worldFromView) {
+        if (!std::isfinite(v)) return false;
+    }
+    for (float v : previous.worldFromView) {
+        if (!std::isfinite(v)) return false;
+    }
+    return true;
+}
+
+inline bool buildInlineMotionConstants(const CameraProjection& now,
+                                       const CameraProjection& previous,
+                                       uint32_t width,
+                                       uint32_t height,
+                                       float jitterX,
+                                       float jitterY,
+                                       bool zeroTranslation,
+                                       bool clampCockpit,
+                                       bool inSrv,
+                                       float viewmodelNearScale,
+                                       bool hasSceneStencil,
+                                       InlineMotionConstants& out) noexcept {
+    out = {};
+    if (!hasValidMotionCameras(now, previous, width, height, jitterX, jitterY)) {
+        return false;
+    }
+    // Precompute relative view-space transform M_rel = R_prev^T * R_now,
+    // t_rel = R_prev^T * (t_now - t_prev) in double precision (matches MotionPass::render).
+    const double dx = zeroTranslation ? 0.0
+        : (static_cast<double>(now.worldFromView[3]) - static_cast<double>(previous.worldFromView[3]));
+    const double dy = zeroTranslation ? 0.0
+        : (static_cast<double>(now.worldFromView[7]) - static_cast<double>(previous.worldFromView[7]));
+    const double dz = zeroTranslation ? 0.0
+        : (static_cast<double>(now.worldFromView[11]) - static_cast<double>(previous.worldFromView[11]));
+    float* rows[3] = {out.rel0, out.rel1, out.rel2};
+    for (unsigned r = 0; r < 3; ++r) {
+        const double p0 = static_cast<double>(previous.worldFromView[0 * 4 + r]);
+        const double p1 = static_cast<double>(previous.worldFromView[1 * 4 + r]);
+        const double p2 = static_cast<double>(previous.worldFromView[2 * 4 + r]);
+        for (unsigned c = 0; c < 3; ++c) {
+            rows[r][c] = static_cast<float>(
+                p0 * static_cast<double>(now.worldFromView[0 * 4 + c]) +
+                p1 * static_cast<double>(now.worldFromView[1 * 4 + c]) +
+                p2 * static_cast<double>(now.worldFromView[2 * 4 + c]));
+        }
+        rows[r][3] = static_cast<float>(p0 * dx + p1 * dy + p2 * dz);
+    }
+    const float wf = static_cast<float>(width);
+    const float hf = static_cast<float>(height);
+    out.invProj[0] = 2.0f / wf;
+    out.invProj[1] = -2.0f / hf;
+    out.invProj[2] = 1.0f / now.scaleX;
+    out.invProj[3] = 1.0f / now.scaleY;
+
+    out.prevProjHalf[0] = previous.scaleX * (0.5f * wf);
+    out.prevProjHalf[1] = -previous.scaleY * (0.5f * hf);
+    out.prevProjHalf[2] = 0.5f * wf;
+    out.prevProjHalf[3] = 0.5f * hf;
+
+    const float vmScale = std::isfinite(viewmodelNearScale)
+        ? std::clamp(viewmodelNearScale, 0.05f, 1.0f)
+        : 1.0f;
+    const float weaponMaxZ = std::clamp(1.62f * vmScale, 0.60f, 1.65f);
+    const uint32_t flags = (hasSceneStencil ? 1u : 0u) | (clampCockpit ? 2u : 0u);
+    out.motionInfo[0] = now.depthB;
+    out.motionInfo[1] = now.depthB / 50000.0f;
+    out.motionInfo[2] = now.depthB / weaponMaxZ;
+    out.motionInfo[3] = static_cast<float>(flags);
+
+    const float maxCockpitZ = inSrv ? 2.5f : 5.0f;
+    out.jitterAndCockpit[0] = jitterX;
+    out.jitterAndCockpit[1] = jitterY;
+    out.jitterAndCockpit[2] = now.depthB / maxCockpitZ;
+    out.jitterAndCockpit[3] = 0.0f;
+    return true;
+}
+
+struct BasicTaaInlineMotionParams {
+    UpscalerBackend backend = UpscalerBackend::None;
+    bool fgActive = false;
+    bool needsResidualFlow = false;
+    bool debugMvOverlay = false;
+    bool zeroMotionVectors = false;
+    bool cameraTraceMvReadback = false;
+    bool cmpSeqActive = false;
+    bool hasWeaponMotion = false;
+    bool hasCelestialMotion = false;
+    bool hasHoloMask = false;
+    bool clampCockpit = true;
+    bool hasPrevDepth = false;
+    bool hasDepthSrv = false;
+    CameraProjection cameraNow{};
+    CameraProjection cameraPrevious{};
+    uint32_t renderWidth = 0;
+    uint32_t renderHeight = 0;
+    float jitterX = 0.0f;
+    float jitterY = 0.0f;
+};
+
+inline bool canInlineBasicTaaMotion(const BasicTaaInlineMotionParams& p) noexcept {
+    if (p.backend != UpscalerBackend::BasicTaa) return false;
+    if (p.fgActive || p.needsResidualFlow || p.debugMvOverlay ||
+        p.zeroMotionVectors || p.cameraTraceMvReadback || p.cmpSeqActive) {
+        return false;
+    }
+    if (p.hasWeaponMotion || p.hasCelestialMotion || p.hasHoloMask) {
+        return false;
+    }
+    if (p.clampCockpit && p.hasPrevDepth) {
+        return false;
+    }
+    if (!p.hasDepthSrv) {
+        return false;
+    }
+    return hasValidMotionCameras(p.cameraNow, p.cameraPrevious,
+        p.renderWidth, p.renderHeight, p.jitterX, p.jitterY);
 }
 
 } // namespace edpe

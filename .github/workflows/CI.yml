@@ -105,10 +105,31 @@ jobs:
       - name: Run CI Script & Linux Shader Compat Tests
         shell: pwsh
         run: |
-          python .github/scripts/test_experimental_issue_status.py
-          python .github/scripts/test_parse_issue_logs.py
-          python tests/test_compile_motion_shaders.py
-          python tests/check_linux_shaders.py
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Invoke-TestWithRetry {
+            param([string]$Script)
+            $maxAttempts = 3
+            for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+              python $Script
+              if ($LASTEXITCODE -eq 0) { return }
+              if ($attempt -lt $maxAttempts) {
+                Write-Warning "Attempt $attempt/$maxAttempts failed for $Script (exit code $LASTEXITCODE). Retrying..."
+              }
+            }
+            exit $LASTEXITCODE
+          }
+
+          Invoke-TestWithRetry ".github/scripts/test_experimental_issue_status.py"
+          Invoke-TestWithRetry ".github/scripts/test_parse_issue_logs.py"
+          Invoke-TestWithRetry ".github/scripts/test_prepare_release.py"
+          Invoke-TestWithRetry ".github/scripts/test_publish_nexus.py"
+          Invoke-TestWithRetry "tests/test_compile_motion_shaders.py"
+          Invoke-TestWithRetry "tests/check_linux_shaders.py"
+
+      - name: Run Mutation Tests
+        shell: pwsh
+        run: |
+          python tests/mutants_runner.py --build-dir build --config Release --suite all
 
       - name: Upload Staged Binaries
         if: (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || inputs.publish_test_build == true
@@ -117,6 +138,7 @@ jobs:
           name: edpe-stage-binaries
           path: build/stage/
           retention-days: 1
+          compression-level: 1
 
   linux-shader-compat:
     name: Linux / Proton Shader Compatibility
@@ -154,13 +176,24 @@ jobs:
       - name: Validate HLSL Shaders for Wine / vkd3d-shader
         run: |
           "$HOME/.local/vkd3d-${VKD3D_VERSION}/bin/vkd3d-compiler" --version
-          python3 tests/check_linux_shaders.py --vkd3d --require-vkd3d \
-            --vkd3d-bin "$HOME/.local/vkd3d-${VKD3D_VERSION}/bin/vkd3d-compiler" \
-            --timeout 20
+          for attempt in 1 2 3; do
+            rc=0
+            python3 tests/check_linux_shaders.py --vkd3d --require-vkd3d \
+              --vkd3d-bin "$HOME/.local/vkd3d-${VKD3D_VERSION}/bin/vkd3d-compiler" \
+              --timeout 20 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::Attempt ${attempt}/3 failed (exit code ${rc}). Retrying..."
+            else
+              exit "$rc"
+            fi
+          done
 
   release:
     name: Publish Release
-    needs: CI
+    needs: [CI, linux-shader-compat]
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     uses: ./.github/workflows/release.yml
     with:

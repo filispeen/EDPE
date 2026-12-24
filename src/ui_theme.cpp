@@ -1068,9 +1068,14 @@ bool themedSliderScalar(const char* label, ImGuiDataType dataType, T* v, T vMin,
     const char* labelEnd = ImGui::FindRenderedTextEnd(label);
     const ImVec2 labelSize = (labelEnd > label) ? ImGui::CalcTextSize(label, labelEnd) : ImVec2(0.0f, 0.0f);
     const float targetItemW = ImGui::CalcItemWidth();
-    const float trackW = (std::max)(72.0f * scale, targetItemW - valSlotW - gap);
     const float frameH = ImGui::GetFrameHeight();
     const float rightBlockW = valSlotW + (labelSize.x > 0.0f ? (gap + labelSize.x) : 0.0f);
+    const float minTrackW = 72.0f * scale;
+    float trackW = (std::max)(minTrackW, targetItemW - valSlotW - gap);
+    const float availW = ImGui::GetContentRegionAvail().x;
+    if (availW > 0.0f && trackW + gap + rightBlockW > availW) {
+        trackW = (std::max)(minTrackW, availW - gap - rightBlockW);
+    }
 
     const ImVec2 pos = window->DC.CursorPos;
     const ImRect frame_bb(pos, ImVec2(pos.x + trackW, pos.y + frameH));
@@ -1534,6 +1539,106 @@ bool drawSegmented(const char* idPrefix, const char* const* labels, int count, i
     return changed;
 }
 
+int drawPresetTiles(const char* idPrefix, const PresetTileItem* items, int count, int selectedIdx,
+                    const ResolvedSurfaceStyle& style, float scale, float totalWidth) {
+    if (!items || count <= 0) return -1;
+    const ColorPalette& pal = style.palette;
+    const float availW = (totalWidth > 0.0f) ? totalWidth : ImGui::GetContentRegionAvail().x;
+    const float gap = 4.0f * scale;
+    const float tileW = (std::max)(36.0f * scale, (availW - gap * static_cast<float>(count - 1)) / static_cast<float>(count));
+    const float tileH = 38.0f * scale;
+    const float alphaMul = ImGui::GetStyle().Alpha;
+
+    auto mulAlpha = [alphaMul](ImVec4 c) -> ImU32 {
+        c.w *= alphaMul;
+        return ImGui::ColorConvertFloat4ToU32(c);
+    };
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* font = ImGui::GetFont();
+    const float baseFontSize = ImGui::GetFontSize();
+    const float topFontSize = baseFontSize * 0.94f;
+    const float subFontSize = baseFontSize * 0.82f;
+    const float lineGap = 2.0f * scale;
+
+    int clicked = -1;
+    ImGui::PushID(idPrefix);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, gap));
+    for (int i = 0; i < count; ++i) {
+        if (i > 0) ImGui::SameLine();
+        ImGui::PushID(i);
+        const bool selected = (selectedIdx == i);
+        const bool pressed = ImGui::InvisibleButton("##tile", ImVec2(tileW, tileH));
+        const bool hovered = ImGui::IsItemHovered();
+        const bool held = ImGui::IsItemActive();
+        const ImVec2 pMin = ImGui::GetItemRectMin();
+        const ImVec2 pMax = ImGui::GetItemRectMax();
+
+        ImVec4 bgVec = selected
+            ? (hovered ? pal.accentHover : pal.accentPrimary)
+            : (held ? pal.accentMuted : (hovered ? pal.surfaceHover : pal.surfaceRecessed));
+        ImVec4 borderVec = selected
+            ? pal.accentPrimary
+            : (hovered ? pal.accentBorder : pal.borderSubtle);
+        const ImU32 bgCol = mulAlpha(bgVec);
+        const ImU32 borderCol = mulAlpha(borderVec);
+        const float borderThick = selected ? 1.5f : 1.0f;
+
+        if (style.shape == CornerShape::Chamfer) {
+            ImVec2 pts[8]{};
+            const int ptCount = buildWindowPolygon(pMin, pMax, CornerShape::Chamfer, 0.0f, 5.0f * scale, pts, 8);
+            if (ptCount >= 3) {
+                dl->AddConvexPolyFilled(pts, ptCount, bgCol);
+                dl->AddPolyline(pts, ptCount, borderCol, ImDrawFlags_Closed, borderThick);
+            }
+        } else if (style.shape == CornerShape::Sharp) {
+            dl->AddRectFilled(pMin, pMax, bgCol, 0.0f);
+            dl->AddRect(pMin, pMax, borderCol, 0.0f, 0, borderThick);
+        } else {
+            const float r = (std::min)(style.radius * scale, 6.0f * scale);
+            dl->AddRectFilled(pMin, pMax, bgCol, r);
+            dl->AddRect(pMin, pMax, borderCol, r, 0, borderThick);
+        }
+
+        const char* topTxt = (tileW < 84.0f * scale && items[i].compactTitle && items[i].compactTitle[0])
+            ? items[i].compactTitle
+            : (items[i].title ? items[i].title : "");
+        const char* subTxt = items[i].subtitle ? items[i].subtitle : "";
+        const bool hasSub = (subTxt[0] != '\0');
+
+        ImVec4 topColVec = selected ? pal.textOnAccent : pal.textPrimary;
+        ImVec4 subColVec = selected ? pal.textOnAccent : pal.textMuted;
+        if (selected) subColVec.w *= 0.85f;
+
+        const ImVec2 topSz = font->CalcTextSizeA(topFontSize, 4096.0f, 0.0f, topTxt);
+        if (hasSub) {
+            const ImVec2 subSz = font->CalcTextSizeA(subFontSize, 4096.0f, 0.0f, subTxt);
+            const float totalH = topSz.y + lineGap + subSz.y;
+            const float y0 = pMin.y + (tileH - totalH) * 0.5f;
+            dl->AddText(font, topFontSize,
+                        ImVec2(pMin.x + (tileW - topSz.x) * 0.5f, y0),
+                        mulAlpha(topColVec), topTxt);
+            dl->AddText(font, subFontSize,
+                        ImVec2(pMin.x + (tileW - subSz.x) * 0.5f, y0 + topSz.y + lineGap),
+                        mulAlpha(subColVec), subTxt);
+        } else {
+            dl->AddText(font, topFontSize,
+                        ImVec2(pMin.x + (tileW - topSz.x) * 0.5f, pMin.y + (tileH - topSz.y) * 0.5f),
+                        mulAlpha(topColVec), topTxt);
+        }
+
+        if (items[i].tooltip && items[i].tooltip[0] &&
+            ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("%s", items[i].tooltip);
+        }
+        if (pressed) clicked = i;
+        ImGui::PopID();
+    }
+    ImGui::PopStyleVar();
+    ImGui::PopID();
+    return clicked;
+}
+
 void drawNavIcon(ImDrawList* dl, int tabId, ImVec2 center, float size, ImU32 col) {
     if (!dl || size <= 1.0f) return;
     const float r = size * 0.5f;
@@ -1584,6 +1689,19 @@ void drawNavIcon(ImDrawList* dl, int tabId, ImVec2 center, float size, ImU32 col
         dl->AddLine(ImVec2(center.x - t1, center.y), ImVec2(center.x - t0, center.y), col, thick);
         dl->AddLine(ImVec2(center.x + t0, center.y), ImVec2(center.x + t1, center.y), col, thick);
         dl->AddCircleFilled(center, r * 0.15f, col, 8);
+        break;
+    }
+    case 5: { // Neural Rendering: 3-node neural triad
+        const ImVec2 top(center.x, center.y - r * 0.78f);
+        const ImVec2 bl(center.x - r * 0.72f, center.y + r * 0.56f);
+        const ImVec2 br(center.x + r * 0.72f, center.y + r * 0.56f);
+        dl->AddLine(top, bl, col, thick);
+        dl->AddLine(top, br, col, thick);
+        dl->AddLine(bl, br, col, thick);
+        const float nr = r * 0.28f;
+        dl->AddCircleFilled(top, nr, col, 12);
+        dl->AddCircleFilled(bl, nr, col, 12);
+        dl->AddCircleFilled(br, nr, col, 12);
         break;
     }
     case 4: // Debug: looped square (command glyph)

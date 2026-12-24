@@ -295,6 +295,52 @@ void testStage1TokensAndWcag() {
 
 } // namespace
 
+void testRenderScalePresetTiles() {
+    using namespace edpe;
+    using namespace edpe::ui_theme;
+
+    ImGuiContext* ctx = ImGui::CreateContext();
+    assert(ctx != nullptr);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(1280.0f, 720.0f);
+    unsigned char* pixels = nullptr;
+    int texW = 0, texH = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &texW, &texH);
+
+    static const PresetTileItem kTiles[5] = {
+        { "DLAA", "DLAA", "100%", "DLAA (100%)" },
+        { "Quality", "Qual", "67%", "Quality (67%)" },
+        { "Balanced", "Bal", "58%", "Balanced (58%)" },
+        { "Performance", "Perf", "50%", "Performance (50%)" },
+        { "Ultra Perf", "Ultra", "33%", "Ultra Performance (33%)" },
+    };
+
+    const CornerShape shapes[3] = { CornerShape::Rounded, CornerShape::Sharp, CornerShape::Chamfer };
+    const float widths[2] = { 600.0f, 340.0f };
+    const int selectedValues[2] = { 1, -1 };
+
+    Config cfg{};
+    ResolvedAppearance app = resolveAppearance(cfg);
+    for (CornerShape shape : shapes) {
+        app.menu.shape = shape;
+        for (float w : widths) {
+            for (int sel : selectedValues) {
+                io.DeltaTime = 1.0f / 60.0f;
+                ImGui::NewFrame();
+                ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f));
+                ImGui::SetNextWindowSize(ImVec2(w + 32.0f, 180.0f));
+                ImGui::Begin("PresetTilesTest");
+                const int clicked = drawPresetTiles("rs_test", kTiles, 5, sel, app.menu, 1.0f, w);
+                assert(clicked == -1);
+                ImGui::End();
+                ImGui::Render();
+            }
+        }
+    }
+
+    ImGui::DestroyContext(ctx);
+}
+
 int main() {
     testPresetsAndContrast();
     testHeadlessThemedRender();
@@ -343,19 +389,35 @@ int main() {
         ImGui::Spacing();
         ImGui::Separator();
 
-        // Keybinds with token-level wrapping
-        const char* const binds[] = {
-            "F5: menu", "F7: perf HUD",
-            "F8: debug views", "F9: record jitter"
-        };
-        const int bindCount = sizeof(binds) / sizeof(binds[0]);
-        const float sepWidth = ImGui::CalcTextSize(" | ").x;
+        // Dynamic keybinds with token-level wrapping (including long modifier combinations)
+        edpe::KeybindSet customBinds;
+        assert(customBinds.set(edpe::KeybindAction::ToggleMenu, edpe::Keybind{ 0x2Du, static_cast<uint8_t>(edpe::KeyMod::Ctrl | edpe::KeyMod::Alt) })); // Ctrl+Alt+Insert
+        assert(customBinds.set(edpe::KeybindAction::TogglePerfHud, edpe::Keybind{ 0x22u, static_cast<uint8_t>(edpe::KeyMod::Ctrl | edpe::KeyMod::Shift) })); // Ctrl+Shift+PageDown
+        assert(customBinds.set(edpe::KeybindAction::OpenUpdatePage, edpe::Keybind{})); // None (omitted)
+        assert(customBinds.set(edpe::KeybindAction::ToggleJitterRecord, edpe::Keybind{ 0x78u, edpe::KeyMod::None })); // F9
+        assert(customBinds.set(edpe::KeybindAction::JumpTrapManualDump, edpe::Keybind{ 0x78u, static_cast<uint8_t>(edpe::KeyMod::Ctrl | edpe::KeyMod::Shift) })); // Ctrl+Shift+F9
 
-        for (int i = 0; i < bindCount; ++i) {
-            const float itemWidth = ImGui::CalcTextSize(binds[i]).x;
+        std::vector<std::string> binds;
+        auto pushBind = [&](edpe::KeybindAction act, const char* desc) {
+            const auto b = customBinds.get(act);
+            if (b.isBound()) binds.push_back(edpe::formatKeybind(b) + ": " + desc);
+        };
+        pushBind(edpe::KeybindAction::ToggleMenu, "menu");
+        pushBind(edpe::KeybindAction::TogglePerfHud, "perf HUD");
+        pushBind(edpe::KeybindAction::OpenUpdatePage, "update");
+        pushBind(edpe::KeybindAction::ToggleJitterRecord, "record jitter");
+        pushBind(edpe::KeybindAction::JumpTrapManualDump, "jump trap");
+        assert(binds.size() == 4);
+        assert(binds[0] == "Ctrl+Alt+Insert: menu");
+        assert(binds[3] == "Ctrl+Shift+F9: jump trap");
+
+        const float sepWidth = ImGui::CalcTextSize(" | ").x;
+        const float windowRight = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+
+        for (size_t i = 0; i < binds.size(); ++i) {
+            const float itemWidth = ImGui::CalcTextSize(binds[i].c_str()).x;
             if (i > 0) {
                 const float lastRight = ImGui::GetItemRectMax().x;
-                const float windowRight = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
                 const float remaining = windowRight - lastRight;
 
                 if (remaining >= (sepWidth + itemWidth)) {
@@ -364,7 +426,10 @@ int main() {
                     ImGui::SameLine(0.0f, 0.0f);
                 }
             }
-            ImGui::TextUnformatted(binds[i]);
+            ImGui::TextUnformatted(binds[i].c_str());
+            if (frame >= 2) {
+                assert(ImGui::GetItemRectMax().x <= windowRight + 1.0f);
+            }
         }
 
         ImGui::TextDisabled("(Settings auto-saved)");
@@ -393,6 +458,7 @@ int main() {
     }
 
     ImGui::DestroyContext(ctx);
-    printf("Exact EDPE Menu auto-size, theme presets, contrast, polygon, and keybind wrapping tests passed!\n");
+    testRenderScalePresetTiles();
+    printf("Exact EDPE Menu auto-size, theme presets, contrast, polygon, preset tiles, and keybind wrapping tests passed!\n");
     return 0;
 }

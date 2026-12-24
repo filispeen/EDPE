@@ -161,6 +161,9 @@ void LinearBlitPass::shutdown() {
     pixelShader_.Reset();
     vertexShader_.Reset();
     device_ = nullptr;
+    ditherCbValid_ = false;
+    lastDitherParams_ = {};
+    ditherCbUpdates_ = 0;
 }
 
 bool LinearBlitPass::blit(ID3D11DeviceContext* context,
@@ -196,11 +199,15 @@ bool LinearBlitPass::blit(ID3D11DeviceContext* context,
             ditherParams.isSrgbRtv = isSrgbLdrFormat(fmt) ? 1u : 0u;
         }
     }
-    {
+    if (!ditherCbValid_ ||
+        std::memcmp(&ditherParams, &lastDitherParams_, sizeof(ditherParams)) != 0) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (SUCCEEDED(context->Map(ditherCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        if (SUCCEEDED(context->Map(ditherCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
             std::memcpy(mapped.pData, &ditherParams, sizeof(ditherParams));
             context->Unmap(ditherCb_.Get(), 0);
+            lastDitherParams_ = ditherParams;
+            ditherCbValid_ = true;
+            ++ditherCbUpdates_;
         }
     }
 

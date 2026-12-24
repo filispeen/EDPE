@@ -1,6 +1,7 @@
 #pragma once
 
 #include "elite_camera.h"
+#include "rva_resolver.h"
 #include "temporal_math.h"
 
 #include <algorithm>
@@ -188,20 +189,35 @@ inline bool isExactFunctionEntry(
     return true;
 }
 
-// Parses the 4-byte x64 PE UNWIND_INFO header (Version:3, Flags:5, SizeOfProlog:8,
-// CountOfCodes:8, FrameReg/Offset:8). When UNW_FLAG_CHAININFO (0x4) is set, returns
-// true and outputs the byte offset from UNWIND_INFO base to the chained RUNTIME_FUNCTION.
-inline bool unwindInfoChainedEntryOffset(uint32_t header, size_t* outOffset) noexcept {
-    constexpr uint8_t kUnwFlagChainInfo = 0x4u;
-    const uint8_t flags = static_cast<uint8_t>((header & 0xFFu) >> 3);
-    if ((flags & kUnwFlagChainInfo) == 0) return false;
-    const uint8_t countOfCodes = static_cast<uint8_t>((header >> 16) & 0xFFu);
-    const size_t alignedCodes = (static_cast<size_t>(countOfCodes) + 1u) & ~static_cast<size_t>(1u);
-    if (outOffset) {
-        *outOffset = 4u + alignedCodes * 2u;
-    }
-    return true;
-}
+// Shared UNWIND_INFO chain offset parser from edpe::rva_resolver.
+using edpe::rva_resolver::unwindInfoChainedEntryOffset;
+
+// Masked 63-byte prologue signature for Elite 4.5.x view-constant refresh (camera in R8).
+// Verified matches == 1 across all 256,286 .pdata entries on EliteDangerous64.exe (build 337764).
+// Masks only the two 0F 84 rel32 jump operands ([5..8] and [39..42]).
+inline constexpr std::array<uint8_t, 63> kViewConstRefreshBytes45 = {
+    0x48, 0x85, 0xD2, 0x0F, 0x84, 0x79, 0x05, 0x00, 0x00, 0x48, 0x8B, 0xC4,
+    0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00,
+    0x00, 0x4D, 0x8B, 0xF8, 0x4C, 0x8B, 0xEA, 0x4C, 0x8B, 0xF1, 0x4D, 0x85,
+    0xC0, 0x0F, 0x84, 0x4A, 0x05, 0x00, 0x00, 0x48, 0x89, 0x58, 0x08, 0x48,
+    0x89, 0x68, 0xE0, 0x48, 0x89, 0x70, 0xD8, 0x48, 0x89, 0x78, 0xD0, 0x4C,
+    0x89, 0x60, 0xC8,
+};
+inline constexpr std::array<uint8_t, 63> kViewConstRefreshMask45 = {
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF,
+};
+inline constexpr edpe::rva_resolver::MaskedPattern kViewConstRefreshPattern45 = {
+    kViewConstRefreshBytes45.data(),
+    kViewConstRefreshMask45.data(),
+    static_cast<uint16_t>(kViewConstRefreshBytes45.size()),
+    0x0200u,
+    0x1000u,
+};
 
 // Verifies x64 prologue bytes AND camera field offset witnesses (+0x250 dirty flags
 // and at least one frustum/camera bound offset witness: +0x28C/+0x290/+0x228/+0x22C/+0x264)
@@ -847,6 +863,93 @@ inline bool unjitterRowMajorUvToViewBlock(
     return true;
 }
 
+// Pure Tier 0 -> Tier 1 -> Tier 2 -> Tier 3 resolver for Cobra view-constant refresh.
+// Tier 0 (cached RVA) and Tier 2/3 scans enforce exact .pdata entry, non-chained primary
+// entry, full chained span, verifyRefreshFunctionBytes(), and (for 4.5+ R8) the 63-byte
+// kViewConstRefreshPattern45 with strict uniqueness == 1.
+inline edpe::rva_resolver::ResolveResult resolveViewConstRefresh(
+    const edpe::rva_resolver::PeImageView& view,
+    uint32_t cachedRva,
+    bool cachedCameraInR8,
+    bool allowRuntimeScan,
+    bool* outCameraInR8 = nullptr,
+    uint32_t windowBytes = edpe::rva_resolver::kDefaultWindowBytes) noexcept {
+    using namespace edpe::rva_resolver;
+    if (outCameraInR8) *outCameraInR8 = true;
+    const auto t0 = std::chrono::steady_clock::now();
+    ResolveResult res{};
+    if (!view.valid()) {
+        res.status = ResolveStatus::kInvalidImage;
+        return res;
+    }
+
+    auto witnessPred = [](const uint8_t* code, size_t span) noexcept -> bool {
+        return verifyRefreshFunctionBytes(code, span);
+    };
+
+    // Tier 0: Disk cache hint (re-verified live)
+    if (allowRuntimeScan && cachedRva != 0u) {
+        const MaskedPattern* patPtr = cachedCameraInR8 ? &kViewConstRefreshPattern45 : nullptr;
+        size_t span = 0u;
+        if (verifyCandidateAtRva(view, cachedRva, patPtr, witnessPred, &span)) {
+            res.status = ResolveStatus::kOk;
+            res.tier = ResolveTier::kTier0Cache;
+            res.rva = cachedRva;
+            res.funcSpan = span;
+            res.matchCount = 1u;
+            res.scannedEntries = 1u;
+            res.elapsedMs = edpe::rva_resolver::detail::elapsedMsSince(t0);
+            if (outCameraInR8) *outCameraInR8 = cachedCameraInR8;
+            return res;
+        }
+    }
+
+    // Tier 1: Built-in verified build candidates (newest-first, includes legacy RCX)
+    struct RefreshCandidate {
+        uint32_t rva;
+        bool cameraInR8;
+    };
+    constexpr RefreshCandidate kCandidates[] = {
+        { static_cast<uint32_t>(kViewConstRefreshEntryRva337764), true  },
+        { static_cast<uint32_t>(kViewConstRefreshEntryRva337574), true  },
+        { static_cast<uint32_t>(kViewConstRefreshEntryRva45),     true  },
+        { static_cast<uint32_t>(kViewConstRefreshEntryRvaLegacy), false },
+    };
+    for (size_t i = 0; i < (sizeof(kCandidates) / sizeof(kCandidates[0])); ++i) {
+        size_t span = 0u;
+        if (verifyCandidateAtRva(view, kCandidates[i].rva, nullptr, witnessPred, &span)) {
+            res.status = ResolveStatus::kOk;
+            res.tier = ResolveTier::kTier1Profile;
+            res.rva = kCandidates[i].rva;
+            res.funcSpan = span;
+            res.matchCount = 1u;
+            res.scannedEntries = i + 1u;
+            res.elapsedMs = edpe::rva_resolver::detail::elapsedMsSince(t0);
+            if (outCameraInR8) *outCameraInR8 = kCandidates[i].cameraInR8;
+            return res;
+        }
+    }
+
+    if (!allowRuntimeScan) {
+        res.status = ResolveStatus::kScanDisabled;
+        res.tier = ResolveTier::kTier1Profile;
+        res.elapsedMs = edpe::rva_resolver::detail::elapsedMsSince(t0);
+        return res;
+    }
+
+    // Tier 2 (+/- 256 KB around 0x0594B70) -> Tier 3 (full .pdata) for 4.5+ (camera in R8)
+    ResolveResult scanned = resolveFunction(
+        view, 0u, nullptr, 0u,
+        static_cast<uint32_t>(kViewConstRefreshEntryRva337764),
+        &kViewConstRefreshPattern45,
+        witnessPred,
+        /*allowRuntimeScan=*/true,
+        windowBytes);
+    scanned.elapsedMs = edpe::rva_resolver::detail::elapsedMsSince(t0);
+    if (outCameraInR8) *outCameraInR8 = true;
+    return scanned;
+}
+
 #ifdef _WIN32
 
 // ============================================================================
@@ -946,69 +1049,6 @@ inline bool sehWriteU64(void* addr, uint64_t val) noexcept {
     std::memcpy(addr, &val, sizeof(val));
     return true;
 #endif
-}
-
-// Checks whether a .pdata UNWIND_INFO entry (via UNW_FLAG_CHAININFO) chains back
-// to `primaryBeginRva`, proving it is a shrink-wrapped chunk of the same function.
-inline bool isChainedToFunctionEntry(
-    uintptr_t imageBase,
-    uint32_t unwindInfoRva,
-    uint32_t primaryBeginRva) noexcept {
-    uint32_t curUnwindRva = unwindInfoRva;
-    for (int depth = 0; depth < 8; ++depth) {
-        if (!curUnwindRva || (curUnwindRva & 1u) != 0) return false;
-        uint32_t header = 0;
-        if (!sehReadU32(reinterpret_cast<const void*>(imageBase + curUnwindRva), &header)) {
-            return false;
-        }
-        size_t chainedOffset = 0;
-        if (!unwindInfoChainedEntryOffset(header, &chainedOffset)) {
-            return false;
-        }
-        const uintptr_t chainedEntryAddr = imageBase + curUnwindRva + chainedOffset;
-        uint32_t parentBegin = 0;
-        uint32_t parentUnwind = 0;
-        if (!sehReadU32(reinterpret_cast<const void*>(chainedEntryAddr), &parentBegin) ||
-            !sehReadU32(reinterpret_cast<const void*>(chainedEntryAddr + 8u), &parentUnwind)) {
-            return false;
-        }
-        if (parentBegin == primaryBeginRva) {
-            return true;
-        }
-        curUnwindRva = parentUnwind;
-    }
-    return false;
-}
-
-// Extends an exact primary .pdata RUNTIME_FUNCTION span across contiguous MSVC
-// shrink-wrapped chained chunks (UNW_FLAG_CHAININFO) belonging to the same function.
-inline size_t resolveChainedFunctionSpan(
-    uintptr_t imageBase,
-    const RUNTIME_FUNCTION* primaryFn,
-    size_t maxSpanBytes = 4096) noexcept {
-    if (!imageBase || !primaryFn || primaryFn->EndAddress <= primaryFn->BeginAddress) {
-        return 0;
-    }
-    const uint32_t beginRva = primaryFn->BeginAddress;
-    uint32_t endRva = primaryFn->EndAddress;
-    for (int chunk = 0; chunk < 16; ++chunk) {
-        const size_t curSpan = static_cast<size_t>(endRva - beginRva);
-        if (curSpan >= maxSpanBytes) break;
-        DWORD64 nextBase = 0;
-        PRUNTIME_FUNCTION nextFn = RtlLookupFunctionEntry(
-            static_cast<DWORD64>(imageBase + endRva), &nextBase, nullptr);
-        if (!nextFn ||
-            static_cast<uintptr_t>(nextBase) != imageBase ||
-            nextFn->BeginAddress != endRva ||
-            nextFn->EndAddress <= endRva) {
-            break;
-        }
-        if (!isChainedToFunctionEntry(imageBase, nextFn->UnwindInfoAddress, beginRva)) {
-            break;
-        }
-        endRva = nextFn->EndAddress;
-    }
-    return static_cast<size_t>(endRva - beginRva);
 }
 
 // ============================================================================
@@ -1517,10 +1557,14 @@ private:
             return;
         }
 
-        m_lastWriteTime = attr.ftLastWriteTime;
-        m_consecReadFailures = 0u;
         buf[bytesRead] = '\0';
         const edpe::EliteStatusFlags parsed = edpe::parseEliteStatusJsonFlags(buf);
+        if (!parsed.valid) {
+            markReadFailure();
+            return;
+        }
+        m_lastWriteTime = attr.ftLastWriteTime;
+        m_consecReadFailures = 0u;
         uint32_t bits = 0u;
         if (parsed.mapGuiFocus) bits |= kBitMapOpen;
         if (parsed.onFoot)      bits |= kBitOnFoot;
@@ -1564,7 +1608,7 @@ public:
         return inst;
     }
 
-    bool ensureInstalled() {
+    bool ensureInstalled(bool allowRuntimeScan = true) {
         if (m_attempted.exchange(true, std::memory_order_acq_rel)) {
             return isViewRefreshUsable();
         }
@@ -1577,108 +1621,89 @@ public:
             return false;
         }
 
-        HMODULE exeMod = GetModuleHandleW(nullptr);
-        if (!exeMod) return false;
-        const auto baseAddr = reinterpret_cast<uintptr_t>(exeMod);
+        using namespace edpe::rva_resolver;
+        PeImageView peView{};
+        if (!getCurrentExecutablePeView(&peView)) {
+            EdpeLog(L"EDPE: Cobra view-constant refresh PE/.pdata view invalid; using D3D11 CB fallback");
+            return false;
+        }
 
-        // 1. Verify exact .pdata function entry, prologue, AND camera field offset witnesses
-        //    bounded by the function's own RUNTIME_FUNCTION span before touching executable memory.
-        struct RefreshHookCandidate {
-            uintptr_t rva;
-            bool cameraInR8;
-        };
-        constexpr RefreshHookCandidate kCandidates[] = {
-            { kViewConstRefreshEntryRva337764, true  },
-            { kViewConstRefreshEntryRva337574, true  },
-            { kViewConstRefreshEntryRva45,     true  },
-            { kViewConstRefreshEntryRvaLegacy, false },
-        };
+        RvaCacheData cache{};
+        const bool haveCache = allowRuntimeScan && loadDefaultRvaCache(peView.identity, &cache);
+        const uint32_t cachedRva = (haveCache && cache.hasCobraCamera) ? cache.viewConstRefreshRva : 0u;
+        const bool cachedCamInR8 = (haveCache && cache.hasCobraCamera) ? cache.cameraInR8 : true;
+
+        bool cameraInR8 = true;
+        const ResolveResult rr = resolveViewConstRefresh(
+            peView, cachedRva, cachedCamInR8, allowRuntimeScan, &cameraInR8);
+
+        if (rr.status != ResolveStatus::kOk) {
+            wchar_t diagMsg[224]{};
+            const char* reason = "not found";
+            if (rr.status == ResolveStatus::kAmbiguous) reason = "ambiguous";
+            else if (rr.status == ResolveStatus::kScanDisabled) reason = "scan disabled (Tier 1 miss)";
+            else if (rr.status == ResolveStatus::kInvalidImage) reason = "invalid PE image";
+            swprintf_s(diagMsg,
+                L"EDPE: Cobra view-constant refresh stand-down - %hs (tier=%hs matches=%zu scanned=%zu in %.1f ms); using D3D11 CB fallback",
+                reason, resolveTierName(rr.tier), rr.matchCount, rr.scannedEntries, rr.elapsedMs);
+            EdpeLog(diagMsg);
+            return false;
+        }
+
+        auto* refreshTarget = reinterpret_cast<uint8_t*>(
+            const_cast<uint8_t*>(peView.imageBase) + rr.rva);
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(refreshTarget, &mbi, sizeof(mbi)) ||
+            mbi.State != MEM_COMMIT ||
+            !(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+            EdpeLog(L"EDPE: Cobra view-constant refresh target page not executable; using D3D11 CB fallback");
+            return false;
+        }
+
         bool installed = false;
-        for (const auto& cand : kCandidates) {
-            auto* refreshTarget = reinterpret_cast<uint8_t*>(baseAddr + cand.rva);
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (!VirtualQuery(refreshTarget, &mbi, sizeof(mbi)) ||
-                mbi.State != MEM_COMMIT ||
-                !(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
-                continue;
-            }
-            const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-            const size_t availBytes = (regionEnd > reinterpret_cast<uintptr_t>(refreshTarget))
-                ? static_cast<size_t>(regionEnd - reinterpret_cast<uintptr_t>(refreshTarget))
-                : 0;
-            DWORD64 pdataImageBase = 0;
-            PRUNTIME_FUNCTION rtFn = RtlLookupFunctionEntry(
-                reinterpret_cast<DWORD64>(refreshTarget), &pdataImageBase, nullptr);
-            size_t funcBytes = 0;
-            const bool exactEntry = (rtFn != nullptr) && isExactFunctionEntry(
-                reinterpret_cast<uintptr_t>(refreshTarget),
-                static_cast<uintptr_t>(pdataImageBase),
-                rtFn->BeginAddress,
-                rtFn->EndAddress,
-                &funcBytes);
-            if (exactEntry) {
-                const size_t chainedBytes = resolveChainedFunctionSpan(
-                    static_cast<uintptr_t>(pdataImageBase), rtFn);
-                if (chainedBytes > funcBytes) {
-                    funcBytes = chainedBytes;
-                }
-            }
-            const size_t scanBytes = exactEntry ? (std::min)(availBytes, funcBytes) : 0;
-            bool prologueOk = false;
-            bool flagsOk = false;
-            bool boundsOk = false;
-            if (!exactEntry || !verifyRefreshFunctionBytes(refreshTarget, scanBytes, &prologueOk, &flagsOk, &boundsOk)) {
-                wchar_t diagMsg[224];
-                const unsigned b0 = (availBytes >= 1) ? refreshTarget[0] : 0u;
-                const unsigned b1 = (availBytes >= 2) ? refreshTarget[1] : 0u;
-                const unsigned pdataBegin = rtFn ? rtFn->BeginAddress : 0u;
-                const unsigned pdataEnd = rtFn ? rtFn->EndAddress : 0u;
-                swprintf_s(diagMsg,
-                    L"EDPE: Cobra refresh candidate RVA 0x%llX rejected (exact=%u pdata=0x%X..0x%X scan=%zu bytes=%02X %02X pro=%u flags=%u bounds=%u)",
-                    static_cast<unsigned long long>(cand.rva),
-                    exactEntry ? 1u : 0u,
-                    pdataBegin, pdataEnd, scanBytes,
-                    b0, b1,
-                    prologueOk ? 1u : 0u, flagsOk ? 1u : 0u, boundsOk ? 1u : 0u);
-                EdpeLog(diagMsg);
-                continue;
-            }
-            g_gate.store(0, std::memory_order_release);
-            constexpr size_t kStubPageSize = 512;
-            m_stubPage = static_cast<uint8_t*>(CodeHook::allocateNear(refreshTarget, kStubPageSize));
-            if (m_stubPage) {
-                void* resumeTramp = nullptr;
-                uint8_t* relay = nullptr;
-                uint8_t* stubA = nullptr;
-                uint8_t* stubB = nullptr;
-                m_refreshHook.setHoldOpen(true);
-                if (m_refreshHook.prepareTrampoline(refreshTarget, &resumeTramp)) {
-                    if (buildRefreshStubs(m_stubPage, kStubPageSize, resumeTramp,
-                                          &relay, &stubA, &stubB, cand.cameraInR8) &&
-                        m_refreshHook.commitPatch(relay)) {
-                        m_viewRefreshHooked.store(true, std::memory_order_release);
-                        g_gate.store(1, std::memory_order_release);
-                        wchar_t msg[160];
-                        swprintf_s(msg,
-                            L"EDPE: Cobra view-constant refresh hook installed (gate-first, RVA 0x%llX, cam=%s)",
-                            static_cast<unsigned long long>(cand.rva),
-                            cand.cameraInR8 ? L"R8" : L"RCX");
-                        EdpeLog(msg);
-                        installed = true;
-                        break;
-                    } else {
-                        m_refreshHook.discardPrepared();
-                        VirtualFree(m_stubPage, 0, MEM_RELEASE);
-                        m_stubPage = nullptr;
-                    }
+        g_gate.store(0, std::memory_order_release);
+        constexpr size_t kStubPageSize = 512;
+        m_stubPage = static_cast<uint8_t*>(CodeHook::allocateNear(refreshTarget, kStubPageSize));
+        if (m_stubPage) {
+            void* resumeTramp = nullptr;
+            uint8_t* relay = nullptr;
+            uint8_t* stubA = nullptr;
+            uint8_t* stubB = nullptr;
+            m_refreshHook.setHoldOpen(true);
+            if (m_refreshHook.prepareTrampoline(refreshTarget, &resumeTramp)) {
+                if (buildRefreshStubs(m_stubPage, kStubPageSize, resumeTramp,
+                                      &relay, &stubA, &stubB, cameraInR8) &&
+                    m_refreshHook.commitPatch(relay)) {
+                    m_viewRefreshHooked.store(true, std::memory_order_release);
+                    g_gate.store(1, std::memory_order_release);
+                    installed = true;
+
+                    const bool cacheUpdated =
+                        (rr.tier != ResolveTier::kTier0Cache) &&
+                        updateDefaultRvaCacheCobraCamera(peView.identity, rr.rva, cameraInR8);
+
+                    wchar_t msg[224]{};
+                    swprintf_s(msg,
+                        L"EDPE: Cobra view-constant refresh resolved via tier=%hs RVA=0x%X in %.1f ms (cam=%hs, span=0x%zX%hs)",
+                        resolveTierName(rr.tier),
+                        rr.rva,
+                        rr.elapsedMs,
+                        cameraInR8 ? "R8" : "RCX",
+                        rr.funcSpan,
+                        cacheUpdated ? ", cache updated" : "");
+                    EdpeLog(msg);
                 } else {
+                    m_refreshHook.discardPrepared();
                     VirtualFree(m_stubPage, 0, MEM_RELEASE);
                     m_stubPage = nullptr;
                 }
+            } else {
+                VirtualFree(m_stubPage, 0, MEM_RELEASE);
+                m_stubPage = nullptr;
             }
         }
         if (!installed) {
-            EdpeLog(L"EDPE: Cobra view-constant refresh entry/witness mismatch; using D3D11 CB fallback");
+            EdpeLog(L"EDPE: Cobra view-constant refresh hook patch failed; using D3D11 CB fallback");
         }
 
         return isViewRefreshUsable();

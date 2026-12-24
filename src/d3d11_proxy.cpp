@@ -5,9 +5,15 @@
 #include "dxbc_fanout.h"
 #include "input_hook.h"
 #include "log.h"
+#include "max_frame_latency.h"
 #include "mod_compat.h"
 #include "sampler_bias_manager.h"
+#include "shader_dump_targets.h"
+#include "shader_opt.h"
 #include "shader_probe.h"
+#include "shadow_atlas_probe.h"
+#include "shadow_atlas_upgrade.h"
+#include "cobra_render_scale_hook.h"
 #include "system_dll.h"
 #include "vtable_hook.h"
 
@@ -16,6 +22,7 @@
 #include <cmath>
 #include <cwchar>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <string>
@@ -33,12 +40,24 @@ using CreateBufferFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_BU
     const D3D11_SUBRESOURCE_DATA*, ID3D11Buffer**);
 using CreateTexture2DFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_TEXTURE2D_DESC*,
     const D3D11_SUBRESOURCE_DATA*, ID3D11Texture2D**);
+using CreateShaderResourceViewFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, ID3D11Resource*,
+    const D3D11_SHADER_RESOURCE_VIEW_DESC*, ID3D11ShaderResourceView**);
+using CreateDepthStencilViewFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, ID3D11Resource*,
+    const D3D11_DEPTH_STENCIL_VIEW_DESC*, ID3D11DepthStencilView**);
 using CreateVertexShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*,
     SIZE_T, ID3D11ClassLinkage*, ID3D11VertexShader**);
 using CreatePixelShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*,
     SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
+using CreateComputeShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*,
+    SIZE_T, ID3D11ClassLinkage*, ID3D11ComputeShader**);
 using CreateSamplerStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
     const D3D11_SAMPLER_DESC*, ID3D11SamplerState**);
+using CreateBlendStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
+    const D3D11_BLEND_DESC*, ID3D11BlendState**);
+using CreateDepthStencilStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
+    const D3D11_DEPTH_STENCIL_DESC*, ID3D11DepthStencilState**);
+using CreateRasterizerStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
+    const D3D11_RASTERIZER_DESC*, ID3D11RasterizerState**);
 using CreateDeferredContextFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, UINT, ID3D11DeviceContext**);
 
 // Per-vtable original method table so wrapped devices (e.g. EDHM/3Dmigoto HackerDevice)
@@ -47,8 +66,14 @@ struct DeviceVTableEntry {
     void** vtable = nullptr;
     std::atomic<CreateBufferFn> create_buffer{nullptr};
     std::atomic<CreateTexture2DFn> create_texture2d{nullptr};
+    std::atomic<CreateShaderResourceViewFn> create_srv{nullptr};
+    std::atomic<CreateDepthStencilViewFn> create_dsv{nullptr};
     std::atomic<CreateVertexShaderFn> create_vertex_shader{nullptr};
     std::atomic<CreatePixelShaderFn> create_pixel_shader{nullptr};
+    std::atomic<CreateComputeShaderFn> create_compute_shader{nullptr};
+    std::atomic<CreateBlendStateFn> create_blend_state{nullptr};
+    std::atomic<CreateDepthStencilStateFn> create_depth_stencil_state{nullptr};
+    std::atomic<CreateRasterizerStateFn> create_rasterizer_state{nullptr};
     std::atomic<CreateSamplerStateFn> create_sampler_state{nullptr};
     std::atomic<CreateDeferredContextFn> create_deferred_context{nullptr};
 };
@@ -57,6 +82,7 @@ constexpr size_t kMaxDeviceVTables = 16;
 std::mutex s_device_vtable_mutex;
 DeviceVTableEntry s_device_vtables[kMaxDeviceVTables];
 std::atomic<size_t> s_device_vtable_count{0};
+std::atomic<bool> s_vis02_view_hooks_ready{false};
 
 const DeviceVTableEntry* findDeviceVTableEntry(ID3D11Device* device) noexcept {
     if (!device) return nullptr;
@@ -77,12 +103,34 @@ HRESULT STDMETHODCALLTYPE invokeOriginalCreateSamplerState(ID3D11Device* device,
     return forward ? forward(device, desc, sampler) : E_FAIL;
 }
 
+inline double mem01ElapsedMs(LARGE_INTEGER t0, LARGE_INTEGER t1) noexcept {
+    static std::atomic<int64_t> s_freq{0};
+    int64_t freq = s_freq.load(std::memory_order_relaxed);
+    if (freq <= 0) {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        freq = (f.QuadPart > 0) ? f.QuadPart : 1;
+        s_freq.store(freq, std::memory_order_relaxed);
+    }
+    const int64_t delta = t1.QuadPart - t0.QuadPart;
+    return (delta > 0) ? (static_cast<double>(delta) * 1000.0 / static_cast<double>(freq)) : 0.0;
+}
+
 HRESULT STDMETHODCALLTYPE observedCreateBuffer(ID3D11Device* device,
     const D3D11_BUFFER_DESC* desc, const D3D11_SUBRESOURCE_DATA* initialData,
     ID3D11Buffer** buffer) {
     const auto* entry = findDeviceVTableEntry(device);
     const auto forward = entry ? entry->create_buffer.load(std::memory_order_acquire) : nullptr;
+    const bool mem01Dev = edpe::Config::instance().devMode;
+    LARGE_INTEGER mem01T0{}, mem01T1{};
+    if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     const HRESULT result = forward ? forward(device, desc, initialData, buffer) : E_FAIL;
+    if (mem01Dev) {
+        QueryPerformanceCounter(&mem01T1);
+        if (SUCCEEDED(result) && desc) {
+            ContextCensusMem01RecordCreateBuffer(*desc, mem01ElapsedMs(mem01T0, mem01T1));
+        }
+    }
     if (SUCCEEDED(result) && buffer && *buffer) {
         ContextCensusOnResourceCreated(*buffer);
     }
@@ -94,15 +142,193 @@ HRESULT STDMETHODCALLTYPE observedCreateTexture2D(ID3D11Device* device,
     ID3D11Texture2D** texture) {
     const auto* entry = findDeviceVTableEntry(device);
     const auto forward = entry ? entry->create_texture2d.load(std::memory_order_acquire) : nullptr;
-    const HRESULT result = forward ? forward(device, desc, initialData, texture) : E_FAIL;
+    if (!forward) return E_FAIL;
+
+    const auto activeMode = edpe::vis02::sanitizeShadowAtlasPrecisionMode(
+        edpe::Config::instance().shadowAtlasPrecisionActive);
+    const bool wantPromote =
+        desc && texture && !initialData &&
+        s_vis02_view_hooks_ready.load(std::memory_order_acquire) &&
+        edpe::vis02::shouldPromoteShadowAtlas(*desc, activeMode);
+
+    const bool mem01Dev = edpe::Config::instance().devMode;
+    LARGE_INTEGER mem01T0{}, mem01T1{};
+    if (mem01Dev) QueryPerformanceCounter(&mem01T0);
+    HRESULT result = E_FAIL;
+    bool promoted = false;
+    if (wantPromote) {
+        D3D11_TEXTURE2D_DESC promotedDesc = *desc;
+        promotedDesc.Format = static_cast<DXGI_FORMAT>(
+            edpe::vis02::promotedTextureFormat(activeMode));
+        result = forward(device, &promotedDesc, initialData, texture);
+        if (SUCCEEDED(result) && texture && *texture) {
+            promoted = true;
+            edpe::vis02::ShadowAtlasUpgradeRegistry::instance().registerPromotedTexture(
+                *texture, activeMode);
+            static std::atomic<uint32_t> s_promoteLogs{0u};
+            if (s_promoteLogs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                wchar_t msg[256];
+                swprintf_s(msg,
+                    L"VIS-02: promoted sun shadow atlas ptr=0x%p size=%ux%u fmt=%u->%u (%hs)",
+                    static_cast<void*>(*texture),
+                    desc->Width, desc->Height,
+                    static_cast<unsigned>(desc->Format),
+                    static_cast<unsigned>(promotedDesc.Format),
+                    edpe::vis02::shadowAtlasPrecisionModeName(activeMode));
+                EdpeLog(msg);
+            }
+        } else {
+            static std::atomic<bool> s_failLogged{false};
+            if (!s_failLogged.exchange(true, std::memory_order_acq_rel)) {
+                wchar_t msg[256];
+                swprintf_s(msg,
+                    L"VIS-02: CreateTexture2D promotion failed (hr=0x%08X mode=%hs size=%ux%u), falling back to vanilla R16_TYPELESS",
+                    static_cast<unsigned>(result),
+                    edpe::vis02::shadowAtlasPrecisionModeName(activeMode),
+                    desc->Width, desc->Height);
+                EdpeLog(msg);
+            }
+            result = forward(device, desc, initialData, texture);
+        }
+    } else {
+        result = forward(device, desc, initialData, texture);
+    }
+    if (mem01Dev) {
+        QueryPerformanceCounter(&mem01T1);
+        if (desc) {
+            ContextCensusMem01RecordCreateTexture2D(*desc, mem01ElapsedMs(mem01T0, mem01T1));
+        }
+    }
     if (SUCCEEDED(result) && texture && *texture) {
         ContextCensusOnResourceCreated(*texture);
+        if (desc && edpe::cobra_render_scale::LiveRenderScaleHook::hasPendingEyeAdaptRestore()) {
+            edpe::cobra_render_scale::LiveRenderScaleHook::tryRestoreEyeAdaptOnCreateTexture2D(
+                device, desc, *texture);
+        }
+        if (edpe::Config::instance().devMode && desc) {
+            const edpe::vis02::Texture2DProbeDesc probeDesc{
+                desc->Width,
+                desc->Height,
+                desc->MipLevels,
+                desc->ArraySize,
+                static_cast<uint32_t>(desc->Format),
+                desc->SampleDesc.Count,
+                static_cast<uint32_t>(desc->Usage),
+                desc->BindFlags,
+                desc->MiscFlags,
+            };
+            const auto texPtr = reinterpret_cast<uintptr_t>(*texture);
+            auto& probe = edpe::vis02::ShadowAtlasProbeState::instance();
+            if (edpe::vis02::isProbeD16DepthTexture(probeDesc)) {
+                if (probe.recordCreateTexture2D(texPtr, probeDesc)) {
+                    const unsigned isSunSize = edpe::station_opt::isSunShadowAtlasSize(
+                        desc->Width, desc->Height) ? 1u : 0u;
+                    wchar_t msg[320];
+                    swprintf_s(msg,
+                        L"VIS-02 PROBE CreateTexture2D: ptr=0x%p size=%ux%u mips=%u arr=%u fmt=%u bind=0x%X usage=%u misc=0x%X samples=%u isSunSize=%u promoted=%u",
+                        static_cast<void*>(*texture),
+                        desc->Width, desc->Height, desc->MipLevels, desc->ArraySize,
+                        static_cast<unsigned>(desc->Format), desc->BindFlags,
+                        static_cast<unsigned>(desc->Usage), desc->MiscFlags,
+                        desc->SampleDesc.Count, isSunSize, promoted ? 1u : 0u);
+                    EdpeLog(msg);
+                }
+            } else {
+                probe.forgetTexture(texPtr);
+            }
+        }
     }
     return result;
+}
+
+HRESULT STDMETHODCALLTYPE observedCreateShaderResourceView(ID3D11Device* device,
+    ID3D11Resource* pResource, const D3D11_SHADER_RESOURCE_VIEW_DESC* pDesc,
+    ID3D11ShaderResourceView** ppSRView) {
+    const auto* entry = findDeviceVTableEntry(device);
+    const auto forward = entry ? entry->create_srv.load(std::memory_order_acquire) : nullptr;
+    if (!forward) return E_FAIL;
+    if (pResource) {
+        auto& reg = edpe::vis02::ShadowAtlasUpgradeRegistry::instance();
+        const auto mode = reg.lookupPromotedResource(pResource);
+        if (mode != edpe::vis02::ShadowAtlasPrecisionMode::Off) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC mappedDesc{};
+            if (pDesc) {
+                mappedDesc = *pDesc;
+                mappedDesc.Format = static_cast<DXGI_FORMAT>(
+                    edpe::vis02::mapPromotedSrvFormat(static_cast<uint32_t>(pDesc->Format), mode));
+            } else {
+                mappedDesc.Format = static_cast<DXGI_FORMAT>(
+                    edpe::vis02::mapPromotedSrvFormat(edpe::vis02::kDxgiFormatUnknown, mode));
+                mappedDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                mappedDesc.Texture2D.MostDetailedMip = 0u;
+                mappedDesc.Texture2D.MipLevels = 1u;
+            }
+            const HRESULT hr = forward(device, pResource, &mappedDesc, ppSRView);
+            if (FAILED(hr)) {
+                static std::atomic<bool> s_srvFailLogged{false};
+                if (!s_srvFailLogged.exchange(true, std::memory_order_acq_rel)) {
+                    wchar_t msg[256];
+                    swprintf_s(msg,
+                        L"VIS-02 ERROR: CreateShaderResourceView failed for promoted atlas ptr=0x%p fmt=%u mode=%hs hr=0x%08X",
+                        static_cast<void*>(pResource),
+                        static_cast<unsigned>(mappedDesc.Format),
+                        edpe::vis02::shadowAtlasPrecisionModeName(mode),
+                        static_cast<unsigned>(hr));
+                    EdpeLog(msg);
+                }
+            }
+            return hr;
+        }
+    }
+    return forward(device, pResource, pDesc, ppSRView);
+}
+
+HRESULT STDMETHODCALLTYPE observedCreateDepthStencilView(ID3D11Device* device,
+    ID3D11Resource* pResource, const D3D11_DEPTH_STENCIL_VIEW_DESC* pDesc,
+    ID3D11DepthStencilView** ppDepthStencilView) {
+    const auto* entry = findDeviceVTableEntry(device);
+    const auto forward = entry ? entry->create_dsv.load(std::memory_order_acquire) : nullptr;
+    if (!forward) return E_FAIL;
+    if (pResource) {
+        auto& reg = edpe::vis02::ShadowAtlasUpgradeRegistry::instance();
+        const auto mode = reg.lookupPromotedResource(pResource);
+        if (mode != edpe::vis02::ShadowAtlasPrecisionMode::Off) {
+            D3D11_DEPTH_STENCIL_VIEW_DESC mappedDesc{};
+            if (pDesc) {
+                mappedDesc = *pDesc;
+                mappedDesc.Format = static_cast<DXGI_FORMAT>(
+                    edpe::vis02::mapPromotedDsvFormat(static_cast<uint32_t>(pDesc->Format), mode));
+            } else {
+                mappedDesc.Format = static_cast<DXGI_FORMAT>(
+                    edpe::vis02::mapPromotedDsvFormat(edpe::vis02::kDxgiFormatUnknown, mode));
+                mappedDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+                mappedDesc.Texture2D.MipSlice = 0u;
+            }
+            const HRESULT hr = forward(device, pResource, &mappedDesc, ppDepthStencilView);
+            if (FAILED(hr)) {
+                static std::atomic<bool> s_dsvFailLogged{false};
+                if (!s_dsvFailLogged.exchange(true, std::memory_order_acq_rel)) {
+                    wchar_t msg[256];
+                    swprintf_s(msg,
+                        L"VIS-02 ERROR: CreateDepthStencilView failed for promoted atlas ptr=0x%p fmt=%u mode=%hs hr=0x%08X",
+                        static_cast<void*>(pResource),
+                        static_cast<unsigned>(mappedDesc.Format),
+                        edpe::vis02::shadowAtlasPrecisionModeName(mode),
+                        static_cast<unsigned>(hr));
+                    EdpeLog(msg);
+                }
+            }
+            return hr;
+        }
+    }
+    return forward(device, pResource, pDesc, ppDepthStencilView);
 }
 std::atomic<void**> hooked_device_table{nullptr};
 std::atomic<bool> retain_vertex_bytecode{false};
 std::atomic<bool> s_smooth_motion_detected{false};
+
+void maybeDumpDevShader(edpe::ShaderDumpStage stage, uint64_t hash,
+    const void* bytecode, SIZE_T size);
 
 HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
     const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
@@ -110,7 +336,14 @@ HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
     const auto* entry = findDeviceVTableEntry(device);
     const auto forward = entry ? entry->create_vertex_shader.load(std::memory_order_acquire) : nullptr;
     if (!forward) return E_FAIL;
+    const bool mem01Dev = edpe::Config::instance().devMode;
+    LARGE_INTEGER mem01T0{}, mem01T1{};
+    if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     const HRESULT result = forward(device, bytecode, size, linkage, shader);
+    if (mem01Dev) {
+        QueryPerformanceCounter(&mem01T1);
+        ContextCensusMem01RecordCreateShader(0u, static_cast<size_t>(size), mem01ElapsedMs(mem01T0, mem01T1));
+    }
     if (SUCCEEDED(result) && shader && *shader && bytecode && size) {
         if (size >= 20 && std::memcmp(bytecode, "DXBC", 4) == 0) {
             (*shader)->SetPrivateData(
@@ -119,12 +352,13 @@ HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
         if (const uint8_t holoVsTag = EdpeClassifyLoadingHoloVs(bytecode, size); holoVsTag != 0u) {
             (*shader)->SetPrivateData(kEdpeLoadingHoloVsGuid, sizeof(holoVsTag), &holoVsTag);
         }
+        const auto hash = EdpeShaderHash(bytecode, size);
+        (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
+        maybeDumpDevShader(edpe::ShaderDumpStage::Vertex, hash, bytecode, size);
         if (size <= 65536) {
             // Always retain VS bytecode (<= 64 KiB, same as PS) so WeaponMotionTracker can
             // lazily build Stream-Output geometry shaders for stencil-0x10 weapon draws.
             (*shader)->SetPrivateData(kEdpeVertexBytecodeGuid, static_cast<UINT>(size), bytecode);
-            const auto hash = EdpeShaderHash(bytecode, size);
-            (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
             const auto projCb = edpe::classifyVsProjectionCb(bytecode, size);
             (*shader)->SetPrivateData(kEdpeVsProjCbGuid, sizeof(projCb), &projCb);
             const uint8_t readsDepthT0 = edpe::isDepthOcclusionFlareVertexShader(bytecode, size) ? 1u : 0u;
@@ -195,13 +429,141 @@ HRESULT STDMETHODCALLTYPE wrapperCreatePixelShader(ID3D11Device* device,
     return forward(device, bytecode, size, linkage, shader);
 }
 
+bool writeBinaryFile(const std::wstring& path, const void* data, size_t size) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    size_t remaining = size;
+    bool ok = true;
+    while (remaining > 0) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(remaining, 1u << 20));
+        DWORD written = 0;
+        if (!WriteFile(f, ptr, chunk, &written, nullptr) || written != chunk) {
+            ok = false;
+            break;
+        }
+        ptr += written;
+        remaining -= written;
+    }
+    CloseHandle(f);
+    return ok;
+}
+
+std::wstring getShaderDumpDir() {
+    wchar_t exePath[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (!len || len >= MAX_PATH) {
+        return {};
+    }
+    wchar_t* slash = wcsrchr(exePath, L'\\');
+    if (!slash) {
+        return {};
+    }
+    std::wstring dir(exePath, static_cast<size_t>(slash - exePath));
+    dir += L"\\edpe_shaders";
+    return dir;
+}
+
+void maybeDumpDevShader(edpe::ShaderDumpStage stage, uint64_t hash,
+    const void* bytecode, SIZE_T size) {
+    const auto& cfg = edpe::Config::instance();
+    if (!bytecode || size == 0 || !cfg.devMode || cfg.devDumpShaders.empty()) {
+        return;
+    }
+
+    static std::mutex s_dumpMutex;
+    static std::string s_cachedSpec;
+    static edpe::ShaderDumpFilter s_cachedFilter{};
+    static std::set<std::pair<uint8_t, uint64_t>> s_dumpedShaders;
+    static std::atomic<bool> s_dirReady{false};
+
+    {
+        std::lock_guard<std::mutex> lock(s_dumpMutex);
+        if (s_cachedSpec != cfg.devDumpShaders) {
+            s_cachedSpec = cfg.devDumpShaders;
+            s_cachedFilter = edpe::parseShaderDumpFilter(s_cachedSpec);
+        }
+        if (!edpe::shouldDumpShader(s_cachedFilter, stage, hash)) {
+            return;
+        }
+        const auto key = std::make_pair(static_cast<uint8_t>(stage), hash);
+        if (!s_dumpedShaders.insert(key).second) {
+            return;
+        }
+    }
+
+    const std::wstring dir = getShaderDumpDir();
+    if (dir.empty()) {
+        return;
+    }
+    if (!s_dirReady.load(std::memory_order_acquire)) {
+        if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            wchar_t errMsg[256];
+            swprintf_s(errMsg, L"EDPE: DEV shader dump failed to create dir (%lu)", GetLastError());
+            EdpeLog(errMsg);
+            return;
+        }
+        s_dirReady.store(true, std::memory_order_release);
+    }
+
+    const std::string stemUtf8 = edpe::formatShaderDumpStem(stage, hash);
+    const std::wstring stem(stemUtf8.begin(), stemUtf8.end());
+
+    const std::wstring dxbcPath = dir + L"\\" + stem + L".dxbc";
+    const bool dxbcOk = writeBinaryFile(dxbcPath, bytecode, static_cast<size_t>(size));
+
+    Microsoft::WRL::ComPtr<ID3DBlob> disasm;
+    const UINT disasmFlags =
+        D3D_DISASM_ENABLE_INSTRUCTION_NUMBERING | D3D_DISASM_ENABLE_INSTRUCTION_OFFSET;
+    const HRESULT disHr = D3DDisassemble(bytecode, size, disasmFlags, nullptr, &disasm);
+    bool asmOk = false;
+    size_t asmBytes = 0;
+    if (SUCCEEDED(disHr) && disasm && disasm->GetBufferPointer() && disasm->GetBufferSize() > 0) {
+        asmBytes = disasm->GetBufferSize();
+        const auto* chars = static_cast<const char*>(disasm->GetBufferPointer());
+        if (asmBytes > 0 && chars[asmBytes - 1] == '\0') {
+            --asmBytes;
+        }
+        const std::wstring asmPath = dir + L"\\" + stem + L".asm";
+        asmOk = writeBinaryFile(asmPath, disasm->GetBufferPointer(), asmBytes);
+    }
+
+    const int knownIdx = edpe::findShaderDumpTargetIndex(stage, hash);
+    const char* label = (knownIdx >= 0)
+        ? edpe::kDevShaderDumpTargets[static_cast<size_t>(knownIdx)].label
+        : edpe::shaderDumpStageLabel(stage);
+
+    wchar_t msg[320];
+    swprintf_s(msg,
+        L"EDPE: DEV shader dump [%hs] hash=0x%016llX dxbc=%zuB(%ls) asm=%zuB(%ls hr=0x%08X) -> edpe_shaders\\%ls",
+        label,
+        static_cast<unsigned long long>(hash),
+        static_cast<size_t>(size),
+        dxbcOk ? L"ok" : L"fail",
+        asmBytes,
+        asmOk ? L"ok" : L"fail",
+        static_cast<unsigned>(disHr),
+        stem.c_str());
+    EdpeLog(msg);
+}
+
 HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
     const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
     ID3D11PixelShader** shader) {
     const auto* entry = findDeviceVTableEntry(device);
     const auto forward = entry ? entry->create_pixel_shader.load(std::memory_order_acquire) : nullptr;
     if (!forward) return E_FAIL;
+    const bool mem01Dev = edpe::Config::instance().devMode;
+    LARGE_INTEGER mem01T0{}, mem01T1{};
+    if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     const HRESULT result = forward(device, bytecode, size, linkage, shader);
+    if (mem01Dev) {
+        QueryPerformanceCounter(&mem01T1);
+        ContextCensusMem01RecordCreateShader(1u, static_cast<size_t>(size), mem01ElapsedMs(mem01T0, mem01T1));
+    }
     if (SUCCEEDED(result) && shader && *shader && bytecode && size) {
         if (size >= 20 && std::memcmp(bytecode, "DXBC", 4) == 0) {
             (*shader)->SetPrivateData(
@@ -215,11 +577,42 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
         // HUD classification keys on the shader the game asked for; bytecode/digest tags stay the real ones.
         const std::uint64_t tagHash = t_game_pixel_shader_hash ? t_game_pixel_shader_hash : hash;
         (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(tagHash), &tagHash);
+        maybeDumpDevShader(edpe::ShaderDumpStage::Pixel, hash, bytecode, size);
+        edpe::shader_opt::onPixelShaderCreated(device, hash, *shader, forward);
         if (size <= 65536) {
             (*shader)->SetPrivateData(kEdpePixelBytecodeGuid, static_cast<UINT>(size), bytecode);
             const uint8_t frostedBackdrop = edpe::isFrostedBackdropPixelShader(bytecode, size) ? 1u : 0u;
             (*shader)->SetPrivateData(kEdpePsFrostedBackdropGuid, sizeof(frostedBackdrop), &frostedBackdrop);
         }
+    }
+    if (SUCCEEDED(result) && shader && *shader) {
+        ContextCensusOnPixelShaderCreated();
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE observedCreateComputeShader(ID3D11Device* device,
+    const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage,
+    ID3D11ComputeShader** shader) {
+    const auto* entry = findDeviceVTableEntry(device);
+    const auto forward = entry ? entry->create_compute_shader.load(std::memory_order_acquire) : nullptr;
+    const bool mem01Dev = edpe::Config::instance().devMode;
+    LARGE_INTEGER mem01T0{}, mem01T1{};
+    if (mem01Dev) QueryPerformanceCounter(&mem01T0);
+    const HRESULT result = forward ? forward(device, bytecode, size, linkage, shader) : E_FAIL;
+    if (mem01Dev) {
+        QueryPerformanceCounter(&mem01T1);
+        ContextCensusMem01RecordCreateShader(2u, static_cast<size_t>(size), mem01ElapsedMs(mem01T0, mem01T1));
+    }
+    if (SUCCEEDED(result) && shader && *shader && bytecode && size) {
+        if (size >= 20 && std::memcmp(bytecode, "DXBC", 4) == 0) {
+            (*shader)->SetPrivateData(
+                kEdpeDxbcDigestGuid, 16u, static_cast<const uint8_t*>(bytecode) + 4);
+        }
+        const auto hash = EdpeShaderHash(bytecode, size);
+        (*shader)->SetPrivateData(kEdpeShaderHashGuid, sizeof(hash), &hash);
+        maybeDumpDevShader(edpe::ShaderDumpStage::Compute, hash, bytecode, size);
+        edpe::shader_opt::onComputeShaderCreated(device, hash, *shader, forward);
     }
     return result;
 }
@@ -299,6 +692,63 @@ HRESULT STDMETHODCALLTYPE observedCreateSamplerState(ID3D11Device* device,
     const HRESULT result = forward ? forward(device, desc, sampler) : E_FAIL;
     if (SUCCEEDED(result) && sampler && *sampler) {
         edpe::SamplerBiasManager::instance().registerSampler(device, *desc, *sampler);
+        ContextCensusOnSamplerStateCreated();
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE observedCreateBlendState(ID3D11Device* device,
+    const D3D11_BLEND_DESC* desc, ID3D11BlendState** state) {
+    const auto* entry = findDeviceVTableEntry(device);
+    const auto forward = entry ? entry->create_blend_state.load(std::memory_order_acquire) : nullptr;
+    const HRESULT result = forward ? forward(device, desc, state) : E_FAIL;
+    if (SUCCEEDED(result) && state && *state) {
+        ContextCensusOnBlendStateCreated();
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE observedCreateDepthStencilState(ID3D11Device* device,
+    const D3D11_DEPTH_STENCIL_DESC* desc, ID3D11DepthStencilState** state) {
+    const auto* entry = findDeviceVTableEntry(device);
+    const auto forward = entry ? entry->create_depth_stencil_state.load(std::memory_order_acquire) : nullptr;
+    const HRESULT result = forward ? forward(device, desc, state) : E_FAIL;
+    if (SUCCEEDED(result) && state && *state) {
+        ContextCensusOnDepthStencilStateCreated();
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE observedCreateRasterizerState(ID3D11Device* device,
+    const D3D11_RASTERIZER_DESC* desc, ID3D11RasterizerState** state) {
+    const auto* entry = findDeviceVTableEntry(device);
+    const auto forward = entry ? entry->create_rasterizer_state.load(std::memory_order_acquire) : nullptr;
+    const HRESULT result = forward ? forward(device, desc, state) : E_FAIL;
+    if (SUCCEEDED(result) && state && *state) {
+        ContextCensusOnRasterizerStateCreated();
+        if (desc) {
+            const auto activeMode = edpe::vis02::sanitizeShadowAtlasPrecisionMode(
+                edpe::Config::instance().shadowAtlasPrecisionActive);
+            if (edpe::vis02::needsCompanionRasterizerState(activeMode, desc->DepthBias)) {
+                D3D11_RASTERIZER_DESC compDesc = *desc;
+                compDesc.DepthBias = edpe::vis02::scaleDepthBiasForR24G8(desc->DepthBias);
+                Microsoft::WRL::ComPtr<ID3D11RasterizerState> compRs;
+                const HRESULT compHr = forward(device, &compDesc, compRs.GetAddressOf());
+                if (SUCCEEDED(compHr) && compRs) {
+                    edpe::vis02::ShadowAtlasUpgradeRegistry::instance().registerCompanionRs(
+                        *state, compRs.Get());
+                } else {
+                    static std::atomic<bool> s_compFailLogged{false};
+                    if (!s_compFailLogged.exchange(true, std::memory_order_acq_rel)) {
+                        wchar_t msg[256];
+                        swprintf_s(msg,
+                            L"VIS-02: companion CreateRasterizerState failed (depthBias=%d->%d hr=0x%08X)",
+                            desc->DepthBias, compDesc.DepthBias, static_cast<unsigned>(compHr));
+                        EdpeLog(msg);
+                    }
+                }
+            }
+        }
     }
     return result;
 }
@@ -420,6 +870,7 @@ void SetPrimaryD3D11Device(ID3D11Device* device, ID3D11DeviceContext* context) {
 }
 
 void ResetPrimaryD3D11Device() {
+    edpe::vis02::ShadowAtlasProbeState::instance().reset();
     std::lock_guard lock(s_device_track_mutex);
     s_primary_device.store(nullptr, std::memory_order_release);
     s_primary_context.store(nullptr, std::memory_order_release);
@@ -469,15 +920,27 @@ void hookShaderCreation(ID3D11Device* device) {
 
     constexpr size_t buffer_slot = 3;
     constexpr size_t tex2d_slot = 5;
+    constexpr size_t srv_slot = 7;
+    constexpr size_t dsv_slot = 10;
     constexpr size_t slot = 12;
     constexpr size_t pixel_slot = 15;
+    constexpr size_t compute_slot = 18;
+    constexpr size_t blend_slot = 20;
+    constexpr size_t ds_slot = 21;
+    constexpr size_t rasterizer_slot = 22;
     constexpr size_t sampler_slot = 23;
     constexpr size_t deferred_slot = 27;
 
     auto buffer_forward = reinterpret_cast<CreateBufferFn>(table[buffer_slot]);
     auto tex2d_forward = reinterpret_cast<CreateTexture2DFn>(table[tex2d_slot]);
+    auto srv_forward = reinterpret_cast<CreateShaderResourceViewFn>(table[srv_slot]);
+    auto dsv_forward = reinterpret_cast<CreateDepthStencilViewFn>(table[dsv_slot]);
     auto vs_forward = reinterpret_cast<CreateVertexShaderFn>(table[slot]);
     auto pixel_forward = reinterpret_cast<CreatePixelShaderFn>(table[pixel_slot]);
+    auto compute_forward = reinterpret_cast<CreateComputeShaderFn>(table[compute_slot]);
+    auto blend_forward = reinterpret_cast<CreateBlendStateFn>(table[blend_slot]);
+    auto ds_forward = reinterpret_cast<CreateDepthStencilStateFn>(table[ds_slot]);
+    auto rasterizer_forward = reinterpret_cast<CreateRasterizerStateFn>(table[rasterizer_slot]);
     auto sampler_forward = reinterpret_cast<CreateSamplerStateFn>(table[sampler_slot]);
     auto deferred_forward = reinterpret_cast<CreateDeferredContextFn>(table[deferred_slot]);
 
@@ -491,6 +954,14 @@ void hookShaderCreation(ID3D11Device* device) {
         !entry->create_texture2d.load(std::memory_order_relaxed)) {
         entry->create_texture2d.store(tex2d_forward, std::memory_order_release);
     }
+    if (srv_forward && srv_forward != &observedCreateShaderResourceView &&
+        !entry->create_srv.load(std::memory_order_relaxed)) {
+        entry->create_srv.store(srv_forward, std::memory_order_release);
+    }
+    if (dsv_forward && dsv_forward != &observedCreateDepthStencilView &&
+        !entry->create_dsv.load(std::memory_order_relaxed)) {
+        entry->create_dsv.store(dsv_forward, std::memory_order_release);
+    }
     if (vs_forward && vs_forward != &observedCreateVertexShader &&
         !entry->create_vertex_shader.load(std::memory_order_relaxed)) {
         entry->create_vertex_shader.store(vs_forward, std::memory_order_release);
@@ -498,6 +969,22 @@ void hookShaderCreation(ID3D11Device* device) {
     if (pixel_forward && pixel_forward != &observedCreatePixelShader &&
         !entry->create_pixel_shader.load(std::memory_order_relaxed)) {
         entry->create_pixel_shader.store(pixel_forward, std::memory_order_release);
+    }
+    if (compute_forward && compute_forward != &observedCreateComputeShader &&
+        !entry->create_compute_shader.load(std::memory_order_relaxed)) {
+        entry->create_compute_shader.store(compute_forward, std::memory_order_release);
+    }
+    if (blend_forward && blend_forward != &observedCreateBlendState &&
+        !entry->create_blend_state.load(std::memory_order_relaxed)) {
+        entry->create_blend_state.store(blend_forward, std::memory_order_release);
+    }
+    if (ds_forward && ds_forward != &observedCreateDepthStencilState &&
+        !entry->create_depth_stencil_state.load(std::memory_order_relaxed)) {
+        entry->create_depth_stencil_state.store(ds_forward, std::memory_order_release);
+    }
+    if (rasterizer_forward && rasterizer_forward != &observedCreateRasterizerState &&
+        !entry->create_rasterizer_state.load(std::memory_order_relaxed)) {
+        entry->create_rasterizer_state.store(rasterizer_forward, std::memory_order_release);
     }
     if (sampler_forward && sampler_forward != &observedCreateSamplerState &&
         !entry->create_sampler_state.load(std::memory_order_relaxed)) {
@@ -540,6 +1027,10 @@ void hookShaderCreation(ID3D11Device* device) {
         }
         const bool pixel_hooked = patchSlot(
             pixel_slot, reinterpret_cast<void*>(&observedCreatePixelShader), reinterpret_cast<void*>(pixel_forward));
+        patchSlot(compute_slot, reinterpret_cast<void*>(&observedCreateComputeShader), reinterpret_cast<void*>(compute_forward));
+        patchSlot(blend_slot, reinterpret_cast<void*>(&observedCreateBlendState), reinterpret_cast<void*>(blend_forward));
+        patchSlot(ds_slot, reinterpret_cast<void*>(&observedCreateDepthStencilState), reinterpret_cast<void*>(ds_forward));
+        patchSlot(rasterizer_slot, reinterpret_cast<void*>(&observedCreateRasterizerState), reinterpret_cast<void*>(rasterizer_forward));
         const bool sampler_hooked = patchSlot(
             sampler_slot, reinterpret_cast<void*>(&observedCreateSamplerState), reinterpret_cast<void*>(sampler_forward));
         if (sampler_hooked) {
@@ -551,7 +1042,11 @@ void hookShaderCreation(ID3D11Device* device) {
             buffer_slot, reinterpret_cast<void*>(&observedCreateBuffer), reinterpret_cast<void*>(buffer_forward));
         const bool tex2d_hooked = patchSlot(
             tex2d_slot, reinterpret_cast<void*>(&observedCreateTexture2D), reinterpret_cast<void*>(tex2d_forward));
-
+        const bool srv_hooked = patchSlot(
+            srv_slot, reinterpret_cast<void*>(&observedCreateShaderResourceView), reinterpret_cast<void*>(srv_forward));
+        const bool dsv_hooked = patchSlot(
+            dsv_slot, reinterpret_cast<void*>(&observedCreateDepthStencilView), reinterpret_cast<void*>(dsv_forward));
+        s_vis02_view_hooks_ready.store(srv_hooked && dsv_hooked, std::memory_order_release);
         EdpeLog(deferred_hooked
             ? L"EDPE: deferred context hook available"
             : L"EDPE: deferred context hook unavailable");
@@ -646,6 +1141,10 @@ void processDeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, UI
             static_cast<unsigned>(fl), devFlags, GetCurrentThreadId());
         EdpeLog(message);
         EdpeLog(L"EDPE: registered primary D3D11 device");
+        edpe::MaxFrameLatencyController::instance().attachPrimaryDevice(
+            device,
+            edpe::isRunningUnderWine(),
+            GetModuleHandleW(L"renderdoc.dll") != nullptr);
     } else {
         static std::atomic<uint32_t> s_extra_device_logs{0};
         const uint32_t extra = s_extra_device_logs.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1035,6 +1534,15 @@ extern "C" HRESULT WINAPI EdpeD3D11CreateDeviceAndSwapChain(
 
     logDeviceCreationCall(L"D3D11CreateDeviceAndSwapChain", pAdapter, DriverType, Flags,
         pFeatureLevels, FeatureLevels, SDKVersion);
+
+    if (pAdapter != nullptr && pSwapChainDesc != nullptr) {
+        IDXGIFactory* parentFactory = nullptr;
+        if (SUCCEEDED(pAdapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&parentFactory))) &&
+            parentFactory) {
+            ObserveDxgiFactory(__uuidof(IDXGIFactory), parentFactory);
+            parentFactory->Release();
+        }
+    }
 
     std::wstring chainedD3d11Path;
     auto active_create_sc = create_device_and_swap_chain;

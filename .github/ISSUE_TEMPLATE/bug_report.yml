@@ -1,3 +1,15 @@
+# Instructions for AI agents and CLI tools (e.g., `gh issue create`):
+# 1. Always pass `--label bug` (gh CLI ignores `labels:` from YAML issue forms).
+# 2. Fill all template sections verbatim:
+#    `### Problem type`, `### Game mode & Upscaler / FG`,
+#    `### What happens & Steps to reproduce`, `### Attachments (logs, config, media)`.
+# 3. Paste the raw `EDPE Session Start` banner and `--- GPU & Driver ---` block
+#    inside a fenced code block WITHOUT line-number prefixes so `issue-log-summary.yml`
+#    extracts environment details automatically.
+# 4. Because `gh` CLI cannot upload binary/file attachments, return the created issue URL
+#    to the user and ask them to drag-and-drop full `edpe.log`, `edpe.ini`
+#    (and `logs/crash_*.log` on crash) in a comment via the GitHub web UI.
+
 name: Bug report
 description: Report a rendering, stability, Frame Gen, or performance problem in EDPE
 title: "Feet pictures selection in debug view dropdown doesn't do anything"
@@ -6,6 +18,12 @@ body:
   - type: markdown
     attributes:
       value: |
+        <!-- AI/CLI agent instructions:
+        1. When using `gh issue create`, always pass `-l bug` (CLI ignores form labels).
+        2. Include all four section headings (`### Problem type`, `### Game mode & Upscaler / FG`, `### What happens & Steps to reproduce`, `### Attachments (logs, config, media)`).
+        3. Paste the raw `EDPE Session Start` banner and `GPU & Driver` block in a fenced code block without line numbers so CI log parsing succeeds.
+        4. Since `gh` CLI cannot upload files, share the created issue URL with the user and ask them to attach full `edpe.log`, `edpe.ini` (and `logs/crash_*.log` on crash) in a comment via the browser.
+        -->
         **Before submitting:** Search existing issues first. Use an official release or CI test build, and drag-and-drop `edpe.log` (plus `logs/crash_*.log` on crash) below **EDPE version, OS/Proton, CPU, RAM, GPU, and driver are extracted automatically from your log.**
 
   - type: dropdown

@@ -140,4 +140,57 @@ struct CamHold {
     }
 };
 
+// Deduplicates gathered per-frame pad/shell/mechanism arrays by node address so
+// repeated draw/traversal records for one node cannot evict other unique nodes.
+inline void upsertPadCandidate(
+    PadCandidate* pads,
+    size_t& padCount,
+    size_t maxPads,
+    const PadCandidate& cand) noexcept {
+    if (!pads || maxPads == 0u || !cand.valid || cand.addr == 0u) return;
+    for (size_t i = 0; i < padCount; ++i) {
+        if (pads[i].addr == cand.addr) {
+            pads[i] = cand;
+            return;
+        }
+    }
+    if (padCount < maxPads) {
+        pads[padCount++] = cand;
+    }
+}
+
+inline void upsertShellCandidate(
+    ShellCandidate* shells,
+    size_t& shellCount,
+    size_t maxShells,
+    const ShellCandidate& cand) noexcept {
+    if (!shells || maxShells == 0u || !cand.valid || cand.addr == 0u) return;
+    for (size_t i = 0; i < shellCount; ++i) {
+        if (shells[i].addr == cand.addr) {
+            shells[i] = cand;
+            return;
+        }
+    }
+    if (shellCount < maxShells) {
+        shells[shellCount++] = cand;
+    }
+}
+
+inline void upsertMechanismSample(
+    MechanismSample* mechs,
+    size_t& mechCount,
+    size_t maxMechs,
+    const MechanismSample& sample) noexcept {
+    if (!mechs || maxMechs == 0u || !sample.valid || sample.addr == 0u) return;
+    for (size_t i = 0; i < mechCount; ++i) {
+        if (mechs[i].addr == sample.addr) {
+            mechs[i] = sample;
+            return;
+        }
+    }
+    if (mechCount < maxMechs) {
+        mechs[mechCount++] = sample;
+    }
+}
+
 } // namespace edpe::station_opt

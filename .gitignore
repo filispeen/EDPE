@@ -7,7 +7,9 @@
 !.github/
 !.github/**
 !.gitignore
-/external/
+/external/*
+!/external/ffx_antilag2_dx11.h
+!/external/ffx_antilag2_dx12.h
 CODER_PROMPT.md
 ngx_probe_log.txt
 *.patch
@@ -18,3 +20,26 @@ tag-msg.md
 src/assets/loading_dancer.bin
 __pycache__
 *.pyc
+
+# REA (Reverse Engineer Anything) & local RE artifacts
+/.rea/
+/.agents/
+node_modules/
+*.rea.backup
+*.rea.backup.*
+/rea-evidence/
+/rea-output/
+*.rea-evidence.json
+*.rea-snapshot.json
+*-evidence.json
+*.gpr
+*.rep/
+*.idb
+*.i64
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+*.hop
+*.rzdb

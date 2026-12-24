@@ -1,5 +1,7 @@
 #pragma once
 
+#include "tonemap_dither.h"
+
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <cstdint>
@@ -18,6 +20,7 @@ public:
 
     bool isInitialized() const { return device_ != nullptr; }
     ID3D11Device* device() const { return device_; }
+    uint64_t ditherCbUpdateCount() const { return ditherCbUpdates_; }
 
     bool blit(ID3D11DeviceContext* context,
               ID3D11ShaderResourceView* srcSrv,
@@ -38,6 +41,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizerState_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depthStencilState_;
     Microsoft::WRL::ComPtr<ID3D11BlendState> blendState_;
+    bool ditherCbValid_ = false;
+    TonemapDitherCb lastDitherParams_{};
+    uint64_t ditherCbUpdates_ = 0;
 };
 
 } // namespace edpe

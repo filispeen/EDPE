@@ -27,7 +27,7 @@ jobs:
           sparse-checkout: .github/scripts/parse_issue_logs.py
           sparse-checkout-cone-mode: false
 
-      - name: Parse attached/inline EDPE logs and update summary comment
+      - name: Parse attached/inline EDPE logs, auto-label, and update summary comment
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}

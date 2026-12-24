@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include "station_opt.h"
+#include "shadow_atlas_upgrade.h"
 
 #include <array>
 #include <d3d11.h>
@@ -177,7 +178,9 @@ public:
                 tex->GetDesc(&desc);
                 const bool isD16 = (desc.Format == DXGI_FORMAT_R16_TYPELESS ||
                                     desc.Format == DXGI_FORMAT_D16_UNORM);
-                if (isD16 && desc.SampleDesc.Count == 1u &&
+                const bool isSunFmt = edpe::vis02::isSunShadowDsvFormat(
+                    static_cast<uint32_t>(desc.Format));
+                if (isSunFmt && desc.SampleDesc.Count == 1u &&
                     isSunShadowAtlasSize(desc.Width, desc.Height)) {
                     kind = DsvKind::kSunShadow;
                 } else if (isD16 && isLocalShadowD16Size(desc.Width, desc.Height)) {

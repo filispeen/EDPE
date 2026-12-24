@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Unit tests for .github/scripts/parse_issue_logs.py."""
 
+import gzip
+import io
 import os
 import sys
+import tarfile
 import unittest
+import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import parse_issue_logs as pil  # noqa: E402
@@ -78,6 +82,40 @@ Resolution:         1920x1080 -> 2560x1440
 Frame Number:       42
 """
 
+SAMPLE_ISSUE_60_BODY = (
+    "### Problem type\n\nFlickering or strobing\n\n"
+    "### Game mode & Upscaler / FG\n\n"
+    "Odyssey (Desktop) - NVIDIA DLAA (DLSS Native AA, Preset K), Frame Generation Off\n\n"
+    "### What happens & Steps to reproduce\n\n"
+    + "\n".join(f"Detail line {i}: cockpit flickered at 17:06:28." for i in range(1, 65))
+    + "\n\n### Attachments (logs, config, media)\n\n"
+    "Posted from the GitHub CLI, which can't upload files.\n\n"
+    "<details>\n"
+    "<summary>edpe.log excerpt: session header, GPU block, all StationOpt lines</summary>\n\n"
+    "```\n"
+    "    1: ================================================================================\n"
+    "    2: EDPE Session Start - 2026-12-18 17:06:28\n"
+    "    3:   Build:   v0.10.0 (5530f52, Release) [NGX, FSR, FSR4, FFX_FG, Streamline] via dxgi.dll\n"
+    "    4:   Process: EliteDangerous64.exe (PID: 35308)\n"
+    "    5:   OS:      Windows 11 10.0 (Build 26300)\n"
+    "    6:   Runtime: Native Windows\n"
+    "    7:   CPU:     AMD Ryzen 9 9950X3D 16-Core Processor (32 threads)\n"
+    "    8:   RAM:     31556 MB total (12264 MB avail)\n"
+    "    9: ================================================================================\n"
+    "...\n"
+    "   12: EDPE [StationOpt]: engine hooks installed (build 337764 verified, gate-first)\n"
+    "...\n"
+    "   19: --- GPU & Driver ---\n"
+    "   20:   GPU:     NVIDIA GeForce RTX 5090 (Vendor: NVIDIA, PCI: 10DE:2B85, VRAM: 32187 MB)\n"
+    "   21:   Driver:  32.0.16.2147 (NVIDIA 621.47)\n"
+    "   22:   D3D11:   FeatureLevel 12_0 | RenderDoc: No\n"
+    "   23: --------------------\n"
+    "...\n"
+    " 6598: EDPE [StationOpt]: waiting\n"
+    "```\n"
+    "</details>\n"
+)
+
 
 class TestParseIssueLogs(unittest.TestCase):
     def test_parse_windows_session(self):
@@ -116,12 +154,115 @@ class TestParseIssueLogs(unittest.TestCase):
         self.assertIn("NVIDIA DLSS (Active) / Quality", md)
         # Pipes inside table cells must be escaped
         self.assertIn("FeatureLevel 11_0 \\| RenderDoc: No", md)
+        self.assertNotIn(pil.INLINE_LOG_FOOTNOTE, md)
+
+    def test_parse_issue_60_inline_details_with_line_numbers(self):
+        parsed = pil.parse_log_text(SAMPLE_ISSUE_60_BODY, "issue description")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.log_kind, "session")
+        self.assertEqual(
+            parsed.edpe_build,
+            "v0.10.0 (5530f52, Release) [NGX, FSR, FSR4, FFX_FG, Streamline] via dxgi.dll",
+        )
+        self.assertEqual(parsed.process, "EliteDangerous64.exe (PID: 35308)")
+        self.assertEqual(parsed.os_version, "Windows 11 10.0 (Build 26300)")
+        self.assertEqual(parsed.runtime, "Native Windows")
+        self.assertEqual(parsed.cpu, "AMD Ryzen 9 9950X3D 16-Core Processor (32 threads)")
+        self.assertEqual(parsed.ram, "31556 MB total (12264 MB avail)")
+        self.assertEqual(
+            parsed.gpu,
+            "NVIDIA GeForce RTX 5090 (Vendor: NVIDIA, PCI: 10DE:2B85, VRAM: 32187 MB)",
+        )
+        self.assertEqual(parsed.driver, "32.0.16.2147 (NVIDIA 621.47)")
+        self.assertEqual(parsed.d3d11, "FeatureLevel 12_0 | RenderDoc: No")
+
+    def test_normalize_log_line_preserves_timestamps_and_keys(self):
+        self.assertEqual(
+            pil._normalize_log_line("    2: EDPE Session Start - 2026-12-18 17:06:28"),
+            "EDPE Session Start - 2026-12-18 17:06:28",
+        )
+        self.assertEqual(
+            pil._normalize_log_line("   19: --- GPU & Driver ---"),
+            "--- GPU & Driver ---",
+        )
+        self.assertEqual(
+            pil._normalize_log_line("17:06:28 EDPE: started"),
+            "17:06:28 EDPE: started",
+        )
+        self.assertEqual(
+            pil._normalize_log_line("17:06 note"),
+            "17:06 note",
+        )
+        self.assertEqual(
+            pil._normalize_log_line("  Build:   v0.10.0"),
+            "Build:   v0.10.0",
+        )
+
+    def test_render_summary_inline_only_footnote(self):
+        parsed = pil.parse_log_text(SAMPLE_ISSUE_60_BODY, "issue description")
+        self.assertIsNotNone(parsed)
+        inline_md = pil.render_summary_comment(parsed, ["issue description"])
+        self.assertIn(pil.INLINE_LOG_FOOTNOTE, inline_md)
+        self.assertIn("edpe.log", inline_md)
+
+        attached_md = pil.render_summary_comment(parsed, ["issue description", "edpe.log"])
+        self.assertNotIn(pil.INLINE_LOG_FOOTNOTE, attached_md)
+
+        explicit_attached_md = pil.render_summary_comment(
+            parsed, ["issue description"], has_attached_log=True
+        )
+        self.assertNotIn(pil.INLINE_LOG_FOOTNOTE, explicit_attached_md)
+
+    def test_infer_missing_labels_bug_template(self):
+        self.assertEqual(
+            pil.infer_missing_labels(SAMPLE_ISSUE_60_BODY, set(), None),
+            ["bug"],
+        )
+
+    def test_infer_missing_labels_proton_body_and_log(self):
+        proton_body = (
+            "### Problem type\n\nLinux / Proton issue\n\n"
+            "### What happens & Steps to reproduce\n\nBlack screen on launch."
+        )
+        self.assertEqual(
+            pil.infer_missing_labels(proton_body, set(), None),
+            ["bug", "platform support"],
+        )
+        proton_parsed = pil.parse_log_text(SAMPLE_PROTON_SESSION, "edpe.log")
+        self.assertEqual(
+            pil.infer_missing_labels("Attached log below", set(), proton_parsed),
+            ["bug", "platform support"],
+        )
+        self.assertEqual(
+            pil.infer_missing_labels(proton_body, {"platform support"}, None),
+            ["bug"],
+        )
+
+    def test_infer_missing_labels_respects_existing_category_labels(self):
+        for existing in ({"bug"}, {"enhancement"}, {"question"}, {"documentation"}, {"BUG"}):
+            self.assertEqual(
+                pil.infer_missing_labels(SAMPLE_ISSUE_60_BODY, existing, None),
+                [],
+            )
+
+    def test_infer_missing_labels_ignores_non_bug_plain_issue(self):
+        self.assertEqual(
+            pil.infer_missing_labels("Could we support XeSS in the future?", set(), None),
+            [],
+        )
+        self.assertEqual(
+            pil.infer_missing_labels("General question about Linux / Proton issue docs", set(), None),
+            [],
+        )
 
     def test_extract_log_urls(self):
         body = (
             "Here are my files:\n"
             "[edpe.log](https://github.com/user-attachments/files/12345/edpe.log)\n"
             "[crash_2026.log](https://github.com/filispeen/EDPE/files/999/crash_2026.log)\n"
+            "[edpe logs.zip](https://github.com/user-attachments/files/36683981/edpe.logs.zip)\n"
+            "[logs.tar.gz](https://github.com/user-attachments/files/36683982/logs.tar.gz)\n"
+            "[edpe.log.gz](https://github.com/user-attachments/files/36683983/edpe.log.gz)\n"
             "![shot](https://github.com/user-attachments/assets/abc-123)\n"
             "[video.mp4](https://github.com/user-attachments/files/555/video.mp4)\n"
             "https://github.com/user-attachments/files/777/edpe_extra.txt\n"
@@ -132,9 +273,85 @@ class TestParseIssueLogs(unittest.TestCase):
             [
                 ("edpe.log", "https://github.com/user-attachments/files/12345/edpe.log"),
                 ("crash_2026.log", "https://github.com/filispeen/EDPE/files/999/crash_2026.log"),
+                ("edpe logs.zip", "https://github.com/user-attachments/files/36683981/edpe.logs.zip"),
+                ("logs.tar.gz", "https://github.com/user-attachments/files/36683982/logs.tar.gz"),
+                ("edpe.log.gz", "https://github.com/user-attachments/files/36683983/edpe.log.gz"),
                 ("edpe_extra.txt", "https://github.com/user-attachments/files/777/edpe_extra.txt"),
             ],
         )
+
+    def test_parse_zip_archive_prioritizes_edpe_log_and_newest_crash(self):
+        older_session = SAMPLE_WINDOWS_SESSION.replace("v0.8.4 (a3f9c12", "v0.7.0 (old0000")
+        newer_crash = SAMPLE_CRASH_LOG.replace("Frame Number:       42", "Frame Number:       99")
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("__MACOSX/._edpe.log", older_session)
+            zf.writestr("edpe-v07-old.log", older_session)
+            zf.writestr("edpe-selftest-mode4.txt", "selftest output without EDPE banner")
+            zf.writestr("edpe-selftest-mode4.json", '{"mode": 4}')
+            zf.writestr("logs/crash_2026-11-29_14-31-05.log", SAMPLE_CRASH_LOG)
+            zf.writestr("logs/crash_2026-11-29_16-45-00.log", newer_crash)
+            zf.writestr("edpe.log", SAMPLE_WINDOWS_SESSION)
+
+        parsed_list = pil.parse_archive_bytes(buf.getvalue(), "edpe logs.zip")
+        self.assertEqual(
+            [p.source_name for p in parsed_list],
+            [
+                "edpe logs.zip/edpe.log",
+                "edpe logs.zip/logs/crash_2026-11-29_16-45-00.log",
+                "edpe logs.zip/logs/crash_2026-11-29_14-31-05.log",
+                "edpe logs.zip/edpe-v07-old.log",
+            ],
+        )
+
+        merged, sources = pil.merge_parsed_logs(parsed_list)
+        self.assertIsNotNone(merged)
+        # Primary edpe.log wins over older edpe-v07-old.log and Pending crash GPU
+        self.assertIn("v0.8.4 (a3f9c12", merged.edpe_build)
+        self.assertIn("RTX 4080", merged.gpu)
+        # Newest crash log wins for crash details
+        self.assertEqual(merged.frame_number, "99")
+        self.assertEqual(merged.exception_code, "0xC0000005 (EXCEPTION_ACCESS_VIOLATION)")
+
+        md = pil.render_summary_comment(merged, sources)
+        self.assertIn("`edpe logs.zip/edpe.log`", md)
+        self.assertIn("### 💥 Crash Summary", md)
+        self.assertNotIn(pil.INLINE_LOG_FOOTNOTE, md)
+
+    def test_parse_tar_gz_and_log_gz_archives(self):
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+            for name, text in (
+                ("edpe.log", SAMPLE_PROTON_SESSION),
+                ("logs/crash_2026-11-29.log", SAMPLE_CRASH_LOG),
+            ):
+                data = text.encode("utf-8")
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+
+        tar_parsed = pil.parse_archive_bytes(tar_buf.getvalue(), "proton-logs.tar.gz")
+        self.assertEqual(len(tar_parsed), 2)
+        merged, sources = pil.merge_parsed_logs(tar_parsed)
+        self.assertIsNotNone(merged)
+        self.assertIn("GE-Proton9-20", merged.runtime)
+        self.assertEqual(merged.frame_number, "42")
+        self.assertEqual(
+            sources,
+            ["proton-logs.tar.gz/edpe.log", "proton-logs.tar.gz/logs/crash_2026-11-29.log"],
+        )
+
+        gz_bytes = gzip.compress(SAMPLE_WINDOWS_SESSION.encode("utf-8"))
+        gz_parsed = pil.parse_archive_bytes(gz_bytes, "edpe.log.gz")
+        self.assertEqual(len(gz_parsed), 1)
+        self.assertEqual(gz_parsed[0].source_name, "edpe.log")
+        self.assertIn("RTX 4080", gz_parsed[0].gpu)
+
+    def test_parse_corrupt_archive_returns_empty(self):
+        self.assertEqual(pil.parse_archive_bytes(b"not a valid zip", "broken.zip"), [])
+        self.assertEqual(pil.parse_archive_bytes(b"not a valid tar", "broken.tar.gz"), [])
+        self.assertEqual(pil.parse_archive_bytes(b"not a valid gz", "broken.log.gz"), [])
 
     def test_non_edpe_text_ignored(self):
         self.assertIsNone(pil.parse_log_text("Hello, my game flickers in stations!", "issue"))

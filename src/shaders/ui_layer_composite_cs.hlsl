@@ -18,7 +18,7 @@ cbuffer CompositeParams : register(b0) {
     float  uiGamma;
     float  bgAttenGamma;
     float  sharpenStrength;
-    float  _pad;
+    uint   hasHdrUi;
 };
 
 float4 loadWorldSharpened(int2 p) {
@@ -57,12 +57,27 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= outputSize.x || id.y >= outputSize.y) return;
     int3 p = int3(id.xy, 0);
 
+    // Fast path for visor-only frames (no HDR HUD draws and no multiply layer): skip tHdrUi.Load.
+    if (debugView == 0 && hasHdrUi == 0 && hasMultiply == 0) {
+        float4 worldOnly = loadWorldSharpened(p.xy);
+        if (hasVisorDelta == 2u) {
+            worldOnly.rgb = saturate(worldOnly.rgb + (tVisorLdr.Load(p).rgb - tCleanLdr.Load(p).rgb));
+        } else if (hasVisorDelta != 0u) {
+            float2 uv = (float2(p.xy) + 0.5) / float2(outputSize);
+            worldOnly.rgb = saturate(worldOnly.rgb + (tVisorLdr.SampleLevel(sLinear, uv, 0).rgb - tCleanLdr.SampleLevel(sLinear, uv, 0).rgb));
+        }
+        uOut[id.xy] = worldOnly;
+        return;
+    }
+
     float4 hdrUi = tHdrUi.Load(p);
     float transmittance = saturate(hdrUi.a);
     float3 mult = (hasMultiply != 0) ? tMult.Load(p).rgb : float3(1.0, 1.0, 1.0);
 
     float3 visorDelta = float3(0.0, 0.0, 0.0);
-    if (debugView == 0 && hasVisorDelta != 0) {
+    if (debugView == 0 && hasVisorDelta == 2u) {
+        visorDelta = tVisorLdr.Load(p).rgb - tCleanLdr.Load(p).rgb;
+    } else if (debugView == 0 && hasVisorDelta != 0u) {
         float2 uv = (float2(p.xy) + 0.5) / float2(outputSize);
         visorDelta = tVisorLdr.SampleLevel(sLinear, uv, 0).rgb - tCleanLdr.SampleLevel(sLinear, uv, 0).rgb;
     }
@@ -71,7 +86,7 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     // повертаємо піксель 3D-світу (плюс дельта шолома, якщо активна) без читання tUi:
     if (debugView == 0 && all(hdrUi.rgb <= 1e-5) && transmittance >= 0.999 && all(mult >= 0.999)) {
         float4 worldOnly = loadWorldSharpened(p.xy);
-        if (hasVisorDelta != 0) {
+        if (hasVisorDelta != 0u) {
             worldOnly.rgb = saturate(worldOnly.rgb + visorDelta);
         }
         uOut[id.xy] = worldOnly;

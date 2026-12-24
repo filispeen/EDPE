@@ -18,7 +18,11 @@
 #include "atomic_file.h"
 #include "edhm_hud_compat.h"
 #include "mod_compat_logic.h"
+#include "dev_mode.h"
+#include "d3d11_flip_model.h"
 #include "renderdoc_support.h"
+#include "keybinds.h"
+#include "fxcfg_scanner.h"
 
 namespace edpe {
 
@@ -157,6 +161,24 @@ public:
         frameGenDlssgPreset = GetPrivateProfileIntW(L"FrameGeneration", L"DlssgPreset", 3, path.c_str());
         if (frameGenDlssgPreset < 1 || frameGenDlssgPreset > 3) frameGenDlssgPreset = 3;
 
+        drsEnabled = GetPrivateProfileIntW(L"DRS", L"Enabled", 0, path.c_str()) != 0;
+        wchar_t drsBuf[64]{};
+        GetPrivateProfileStringW(L"DRS", L"TargetFps", L"0.0", drsBuf, 64, path.c_str());
+        drsTargetFps = static_cast<float>(_wtof(drsBuf));
+        if (!std::isfinite(drsTargetFps) || drsTargetFps <= 0.0f) {
+            drsTargetFps = 0.0f;
+        } else {
+            drsTargetFps = std::clamp(drsTargetFps, 30.0f, 360.0f);
+        }
+        GetPrivateProfileStringW(L"DRS", L"MinScale", L"0.50", drsBuf, 64, path.c_str());
+        drsMinScale = static_cast<float>(_wtof(drsBuf));
+        if (!std::isfinite(drsMinScale)) drsMinScale = 0.50f;
+        drsMinScale = std::clamp(drsMinScale, 0.333333f, 1.0f);
+        GetPrivateProfileStringW(L"DRS", L"MaxScale", L"1.00", drsBuf, 64, path.c_str());
+        drsMaxScale = static_cast<float>(_wtof(drsBuf));
+        if (!std::isfinite(drsMaxScale)) drsMaxScale = 1.0f;
+        drsMaxScale = std::clamp(drsMaxScale, drsMinScale, 1.0f);
+
         wchar_t fpsLimitBuf[64]{};
         GetPrivateProfileStringW(L"FrameLimiter", L"GameFpsLimit", L"0.0", fpsLimitBuf, 64, path.c_str());
         gameFpsLimit = static_cast<float>(_wtof(fpsLimitBuf));
@@ -164,6 +186,25 @@ public:
             gameFpsLimit = 0.0f;
         } else {
             gameFpsLimit = std::clamp(gameFpsLimit, 10.0f, 500.0f);
+        }
+        frameLimiterVrrAutoCap = GetPrivateProfileIntW(L"FrameLimiter", L"VrrAutoCap", 0, path.c_str()) != 0;
+        frameLimiterStandDownOnLoading = GetPrivateProfileIntW(L"FrameLimiter", L"StandDownOnLoading", 1, path.c_str()) != 0;
+
+        latencyMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Latency", L"Mode", 0, path.c_str())), 0, 2);
+        latencyD3d11FlipModel = GetPrivateProfileIntW(
+            L"Latency", L"D3D11FlipModel", defaultD3d11FlipModelEnabled() ? 1 : 0, path.c_str()) != 0;
+        latencyWaitableSwapChain = GetPrivateProfileIntW(
+            L"Latency", L"WaitableSwapChain", 0, path.c_str()) != 0;
+        const int flipBufVal = static_cast<int>(GetPrivateProfileIntW(L"Latency", L"FlipBufferCount", 2, path.c_str()));
+        latencyFlipBufferCount = static_cast<unsigned>(std::clamp(flipBufVal, 2, 3));
+        const int maxLatVal = static_cast<int>(GetPrivateProfileIntW(L"Latency", L"MaxFrameLatency", 0, path.c_str()));
+        latencyMaxFrameLatency = static_cast<unsigned>(std::clamp(maxLatVal, 0, 3));
+        latencyFlashIndicator = GetPrivateProfileIntW(L"Latency", L"FlashIndicator", 0, path.c_str()) != 0;
+
+        // Backward-compatibility migration: Mode=2 synchronizes ReflexBoost=1, while
+        // Mode=0 preserves an existing [FrameGeneration] ReflexBoost=1 setting.
+        if (latencyMode == 2) {
+            frameGenReflexBoost = true;
         }
 
         jitterEnabled = GetPrivateProfileIntW(L"Jitter", L"Enabled", 1, path.c_str()) != 0;
@@ -205,6 +246,7 @@ public:
         if (hudDebugThreshold < 0.001f || hudDebugThreshold > 0.5f) hudDebugThreshold = 0.02f;
         hudDebugMode = GetPrivateProfileIntW(L"HUD", L"DebugMode", 0, path.c_str());
         if (hudDebugMode < 0 || hudDebugMode > 4) hudDebugMode = 0;
+        isolateWeaponsFire = GetPrivateProfileIntW(L"HUD", L"IsolateWeaponsFire", 1, path.c_str()) != 0;
 
         zeroMotionVectors = GetPrivateProfileIntW(L"Motion", L"ZeroMotion", 0, path.c_str()) != 0;
         motionInvertX = GetPrivateProfileIntW(L"Motion", L"InvertX", 0, path.c_str()) != 0;
@@ -215,14 +257,68 @@ public:
         if (motionScale < 0.0f || motionScale > 2.0f) motionScale = 1.0f;
         residualFlowEnabled = GetPrivateProfileIntW(L"Motion", L"ResidualFlow", 0, path.c_str()) != 0;
         stationMotionEnabled = GetPrivateProfileIntW(L"Motion", L"StationMotion", 1, path.c_str()) != 0;
+        skinnedMotionCloneEnabled = GetPrivateProfileIntW(L"Motion", L"SkinnedMotionClone", 0, path.c_str()) != 0;
         optimizedStationsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStations", 1, path.c_str()) != 0;
         optimizedStationSunShadowsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStationSunShadows", 1, path.c_str()) != 0;
+        stateFilterEnabled = GetPrivateProfileIntW(L"Optimizations", L"StateFilter", 1, path.c_str()) != 0;
+        deferredLightCullingEnabled = GetPrivateProfileIntW(L"Optimizations", L"DeferredLightCulling", 1, path.c_str()) != 0;
+        fastVolumetricSpotsEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastVolumetricSpots", 1, path.c_str()) != 0;
+        fastSsaoEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastSsao", 1, path.c_str()) != 0;
+        fastClusteredIblEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastClusteredIbl", 1, path.c_str()) != 0;
+        fastRingVolumetricsEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastRingVolumetrics", 1, path.c_str()) != 0;
+        fastCockpitGlassEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastCockpitGlass", 1, path.c_str()) != 0;
+        amortizeSunShadowC2Enabled = GetPrivateProfileIntW(L"Optimizations", L"AmortizeSunShadowC2", 1, path.c_str()) != 0;
+        shadowAtlasPrecision = std::clamp(
+            static_cast<int>(GetPrivateProfileIntW(L"Quality", L"ShadowAtlasPrecision", 2, path.c_str())),
+            0, 2);
+        if (!shadowAtlasPrecisionActiveLocked) {
+            shadowAtlasPrecisionActive = shadowAtlasPrecision;
+            shadowAtlasPrecisionActiveLocked = true;
+        }
         emissiveReactiveEnabled = GetPrivateProfileIntW(L"Motion", L"EmissiveReactive", 1, path.c_str()) != 0;
         GetPrivateProfileStringW(L"Motion", L"EmissiveReactiveScale", L"0.85", buf, 64, path.c_str());
         emissiveReactiveScale = static_cast<float>(_wtof(buf));
         if (!std::isfinite(emissiveReactiveScale) || emissiveReactiveScale < 0.0f || emissiveReactiveScale > 1.0f) {
             emissiveReactiveScale = 0.85f;
         }
+
+        gbufferReactiveMaskEnabled = GetPrivateProfileIntW(L"GBuffer", L"ReactiveMask", 1, path.c_str()) != 0;
+        GetPrivateProfileStringW(L"GBuffer", L"ReactiveStrength", L"0.65", buf, 64, path.c_str());
+        gbufferReactiveMaskStrength = static_cast<float>(_wtof(buf));
+        if (!std::isfinite(gbufferReactiveMaskStrength) || gbufferReactiveMaskStrength < 0.0f || gbufferReactiveMaskStrength > 1.0f) {
+            gbufferReactiveMaskStrength = 0.65f;
+        }
+        gbufferSpecularAaEnabled = GetPrivateProfileIntW(L"GBuffer", L"GeometricSpecularAA", 0, path.c_str()) != 0;
+        GetPrivateProfileStringW(L"GBuffer", L"SpecularAaStrength", L"0.25", buf, 64, path.c_str());
+        gbufferSpecularAaStrength = static_cast<float>(_wtof(buf));
+        if (!std::isfinite(gbufferSpecularAaStrength) || gbufferSpecularAaStrength < 0.0f || gbufferSpecularAaStrength > 1.0f) {
+            gbufferSpecularAaStrength = 0.25f;
+        }
+
+        neuralRenderingEnabled = GetPrivateProfileIntW(L"NeuralRendering", L"Enabled", 0, path.c_str()) != 0;
+        wchar_t nrPathBuf[512]{};
+        GetPrivateProfileStringW(L"NeuralRendering", L"LibraryPath", L"", nrPathBuf, 512, path.c_str());
+        neuralRenderingLibraryPath = nrPathBuf;
+        neuralRenderingHookPoint = GetPrivateProfileIntW(L"NeuralRendering", L"HookPoint", 0, path.c_str());
+        if (neuralRenderingHookPoint < 0 || neuralRenderingHookPoint > 1) neuralRenderingHookPoint = 0;
+        neuralRenderingDetailStability = GetPrivateProfileIntW(L"NeuralRendering", L"DetailStability", 1, path.c_str());
+        if (neuralRenderingDetailStability < 0 || neuralRenderingDetailStability > 2) neuralRenderingDetailStability = 1;
+        neuralRenderingStyle = GetPrivateProfileIntW(L"NeuralRendering", L"Style", 0, path.c_str());
+        if (neuralRenderingStyle < 0 || neuralRenderingStyle > 2) neuralRenderingStyle = 0;
+        neuralRenderingPreset = GetPrivateProfileIntW(L"NeuralRendering", L"Preset", 0, path.c_str());
+        if (neuralRenderingPreset < 0 || neuralRenderingPreset > 3) neuralRenderingPreset = 0;
+        GetPrivateProfileStringW(L"NeuralRendering", L"Intensity", L"1.00", buf, 64, path.c_str());
+        neuralRenderingIntensity = static_cast<float>(_wtof(buf));
+        if (!std::isfinite(neuralRenderingIntensity)) neuralRenderingIntensity = 1.0f;
+        neuralRenderingIntensity = (std::max)(0.0f, (std::min)(2.0f, neuralRenderingIntensity));
+        GetPrivateProfileStringW(L"NeuralRendering", L"LocalStructure", L"1.00", buf, 64, path.c_str());
+        neuralRenderingLocalStructure = static_cast<float>(_wtof(buf));
+        if (!std::isfinite(neuralRenderingLocalStructure)) neuralRenderingLocalStructure = 1.0f;
+        neuralRenderingLocalStructure = (std::max)(0.0f, (std::min)(2.0f, neuralRenderingLocalStructure));
+        GetPrivateProfileStringW(L"NeuralRendering", L"LocalTone", L"1.00", buf, 64, path.c_str());
+        neuralRenderingLocalTone = static_cast<float>(_wtof(buf));
+        if (!std::isfinite(neuralRenderingLocalTone)) neuralRenderingLocalTone = 1.0f;
+        neuralRenderingLocalTone = (std::max)(0.0f, (std::min)(2.0f, neuralRenderingLocalTone));
 
         showPerfOverlay = GetPrivateProfileIntW(L"Overlay", L"ShowPerfOverlay", 0, path.c_str()) != 0;
         captureOverlayInComparison = GetPrivateProfileIntW(L"Overlay", L"CaptureOverlayInComparison", 0, path.c_str()) != 0;
@@ -253,11 +349,21 @@ public:
         GetPrivateProfileStringW(L"Overlay", L"MenuHeight", L"-1.0", buf, 64, path.c_str());
         menuHeight = static_cast<float>(_wtof(buf));
 
-        int devVal = GetPrivateProfileIntW(L"Overlay", L"DEV", -1, path.c_str());
-        if (devVal < 0) {
-            devVal = GetPrivateProfileIntW(L"General", L"DEV", 0, path.c_str());
+        wchar_t devBuf[32]{};
+        constexpr wchar_t kDevUnsetSentinel[] = L"__EDPE_DEV_UNSET__";
+        GetPrivateProfileStringW(L"Overlay", L"DEV", kDevUnsetSentinel, devBuf, 32, path.c_str());
+        if (std::wstring_view(devBuf) == kDevUnsetSentinel) {
+            GetPrivateProfileStringW(L"General", L"DEV", L"", devBuf, 32, path.c_str());
         }
-        devMode = (devVal > 0);
+        devMode = edpe::parseDevModeValue(std::wstring_view(devBuf));
+        wchar_t dumpBuf[512]{};
+        GetPrivateProfileStringW(L"Overlay", L"DumpShaders", L"", dumpBuf, 512, path.c_str());
+        devDumpShaders.clear();
+        for (const wchar_t* p = dumpBuf; *p; ++p) {
+            if (*p >= 0x20 && *p <= 0x7E) {
+                devDumpShaders.push_back(static_cast<char>(*p));
+            }
+        }
 
         uiPreset = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"Preset", 0, path.c_str())), 0, 4);
         const int defaultThemeForPreset = (uiPreset == 0) ? 1 : 0;
@@ -384,11 +490,17 @@ public:
         iniCameraTraceMaxFrames = static_cast<unsigned>(std::clamp(traceMaxFramesVal, 10, 1000));
         iniCameraTraceMvReadback = GetPrivateProfileIntW(L"Diagnostics", L"CameraTraceMvReadback", 0, path.c_str()) != 0;
         iniCameraTraceOnFootOnly = GetPrivateProfileIntW(L"Diagnostics", L"CameraTraceOnFootOnly", 1, path.c_str()) != 0;
+        wchar_t jumpTrapBuf[32]{};
+        GetPrivateProfileStringW(L"Diagnostics", L"JumpDebugTrap", L"0", jumpTrapBuf, 32, path.c_str());
+        iniJumpDebugTrap = (_wcsicmp(jumpTrapBuf, L"1") == 0 || _wcsicmp(jumpTrapBuf, L"true") == 0);
+        iniRuntimeRvaScan = GetPrivateProfileIntW(L"Diagnostics", L"RuntimeRvaScan", 1, path.c_str()) != 0;
 
         cameraTraceEnabled = iniCameraTraceEnabled;
         cameraTraceMaxFrames = iniCameraTraceMaxFrames;
         cameraTraceMvReadback = iniCameraTraceMvReadback;
         cameraTraceOnFootOnly = iniCameraTraceOnFootOnly;
+        jumpDebugTrap = iniJumpDebugTrap;
+        runtimeRvaScan = iniRuntimeRvaScan;
 
         auto applyBoolEnvOverride = [](const wchar_t* name, bool& target) {
             wchar_t envBuf[16]{};
@@ -403,16 +515,34 @@ public:
         applyBoolEnvOverride(L"EDPE_CAMERA_TRACE", cameraTraceEnabled);
         applyBoolEnvOverride(L"EDPE_CAMERA_TRACE_MV", cameraTraceMvReadback);
         applyBoolEnvOverride(L"EDPE_CAMERA_TRACE_ON_FOOT_ONLY", cameraTraceOnFootOnly);
+        applyBoolEnvOverride(L"EDPE_JUMP_DEBUG_TRAP", jumpDebugTrap);
+        applyBoolEnvOverride(L"EDPE_RUNTIME_RVA_SCAN", runtimeRvaScan);
 
         discordRpcEnabled = GetPrivateProfileIntW(L"Discord", L"Enabled", 1, path.c_str()) != 0;
         discordRpcShowDetails = GetPrivateProfileIntW(L"Discord", L"ShowDetails", 0, path.c_str()) != 0;
 
         checkForUpdates = GetPrivateProfileIntW(L"Update", L"CheckForUpdates", 1, path.c_str()) != 0;
+        const int vramHeadroom = static_cast<int>(GetPrivateProfileIntW(L"Linux", L"VramHeadroomMB", 0, path.c_str()));
+        linuxVramHeadroomMB = static_cast<uint32_t>(std::clamp(vramHeadroom, 0, 65536));
+        amdVendorFix = GetPrivateProfileIntW(L"Linux", L"AmdVendorFix", 1, path.c_str()) != 0;
         int nexusVal = GetPrivateProfileIntW(L"Update", L"Nexus", -1, path.c_str());
         if (nexusVal < 0) {
             nexusVal = GetPrivateProfileIntW(L"General", L"Nexus", 0, path.c_str());
         }
         distributionNexus = (nexusVal > 0);
+
+        keybinds.resetToDefaults();
+        for (size_t i = 0; i < kKeybindActionCount; ++i) {
+            const auto action = static_cast<KeybindAction>(i);
+            const auto& meta = keybindActionMeta(action);
+            const std::wstring defStr = formatKeybindW(meta.defaultBind);
+            wchar_t kbBuf[64]{};
+            GetPrivateProfileStringW(L"Keybinds", meta.iniKeyW, defStr.c_str(), kbBuf, 64, path.c_str());
+            const Keybind parsed = parseKeybind(std::wstring_view(kbBuf), meta.defaultBind, meta.allowUnbind);
+            if (!keybinds.set(action, parsed)) {
+                keybinds.reset(action);
+            }
+        }
     }
 
     void save() {
@@ -512,8 +642,24 @@ public:
         appendBool("DilateMvec", frameGenDilateMvec);
         appendInt("DlssgPreset", frameGenDlssgPreset);
 
+        appendSection("DRS");
+        appendBool("Enabled", drsEnabled);
+        appendFloat("TargetFps", "%.1f", drsTargetFps);
+        appendFloat("MinScale", "%.3f", drsMinScale);
+        appendFloat("MaxScale", "%.3f", drsMaxScale);
+
         appendSection("FrameLimiter");
         appendFloat("GameFpsLimit", "%.1f", gameFpsLimit);
+        appendBool("VrrAutoCap", frameLimiterVrrAutoCap);
+        appendBool("StandDownOnLoading", frameLimiterStandDownOnLoading);
+
+        appendSection("Latency");
+        appendInt("Mode", latencyMode);
+        appendBool("D3D11FlipModel", latencyD3d11FlipModel);
+        appendBool("WaitableSwapChain", latencyWaitableSwapChain);
+        appendUInt("FlipBufferCount", latencyFlipBufferCount);
+        appendUInt("MaxFrameLatency", latencyMaxFrameLatency);
+        appendBool("FlashIndicator", latencyFlashIndicator);
 
         appendSection("Jitter");
         appendBool("Enabled", jitterEnabled);
@@ -536,6 +682,7 @@ public:
         appendFloat("DebugOpacity", "%.2f", hudDebugOpacity);
         appendFloat("DebugThreshold", "%.3f", hudDebugThreshold);
         appendInt("DebugMode", hudDebugMode);
+        appendBool("IsolateWeaponsFire", isolateWeaponsFire);
         appendStr("EdhmCompatMode", mod_compat::edhmCompatModeToString(static_cast<mod_compat::EdhmCompatMode>(edhmCompatMode)));
         appendBool("StructuralHudMatch", structuralHudMatch);
         if (!customHudPixelShaders.empty()) {
@@ -552,12 +699,41 @@ public:
         appendFloat("Scale", "%.2f", motionScale);
         appendBool("ResidualFlow", residualFlowEnabled);
         appendBool("StationMotion", stationMotionEnabled);
+        appendBool("SkinnedMotionClone", skinnedMotionCloneEnabled);
         appendBool("EmissiveReactive", emissiveReactiveEnabled);
         appendFloat("EmissiveReactiveScale", "%.2f", emissiveReactiveScale);
+
+        appendSection("GBuffer");
+        appendBool("ReactiveMask", gbufferReactiveMaskEnabled);
+        appendFloat("ReactiveStrength", "%.2f", gbufferReactiveMaskStrength);
+        appendBool("GeometricSpecularAA", gbufferSpecularAaEnabled);
+        appendFloat("SpecularAaStrength", "%.2f", gbufferSpecularAaStrength);
+
+        appendSection("NeuralRendering");
+        appendBool("Enabled", neuralRenderingEnabled);
+        appendWide("LibraryPath", neuralRenderingLibraryPath.c_str());
+        appendInt("HookPoint", neuralRenderingHookPoint);
+        appendInt("DetailStability", neuralRenderingDetailStability);
+        appendInt("Style", neuralRenderingStyle);
+        appendInt("Preset", neuralRenderingPreset);
+        appendFloat("Intensity", "%.2f", neuralRenderingIntensity);
+        appendFloat("LocalStructure", "%.2f", neuralRenderingLocalStructure);
+        appendFloat("LocalTone", "%.2f", neuralRenderingLocalTone);
 
         appendSection("Optimizations");
         appendBool("OptimizedStations", optimizedStationsEnabled);
         appendBool("OptimizedStationSunShadows", optimizedStationSunShadowsEnabled);
+        appendBool("StateFilter", stateFilterEnabled);
+        appendBool("DeferredLightCulling", deferredLightCullingEnabled);
+        appendBool("FastVolumetricSpots", fastVolumetricSpotsEnabled);
+        appendBool("FastSsao", fastSsaoEnabled);
+        appendBool("FastClusteredIbl", fastClusteredIblEnabled);
+        appendBool("FastRingVolumetrics", fastRingVolumetricsEnabled);
+        appendBool("FastCockpitGlass", fastCockpitGlassEnabled);
+        appendBool("AmortizeSunShadowC2", amortizeSunShadowC2Enabled);
+
+        appendSection("Quality");
+        appendInt("ShadowAtlasPrecision", std::clamp(shadowAtlasPrecision, 0, 2));
 
         appendSection("Overlay");
         appendBool("ShowPerfOverlay", showPerfOverlay);
@@ -573,6 +749,11 @@ public:
         appendFloat("MenuWidth", "%.1f", menuWidth);
         appendFloat("MenuHeight", "%.1f", menuHeight);
         appendBool("DEV", devMode);
+        if (devMode || !devDumpShaders.empty()) {
+            out += "DumpShaders=";
+            out += devDumpShaders;
+            out += "\r\n";
+        }
 
         auto appendHexRgb = [&](const char* key, uint32_t rgb) {
             char line[96]{};
@@ -641,21 +822,40 @@ public:
         if (iniCameraTraceEnabled != false ||
             iniCameraTraceMaxFrames != 300u ||
             iniCameraTraceMvReadback != false ||
-            iniCameraTraceOnFootOnly != true) {
+            iniCameraTraceOnFootOnly != true ||
+            iniJumpDebugTrap != false ||
+            iniRuntimeRvaScan != true) {
             appendSection("Diagnostics");
             appendBool("CameraTrace", iniCameraTraceEnabled);
             appendUInt("CameraTraceMaxFrames", iniCameraTraceMaxFrames);
             appendBool("CameraTraceMvReadback", iniCameraTraceMvReadback);
             appendBool("CameraTraceOnFootOnly", iniCameraTraceOnFootOnly);
+            appendBool("JumpDebugTrap", iniJumpDebugTrap);
+            appendBool("RuntimeRvaScan", iniRuntimeRvaScan);
         }
 
         appendSection("Discord");
         appendBool("Enabled", discordRpcEnabled);
         appendBool("ShowDetails", discordRpcShowDetails);
 
+        appendSection("Linux");
+        appendUInt("VramHeadroomMB", linuxVramHeadroomMB);
+        appendBool("AmdVendorFix", amdVendorFix);
+
         appendSection("Update");
         appendBool("CheckForUpdates", checkForUpdates);
         appendBool("Nexus", distributionNexus);
+
+        appendSection("Keybinds");
+        appendStr("ToggleMenu", formatKeybind(keybinds.get(KeybindAction::ToggleMenu)).c_str());
+        appendStr("TogglePerfHud", formatKeybind(keybinds.get(KeybindAction::TogglePerfHud)).c_str());
+        appendStr("OpenUpdatePage", formatKeybind(keybinds.get(KeybindAction::OpenUpdatePage)).c_str());
+        if (devMode || !keybinds.isDefault(KeybindAction::ToggleJitterRecord)) {
+            appendStr("ToggleJitterRecord", formatKeybind(keybinds.get(KeybindAction::ToggleJitterRecord)).c_str());
+        }
+        if (devMode || iniJumpDebugTrap || !keybinds.isDefault(KeybindAction::JumpTrapManualDump)) {
+            appendStr("JumpTrapDump", formatKeybind(keybinds.get(KeybindAction::JumpTrapManualDump)).c_str());
+        }
 
         return out;
     }
@@ -721,47 +921,7 @@ public:
     }
 
     static std::filesystem::path resolveEliteGraphicsConfigPathInDir(const std::filesystem::path& gfxDir) {
-        std::error_code ec;
-        if (!std::filesystem::exists(gfxDir, ec) || !std::filesystem::is_directory(gfxDir, ec)) {
-            return {};
-        }
-
-        auto isVersionGreater = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
-            const size_t n = (std::max)(a.size(), b.size());
-            for (size_t i = 0; i < n; ++i) {
-                const uint32_t va = (i < a.size()) ? a[i] : 0u;
-                const uint32_t vb = (i < b.size()) ? b[i] : 0u;
-                if (va != vb) return va > vb;
-            }
-            return a.size() > b.size();
-        };
-
-        std::filesystem::path bestVersionedPath;
-        std::vector<uint32_t> bestVersion;
-        std::filesystem::path unversionedPath;
-
-        for (const auto& entry : std::filesystem::directory_iterator(gfxDir, ec)) {
-            if (ec) break;
-            std::error_code fileEc;
-            if (!entry.is_regular_file(fileEc)) continue;
-            const std::wstring name = entry.path().filename().wstring();
-            std::vector<uint32_t> ver;
-            if (parseEliteCustomConfigVersion(name, ver)) {
-                if (bestVersionedPath.empty() || isVersionGreater(ver, bestVersion)) {
-                    bestVersion = std::move(ver);
-                    bestVersionedPath = entry.path();
-                }
-                continue;
-            }
-            std::wstring lower = name;
-            for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
-            if (lower == L"custom.fxcfg" && unversionedPath.empty()) {
-                unversionedPath = entry.path();
-            }
-        }
-
-        if (!bestVersionedPath.empty()) return bestVersionedPath;
-        return unversionedPath;
+        return findLatestCustomFxcfg(gfxDir);
     }
 
     static std::filesystem::path resolveEliteGraphicsConfigPath() {
@@ -1077,11 +1237,13 @@ public:
     }
 
     // Synchronizes Elite Dangerous's Custom.*.fxcfg with the active EDPE upscaler configuration.
-    bool syncEliteGraphicsConfig() const {
+    bool syncEliteGraphicsConfig(std::wstring* outSyncedFilename = nullptr) const {
+        if (outSyncedFilename) outSyncedFilename->clear();
         if (!autoSyncEliteConfig || upscalerBackend == 0 || !isRunningInEliteProcess()) return false;
 
         const std::filesystem::path cfgPath = resolveEliteGraphicsConfigPath();
         if (cfgPath.empty()) return false;
+        if (outSyncedFilename) *outSyncedFilename = cfgPath.filename().wstring();
 
         std::ifstream inFile(cfgPath, std::ios::binary);
         if (!inFile) return false;
@@ -1137,6 +1299,20 @@ public:
     int frameGenDlssgPreset = 3; // 1=Preset A (Standard), 2=Preset B (UI Recomposition), 3=Preset C (FG Lite - Default)
 
     float gameFpsLimit = 0.0f;
+    bool frameLimiterVrrAutoCap = false;
+    bool frameLimiterStandDownOnLoading = true;
+
+    static bool defaultD3d11FlipModelEnabled() {
+        return isCurrentSystemD3d11FlipSupported(
+            isRunningUnderWine(), GetModuleHandleW(L"renderdoc.dll") != nullptr);
+    }
+
+    int latencyMode = 0; // 0=Off, 1=On, 2=On+Boost
+    bool latencyD3d11FlipModel = defaultD3d11FlipModelEnabled();
+    bool latencyWaitableSwapChain = false;
+    unsigned latencyFlipBufferCount = 2;
+    unsigned latencyMaxFrameLatency = 0;
+    bool latencyFlashIndicator = false;
 
     static int parseJitterModeString(const wchar_t* s) {
         if (!s || !s[0]) return 0;
@@ -1173,6 +1349,7 @@ public:
     float hudDebugOpacity = 1.0f;
     float hudDebugThreshold = 0.02f;
     int hudDebugMode = 0;
+    bool isolateWeaponsFire = true;
 
     bool zeroMotionVectors = false;
     bool motionInvertX = false;
@@ -1180,10 +1357,36 @@ public:
     float motionScale = 1.0f;
     bool residualFlowEnabled = false;
     bool stationMotionEnabled = true;
+    bool skinnedMotionCloneEnabled = false;
     bool optimizedStationsEnabled = true;
     bool optimizedStationSunShadowsEnabled = true;
+    bool stateFilterEnabled = true;
+    bool deferredLightCullingEnabled = true;
+    bool fastVolumetricSpotsEnabled = true;
+    bool fastSsaoEnabled = true;
+    bool fastClusteredIblEnabled = true;
+    bool fastRingVolumetricsEnabled = true;
+    bool fastCockpitGlassEnabled = true;
+    bool amortizeSunShadowC2Enabled = true;
+    // [Quality] VIS-02 directional sun-shadow atlas precision (0=Off, 1=R24G8, 2=R32 default; restart required).
+    int shadowAtlasPrecision = 2;
+    int shadowAtlasPrecisionActive = 2;
+    bool shadowAtlasPrecisionActiveLocked = false;
     bool emissiveReactiveEnabled = true;
     float emissiveReactiveScale = 0.85f;
+    bool gbufferReactiveMaskEnabled = true;
+    float gbufferReactiveMaskStrength = 0.65f;
+    bool gbufferSpecularAaEnabled = false;
+    float gbufferSpecularAaStrength = 0.25f;
+    bool neuralRenderingEnabled = false;
+    std::wstring neuralRenderingLibraryPath;
+    int neuralRenderingHookPoint = 0;        // 0=Render (pre-upscale), 1=Upscaled (post-upscale)
+    int neuralRenderingDetailStability = 1;  // 0=Off, 1=Auto, 2=Always
+    int neuralRenderingStyle = 0;            // 0=Default, 1=Natural, 2=Cinematic
+    int neuralRenderingPreset = 0;           // 0..3
+    float neuralRenderingIntensity = 1.0f;   // [0.0, 2.0]
+    float neuralRenderingLocalStructure = 1.0f; // [0.0, 2.0]
+    float neuralRenderingLocalTone = 1.0f;   // [0.0, 2.0]
 
     bool showPerfOverlay = false;
     bool captureOverlayInComparison = false;
@@ -1198,6 +1401,9 @@ public:
     float menuWidth = -1.0f;
     float menuHeight = -1.0f;
     bool devMode = false;
+    bool isDevModeEnabled() const noexcept { return edpe::isDevModeEnabled(devMode); }
+    KeybindSet keybinds;
+    std::string devDumpShaders; // [Overlay] DumpShaders (DEV=1): "", "all"/"*", "ps", "cs", "vs", "targets", or hex hashes
 
     static uint32_t parseHexRgb(const wchar_t* s, uint32_t fallback) {
         if (!s || !s[0]) return fallback & 0xFFFFFFu;
@@ -1292,15 +1498,25 @@ public:
     unsigned cameraTraceMaxFrames = 300;
     bool cameraTraceMvReadback = false;
     bool cameraTraceOnFootOnly = true;
+    bool jumpDebugTrap = false;
+    bool runtimeRvaScan = true;
+    bool drsEnabled = false;
+    float drsTargetFps = 0.0f;    // 0 = Auto (refresh/cap-derived rendered FPS), else [30, 360]
+    float drsMinScale = 0.50f;    // [0.333333, 1.00]
+    float drsMaxScale = 1.00f;    // [drsMinScale, 1.00]
 
     bool iniCameraTraceEnabled = false;
     unsigned iniCameraTraceMaxFrames = 300;
     bool iniCameraTraceMvReadback = false;
     bool iniCameraTraceOnFootOnly = true;
+    bool iniJumpDebugTrap = false;
+    bool iniRuntimeRvaScan = true;
 
     bool discordRpcEnabled = true;
     bool discordRpcShowDetails = false;
 
+    uint32_t linuxVramHeadroomMB = 0u;
+    bool amdVendorFix = true;
     bool checkForUpdates = true;
     bool distributionNexus = false;
 };

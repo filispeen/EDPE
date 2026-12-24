@@ -916,6 +916,60 @@ int main() {
                     sharedRc, adapterName.c_str());
         return sharedRc;
     }
+    {
+        // PLAT-02: Verify D3D12 -> D3D11 shared texture fallback and clean fail-open.
+        edpe::D3D11D3D12Bridge fbBridge;
+        if (!fbBridge.initialize(d3d11Dev.Get())) {
+            std::printf("PLAT-02 bridge init failed on %ls.\n", adapterName.c_str());
+            return 20;
+        }
+        fbBridge.setForceD3D12SharedTextureFallbackForTest(true);
+        edpe::SharedBridgeTexture fbTex;
+        if (!fbBridge.createSharedTexture(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                          D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, fbTex) ||
+            !fbTex.isValid() ||
+            fbBridge.lastSharedTextureDirection() != edpe::D3D11D3D12Bridge::SharedTextureDirection::D3D12ToD3D11) {
+            std::printf("PLAT-02 D3D12->D3D11 fallback texture creation failed on %ls.\n", adapterName.c_str());
+            fbBridge.shutdown();
+            return 21;
+        }
+        // Invalid format must fail-open cleanly on both directions without leaking or crashing.
+        edpe::SharedBridgeTexture badTex;
+        fbBridge.setForceD3D12SharedTextureFallbackForTest(false);
+        if (fbBridge.createSharedTexture(64, 64, DXGI_FORMAT_UNKNOWN, D3D11_BIND_SHADER_RESOURCE, badTex) ||
+            badTex.isValid()) {
+            std::printf("PLAT-02 invalid texture format did not fail-open cleanly.\n");
+            fbBridge.shutdown();
+            return 22;
+        }
+        // FG-01: Consecutive waitGpuIdle() calls without new queue work must coalesce.
+        fbBridge.signalD3D12Queue();
+        const uint64_t execBefore = fbBridge.waitGpuIdleExecutedCount();
+        const uint64_t coalBefore = fbBridge.waitGpuIdleCoalescedCount();
+        fbBridge.waitGpuIdle();
+        fbBridge.waitGpuIdle();
+        fbBridge.waitGpuIdle();
+        if (fbBridge.waitGpuIdleExecutedCount() != execBefore + 1 ||
+            fbBridge.waitGpuIdleCoalescedCount() != coalBefore + 2) {
+            std::printf("FG-01 waitGpuIdle coalescing check failed (exec=%llu coal=%llu).\n",
+                        static_cast<unsigned long long>(fbBridge.waitGpuIdleExecutedCount()),
+                        static_cast<unsigned long long>(fbBridge.waitGpuIdleCoalescedCount()));
+            fbTex.reset();
+            fbBridge.shutdown();
+            return 23;
+        }
+        // Submitting new work must re-arm waitGpuIdle().
+        fbBridge.signalD3D12Queue();
+        fbBridge.waitGpuIdle();
+        if (fbBridge.waitGpuIdleExecutedCount() != execBefore + 2) {
+            std::printf("FG-01 waitGpuIdle failed to re-arm after new signal.\n");
+            fbTex.reset();
+            fbBridge.shutdown();
+            return 24;
+        }
+        fbTex.reset();
+        fbBridge.shutdown();
+    }
     std::printf("Correctness test PASSED on %ls.\n", adapterName.c_str());
 
     wchar_t envBuf[16]{};

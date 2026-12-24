@@ -146,6 +146,10 @@ bool createMotionComputeShaderFromDxbc(ID3D11Device* device,
     return true;
 }
 
+bool MotionPass::isDiagEnabled() {
+    return isMotionDiagEnabled();
+}
+
 bool MotionPass::hasPrecompiledShaders() {
 #if defined(EDPE_HAS_PRECOMPILED_MOTION_SHADERS) && EDPE_HAS_PRECOMPILED_MOTION_SHADERS
     return true;
@@ -319,10 +323,13 @@ bool MotionPass::ensureFgDilateShader() {
             fg_dilate_cs_);
     }
 #endif
-    const D3D_SHADER_MACRO macrosDilate[] = {
-        {"EDPE_FG_DILATE_PASS", "1"},
-        {nullptr, nullptr},
-    };
+    D3D_SHADER_MACRO macrosDilate[3]{};
+    int macroCount = 0;
+    macrosDilate[macroCount++] = {"EDPE_FG_DILATE_PASS", "1"};
+    if (isWineRuntime()) {
+        macrosDilate[macroCount++] = {"EDPE_NO_LDS", "1"};
+    }
+    macrosDilate[macroCount] = {nullptr, nullptr};
     return compileMotionComputeShader(device_.Get(), macrosDilate, "cs_fg_dilate_mvec", L"cs_fg_dilate_mvec", fg_dilate_cs_);
 }
 
@@ -460,6 +467,7 @@ bool MotionPass::ensureFgDilatedOutput(UINT width, UINT height) {
     fg_dilated_srv_.Reset();
     fg_dilated_w_ = 0;
     fg_dilated_h_ = 0;
+    invalidateFgDilateValidationCache();
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
@@ -548,8 +556,10 @@ bool MotionPass::ensureOutputs(UINT width, UINT height, bool needClassOutput, bo
         fg_dilated_srv_.Reset();
         fg_dilated_w_ = 0;
         fg_dilated_h_ = 0;
+        invalidateFgDilateValidationCache();
 
         active_output_tex_ = nullptr;
+        active_output_uav_ = nullptr;
         active_output_srv_ = nullptr;
         active_depth_tex_ = nullptr;
         active_depth_srv_ = nullptr;
@@ -665,8 +675,11 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
     bool keepPrevCanonicalDepth,
     const MotionPassExternalOutputs* externalOutputs,
     bool conservativeReactive,
-    float viewmodelNearScale) {
+    float viewmodelNearScale,
+    bool hasNpcOrShipMotion,
+    bool writeDepthOutput) {
     active_output_tex_ = nullptr;
+    active_output_uav_ = nullptr;
     active_output_srv_ = nullptr;
     active_depth_tex_ = nullptr;
     active_depth_srv_ = nullptr;
@@ -696,7 +709,9 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
         (inSrv ? 1024 : 0) |
         (useEmissive ? 2048 : 0) |
         (holoMask != nullptr ? 4096 : 0) |
-        ((enableReactiveOutput && conservativeReactive) ? 8192 : 0);
+        ((enableReactiveOutput && conservativeReactive) ? 8192 : 0) |
+        ((useWeapon && hasNpcOrShipMotion) ? 16384 : 0) |
+        ((!writeDepthOutput && !keepPrevCanonicalDepth) ? 32768 : 0);
     // Precompute relative view-space transform M_rel = R_prev^T * R_now,
     // t_rel = R_prev^T * (t_now - t_prev) in double precision on CPU to avoid
     // float32 cancellation during translation and halve per-pixel ALU.
@@ -747,8 +762,8 @@ bool MotionPass::render(ID3D11ShaderResourceView* depth, const CameraProjection&
     values[35] = prevJitterY;
     values[36] = std::isfinite(viewmodelNearScale) ? std::clamp(viewmodelNearScale, 0.05f, 1.0f) : 1.0f;
     values[37] = (std::isfinite(previous.depthB) && previous.depthB > 0.0f) ? previous.depthB : now.depthB;
-    values[38] = 0.0f;
-    values[39] = 0.0f;
+    values[38] = 1.0f / wf;
+    values[39] = 1.0f / hf;
     return renderInternal(depth,
         (prevDepth && !reset) ? prevDepth : nullptr,
         useWeapon ? weaponMotion : nullptr,
@@ -766,6 +781,7 @@ bool MotionPass::renderGpuCameras(ID3D11ShaderResourceView* depth,
     ID3D11ShaderResourceView* prevDepth,
     bool enableClassOutput) {
     active_output_tex_ = nullptr;
+    active_output_uav_ = nullptr;
     active_output_srv_ = nullptr;
     active_depth_tex_ = nullptr;
     active_depth_srv_ = nullptr;
@@ -814,6 +830,7 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     const CameraProjection* cpuNow,
     const CameraProjection* cpuPrev) {
     active_output_tex_ = nullptr;
+    active_output_uav_ = nullptr;
     active_output_srv_ = nullptr;
     active_depth_tex_ = nullptr;
     active_depth_srv_ = nullptr;
@@ -982,10 +999,12 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
          externalOutputs->depthTex != nullptr &&
          externalOutputs->depthUav != nullptr &&
          externalOutputs->depthSrv != nullptr);
+    const bool skipDepthOutput =
+        ((flags & 32768) != 0) && !keepPrevCanonicalDepth && !useExtDepth;
 
     ID3D11UnorderedAccessView* uavs[4] = {
         useExtMotion ? externalOutputs->motionUav : output_uav_.Get(),
-        useExtDepth ? externalOutputs->depthUav : depth_output_uav_[depth_write_idx_].Get(),
+        skipDepthOutput ? nullptr : (useExtDepth ? externalOutputs->depthUav : depth_output_uav_[depth_write_idx_].Get()),
         (enableClassOutput && class_output_uav_) ? class_output_uav_.Get() : nullptr,
         (enableReactiveOutput && reactive_output_uav_) ? reactive_output_uav_.Get() : nullptr
     };
@@ -1008,12 +1027,13 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     context_->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
     context_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
     active_output_tex_ = useExtMotion ? externalOutputs->motionTex : output_texture_.Get();
+    active_output_uav_ = useExtMotion ? externalOutputs->motionUav : output_uav_.Get();
     active_output_srv_ = useExtMotion ? externalOutputs->motionSrv : output_srv_.Get();
-    active_depth_tex_ = useExtDepth ? externalOutputs->depthTex : depth_output_texture_[depth_write_idx_].Get();
-    active_depth_srv_ = useExtDepth ? externalOutputs->depthSrv : depth_output_srv_[depth_write_idx_].Get();
-    if (!useExtDepth) {
+    active_depth_tex_ = skipDepthOutput ? nullptr : (useExtDepth ? externalOutputs->depthTex : depth_output_texture_[depth_write_idx_].Get());
+    active_depth_srv_ = skipDepthOutput ? nullptr : (useExtDepth ? externalOutputs->depthSrv : depth_output_srv_[depth_write_idx_].Get());
+    if (!useExtDepth && !skipDepthOutput) {
         depth_slot_valid_[depth_write_idx_] = true;
-    } else {
+    } else if (useExtDepth) {
         depth_slot_valid_[0] = false;
         depth_slot_valid_[1] = false;
         has_prev_canonical_depth_ = false;
@@ -1211,6 +1231,21 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
     return true;
 }
 
+void MotionPass::invalidateFgDilateValidationCache() {
+    for (auto& entry : fg_dilate_valid_cache_) {
+        entry.device.Reset();
+        entry.depthSrv.Reset();
+        entry.motionSrv.Reset();
+        entry.outUav.Reset();
+        entry.depthRes.Reset();
+        entry.motionRes.Reset();
+        entry.width = 0;
+        entry.height = 0;
+        entry.valid = false;
+    }
+    fg_dilate_valid_next_ = 0;
+}
+
 bool MotionPass::dilateMotionForFg(ID3D11ShaderResourceView* srcDepthSrv,
                                    ID3D11ShaderResourceView* srcMotionSrv,
                                    UINT width, UINT height,
@@ -1220,58 +1255,90 @@ bool MotionPass::dilateMotionForFg(ID3D11ShaderResourceView* srcDepthSrv,
         return false;
     }
 
-    D3D11_SHADER_RESOURCE_VIEW_DESC depthSrvDesc{};
-    srcDepthSrv->GetDesc(&depthSrvDesc);
-    if (depthSrvDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
-        (depthSrvDesc.Format != DXGI_FORMAT_R32_FLOAT &&
-         depthSrvDesc.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS &&
-         depthSrvDesc.Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)) {
-        return false;
-    }
-
-    D3D11_SHADER_RESOURCE_VIEW_DESC motionSrvDesc{};
-    srcMotionSrv->GetDesc(&motionSrvDesc);
-    if (motionSrvDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
-        motionSrvDesc.Format != DXGI_FORMAT_R16G16_FLOAT) {
-        return false;
-    }
-
-    auto validateTex2d = [&](ID3D11Resource* res) -> bool {
-        if (!res) return false;
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
-        if (FAILED(res->QueryInterface(IID_PPV_ARGS(&tex))) || !tex) return false;
-        Microsoft::WRL::ComPtr<ID3D11Device> owner;
-        tex->GetDevice(&owner);
-        if (owner.Get() != device_.Get()) return false;
-        D3D11_TEXTURE2D_DESC td{};
-        tex->GetDesc(&td);
-        return td.Width == width && td.Height == height &&
-               td.MipLevels == 1 && td.ArraySize == 1 && td.SampleDesc.Count == 1;
-    };
-
     Microsoft::WRL::ComPtr<ID3D11Resource> depthRes;
-    srcDepthSrv->GetResource(&depthRes);
     Microsoft::WRL::ComPtr<ID3D11Resource> motionRes;
-    srcMotionSrv->GetResource(&motionRes);
-    if (!validateTex2d(depthRes.Get()) || !validateTex2d(motionRes.Get())) {
-        return false;
+    bool cacheHit = false;
+    for (const auto& entry : fg_dilate_valid_cache_) {
+        if (entry.valid &&
+            entry.device.Get() == device_.Get() &&
+            entry.depthSrv.Get() == srcDepthSrv &&
+            entry.motionSrv.Get() == srcMotionSrv &&
+            entry.outUav.Get() == externalOutUav &&
+            entry.width == width &&
+            entry.height == height) {
+            depthRes = entry.depthRes;
+            motionRes = entry.motionRes;
+            cacheHit = true;
+            ++fg_dilate_valid_hits_;
+            break;
+        }
     }
 
-    Microsoft::WRL::ComPtr<ID3D11Resource> outRes;
-    if (externalOutUav != nullptr) {
-        D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-        externalOutUav->GetDesc(&uavDesc);
-        if (uavDesc.ViewDimension != D3D11_UAV_DIMENSION_TEXTURE2D ||
-            uavDesc.Format != DXGI_FORMAT_R16G16_FLOAT) {
+    if (!cacheHit) {
+        ++fg_dilate_valid_misses_;
+        D3D11_SHADER_RESOURCE_VIEW_DESC depthSrvDesc{};
+        srcDepthSrv->GetDesc(&depthSrvDesc);
+        if (depthSrvDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
+            (depthSrvDesc.Format != DXGI_FORMAT_R32_FLOAT &&
+             depthSrvDesc.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS &&
+             depthSrvDesc.Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)) {
             return false;
         }
-        externalOutUav->GetResource(&outRes);
-        if (!validateTex2d(outRes.Get())) {
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC motionSrvDesc{};
+        srcMotionSrv->GetDesc(&motionSrvDesc);
+        if (motionSrvDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
+            motionSrvDesc.Format != DXGI_FORMAT_R16G16_FLOAT) {
             return false;
         }
-        if (outRes.Get() == depthRes.Get() || outRes.Get() == motionRes.Get()) {
+
+        auto validateTex2d = [&](ID3D11Resource* res) -> bool {
+            if (!res) return false;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+            if (FAILED(res->QueryInterface(IID_PPV_ARGS(&tex))) || !tex) return false;
+            Microsoft::WRL::ComPtr<ID3D11Device> owner;
+            tex->GetDevice(&owner);
+            if (owner.Get() != device_.Get()) return false;
+            D3D11_TEXTURE2D_DESC td{};
+            tex->GetDesc(&td);
+            return td.Width == width && td.Height == height &&
+                   td.MipLevels == 1 && td.ArraySize == 1 && td.SampleDesc.Count == 1;
+        };
+
+        srcDepthSrv->GetResource(&depthRes);
+        srcMotionSrv->GetResource(&motionRes);
+        if (!validateTex2d(depthRes.Get()) || !validateTex2d(motionRes.Get())) {
             return false;
         }
+
+        if (externalOutUav != nullptr) {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+            externalOutUav->GetDesc(&uavDesc);
+            if (uavDesc.ViewDimension != D3D11_UAV_DIMENSION_TEXTURE2D ||
+                uavDesc.Format != DXGI_FORMAT_R16G16_FLOAT) {
+                return false;
+            }
+            Microsoft::WRL::ComPtr<ID3D11Resource> outRes;
+            externalOutUav->GetResource(&outRes);
+            if (!validateTex2d(outRes.Get())) {
+                return false;
+            }
+            if (outRes.Get() == depthRes.Get() || outRes.Get() == motionRes.Get()) {
+                return false;
+            }
+        }
+
+        FgDilateValidationEntry& slot = fg_dilate_valid_cache_[fg_dilate_valid_next_];
+        slot.device = device_;
+        slot.depthSrv = srcDepthSrv;
+        slot.motionSrv = srcMotionSrv;
+        slot.outUav = externalOutUav;
+        slot.depthRes = depthRes;
+        slot.motionRes = motionRes;
+        slot.width = width;
+        slot.height = height;
+        slot.valid = true;
+        fg_dilate_valid_next_ = (fg_dilate_valid_next_ + 1) % kFgDilateValidationCacheSize;
     }
 
     if (!ensureFgDilateShader()) {
@@ -1338,11 +1405,13 @@ bool MotionPass::dilateMotionForFg(ID3D11ShaderResourceView* srcDepthSrv,
 
 void MotionPass::clear(ID3D11DeviceContext* context) {
     active_output_tex_ = nullptr;
+    active_output_uav_ = nullptr;
     active_output_srv_ = nullptr;
     active_depth_tex_ = nullptr;
     active_depth_srv_ = nullptr;
     depth_slot_valid_[0] = depth_slot_valid_[1] = false;
     has_prev_canonical_depth_ = false;
+    invalidateFgDilateValidationCache();
     if (!context) return;
     const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (fg_dilated_uav_) {

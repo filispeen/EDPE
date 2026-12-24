@@ -271,6 +271,18 @@ void drawBentoTile(const char* label, const char* value, ImVec4 valueColor,
 void drawLoadBar(float fraction01, ImU32 fillCol, const ResolvedSurfaceStyle& style, float scale, float width = 0.0f);
 bool drawPosGrid(Config& cfg, const ResolvedSurfaceStyle& style, float scale);
 bool drawAccentSwatches(const char* idPrefix, uint32_t& rgbTarget, const ResolvedSurfaceStyle& style, float scale);
+struct PresetTileItem {
+    const char* title = nullptr;        // Full label (e.g. "Quality", "Performance")
+    const char* compactTitle = nullptr; // Narrow fallback when tileW < 84*scale (e.g. "Qual", "Perf")
+    const char* subtitle = nullptr;     // Secondary ratio label (e.g. "67%", "50%")
+    const char* tooltip = nullptr;      // Optional hover tooltip (shown even when disabled)
+};
+
+// Renders a full-width row of 2-line themed preset tiles adapted to CornerShape & ColorPalette.
+// selectedIdx in [0, count) highlights that tile; -1 leaves all tiles unselected (e.g. Custom).
+// Returns the clicked tile index, or -1 if none was clicked.
+int drawPresetTiles(const char* idPrefix, const PresetTileItem* items, int count, int selectedIdx,
+                    const ResolvedSurfaceStyle& style, float scale, float totalWidth = 0.0f);
 bool drawSegmented(const char* idPrefix, const char* const* labels, int count, int& selectedIdx,
                    const ResolvedSurfaceStyle& style, float scale, float totalWidth = 0.0f);
 void drawTextShadowed(ImDrawList* dl, ImFont* font, float fontSize, ImVec2 pos, ImU32 col,

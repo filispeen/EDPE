@@ -1,6 +1,7 @@
 #include "motion_pass.h"
 #include "taa_pass.h"
 #include "temporal_math.h"
+#include "upscaler_backend.h"
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -1183,6 +1184,610 @@ int main() {
     allOk &= runFarSilhouette150mTest();
     allOk &= runSkyStarAndMovingHdrTest();
     allOk &= runFormatAndNanHygieneTest();
+
+    auto runBasicTaaInlineMvParityTest = [&]() -> bool {
+        constexpr uint32_t kPw = 128u;
+        constexpr uint32_t kPh = 96u;
+
+        edpe::TaaPass refTaa, inlTaa;
+        if (!refTaa.initialize(device.Get(), ctx.Get(), /*basicOnly=*/true) ||
+            !inlTaa.initialize(device.Get(), ctx.Get(), /*basicOnly=*/true)) {
+            std::printf("  [InlineMvParity] FAIL: TaaPass::initialize failed\n");
+            return false;
+        }
+        if (!inlTaa.supportsInlineBasicMotion()) {
+            std::printf("  [InlineMvParity] FAIL: inline basic motion shader not initialized\n");
+            refTaa.shutdown();
+            inlTaa.shutdown();
+            return false;
+        }
+
+        // Depth texture (R32G8X24_TYPELESS) with stencil support
+        D3D11_TEXTURE2D_DESC dd{};
+        dd.Width = kPw;
+        dd.Height = kPh;
+        dd.MipLevels = dd.ArraySize = 1;
+        dd.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+        dd.SampleDesc.Count = 1;
+        dd.Usage = D3D11_USAGE_DEFAULT;
+        dd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SHADER_RESOURCE_VIEW_DESC dsrv{};
+        dsrv.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        dsrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        dsrv.Texture2D.MipLevels = 1;
+        ComPtr<ID3D11Texture2D> pDepthTex;
+        ComPtr<ID3D11ShaderResourceView> pDepthSrv;
+        if (FAILED(device->CreateTexture2D(&dd, nullptr, &pDepthTex)) ||
+            FAILED(device->CreateShaderResourceView(pDepthTex.Get(), &dsrv, &pDepthSrv))) {
+            refTaa.shutdown();
+            inlTaa.shutdown();
+            return false;
+        }
+
+        auto makeColorPair = [&](DXGI_FORMAT fmt,
+                                 ComPtr<ID3D11Texture2D>& inTex,
+                                 ComPtr<ID3D11ShaderResourceView>& inSrv,
+                                 ComPtr<ID3D11Texture2D>& outRef,
+                                 ComPtr<ID3D11RenderTargetView>& rtvRef,
+                                 ComPtr<ID3D11Texture2D>& outInl,
+                                 ComPtr<ID3D11RenderTargetView>& rtvInl,
+                                 ComPtr<ID3D11Texture2D>& stRef,
+                                 ComPtr<ID3D11Texture2D>& stInl) -> bool {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = kPw;
+            td.Height = kPh;
+            td.MipLevels = td.ArraySize = 1;
+            td.Format = fmt;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            D3D11_TEXTURE2D_DESC sd = td;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.BindFlags = 0;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            return SUCCEEDED(device->CreateTexture2D(&td, nullptr, &inTex)) &&
+                   SUCCEEDED(device->CreateShaderResourceView(inTex.Get(), nullptr, &inSrv)) &&
+                   SUCCEEDED(device->CreateTexture2D(&td, nullptr, &outRef)) &&
+                   SUCCEEDED(device->CreateRenderTargetView(outRef.Get(), nullptr, &rtvRef)) &&
+                   SUCCEEDED(device->CreateTexture2D(&td, nullptr, &outInl)) &&
+                   SUCCEEDED(device->CreateRenderTargetView(outInl.Get(), nullptr, &rtvInl)) &&
+                   SUCCEEDED(device->CreateTexture2D(&sd, nullptr, &stRef)) &&
+                   SUCCEEDED(device->CreateTexture2D(&sd, nullptr, &stInl));
+        };
+
+        ComPtr<ID3D11Texture2D> fIn, fOutRef, fOutInl, fStRef, fStInl;
+        ComPtr<ID3D11ShaderResourceView> fInSrv;
+        ComPtr<ID3D11RenderTargetView> fRtvRef, fRtvInl;
+        ComPtr<ID3D11Texture2D> uIn, uOutRef, uOutInl, uStRef, uStInl;
+        ComPtr<ID3D11ShaderResourceView> uInSrv;
+        ComPtr<ID3D11RenderTargetView> uRtvRef, uRtvInl;
+        if (!makeColorPair(DXGI_FORMAT_R16G16B16A16_FLOAT, fIn, fInSrv, fOutRef, fRtvRef, fOutInl, fRtvInl, fStRef, fStInl) ||
+            !makeColorPair(DXGI_FORMAT_R8G8B8A8_UNORM, uIn, uInSrv, uOutRef, uRtvRef, uOutInl, uRtvInl, uStRef, uStInl)) {
+            refTaa.shutdown();
+            inlTaa.shutdown();
+            return false;
+        }
+
+        // Fill textured pattern (high-frequency checkerboard + gradient so any MV mismatch stands out)
+        struct Half4 { uint16_t r, g, b, a; };
+        auto f2h = [](float v) -> uint16_t {
+            uint32_t x = 0;
+            std::memcpy(&x, &v, 4);
+            const uint32_t sign = (x >> 16) & 0x8000u;
+            const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+            uint32_t mant = x & 0x7FFFFFu;
+            if (exp <= 0) return static_cast<uint16_t>(sign);
+            if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+        };
+        auto h2f = [](uint16_t h) -> float {
+            const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+            const uint32_t exp = (h >> 10) & 0x1Fu;
+            const uint32_t mant = h & 0x03FFu;
+            uint32_t bits = sign;
+            if (exp == 0) {
+                if (mant != 0) {
+                    float f = static_cast<float>(mant) * (1.0f / 16777216.0f);
+                    return (h & 0x8000u) ? -f : f;
+                }
+            } else if (exp == 31) {
+                bits |= 0x7F800000u | (mant << 13);
+            } else {
+                bits |= ((exp + 112u) << 23) | (mant << 13);
+            }
+            float out = 0.0f;
+            std::memcpy(&out, &bits, 4);
+            return out;
+        };
+
+        std::vector<Half4> fPixels(kPw * kPh);
+        std::vector<uint32_t> uPixels(kPw * kPh);
+        for (uint32_t y = 0; y < kPh; ++y) {
+            for (uint32_t x = 0; x < kPw; ++x) {
+                // Smooth linear gradient in float so sub-0.01 px R16G16_FLOAT MV quantization
+                // does not step-amplify across checkerboard discontinuities; high-frequency
+                // checkerboard is used for 8-bit UNORM (<= 1 LSB).
+                const float fr = 0.2f + 0.6f * (static_cast<float>(x) / static_cast<float>(kPw));
+                const float fg = 0.2f + 0.6f * (static_cast<float>(y) / static_cast<float>(kPh));
+                const float fb = 0.25f + 0.5f * (static_cast<float>(x + y) / static_cast<float>(kPw + kPh));
+                fPixels[y * kPw + x] = { f2h(fr), f2h(fg), f2h(fb), f2h(1.0f) };
+
+                const float checker = (((x >> 2) ^ (y >> 2)) & 1u) ? 0.80f : 0.20f;
+                const float r = std::clamp(checker * (0.5f + 0.5f * static_cast<float>(x) / kPw), 0.0f, 1.0f);
+                const float g = std::clamp(checker * (0.3f + 0.7f * static_cast<float>(y) / kPh), 0.0f, 1.0f);
+                const float b = std::clamp(0.15f + 0.6f * std::sin(static_cast<float>(x + y) * 0.25f) * 0.5f + 0.3f, 0.0f, 1.0f);
+                const uint32_t ur = static_cast<uint32_t>(r * 255.0f + 0.5f);
+                const uint32_t ug = static_cast<uint32_t>(g * 255.0f + 0.5f);
+                const uint32_t ub = static_cast<uint32_t>(b * 255.0f + 0.5f);
+                uPixels[y * kPw + x] = ur | (ug << 8) | (ub << 16) | 0xFF000000u;
+            }
+        }
+        ctx->UpdateSubresource(fIn.Get(), 0, nullptr, fPixels.data(), kPw * sizeof(Half4), 0);
+        ctx->UpdateSubresource(uIn.Get(), 0, nullptr, uPixels.data(), kPw * sizeof(uint32_t), 0);
+
+        struct Scenario {
+            const char* name;
+            edpe::CameraProjection now;
+            edpe::CameraProjection prev;
+            bool clampCockpit;
+            float vmNearScale;
+            int depthKind; // 0=world, 1=sky, 2=on-foot weapon (hip-fire & ADS, stencil 0x10 & 0x00)
+        };
+        const auto cam0 = buildCamera(0.0f, 0.0f, 0.0f, 0.0f, -0.1f, 0.0f);
+        const auto camMove = buildCamera(0.35f, -0.12f, 0.6f, 0.03f, -0.08f, 0.01f);
+        const Scenario scenarios[] = {
+            { "static",          cam0,    cam0, false, 1.0f,    0 },
+            { "camera_motion",   camMove, cam0, false, 1.0f,    0 },
+            { "sky_depth",       camMove, cam0, false, 1.0f,    1 },
+            { "weapon_hip_fire", camMove, cam0, false, 0.3704f, 2 },
+            { "weapon_ads",      camMove, cam0, false, 1.0f,    2 },
+        };
+
+        bool ok = true;
+        for (const auto& sc : scenarios) {
+            std::vector<uint64_t> depthData(kPw * kPh);
+            for (uint32_t y = 0; y < kPh; ++y) {
+                for (uint32_t x = 0; x < kPw; ++x) {
+                    float d = kDepthB / (2.5f + 10.0f * (static_cast<float>(y) / kPh));
+                    uint32_t st = 0u;
+                    if (sc.depthKind == 1) {
+                        d = (x < kPw / 2) ? 0.0f : (kDepthB / 100000.0f);
+                    } else if (sc.depthKind == 2) {
+                        const float maxZ = std::clamp(1.62f * sc.vmNearScale, 0.60f, 1.65f);
+                        const float nearWeaponZ = maxZ * 0.55f;
+                        const float farWorldZ = 4.0f;
+                        d = (y < kPh / 2) ? (kDepthB / nearWeaponZ) : (kDepthB / farWorldZ);
+                        st = (x < kPw / 2) ? 0x10u : 0x00u;
+                    }
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &d, 4);
+                    depthData[y * kPw + x] = static_cast<uint64_t>(bits) | (static_cast<uint64_t>(st) << 32);
+                }
+            }
+            ctx->UpdateSubresource(pDepthTex.Get(), 0, nullptr, depthData.data(), kPw * 8u, 0);
+
+            refTaa.resetHistory();
+            inlTaa.resetHistory();
+
+            float maxFloatDiff = 0.0f;
+            float maxWeaponTopDiff = 0.0f;
+            int maxUnormDiff = 0;
+            for (int t = 0; t < 4; ++t) {
+                const bool isReset = (t == 0);
+                const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), kPw, kPh, 8u);
+                const auto pj = isReset ? edpe::ProjectionJitter{} : edpe::projectionJitter(static_cast<uint64_t>(t - 1), kPw, kPh, 8u);
+                const auto& prevCamUse = isReset ? sc.now : sc.prev;
+
+                if (!motionPass.render(pDepthSrv.Get(), sc.now, prevCamUse, kPw, kPh,
+                        j.pixelX, j.pixelY, pj.pixelX, pj.pixelY, isReset, nullptr,
+                        /*preserveContextState=*/true, /*zeroTranslation=*/false,
+                        /*enableClassOutput=*/false, /*weaponMotion=*/nullptr,
+                        /*sceneStencil=*/nullptr, /*celestialRecords=*/nullptr,
+                        /*celestialCount=*/0u, sc.clampCockpit, /*enableReactiveOutput=*/false,
+                        /*inSrv=*/false, nullptr, 0.0f, nullptr, false, nullptr, false,
+                        sc.vmNearScale, false, false)) {
+                    std::printf("  [InlineMvParity] %s FAIL: MotionPass failed\n", sc.name);
+                    ok = false;
+                    break;
+                }
+
+                edpe::BasicTaaInlineMotionConfig icfg{};
+                icfg.depthSrv = pDepthSrv.Get();
+                icfg.cameraNow = sc.now;
+                icfg.cameraPrevious = prevCamUse;
+                icfg.zeroTranslation = false;
+                icfg.clampCockpit = sc.clampCockpit;
+                icfg.inSrv = false;
+                icfg.viewmodelNearScale = sc.vmNearScale;
+
+                if (!refTaa.renderBasic(ctx.Get(), fInSrv.Get(), motionPass.output(),
+                        fRtvRef.Get(), fOutRef.Get(), kPw, kPh, j.pixelX, j.pixelY, isReset,
+                        kPw, kPh, true, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+                    !inlTaa.renderBasic(ctx.Get(), fInSrv.Get(), nullptr,
+                        fRtvInl.Get(), fOutInl.Get(), kPw, kPh, j.pixelX, j.pixelY, isReset,
+                        kPw, kPh, true, DXGI_FORMAT_R16G16B16A16_FLOAT, &icfg)) {
+                    std::printf("  [InlineMvParity] %s FAIL: float renderBasic failed\n", sc.name);
+                    ok = false;
+                    break;
+                }
+            }
+
+            ctx->CopyResource(fStRef.Get(), fOutRef.Get());
+            ctx->CopyResource(fStInl.Get(), fOutInl.Get());
+            D3D11_MAPPED_SUBRESOURCE mRef{}, mInl{};
+            if (SUCCEEDED(ctx->Map(fStRef.Get(), 0, D3D11_MAP_READ, 0, &mRef)) &&
+                SUCCEEDED(ctx->Map(fStInl.Get(), 0, D3D11_MAP_READ, 0, &mInl))) {
+                for (uint32_t y = 0; y < kPh; ++y) {
+                    const auto* rRow = reinterpret_cast<const Half4*>(static_cast<const uint8_t*>(mRef.pData) + y * mRef.RowPitch);
+                    const auto* iRow = reinterpret_cast<const Half4*>(static_cast<const uint8_t*>(mInl.pData) + y * mInl.RowPitch);
+                    for (uint32_t x = 0; x < kPw; ++x) {
+                        const float dr = std::fabs(h2f(rRow[x].r) - h2f(iRow[x].r));
+                        const float dg = std::fabs(h2f(rRow[x].g) - h2f(iRow[x].g));
+                        const float db = std::fabs(h2f(rRow[x].b) - h2f(iRow[x].b));
+                        const float dm = (std::max)(dr, (std::max)(dg, db));
+                        maxFloatDiff = (std::max)(maxFloatDiff, dm);
+                        if (sc.depthKind == 2 && y + 2u < kPh / 2u) {
+                            maxWeaponTopDiff = (std::max)(maxWeaponTopDiff, dm);
+                        }
+                    }
+                }
+                ctx->Unmap(fStRef.Get(), 0);
+                ctx->Unmap(fStInl.Get(), 0);
+            } else {
+                ok = false;
+            }
+
+            // SDR UNORM parity check
+            refTaa.resetHistory();
+            inlTaa.resetHistory();
+            for (int t = 0; t < 4; ++t) {
+                const bool isReset = (t == 0);
+                const auto j = edpe::projectionJitter(static_cast<uint64_t>(t), kPw, kPh, 8u);
+                const auto pj = isReset ? edpe::ProjectionJitter{} : edpe::projectionJitter(static_cast<uint64_t>(t - 1), kPw, kPh, 8u);
+                const auto& prevCamUse = isReset ? sc.now : sc.prev;
+
+                motionPass.render(pDepthSrv.Get(), sc.now, prevCamUse, kPw, kPh,
+                    j.pixelX, j.pixelY, pj.pixelX, pj.pixelY, isReset, nullptr,
+                    true, false, false, nullptr, nullptr, nullptr, 0u, sc.clampCockpit,
+                    false, false, nullptr, 0.0f, nullptr, false, nullptr, false,
+                    sc.vmNearScale, false, false);
+
+                edpe::BasicTaaInlineMotionConfig icfg{};
+                icfg.depthSrv = pDepthSrv.Get();
+                icfg.cameraNow = sc.now;
+                icfg.cameraPrevious = prevCamUse;
+                icfg.zeroTranslation = false;
+                icfg.clampCockpit = sc.clampCockpit;
+                icfg.inSrv = false;
+                icfg.viewmodelNearScale = sc.vmNearScale;
+
+                if (!refTaa.renderBasic(ctx.Get(), uInSrv.Get(), motionPass.output(),
+                        uRtvRef.Get(), uOutRef.Get(), kPw, kPh, j.pixelX, j.pixelY, isReset,
+                        kPw, kPh, true, DXGI_FORMAT_R8G8B8A8_UNORM) ||
+                    !inlTaa.renderBasic(ctx.Get(), uInSrv.Get(), nullptr,
+                        uRtvInl.Get(), uOutInl.Get(), kPw, kPh, j.pixelX, j.pixelY, isReset,
+                        kPw, kPh, true, DXGI_FORMAT_R8G8B8A8_UNORM, &icfg)) {
+                    std::printf("  [InlineMvParity] %s FAIL: unorm renderBasic failed\n", sc.name);
+                    ok = false;
+                    break;
+                }
+            }
+            ctx->CopyResource(uStRef.Get(), uOutRef.Get());
+            ctx->CopyResource(uStInl.Get(), uOutInl.Get());
+            if (SUCCEEDED(ctx->Map(uStRef.Get(), 0, D3D11_MAP_READ, 0, &mRef)) &&
+                SUCCEEDED(ctx->Map(uStInl.Get(), 0, D3D11_MAP_READ, 0, &mInl))) {
+                for (uint32_t y = 0; y < kPh; ++y) {
+                    const auto* rRow = static_cast<const uint8_t*>(mRef.pData) + y * mRef.RowPitch;
+                    const auto* iRow = static_cast<const uint8_t*>(mInl.pData) + y * mInl.RowPitch;
+                    for (uint32_t x = 0; x < kPw * 4u; ++x) {
+                        const int d = std::abs(static_cast<int>(rRow[x]) - static_cast<int>(iRow[x]));
+                        if (d > maxUnormDiff) maxUnormDiff = d;
+                    }
+                }
+                ctx->Unmap(uStRef.Get(), 0);
+                ctx->Unmap(uStInl.Get(), 0);
+            } else {
+                ok = false;
+            }
+
+            // R16G16_FLOAT MV quantization + R16G16B16A16_FLOAT storage (1 fp16 ULP @ 0.5..1.0 = 4.88e-4).
+            // Verify: static & clamped weapon top-half match bit-exact (0.0f), all scenarios <= 1 LSB UNORM
+            // and <= 2 fp16 ULPs (~1e-3f) in float output.
+            const bool weaponTopOk = (sc.depthKind != 2) || (maxWeaponTopDiff <= 1e-4f);
+            const bool staticOk = (sc.depthKind != 0 || std::strcmp(sc.name, "static") != 0) || (maxFloatDiff <= 1e-4f);
+            std::printf("  [InlineMvParity] %-16s floatMaxDiff=%.6f weaponTopDiff=%.6f unormMaxLsb=%d\n",
+                sc.name, maxFloatDiff, maxWeaponTopDiff, maxUnormDiff);
+            if (!staticOk || !weaponTopOk || maxFloatDiff > 1.0e-3f || maxUnormDiff > 1) {
+                std::printf("    -> FAIL: exceeded tolerance (static/weapon<=1e-4, float<=1e-3 [2 fp16 ULP], unorm<=1 LSB)\n");
+                ok = false;
+            }
+        }
+
+        refTaa.shutdown();
+        inlTaa.shutdown();
+        return ok;
+    };
+
+    allOk &= runBasicTaaInlineMvParityTest();
+
+    auto runBasicTaaUiToggleTransitionTest = [&]() -> bool {
+        constexpr uint32_t kTw = 128u;
+        constexpr uint32_t kTh = 96u;
+        auto& mgr = edpe::UpscalerManager::instance();
+        if (!mgr.initialize(device.Get(), ctx.Get()) ||
+            !mgr.setBackend(edpe::UpscalerBackend::BasicTaa) ||
+            !mgr.setMode(edpe::UpscaleMode::NativeAA)) {
+            std::printf("  [BasicTaaUiToggle] FAIL: UpscalerManager initialize/setBackend failed\n");
+            mgr.shutdown();
+            return false;
+        }
+        mgr.setTaaOutputFormat(DXGI_FORMAT_R8G8B8A8_UNORM);
+        if (!mgr.isBasicTaaInlineMotionSupported()) {
+            std::printf("  [BasicTaaUiToggle] FAIL: inline basic motion not supported\n");
+            mgr.shutdown();
+            return false;
+        }
+
+        // Create offscreen color (fmt=27 / R8G8B8A8_TYPELESS) with concrete UNORM SRV
+        D3D11_TEXTURE2D_DESC offDesc{};
+        offDesc.Width = kTw;
+        offDesc.Height = kTh;
+        offDesc.MipLevels = offDesc.ArraySize = 1;
+        offDesc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        offDesc.SampleDesc.Count = 1;
+        offDesc.Usage = D3D11_USAGE_DEFAULT;
+        offDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        D3D11_SHADER_RESOURCE_VIEW_DESC offSrvDesc{};
+        offSrvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        offSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        offSrvDesc.Texture2D.MipLevels = 1;
+
+        // Create backbuffer color (fmt=28 / R8G8B8A8_UNORM) with SRV, RTV, and staging readback
+        D3D11_TEXTURE2D_DESC bbDesc = offDesc;
+        bbDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        D3D11_TEXTURE2D_DESC stDesc = bbDesc;
+        stDesc.Usage = D3D11_USAGE_STAGING;
+        stDesc.BindFlags = 0;
+        stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+        // Depth texture (R32G8X24_TYPELESS) with float depth SRV
+        D3D11_TEXTURE2D_DESC dd{};
+        dd.Width = kTw;
+        dd.Height = kTh;
+        dd.MipLevels = dd.ArraySize = 1;
+        dd.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+        dd.SampleDesc.Count = 1;
+        dd.Usage = D3D11_USAGE_DEFAULT;
+        dd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SHADER_RESOURCE_VIEW_DESC dsrv{};
+        dsrv.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        dsrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        dsrv.Texture2D.MipLevels = 1;
+
+        // External motion vector texture (R16G16_FLOAT)
+        D3D11_TEXTURE2D_DESC md{};
+        md.Width = kTw;
+        md.Height = kTh;
+        md.MipLevels = md.ArraySize = 1;
+        md.Format = DXGI_FORMAT_R16G16_FLOAT;
+        md.SampleDesc.Count = 1;
+        md.Usage = D3D11_USAGE_DEFAULT;
+        md.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        ComPtr<ID3D11Texture2D> offTex, bbTex, bbStg, depthTex, motionTex;
+        ComPtr<ID3D11ShaderResourceView> offSrv, bbSrv, depthSrv, motionSrv;
+        ComPtr<ID3D11RenderTargetView> bbRtv;
+        if (FAILED(device->CreateTexture2D(&offDesc, nullptr, &offTex)) ||
+            FAILED(device->CreateShaderResourceView(offTex.Get(), &offSrvDesc, &offSrv)) ||
+            FAILED(device->CreateTexture2D(&bbDesc, nullptr, &bbTex)) ||
+            FAILED(device->CreateShaderResourceView(bbTex.Get(), nullptr, &bbSrv)) ||
+            FAILED(device->CreateRenderTargetView(bbTex.Get(), nullptr, &bbRtv)) ||
+            FAILED(device->CreateTexture2D(&stDesc, nullptr, &bbStg)) ||
+            FAILED(device->CreateTexture2D(&dd, nullptr, &depthTex)) ||
+            FAILED(device->CreateShaderResourceView(depthTex.Get(), &dsrv, &depthSrv)) ||
+            FAILED(device->CreateTexture2D(&md, nullptr, &motionTex)) ||
+            FAILED(device->CreateShaderResourceView(motionTex.Get(), nullptr, &motionSrv))) {
+            std::printf("  [BasicTaaUiToggle] FAIL: resource creation failed\n");
+            mgr.shutdown();
+            return false;
+        }
+
+        std::vector<uint32_t> colorPixels(kTw * kTh);
+        for (uint32_t y = 0; y < kTh; ++y) {
+            for (uint32_t x = 0; x < kTw; ++x) {
+                const uint32_t r = 64u + ((x * 160u) / kTw);
+                const uint32_t g = 48u + ((y * 180u) / kTh);
+                const uint32_t b = 96u + (((x + y) & 1u) ? 64u : 0u);
+                colorPixels[y * kTw + x] = r | (g << 8) | (b << 16) | 0xFF000000u;
+            }
+        }
+        ctx->UpdateSubresource(offTex.Get(), 0, nullptr, colorPixels.data(), kTw * sizeof(uint32_t), 0);
+        ctx->UpdateSubresource(bbTex.Get(), 0, nullptr, colorPixels.data(), kTw * sizeof(uint32_t), 0);
+
+        const float depthVal = 0.05f;
+        uint32_t depthBits = 0;
+        std::memcpy(&depthBits, &depthVal, sizeof(depthBits));
+        std::vector<uint64_t> depthPixels(kTw * kTh, static_cast<uint64_t>(depthBits));
+        ctx->UpdateSubresource(depthTex.Get(), 0, nullptr, depthPixels.data(), kTw * sizeof(uint64_t), 0);
+
+        std::vector<uint32_t> zeroMv(kTw * kTh, 0u);
+        ctx->UpdateSubresource(motionTex.Get(), 0, nullptr, zeroMv.data(), kTw * sizeof(uint32_t), 0);
+
+        const auto cam0 = buildCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        const auto cam1 = buildCamera(0.1f, 0.0f, 0.2f, 0.01f, -0.01f, 0.0f);
+        auto makeBaseInputs = [&]() {
+            edpe::TemporalFrameInputs in{};
+            in.depth = depthTex.Get();
+            in.depthSrv = depthSrv.Get();
+            in.renderWidth = kTw;
+            in.renderHeight = kTh;
+            in.outputWidth = kTw;
+            in.outputHeight = kTh;
+            in.jitterX = 0.125f;
+            in.jitterY = -0.25f;
+            in.frameTimeMs = 16.6f;
+            in.sharpness = 0.74f;
+            in.colorIsHdr = false;
+            in.depthInverted = true;
+            in.depthInfinite = false;
+            in.motionIsLowRes = true;
+            in.cameraNow = cam1;
+            in.cameraPrevious = cam0;
+            return in;
+        };
+
+        bool ok = true;
+
+        // Phase 1: UI ON (fmt=27, external MV, zero-copy)
+        {
+            edpe::TaaOutputPathParams pp{};
+            pp.backend = edpe::UpscalerBackend::BasicTaa;
+            pp.willCompositeUi = true;
+            pp.allowBackbufferWrite = true;
+            pp.hasBackbufferRtv = true;
+            pp.renderWidth = pp.outputWidth = kTw;
+            pp.renderHeight = pp.outputHeight = kTh;
+            pp.outFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            pp.sharpness = 0.74f;
+            pp.canApplySharpenToRtv = mgr.isSharpenPassAvailable();
+            const auto path = edpe::selectTaaOutputPath(pp);
+            if (path.directToBackbuffer || !path.useZeroCopy) {
+                std::printf("  [BasicTaaUiToggle] FAIL: Phase 1 unexpected path direct=%d zc=%d\n",
+                    path.directToBackbuffer ? 1 : 0, path.useZeroCopy ? 1 : 0);
+                ok = false;
+            }
+            for (int f = 0; f < 3; ++f) {
+                auto in = makeBaseInputs();
+                in.color = offTex.Get();
+                in.colorSrv = offSrv.Get();
+                in.motionVectors = motionTex.Get();
+                in.motionSrv = motionSrv.Get();
+                in.reset = (f == 0);
+                if (!mgr.evaluate(ctx.Get(), in, nullptr, nullptr, true) || !mgr.getDiagnostics().success) {
+                    std::printf("  [BasicTaaUiToggle] FAIL: Phase 1 frame %d failed\n", f);
+                    ok = false;
+                }
+            }
+        }
+
+        // Phase 2: UI ON -> OFF debounced switch (fmt=27 -> 28, reset=true with inline MV, directToBackbuffer)
+        {
+            edpe::BasicTaaInlineMotionParams ip{};
+            ip.backend = edpe::UpscalerBackend::BasicTaa;
+            ip.hasDepthSrv = true;
+            ip.cameraNow = cam1;
+            ip.cameraPrevious = cam0;
+            ip.renderWidth = kTw;
+            ip.renderHeight = kTh;
+            ip.clampCockpit = false;
+            if (!edpe::canInlineBasicTaaMotion(ip)) {
+                std::printf("  [BasicTaaUiToggle] FAIL: Phase 2 canInlineBasicTaaMotion returned false\n");
+                ok = false;
+            }
+            edpe::TaaOutputPathParams pp{};
+            pp.backend = edpe::UpscalerBackend::BasicTaa;
+            pp.willCompositeUi = false;
+            pp.allowBackbufferWrite = true;
+            pp.hasBackbufferRtv = true;
+            pp.renderWidth = pp.outputWidth = kTw;
+            pp.renderHeight = pp.outputHeight = kTh;
+            pp.outFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            pp.sharpness = 0.74f;
+            pp.canApplySharpenToRtv = mgr.isSharpenPassAvailable();
+            const auto path = edpe::selectTaaOutputPath(pp);
+            if (!path.directToBackbuffer || path.useZeroCopy) {
+                std::printf("  [BasicTaaUiToggle] FAIL: Phase 2 unexpected path direct=%d zc=%d\n",
+                    path.directToBackbuffer ? 1 : 0, path.useZeroCopy ? 1 : 0);
+                ok = false;
+            }
+            // Frame 0: reset with inline MV (previously failed isValid and deadlocked s_camera_reset)
+            // Frames 1-2: steady-state inline MV
+            // Frame 3: steady-state external MV
+            for (int f = 0; f < 4; ++f) {
+                auto in = makeBaseInputs();
+                in.color = bbTex.Get();
+                in.colorSrv = bbSrv.Get();
+                in.reset = (f == 0);
+                if (f < 3) {
+                    in.motionVectors = nullptr;
+                    in.motionSrv = nullptr;
+                    in.inlineBasicTaaMotion = true;
+                } else {
+                    in.motionVectors = motionTex.Get();
+                    in.motionSrv = motionSrv.Get();
+                    in.inlineBasicTaaMotion = false;
+                }
+                if (!mgr.evaluate(ctx.Get(), in, bbRtv.Get(), bbTex.Get(), true) || !mgr.getDiagnostics().success) {
+                    std::printf("  [BasicTaaUiToggle] FAIL: Phase 2 frame %d failed\n", f);
+                    ok = false;
+                }
+            }
+            ctx->CopyResource(bbStg.Get(), bbTex.Get());
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(ctx->Map(bbStg.Get(), 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+                uint64_t rgbSum = 0;
+                for (uint32_t y = 0; y < kTh; ++y) {
+                    const auto* row = reinterpret_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch;
+                    for (uint32_t x = 0; x < kTw; ++x) {
+                        rgbSum += row[x * 4 + 0] + row[x * 4 + 1] + row[x * 4 + 2];
+                    }
+                }
+                ctx->Unmap(bbStg.Get(), 0);
+                if (rgbSum == 0) {
+                    std::printf("  [BasicTaaUiToggle] FAIL: Phase 2 backbuffer readback is all zero\n");
+                    ok = false;
+                }
+            } else {
+                std::printf("  [BasicTaaUiToggle] FAIL: Phase 2 staging map failed\n");
+                ok = false;
+            }
+        }
+
+        // Phase 3: UI OFF -> ON (fmt=28 -> 27, reset with inline MV, then steady-state zero-copy)
+        for (int f = 0; f < 3; ++f) {
+            auto in = makeBaseInputs();
+            in.color = offTex.Get();
+            in.colorSrv = offSrv.Get();
+            in.reset = (f == 0);
+            if (f == 0) {
+                in.motionVectors = nullptr;
+                in.motionSrv = nullptr;
+                in.inlineBasicTaaMotion = true;
+            } else {
+                in.motionVectors = motionTex.Get();
+                in.motionSrv = motionSrv.Get();
+                in.inlineBasicTaaMotion = false;
+            }
+            if (!mgr.evaluate(ctx.Get(), in, nullptr, nullptr, true) || !mgr.getDiagnostics().success) {
+                std::printf("  [BasicTaaUiToggle] FAIL: Phase 3 frame %d failed\n", f);
+                ok = false;
+            }
+        }
+
+        // Phase 4: Negative check - Modded TAA must reject inline-only null MV inputs
+        if (mgr.setBackend(edpe::UpscalerBackend::Taa)) {
+            auto in = makeBaseInputs();
+            in.color = offTex.Get();
+            in.colorSrv = offSrv.Get();
+            in.motionVectors = nullptr;
+            in.motionSrv = nullptr;
+            in.inlineBasicTaaMotion = true;
+            in.reset = true;
+            if (mgr.evaluate(ctx.Get(), in, nullptr, nullptr, true)) {
+                std::printf("  [BasicTaaUiToggle] FAIL: Phase 4 Modded TAA accepted null MV\n");
+                ok = false;
+            }
+        } else {
+            std::printf("  [BasicTaaUiToggle] FAIL: Phase 4 setBackend(Taa) failed\n");
+            ok = false;
+        }
+
+        std::printf("  [BasicTaaUiToggle] %s\n", ok ? "PASS" : "FAIL");
+        mgr.shutdown();
+        return ok;
+    };
+
+    allOk &= runBasicTaaUiToggleTransitionTest();
 
     taaPass.shutdown();
     return allOk ? 0 : 10;

@@ -371,6 +371,23 @@ inline bool isOnFootViewmodelSubpass(
     return false;
 }
 
+// Resolves effective on-foot state from Status.json polling + recent on-foot visor diversion.
+// - If Status.json explicitly reports OnFoot -> true.
+// - If Status.json is valid and explicitly reports InMainShip/InFighter/InSRV (not OnFoot) -> false
+//   immediately, preventing stale 300-frame visor history from leaking into cockpit/SRV after boarding.
+// - Otherwise (Status.json lagging or unavailable, e.g. under Proton) -> fall back to recentOnFootVisor.
+inline constexpr bool resolveOnFootActive(
+    bool statusValid,
+    bool statusOnFoot,
+    bool statusInShip,
+    bool statusInSrv,
+    bool recentOnFootVisor) noexcept
+{
+    if (statusOnFoot) return true;
+    if (statusValid && (statusInShip || statusInSrv)) return false;
+    return recentOnFootVisor;
+}
+
 // True when a seated ship/SRV camera enters or sustains high-speed normal-space
 // flight (e.g. Orbital Glide at 2,500 m/s -> 15..150 m/frame) inside the main
 // scene with continuous orientation and unchanged projection.
@@ -745,6 +762,41 @@ inline constexpr HudFinalizeActions decideHudFinalizeActions(
         return {true, clearJitter, false};
     }
     return {false, false, true};
+}
+
+// Inputs for deciding whether temporal upscaler history (DLAA/DLSS/FSR/XeSS/TAA)
+// must reset on the current evaluation frame. Aligns upscaler reset with
+// Frame Generation reset across floating-origin rebases, teleport holds, and
+// 1-2 frame camera fallback / catchup recovery transitions.
+struct TemporalEvalResetInput {
+    bool cameraReset = false;
+    bool sceneCut = false;
+    bool originReanchor = false;
+    bool teleportHold = false;
+    bool cameraFallback = false;
+};
+
+inline constexpr bool shouldResetTemporalEval(const TemporalEvalResetInput& in) noexcept
+{
+    return in.cameraReset ||
+           in.sceneCut ||
+           in.originReanchor ||
+           in.teleportHold ||
+           in.cameraFallback;
+}
+
+// True when the current scene frame received fresh projection jitter from either
+// the upstream Cobra view-refresh hook or the CB1/scene constant-buffer path.
+inline constexpr bool hasFreshSceneJitter(
+    bool cb1TargetSeen,
+    unsigned cb1WritesThisEval,
+    unsigned sceneWritesThisEval,
+    unsigned upstreamInjectedDraws) noexcept
+{
+    if (upstreamInjectedDraws > 0u) {
+        return true;
+    }
+    return cb1TargetSeen ? (cb1WritesThisEval > 0u) : (sceneWritesThisEval > 0u);
 }
 
 } // namespace edpe

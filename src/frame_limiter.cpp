@@ -1,6 +1,9 @@
 #include "frame_limiter.h"
 #include "log.h"
+#include "system_dll.h"
 
+#include <dxgi.h>
+#include <dwmapi.h>
 #include <windows.h>
 
 #include <algorithm>
@@ -55,6 +58,131 @@ float FrameLimiter::sanitizeTargetFps(float fps) {
         return 0.0f;
     }
     return std::clamp(fps, kMinTargetFps, kMaxTargetFps);
+}
+
+float FrameLimiter::computeVrrSafePresentedCap(float refreshHz) {
+    if (!std::isfinite(refreshHz) || refreshHz < 48.0f) {
+        return 0.0f;
+    }
+    const double r = static_cast<double>(refreshHz);
+    const double cap = std::floor(r - (r * r) / 3600.0);
+    if (!std::isfinite(cap) || cap < static_cast<double>(kMinTargetFps)) {
+        return 0.0f;
+    }
+    return static_cast<float>(cap);
+}
+
+VrrCapResolution FrameLimiter::computeEffectiveCap(float manualGameFpsLimit,
+                                                   bool vrrAutoCap,
+                                                   float refreshHz,
+                                                   bool fgActive,
+                                                   uint32_t fgMultiplier,
+                                                   bool dynamicMfg) {
+    VrrCapResolution res{};
+    const float manualCap = sanitizeTargetFps(manualGameFpsLimit);
+    res.effectiveGameFps = manualCap;
+
+    if (!vrrAutoCap) {
+        return res;
+    }
+
+    const float vrrPresented = computeVrrSafePresentedCap(refreshHz);
+    if (vrrPresented < kMinTargetFps) {
+        return res;
+    }
+
+    res.vrrPresentedCap = vrrPresented;
+    res.vrrCapActive = true;
+
+    if (fgActive && dynamicMfg) {
+        res.dynamicMfgTargetFps = vrrPresented;
+        res.effectiveGameFps = manualCap;
+        return res;
+    }
+
+    const uint32_t mult = (fgActive && fgMultiplier >= 2u && fgMultiplier <= 4u) ? fgMultiplier : 1u;
+    const float vrrGameCap = std::clamp(vrrPresented / static_cast<float>(mult), kMinTargetFps, kMaxTargetFps);
+    res.vrrGameCap = vrrGameCap;
+    res.effectiveGameFps = (manualCap >= kMinTargetFps) ? (std::min)(vrrGameCap, manualCap) : vrrGameCap;
+    return res;
+}
+
+void FrameLimiter::setStandDown(bool active) {
+    const bool prev = standDown_.exchange(active, std::memory_order_acq_rel);
+    if (prev && !active) {
+        resetGeneration_.fetch_add(1, std::memory_order_release);
+    }
+    if (active) {
+        lastWaitMs_.store(0.0f, std::memory_order_relaxed);
+        lastFrameOverrun_.store(false, std::memory_order_relaxed);
+    }
+}
+
+void FrameLimiter::setCachedRefreshHzForTest(float hz) {
+    cachedRefreshHz_.store((std::isfinite(hz) && hz > 0.0f) ? hz : 0.0f, std::memory_order_release);
+    refreshDirty_.store(false, std::memory_order_release);
+}
+
+float FrameLimiter::refreshDisplayRefreshHz(IDXGISwapChain* swapChain) {
+    float hz = 0.0f;
+
+    auto queryMonitorHz = [](HMONITOR mon) -> float {
+        if (!mon) return 0.0f;
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(mon, &mi)) return 0.0f;
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (!EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) return 0.0f;
+        if (dm.dmDisplayFrequency > 1 && dm.dmDisplayFrequency < 1000) {
+            return static_cast<float>(dm.dmDisplayFrequency);
+        }
+        return 0.0f;
+    };
+
+    if (swapChain) {
+        IDXGIOutput* output = nullptr;
+        if (SUCCEEDED(swapChain->GetContainingOutput(&output)) && output) {
+            DXGI_OUTPUT_DESC outDesc{};
+            if (SUCCEEDED(output->GetDesc(&outDesc))) {
+                hz = queryMonitorHz(outDesc.Monitor);
+            }
+            output->Release();
+        }
+        if (hz <= 0.0f) {
+            DXGI_SWAP_CHAIN_DESC scDesc{};
+            if (SUCCEEDED(swapChain->GetDesc(&scDesc)) && scDesc.OutputWindow) {
+                HMONITOR mon = MonitorFromWindow(scDesc.OutputWindow, MONITOR_DEFAULTTONEAREST);
+                hz = queryMonitorHz(mon);
+            }
+        }
+    }
+
+    if (hz <= 0.0f) {
+        HMODULE dwm = GetModuleHandleW(L"dwmapi.dll");
+        if (!dwm) dwm = LoadSystemDll(L"dwmapi.dll");
+        if (dwm) {
+            using DwmTimingFn = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
+            auto fn = reinterpret_cast<DwmTimingFn>(GetProcAddress(dwm, "DwmGetCompositionTimingInfo"));
+            if (fn) {
+                DWM_TIMING_INFO info{};
+                info.cbSize = sizeof(info);
+                if (SUCCEEDED(fn(nullptr, &info)) &&
+                    info.rateRefresh.uiDenominator > 0 &&
+                    info.rateRefresh.uiNumerator > 0) {
+                    const double r = static_cast<double>(info.rateRefresh.uiNumerator) /
+                                     static_cast<double>(info.rateRefresh.uiDenominator);
+                    if (std::isfinite(r) && r > 1.0 && r < 1000.0) {
+                        hz = static_cast<float>(r);
+                    }
+                }
+            }
+        }
+    }
+
+    cachedRefreshHz_.store(hz, std::memory_order_release);
+    refreshDirty_.store(false, std::memory_order_release);
+    return hz;
 }
 
 void FrameLimiter::configure(float maxFps) {
@@ -147,7 +275,10 @@ void* FrameLimiter::ensureTimerHandle() {
 }
 
 void FrameLimiter::waitForNextFrame() {
-    if (!enabled_.load(std::memory_order_acquire)) {
+    if (standDown_.load(std::memory_order_acquire) ||
+        !enabled_.load(std::memory_order_acquire)) {
+        lastWaitMs_.store(0.0f, std::memory_order_relaxed);
+        lastFrameOverrun_.store(false, std::memory_order_relaxed);
         return;
     }
 
@@ -298,8 +429,11 @@ void FrameLimiter::waitForNextFrame() {
 FrameLimiterStats FrameLimiter::getStats() const {
     FrameLimiterStats s{};
     s.enabled = enabled_.load(std::memory_order_acquire);
+    s.standDown = standDown_.load(std::memory_order_acquire);
     s.targetFps = targetFps_.load(std::memory_order_acquire);
     s.targetFrameTimeMs = (s.targetFps > 0.0f) ? (1000.0f / s.targetFps) : 0.0f;
+    s.cachedRefreshHz = cachedRefreshHz_.load(std::memory_order_acquire);
+    s.vrrAutoCapActive = vrrAutoCapActive_.load(std::memory_order_acquire);
     s.lastWaitMs = lastWaitMs_.load(std::memory_order_relaxed);
     s.lastFrameOverrun = lastFrameOverrun_.load(std::memory_order_relaxed);
     s.highResTimer = highResTimer_.load(std::memory_order_relaxed);

@@ -1,10 +1,95 @@
 #pragma once
 
-#include <d3d11.h>
-#include <wrl/client.h>
 #include <cstdint>
 
+#ifdef _WIN32
+#include <d3d11.h>
+#include <wrl/client.h>
+#endif
+
 namespace edpe {
+
+// Чистий класифікатор спалахів зброї та адитивних влучань по щитах (тестований без D3D11).
+inline constexpr bool isWeaponsFireDraw(uint64_t vsHash, uint64_t psHash) noexcept {
+    return (vsHash == 0x1F17BF54DB6EE407ull && psHash == 0xA75C1DB6562B8CA7ull) || // Лазери / болти
+           (vsHash == 0x128798F964672DC3ull && psHash == 0xC5DF9CC943476289ull) || // Мультигармати
+           (vsHash == 0xADDFAD4A6ABE2A97ull && psHash == 0xC49F999F7D3C801Dull);   // Адитивні удари по щитах
+}
+
+// Чистий класифікатор основного шару HUD (взаємно виключний із isWeaponsFireDraw).
+inline constexpr bool isHudLayerDraw(uint64_t vsHash, uint64_t psHash, bool isHdrTarget) noexcept {
+    if (!isHdrTarget || isWeaponsFireDraw(vsHash, psHash)) {
+        return false;
+    }
+    if (vsHash == 0x81216C77F90DEDD6ull || vsHash == 0x9A80F437CC6C9D3Cull ||
+        vsHash == 0x1989E6D3B405FDE0ull ||
+        vsHash == 0x925ACEDA0153AA5Bull ||
+        vsHash == 0xB7790CBFC6554097ull ||
+        vsHash == 0xE508648660A352B2ull || vsHash == 0x1A6EE8FA9FE4F7B6ull ||
+        vsHash == 0x5DA53D8B0133341Eull || vsHash == 0x78851FEC3D9213EDull ||
+        vsHash == 0xDF3503CD07F9B10Cull ||
+        vsHash == 0x5453D19B6D362364ull ||
+        vsHash == 0x44DDCDEBAEA137D8ull ||
+        vsHash == 0xA2C2D5510BF1926Dull ||
+        vsHash == 0x9B34C331902DC1EDull ||
+        vsHash == 0x9611A454527F7FEBull ||
+        vsHash == 0xB932058F26B76691ull) {
+        return true;
+    }
+    return ((vsHash == 0x2CECEC3065EF0D4Aull && psHash == 0xA4D03619D631B186ull) ||
+            (vsHash == 0x0465548F9DE478A3ull && psHash == 0x59A23EE4E4F29063ull)) ||
+           ((vsHash == 0x5559BD94B6852E83ull &&
+             (psHash == 0xEA02FAC2BD6C643Cull || psHash == 0xE95634B0F61D218Full)) ||
+            (vsHash == 0x8F0406C30FE7F2DCull &&
+             (psHash == 0xF98A4172A82672DDull || psHash == 0xE6E29EE4A860F7BEull))) ||
+           (vsHash == 0xF8D8A92E96419901ull && psHash == 0x16196F69ADE35E77ull) ||
+           (vsHash == 0x1989B75BF034ECC3ull &&
+            (psHash == 0xDB79AE788E049DFDull || psHash == 0x0082491602416C98ull)) ||
+           ((vsHash == 0xC7FA0C0F5DD49180ull || vsHash == 0x922068CF3AB866A7ull) &&
+            psHash == 0x6EEF165A350DA30Full) ||
+           (vsHash == 0xA47A3315FFF5E2E4ull && psHash == 0x869FFF43E875906Eull) ||
+           (vsHash == 0x27CC03C6B975C020ull && psHash == 0xE477BE9350D37DBBull) ||
+           (vsHash == 0x320587120A79EEC0ull && psHash == 0x5BEB7F1695E118C3ull) ||
+           ((vsHash == 0x9BFC7FD232328391ull || vsHash == 0x72A645B0F8726E57ull) &&
+            psHash == 0xDBF1725726018F52ull) ||
+           (vsHash == 0xE904D334BC8B11EAull && psHash == 0x095030F27D2C362Aull) ||
+           (vsHash == 0x1012E00B3CB44469ull && psHash == 0x666EF0C4C616F67Eull) ||
+           (vsHash == 0xA3E5D3FCBC1165F8ull && psHash == 0x019E81F4EECFB371ull) ||
+           (vsHash == 0x1E8D013722FE71B8ull && psHash == 0x3D62E1CE0B0ECDF6ull) ||
+           ((vsHash == 0x12382D2EA45E9632ull || vsHash == 0xF576B509683F05FCull) &&
+            psHash == 0x855C469156AB997Full) ||
+           ((vsHash == 0xC31238331D8AC3D4ull || vsHash == 0x9B1195D037242B7Aull) &&
+            (psHash == 0xBD0FEB3276C8B2D7ull || psHash == 0x539A4858CE3A3477ull || psHash == 0x964221955A9E77E7ull));
+}
+
+// Стан лінивого очищення та життєвого циклу шару спалахів зброї в межах кадру.
+struct WeaponsLayerFrameState {
+    bool dirty = false;
+    bool tonemapped = false;
+
+    void beginFrame() noexcept {
+        dirty = false;
+        tonemapped = false;
+    }
+
+    bool markDrawAndNeedsClear() noexcept {
+        const bool needsClear = !dirty;
+        dirty = true;
+        return needsClear;
+    }
+
+    void markTonemapped() noexcept {
+        if (dirty) {
+            tonemapped = true;
+        }
+    }
+
+    bool hasWeaponsLayer() const noexcept {
+        return dirty && tonemapped;
+    }
+};
+
+#ifdef _WIN32
 
 class UiLayer {
 public:
@@ -36,6 +121,21 @@ public:
                         UINT knownOrigStencilRef = 0);
     void endIntercept(ID3D11DeviceContext* context);
 
+    // Перехоплення спалахів зброї та ударів по щитах в окремий адитивний HDR-шар:
+    void beginWeaponsIntercept(ID3D11DeviceContext* context, float jitterX, float jitterY,
+                               UINT renderW, UINT renderH,
+                               ID3D11DepthStencilView* overrideDsv = nullptr,
+                               ID3D11DepthStencilState* overrideDsState = nullptr,
+                               UINT overrideStencilRef = 0,
+                               ID3D11RenderTargetView* knownOrigRtv = nullptr,
+                               ID3D11DepthStencilView* knownOrigDsv = nullptr,
+                               ID3D11BlendState* knownOrigBlend = nullptr,
+                               const FLOAT* knownOrigBlendFactor = nullptr,
+                               UINT knownOrigSampleMask = 0xFFFFFFFF,
+                               ID3D11DepthStencilState* knownOrigDsState = nullptr,
+                               UINT knownOrigStencilRef = 0);
+    void endWeaponsIntercept(ID3D11DeviceContext* context);
+
     // Ремапінг SV_Position та Sobel-радіуса для 3D-голограм корабля/цілі (cb13):
     bool beginHoloRemap(ID3D11DeviceContext* context, uint64_t psHash,
                         UINT renderW, UINT renderH, float jitterX, float jitterY,
@@ -48,7 +148,8 @@ public:
 
     // Додаткові LDR-буфери для відокремлення наекранного шолома (EID 18188):
     // visorDelta = tVisorLdr - tCleanLdr додається поверх реконструйованого 3D-світу.
-    void setVisorDeltaSrvs(ID3D11ShaderResourceView* visorLdr, ID3D11ShaderResourceView* cleanLdr);
+    void setVisorDeltaSrvs(ID3D11ShaderResourceView* visorLdr, ID3D11ShaderResourceView* cleanLdr,
+                           UINT visorW = 0, UINT visorH = 0);
     void resetVisorDelta();
 
     // Повторний запуск тонемапу (Tonemap Re-issue, модель E = T(H)):
@@ -58,6 +159,14 @@ public:
                              int hdrSlot = 1,
                              uint64_t psHash = 0);
     void endTonemapReissue(ID3D11DeviceContext* context);
+    bool beginWeaponsTonemapReissue(ID3D11DeviceContext* context,
+                                    ID3D11ShaderResourceView* gameLut = nullptr,
+                                    ID3D11Buffer* gameExposureCb = nullptr,
+                                    int hdrSlot = 1,
+                                    uint64_t psHash = 0);
+    void endWeaponsTonemapReissue(ID3D11DeviceContext* context);
+    bool isWeaponsLayerDirty() const noexcept { return weaponsState_.dirty; }
+    bool hasWeaponsLayer() const noexcept { return weaponsState_.hasWeaponsLayer() && weaponsLdrSrv_ != nullptr; }
 
     struct TonemapTuning {
         float uiBrightness = 1.0f;
@@ -167,6 +276,17 @@ private:
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> multLayerRtv_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> multLayerSrv_;
 
+    // Окремий адитивний HDR/LDR шар спалахів зброї та влучань по щитах:
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> weaponsHdrTex_;       // R16G16B16A16_FLOAT
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> weaponsHdrRtv_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> weaponsHdrSrv_;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> weaponsLdrTex_;       // R8G8B8A8_UNORM
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> weaponsLdrRtv_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> weaponsLdrSrv_;
+    WeaponsLayerFrameState weaponsState_{};
+    bool isWeaponsTonemapReissuing_ = false;
+
     // Збережений контекст для відновлення:
     D3D11_VIEWPORT savedViewports_[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
     UINT savedViewportCount_ = 0;
@@ -197,17 +317,50 @@ private:
     bool isIntercepting_ = false;
     bool isTonemapReissuing_ = false;
     bool hasHdrDraws_ = false;
+    bool hdrLayerCleared_ = false;
     bool hasMultiplyDraws_ = false;
     bool multLayerCleared_ = false;
+    UINT visorW_ = 0;
+    UINT visorH_ = 0;
     UINT width_ = 0;
     UINT height_ = 0;
 
+    void beginInterceptImpl(ID3D11DeviceContext* context, float jitterX, float jitterY,
+                            UINT renderW, UINT renderH, bool isHdr,
+                            ID3D11DepthStencilView* overrideDsv,
+                            ID3D11DepthStencilState* overrideDsState,
+                            UINT overrideStencilRef,
+                            ID3D11BlendState* overrideBlend,
+                            ID3D11RenderTargetView* knownOrigRtv,
+                            ID3D11DepthStencilView* knownOrigDsv,
+                            ID3D11BlendState* knownOrigBlend,
+                            const FLOAT* knownOrigBlendFactor,
+                            UINT knownOrigSampleMask,
+                            ID3D11DepthStencilState* knownOrigDsState,
+                            UINT knownOrigStencilRef);
+    bool compositeImpl(ID3D11DeviceContext* context,
+                       ID3D11ShaderResourceView* worldReconstruction,
+                       ID3D11UnorderedAccessView* backbufferUav,
+                       UINT outputWidth, UINT outputHeight,
+                       bool debugView,
+                       float sharpenStrength,
+                       bool dither8Bit,
+                       uint32_t ditherFrame);
+    bool compositeToRtvImpl(ID3D11DeviceContext* context,
+                            ID3D11ShaderResourceView* worldReconstruction,
+                            ID3D11RenderTargetView* targetRtv,
+                            UINT outputWidth, UINT outputHeight,
+                            bool debugView,
+                            bool callerRestoresState,
+                            float sharpenStrength,
+                            bool dither8Bit,
+                            uint32_t ditherFrame);
     void updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength, float ditherScale, uint32_t ditherFrame, bool ditherIsSrgb);
     UINT cbWidth_ = 0;
     UINT cbHeight_ = 0;
     bool cbHasMult_ = false;
     bool cbDebugView_ = false;
-    bool cbHasVisorDelta_ = false;
+    uint32_t cbVisorMode_ = 0;
     bool cbHasHdrDraws_ = false;
     TonemapTuning tonemapTuning_{};
     float cbUiBrightness_ = 1.0f;
@@ -219,7 +372,10 @@ private:
     float cbDitherScale_ = 0.0f;
     uint32_t cbDitherFrame_ = 0;
     bool cbDitherIsSrgb_ = false;
+    bool cbHasWeaponsLayer_ = false;
     bool cbValid_ = false;
 };
+
+#endif // _WIN32
 
 } // namespace edpe
