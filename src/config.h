@@ -269,19 +269,16 @@ public:
         if (neuralRenderingPreset < 0 || neuralRenderingPreset > 3) neuralRenderingPreset = 0;
         GetPrivateProfileStringW(L"NeuralRendering", L"Intensity", L"1.00", buf, 64, path.c_str());
         neuralRenderingIntensity = static_cast<float>(_wtof(buf));
-        if (!std::isfinite(neuralRenderingIntensity) || neuralRenderingIntensity < 0.0f || neuralRenderingIntensity > 2.0f) {
-            neuralRenderingIntensity = 1.0f;
-        }
+        if (!std::isfinite(neuralRenderingIntensity)) neuralRenderingIntensity = 1.0f;
+        neuralRenderingIntensity = (std::max)(0.0f, (std::min)(2.0f, neuralRenderingIntensity));
         GetPrivateProfileStringW(L"NeuralRendering", L"LocalStructure", L"1.00", buf, 64, path.c_str());
         neuralRenderingLocalStructure = static_cast<float>(_wtof(buf));
-        if (!std::isfinite(neuralRenderingLocalStructure) || neuralRenderingLocalStructure < 0.0f || neuralRenderingLocalStructure > 2.0f) {
-            neuralRenderingLocalStructure = 1.0f;
-        }
+        if (!std::isfinite(neuralRenderingLocalStructure)) neuralRenderingLocalStructure = 1.0f;
+        neuralRenderingLocalStructure = (std::max)(0.0f, (std::min)(2.0f, neuralRenderingLocalStructure));
         GetPrivateProfileStringW(L"NeuralRendering", L"LocalTone", L"1.00", buf, 64, path.c_str());
         neuralRenderingLocalTone = static_cast<float>(_wtof(buf));
-        if (!std::isfinite(neuralRenderingLocalTone) || neuralRenderingLocalTone < 0.0f || neuralRenderingLocalTone > 2.0f) {
-            neuralRenderingLocalTone = 1.0f;
-        }
+        if (!std::isfinite(neuralRenderingLocalTone)) neuralRenderingLocalTone = 1.0f;
+        neuralRenderingLocalTone = (std::max)(0.0f, (std::min)(2.0f, neuralRenderingLocalTone));
 
         showPerfOverlay = GetPrivateProfileIntW(L"Overlay", L"ShowPerfOverlay", 0, path.c_str()) != 0;
         captureOverlayInComparison = GetPrivateProfileIntW(L"Overlay", L"CaptureOverlayInComparison", 0, path.c_str()) != 0;

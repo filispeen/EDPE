@@ -1497,6 +1497,9 @@ void NvidiaDlssNrBackend::onResize() {
     pendingReset_.store(true, std::memory_order_release);
 #ifdef _WIN32
     if (d3d11Host_) {
+        if (d3d11Host_->bridge.isInitialized()) {
+            d3d11Host_->bridge.waitGpuIdle();
+        }
         d3d11Host_->unpackPass.onResize();
         d3d11Host_->bridge.releaseNeuralRenderingSlots();
     }

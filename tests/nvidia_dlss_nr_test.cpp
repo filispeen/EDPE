@@ -536,6 +536,49 @@ void testNeuralRenderingTabGatingAndFallback() {
           "Active Neural Rendering tab must fall back to tab 0 on load failure");
 }
 
+
+void testRepeatedLifecycleAndIniBoundaryClamping() {
+    // 1. INI boundary values: +Inf, -Inf, negative ints, and exact endpoints.
+    DlssNrConfigValues edge{};
+    edge.enabled = false;
+    edge.hookPoint = -1;
+    edge.detailStability = 3;
+    edge.style = -2;
+    edge.preset = -1;
+    edge.intensity = std::numeric_limits<float>::infinity();
+    edge.localStructure = -std::numeric_limits<float>::infinity();
+    edge.localTone = 2.0f;
+    const auto cleanEdge = sanitizeDlssNrConfig(edge);
+    check(cleanEdge.hookPoint == 0, "negative HookPoint must fall back to 0");
+    check(cleanEdge.detailStability == 1, "out-of-range DetailStability must fall back to 1 (Auto)");
+    check(cleanEdge.style == 0 && cleanEdge.preset == 0, "negative Style/Preset must fall back to 0");
+    check(cleanEdge.intensity == 1.0f, "+Inf Intensity must fall back to 1.0");
+    check(cleanEdge.localStructure == 1.0f, "-Inf LocalStructure must fall back to 1.0");
+    check(cleanEdge.localTone == 2.0f, "exact upper bound LocalTone=2.0 must be preserved");
+
+    // 2. Repeated init -> evaluate -> onResize -> re-init -> shutdown -> shutdown idempotency.
+    g_mock = {};
+    NvidiaDlssNrBackend backend;
+    DlssNrRuntimeConfig cfg{};
+    cfg.enabled = true;
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        const uint32_t w = (cycle % 2 == 0) ? 1920u : 2560u;
+        const uint32_t h = (cycle % 2 == 0) ? 1080u : 1440u;
+        check(backend.initializeWithOps(kDummyDevice, kDummyQueue, w, h, cfg, makeMockOps()),
+              "repeated lifecycle init must succeed");
+        check(backend.evaluate(makeValidDesc(static_cast<uint64_t>(100 + cycle), w, h)),
+              "repeated lifecycle evaluate must succeed");
+        backend.onResize();
+        check(!backend.isInitialized(), "onResize must release active feature");
+    }
+    backend.shutdown();
+    backend.shutdown(); // idempotent double shutdown
+    check(g_mock.initCalls == 3 && g_mock.allocCalls == 3,
+          "repeated lifecycle must init and allocate exactly 3 times");
+    check(g_mock.releaseCalls == 3 && g_mock.unloadCalls == 3,
+          "repeated lifecycle must release and unload every feature exactly once without leaks");
+}
+
 int main() {
     testFailOpenWhenDisabledOrMissingDll();
     testFailOpenOnAbiMismatchAndWine();
@@ -546,6 +589,7 @@ int main() {
     testLiveTuningAndDeactivateFeature();
     testAvailabilityModelAndCachedState();
     testNeuralRenderingTabGatingAndFallback();
+    testRepeatedLifecycleAndIniBoundaryClamping();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "nvidia_dlss_nr_test: %d failure(s)\n", g_failures);

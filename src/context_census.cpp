@@ -2268,6 +2268,8 @@ static std::unique_ptr<edpe::SpecularAaPass> s_specular_aa_pass;
 static ID3D11Device* s_specular_aa_device = nullptr;
 static bool s_specular_aa_init_failed = false;
 static unsigned long long s_specular_aa_last_frame = ~0ull;
+static ID3D11Device* s_gb_dbg_device = nullptr;
+static std::unique_ptr<edpe::GBufferDebugPass> s_gb_dbg_pass;
 static Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_gbuffer_debug_backbuffer_rtv;
 static ID3D11Texture2D* s_gbuffer_debug_cached_backbuffer = nullptr;
 edpe::MotionClassStats s_motion_class_stats{};
@@ -15402,8 +15404,6 @@ void renderGBufferDebugView(ID3D11DeviceContext* context, unsigned long long ren
     Microsoft::WRL::ComPtr<ID3D11Device> device;
     backbuffer->GetDevice(&device);
     if (!device || (gb.packedNormalsTex && !sameD3D11Device(gb.packedNormalsTex, device.Get()))) return;
-    static ID3D11Device* s_gb_dbg_device = nullptr;
-    static std::unique_ptr<edpe::GBufferDebugPass> s_gb_dbg_pass;
     if (s_gb_dbg_device != device.Get()) {
         s_gbuffer_debug_backbuffer_rtv.Reset();
         s_gbuffer_debug_cached_backbuffer = nullptr;
@@ -18287,6 +18287,7 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     s_gbuffer_tracker.onResize();
     if (s_gbuffer_reactive_pass) s_gbuffer_reactive_pass->onResize();
     if (s_specular_aa_pass) s_specular_aa_pass->onResize();
+    edpe::NvidiaDlssNrBackend::instance().onResize();
     s_specular_aa_last_frame = ~0ull;
     s_swapchain_backbuffer.store(nullptr, std::memory_order_relaxed);
     resetTemporalPathDebounce();
@@ -18448,6 +18449,11 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_specular_aa_device = nullptr;
         s_specular_aa_init_failed = false;
         s_specular_aa_last_frame = ~0ull;
+        if (s_gb_dbg_pass) {
+            s_gb_dbg_pass->shutdown();
+            s_gb_dbg_pass.reset();
+        }
+        s_gb_dbg_device = nullptr;
         s_gbuffer_debug_backbuffer_rtv.Reset();
         s_gbuffer_debug_cached_backbuffer = nullptr;
         s_observed_scene_width.store(0, std::memory_order_relaxed);
