@@ -16,6 +16,7 @@
 #include <windows.h>
 #include "profiler.h"
 #include "atomic_file.h"
+#include "dev_mode.h"
 #include "d3d11_flip_model.h"
 #include "renderdoc_support.h"
 #include "keybinds.h"
@@ -308,11 +309,13 @@ public:
         GetPrivateProfileStringW(L"Overlay", L"MenuHeight", L"-1.0", buf, 64, path.c_str());
         menuHeight = static_cast<float>(_wtof(buf));
 
-        int devVal = GetPrivateProfileIntW(L"Overlay", L"DEV", -1, path.c_str());
-        if (devVal < 0) {
-            devVal = GetPrivateProfileIntW(L"General", L"DEV", 0, path.c_str());
+        wchar_t devBuf[32]{};
+        constexpr wchar_t kDevUnsetSentinel[] = L"__EDPE_DEV_UNSET__";
+        GetPrivateProfileStringW(L"Overlay", L"DEV", kDevUnsetSentinel, devBuf, 32, path.c_str());
+        if (std::wstring_view(devBuf) == kDevUnsetSentinel) {
+            GetPrivateProfileStringW(L"General", L"DEV", L"", devBuf, 32, path.c_str());
         }
-        devMode = (devVal > 0);
+        devMode = edpe::parseDevModeValue(std::wstring_view(devBuf));
         wchar_t dumpBuf[512]{};
         GetPrivateProfileStringW(L"Overlay", L"DumpShaders", L"", dumpBuf, 512, path.c_str());
         devDumpShaders.clear();
@@ -1281,6 +1284,7 @@ public:
     float menuWidth = -1.0f;
     float menuHeight = -1.0f;
     bool devMode = false;
+    bool isDevModeEnabled() const noexcept { return edpe::isDevModeEnabled(devMode); }
     KeybindSet keybinds;
     std::string devDumpShaders; // [Overlay] DumpShaders (DEV=1): "", "all"/"*", "ps", "cs", "vs", "targets", or hex hashes
 

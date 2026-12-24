@@ -16,6 +16,7 @@
 #include "ngx_context.h"
 #include "capture_format.h"
 #include "config.h"
+#include "dev_mode.h"
 #include "system_info.h"
 #include "discord_rpc.h"
 #include "update_checker.h"
@@ -126,7 +127,7 @@ struct UiState {
     ImFont* font_proggy_forever = nullptr;
     edpe::ui_theme::FontSet fonts{};
     edpe::UiBlurPass blur_pass{};
-    int active_tab = 0; // 0=Upscaling & FPS, 1=HUD & Visuals, 2=Appearance, 3=Tuning (DEV), 4=Debug
+    int active_tab = edpe::kUiTabUpscaling; // 0=Upscaling & FPS, 1=HUD & Visuals, 2=Appearance, 3=Tuning (DEV), 4=Debug (DEV)
     char drawer_filter[128]{};
     int builder_scope = 0; // 0=Both, 1=Menu, 2=HUD
     std::vector<TextureCaptureRequest> pending_captures;
@@ -253,7 +254,7 @@ bool UiProcessInput(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
         const auto res = s_keybind_input.handleKeyDown(
             cfg.keybinds,
             isMenuVisible,
-            cfg.devMode,
+            cfg.isDevModeEnabled(),
             static_cast<uint32_t>(wparam),
             activeMods,
             isRepeat,
@@ -365,7 +366,7 @@ LRESULT CALLBACK edpeWndProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     if (message == WM_LBUTTONDOWN && !menu_visible.load(std::memory_order_acquire)) {
         const auto& cfg = edpe::Config::instance();
-        if (cfg.devMode && cfg.latencyFlashIndicator) {
+        if (cfg.isDevModeEnabled() && cfg.latencyFlashIndicator) {
             edpe::LatencyManager::instance().triggerFlashIndicator();
         }
     }
@@ -1836,7 +1837,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool overlay_capture_pending = !ui.overlay_items.empty();
     const bool show_perf = cfg.showPerfOverlay || overlay_capture_pending;
     const bool show_debug_view = false;
-    const bool show_flash_box = cfg.devMode && cfg.latencyFlashIndicator;
+    const bool show_flash_box = cfg.isDevModeEnabled() && cfg.latencyFlashIndicator;
 
     auto& updateChecker = edpe::UpdateChecker::instance();
     const bool depthFound = updateChecker.needsDepthCheck() && (ContextCensusSceneDepthCandidate() >= 0);
@@ -1844,9 +1845,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool show_update_popup = updateChecker.isPopupVisible() && !overlay_capture_pending;
 
 #ifdef EDPE_TEST_EXPORTS
-    EdpeDebugTick(cfg.devMode, show_menu);
+    EdpeDebugTick(cfg.isDevModeEnabled(), show_menu);
     // The module wants the frame while a capture banner / self-test is live, even with menu and perf overlay closed.
-    const bool debug_wants_frame = EdpeDebugWantsFrame(cfg.devMode);
+    const bool debug_wants_frame = EdpeDebugWantsFrame(cfg.isDevModeEnabled());
 #else
     const bool debug_wants_frame = false;
 #endif
@@ -2036,9 +2037,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             const ImVec2 winSize = ImGui::GetWindowSize();
             const ImVec2 winMax(winPos.x + winSize.x, winPos.y + winSize.y);
 
-            if (!cfg.devMode && ui.active_tab == 3) {
-                ui.active_tab = 0;
-            }
+            const bool devMode = cfg.isDevModeEnabled();
+            ui.active_tab = edpe::sanitizeUiActiveTab(ui.active_tab, devMode, /*includeLegacyTuningTab=*/true);
 
             const float menuBaseFont = ImGui::GetStyle().FontSizeBase > 0.0f ? ImGui::GetStyle().FontSizeBase : 14.0f;
 
@@ -2101,19 +2101,19 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 ImGui::Dummy(ImVec2(0.0f, 4.0f * uiScale));
             }
 
-            // Tab definitions (Tuning strictly omitted when !cfg.devMode)
+            // Tab definitions (Tuning & Debug strictly omitted when !devMode)
             struct TabItem { int id; const char* label; };
             static constexpr TabItem kTabsAll[5] = {
-                { 0, "Upscaling & FPS" },
-                { 1, "HUD & Visuals" },
-                { 2, "Appearance" },
-                { 3, "Tuning" },
-                { 4, "Debug" },
+                { edpe::kUiTabUpscaling,  "Upscaling & FPS" },
+                { edpe::kUiTabHudVisuals, "HUD & Visuals" },
+                { edpe::kUiTabAppearance, "Appearance" },
+                { edpe::kUiTabTuning,     "Tuning" },
+                { edpe::kUiTabDebug,      "Debug" },
             };
             TabItem visibleTabs[5]{};
             int tabCount = 0;
             for (int i = 0; i < 5; ++i) {
-                if (kTabsAll[i].id == 3 && !cfg.devMode) continue;
+                if (!edpe::isUiTabVisible(kTabsAll[i].id, devMode, /*includeLegacyTuningTab=*/true)) continue;
                 visibleTabs[tabCount++] = kTabsAll[i];
             }
 
@@ -2224,7 +2224,10 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             }
             if (isDrawer) {
                 ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputTextWithHint("##drawer_filter", "Filter settings (DLSS, FPS, Jitter, RenderDoc)...",
+                const char* filterHint = devMode
+                    ? "Filter settings (DLSS, FPS, Jitter, RenderDoc)..."
+                    : "Filter settings (DLSS, FPS, HUD, Keybinds)...";
+                ImGui::InputTextWithHint("##drawer_filter", filterHint,
                                          ui.drawer_filter, sizeof(ui.drawer_filter));
                 ImGui::Separator();
             }
@@ -4509,7 +4512,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             // =========================================================================
             // TAB 4: TUNING (STRICTLY DEV=1 ONLY)
             // =========================================================================
-            if (cfg.devMode && (isDrawer || ui.active_tab == 3)) {
+            if (devMode && (isDrawer || ui.active_tab == edpe::kUiTabTuning)) {
                 const bool showTaaTuneCard = matchesFilter("taav2 tuning alpha gamma rcas aniso debug view");
                 const bool showJitterTuneCard = matchesFilter("jitter halton phase cycle route audit log");
                 const bool showMotionTuneCard = matchesFilter("motion vectors residual flow rtv3 emissive reactive scale");
@@ -4746,9 +4749,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             }
 
             // =========================================================================
-            // TAB 5: DEBUG
+            // TAB 5: DEBUG (STRICTLY DEV=1 ONLY)
             // =========================================================================
-            if ((isDrawer || ui.active_tab == 4)) {
+            if (devMode && (isDrawer || ui.active_tab == edpe::kUiTabDebug)) {
                 auto& rdoc = edpe::RenderDocBridge::instance();
                 rdoc.refresh();
                 const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg dlss-g diagnostics depth separation camerafar hudless lifecycle mvec scale proj fence");
@@ -5186,7 +5189,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             edpe::restoreCursorAfterMenu(ui.window);
         }
 
-        if (ui.depth_srv && ui.depth_window_open) {
+        if (cfg.isDevModeEnabled() && ui.depth_srv && ui.depth_window_open) {
             placeSnapshotWindow(0, 0);
             if (ImGui::Begin("EDPE Depth Snapshot", &ui.depth_window_open)) {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -5206,7 +5209,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             }
             ImGui::End();
         }
-        if (ui.color_srv && ui.color_window_open) {
+        if (cfg.isDevModeEnabled() && ui.color_srv && ui.color_window_open) {
             placeSnapshotWindow(1, 0);
             if (ImGui::Begin("EDPE Scene Color Snapshot", &ui.color_window_open)) {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -5219,7 +5222,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             }
             ImGui::End();
         }
-        if (ui.early_color_srv && ui.early_color_window_open) {
+        if (cfg.isDevModeEnabled() && ui.early_color_srv && ui.early_color_window_open) {
             placeSnapshotWindow(2, 0);
             if (ImGui::Begin("EDPE Emissive Snapshot", &ui.early_color_window_open)) {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -5228,7 +5231,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             }
             ImGui::End();
         }
-        if (ui.motion_srv && ui.motion_window_open) {
+        if (cfg.isDevModeEnabled() && ui.motion_srv && ui.motion_window_open) {
             placeSnapshotWindow(0, 1);
             if (ImGui::Begin("EDPE Motion Snapshot", &ui.motion_window_open)) {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -5243,7 +5246,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             }
             ImGui::End();
         }
-        if (ui.hud_srv && ui.hud_window_open) {
+        if (cfg.isDevModeEnabled() && ui.hud_srv && ui.hud_window_open) {
             placeSnapshotWindow(1, 1);
             if (ImGui::Begin("EDPE HUD Snapshot", &ui.hud_window_open)) {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -5259,7 +5262,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     } // if (draw_menu)
 
 #ifdef EDPE_TEST_EXPORTS
-    EdpeDebugFrame(cfg.devMode, draw_menu);
+    EdpeDebugFrame(cfg.isDevModeEnabled(), draw_menu);
 #endif
 
     if (show_update_popup) {
