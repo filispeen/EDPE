@@ -5252,7 +5252,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             edpe::restoreCursorAfterMenu(ui.window);
         }
 
-        if (cfg.isDevModeEnabled() && ui.depth_srv && ui.depth_window_open) {
+        if (ui.depth_srv && ui.depth_window_open) {
             placeSnapshotWindow(0, 0);
             if (ImGui::Begin("EDPE Depth Snapshot", &ui.depth_window_open)) {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -5272,7 +5272,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             }
             ImGui::End();
         }
-        if (cfg.isDevModeEnabled() && ui.color_srv && ui.color_window_open) {
+        if (ui.color_srv && ui.color_window_open) {
             placeSnapshotWindow(1, 0);
             if (ImGui::Begin("EDPE Scene Color Snapshot", &ui.color_window_open)) {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -5285,7 +5285,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             }
             ImGui::End();
         }
-        if (cfg.isDevModeEnabled() && ui.early_color_srv && ui.early_color_window_open) {
+        if (ui.early_color_srv && ui.early_color_window_open) {
             placeSnapshotWindow(2, 0);
             if (ImGui::Begin("EDPE Emissive Snapshot", &ui.early_color_window_open)) {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -5294,7 +5294,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             }
             ImGui::End();
         }
-        if (cfg.isDevModeEnabled() && ui.motion_srv && ui.motion_window_open) {
+        if (ui.motion_srv && ui.motion_window_open) {
             placeSnapshotWindow(0, 1);
             if (ImGui::Begin("EDPE Motion Snapshot", &ui.motion_window_open)) {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -5309,7 +5309,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             }
             ImGui::End();
         }
-        if (cfg.isDevModeEnabled() && ui.hud_srv && ui.hud_window_open) {
+        if (ui.hud_srv && ui.hud_window_open) {
             placeSnapshotWindow(1, 1);
             if (ImGui::Begin("EDPE HUD Snapshot", &ui.hud_window_open)) {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
