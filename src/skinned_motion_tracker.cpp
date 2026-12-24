@@ -167,7 +167,22 @@ void SkinnedMotionTracker::beginFrame(uint64_t frameIndex) {
     }
 }
 
+namespace {
+thread_local bool t_inInternalCreateVs = false;
+
+struct InternalCreateVsGuard {
+    bool prev;
+    InternalCreateVsGuard() noexcept : prev(t_inInternalCreateVs) { t_inInternalCreateVs = true; }
+    ~InternalCreateVsGuard() noexcept { t_inInternalCreateVs = prev; }
+};
+} // namespace
+
 void SkinnedMotionTracker::notifyVertexShaderCreated() {
+    // Ignore re-entrant callbacks triggered by our own CreateVertexShader() inside lookupOrCloneVs()
+    // while mutex_ is already held on this thread.
+    if (t_inInternalCreateVs) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     ++vsGeneration_;
     // Clear cached entries on new shader creation waves so freed/reused COM addresses never alias.
@@ -289,8 +304,12 @@ const SkinnedMotionTracker::ClonedShaderEntry* SkinnedMotionTracker::lookupOrClo
                     maybeLogReject(cloneStatusName(status), cloned.diagnostic.c_str());
                 } else {
                     Microsoft::WRL::ComPtr<ID3D11VertexShader> clonedVs;
-                    const HRESULT hr = device->CreateVertexShader(
-                        cloned.clonedDxbc.data(), cloned.clonedDxbc.size(), nullptr, &clonedVs);
+                    HRESULT hr = E_FAIL;
+                    {
+                        InternalCreateVsGuard createVsGuard;
+                        hr = device->CreateVertexShader(
+                            cloned.clonedDxbc.data(), cloned.clonedDxbc.size(), nullptr, &clonedVs);
+                    }
                     if (FAILED(hr) || !clonedVs) {
                         ++stats_.vsUnsupported;
                         ++stats_.rejectCreateVsFailed;
@@ -514,6 +533,7 @@ bool SkinnedMotionTracker::tryBeginSkinnedDraw(ID3D11DeviceContext* context,
         logSkinCloneFault);
 
     if (!ok) {
+        t_inInternalCreateVs = false;
         outOverride.restore();
         return false;
     }
