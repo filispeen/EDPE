@@ -5321,7 +5321,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 static_cast<unsigned long long>(fgDbgTel.bridgeCpuWaitCount),
                                 fgDbgTel.d3d12CopyMs,
                                 fgDbgTel.d3d12PrepareMs);
-                            if (cfg.enableProfiler && (app.hud.hudLayout == HudLayout::Pill || app.hud.hudLayout == HudLayout::BarBottom)) {
+                            if (cfg.isProfilerEnabled() && (app.hud.hudLayout == HudLayout::Pill || app.hud.hudLayout == HudLayout::BarBottom)) {
                                 TextDisabledWrapped("Profiler overlay is shown in Vertical, Split 2-Col, and Micro HUD layouts.");
                             }
                             ImGui::Spacing();

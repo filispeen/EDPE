@@ -22718,8 +22718,9 @@ void ContextCensusApplyDittoSrSettings() {
 }
 
 void ContextCensusSetZeroMotion(bool zero) {
-    s_zero_motion_vectors.store(zero, std::memory_order_relaxed);
-    edpe::Config::instance().zeroMotionVectors = zero;
+    auto& cfg = edpe::Config::instance();
+    cfg.zeroMotionVectors = zero;
+    s_zero_motion_vectors.store(cfg.isZeroMotionVectorsEnabled(), std::memory_order_relaxed);
 }
 bool ContextCensusGetZeroMotion() {
     return s_zero_motion_vectors.load(std::memory_order_relaxed);
@@ -22825,13 +22826,15 @@ ID3D11RenderTargetView* ContextCensusGetBackbufferCopyRtv() {
 }
 
 void ContextCensusSetJitterDebugView(bool enable) {
-    if (enable) {
+    auto& cfg = edpe::Config::instance();
+    cfg.jitterDebugView = enable;
+    const bool active = cfg.isJitterDebugViewEnabled();
+    if (active) {
         s_motion_class_debug_view.store(false, std::memory_order_relaxed);
         s_gbuffer_debug_view.store(false, std::memory_order_relaxed);
         edpe::FgRuntime::instance().setFgDebugView(false);
     }
-    s_jitter_debug_view.store(enable, std::memory_order_relaxed);
-    edpe::Config::instance().jitterDebugView = enable;
+    s_jitter_debug_view.store(active, std::memory_order_relaxed);
 }
 
 void ContextCensusSetMotionClassDebugView(bool enable) {
@@ -22920,8 +22923,9 @@ int ContextCensusGetJitterDebugMode() {
 }
 
 void ContextCensusSetHudDebugView(bool enable) {
-    s_hud_debug_view.store(enable, std::memory_order_relaxed);
-    edpe::Config::instance().hudDebugView = enable;
+    auto& cfg = edpe::Config::instance();
+    cfg.hudDebugView = enable;
+    s_hud_debug_view.store(cfg.isHudDebugViewEnabled(), std::memory_order_relaxed);
 }
 
 bool ContextCensusGetHudDebugView() {

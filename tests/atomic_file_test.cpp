@@ -625,6 +625,9 @@ int main() {
         if (devCfg.effectiveTaaDebugView() != 2) return fail(111, "DEV=1 INI must restore TAA DebugView=2");
         if (devCfg.effectiveDittoSrDebugView() != 3) return fail(112, "DEV=1 INI must restore DittoSR DebugView=3");
         if (!devCfg.isZeroMotionVectorsEnabled()) return fail(113, "DEV=1 INI must restore ZeroMotion=1");
+        if (!devCfg.isLatencyFlashIndicatorEnabled()) return fail(120, "DEV=1 INI must restore FlashIndicator=1");
+        if (!devCfg.isJitterLogEnabled()) return fail(121, "DEV=1 INI must restore Jitter LogEnabled=1");
+        if (!devCfg.isCaptureOverlayInComparisonEnabled()) return fail(122, "DEV=1 INI must restore CaptureOverlayInComparison=1");
         Profiler::instance().setEnabled(false);
     }
 
