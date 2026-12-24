@@ -1705,6 +1705,22 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
     const auto& cfg = Config::instance();
     DlssNrRuntimeConfig nrCfg{};
     if (cfg.neuralRenderingEnabled) {
+        auto& nrBackend = NvidiaDlssNrBackend::instance();
+        if (!nrBackend.isAvailabilityCached()) {
+            std::string probePathUtf8;
+            if (!cfg.neuralRenderingLibraryPath.empty()) {
+                const int needed = WideCharToMultiByte(
+                    CP_UTF8, 0, cfg.neuralRenderingLibraryPath.c_str(), -1, nullptr, 0, nullptr, nullptr);
+                if (needed > 1) {
+                    probePathUtf8.resize(static_cast<size_t>(needed - 1));
+                    WideCharToMultiByte(
+                        CP_UTF8, 0, cfg.neuralRenderingLibraryPath.c_str(), -1,
+                        probePathUtf8.data(), needed, nullptr, nullptr);
+                }
+            }
+            nrBackend.ensureAvailabilityCached(probePathUtf8, isRunningUnderWine());
+        }
+        if (nrBackend.isLibraryAvailableFast()) {
         std::string nrPathUtf8;
         if (!cfg.neuralRenderingLibraryPath.empty()) {
             const int needed = WideCharToMultiByte(
@@ -1726,6 +1742,7 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
         nrVals.localStructure = cfg.neuralRenderingLocalStructure;
         nrVals.localTone = cfg.neuralRenderingLocalTone;
         nrCfg = buildDlssNrRuntimeConfig(nrVals, nrPathUtf8, isRunningUnderWine());
+        }
     }
 
     bool evalSuccess = false;

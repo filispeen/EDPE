@@ -410,6 +410,86 @@ void testLiveTuningAndDeactivateFeature() {
           "deactivateFeature must release feature resources and unload feature context once");
 }
 
+
+void testAvailabilityModelAndCachedState() {
+    // 1. Present DLL -> available == true, reason empty.
+    const auto availOk = makeDlssNrAvailabilityInfo(
+        DlssNrAvailabilityStatus::Available,
+        "F:\\Games\\EliteDangerous64\\nvngx_dlssnr.dll",
+        "5.0.0.1",
+        nullptr);
+    check(availOk.available, "Available status must set available == true");
+    check(availOk.status == DlssNrAvailabilityStatus::Available, "status must be Available");
+    check(availOk.unavailableReason[0] == '\0', "Available status must have empty unavailableReason");
+    check(std::strcmp(availOk.detectedDllVersion, "5.0.0.1") == 0, "Available status must preserve DLL version");
+
+    // 2. Missing DLL -> available == false, non-empty reason explicitly naming nvngx_dlssnr.dll.
+    const auto availMissing = makeDlssNrAvailabilityInfo(
+        DlssNrAvailabilityStatus::MissingDll,
+        "F:\\Games\\EliteDangerous64\\nvngx_dlssnr.dll",
+        nullptr,
+        nullptr);
+    check(!availMissing.available, "MissingDll must set available == false");
+    check(availMissing.status == DlssNrAvailabilityStatus::MissingDll, "status must be MissingDll");
+    check(std::strlen(availMissing.unavailableReason) > 0, "MissingDll must populate unavailableReason");
+    check(std::strstr(availMissing.unavailableReason, "nvngx_dlssnr.dll") != nullptr,
+          "MissingDll reason must explicitly mention nvngx_dlssnr.dll");
+
+    // 3. Load/init failure -> available == false, reason contains nvngx_dlssnr.dll and failure detail.
+    const auto availLoadFail = makeDlssNrAvailabilityInfo(
+        DlssNrAvailabilityStatus::LoadOrInitFailed,
+        "F:\\Games\\EliteDangerous64\\nvngx_dlssnr.dll",
+        "5.0.0.1",
+        "LoadLibraryExW failed");
+    check(!availLoadFail.available, "LoadOrInitFailed must set available == false");
+    check(availLoadFail.status == DlssNrAvailabilityStatus::LoadOrInitFailed, "status must be LoadOrInitFailed");
+    check(std::strstr(availLoadFail.unavailableReason, "nvngx_dlssnr.dll") != nullptr,
+          "LoadOrInitFailed reason must mention nvngx_dlssnr.dll");
+    check(std::strstr(availLoadFail.unavailableReason, "LoadLibraryExW failed") != nullptr,
+          "LoadOrInitFailed reason must include failure detail");
+
+    // 4. Unsupported platform (Wine/Proton) -> available == false, reason mentions nvngx_dlssnr.dll and Wine/Proton.
+    const auto availWine = makeDlssNrAvailabilityInfo(
+        DlssNrAvailabilityStatus::UnsupportedPlatform,
+        nullptr, nullptr, "Wine/Proton runtime");
+    check(!availWine.available, "UnsupportedPlatform must set available == false");
+    check(std::strstr(availWine.unavailableReason, "nvngx_dlssnr.dll") != nullptr,
+          "UnsupportedPlatform reason must mention nvngx_dlssnr.dll");
+    check(std::strstr(availWine.unavailableReason, "Wine/Proton") != nullptr,
+          "UnsupportedPlatform reason must mention Wine/Proton");
+
+    // 5. Cached availability in NvidiaDlssNrBackend: one-time probe + fail-open when INI enables NR without DLL.
+    NvidiaDlssNrBackend backend;
+    check(!backend.isAvailabilityCached(), "fresh backend must not be cached before first check");
+    const auto first = backend.ensureAvailabilityCached("/nonexistent/nvngx_dlssnr.dll", false);
+    check(backend.isAvailabilityCached(), "ensureAvailabilityCached must mark cache populated");
+    check(!first.available, "missing DLL must cache available == false");
+    check(!backend.isLibraryAvailableFast(), "isLibraryAvailableFast must mirror cached availability");
+    check(std::strstr(first.unavailableReason, "nvngx_dlssnr.dll") != nullptr,
+          "cached missing reason must mention nvngx_dlssnr.dll");
+
+    // INI with Enabled=1 when DLL is missing: executeD3D11Pass fails open safely without mutating config.
+    DlssNrConfigValues iniVals{};
+    iniVals.enabled = true;
+    iniVals.hookPoint = 1;
+    iniVals.intensity = 1.35f;
+    const DlssNrRuntimeConfig rtCfg = buildDlssNrRuntimeConfig(iniVals, "/nonexistent/nvngx_dlssnr.dll", false);
+    DlssNrD3D11PassInputs passIn{};
+    ID3D11Texture2D* outTex = kDummyTex1;
+    ID3D11ShaderResourceView* outSrv = reinterpret_cast<ID3D11ShaderResourceView*>(0x6000);
+    check(!backend.executeD3D11Pass(passIn, rtCfg, &outTex, &outSrv),
+          "executeD3D11Pass with Enabled=1 and missing DLL must fail open");
+    check(outTex == nullptr && outSrv == nullptr, "failed executeD3D11Pass must clear output pointers");
+    check(iniVals.enabled && iniVals.hookPoint == 1 && iniVals.intensity == 1.35f,
+          "fail-open must never mutate user INI config values");
+
+    // Deterministic test hook updates cached state cleanly.
+    backend.setCachedAvailabilityForTesting(availOk);
+    check(backend.isLibraryAvailableFast(), "setCachedAvailabilityForTesting(Available) must set fast flag");
+    check(backend.cachedAvailability().unavailableReason[0] == '\0',
+          "cached Available state must have empty reason");
+}
+
 int main() {
     testFailOpenWhenDisabledOrMissingDll();
     testFailOpenOnAbiMismatchAndWine();
@@ -418,6 +498,7 @@ int main() {
     testAbandonForProcessExit();
     testConfigSanitizationAndClamping();
     testLiveTuningAndDeactivateFeature();
+    testAvailabilityModelAndCachedState();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "nvidia_dlss_nr_test: %d failure(s)\n", g_failures);

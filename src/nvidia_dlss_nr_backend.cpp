@@ -754,6 +754,95 @@ void NvidiaDlssNrBackend::setUnavailableReasonLocked(const char* reason) {
     copyTruncated(unavailableReason_, sizeof(unavailableReason_), reason);
 }
 
+void NvidiaDlssNrBackend::updateCachedAvailabilityLocked(const DlssNrAvailabilityInfo& info) const {
+    cachedAvailability_ = info;
+    libraryAvailableCached_.store(info.available, std::memory_order_release);
+    availabilityCached_.store(true, std::memory_order_release);
+}
+
+DlssNrAvailabilityInfo NvidiaDlssNrBackend::probeAndStoreAvailabilityLocked(
+    const std::string& requestedPath,
+    bool isWineOrProton,
+    bool allowInfoLog) const {
+    DlssNrAvailabilityInfo info{};
+    if (isWineOrProton) {
+        info = makeDlssNrAvailabilityInfo(
+            DlssNrAvailabilityStatus::UnsupportedPlatform,
+            nullptr, nullptr, "Wine/Proton runtime");
+    } else {
+        std::string resolved;
+        std::string version;
+        const bool found = probeUserStagedLibrary(requestedPath, &resolved, &version);
+        if (found) {
+            info = makeDlssNrAvailabilityInfo(
+                DlssNrAvailabilityStatus::Available,
+                resolved.c_str(),
+                version.empty() ? nullptr : version.c_str(),
+                nullptr);
+        } else {
+            info = makeDlssNrAvailabilityInfo(
+                DlssNrAvailabilityStatus::MissingDll,
+                resolved.c_str(),
+                nullptr,
+                nullptr);
+        }
+    }
+    updateCachedAvailabilityLocked(info);
+#ifdef _WIN32
+    if (allowInfoLog && !loggedAvailabilityOnce_) {
+        loggedAvailabilityOnce_ = true;
+        if (info.available) {
+            EdpeLog((L"EDPE DLSS-NR: detected user-staged nvngx_dlssnr.dll (" +
+                     utf8ToWide(info.resolvedPath) + L")").c_str());
+        } else {
+            EdpeLog((L"EDPE DLSS-NR: " + utf8ToWide(info.unavailableReason)).c_str());
+        }
+    }
+#else
+    (void)allowInfoLog;
+#endif
+    return info;
+}
+
+DlssNrAvailabilityInfo NvidiaDlssNrBackend::ensureAvailabilityCached(
+    const std::string& requestedPath,
+    bool isWineOrProton) const {
+    if (availabilityCached_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(availabilityMutex_);
+        return cachedAvailability_;
+    }
+    std::lock_guard<std::mutex> lock(availabilityMutex_);
+    if (availabilityCached_.load(std::memory_order_acquire)) {
+        return cachedAvailability_;
+    }
+    return probeAndStoreAvailabilityLocked(requestedPath, isWineOrProton, /*allowInfoLog=*/true);
+}
+
+DlssNrAvailabilityInfo NvidiaDlssNrBackend::refreshAvailabilityCache(
+    const std::string& requestedPath,
+    bool isWineOrProton) const {
+    std::lock_guard<std::mutex> lock(availabilityMutex_);
+    return probeAndStoreAvailabilityLocked(requestedPath, isWineOrProton, /*allowInfoLog=*/false);
+}
+
+DlssNrAvailabilityInfo NvidiaDlssNrBackend::cachedAvailability() const {
+    std::lock_guard<std::mutex> lock(availabilityMutex_);
+    return cachedAvailability_;
+}
+
+bool NvidiaDlssNrBackend::isAvailabilityCached() const noexcept {
+    return availabilityCached_.load(std::memory_order_acquire);
+}
+
+bool NvidiaDlssNrBackend::isLibraryAvailableFast() const noexcept {
+    return libraryAvailableCached_.load(std::memory_order_acquire);
+}
+
+void NvidiaDlssNrBackend::setCachedAvailabilityForTesting(const DlssNrAvailabilityInfo& info) {
+    std::lock_guard<std::mutex> lock(availabilityMutex_);
+    updateCachedAvailabilityLocked(info);
+}
+
 void NvidiaDlssNrBackend::releaseActiveFeatureLocked() {
     // Feature-only unload: never invoke global mid-session slShutdown() or FreeLibrary().
     if (resourcesAllocated_ && featureContext_ != nullptr && ops_.releaseResources != nullptr) {
@@ -828,8 +917,13 @@ bool NvidiaDlssNrBackend::loadUserStagedLibraryLocked(const std::string& request
     if (!std::filesystem::is_regular_file(fsPath, ec)) {
         libraryLoaded_ = false;
         usingDirectNgx_ = false;
-        setUnavailableReasonLocked(
-            "User-staged nvngx_dlssnr.dll not found (fail-open; place DLL beside EliteDangerous64.exe or set [NeuralRendering] LibraryPath)");
+        const auto info = makeDlssNrAvailabilityInfo(
+            DlssNrAvailabilityStatus::MissingDll, utf8Path.c_str(), nullptr, nullptr);
+        {
+            std::lock_guard<std::mutex> availLock(availabilityMutex_);
+            updateCachedAvailabilityLocked(info);
+        }
+        setUnavailableReasonLocked(info.unavailableReason);
         return false;
     }
 
@@ -849,8 +943,16 @@ bool NvidiaDlssNrBackend::loadUserStagedLibraryLocked(const std::string& request
     if (!mod) {
         libraryLoaded_ = false;
         usingDirectNgx_ = false;
-        setUnavailableReasonLocked(
-            "Failed to load user-staged nvngx_dlssnr.dll via LoadLibraryExW (fail-open)");
+        const auto info = makeDlssNrAvailabilityInfo(
+            DlssNrAvailabilityStatus::LoadOrInitFailed,
+            utf8Path.c_str(),
+            ver.empty() ? nullptr : ver.c_str(),
+            "LoadLibraryExW failed");
+        {
+            std::lock_guard<std::mutex> availLock(availabilityMutex_);
+            updateCachedAvailabilityLocked(info);
+        }
+        setUnavailableReasonLocked(info.unavailableReason);
         return false;
     }
 
@@ -867,6 +969,14 @@ bool NvidiaDlssNrBackend::loadUserStagedLibraryLocked(const std::string& request
         bind.config = config_;
         usingDirectNgx_ = true;
         ops_ = makeDirectNgxOps();
+        {
+            std::lock_guard<std::mutex> availLock(availabilityMutex_);
+            updateCachedAvailabilityLocked(makeDlssNrAvailabilityInfo(
+                DlssNrAvailabilityStatus::Available,
+                utf8Path.c_str(),
+                ver.empty() ? nullptr : ver.c_str(),
+                nullptr));
+        }
         return true;
     }
 
@@ -890,20 +1000,42 @@ bool NvidiaDlssNrBackend::loadUserStagedLibraryLocked(const std::string& request
     if (!loaded.isComplete()) {
         ops_ = {};
         usingDirectNgx_ = false;
-        setUnavailableReasonLocked(
-            "User-staged NR DLL missing NVSDK_NGX_D3D12_* and edpe_dlss_nr_* exports (fail-open)");
+        const auto info = makeDlssNrAvailabilityInfo(
+            DlssNrAvailabilityStatus::LoadOrInitFailed,
+            utf8Path.c_str(),
+            ver.empty() ? nullptr : ver.c_str(),
+            "missing NVSDK_NGX_D3D12_* and edpe_dlss_nr_* exports");
+        {
+            std::lock_guard<std::mutex> availLock(availabilityMutex_);
+            updateCachedAvailabilityLocked(info);
+        }
+        setUnavailableReasonLocked(info.unavailableReason);
         return false;
     }
 
     usingDirectNgx_ = false;
     ops_ = loaded;
+    {
+        std::lock_guard<std::mutex> availLock(availabilityMutex_);
+        updateCachedAvailabilityLocked(makeDlssNrAvailabilityInfo(
+            DlssNrAvailabilityStatus::Available,
+            utf8Path.c_str(),
+            ver.empty() ? nullptr : ver.c_str(),
+            nullptr));
+    }
     return true;
 #else
-    copyTruncated(resolvedPath_, sizeof(resolvedPath_),
-                  requestedPath.empty() ? "nvngx_dlssnr.dll" : requestedPath.c_str());
+    const char* pathStr = requestedPath.empty() ? "nvngx_dlssnr.dll" : requestedPath.c_str();
+    copyTruncated(resolvedPath_, sizeof(resolvedPath_), pathStr);
     libraryLoaded_ = false;
     usingDirectNgx_ = false;
-    setUnavailableReasonLocked("Dynamic LoadLibraryExW unavailable on non-Windows host (fail-open)");
+    const auto info = makeDlssNrAvailabilityInfo(
+        DlssNrAvailabilityStatus::MissingDll, pathStr, nullptr, nullptr);
+    {
+        std::lock_guard<std::mutex> availLock(availabilityMutex_);
+        updateCachedAvailabilityLocked(info);
+    }
+    setUnavailableReasonLocked(info.unavailableReason);
     return false;
 #endif
 }
@@ -1132,6 +1264,12 @@ bool NvidiaDlssNrBackend::executeD3D11Pass(const DlssNrD3D11PassInputs& inputs,
     if (!config.enabled ||
         processExiting_.load(std::memory_order_acquire) ||
         faulted_.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    // Fail-open before any D3D12 bridge or G-Buffer unpack allocation when nvngx_dlssnr.dll is absent.
+    const auto avail = ensureAvailabilityCached(config.libraryPath, config.isWineOrProton);
+    if (!avail.available) {
         return false;
     }
 

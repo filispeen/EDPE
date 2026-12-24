@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dlss_nr_availability_logic.h"
 #include "gbuffer_inputs.h"
 
 #include <atomic>
@@ -266,9 +267,27 @@ public:
     void clearFaultAndRetry();
 
     // Probes whether user-staged nvngx_dlssnr.dll is discoverable on disk (read-only, no D3D12 init).
+    // Performs filesystem I/O; NEVER call per-frame in the render loop (use ensureAvailabilityCached / cachedAvailability).
     bool probeUserStagedLibrary(const std::string& requestedPath,
                                 std::string* outResolvedPath = nullptr,
                                 std::string* outVersion = nullptr) const;
+
+    // One-time thread-safe cached availability check (zero filesystem I/O after first call).
+    // Uses the exact same nvngx_dlssnr.dll search paths as the runtime and logs at most once if missing.
+    DlssNrAvailabilityInfo ensureAvailabilityCached(const std::string& requestedPath,
+                                                    bool isWineOrProton) const;
+
+    // Explicit re-probe (e.g. triggered by a user-initiated Retry button; never called per-frame).
+    DlssNrAvailabilityInfo refreshAvailabilityCache(const std::string& requestedPath,
+                                                    bool isWineOrProton) const;
+
+    // Pure read-only accessors for cached nvngx_dlssnr.dll availability (zero I/O, safe per-frame).
+    DlssNrAvailabilityInfo cachedAvailability() const;
+    bool isAvailabilityCached() const noexcept;
+    bool isLibraryAvailableFast() const noexcept;
+
+    // Deterministic test hook to inject cached availability without touching the filesystem.
+    void setCachedAvailabilityForTesting(const DlssNrAvailabilityInfo& info);
 
     // Releases only the active NGX Feature 18 handle while keeping D3D11D3D12Bridge and global
     // NGX device init alive so mid-session UI toggles never destroy/recreate ID3D12Device.
@@ -291,6 +310,10 @@ private:
     struct D3D11BridgeHost;
 
     void setUnavailableReasonLocked(const char* reason);
+    void updateCachedAvailabilityLocked(const DlssNrAvailabilityInfo& info) const;
+    DlssNrAvailabilityInfo probeAndStoreAvailabilityLocked(const std::string& requestedPath,
+                                                           bool isWineOrProton,
+                                                           bool allowInfoLog) const;
     void releaseActiveFeatureLocked();
     void cleanupPartialInitLocked(bool contextCreated, bool resourcesAllocated);
     bool loadUserStagedLibraryLocked(const std::string& requestedPath);
@@ -300,10 +323,17 @@ private:
                                        uint32_t renderHeight);
 
     mutable std::mutex mutex_;
+    mutable std::mutex availabilityMutex_;
     std::atomic<bool> processExiting_{false};
     std::atomic<bool> initialized_{false};
     std::atomic<bool> faulted_{false};
     std::atomic<bool> pendingReset_{true};
+    mutable std::atomic<bool> availabilityCached_{false};
+    mutable std::atomic<bool> libraryAvailableCached_{false};
+    mutable DlssNrAvailabilityInfo cachedAvailability_{
+        makeDlssNrAvailabilityInfo(DlssNrAvailabilityStatus::MissingDll)
+    };
+    mutable bool loggedAvailabilityOnce_{false};
 
     DlssNrRuntimeConfig config_{};
     DlssNrOps ops_{};

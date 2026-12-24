@@ -36,6 +36,7 @@
 #include "gbuffer_tracker.h"
 #include "gbuffer_debug_pass.h"
 #include "gbuffer_reactive_pass.h"
+#include "nvidia_dlss_nr_backend.h"
 #include "specular_aa_pass.h"
 #include "linear_blit_pass.h"
 #include "jitter_view_recorder.h"
@@ -11893,15 +11894,17 @@ static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context, unsigned long
     const bool wantReactive = cfg.gbufferReactiveMaskEnabled &&
                               edpe::UpscalerManager::instance().isReconstructionActive();
     const bool wantSpecularAa = cfg.gbufferSpecularAaEnabled;
-    if (!wantDebugView && !wantReactive && !wantSpecularAa) return;
+    const bool wantNr = cfg.neuralRenderingEnabled &&
+                        edpe::NvidiaDlssNrBackend::instance().isLibraryAvailableFast();
+    if (!wantDebugView && !wantReactive && !wantSpecularAa && !wantNr) return;
     edpe::GBufferEncodingProfile prof{};
     prof.normalEncoding = static_cast<edpe::GBufferNormalEncoding>(
         std::clamp(s_gbuffer_normal_encoding.load(std::memory_order_relaxed), 0, 3));
     s_gbuffer_tracker.setEncodingProfile(prof);
     const bool latched = s_gbuffer_tracker.latchAtPass10Exit(
         context, current_frame,
-        /*captureAlbedo=*/wantDebugView,
-        /*captureNormalsMaterial=*/wantDebugView || wantReactive || wantSpecularAa,
+        /*captureAlbedo=*/wantDebugView || wantNr,
+        /*captureNormalsMaterial=*/wantDebugView || wantReactive || wantSpecularAa || wantNr,
         s_emissive_rtv3_tex.Get(), s_emissive_rtv3_srv.Get(),
         motion_pass ? motion_pass->canonicalDepth() : nullptr);
     if (latched && wantSpecularAa && s_specular_aa_last_frame != current_frame && context) {
