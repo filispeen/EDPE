@@ -9699,7 +9699,7 @@ void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT co
                     context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
                 DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
                 edpe::SkinnedMotionTracker::ActiveOverride skinOverride;
-                if (immediate) {
+                if (immediate && s_inside_main_scene.load(std::memory_order_acquire)) {
                     s_skinned_motion.tryBeginSkinnedDraw(context, count, 1u, start, base, skinOverride);
                 }
                 forward(context, count, start, base);
@@ -10008,7 +10008,7 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
                     context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
                 DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
                 edpe::SkinnedMotionTracker::ActiveOverride skinOverride;
-                if (immediate) {
+                if (immediate && s_inside_main_scene.load(std::memory_order_acquire)) {
                     s_skinned_motion.tryBeginSkinnedDraw(context, index_count, instance_count, start_index, base_vertex, skinOverride);
                 }
                 forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
