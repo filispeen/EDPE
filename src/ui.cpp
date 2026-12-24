@@ -127,7 +127,7 @@ struct UiState {
     ImFont* font_proggy_forever = nullptr;
     edpe::ui_theme::FontSet fonts{};
     edpe::UiBlurPass blur_pass{};
-    int active_tab = edpe::kUiTabUpscaling; // 0=Upscaling & FPS, 1=HUD & Visuals, 2=Appearance, 3=Tuning (DEV), 4=Debug (DEV)
+    int active_tab = edpe::kUiTabUpscaling; // 0=Upscaling & FPS, 1=HUD & Visuals, 2=Appearance, 4=Debug (DEV=1 only)
     char drawer_filter[128]{};
     int builder_scope = 0; // 0=Both, 1=Menu, 2=HUD
     std::vector<TextureCaptureRequest> pending_captures;
@@ -2038,7 +2038,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             const ImVec2 winMax(winPos.x + winSize.x, winPos.y + winSize.y);
 
             const bool devMode = cfg.isDevModeEnabled();
-            ui.active_tab = edpe::sanitizeUiActiveTab(ui.active_tab, devMode, /*includeLegacyTuningTab=*/true);
+            ui.active_tab = edpe::sanitizeUiActiveTab(ui.active_tab, devMode);
 
             const float menuBaseFont = ImGui::GetStyle().FontSizeBase > 0.0f ? ImGui::GetStyle().FontSizeBase : 14.0f;
 
@@ -2101,19 +2101,18 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 ImGui::Dummy(ImVec2(0.0f, 4.0f * uiScale));
             }
 
-            // Tab definitions (Tuning & Debug strictly omitted when !devMode)
+            // Tab definitions (Debug strictly omitted when !devMode)
             struct TabItem { int id; const char* label; };
-            static constexpr TabItem kTabsAll[5] = {
+            static constexpr TabItem kTabsAll[4] = {
                 { edpe::kUiTabUpscaling,  "Upscaling & FPS" },
                 { edpe::kUiTabHudVisuals, "HUD & Visuals" },
                 { edpe::kUiTabAppearance, "Appearance" },
-                { edpe::kUiTabTuning,     "Tuning" },
                 { edpe::kUiTabDebug,      "Debug" },
             };
-            TabItem visibleTabs[5]{};
+            TabItem visibleTabs[4]{};
             int tabCount = 0;
-            for (int i = 0; i < 5; ++i) {
-                if (!edpe::isUiTabVisible(kTabsAll[i].id, devMode, /*includeLegacyTuningTab=*/true)) continue;
+            for (int i = 0; i < 4; ++i) {
+                if (!edpe::isUiTabVisible(kTabsAll[i].id, devMode)) continue;
                 visibleTabs[tabCount++] = kTabsAll[i];
             }
 
@@ -2280,6 +2279,69 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             bool dittosr_active = (upscaler.getBackend() == edpe::UpscalerBackend::DittoSr);
             bool intel_active = (upscaler.getBackend() == edpe::UpscalerBackend::IntelXess);
             const auto& cached_tel = edpe::PerfTracker::instance().getCachedTelemetry();
+
+            static std::string s_ui_reset_conflict;
+            auto drawKeybindRow = [&](edpe::KeybindAction action) {
+                const auto capturing = s_keybind_input.captureAction();
+                const auto& meta = edpe::keybindActionMeta(action);
+                const bool isCap = capturing.has_value() && *capturing == action;
+                const bool isDef = cfg.keybinds.isDefault(action);
+                const std::string bindStr = isCap
+                    ? "Press key..."
+                    : edpe::formatKeybind(cfg.keybinds.get(action));
+
+                ImGui::PushID(static_cast<int>(action));
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(meta.label);
+
+                const float resetW = isDef ? 0.0f : (ImGui::CalcTextSize("Reset").x + 14.0f * uiScale);
+                const float gap = isDef ? 0.0f : (4.0f * uiScale);
+                const float avail = ImGui::GetContentRegionAvail().x;
+                const float minBtnW = 96.0f * uiScale;
+                const float textBtnW = ImGui::CalcTextSize(bindStr.c_str()).x + 18.0f * uiScale;
+                const float maxBtnW = (std::max)(40.0f * uiScale, avail - gap - resetW);
+                const float btnW = (std::min)(maxBtnW, (std::max)(minBtnW, textBtnW));
+                const float rightGroupW = btnW + gap + resetW;
+                const float labelW = ImGui::CalcTextSize(meta.label).x;
+                if (avail > labelW + rightGroupW + 8.0f * uiScale) {
+                    ImGui::SameLine(ImGui::GetCursorPosX() + avail - rightGroupW);
+                }
+
+                if (isCap) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, pal.accentPrimary);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pal.accentPrimary);
+                    ImGui::PushStyleColor(ImGuiCol_Text, pal.textOnAccent);
+                }
+                if (ImGui::Button((bindStr + "##kb_btn").c_str(), ImVec2(btnW, 0.0f))) {
+                    s_ui_reset_conflict.clear();
+                    if (isCap) {
+                        s_keybind_input.cancelCapture();
+                    } else {
+                        s_keybind_input.startCapture(action);
+                    }
+                }
+                if (isCap) {
+                    ImGui::PopStyleColor(3);
+                }
+
+                if (!isDef) {
+                    ImGui::SameLine(0.0f, gap);
+                    if (ImGui::Button("Reset##kb_rst", ImVec2(resetW, 0.0f))) {
+                        s_ui_reset_conflict.clear();
+                        if (isCap) s_keybind_input.cancelCapture();
+                        if (const auto conflict = cfg.keybinds.findConflict(action, meta.defaultBind);
+                            conflict.has_value()) {
+                            s_ui_reset_conflict = edpe::formatKeybind(meta.defaultBind) +
+                                " is already bound to " + edpe::keybindActionMeta(*conflict).label;
+                        } else {
+                            cfg.keybinds.reset(action);
+                            s_keybind_input.clearStatus();
+                            cfg.save();
+                        }
+                    }
+                }
+                ImGui::PopID();
+            };
 
             // =========================================================================
             // TAB 1: UPSCALING & FPS
@@ -2689,15 +2751,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     case edpe::RenderScaleSource::kNone:
                                     default:                                 srcLabel = "Synced"; break;
                                     }
-                                    if (cfg.devMode) {
-                                        const char* presetLabel = (snap.preset == edpe::RenderScalePreset::kCustom)
-                                            ? "Custom"
-                                            : edpe::renderScalePresetName(snap.preset);
-                                        TextDisabledWrappedFmt("Synced (%s) | %s (%.2fx) | last switch %.1f ms",
-                                            srcLabel, presetLabel, snap.activeScale, snap.lastSwitchMs);
-                                    } else {
-                                        TextDisabledWrappedFmt("Synced with in-game Supersampling (%s)", srcLabel);
-                                    }
+                                    TextDisabledWrappedFmt("Synced with in-game Supersampling (%s)", srcLabel);
                                 }
                             } else if (snap.failed) {
                                 TextColoredWrapped(pal.statusWarn,
@@ -2749,13 +2803,6 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                         drsDiag.currentScale * 100.0f,
                                         drsDiag.cpuBoundHold ? " | CPU-bound hold" : "");
                                     drawLoadBar(loadFrac, ImGui::ColorConvertFloat4ToU32(loadCol), mStyle, uiScale);
-                                    if (cfg.devMode) {
-                                        TextDisabledWrappedFmt("DRS telemetry: %u down / %u up | range %.0f%%-%.0f%%",
-                                            drsDiag.switchesDown,
-                                            drsDiag.switchesUp,
-                                            drsDiag.minScale * 100.0f,
-                                            drsDiag.maxScale * 100.0f);
-                                    }
                                 } else {
                                     ImGui::TextColored(pal.statusWarn, "DRS Paused: %s",
                                         edpe::drsPauseReasonName(drsDiag.pauseReason));
@@ -3039,15 +3086,6 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             }
                             setItemTooltipAllowDisabled("Stores temporal history in RGB10A2 (half bandwidth) instead of RGBA16F.");
 
-                            if (cfg.devMode) {
-                                const char* ditto_dbg[] = { "Off", "Motion", "New Frame Share", "Stability", "Clip / Cut / Conf" };
-                                int curDbg = std::clamp(cfg.dittoSrDebugView, 0, 4);
-                                if (ImGui::Combo("DittoSR Debug View (DEV)", &curDbg, ditto_dbg, IM_ARRAYSIZE(ditto_dbg))) {
-                                    cfg.dittoSrDebugView = curDbg;
-                                    ContextCensusApplyDittoSrSettings();
-                                    cfg.save();
-                                }
-                            }
                         }
 
                         if (!backend_active) ImGui::BeginDisabled();
@@ -3182,18 +3220,6 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             setItemTooltipAllowDisabled(
                                 "Skips the D16 sun shadow cascade draws while sealed inside a closed hangar by clearing the shadow map to occluded depth.");
                             if (!cfg.optimizedStationsEnabled) ImGui::EndDisabled();
-                            if (cfg.devMode) {
-                                const auto st = edpe::station_opt::getDebugStatus();
-                                ImGui::TextDisabled(
-                                    "StationOpt: %s (%s) hooks=%d pad=0x%llX shell=0x%llX rigVeto=%llu shadowSkip=%llu",
-                                    st.sealed ? "Sealed" : "Unsealed",
-                                    edpe::station_opt::releaseReasonName(st.lastReason),
-                                    st.hooksInstalled ? 1 : 0,
-                                    static_cast<unsigned long long>(st.ownPadAddr),
-                                    static_cast<unsigned long long>(st.shellAddr),
-                                    static_cast<unsigned long long>(st.rigVetoes),
-                                    static_cast<unsigned long long>(st.shadowDrawsSkipped));
-                            }
                             ImGui::Unindent(14.0f * uiScale);
                         }
 
@@ -3225,132 +3251,6 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 ImGui::TextDisabled("Restart game to apply Sun Shadow Precision change.");
                             }
 
-                            if (cfg.devMode) {
-                                if (ImGui::CollapsingHeader("Pipeline & Shader Optimizations")) {
-                                    ImGui::Indent(14.0f * uiScale);
-
-                                    bool stateFilter = cfg.stateFilterEnabled;
-                                    if (toggleSwitch("Redundant Sampler State Filter", &stateFilter, mStyle.useSwitches, mStyle, uiScale)) {
-                                        cfg.stateFilterEnabled = stateFilter;
-                                        cfg.save();
-                                    }
-                                    setItemTooltipAllowDisabled(
-                                        "Filters redundant D3D11 PSSetSamplers binds on the immediate context (auto-disabled when a chained DXGI proxy is detected).");
-
-                                    auto syncShaderOpt = [&]() {
-                                        edpe::shader_opt::setEnabled(
-                                            cfg.deferredLightCullingEnabled,
-                                            cfg.fastVolumetricSpotsEnabled,
-                                            cfg.fastSsaoEnabled,
-                                            cfg.fastClusteredIblEnabled,
-                                            cfg.fastRingVolumetricsEnabled,
-                                            cfg.fastCockpitGlassEnabled);
-                                        cfg.save();
-                                    };
-
-                                    bool defLightCull = cfg.deferredLightCullingEnabled;
-                                    if (toggleSwitch("Deferred Tube Light Horizon Culling", &defLightCull, mStyle.useSwitches, mStyle, uiScale)) {
-                                        cfg.deferredLightCullingEnabled = defLightCull;
-                                        syncShaderOpt();
-                                    }
-                                    setItemTooltipAllowDisabled(
-                                        "Lossless early discard of back-facing pixels in deferred tube area light shading before capsule representative-point and GGX evaluation.");
-
-                                    bool fastVolSpots = cfg.fastVolumetricSpotsEnabled;
-                                    if (toggleSwitch("Fast Volumetric Spotlights (4-Step)", &fastVolSpots, mStyle.useSwitches, mStyle, uiScale)) {
-                                        cfg.fastVolumetricSpotsEnabled = fastVolSpots;
-                                        syncShaderOpt();
-                                    }
-                                    setItemTooltipAllowDisabled(
-                                        "Halves the inner raymarch step count (8 -> 4 midpoint steps) and simplifies axis projection in full-resolution volumetric spotlight fog.");
-
-                                    bool fastSsao = cfg.fastSsaoEnabled;
-                                    if (toggleSwitch("Fast SSAO (12-Tap Deinterleaved)", &fastSsao, mStyle.useSwitches, mStyle, uiScale)) {
-                                        cfg.fastSsaoEnabled = fastSsao;
-                                        syncShaderOpt();
-                                    }
-                                    setItemTooltipAllowDisabled(
-                                        "Reduces the deinterleaved SSAO compute kernel from 24 taps (3x4) to 12 midpoint taps (3x2) while preserving full radius and AO intensity.");
-
-                                    bool fastIbl = cfg.fastClusteredIblEnabled;
-                                    if (toggleSwitch("Fast Clustered IBL (Tetrahedral SH)", &fastIbl, mStyle.useSwitches, mStyle, uiScale)) {
-                                        cfg.fastClusteredIblEnabled = fastIbl;
-                                        syncShaderOpt();
-                                    }
-                                    setItemTooltipAllowDisabled(
-                                        "Replaces 8-corner trilinear SH irradiance probe interpolation with C0-continuous 4-corner tetrahedral interpolation in clustered deferred IBL, halving SH grid memory traffic.");
-
-                                    bool fastRingVol = cfg.fastRingVolumetricsEnabled;
-                                    if (toggleSwitch("Fast Ring Volumetrics", &fastRingVol, mStyle.useSwitches, mStyle, uiScale)) {
-                                        cfg.fastRingVolumetricsEnabled = fastRingVol;
-                                        syncShaderOpt();
-                                    }
-                                    setItemTooltipAllowDisabled(
-                                        "Optimizes quarter-res and full-res asteroid ring volumetric dust raymarchers with ray-miss early-out, zero-density shadow skip, 4-gather bilinear MSM, transmittance early termination, and a static Halton5 LUT.");
-
-                                    bool fastCockpitGlass = cfg.fastCockpitGlassEnabled;
-                                    if (toggleSwitch("Fast Cockpit Glass", &fastCockpitGlass, mStyle.useSwitches, mStyle, uiScale)) {
-                                        cfg.fastCockpitGlassEnabled = fastCockpitGlass;
-                                        syncShaderOpt();
-                                    }
-                                    setItemTooltipAllowDisabled(
-                                        "Replaces duplicated 16-gather bicubic B-spline MSM shadow lookups with a shared 4-gather bilinear MSM filter across up to 2 shadow cascades in cockpit canopy glass.");
-
-                                    bool amortizeC2 = cfg.amortizeSunShadowC2Enabled;
-                                    if (toggleSwitch("Amortize Far Sun Shadow (C2)", &amortizeC2, mStyle.useSwitches, mStyle, uiScale)) {
-                                        cfg.amortizeSunShadowC2Enabled = amortizeC2;
-                                        ContextCensusSetAmortizeSunShadowC2(cfg.amortizeSunShadowC2Enabled);
-                                        cfg.save();
-                                    }
-                                    setItemTooltipAllowDisabled(
-                                        "Adaptively caches and reuses the distant directional sun-shadow cascade (C2) via CopyResource + SV_Depth restore when near-stationary (1/4 rate), reverting immediately to full 1/1 updates during camera motion or turns. Near/mid cascades (C0/C1) always render every frame.");
-
-                                    bool skinClone = cfg.skinnedMotionCloneEnabled;
-                                    if (toggleSwitch("Skinned Motion VS Clone (Experimental)", &skinClone, mStyle.useSwitches, mStyle, uiScale)) {
-                                        cfg.skinnedMotionCloneEnabled = skinClone;
-                                        cfg.save();
-                                    }
-                                    setItemTooltipAllowDisabled(
-                                        "Clones skinned vertex shaders with bone palette SRV at t38 to evaluate previous-frame bone transforms at t108 (diagnostic/experimental; fail-open on unsupported shaders).");
-                                    if (cfg.skinnedMotionCloneEnabled) {
-                                        const auto smStats = ContextCensusGetSkinnedMotionStats();
-                                        TextDisabledWrappedFmt(
-                                            "SkinnedMotion: vs=%u/%u (ok/rej) | active=%llu | hits=%llu misses=%llu | faults=%u%s",
-                                            smStats.vsSupported,
-                                            smStats.vsUnsupported,
-                                            static_cast<unsigned long long>(smStats.drawsClonedActive),
-                                            static_cast<unsigned long long>(smStats.ringHits),
-                                            static_cast<unsigned long long>(smStats.ringMisses),
-                                            smStats.faultCount,
-                                            smStats.faultTripped ? " [TRIPPED]" : "");
-                                    }
-
-                                    const auto st = edpe::shader_opt::getStats();
-                                    ImGui::TextDisabled(
-                                        "ShaderOpt: compiled=0x%X failed=0x%X swaps=[tube=%llu vol=%llu ssao=%llu ibl=%llu]",
-                                        st.compiledMask,
-                                        st.failedMask,
-                                        static_cast<unsigned long long>(st.swaps[0]),
-                                        static_cast<unsigned long long>(st.swaps[1]),
-                                        static_cast<unsigned long long>(st.swaps[2]),
-                                        static_cast<unsigned long long>(st.swaps[3]));
-                                    ImGui::TextDisabled(
-                                        "  Phase2 swaps=[ringQ=%llu ringF=%llu glass=%llu]",
-                                        static_cast<unsigned long long>(st.swaps[4]),
-                                        static_cast<unsigned long long>(st.swaps[5]),
-                                        static_cast<unsigned long long>(st.swaps[6]));
-                                    const auto& visReg = edpe::vis02::ShadowAtlasUpgradeRegistry::instance();
-                                    ImGui::TextDisabled(
-                                        "ShadowAtlas: active=%s promoted=%zu companionRS=%zu copyMismatch=%d",
-                                        edpe::vis02::shadowAtlasPrecisionModeName(
-                                            edpe::vis02::sanitizeShadowAtlasPrecisionMode(cfg.shadowAtlasPrecisionActive)),
-                                        visReg.promotedTextureCount(),
-                                        visReg.companionRsCount(),
-                                        visReg.copyMismatchDetected() ? 1 : 0);
-
-                                    ImGui::Unindent(14.0f * uiScale);
-                                }
-                            }
                         }
 
                         if (!backend_active) ImGui::BeginDisabled();
@@ -4020,11 +3920,6 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 ShellExecuteA(nullptr, "open", dlUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                             }
                         }
-                        if (cfg.devMode) {
-                            if (ImGui::Button("Preview Update Popup (7s)")) {
-                                upd.triggerPreviewPopup(distSource);
-                            }
-                        }
                     }
                     endCard(mStyle, uiScale);
                 }
@@ -4036,7 +3931,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if ((isDrawer || ui.active_tab == 2)) {
                 const bool showPresetCard   = matchesFilter("preset theme slate amber high contrast sig hybrid minimal glass cockpit rtss sidebar");
                 const bool showHudScaleCard = matchesFilter("performance hud overlay scaling position grid f7 scale");
-                const bool showKeybindsCard = matchesFilter("keybinds hotkeys shortcuts rebind menu hud update jitter jump trap f5 f7 f1 f9");
+                const bool showKeybindsCard = matchesFilter("keybinds hotkeys shortcuts rebind menu hud update f5 f7 f1");
                 const bool showBuilderCard  = matchesFilter("appearance builder layout corners radius border blur font scanlines switches hud blocks");
                 const bool showColorsCard   = matchesFilter("color accent background opacity overlay hud linked separate theme frost");
                 drawDrawerSection("APPEARANCE", showPresetCard || showHudScaleCard || showKeybindsCard || showBuilderCard || showColorsCard);
@@ -4117,80 +4012,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                   allDefaults ? "Default" : "Custom",
                                   allDefaults ? pal.textMuted : pal.accentPrimary)) {
                         const auto capturing = s_keybind_input.captureAction();
-                        static std::string s_ui_reset_conflict;
-
-                        auto drawKeybindRow = [&](edpe::KeybindAction action) {
-                            const auto& meta = edpe::keybindActionMeta(action);
-                            const bool isCap = capturing.has_value() && *capturing == action;
-                            const bool isDef = cfg.keybinds.isDefault(action);
-                            const std::string bindStr = isCap
-                                ? "Press key..."
-                                : edpe::formatKeybind(cfg.keybinds.get(action));
-
-                            ImGui::PushID(static_cast<int>(action));
-                            ImGui::AlignTextToFramePadding();
-                            ImGui::TextUnformatted(meta.label);
-
-                            const float resetW = isDef ? 0.0f : (ImGui::CalcTextSize("Reset").x + 14.0f * uiScale);
-                            const float gap = isDef ? 0.0f : (4.0f * uiScale);
-                            const float avail = ImGui::GetContentRegionAvail().x;
-                            const float minBtnW = 96.0f * uiScale;
-                            const float textBtnW = ImGui::CalcTextSize(bindStr.c_str()).x + 18.0f * uiScale;
-                            const float maxBtnW = (std::max)(40.0f * uiScale, avail - gap - resetW);
-                            const float btnW = (std::min)(maxBtnW, (std::max)(minBtnW, textBtnW));
-                            const float rightGroupW = btnW + gap + resetW;
-                            const float labelW = ImGui::CalcTextSize(meta.label).x;
-                            if (avail > labelW + rightGroupW + 8.0f * uiScale) {
-                                ImGui::SameLine(ImGui::GetCursorPosX() + avail - rightGroupW);
-                            }
-
-                            if (isCap) {
-                                ImGui::PushStyleColor(ImGuiCol_Button, pal.accentPrimary);
-                                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pal.accentPrimary);
-                                ImGui::PushStyleColor(ImGuiCol_Text, pal.textOnAccent);
-                            }
-                            if (ImGui::Button((bindStr + "##kb_btn").c_str(), ImVec2(btnW, 0.0f))) {
-                                s_ui_reset_conflict.clear();
-                                if (isCap) {
-                                    s_keybind_input.cancelCapture();
-                                } else {
-                                    s_keybind_input.startCapture(action);
-                                }
-                            }
-                            if (isCap) {
-                                ImGui::PopStyleColor(3);
-                            }
-
-                            if (!isDef) {
-                                ImGui::SameLine(0.0f, gap);
-                                if (ImGui::Button("Reset##kb_rst", ImVec2(resetW, 0.0f))) {
-                                    s_ui_reset_conflict.clear();
-                                    if (isCap) s_keybind_input.cancelCapture();
-                                    if (const auto conflict = cfg.keybinds.findConflict(action, meta.defaultBind);
-                                        conflict.has_value()) {
-                                        s_ui_reset_conflict = edpe::formatKeybind(meta.defaultBind) +
-                                            " is already bound to " + edpe::keybindActionMeta(*conflict).label;
-                                    } else {
-                                        cfg.keybinds.reset(action);
-                                        s_keybind_input.clearStatus();
-                                        cfg.save();
-                                    }
-                                }
-                            }
-                            ImGui::PopID();
-                        };
-
                         drawKeybindRow(edpe::KeybindAction::ToggleMenu);
                         drawKeybindRow(edpe::KeybindAction::TogglePerfHud);
                         drawKeybindRow(edpe::KeybindAction::OpenUpdatePage);
-
-                        if (cfg.devMode) {
-                            ImGui::Spacing();
-                            ImGui::Separator();
-                            ImGui::Spacing();
-                            drawKeybindRow(edpe::KeybindAction::ToggleJitterRecord);
-                            drawKeybindRow(edpe::KeybindAction::JumpTrapManualDump);
-                        }
 
                         if (capturing.has_value()) {
                             ImGui::Spacing();
@@ -4510,338 +4334,525 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             }
 
             // =========================================================================
-            // TAB 4: TUNING (STRICTLY DEV=1 ONLY)
-            // =========================================================================
-            if (devMode && (isDrawer || ui.active_tab == edpe::kUiTabTuning)) {
-                const bool showTaaTuneCard = matchesFilter("taav2 tuning alpha gamma rcas aniso debug view");
-                const bool showJitterTuneCard = matchesFilter("jitter halton phase cycle route audit log");
-                const bool showMotionTuneCard = matchesFilter("motion vectors residual flow rtv3 emissive reactive scale");
-                drawDrawerSection("TUNING", showTaaTuneCard || showJitterTuneCard || showMotionTuneCard);
-
-                if (showTaaTuneCard) {
-                    if (isDrawer) ++drawerMatchedCards;
-                    if (beginCard("card_taav2_tune", "TAAv2 Tuning & Debug", mStyle, uiScale)) {
-                        bool taaChanged = false;
-                        bool taaSaveNow = false;
-                        taaChanged |= sliderFloat("Min Alpha", &cfg.taaMinAlpha, 0.01f, 0.25f, "%.3f", mStyle, uiScale);
-                        if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
-                        taaChanged |= sliderFloat("Max Alpha", &cfg.taaMaxAlpha, 0.05f, 0.60f, "%.2f", mStyle, uiScale);
-                        if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
-                        taaChanged |= sliderFloat("Base Gamma", &cfg.taaBaseGamma, 0.50f, 2.50f, "%.2f", mStyle, uiScale);
-                        if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
-                        taaChanged |= sliderFloat("Lock Max Gamma", &cfg.taaLockMaxGamma, 1.00f, 3.50f, "%.2f", mStyle, uiScale);
-                        if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
-                        taaChanged |= sliderFloat("RCAS Sharpness", &cfg.taaRcasSharpness, 0.0f, 1.0f, "%.2f", mStyle, uiScale);
-                        if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
-
-                        if (toggleSwitch("Force 16x Anisotropic Filtering (TAA)", &cfg.taaForceAniso16x, mStyle.useSwitches, mStyle, uiScale)) {
-                            taaChanged = true;
-                            taaSaveNow = true;
-                        }
-                        const char* taaDebugItems[] = {
-                            "0: Off", "1: Disocclusion", "2: ThinFeatureLock", "3: LumaInstability", "4: SampleCount"
-                        };
-                        if (ImGui::Combo("TAA Debug View", &cfg.taaDebugView, taaDebugItems, IM_ARRAYSIZE(taaDebugItems))) {
-                            taaChanged = true;
-                            taaSaveNow = true;
-                        }
-                        if (ImGui::Button("Reset TAAv2 Defaults")) {
-                            cfg.taaMinAlpha = 0.045f;
-                            cfg.taaMaxAlpha = 0.25f;
-                            cfg.taaBaseGamma = 1.25f;
-                            cfg.taaLockMaxGamma = 2.25f;
-                            cfg.taaRcasSharpness = 0.30f;
-                            cfg.taaForceAniso16x = true;
-                            cfg.taaDebugView = 0;
-                            taaChanged = true;
-                            taaSaveNow = true;
-                        }
-                        if (taaChanged) {
-                            cfg.taaMinAlpha = std::clamp(cfg.taaMinAlpha, 0.01f, 0.25f);
-                            cfg.taaMaxAlpha = std::clamp(cfg.taaMaxAlpha, cfg.taaMinAlpha, 0.60f);
-                            cfg.taaBaseGamma = std::clamp(cfg.taaBaseGamma, 0.50f, 2.50f);
-                            cfg.taaLockMaxGamma = std::clamp(cfg.taaLockMaxGamma, cfg.taaBaseGamma, 3.50f);
-                            cfg.taaRcasSharpness = std::clamp(cfg.taaRcasSharpness, 0.0f, 1.0f);
-                            cfg.taaDebugView = std::clamp(cfg.taaDebugView, 0, 4);
-                            ContextCensusApplyTaaSettings();
-                        }
-                        if (taaSaveNow) cfg.save();
-                    }
-                    endCard(mStyle, uiScale);
-                }
-
-                if (showJitterTuneCard) {
-                    if (isDrawer) ++drawerMatchedCards;
-                    if (beginCard("card_jitter_tune", "Jitter & Telemetry Tuning", mStyle, uiScale)) {
-                        bool jitter_enabled = ContextCensusGetJitterEnabled();
-                        if (toggleSwitch("Enable Projection Jitter (Halton 2,3)", &jitter_enabled, mStyle.useSwitches, mStyle, uiScale)) {
-                            ContextCensusSetJitterEnabled(jitter_enabled);
-                            cfg.jitterEnabled = jitter_enabled;
-                            cfg.save();
-                        }
-                        bool jitter_override = ContextCensusGetJitterTestOverride();
-                        if (toggleSwitch("Force Jitter test override (subpixel vibration test)", &jitter_override, mStyle.useSwitches, mStyle, uiScale)) {
-                            ContextCensusSetJitterTestOverride(jitter_override);
-                        }
-
-                        bool j_inv_x = ContextCensusGetJitterInvertX();
-                        if (toggleSwitch("Invert Jitter X (pass -JitterX to DLSS)", &j_inv_x, mStyle.useSwitches, mStyle, uiScale)) {
-                            ContextCensusSetJitterInvertX(j_inv_x);
-                            cfg.save();
-                        }
-                        bool j_inv_y = ContextCensusGetJitterInvertY();
-                        if (toggleSwitch("Invert Jitter Y (pass -JitterY to DLSS)", &j_inv_y, mStyle.useSwitches, mStyle, uiScale)) {
-                            ContextCensusSetJitterInvertY(j_inv_y);
-                            cfg.save();
-                        }
-
-                        bool j_swap = ContextCensusGetJitterSwapXY();
-                        if (toggleSwitch("Swap Jitter X/Y", &j_swap, mStyle.useSwitches, mStyle, uiScale)) {
-                            ContextCensusSetJitterSwapXY(j_swap);
-                            cfg.save();
-                        }
-
-                        float j_scale = ContextCensusGetJitterScale();
-                        if (sliderFloat("Jitter Scale", &j_scale, 0.0f, 2.0f, "%.2f", mStyle, uiScale)) {
-                            ContextCensusSetJitterScale(j_scale);
-                        }
-                        if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
-                        ImGui::SetItemTooltip("1.0 = standard, 0.0 = disable");
-
-                        int j_phases = static_cast<int>(ContextCensusGetJitterPhaseCount());
-                        if (sliderInt("Jitter Phase Cycle", &j_phases, 0, 128, "%d", mStyle, uiScale)) {
-                            ContextCensusSetJitterPhaseCount(static_cast<unsigned>(j_phases));
-                        }
-                        if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
-                        ImGui::SetItemTooltip("Base Halton (2,3) cycle (effective phases = clamp(max(base, ceil(8*scale^2)), 8, max(64, min))). AMD FSR automatically uses ffxFsr3UpscalerGetJitterPhaseCount (8*scale^2) to match FSR 3.1.2's internal sequence length.");
-                        ImGui::TextDisabled("Active jitter cycle: %u phases", ContextCensusGetActiveJitterPhaseCount());
-
-                        const char* jitter_mode_items[] = { "Auto (Upstream -> D3D11)", "D3D11 CB Only", "Upstream Cobra Hook" };
-                        int j_mode = ContextCensusGetJitterMode();
-                        if (ImGui::Combo("Jitter Route", &j_mode, jitter_mode_items, 3)) {
-                            ContextCensusSetJitterMode(j_mode);
-                            cfg.jitterMode = j_mode;
-                            cfg.save();
-                        }
-                        unsigned long long auditChecked = 0, auditMismatched = 0;
-                        float auditErrNdc = 0.0f;
-                        ContextCensusGetPhaseAuditStats(&auditChecked, &auditMismatched, &auditErrNdc);
-                        ImGui::TextDisabled("Active route: %s | Phase audit: %llu checked, %llu mismatched (err=%.2e)",
-                            ContextCensusGetActiveJitterRouteName(), auditChecked, auditMismatched, auditErrNdc);
-
-                        ImGui::Separator();
-                        ImGui::Text("Jitter Telemetry (jitter.log)");
-                        auto& jlogger = edpe::JitterLogger::instance();
-                        bool jlog_enabled = jlogger.isLoggingEnabled();
-                        if (toggleSwitch("Enable jitter.log Recording", &jlog_enabled, mStyle.useSwitches, mStyle, uiScale)) {
-                            cfg.jitterLogEnabled = jlog_enabled;
-                            jlogger.setLoggingEnabled(jlog_enabled);
-                            cfg.save();
-                        }
-                        ImGui::SetItemTooltip("Records subpixel jitter and camera telemetry to jitter.log in the game directory.");
-
-                        int jlog_interval = static_cast<int>(jlogger.getSampleInterval());
-                        if (sliderInt("Log Every N Frames", &jlog_interval, 1, 120, "%d frames", mStyle, uiScale)) {
-                            const uint32_t clamped_interval = static_cast<uint32_t>(std::clamp(jlog_interval, 1, 600));
-                            cfg.jitterLogInterval = clamped_interval;
-                            jlogger.setSampleInterval(clamped_interval);
-                        }
-                        if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
-                        ImGui::SetItemTooltip("Higher values reduce telemetry overhead (e.g. 10 = log every 10th frame; scene cuts are always logged).");
-
-                        ImGui::TextDisabled("Presets:");
-                        ImGui::SameLine();
-                        const int presets[] = { 1, 5, 10, 30, 60 };
-                        for (int i = 0; i < 5; ++i) {
-                            if (i > 0) ImGui::SameLine();
-                            char label[16];
-                            std::snprintf(label, sizeof(label), "%df", presets[i]);
-                            if (ImGui::SmallButton(label)) {
-                                cfg.jitterLogInterval = static_cast<unsigned>(presets[i]);
-                                jlogger.setSampleInterval(cfg.jitterLogInterval);
-                                cfg.save();
-                            }
-                        }
-
-                        int jlog_flush_ms = static_cast<int>(jlogger.getFlushIntervalMs());
-                        if (sliderInt("Disk Flush Interval", &jlog_flush_ms, 250, 5000, "%d ms", mStyle, uiScale)) {
-                            const uint32_t clamped_flush = static_cast<uint32_t>(std::clamp(jlog_flush_ms, 100, 10000));
-                            cfg.jitterLogFlushMs = clamped_flush;
-                            jlogger.setFlushIntervalMs(clamped_flush);
-                        }
-                        if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
-                        ImGui::SetItemTooltip("How often the background writer flushes buffered telemetry rows to disk.");
-
-                        ImGui::TextDisabled("Rows written: %u", jlogger.getWrittenRowCount());
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Flush Now")) jlogger.flush();
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Clear jitter.log")) jlogger.clearFile();
-                    }
-                    endCard(mStyle, uiScale);
-                }
-
-                if (showMotionTuneCard) {
-                    if (isDrawer) ++drawerMatchedCards;
-                    if (beginCard("card_motion_tune", "Motion Vectors Tuning", mStyle, uiScale)) {
-                        bool zero_mv = ContextCensusGetZeroMotion();
-                        if (toggleSwitch("Zero Motion Vectors (Force stationary 0,0)", &zero_mv, mStyle.useSwitches, mStyle, uiScale)) {
-                            ContextCensusSetZeroMotion(zero_mv);
-                            cfg.save();
-                        }
-                        bool m_inv_x = ContextCensusGetMotionInvertX();
-                        if (toggleSwitch("Invert Motion X", &m_inv_x, mStyle.useSwitches, mStyle, uiScale)) {
-                            ContextCensusSetMotionInvertX(m_inv_x);
-                            cfg.save();
-                        }
-                        if (ImGui::GetContentRegionAvail().x >= 160.0f * uiScale) {
-                            ImGui::SameLine();
-                        }
-                        bool m_inv_y = ContextCensusGetMotionInvertY();
-                        if (toggleSwitch("Invert Motion Y", &m_inv_y, mStyle.useSwitches, mStyle, uiScale)) {
-                            ContextCensusSetMotionInvertY(m_inv_y);
-                            cfg.save();
-                        }
-                        float m_scale = ContextCensusGetMotionScale();
-                        if (sliderFloat("Motion Scale", &m_scale, 0.0f, 2.0f, "%.2f", mStyle, uiScale)) {
-                            ContextCensusSetMotionScale(m_scale);
-                        }
-                        if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
-
-                        ImGui::Separator();
-                        bool rflow_en = ContextCensusGetResidualFlowEnabled();
-                        if (toggleSwitch("Residual Optical Flow (Unvectored Objects)", &rflow_en, mStyle.useSwitches, mStyle, uiScale)) {
-                            ContextCensusSetResidualFlowEnabled(rflow_en);
-                            cfg.save();
-                        }
-                        bool rtv3_en = ContextCensusGetEmissiveReactiveEnabled();
-                        if (toggleSwitch("RTV3 Emissive Reactive Mask (Thrusters/Lasers)", &rtv3_en, mStyle.useSwitches, mStyle, uiScale)) {
-                            ContextCensusSetEmissiveReactiveEnabled(rtv3_en);
-                            cfg.save();
-                        }
-                        if (!rtv3_en) ImGui::BeginDisabled();
-                        float rtv3_scale = ContextCensusGetEmissiveReactiveScale();
-                        if (sliderFloat("Emissive Reactive Strength", &rtv3_scale, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
-                            ContextCensusSetEmissiveReactiveScale(rtv3_scale);
-                        }
-                        if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
-                        if (!rtv3_en) ImGui::EndDisabled();
-
-                        bool flowRan = false, rtv3Active = false;
-                        uint32_t celCount = 0;
-                        ContextCensusGetMotionEnhancementStatus(&flowRan, &rtv3Active, &celCount);
-                        const char* flowStatus = flowRan ? "ON" :
-                            (rflow_en && nvidia_active) ? "OFF (DLSS native)" :
-                            (rflow_en && basic_taa_active) ? "OFF (Basic TAA)" : "OFF";
-                        if (edpe::Profiler::instance().isEnabled()) {
-                            const float flowMs = edpe::Profiler::instance().getGpuAvgMs(edpe::GpuProfileZone::ResidualFlow);
-                            ImGui::TextDisabled("Active: Flow=%s (%.3f ms) | RTV3=%s | Celestial=%u",
-                                flowStatus, flowMs, rtv3Active ? "ON" : "OFF", celCount);
-                        } else {
-                            ImGui::TextDisabled("Active: Flow=%s | RTV3=%s | Celestial=%u",
-                                flowStatus, rtv3Active ? "ON" : "OFF", celCount);
-                        }
-
-                        ImGui::TextDisabled("All tuning settings auto-save to edpe.ini");
-                    }
-                    endCard(mStyle, uiScale);
-                }
-            }
-
-            // =========================================================================
-            // TAB 5: DEBUG (STRICTLY DEV=1 ONLY)
+            // TAB 4: DEBUG (STRICTLY DEV=1 ONLY)
             // =========================================================================
             if (devMode && (isDrawer || ui.active_tab == edpe::kUiTabDebug)) {
                 auto& rdoc = edpe::RenderDocBridge::instance();
                 rdoc.refresh();
-                const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg dlss-g diagnostics depth separation camerafar hudless lifecycle mvec scale proj fence");
-                const bool showDbgKeysCard = matchesFilter("profiler keybinds shortcuts f5 f7 f9");
-                const bool showRdocCard = (rdoc.isAvailable() || rdoc.isVulkanLayerActive() || cfg.devMode) &&
-                    matchesFilter("renderdoc capture annotations vulkan replay");
-                const bool showCapturesCard = cfg.devMode && matchesFilter("screenshot comparison capture dsv depth motion hud snapshot");
-                drawDrawerSection("DEBUG", showDbgViewCard || showDbgKeysCard || showRdocCard || showCapturesCard);
+                const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg dlss-g dittosr diagnostics depth separation camerafar hudless lifecycle mvec scale proj fence");
+                const bool showPipelineCard = matchesFilter("pipeline shader optimizations sampler state filter tube light volumetric ssao ibl ring cockpit glass shadow cascade amortize skinned motion clone station opt drs render scale");
+                const bool showTuningCard = matchesFilter("taav2 tuning alpha gamma rcas aniso jitter halton phase cycle route audit log motion vectors residual flow rtv3 emissive reactive scale");
+                const bool showDbgKeysCard = matchesFilter("profiler telemetry latency reflex flash pacing plat-03 d3d12 bridge keybinds shortcuts f5 f7 f9");
+                const bool showRdocCard = matchesFilter("renderdoc capture annotations vulkan replay");
+                const bool showCapturesCard = matchesFilter("screenshot comparison capture dsv depth motion hud snapshot");
+                const bool showTestControlsCard = matchesFilter("test controls preview update popup keybinds jitter record jump trap f9");
+                drawDrawerSection("DEBUG",
+                    showDbgViewCard || showPipelineCard || showTuningCard ||
+                    showDbgKeysCard || showRdocCard || showCapturesCard || showTestControlsCard);
 
                 if (showDbgViewCard) {
                     if (isDrawer) ++drawerMatchedCards;
-                    if (beginCard("card_dbg_view", "Debug View", mStyle, uiScale)) {
-                        const auto fgTelemetry = edpe::FgRuntime::instance().telemetry();
-                        const edpe::FrameGenerationBackend fgBackendForDebug =
-                            (fgTelemetry.activeBackend != edpe::FrameGenerationBackend::Off)
-                                ? fgTelemetry.activeBackend
-                                : fgTelemetry.configuredBackend;
-                        const char* fg_debug_label = "FG Debug View (DEV)";
-                        if (fgBackendForDebug == edpe::FrameGenerationBackend::AmdFsrFg) {
-                            fg_debug_label = "FSR FG Debug View (DEV)";
-                        } else if (fgBackendForDebug == edpe::FrameGenerationBackend::NvidiaDlssG) {
-                            fg_debug_label = "DLSS-G Debug View (DEV)";
-                        }
-                        const char* debug_view_items_dev[] = {
-                            "None", "Subpixel Jitter", "Motion Class (DEV)", fg_debug_label
-                        };
-                        const char* debug_view_items_user[] = {
-                            "None", "Subpixel Jitter"
-                        };
-                        int current_debug_view = 0;
-                        if (ContextCensusGetJitterDebugView()) current_debug_view = 1;
-                        else if (cfg.devMode && ContextCensusGetMotionClassDebugView()) current_debug_view = 2;
-                        else if (cfg.devMode && edpe::FgRuntime::instance().fgDebugView()) current_debug_view = 3;
+                    ImGui::PushID("dbg_views");
+                    if (beginCard("card_dbg_view", "Debug Views & Visualizers", mStyle, uiScale)) {
+                        if (ImGui::CollapsingHeader("Overlay & Upscaler Debug Views", ImGuiTreeNodeFlags_DefaultOpen)) {
+                            const auto fgTelemetry = edpe::FgRuntime::instance().telemetry();
+                            const edpe::FrameGenerationBackend fgBackendForDebug =
+                                (fgTelemetry.activeBackend != edpe::FrameGenerationBackend::Off)
+                                    ? fgTelemetry.activeBackend
+                                    : fgTelemetry.configuredBackend;
+                            const char* fg_debug_label = "FG Debug View (DEV)";
+                            if (fgBackendForDebug == edpe::FrameGenerationBackend::AmdFsrFg) {
+                                fg_debug_label = "FSR FG Debug View (DEV)";
+                            } else if (fgBackendForDebug == edpe::FrameGenerationBackend::NvidiaDlssG) {
+                                fg_debug_label = "DLSS-G Debug View (DEV)";
+                            }
+                            const char* debug_view_items[] = {
+                                "None", "Subpixel Jitter", "Motion Class (DEV)", fg_debug_label
+                            };
+                            int current_debug_view = 0;
+                            if (ContextCensusGetJitterDebugView()) current_debug_view = 1;
+                            else if (ContextCensusGetMotionClassDebugView()) current_debug_view = 2;
+                            else if (edpe::FgRuntime::instance().fgDebugView()) current_debug_view = 3;
 
-                        const char* const* items = cfg.devMode ? debug_view_items_dev : debug_view_items_user;
-                        const int item_count = cfg.devMode ? IM_ARRAYSIZE(debug_view_items_dev) : IM_ARRAYSIZE(debug_view_items_user);
-                        if (ImGui::Combo("Debug view", &current_debug_view, items, item_count)) {
-                            const bool enable_jitter_debug = (current_debug_view == 1);
-                            const bool enable_mc_debug = cfg.devMode && (current_debug_view == 2);
-                            const bool enable_fg_debug = cfg.devMode && (current_debug_view == 3);
-                            ContextCensusSetHudDebugView(false);
-                            ContextCensusSetJitterDebugView(enable_jitter_debug);
-                            ContextCensusSetMotionClassDebugView(enable_mc_debug);
-                            edpe::FgRuntime::instance().setFgDebugView(enable_fg_debug);
-                        }
-                        if (cfg.devMode && edpe::FgRuntime::instance().fgDebugView()) {
-                            if (fgBackendForDebug == edpe::FrameGenerationBackend::NvidiaDlssG) {
-                                TextDisabledWrapped("Displays NVIDIA DLSS-G debug view (eShowOnlyInterpolatedFrame: presents only AI-interpolated frames to isolate Frame Generation artifacts).");
-                            } else if (fgBackendForDebug == edpe::FrameGenerationBackend::AmdFsrFg) {
-                                TextDisabledWrapped("Displays AMD FSR Frame Generation internal 4-quadrant debug view (Dilated Game MVs, Optical Flow, Disocclusion/Inpainting Mask, Interpolated Output).");
-                            } else {
-                                TextDisabledWrapped("FG Debug View is selected, but Frame Generation is Off. Enable AMD FSR FG or NVIDIA DLSS-G to display its debug view.");
+                            if (ImGui::Combo("Debug view", &current_debug_view, debug_view_items, IM_ARRAYSIZE(debug_view_items))) {
+                                const bool enable_jitter_debug = (current_debug_view == 1);
+                                const bool enable_mc_debug = (current_debug_view == 2);
+                                const bool enable_fg_debug = (current_debug_view == 3);
+                                ContextCensusSetHudDebugView(false);
+                                ContextCensusSetJitterDebugView(enable_jitter_debug);
+                                ContextCensusSetMotionClassDebugView(enable_mc_debug);
+                                edpe::FgRuntime::instance().setFgDebugView(enable_fg_debug);
                             }
-                        } else if (cfg.devMode && ContextCensusGetMotionClassDebugView()) {
-                            TextDisabledWrapped("Color-codes MotionPass OutClass: Sky (blue), World (green), CockpitStatic (amber), Disoccluded (red), Weapon (cyan), Celestial (violet), OffscreenFG (magenta), Reset (white).");
-                            uint32_t counts[8]{};
-                            uint32_t total = 0;
-                            if (ContextCensusGetMotionClassStats(counts, &total) && total > 0) {
-                                static const char* const kClassNames[8] = {
-                                    "Sky", "World", "CockpitStatic", "Disoccluded",
-                                    "Weapon", "Celestial", "OffscreenFG", "Reset"
-                                };
-                                const float inv = 100.0f / static_cast<float>(total);
-                                for (int i = 0; i < 8; ++i) {
-                                    ImGui::Text("%s: %.1f%% (%u)", kClassNames[i], counts[i] * inv, counts[i]);
+                            if (edpe::FgRuntime::instance().fgDebugView()) {
+                                if (fgBackendForDebug == edpe::FrameGenerationBackend::NvidiaDlssG) {
+                                    TextDisabledWrapped("Displays NVIDIA DLSS-G debug view (eShowOnlyInterpolatedFrame: presents only AI-interpolated frames to isolate Frame Generation artifacts).");
+                                } else if (fgBackendForDebug == edpe::FrameGenerationBackend::AmdFsrFg) {
+                                    TextDisabledWrapped("Displays AMD FSR Frame Generation internal 4-quadrant debug view (Dilated Game MVs, Optical Flow, Disocclusion/Inpainting Mask, Interpolated Output).");
+                                } else {
+                                    TextDisabledWrapped("FG Debug View is selected, but Frame Generation is Off. Enable AMD FSR FG or NVIDIA DLSS-G to display its debug view.");
                                 }
-                                const uint32_t refusals = counts[2] + counts[3] + counts[7];
-                                ImGui::TextDisabled("Refusals (CockpitStatic+Disoccluded+Reset): %.1f%%", refusals * inv);
+                            } else if (ContextCensusGetMotionClassDebugView()) {
+                                TextDisabledWrapped("Color-codes MotionPass OutClass: Sky (blue), World (green), CockpitStatic (amber), Disoccluded (red), Weapon (cyan), Celestial (violet), OffscreenFG (magenta), Reset (white).");
+                                uint32_t counts[8]{};
+                                uint32_t total = 0;
+                                if (ContextCensusGetMotionClassStats(counts, &total) && total > 0) {
+                                    static const char* const kClassNames[8] = {
+                                        "Sky", "World", "CockpitStatic", "Disoccluded",
+                                        "Weapon", "Celestial", "OffscreenFG", "Reset"
+                                    };
+                                    const float inv = 100.0f / static_cast<float>(total);
+                                    for (int i = 0; i < 8; ++i) {
+                                        ImGui::Text("%s: %.1f%% (%u)", kClassNames[i], counts[i] * inv, counts[i]);
+                                    }
+                                    const uint32_t refusals = counts[2] + counts[3] + counts[7];
+                                    ImGui::TextDisabled("Refusals (CockpitStatic+Disoccluded+Reset): %.1f%%", refusals * inv);
+                                }
+                            } else if (current_debug_view == 1) {
+                                TextDisabledWrapped("Dims and desaturates the game view while highlighting subpixel jitter pixels in green.");
+                            } else {
+                                ImGui::TextDisabled("No debug view active.");
                             }
-                        } else if (current_debug_view == 1) {
-                            TextDisabledWrapped("Dims and desaturates the game view while highlighting subpixel jitter pixels in green.");
-                        } else {
-                            ImGui::TextDisabled("No debug view active.");
+
+                            ImGui::Spacing();
+                            ImGui::Separator();
+                            ImGui::Spacing();
+
+                            const char* ditto_dbg[] = { "Off", "Motion", "New Frame Share", "Stability", "Clip / Cut / Conf" };
+                            int curDittoDbg = std::clamp(cfg.dittoSrDebugView, 0, 4);
+                            if (ImGui::Combo("DittoSR Debug View (DEV)", &curDittoDbg, ditto_dbg, IM_ARRAYSIZE(ditto_dbg))) {
+                                cfg.dittoSrDebugView = curDittoDbg;
+                                ContextCensusApplyDittoSrSettings();
+                                cfg.save();
+                            }
+                            if (!dittosr_active) {
+                                ImGui::TextDisabled("Select DittoSR as the active upscaler to view DittoSR debug output.");
+                            }
                         }
                     }
                     endCard(mStyle, uiScale);
+                    ImGui::PopID();
+                }
+
+                if (showPipelineCard) {
+                    if (isDrawer) ++drawerMatchedCards;
+                    ImGui::PushID("dbg_pipeline");
+                    if (beginCard("card_dbg_pipeline", "Pipeline, Shaders & Hooks", mStyle, uiScale)) {
+                        if (ImGui::CollapsingHeader("Pipeline & Shader Optimizations")) {
+                            ImGui::Indent(14.0f * uiScale);
+
+                            bool stateFilter = cfg.stateFilterEnabled;
+                            if (toggleSwitch("Redundant Sampler State Filter", &stateFilter, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.stateFilterEnabled = stateFilter;
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Filters redundant D3D11 PSSetSamplers binds on the immediate context (auto-disabled when a chained DXGI proxy is detected).");
+
+                            auto syncShaderOpt = [&]() {
+                                edpe::shader_opt::setEnabled(
+                                    cfg.deferredLightCullingEnabled,
+                                    cfg.fastVolumetricSpotsEnabled,
+                                    cfg.fastSsaoEnabled,
+                                    cfg.fastClusteredIblEnabled,
+                                    cfg.fastRingVolumetricsEnabled,
+                                    cfg.fastCockpitGlassEnabled);
+                                cfg.save();
+                            };
+
+                            bool defLightCull = cfg.deferredLightCullingEnabled;
+                            if (toggleSwitch("Deferred Tube Light Horizon Culling", &defLightCull, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.deferredLightCullingEnabled = defLightCull;
+                                syncShaderOpt();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Lossless early discard of back-facing pixels in deferred tube area light shading before capsule representative-point and GGX evaluation.");
+
+                            bool fastVolSpots = cfg.fastVolumetricSpotsEnabled;
+                            if (toggleSwitch("Fast Volumetric Spotlights (4-Step)", &fastVolSpots, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.fastVolumetricSpotsEnabled = fastVolSpots;
+                                syncShaderOpt();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Halves the inner raymarch step count (8 -> 4 midpoint steps) and simplifies axis projection in full-resolution volumetric spotlight fog.");
+
+                            bool fastSsao = cfg.fastSsaoEnabled;
+                            if (toggleSwitch("Fast SSAO (12-Tap Deinterleaved)", &fastSsao, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.fastSsaoEnabled = fastSsao;
+                                syncShaderOpt();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Reduces the deinterleaved SSAO compute kernel from 24 taps (3x4) to 12 midpoint taps (3x2) while preserving full radius and AO intensity.");
+
+                            bool fastIbl = cfg.fastClusteredIblEnabled;
+                            if (toggleSwitch("Fast Clustered IBL (Tetrahedral SH)", &fastIbl, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.fastClusteredIblEnabled = fastIbl;
+                                syncShaderOpt();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Replaces 8-corner trilinear SH irradiance probe interpolation with C0-continuous 4-corner tetrahedral interpolation in clustered deferred IBL, halving SH grid memory traffic.");
+
+                            bool fastRingVol = cfg.fastRingVolumetricsEnabled;
+                            if (toggleSwitch("Fast Ring Volumetrics", &fastRingVol, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.fastRingVolumetricsEnabled = fastRingVol;
+                                syncShaderOpt();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Optimizes quarter-res and full-res asteroid ring volumetric dust raymarchers with ray-miss early-out, zero-density shadow skip, 4-gather bilinear MSM, transmittance early termination, and a static Halton5 LUT.");
+
+                            bool fastCockpitGlass = cfg.fastCockpitGlassEnabled;
+                            if (toggleSwitch("Fast Cockpit Glass", &fastCockpitGlass, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.fastCockpitGlassEnabled = fastCockpitGlass;
+                                syncShaderOpt();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Replaces duplicated 16-gather bicubic B-spline MSM shadow lookups with a shared 4-gather bilinear MSM filter across up to 2 shadow cascades in cockpit canopy glass.");
+
+                            bool amortizeC2 = cfg.amortizeSunShadowC2Enabled;
+                            if (toggleSwitch("Amortize Far Sun Shadow (C2)", &amortizeC2, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.amortizeSunShadowC2Enabled = amortizeC2;
+                                ContextCensusSetAmortizeSunShadowC2(cfg.amortizeSunShadowC2Enabled);
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Adaptively caches and reuses the distant directional sun-shadow cascade (C2) via CopyResource + SV_Depth restore when near-stationary (1/4 rate), reverting immediately to full 1/1 updates during camera motion or turns. Near/mid cascades (C0/C1) always render every frame.");
+
+                            bool skinClone = cfg.skinnedMotionCloneEnabled;
+                            if (toggleSwitch("Skinned Motion VS Clone (Experimental)", &skinClone, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.skinnedMotionCloneEnabled = skinClone;
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Clones skinned vertex shaders with bone palette SRV at t38 to evaluate previous-frame bone transforms at t108 (diagnostic/experimental; fail-open on unsupported shaders).");
+                            if (cfg.skinnedMotionCloneEnabled) {
+                                const auto smStats = ContextCensusGetSkinnedMotionStats();
+                                TextDisabledWrappedFmt(
+                                    "SkinnedMotion: vs=%u/%u (ok/rej) | active=%llu | hits=%llu misses=%llu | faults=%u%s",
+                                    smStats.vsSupported,
+                                    smStats.vsUnsupported,
+                                    static_cast<unsigned long long>(smStats.drawsClonedActive),
+                                    static_cast<unsigned long long>(smStats.ringHits),
+                                    static_cast<unsigned long long>(smStats.ringMisses),
+                                    smStats.faultCount,
+                                    smStats.faultTripped ? " [TRIPPED]" : "");
+                            }
+
+                            const auto st = edpe::shader_opt::getStats();
+                            ImGui::TextDisabled(
+                                "ShaderOpt: compiled=0x%X failed=0x%X swaps=[tube=%llu vol=%llu ssao=%llu ibl=%llu]",
+                                st.compiledMask,
+                                st.failedMask,
+                                static_cast<unsigned long long>(st.swaps[0]),
+                                static_cast<unsigned long long>(st.swaps[1]),
+                                static_cast<unsigned long long>(st.swaps[2]),
+                                static_cast<unsigned long long>(st.swaps[3]));
+                            ImGui::TextDisabled(
+                                "  Phase2 swaps=[ringQ=%llu ringF=%llu glass=%llu]",
+                                static_cast<unsigned long long>(st.swaps[4]),
+                                static_cast<unsigned long long>(st.swaps[5]),
+                                static_cast<unsigned long long>(st.swaps[6]));
+                            const auto& visReg = edpe::vis02::ShadowAtlasUpgradeRegistry::instance();
+                            ImGui::TextDisabled(
+                                "ShadowAtlas: active=%s promoted=%zu companionRS=%zu copyMismatch=%d",
+                                edpe::vis02::shadowAtlasPrecisionModeName(
+                                    edpe::vis02::sanitizeShadowAtlasPrecisionMode(cfg.shadowAtlasPrecisionActive)),
+                                visReg.promotedTextureCount(),
+                                visReg.companionRsCount(),
+                                visReg.copyMismatchDetected() ? 1 : 0);
+
+                            ImGui::Unindent(14.0f * uiScale);
+                        }
+
+                        if (ImGui::CollapsingHeader("Hooks, StationOpt & Render Scale Telemetry")) {
+                            const auto stOpt = edpe::station_opt::getDebugStatus();
+                            ImGui::TextDisabled(
+                                "StationOpt: %s (%s) hooks=%d pad=0x%llX shell=0x%llX rigVeto=%llu shadowSkip=%llu",
+                                stOpt.sealed ? "Sealed" : "Unsealed",
+                                edpe::station_opt::releaseReasonName(stOpt.lastReason),
+                                stOpt.hooksInstalled ? 1 : 0,
+                                static_cast<unsigned long long>(stOpt.ownPadAddr),
+                                static_cast<unsigned long long>(stOpt.shellAddr),
+                                static_cast<unsigned long long>(stOpt.rigVetoes),
+                                static_cast<unsigned long long>(stOpt.shadowDrawsSkipped));
+
+                            const auto rsSnap = edpe::cobra_render_scale::LiveRenderScaleHook::instance().snapshot();
+                            if (rsSnap.active && rsSnap.layoutValidated) {
+                                const char* srcLabel = "Synced";
+                                switch (rsSnap.lastSource) {
+                                case edpe::RenderScaleSource::kGameMenu: srcLabel = "Game Menu"; break;
+                                case edpe::RenderScaleSource::kEdpeUi:   srcLabel = "EDPE"; break;
+                                case edpe::RenderScaleSource::kDrs:      srcLabel = "DRS"; break;
+                                case edpe::RenderScaleSource::kNone:
+                                default:                                 srcLabel = "Synced"; break;
+                                }
+                                const char* presetLabel = (rsSnap.preset == edpe::RenderScalePreset::kCustom)
+                                    ? "Custom"
+                                    : edpe::renderScalePresetName(rsSnap.preset);
+                                TextDisabledWrappedFmt("RenderScale: Synced (%s) | %s (%.2fx) | last switch %.1f ms",
+                                    srcLabel, presetLabel, rsSnap.activeScale, rsSnap.lastSwitchMs);
+                            } else {
+                                ImGui::TextDisabled("RenderScale: hook %s", rsSnap.failed ? "failed (fallback)" : "standby");
+                            }
+
+                            const auto drsDiag = edpe::DrsRuntime::instance().diagnostics();
+                            if (cfg.drsEnabled && drsDiag.active) {
+                                TextDisabledWrappedFmt("DRS telemetry: %u down / %u up | range %.0f%%-%.0f%%",
+                                    drsDiag.switchesDown,
+                                    drsDiag.switchesUp,
+                                    drsDiag.minScale * 100.0f,
+                                    drsDiag.maxScale * 100.0f);
+                            } else {
+                                ImGui::TextDisabled("DRS telemetry: %s", cfg.drsEnabled ? "paused" : "disabled");
+                            }
+                        }
+                    }
+                    endCard(mStyle, uiScale);
+                    ImGui::PopID();
+                }
+
+                if (showTuningCard) {
+                    if (isDrawer) ++drawerMatchedCards;
+                    ImGui::PushID("dbg_tuning");
+                    if (beginCard("card_dbg_tuning", "TAA, Jitter & Motion Tuning", mStyle, uiScale)) {
+                        ImGui::PushID("taav2");
+                        if (ImGui::CollapsingHeader("TAAv2 Tuning & Debug")) {
+                            bool taaChanged = false;
+                            bool taaSaveNow = false;
+                            taaChanged |= sliderFloat("Min Alpha", &cfg.taaMinAlpha, 0.01f, 0.25f, "%.3f", mStyle, uiScale);
+                            if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
+                            taaChanged |= sliderFloat("Max Alpha", &cfg.taaMaxAlpha, 0.05f, 0.60f, "%.2f", mStyle, uiScale);
+                            if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
+                            taaChanged |= sliderFloat("Base Gamma", &cfg.taaBaseGamma, 0.50f, 2.50f, "%.2f", mStyle, uiScale);
+                            if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
+                            taaChanged |= sliderFloat("Lock Max Gamma", &cfg.taaLockMaxGamma, 1.00f, 3.50f, "%.2f", mStyle, uiScale);
+                            if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
+                            taaChanged |= sliderFloat("RCAS Sharpness", &cfg.taaRcasSharpness, 0.0f, 1.0f, "%.2f", mStyle, uiScale);
+                            if (ImGui::IsItemDeactivatedAfterEdit()) taaSaveNow = true;
+
+                            if (toggleSwitch("Force 16x Anisotropic Filtering (TAA)", &cfg.taaForceAniso16x, mStyle.useSwitches, mStyle, uiScale)) {
+                                taaChanged = true;
+                                taaSaveNow = true;
+                            }
+                            const char* taaDebugItems[] = {
+                                "0: Off", "1: Disocclusion", "2: ThinFeatureLock", "3: LumaInstability", "4: SampleCount"
+                            };
+                            if (ImGui::Combo("TAA Debug View", &cfg.taaDebugView, taaDebugItems, IM_ARRAYSIZE(taaDebugItems))) {
+                                taaChanged = true;
+                                taaSaveNow = true;
+                            }
+                            if (ImGui::Button("Reset TAAv2 Defaults")) {
+                                cfg.taaMinAlpha = 0.045f;
+                                cfg.taaMaxAlpha = 0.25f;
+                                cfg.taaBaseGamma = 1.25f;
+                                cfg.taaLockMaxGamma = 2.25f;
+                                cfg.taaRcasSharpness = 0.30f;
+                                cfg.taaForceAniso16x = true;
+                                cfg.taaDebugView = 0;
+                                taaChanged = true;
+                                taaSaveNow = true;
+                            }
+                            if (taaChanged) {
+                                cfg.taaMinAlpha = std::clamp(cfg.taaMinAlpha, 0.01f, 0.25f);
+                                cfg.taaMaxAlpha = std::clamp(cfg.taaMaxAlpha, cfg.taaMinAlpha, 0.60f);
+                                cfg.taaBaseGamma = std::clamp(cfg.taaBaseGamma, 0.50f, 2.50f);
+                                cfg.taaLockMaxGamma = std::clamp(cfg.taaLockMaxGamma, cfg.taaBaseGamma, 3.50f);
+                                cfg.taaRcasSharpness = std::clamp(cfg.taaRcasSharpness, 0.0f, 1.0f);
+                                cfg.taaDebugView = std::clamp(cfg.taaDebugView, 0, 4);
+                                ContextCensusApplyTaaSettings();
+                            }
+                            if (taaSaveNow) cfg.save();
+                        }
+                        ImGui::PopID();
+
+                        ImGui::PushID("jitter");
+                        if (ImGui::CollapsingHeader("Jitter & Telemetry Tuning")) {
+                            bool jitter_enabled = ContextCensusGetJitterEnabled();
+                            if (toggleSwitch("Enable Projection Jitter (Halton 2,3)", &jitter_enabled, mStyle.useSwitches, mStyle, uiScale)) {
+                                ContextCensusSetJitterEnabled(jitter_enabled);
+                                cfg.jitterEnabled = jitter_enabled;
+                                cfg.save();
+                            }
+                            bool jitter_override = ContextCensusGetJitterTestOverride();
+                            if (toggleSwitch("Force Jitter test override (subpixel vibration test)", &jitter_override, mStyle.useSwitches, mStyle, uiScale)) {
+                                ContextCensusSetJitterTestOverride(jitter_override);
+                            }
+
+                            bool j_inv_x = ContextCensusGetJitterInvertX();
+                            if (toggleSwitch("Invert Jitter X (pass -JitterX to DLSS)", &j_inv_x, mStyle.useSwitches, mStyle, uiScale)) {
+                                ContextCensusSetJitterInvertX(j_inv_x);
+                                cfg.save();
+                            }
+                            bool j_inv_y = ContextCensusGetJitterInvertY();
+                            if (toggleSwitch("Invert Jitter Y (pass -JitterY to DLSS)", &j_inv_y, mStyle.useSwitches, mStyle, uiScale)) {
+                                ContextCensusSetJitterInvertY(j_inv_y);
+                                cfg.save();
+                            }
+
+                            bool j_swap = ContextCensusGetJitterSwapXY();
+                            if (toggleSwitch("Swap Jitter X/Y", &j_swap, mStyle.useSwitches, mStyle, uiScale)) {
+                                ContextCensusSetJitterSwapXY(j_swap);
+                                cfg.save();
+                            }
+
+                            float j_scale = ContextCensusGetJitterScale();
+                            if (sliderFloat("Jitter Scale", &j_scale, 0.0f, 2.0f, "%.2f", mStyle, uiScale)) {
+                                ContextCensusSetJitterScale(j_scale);
+                            }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            ImGui::SetItemTooltip("1.0 = standard, 0.0 = disable");
+
+                            int j_phases = static_cast<int>(ContextCensusGetJitterPhaseCount());
+                            if (sliderInt("Jitter Phase Cycle", &j_phases, 0, 128, "%d", mStyle, uiScale)) {
+                                ContextCensusSetJitterPhaseCount(static_cast<unsigned>(j_phases));
+                            }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            ImGui::SetItemTooltip("Base Halton (2,3) cycle (effective phases = clamp(max(base, ceil(8*scale^2)), 8, max(64, min))). AMD FSR automatically uses ffxFsr3UpscalerGetJitterPhaseCount (8*scale^2) to match FSR 3.1.2's internal sequence length.");
+                            ImGui::TextDisabled("Active jitter cycle: %u phases", ContextCensusGetActiveJitterPhaseCount());
+
+                            const char* jitter_mode_items[] = { "Auto (Upstream -> D3D11)", "D3D11 CB Only", "Upstream Cobra Hook" };
+                            int j_mode = ContextCensusGetJitterMode();
+                            if (ImGui::Combo("Jitter Route", &j_mode, jitter_mode_items, 3)) {
+                                ContextCensusSetJitterMode(j_mode);
+                                cfg.jitterMode = j_mode;
+                                cfg.save();
+                            }
+                            unsigned long long auditChecked = 0, auditMismatched = 0;
+                            float auditErrNdc = 0.0f;
+                            ContextCensusGetPhaseAuditStats(&auditChecked, &auditMismatched, &auditErrNdc);
+                            ImGui::TextDisabled("Active route: %s | Phase audit: %llu checked, %llu mismatched (err=%.2e)",
+                                ContextCensusGetActiveJitterRouteName(), auditChecked, auditMismatched, auditErrNdc);
+
+                            ImGui::Separator();
+                            ImGui::Text("Jitter Telemetry (jitter.log)");
+                            auto& jlogger = edpe::JitterLogger::instance();
+                            bool jlog_enabled = jlogger.isLoggingEnabled();
+                            if (toggleSwitch("Enable jitter.log Recording", &jlog_enabled, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.jitterLogEnabled = jlog_enabled;
+                                jlogger.setLoggingEnabled(jlog_enabled);
+                                cfg.save();
+                            }
+                            ImGui::SetItemTooltip("Records subpixel jitter and camera telemetry to jitter.log in the game directory.");
+
+                            int jlog_interval = static_cast<int>(jlogger.getSampleInterval());
+                            if (sliderInt("Log Every N Frames", &jlog_interval, 1, 120, "%d frames", mStyle, uiScale)) {
+                                const uint32_t clamped_interval = static_cast<uint32_t>(std::clamp(jlog_interval, 1, 600));
+                                cfg.jitterLogInterval = clamped_interval;
+                                jlogger.setSampleInterval(clamped_interval);
+                            }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            ImGui::SetItemTooltip("Higher values reduce telemetry overhead (e.g. 10 = log every 10th frame; scene cuts are always logged).");
+
+                            ImGui::TextDisabled("Presets:");
+                            ImGui::SameLine();
+                            const int presets[] = { 1, 5, 10, 30, 60 };
+                            for (int i = 0; i < 5; ++i) {
+                                if (i > 0) ImGui::SameLine();
+                                char label[16];
+                                std::snprintf(label, sizeof(label), "%df", presets[i]);
+                                if (ImGui::SmallButton(label)) {
+                                    cfg.jitterLogInterval = static_cast<unsigned>(presets[i]);
+                                    jlogger.setSampleInterval(cfg.jitterLogInterval);
+                                    cfg.save();
+                                }
+                            }
+
+                            int jlog_flush_ms = static_cast<int>(jlogger.getFlushIntervalMs());
+                            if (sliderInt("Disk Flush Interval", &jlog_flush_ms, 250, 5000, "%d ms", mStyle, uiScale)) {
+                                const uint32_t clamped_flush = static_cast<uint32_t>(std::clamp(jlog_flush_ms, 100, 10000));
+                                cfg.jitterLogFlushMs = clamped_flush;
+                                jlogger.setFlushIntervalMs(clamped_flush);
+                            }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            ImGui::SetItemTooltip("How often the background writer flushes buffered telemetry rows to disk.");
+
+                            ImGui::TextDisabled("Rows written: %u", jlogger.getWrittenRowCount());
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Flush Now")) jlogger.flush();
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Clear jitter.log")) jlogger.clearFile();
+                        }
+                        ImGui::PopID();
+
+                        ImGui::PushID("motion");
+                        if (ImGui::CollapsingHeader("Motion Vectors Tuning")) {
+                            bool zero_mv = ContextCensusGetZeroMotion();
+                            if (toggleSwitch("Zero Motion Vectors (Force stationary 0,0)", &zero_mv, mStyle.useSwitches, mStyle, uiScale)) {
+                                ContextCensusSetZeroMotion(zero_mv);
+                                cfg.save();
+                            }
+                            bool m_inv_x = ContextCensusGetMotionInvertX();
+                            if (toggleSwitch("Invert Motion X", &m_inv_x, mStyle.useSwitches, mStyle, uiScale)) {
+                                ContextCensusSetMotionInvertX(m_inv_x);
+                                cfg.save();
+                            }
+                            if (ImGui::GetContentRegionAvail().x >= 160.0f * uiScale) {
+                                ImGui::SameLine();
+                            }
+                            bool m_inv_y = ContextCensusGetMotionInvertY();
+                            if (toggleSwitch("Invert Motion Y", &m_inv_y, mStyle.useSwitches, mStyle, uiScale)) {
+                                ContextCensusSetMotionInvertY(m_inv_y);
+                                cfg.save();
+                            }
+                            float m_scale = ContextCensusGetMotionScale();
+                            if (sliderFloat("Motion Scale", &m_scale, 0.0f, 2.0f, "%.2f", mStyle, uiScale)) {
+                                ContextCensusSetMotionScale(m_scale);
+                            }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+
+                            ImGui::Separator();
+                            bool rflow_en = ContextCensusGetResidualFlowEnabled();
+                            if (toggleSwitch("Residual Optical Flow (Unvectored Objects)", &rflow_en, mStyle.useSwitches, mStyle, uiScale)) {
+                                ContextCensusSetResidualFlowEnabled(rflow_en);
+                                cfg.save();
+                            }
+                            bool rtv3_en = ContextCensusGetEmissiveReactiveEnabled();
+                            if (toggleSwitch("RTV3 Emissive Reactive Mask (Thrusters/Lasers)", &rtv3_en, mStyle.useSwitches, mStyle, uiScale)) {
+                                ContextCensusSetEmissiveReactiveEnabled(rtv3_en);
+                                cfg.save();
+                            }
+                            if (!rtv3_en) ImGui::BeginDisabled();
+                            float rtv3_scale = ContextCensusGetEmissiveReactiveScale();
+                            if (sliderFloat("Emissive Reactive Strength", &rtv3_scale, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
+                                ContextCensusSetEmissiveReactiveScale(rtv3_scale);
+                            }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            if (!rtv3_en) ImGui::EndDisabled();
+
+                            bool flowRan = false, rtv3Active = false;
+                            uint32_t celCount = 0;
+                            ContextCensusGetMotionEnhancementStatus(&flowRan, &rtv3Active, &celCount);
+                            const char* flowStatus = flowRan ? "ON" :
+                                (rflow_en && nvidia_active) ? "OFF (DLSS native)" :
+                                (rflow_en && basic_taa_active) ? "OFF (Basic TAA)" : "OFF";
+                            if (edpe::Profiler::instance().isEnabled()) {
+                                const float flowMs = edpe::Profiler::instance().getGpuAvgMs(edpe::GpuProfileZone::ResidualFlow);
+                                ImGui::TextDisabled("Active: Flow=%s (%.3f ms) | RTV3=%s | Celestial=%u",
+                                    flowStatus, flowMs, rtv3Active ? "ON" : "OFF", celCount);
+                            } else {
+                                ImGui::TextDisabled("Active: Flow=%s | RTV3=%s | Celestial=%u",
+                                    flowStatus, rtv3Active ? "ON" : "OFF", celCount);
+                            }
+
+                            ImGui::TextDisabled("All tuning settings auto-save to edpe.ini");
+                        }
+                        ImGui::PopID();
+                    }
+                    endCard(mStyle, uiScale);
+                    ImGui::PopID();
                 }
 
                 if (showDbgKeysCard) {
                     if (isDrawer) ++drawerMatchedCards;
-                    if (beginCard("card_dbg_keys", "Profiler & Keybinds", mStyle, uiScale)) {
-                        const auto dbgHudBind = cfg.keybinds.get(edpe::KeybindAction::TogglePerfHud);
-                        const std::string profLabel = dbgHudBind.isBound()
-                            ? ("Enable CPU/GPU Profiler (shows in " + edpe::formatKeybind(dbgHudBind) + " HUD)##enable_profiler")
-                            : "Enable CPU/GPU Profiler (shows in Performance HUD)##enable_profiler";
-                        if (toggleSwitch(profLabel.c_str(), &cfg.enableProfiler, mStyle.useSwitches, mStyle, uiScale)) {
-                            edpe::Profiler::instance().setEnabled(cfg.enableProfiler);
-                            cfg.save();
-                        }
-                        if (cfg.devMode) {
+                    ImGui::PushID("dbg_telemetry");
+                    if (beginCard("card_dbg_keys", "Profiler & Telemetry", mStyle, uiScale)) {
+                        if (ImGui::CollapsingHeader("Profiler, Pacing & Bridge Diagnostics", ImGuiTreeNodeFlags_DefaultOpen)) {
+                            const auto dbgHudBind = cfg.keybinds.get(edpe::KeybindAction::TogglePerfHud);
+                            const std::string profLabel = dbgHudBind.isBound()
+                                ? ("Enable CPU/GPU Profiler (shows in " + edpe::formatKeybind(dbgHudBind) + " HUD)##enable_profiler")
+                                : "Enable CPU/GPU Profiler (shows in Performance HUD)##enable_profiler";
+                            if (toggleSwitch(profLabel.c_str(), &cfg.enableProfiler, mStyle.useSwitches, mStyle, uiScale)) {
+                                edpe::Profiler::instance().setEnabled(cfg.enableProfiler);
+                                cfg.save();
+                            }
                             if (toggleSwitch("Reflex Flash Indicator (DEV)", &cfg.latencyFlashIndicator, mStyle.useSwitches, mStyle, uiScale)) {
                                 cfg.save();
                             }
@@ -4863,180 +4874,233 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 static_cast<unsigned long long>(fgDbgTel.bridgeCpuWaitCount),
                                 fgDbgTel.d3d12CopyMs,
                                 fgDbgTel.d3d12PrepareMs);
-                        }
-                        if (cfg.enableProfiler && (app.hud.hudLayout == HudLayout::Pill || app.hud.hudLayout == HudLayout::BarBottom)) {
-                            TextDisabledWrapped("Profiler overlay is shown in Vertical, Split 2-Col, and Micro HUD layouts.");
-                        }
-                        ImGui::Spacing();
-                        std::vector<std::string> activeBindItems;
-                        activeBindItems.reserve(edpe::kKeybindActionCount);
-                        auto pushBindItem = [&](edpe::KeybindAction act, const char* shortDesc) {
-                            const auto b = cfg.keybinds.get(act);
-                            if (b.isBound()) {
-                                activeBindItems.push_back(edpe::formatKeybind(b) + ": " + shortDesc);
+                            if (cfg.enableProfiler && (app.hud.hudLayout == HudLayout::Pill || app.hud.hudLayout == HudLayout::BarBottom)) {
+                                TextDisabledWrapped("Profiler overlay is shown in Vertical, Split 2-Col, and Micro HUD layouts.");
                             }
-                        };
-                        pushBindItem(edpe::KeybindAction::ToggleMenu, "menu");
-                        pushBindItem(edpe::KeybindAction::TogglePerfHud, "perf HUD");
-                        pushBindItem(edpe::KeybindAction::OpenUpdatePage, "update");
-                        if (cfg.devMode) {
+                            ImGui::Spacing();
+                            std::vector<std::string> activeBindItems;
+                            activeBindItems.reserve(edpe::kKeybindActionCount);
+                            auto pushBindItem = [&](edpe::KeybindAction act, const char* shortDesc) {
+                                const auto b = cfg.keybinds.get(act);
+                                if (b.isBound()) {
+                                    activeBindItems.push_back(edpe::formatKeybind(b) + ": " + shortDesc);
+                                }
+                            };
+                            pushBindItem(edpe::KeybindAction::ToggleMenu, "menu");
+                            pushBindItem(edpe::KeybindAction::TogglePerfHud, "perf HUD");
+                            pushBindItem(edpe::KeybindAction::OpenUpdatePage, "update");
                             pushBindItem(edpe::KeybindAction::ToggleJitterRecord, "record jitter");
                             pushBindItem(edpe::KeybindAction::JumpTrapManualDump, "jump trap");
-                        }
-                        const float sepWidth = ImGui::CalcTextSize(" | ").x;
-                        for (size_t i = 0; i < activeBindItems.size(); ++i) {
-                            const float itemWidth = ImGui::CalcTextSize(activeBindItems[i].c_str()).x;
-                            if (i > 0) {
-                                const float lastRight = ImGui::GetItemRectMax().x;
-                                const float windowRight = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
-                                if ((windowRight - lastRight) >= (sepWidth + itemWidth)) {
-                                    ImGui::SameLine(0.0f, 0.0f);
-                                    ImGui::TextDisabled(" | ");
-                                    ImGui::SameLine(0.0f, 0.0f);
+                            const float sepWidth = ImGui::CalcTextSize(" | ").x;
+                            for (size_t i = 0; i < activeBindItems.size(); ++i) {
+                                const float itemWidth = ImGui::CalcTextSize(activeBindItems[i].c_str()).x;
+                                if (i > 0) {
+                                    const float lastRight = ImGui::GetItemRectMax().x;
+                                    const float windowRight = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+                                    if ((windowRight - lastRight) >= (sepWidth + itemWidth)) {
+                                        ImGui::SameLine(0.0f, 0.0f);
+                                        ImGui::TextDisabled(" | ");
+                                        ImGui::SameLine(0.0f, 0.0f);
+                                    }
                                 }
+                                ImGui::TextUnformatted(activeBindItems[i].c_str());
                             }
-                            ImGui::TextUnformatted(activeBindItems[i].c_str());
                         }
                     }
                     endCard(mStyle, uiScale);
+                    ImGui::PopID();
                 }
 
                 if (showRdocCard) {
                     if (isDrawer) ++drawerMatchedCards;
+                    ImGui::PushID("dbg_renderdoc");
                     if (beginCard("card_renderdoc", "RenderDoc", mStyle, uiScale)) {
-                        if (rdoc.isAvailable()) {
-                            ImGui::TextColored(pal.statusGood,
-                                "RenderDoc attached (API v%d.%d.%d)",
-                                rdoc.apiMajor(), rdoc.apiMinor(), rdoc.apiPatch());
-                            const uint32_t captureCount = rdoc.getNumCaptures();
-                            ImGui::Text("Captures: %u | Target Control: %s%s",
-                                captureCount,
-                                rdoc.isTargetControlConnected() ? "Connected" : "Standby",
-                                rdoc.isFrameCapturing() ? " | CAPTURING" : "");
-                            if (ImGui::Button("Capture Next Frame")) rdoc.triggerCapture(1);
-                            ImGui::SameLine();
-                            if (ImGui::Button("Capture 3 Frames")) rdoc.triggerCapture(3);
-                            ImGui::SameLine();
-                            if (ImGui::Button(rdoc.isTargetControlConnected() ? "Show Replay UI" : "Launch Replay UI")) {
-                                rdoc.launchOrShowReplayUI();
-                            }
-                            bool rdocAnnotations = cfg.renderDocAnnotations;
-                            if (toggleSwitch("GPU Debug Annotations & Resource Names", &rdocAnnotations, mStyle.useSwitches, mStyle, uiScale)) {
-                                cfg.renderDocAnnotations = rdocAnnotations;
-                                rdoc.setAnnotationsEnabled(rdocAnnotations);
-                                cfg.save();
-                            }
-                            bool rdocOverlay = rdoc.isOverlayVisible();
-                            if (toggleSwitch("Show RenderDoc Corner Overlay", &rdocOverlay, mStyle.useSwitches, mStyle, uiScale)) {
-                                rdoc.setOverlayVisible(rdocOverlay);
-                            }
-                            if (captureCount > 0) {
-                                std::string lastPath;
-                                if (rdoc.getCapturePath(captureCount - 1, lastPath) && !lastPath.empty()) {
-                                    ImGui::TextDisabled("Last capture: %s", lastPath.c_str());
+                        if (ImGui::CollapsingHeader("RenderDoc & GPU Debug Annotations")) {
+                            if (rdoc.isAvailable()) {
+                                ImGui::TextColored(pal.statusGood,
+                                    "RenderDoc attached (API v%d.%d.%d)",
+                                    rdoc.apiMajor(), rdoc.apiMinor(), rdoc.apiPatch());
+                                const uint32_t captureCount = rdoc.getNumCaptures();
+                                ImGui::Text("Captures: %u | Target Control: %s%s",
+                                    captureCount,
+                                    rdoc.isTargetControlConnected() ? "Connected" : "Standby",
+                                    rdoc.isFrameCapturing() ? " | CAPTURING" : "");
+                                if (ImGui::Button("Capture Next Frame")) rdoc.triggerCapture(1);
+                                ImGui::SameLine();
+                                if (ImGui::Button("Capture 3 Frames")) rdoc.triggerCapture(3);
+                                ImGui::SameLine();
+                                if (ImGui::Button(rdoc.isTargetControlConnected() ? "Show Replay UI" : "Launch Replay UI")) {
+                                    rdoc.launchOrShowReplayUI();
                                 }
-                            }
-                        } else if (rdoc.isVulkanLayerActive()) {
-                            ImGui::TextColored(pal.statusGood, "RenderDoc / Vulkan Markers Active (Wine/Proton layer)");
-                            bool rdocAnnotations = cfg.renderDocAnnotations;
-                            if (toggleSwitch("GPU Debug Annotations & Resource Names", &rdocAnnotations, mStyle.useSwitches, mStyle, uiScale)) {
-                                cfg.renderDocAnnotations = rdocAnnotations;
-                                rdoc.setAnnotationsEnabled(rdocAnnotations);
-                                cfg.save();
-                            }
-                            ImGui::TextWrapped("Capture via host RenderDoc hotkey (F12/PrintScreen) with DXVK_DEBUG=markers.");
-                        } else {
-                            ImGui::TextDisabled("RenderDoc: Not attached (launch via RenderDoc or ENABLE_VULKAN_RENDERDOC_CAPTURE=1)");
-                            bool forceAnn = cfg.renderDocForceAnnotations;
-                            if (toggleSwitch("Force GPU Debug Annotations (Proton / PIX / Vulkan)", &forceAnn, mStyle.useSwitches, mStyle, uiScale)) {
-                                cfg.renderDocForceAnnotations = forceAnn;
-                                rdoc.setForceAnnotations(forceAnn);
-                                cfg.save();
+                                bool rdocAnnotations = cfg.renderDocAnnotations;
+                                if (toggleSwitch("GPU Debug Annotations & Resource Names", &rdocAnnotations, mStyle.useSwitches, mStyle, uiScale)) {
+                                    cfg.renderDocAnnotations = rdocAnnotations;
+                                    rdoc.setAnnotationsEnabled(rdocAnnotations);
+                                    cfg.save();
+                                }
+                                bool rdocOverlay = rdoc.isOverlayVisible();
+                                if (toggleSwitch("Show RenderDoc Corner Overlay", &rdocOverlay, mStyle.useSwitches, mStyle, uiScale)) {
+                                    rdoc.setOverlayVisible(rdocOverlay);
+                                }
+                                if (captureCount > 0) {
+                                    std::string lastPath;
+                                    if (rdoc.getCapturePath(captureCount - 1, lastPath) && !lastPath.empty()) {
+                                        ImGui::TextDisabled("Last capture: %s", lastPath.c_str());
+                                    }
+                                }
+                            } else if (rdoc.isVulkanLayerActive()) {
+                                ImGui::TextColored(pal.statusGood, "RenderDoc / Vulkan Markers Active (Wine/Proton layer)");
+                                bool rdocAnnotations = cfg.renderDocAnnotations;
+                                if (toggleSwitch("GPU Debug Annotations & Resource Names", &rdocAnnotations, mStyle.useSwitches, mStyle, uiScale)) {
+                                    cfg.renderDocAnnotations = rdocAnnotations;
+                                    rdoc.setAnnotationsEnabled(rdocAnnotations);
+                                    cfg.save();
+                                }
+                                ImGui::TextWrapped("Capture via host RenderDoc hotkey (F12/PrintScreen) with DXVK_DEBUG=markers.");
+                            } else {
+                                ImGui::TextDisabled("RenderDoc: Not attached (launch via RenderDoc or ENABLE_VULKAN_RENDERDOC_CAPTURE=1)");
+                                bool forceAnn = cfg.renderDocForceAnnotations;
+                                if (toggleSwitch("Force GPU Debug Annotations (Proton / PIX / Vulkan)", &forceAnn, mStyle.useSwitches, mStyle, uiScale)) {
+                                    cfg.renderDocForceAnnotations = forceAnn;
+                                    rdoc.setForceAnnotations(forceAnn);
+                                    cfg.save();
+                                }
                             }
                         }
                     }
                     endCard(mStyle, uiScale);
+                    ImGui::PopID();
                 }
 
                 if (showCapturesCard) {
                     if (isDrawer) ++drawerMatchedCards;
+                    ImGui::PushID("dbg_captures");
                     if (beginCard("card_captures", "Diagnostics & Captures", mStyle, uiScale)) {
-                        const bool can_compare = backend_active && upscaler.isReconstructionActive();
-                        const bool compare_running = ContextCensusIsComparisonCapturePending();
-                        if (!can_compare || compare_running) ImGui::BeginDisabled();
-                        if (ImGui::Button("Capture All Upscaling Backends")) {
-                            ContextCensusRequestComparisonCapture();
-                        }
-                        if (toggleSwitch("Include Performance HUD in comparison images", &cfg.captureOverlayInComparison, mStyle.useSwitches, mStyle, uiScale)) {
-                            cfg.save();
-                        }
-                        if (!can_compare || compare_running) ImGui::EndDisabled();
-                        if (!can_compare) {
-                            ImGui::TextDisabled("Enable DLSS, DLAA, FSR or TAA to capture comparison");
-                        } else if (compare_running) {
-                            ImGui::TextColored(pal.statusWarn, "%ls", ContextCensusComparisonProgress()[0] ?
-                                ContextCensusComparisonProgress() : L"Comparison capture starting...");
-                        } else if (ui.last_comparison_saved[0] != L'\0') {
-                            ImGui::TextColored(pal.statusGood, "%ls", ui.last_comparison_saved);
-                        }
+                        if (ImGui::CollapsingHeader("Comparison & Buffer Snapshots")) {
+                            const bool can_compare = backend_active && upscaler.isReconstructionActive();
+                            const bool compare_running = ContextCensusIsComparisonCapturePending();
+                            if (!can_compare || compare_running) ImGui::BeginDisabled();
+                            if (ImGui::Button("Capture All Upscaling Backends")) {
+                                ContextCensusRequestComparisonCapture();
+                            }
+                            if (toggleSwitch("Include Performance HUD in comparison images", &cfg.captureOverlayInComparison, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.save();
+                            }
+                            if (!can_compare || compare_running) ImGui::EndDisabled();
+                            if (!can_compare) {
+                                ImGui::TextDisabled("Enable DLSS, DLAA, FSR or TAA to capture comparison");
+                            } else if (compare_running) {
+                                ImGui::TextColored(pal.statusWarn, "%ls", ContextCensusComparisonProgress()[0] ?
+                                    ContextCensusComparisonProgress() : L"Comparison capture starting...");
+                            } else if (ui.last_comparison_saved[0] != L'\0') {
+                                ImGui::TextColored(pal.statusGood, "%ls", ui.last_comparison_saved);
+                            }
 
-                        ImGui::Separator();
-                        const bool sequence_available = ContextCensusBindSequenceAvailable();
-                        if (!sequence_available) ImGui::BeginDisabled();
-                        if (ImGui::Button("Capture DSV bind order (one frame)")) ContextCensusRequestBindSequence();
-                        if (!sequence_available) ImGui::EndDisabled();
-                        if (!sequence_available) ImGui::TextDisabled("Waiting for DSV observer or capture completion");
-                        ImGui::InputInt("Depth candidate index", &ui.depth_candidate);
-                        const bool depth_available = ui.depth_candidate >= 0 &&
-                            ContextCensusDepthSnapshotAvailable(static_cast<unsigned>(ui.depth_candidate));
-                        if (!depth_available) ImGui::BeginDisabled();
-                        if (ImGui::Button("Capture depth candidate (one frame)"))
-                            ContextCensusRequestDepthSnapshot(static_cast<unsigned>(ui.depth_candidate));
-                        if (!depth_available) ImGui::EndDisabled();
-                        if (!depth_available) ImGui::TextDisabled("Choose a bound R32G8X24/R24G8 single-sample DSV, or wait");
-                        const int scene_candidate = ContextCensusSceneDepthCandidate();
-                        if (scene_candidate < 0) ImGui::BeginDisabled();
-                        if (ImGui::Button("Capture scene candidate (experimental)")) {
-                            ui.depth_candidate = scene_candidate;
-                            ContextCensusRequestDepthSnapshot(static_cast<unsigned>(scene_candidate));
-                        }
-                        if (ImGui::Button("Capture adjacent camera frames (experimental)"))
-                            ContextCensusRequestCameraPair(static_cast<unsigned>(scene_candidate));
-                        if (ImGui::Button("Capture motion candidate (experimental)") &&
-                            ContextCensusRequestMotionPair(static_cast<unsigned>(scene_candidate))) {
-                            releaseMotionSnapshot();
-                            releaseHudSnapshot();
-                            releaseColorSnapshot();
-                            releaseEarlyColorSnapshot();
-                        }
-                        if (scene_candidate < 0) ImGui::EndDisabled();
-                        if (scene_candidate < 0) ImGui::TextDisabled("No unique recent scene MRT/HDR signature; use manual index");
+                            ImGui::Separator();
+                            const bool sequence_available = ContextCensusBindSequenceAvailable();
+                            if (!sequence_available) ImGui::BeginDisabled();
+                            if (ImGui::Button("Capture DSV bind order (one frame)")) ContextCensusRequestBindSequence();
+                            if (!sequence_available) ImGui::EndDisabled();
+                            if (!sequence_available) ImGui::TextDisabled("Waiting for DSV observer or capture completion");
+                            ImGui::InputInt("Depth candidate index", &ui.depth_candidate);
+                            const bool depth_available = ui.depth_candidate >= 0 &&
+                                ContextCensusDepthSnapshotAvailable(static_cast<unsigned>(ui.depth_candidate));
+                            if (!depth_available) ImGui::BeginDisabled();
+                            if (ImGui::Button("Capture depth candidate (one frame)"))
+                                ContextCensusRequestDepthSnapshot(static_cast<unsigned>(ui.depth_candidate));
+                            if (!depth_available) ImGui::EndDisabled();
+                            if (!depth_available) ImGui::TextDisabled("Choose a bound R32G8X24/R24G8 single-sample DSV, or wait");
+                            const int scene_candidate = ContextCensusSceneDepthCandidate();
+                            if (scene_candidate < 0) ImGui::BeginDisabled();
+                            if (ImGui::Button("Capture scene candidate (experimental)")) {
+                                ui.depth_candidate = scene_candidate;
+                                ContextCensusRequestDepthSnapshot(static_cast<unsigned>(scene_candidate));
+                            }
+                            if (ImGui::Button("Capture adjacent camera frames (experimental)"))
+                                ContextCensusRequestCameraPair(static_cast<unsigned>(scene_candidate));
+                            if (ImGui::Button("Capture motion candidate (experimental)") &&
+                                ContextCensusRequestMotionPair(static_cast<unsigned>(scene_candidate))) {
+                                releaseMotionSnapshot();
+                                releaseHudSnapshot();
+                                releaseColorSnapshot();
+                                releaseEarlyColorSnapshot();
+                            }
+                            if (scene_candidate < 0) ImGui::EndDisabled();
+                            if (scene_candidate < 0) ImGui::TextDisabled("No unique recent scene MRT/HDR signature; use manual index");
 
-                        if (ui.depth_srv) {
-                            ImGui::Text("Depth snapshot: DSV #%d (%ux%u)", ui.depth_snapshot_index, ui.depth_width, ui.depth_height);
-                            if (!ui.depth_window_open && ImGui::Button("Show depth snapshot")) ui.depth_window_open = true;
-                        }
-                        if (ui.color_srv) {
-                            ImGui::Text("Scene color candidate: DSV #%d (%ux%u)", ui.color_snapshot_index, ui.color_width, ui.color_height);
-                            if (!ui.color_window_open && ImGui::Button("Show scene color snapshot")) ui.color_window_open = true;
-                        }
-                        if (ui.early_color_srv) {
-                            ImGui::Text("Emissive (Early HDR) candidate: %ux%u", ui.early_color_width, ui.early_color_height);
-                            if (!ui.early_color_window_open && ImGui::Button("Show emissive / glow snapshot"))
-                                ui.early_color_window_open = true;
-                        }
-                        if (ui.motion_srv) {
-                            ImGui::Text("Motion candidate: %ux%u, current to previous pixels", ui.motion_width, ui.motion_height);
-                            if (!ui.motion_window_open && ImGui::Button("Show motion snapshot"))
-                                ui.motion_window_open = true;
-                        }
-                        if (ui.hud_srv) {
-                            ImGui::Text("Cockpit HUD mask candidate: %ux%u", ui.hud_width, ui.hud_height);
-                            if (!ui.hud_window_open && ImGui::Button("Show HUD snapshot"))
-                                ui.hud_window_open = true;
+                            if (ui.depth_srv) {
+                                ImGui::Text("Depth snapshot: DSV #%d (%ux%u)", ui.depth_snapshot_index, ui.depth_width, ui.depth_height);
+                                if (!ui.depth_window_open && ImGui::Button("Show depth snapshot")) ui.depth_window_open = true;
+                            }
+                            if (ui.color_srv) {
+                                ImGui::Text("Scene color candidate: DSV #%d (%ux%u)", ui.color_snapshot_index, ui.color_width, ui.color_height);
+                                if (!ui.color_window_open && ImGui::Button("Show scene color snapshot")) ui.color_window_open = true;
+                            }
+                            if (ui.early_color_srv) {
+                                ImGui::Text("Emissive (Early HDR) candidate: %ux%u", ui.early_color_width, ui.early_color_height);
+                                if (!ui.early_color_window_open && ImGui::Button("Show emissive / glow snapshot"))
+                                    ui.early_color_window_open = true;
+                            }
+                            if (ui.motion_srv) {
+                                ImGui::Text("Motion candidate: %ux%u, current to previous pixels", ui.motion_width, ui.motion_height);
+                                if (!ui.motion_window_open && ImGui::Button("Show motion snapshot"))
+                                    ui.motion_window_open = true;
+                            }
+                            if (ui.hud_srv) {
+                                ImGui::Text("Cockpit HUD mask candidate: %ux%u", ui.hud_width, ui.hud_height);
+                                if (!ui.hud_window_open && ImGui::Button("Show HUD snapshot"))
+                                    ui.hud_window_open = true;
+                            }
                         }
                     }
                     endCard(mStyle, uiScale);
+                    ImGui::PopID();
+                }
+
+                if (showTestControlsCard) {
+                    if (isDrawer) ++drawerMatchedCards;
+                    ImGui::PushID("dbg_test_controls");
+                    if (beginCard("card_dbg_test_controls", "Test Controls & Dev Keybinds", mStyle, uiScale)) {
+                        if (ImGui::CollapsingHeader("Dev Keybinds & UI Test Triggers")) {
+                            drawKeybindRow(edpe::KeybindAction::ToggleJitterRecord);
+                            drawKeybindRow(edpe::KeybindAction::JumpTrapManualDump);
+
+                            const auto capturing = s_keybind_input.captureAction();
+                            if (capturing.has_value() &&
+                                (*capturing == edpe::KeybindAction::ToggleJitterRecord ||
+                                 *capturing == edpe::KeybindAction::JumpTrapManualDump)) {
+                                ImGui::Spacing();
+                                const auto& capMeta = edpe::keybindActionMeta(*capturing);
+                                if (capMeta.allowUnbind) {
+                                    TextDisabledWrapped("Press any key combination (Esc to cancel, Delete to unbind).");
+                                } else {
+                                    TextDisabledWrapped("Press any key combination (Esc to cancel).");
+                                }
+                            } else {
+                                bool statusErr = false;
+                                const std::string statusMsg = s_keybind_input.statusMessage(&statusErr);
+                                const std::string& warnMsg = !statusMsg.empty() ? statusMsg : s_ui_reset_conflict;
+                                if (!warnMsg.empty()) {
+                                    ImGui::Spacing();
+                                    TextColoredWrapped(statusErr || !s_ui_reset_conflict.empty() ? pal.statusWarn : pal.textSecondary,
+                                                       "%s", warnMsg.c_str());
+                                }
+                            }
+
+                            ImGui::Spacing();
+                            ImGui::Separator();
+                            ImGui::Spacing();
+
+                            const auto distSource = cfg.distributionNexus
+                                ? edpe::DistributionSource::NexusMods
+                                : edpe::DistributionSource::GitHub;
+                            if (ImGui::Button("Preview Update Popup (7s)")) {
+                                edpe::UpdateChecker::instance().triggerPreviewPopup(distSource);
+                            }
+                        }
+                    }
+                    endCard(mStyle, uiScale);
+                    ImGui::PopID();
                 }
             }
 
