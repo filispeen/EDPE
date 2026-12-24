@@ -42,6 +42,9 @@ std::string formatSkinnedMotionSummary(const SkinnedMotionStats& stats) {
     appendU32("CreateVsFailed", stats.rejectCreateVsFailed);
     appendU64("strideMismatch", stats.rejectStrideMismatch);
     appendU64("prevSrvMissing", stats.rejectPrevSrvMissing);
+    appendU64("evict", stats.ringEvictions);
+    appendU64("allocs", stats.gpuBufferAllocs);
+    appendU32("maxBuf", stats.maxPaletteBytes);
 
     if (stats.faultCount > 0u || stats.faultTripped) {
         char part[64]{};
@@ -198,10 +201,12 @@ void SkinnedMotionTracker::reset() {
         for (int b = 0; b < 2; ++b) {
             s.srv[b].Reset();
             s.buf[b].Reset();
+            s.capacityBytes[b] = 0u;
             s.byteWidth[b] = 0u;
             s.strideBytes[b] = 0u;
         }
     }
+    totalGpuPoolBytes_ = 0u;
     // Reset transient periodic logger cadence without dropping vsCache_.
     hasSummaryFrame_ = false;
     lastSummaryFrame_ = 0u;
@@ -216,10 +221,12 @@ void SkinnedMotionTracker::shutdown() {
         for (int b = 0; b < 2; ++b) {
             s.srv[b].Reset();
             s.buf[b].Reset();
+            s.capacityBytes[b] = 0u;
             s.byteWidth[b] = 0u;
             s.strideBytes[b] = 0u;
         }
     }
+    totalGpuPoolBytes_ = 0u;
     stats_ = SkinnedMotionStats{};
     wasEnabled_ = false;
     loggedFirstClone_ = false;
@@ -355,14 +362,29 @@ bool SkinnedMotionTracker::ensureGpuSlotBuffer(ID3D11Device* device,
         return false;
     }
     auto& slot = gpuSlots_[slotIndex];
+    // Grow-only reuse: avoid destroying/recreating GPU buffers when a smaller palette reuses a slot.
     if (slot.buf[bufIdx] && slot.srv[bufIdx] &&
-        slot.byteWidth[bufIdx] == byteWidth &&
+        slot.capacityBytes[bufIdx] >= byteWidth &&
         slot.strideBytes[bufIdx] == strideBytes) {
+        slot.byteWidth[bufIdx] = byteWidth;
         return true;
+    }
+
+    const size_t oldCap = slot.capacityBytes[bufIdx];
+    const size_t nextPoolBytes =
+        (totalGpuPoolBytes_ >= oldCap ? (totalGpuPoolBytes_ - oldCap) : 0u) + byteWidth;
+    if (nextPoolBytes > PaletteRingCache::kDefaultMaxPoolBytes) {
+        return false;
     }
 
     slot.srv[bufIdx].Reset();
     slot.buf[bufIdx].Reset();
+    if (totalGpuPoolBytes_ >= oldCap) {
+        totalGpuPoolBytes_ -= oldCap;
+    } else {
+        totalGpuPoolBytes_ = 0u;
+    }
+    slot.capacityBytes[bufIdx] = 0u;
     slot.byteWidth[bufIdx] = 0u;
     slot.strideBytes[bufIdx] = 0u;
 
@@ -391,8 +413,11 @@ bool SkinnedMotionTracker::ensureGpuSlotBuffer(ID3D11Device* device,
 
     slot.buf[bufIdx] = std::move(buf);
     slot.srv[bufIdx] = std::move(srv);
+    slot.capacityBytes[bufIdx] = byteWidth;
     slot.byteWidth[bufIdx] = byteWidth;
     slot.strideBytes[bufIdx] = strideBytes;
+    totalGpuPoolBytes_ += byteWidth;
+    ++stats_.gpuBufferAllocs;
     return true;
 }
 
@@ -402,6 +427,11 @@ bool SkinnedMotionTracker::tryBeginSkinnedDrawImpl(ID3D11DeviceContext* context,
                                                    uint32_t startIndex,
                                                    int32_t baseVertex,
                                                    ActiveOverride& outOverride) {
+    // Fast early-out: check t38 first so non-skinned G-buffer draws skip VSGetShader/GetDevice.
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> curPaletteSrv;
+    context->VSGetShaderResources(kCurPaletteSlot, 1u, &curPaletteSrv);
+    if (!curPaletteSrv) return false;
+
     Microsoft::WRL::ComPtr<ID3D11VertexShader> boundVs;
     context->VSGetShader(&boundVs, nullptr, nullptr);
     if (!boundVs) return false;
@@ -409,10 +439,6 @@ bool SkinnedMotionTracker::tryBeginSkinnedDrawImpl(ID3D11DeviceContext* context,
     Microsoft::WRL::ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
     if (!device) return false;
-
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> curPaletteSrv;
-    context->VSGetShaderResources(kCurPaletteSlot, 1u, &curPaletteSrv);
-    if (!curPaletteSrv) return false;
 
     Microsoft::WRL::ComPtr<ID3D11Resource> paletteRes;
     curPaletteSrv->GetResource(&paletteRes);
@@ -461,11 +487,17 @@ bool SkinnedMotionTracker::tryBeginSkinnedDrawImpl(ID3D11DeviceContext* context,
     key.paletteByteWidth = pDesc.ByteWidth;
     key.paletteStrideBytes = pDesc.StructureByteStride;
 
+    if (pDesc.ByteWidth > stats_.maxPaletteBytes) {
+        stats_.maxPaletteBytes = pDesc.ByteWidth;
+    }
     const auto match = ringCache_.recordAndMatch(key);
     if (match.hit) {
         ++stats_.ringHits;
     } else {
         ++stats_.ringMisses;
+    }
+    if (match.evicted) {
+        ++stats_.ringEvictions;
     }
     if (match.slotIndex >= gpuSlots_.size()) {
         return false;
@@ -476,7 +508,17 @@ bool SkinnedMotionTracker::tryBeginSkinnedDrawImpl(ID3D11DeviceContext* context,
                              pDesc.ByteWidth, pDesc.StructureByteStride)) {
         return false;
     }
-    context->CopyResource(gpuSlots_[match.slotIndex].buf[match.curBufIdx].Get(), paletteBuf.Get());
+    D3D11_BOX srcBox{};
+    srcBox.left = 0u;
+    srcBox.top = 0u;
+    srcBox.front = 0u;
+    srcBox.right = pDesc.ByteWidth;
+    srcBox.bottom = 1u;
+    srcBox.back = 1u;
+    context->CopySubresourceRegion(
+        gpuSlots_[match.slotIndex].buf[match.curBufIdx].Get(), 0u,
+        0u, 0u, 0u,
+        paletteBuf.Get(), 0u, &srcBox);
 
     // First frame or mismatch -> fail-open (original VS + residual_flow_pass handles frame 0).
     if (!match.hit) {

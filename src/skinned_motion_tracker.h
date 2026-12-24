@@ -38,6 +38,9 @@ struct SkinnedMotionStats {
     uint32_t rejectCreateVsFailed = 0u;
     uint64_t rejectStrideMismatch = 0u;
     uint64_t rejectPrevSrvMissing = 0u;
+    uint64_t ringEvictions = 0u;
+    uint64_t gpuBufferAllocs = 0u;
+    uint32_t maxPaletteBytes = 0u;
     uint32_t faultCount = 0u;
     bool faultTripped = false;
 };
@@ -84,8 +87,8 @@ struct SkinnedDrawKeyHash {
 // Pure CPU, GPU-independent bounded ring-cache matching bone palettes across consecutive frames.
 class PaletteRingCache {
 public:
-    static constexpr uint32_t kDefaultCapacity = 64u;
-    static constexpr size_t   kDefaultMaxPoolBytes = 32u * 1024u * 1024u; // 32 MiB cap
+    static constexpr uint32_t kDefaultCapacity = 512u;
+    static constexpr size_t   kDefaultMaxPoolBytes = 64u * 1024u * 1024u; // 64 MiB cap
 
     struct MatchResult {
         bool hit = false;            // true iff frame N-1 palette is valid and matches
@@ -96,10 +99,11 @@ public:
     };
 
     explicit PaletteRingCache(uint32_t capacity = kDefaultCapacity,
-                              size_t maxPoolBytes = kDefaultMaxPoolBytes) noexcept
+                              size_t maxPoolBytes = kDefaultMaxPoolBytes)
         : capacity_(capacity == 0u ? 1u : capacity),
           maxPoolBytes_(maxPoolBytes) {
         slots_.resize(capacity_);
+        keyToSlot_.reserve(capacity_);
     }
 
     void beginFrame(uint64_t frameIndex) noexcept {
@@ -112,7 +116,7 @@ public:
         frameMisses_ = 0u;
     }
 
-    MatchResult recordAndMatch(const SkinnedDrawKey& key) noexcept {
+    MatchResult recordAndMatch(const SkinnedDrawKey& key) {
         MatchResult res{};
         if (!hasFrame_ || key.paletteByteWidth == 0u ||
             (key.paletteStrideBytes != 48u && key.paletteStrideBytes != 64u)) {
@@ -128,37 +132,31 @@ public:
         const uint32_t curBuf = static_cast<uint32_t>(currentFrame_ & 1ull);
         const uint32_t prevBuf = curBuf ^ 1u;
 
-        // 1. Existing slot match
-        for (uint32_t i = 0u; i < capacity_; ++i) {
-            auto& s = slots_[i];
-            if (s.occupied && s.key == key) {
-                const bool consecutive = (currentFrame_ > 0u && s.lastFrame == currentFrame_ - 1ull);
-                s.lastFrame = currentFrame_;
-                s.lastUseSeq = ++useSeq_;
-                res.slotIndex = i;
-                res.curBufIdx = curBuf;
-                res.prevBufIdx = prevBuf;
-                res.hit = consecutive;
-                if (res.hit) {
-                    ++frameHits_;
-                } else {
-                    ++frameMisses_;
-                }
-                return res;
+        // 1. Existing slot match (O(1) hash lookup)
+        if (const auto it = keyToSlot_.find(key); it != keyToSlot_.end()) {
+            const uint32_t idx = it->second;
+            auto& s = slots_[idx];
+            const bool consecutive = (currentFrame_ > 0u && s.lastFrame == currentFrame_ - 1ull);
+            s.lastFrame = currentFrame_;
+            s.lastUseSeq = ++useSeq_;
+            res.slotIndex = idx;
+            res.curBufIdx = curBuf;
+            res.prevBufIdx = prevBuf;
+            res.hit = consecutive;
+            if (res.hit) {
+                ++frameHits_;
+            } else {
+                ++frameMisses_;
             }
+            return res;
         }
 
         // 2. Allocate free slot or evict least-recently-used slot
         uint32_t chosen = 0u;
-        bool foundFree = false;
-        for (uint32_t i = 0u; i < capacity_; ++i) {
-            if (!slots_[i].occupied) {
-                chosen = i;
-                foundFree = true;
-                break;
-            }
-        }
-        if (!foundFree) {
+        if (activeSlots_ < capacity_) {
+            chosen = activeSlots_;
+            ++activeSlots_;
+        } else {
             uint64_t oldestSeq = ~0ull;
             for (uint32_t i = 0u; i < capacity_; ++i) {
                 if (slots_[i].lastUseSeq < oldestSeq) {
@@ -166,13 +164,12 @@ public:
                     chosen = i;
                 }
             }
+            keyToSlot_.erase(slots_[chosen].key);
             res.evicted = true;
             ++totalEvictions_;
             if (trackedBytes_ >= static_cast<size_t>(slots_[chosen].key.paletteByteWidth) * 2u) {
                 trackedBytes_ -= static_cast<size_t>(slots_[chosen].key.paletteByteWidth) * 2u;
             }
-        } else {
-            ++activeSlots_;
         }
 
         auto& s = slots_[chosen];
@@ -180,6 +177,7 @@ public:
         s.key = key;
         s.lastFrame = currentFrame_;
         s.lastUseSeq = ++useSeq_;
+        keyToSlot_[key] = chosen;
         trackedBytes_ += static_cast<size_t>(key.paletteByteWidth) * 2u;
 
         res.hit = false;
@@ -194,6 +192,7 @@ public:
         for (auto& s : slots_) {
             s = Slot{};
         }
+        keyToSlot_.clear();
         activeSlots_ = 0u;
         trackedBytes_ = 0u;
         frameHits_ = 0u;
@@ -220,6 +219,7 @@ private:
     uint32_t capacity_ = kDefaultCapacity;
     size_t maxPoolBytes_ = kDefaultMaxPoolBytes;
     std::vector<Slot> slots_;
+    std::unordered_map<SkinnedDrawKey, uint32_t, SkinnedDrawKeyHash> keyToSlot_;
     uint32_t activeSlots_ = 0u;
     size_t trackedBytes_ = 0u;
     uint32_t frameHits_ = 0u;
@@ -300,6 +300,7 @@ private:
     struct GpuPaletteSlot {
         Microsoft::WRL::ComPtr<ID3D11Buffer> buf[2];
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv[2];
+        uint32_t capacityBytes[2]{};
         uint32_t byteWidth[2]{};
         uint32_t strideBytes[2]{};
     };
@@ -322,6 +323,7 @@ private:
     mutable std::mutex mutex_;
     PaletteRingCache ringCache_;
     std::vector<GpuPaletteSlot> gpuSlots_{PaletteRingCache::kDefaultCapacity};
+    size_t totalGpuPoolBytes_ = 0u;
     std::unordered_map<ID3D11VertexShader*, ClonedShaderEntry> vsCache_;
     uint64_t vsGeneration_ = 0u;
     SkinnedMotionStats stats_{};

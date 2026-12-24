@@ -263,6 +263,35 @@ int main() {
         }
     }
 
+    // 8. Default capacity (512) handles >64 skinned draws/frame (e.g. 150) with 0 evictions & 100% frame-2 hits
+    {
+        edpe::PaletteRingCache cache;
+        if (cache.capacity() < 256u) {
+            std::fprintf(stderr, "FAIL: default capacity too small for Concourse (%u)\n", cache.capacity());
+            return 25;
+        }
+        cache.beginFrame(10u);
+        for (uint32_t i = 0u; i < 150u; ++i) {
+            const auto m = cache.recordAndMatch(makeKey(500u + i));
+            if (m.hit || m.evicted) {
+                std::fprintf(stderr, "FAIL: frame 10 draw %u expected miss without eviction\n", i);
+                return 26;
+            }
+        }
+        cache.beginFrame(11u);
+        for (uint32_t i = 0u; i < 150u; ++i) {
+            const auto m = cache.recordAndMatch(makeKey(500u + i));
+            if (!m.hit || m.evicted) {
+                std::fprintf(stderr, "FAIL: frame 11 draw %u expected hit without eviction\n", i);
+                return 27;
+            }
+        }
+        if (cache.totalEvictions() != 0u || cache.frameHits() != 150u || cache.frameMisses() != 0u) {
+            std::fprintf(stderr, "FAIL: unexpected counters for 150-draw frame\n");
+            return 28;
+        }
+    }
+
     std::printf("PASS: skinned_motion_tracker_test (all checks passed)\n");
     return 0;
 }
