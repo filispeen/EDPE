@@ -3688,7 +3688,7 @@ bool s_hud_depth_only_seeded = false;
 UINT8 s_hud_stencil_bits_seeded = 0;
 Microsoft::WRL::ComPtr<ID3D11Buffer> s_hud_seed_cb;
 float s_last_cb1_row120_z = 1.0f;
-ID3D11Texture2D* s_seed_cached_depth_tex = nullptr;
+Microsoft::WRL::ComPtr<ID3D11Texture2D> s_seed_cached_depth_tex;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_seed_cached_depth_srv;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> s_seed_cached_stencil_srv;
 Microsoft::WRL::ComPtr<ID3D11PixelShader> s_hud_depth_seed_ps;
@@ -5091,7 +5091,7 @@ static void resetHudMaskResources(ID3D11Device* newDevice = nullptr) {
     s_hud_stencil_bits_seeded = 0;
     s_hud_seed_cb.Reset();
     s_last_cb1_row120_z = 1.0f;
-    s_seed_cached_depth_tex = nullptr;
+    s_seed_cached_depth_tex.Reset();
     s_seed_cached_depth_srv.Reset();
     s_seed_cached_stencil_srv.Reset();
     s_hud_depth_seed_ps.Reset();
@@ -5346,6 +5346,9 @@ void ensureHudMaskResources(ID3D11Device* device, UINT width, UINT height) {
     s_hud_depth_stencil_height = height;
     s_hud_depth_stencil_seeded = false;
     s_hud_depth_only_seeded = false;
+    s_seed_cached_depth_tex.Reset();
+    s_seed_cached_depth_srv.Reset();
+    s_seed_cached_stencil_srv.Reset();
     {
         D3D11_TEXTURE2D_DESC dsTd = td;
         dsTd.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
@@ -5697,11 +5700,12 @@ ID3D11DepthStencilView* ensureSeededHudDepthStencil(
         !s_hud_hdr_merge_vs || !s_hud_depth_seed_ps || !s_hud_seed_ds_write_depth) {
         return nullptr;
     }
-    if (s_seed_cached_depth_tex != depthTex.Get() || !s_seed_cached_depth_srv) {
-        s_seed_cached_depth_tex = nullptr;
+    if (s_seed_cached_depth_tex.Get() != depthTex.Get() || !s_seed_cached_depth_srv) {
+        s_seed_cached_depth_tex.Reset();
         s_seed_cached_depth_srv.Reset();
         s_seed_cached_stencil_srv.Reset();
         s_hud_depth_only_seeded = false;
+        s_hud_stencil_bits_seeded = 0;
 
         Microsoft::WRL::ComPtr<ID3D11Device> device;
         context->GetDevice(&device);
@@ -5732,7 +5736,7 @@ ID3D11DepthStencilView* ensureSeededHudDepthStencil(
             sd.Format = stencilSrvFmt;
             device->CreateShaderResourceView(depthTex.Get(), &sd, &s_seed_cached_stencil_srv);
         }
-        s_seed_cached_depth_tex = depthTex.Get();
+        s_seed_cached_depth_tex = depthTex;
     }
 
     const OMSetRenderTargetsFn rawSet = resolveOriginalOM(context);
@@ -6624,11 +6628,13 @@ HudDrawResult observeHudDrawImpl(ID3D11DeviceContext* context, char kind, UINT i
         }
     }
 
-    if (s_hud_depth_stencil_seeded &&
+    if ((s_hud_depth_stencil_seeded || s_hud_depth_only_seeded) &&
         (vs_hash == 0x2CECEC3065EF0D4Aull || vs_hash == 0x0465548F9DE478A3ull) &&
         !s_hud_mask_active_pass) {
         // Stencil writer (2CECEC30, stencil 0x04) modifies scene stencil mid-pass when HUD replay is inactive.
+        // Keep s_hud_depth_only_seeded intact so the depth pass is skipped on repeat seed; only re-seed bit 0x04.
         s_hud_depth_stencil_seeded = false;
+        s_hud_stencil_bits_seeded &= ~static_cast<UINT8>(0x04u);
     }
 
     if (hud_first_match_seen && isGlassShaderPair(vs_hash, ps_hash)) {
