@@ -290,11 +290,18 @@ public:
         const uint32_t curBuf = static_cast<uint32_t>(currentFrame_ & 1ull);
         const uint32_t prevBuf = curBuf ^ 1u;
 
-        // 1. Exact bufferId + geometry match (covers WRITE_DISCARD single pool & same-frame draws).
+        // 1. Active exact bufferId + geometry match (same frame or consecutive frame N-1).
+        //    Stale exact-pointer slots (lastFrame < currentFrame_ - 1) are intentionally skipped
+        //    here so they cannot shadow an active frame N-1 rotated pool in step 2.
         for (uint32_t i = 0u; i < capacity_; ++i) {
             auto& s = slots_[i];
             if (!s.occupied || s.lastBufferId != key.bufferId ||
                 s.byteWidth != key.byteWidth || s.strideBytes != key.strideBytes) {
+                continue;
+            }
+            const bool sameFrame = (s.lastFrame == currentFrame_);
+            const bool consecutive = (currentFrame_ > 0u && s.lastFrame == currentFrame_ - 1ull);
+            if (!sameFrame && !consecutive) {
                 continue;
             }
             s.lastUseSeq = ++useSeq_;
@@ -302,15 +309,14 @@ public:
             res.slotIndex = i;
             res.curBufIdx = curBuf;
             res.prevBufIdx = prevBuf;
-            if (s.lastFrame == currentFrame_) {
+            if (sameFrame) {
                 res.needsCopy = false;
                 res.hit = s.hasValidPrev;
             } else {
-                const bool consecutive = (currentFrame_ > 0u && s.lastFrame == currentFrame_ - 1ull);
-                s.hasValidPrev = consecutive;
+                s.hasValidPrev = true;
                 s.lastFrame = currentFrame_;
                 res.needsCopy = true;
-                res.hit = consecutive;
+                res.hit = true;
                 ++frameCopies_;
             }
             if (res.hit) {
@@ -344,6 +350,28 @@ public:
                 ++frameHits_;
                 return res;
             }
+        }
+
+        // 3. Stale exact bufferId + geometry reuse (e.g. first frame back after loading screen)
+        //    so we reuse the already-allocated GPU slot instead of allocating a new one.
+        for (uint32_t i = 0u; i < capacity_; ++i) {
+            auto& s = slots_[i];
+            if (!s.occupied || s.lastBufferId != key.bufferId ||
+                s.byteWidth != key.byteWidth || s.strideBytes != key.strideBytes) {
+                continue;
+            }
+            s.hasValidPrev = false;
+            s.lastFrame = currentFrame_;
+            s.lastUseSeq = ++useSeq_;
+            res.valid = true;
+            res.slotIndex = i;
+            res.curBufIdx = curBuf;
+            res.prevBufIdx = prevBuf;
+            res.needsCopy = true;
+            res.hit = false;
+            ++frameCopies_;
+            ++frameMisses_;
+            return res;
         }
 
         // 3. Allocate a free slot or evict least-recently-used slot.

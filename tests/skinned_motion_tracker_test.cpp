@@ -414,6 +414,55 @@ int main() {
         }
     }
 
+    // 12. SharedPalettePoolCache: stale exact-pointer slot must not shadow active N-1 rotated pool
+    {
+        edpe::SharedPalettePoolCache spCache;
+        const auto bufA = makeSharedKey(0xAAAA0000u, 8388624u, 48u);
+        const auto bufB = makeSharedKey(0xBBBB0000u, 8388624u, 48u);
+
+        // Frame 1: both bufA and bufB appear in the same frame -> populates slot 0 and slot 1.
+        spCache.beginFrame(1u);
+        spCache.recordAndMatch(bufA);
+        spCache.recordAndMatch(bufB);
+        if (spCache.activeSlots() != 2u) {
+            std::fprintf(stderr, "FAIL: test 12 expected 2 active slots on frame 1\n");
+            return 43;
+        }
+
+        // Loading gap (frames 2..50 with no skinned draws, beginFrame called every frame).
+        for (uint64_t f = 2u; f <= 50u; ++f) {
+            spCache.beginFrame(f);
+        }
+
+        // Frame 50: bufA only -> miss + copy (reuses stale slot 0).
+        const auto f50 = spCache.recordAndMatch(bufA);
+        if (!f50.valid || f50.hit || !f50.needsCopy) {
+            std::fprintf(stderr, "FAIL: test 12 frame 50 expected miss+copy\n");
+            return 44;
+        }
+
+        // Frame 51: bufB only -> MUST hit via frame 50's active slot (not shadowed by stale slot 1!).
+        spCache.beginFrame(51u);
+        const auto f51d0 = spCache.recordAndMatch(bufB);
+        const auto f51d1 = spCache.recordAndMatch(bufB);
+        if (!f51d0.valid || !f51d0.hit || !f51d0.needsCopy || f51d0.slotIndex != f50.slotIndex) {
+            std::fprintf(stderr, "FAIL: test 12 frame 51 draw 0 shadowed by stale slot!\n");
+            return 45;
+        }
+        if (!f51d1.valid || !f51d1.hit || f51d1.needsCopy || f51d1.slotIndex != f50.slotIndex) {
+            std::fprintf(stderr, "FAIL: test 12 frame 51 draw 1 expected hit without copy\n");
+            return 46;
+        }
+
+        // Frame 52: bufA only -> MUST hit via frame 51's active slot!
+        spCache.beginFrame(52u);
+        const auto f52d0 = spCache.recordAndMatch(bufA);
+        if (!f52d0.valid || !f52d0.hit || !f52d0.needsCopy || f52d0.slotIndex != f50.slotIndex) {
+            std::fprintf(stderr, "FAIL: test 12 frame 52 expected hit on rotated bufA\n");
+            return 47;
+        }
+    }
+
     std::printf("PASS: skinned_motion_tracker_test (all checks passed)\n");
     return 0;
 }
