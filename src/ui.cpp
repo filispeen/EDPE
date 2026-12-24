@@ -1836,7 +1836,6 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool show_menu = menu_visible.load();
     const bool overlay_capture_pending = !ui.overlay_items.empty();
     const bool show_perf = cfg.showPerfOverlay || overlay_capture_pending;
-    const bool show_debug_view = false;
     const bool show_flash_box = cfg.isDevModeEnabled() && cfg.latencyFlashIndicator;
 
     auto& updateChecker = edpe::UpdateChecker::instance();
@@ -1852,7 +1851,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool debug_wants_frame = false;
 #endif
 
-    if (!show_menu && !show_perf && !show_update_popup && !show_debug_view && !show_flash_box && !debug_wants_frame) {
+    if (!show_menu && !show_perf && !show_update_popup && !show_flash_box && !debug_wants_frame) {
         ui.blur_pass.releaseTargets();
         std::lock_guard lock(input_mutex);
         pending_input.clear();

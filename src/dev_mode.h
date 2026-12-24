@@ -32,14 +32,12 @@ constexpr bool isDevModeEnabled(bool configDevMode) noexcept {
 #endif
 }
 
-constexpr bool isUiTabVisible(int tabId, bool devModeEnabled, bool includeLegacyTuningTab = false) noexcept {
+constexpr bool isUiTabVisible(int tabId, bool devModeEnabled) noexcept {
     switch (tabId) {
     case kUiTabUpscaling:
     case kUiTabHudVisuals:
     case kUiTabAppearance:
         return true;
-    case kUiTabTuning:
-        return includeLegacyTuningTab && devModeEnabled;
     case kUiTabDebug:
         return devModeEnabled;
     default:
@@ -47,8 +45,8 @@ constexpr bool isUiTabVisible(int tabId, bool devModeEnabled, bool includeLegacy
     }
 }
 
-constexpr int sanitizeUiActiveTab(int activeTab, bool devModeEnabled, bool includeLegacyTuningTab = false) noexcept {
-    return isUiTabVisible(activeTab, devModeEnabled, includeLegacyTuningTab)
+constexpr int sanitizeUiActiveTab(int activeTab, bool devModeEnabled) noexcept {
+    return isUiTabVisible(activeTab, devModeEnabled)
         ? activeTab
         : kUiTabUpscaling;
 }
