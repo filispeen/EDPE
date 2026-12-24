@@ -9,6 +9,10 @@
 #include "renderdoc_support.h"
 #include "system_dll.h"
 
+#ifdef EDPE_TEST_EXPORTS
+#include "debug_dred.h"  // DRED enable/register/unregister wrappers (no-ops when [Test] Dred=0)
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -31,6 +35,13 @@ struct SharedD3D12Device {
     ~SharedD3D12Device() {
         // ID3D12SDKConfiguration1::FreeUnusedSDKs() is deliberately not called here (known d3d12.dll crash
         // on subsequent ID3D12DeviceFactory::CreateDevice calls). Release device before factory.
+#ifdef EDPE_TEST_EXPORTS
+        // Unconditional: must run even when [Test] Dred is now off, or the raw device pointer stays
+        // in the tracked list and a later re-enable polls it after free.
+        if (device12) {
+            EdpeDredUnregister(device12.Get());
+        }
+#endif
         device12.Reset();
         deviceFactory.Reset();
     }
@@ -203,7 +214,6 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
         shutdown();
         return false;
     }
-
     const bool wantsAgility = (agilitySdkDir && agilitySdkDir[0]);
     {
         std::lock_guard<std::mutex> lock(sharedDeviceRegistryMutex());
@@ -270,6 +280,9 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
                 const HRESULT fhr = sdkConfig->CreateDeviceFactory(
                     sdkVersion, sdkPathUtf8.c_str(), IID_PPV_ARGS(&created->deviceFactory));
                 if (SUCCEEDED(fhr)) {
+#ifdef EDPE_TEST_EXPORTS
+                    EdpeDredEnableForFactory(created->deviceFactory.Get());
+#endif
                     const HRESULT dhr = created->deviceFactory->CreateDevice(
                         adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&created->device12));
                     if (SUCCEEDED(dhr)) {
@@ -295,6 +308,10 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
         }
 
         if (!created->device12) {
+#ifdef EDPE_TEST_EXPORTS
+            // DRED must be configured before the device is created (FORCED_ON works without app opt-in).
+            EdpeDredEnableForSystem(d3d12Module_);
+#endif
             hr = createDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&created->device12));
             if (FAILED(hr)) {
                 logBridgeFailure(L"D3D12CreateDevice(FL_12_0)", hr);
@@ -302,6 +319,12 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
                 return false;
             }
         }
+
+#ifdef EDPE_TEST_EXPORTS
+        // DRED enable happens above (before device creation); this tracks the live device so a
+        // removal is reported with breadcrumbs. Both are no-ops when [Test] Dred is off.
+        EdpeDredRegister(created->device12.Get(), d3d11Device);
+#endif
 
         sharedDevice_ = std::move(created);
         sharedDeviceId_ = sharedDevice_->id;
@@ -432,8 +455,14 @@ void D3D11D3D12Bridge::shutdown() {
     d11ToD12Value_ = 0;
     d12ToD11Value_ = 0;
     cpuWaitCount_ = 0;
+    lastIdleFenceValue_ = 0;
+    waitGpuIdleExecutedCount_ = 0;
+    waitGpuIdleCoalescedCount_ = 0;
+    hasPendingQueueWork_ = false;
     frameCounter_ = 0;
     timestampFrequency_ = 0;
+    lastSharedTextureDirection_ = SharedTextureDirection::None;
+    loggedSharedTextureDirection_ = false;
     d3d12Module_ = nullptr;
 }
 
@@ -441,6 +470,7 @@ bool D3D11D3D12Bridge::setOverrideCommandQueue(ID3D12CommandQueue* overrideQueue
     if (!initialized_) return false;
     waitGpuIdle();
     overrideQueue_ = overrideQueue;
+    hasPendingQueueWork_ = true;
     timestampFrequency_ = 0;
     if (auto* q = activeQueue()) {
         q->GetTimestampFrequency(&timestampFrequency_);
@@ -448,56 +478,141 @@ bool D3D11D3D12Bridge::setOverrideCommandQueue(ID3D12CommandQueue* overrideQueue
     return true;
 }
 
+namespace {
+struct ScopedWinHandle {
+    HANDLE h = nullptr;
+    ScopedWinHandle() = default;
+    explicit ScopedWinHandle(HANDLE handle) : h(handle) {}
+    ~ScopedWinHandle() {
+        if (h) CloseHandle(h);
+    }
+    ScopedWinHandle(const ScopedWinHandle&) = delete;
+    ScopedWinHandle& operator=(const ScopedWinHandle&) = delete;
+};
+} // namespace
+
 bool D3D11D3D12Bridge::createSharedTexture(uint32_t width,
                                            uint32_t height,
                                            DXGI_FORMAT format,
                                            UINT d3d11BindFlags,
                                            SharedBridgeTexture& out) const {
     out.reset();
+    lastSharedTextureDirection_ = SharedTextureDirection::None;
     if (!initialized_ || !device11_5_ || !device12_ || !width || !height ||
         format == DXGI_FORMAT_UNKNOWN) {
         return false;
     }
 
-    D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = width;
-    desc.Height = height;
-    desc.MipLevels = 1;
-    desc.ArraySize = 1;
-    desc.Format = format;
-    desc.SampleDesc.Count = 1;
-    desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = d3d11BindFlags;
-    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+    auto tryD3D11ToD3D12 = [&]() -> bool {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = d3d11BindFlags;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
 
-    HRESULT hr = device11_5_->CreateTexture2D(&desc, nullptr, &out.d3d11);
-    if (FAILED(hr)) {
-        logBridgeFailure(L"CreateTexture2D(shared)", hr);
-        return false;
-    }
+        HRESULT hr = device11_5_->CreateTexture2D(&desc, nullptr, &out.d3d11);
+        if (FAILED(hr)) {
+            logBridgeFailure(L"CreateTexture2D(shared)", hr);
+            out.reset();
+            return false;
+        }
 
-    Microsoft::WRL::ComPtr<IDXGIResource1> res1;
-    hr = out.d3d11.As(&res1);
-    if (FAILED(hr)) {
-        logBridgeFailure(L"As(IDXGIResource1)", hr);
-        out.reset();
-        return false;
-    }
+        Microsoft::WRL::ComPtr<IDXGIResource1> res1;
+        hr = out.d3d11.As(&res1);
+        if (FAILED(hr)) {
+            logBridgeFailure(L"As(IDXGIResource1)", hr);
+            out.reset();
+            return false;
+        }
 
-    HANDLE ntHandle = nullptr;
-    hr = res1->CreateSharedHandle(
-        nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &ntHandle);
-    if (FAILED(hr) || !ntHandle) {
-        if (ntHandle) CloseHandle(ntHandle);
-        logBridgeFailure(L"CreateSharedHandle(texture)", hr);
-        out.reset();
-        return false;
-    }
+        ScopedWinHandle ntHandle;
+        hr = res1->CreateSharedHandle(
+            nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &ntHandle.h);
+        if (FAILED(hr) || !ntHandle.h) {
+            logBridgeFailure(L"CreateSharedHandle(texture)", hr);
+            out.reset();
+            return false;
+        }
 
-    const HRESULT openHr = device12_->OpenSharedHandle(ntHandle, IID_PPV_ARGS(&out.d3d12));
-    CloseHandle(ntHandle);
-    if (FAILED(openHr)) {
-        logBridgeFailure(L"OpenSharedHandle(texture)", openHr);
+        const HRESULT openHr = device12_->OpenSharedHandle(ntHandle.h, IID_PPV_ARGS(&out.d3d12));
+        if (FAILED(openHr)) {
+            logBridgeFailure(L"OpenSharedHandle(texture)", openHr);
+            out.reset();
+            return false;
+        }
+        return true;
+    };
+
+    auto tryD3D12ToD3D11Fallback = [&]() -> bool {
+        D3D12_RESOURCE_FLAGS flags12 = D3D12_RESOURCE_FLAG_NONE;
+        if ((d3d11BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0u) {
+            flags12 |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        } else {
+            // Windows D3D11 OpenSharedResource1 requires both ALLOW_RENDER_TARGET and
+            // ALLOW_SIMULTANEOUS_ACCESS on shared non-depth Texture2D resources exported from D3D12.
+            flags12 |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                       D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        }
+        if ((d3d11BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0u) {
+            flags12 |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        }
+        D3D12_HEAP_PROPERTIES heapProps{};
+        heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC resDesc{};
+        resDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        resDesc.Width = width;
+        resDesc.Height = height;
+        resDesc.DepthOrArraySize = 1;
+        resDesc.MipLevels = 1;
+        resDesc.Format = format;
+        resDesc.SampleDesc.Count = 1;
+        resDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        resDesc.Flags = flags12;
+
+        HRESULT hr = device12_->CreateCommittedResource(
+            &heapProps, D3D12_HEAP_FLAG_SHARED, &resDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out.d3d12));
+        if (FAILED(hr)) {
+            logBridgeFailure(L"CreateCommittedResource(shared fallback)", hr);
+            out.reset();
+            return false;
+        }
+
+        ScopedWinHandle ntHandle;
+        hr = device12_->CreateSharedHandle(out.d3d12.Get(), nullptr, GENERIC_ALL, nullptr, &ntHandle.h);
+        if (FAILED(hr) || !ntHandle.h) {
+            logBridgeFailure(L"CreateSharedHandle(d3d12 texture fallback)", hr);
+            out.reset();
+            return false;
+        }
+
+        hr = device11_5_->OpenSharedResource1(ntHandle.h, IID_PPV_ARGS(&out.d3d11));
+        if (FAILED(hr)) {
+            logBridgeFailure(L"OpenSharedResource1(texture fallback)", hr);
+            out.reset();
+            return false;
+        }
+        return true;
+    };
+
+    if (!forceD3D12SharedTexFallback_ && tryD3D11ToD3D12()) {
+        lastSharedTextureDirection_ = SharedTextureDirection::D3D11ToD3D12;
+        if (!loggedSharedTextureDirection_) {
+            loggedSharedTextureDirection_ = true;
+            EdpeLog(L"EDPE: [D3D12Bridge] shared texture direction: D3D11 -> D3D12");
+        }
+    } else if (tryD3D12ToD3D11Fallback()) {
+        lastSharedTextureDirection_ = SharedTextureDirection::D3D12ToD3D11;
+        if (!loggedSharedTextureDirection_) {
+            loggedSharedTextureDirection_ = true;
+            EdpeLog(L"EDPE: [D3D12Bridge] shared texture direction: D3D12 -> D3D11 fallback (OpenSharedResource1)");
+        }
+    } else {
         out.reset();
         return false;
     }
@@ -583,6 +698,7 @@ ID3D12GraphicsCommandList* D3D11D3D12Bridge::beginCommandList(uint32_t& outSlot,
 
     if (FAILED(allocators_[slot]->Reset())) return nullptr;
     if (FAILED(cmdList_->Reset(allocators_[slot].Get(), nullptr))) return nullptr;
+    hasPendingQueueWork_ = true;
     ++frameCounter_;
     outSlot = slot;
     return cmdList_.Get();
@@ -617,6 +733,7 @@ uint64_t D3D11D3D12Bridge::submitAfterD3D11Signal(ID3D11DeviceContext4* ctx4,
     const uint64_t d12Done = ++d12ToD11Value_;
     if (FAILED(q->Signal(d12ToD11Fence12_.Get(), d12Done))) return 0;
     allocatorFence_[slot] = d12Done;
+    hasPendingQueueWork_ = true;
     return d12Done;
 }
 
@@ -625,6 +742,7 @@ uint64_t D3D11D3D12Bridge::signalD3D12Queue() {
     if (!initialized_ || !q || !d12ToD11Fence12_) return 0;
     const uint64_t val = ++d12ToD11Value_;
     if (FAILED(q->Signal(d12ToD11Fence12_.Get(), val))) return 0;
+    hasPendingQueueWork_ = true;
     return val;
 }
 
@@ -636,6 +754,7 @@ bool D3D11D3D12Bridge::waitOnD3D11(ID3D11DeviceContext4* ctx4, uint64_t d12DoneF
 void D3D11D3D12Bridge::recordSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) {
     if (!initialized_ || !fence || value == 0 || slot >= kAllocatorCount) return;
     if (fence->GetCompletedValue() >= value) return;
+    hasPendingQueueWork_ = true;
 
     auto& slotWaits = slotExternalWaits_[slot];
     for (auto& ext : slotWaits) {
@@ -711,20 +830,35 @@ void D3D11D3D12Bridge::waitGpuIdle() {
     // A removed device never completes the fence, so there is no work left to wait for. Skipping the wait keeps
     // teardown after a device loss from stalling for the full timeout below on every call.
     if (device12_ && FAILED(device12_->GetDeviceRemovedReason())) return;
+    bool anyPendingExternal = false;
     for (auto& slotWaits : slotExternalWaits_) {
         for (auto& ext : slotWaits) {
             if (ext.fence && ext.value > 0 && ext.fence->GetCompletedValue() < ext.value) {
                 q->Wait(ext.fence.Get(), ext.value);
+                anyPendingExternal = true;
             }
             ext = {};
         }
     }
+    // FG-01: Coalesce back-to-back waitGpuIdle() calls during ResizeBuffers/Alt-Tab/teardown bursts
+    // when no new D3D12 work or external fence wait has been submitted since the last completed drain.
+    if (!hasPendingQueueWork_ && !anyPendingExternal && lastIdleFenceValue_ > 0 &&
+        d12ToD11Value_ == lastIdleFenceValue_ &&
+        d12ToD11Fence12_->GetCompletedValue() >= lastIdleFenceValue_) {
+        ++waitGpuIdleCoalescedCount_;
+        return;
+    }
+    ++waitGpuIdleExecutedCount_;
     const uint64_t target = ++d12ToD11Value_;
     if (SUCCEEDED(q->Signal(d12ToD11Fence12_.Get(), target)) &&
         d12ToD11Fence12_->GetCompletedValue() < target) {
         if (SUCCEEDED(d12ToD11Fence12_->SetEventOnCompletion(target, fenceEvent_))) {
             WaitForSingleObject(fenceEvent_, 5000);
         }
+    }
+    if (d12ToD11Fence12_->GetCompletedValue() >= target) {
+        lastIdleFenceValue_ = target;
+        hasPendingQueueWork_ = false;
     }
 }
 

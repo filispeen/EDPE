@@ -5,6 +5,7 @@
 #include "amd_fsr_fg_backend.h"
 #include "amd_fsr_fg_logic.h"
 #include "config.h"
+#include "profiler.h"
 #include "context_census.h"
 #include "latency_manager.h"
 #include "log.h"
@@ -31,6 +32,7 @@ namespace {
 constexpr UINT kWmEdpeFgCreateChild = WM_APP + 0x4E1;
 constexpr UINT kWmEdpeFgResizeChild = WM_APP + 0x4E2;
 constexpr UINT kWmEdpeFgDestroyChild = WM_APP + 0x4E3;
+constexpr UINT kWmEdpeFgShowChild = WM_APP + 0x4E4;
 
 // KNOWN ISSUE (RX 7900 XTX, FSR 4): toggling frame generation can leave the game window in a state with a
 // persistent metronome judder below the display rate. Evidence (2026-11-30, same machine and scene): the judder
@@ -375,6 +377,15 @@ bool FgRuntime::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
         if (outResult) *outResult = 1;
         return true;
     }
+    if (msg == kWmEdpeFgShowChild) {
+        HWND child = reinterpret_cast<HWND>(wp);
+        const int showCmd = static_cast<int>(lp);
+        if (child && IsWindow(child)) {
+            ShowWindow(child, showCmd);
+        }
+        if (outResult) *outResult = 1;
+        return true;
+    }
     if (msg == kWmEdpeFgDestroyChild) {
         HWND child = reinterpret_cast<HWND>(lp);
         if (child && IsWindow(child)) {
@@ -392,7 +403,8 @@ bool FgRuntime::ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t he
     uint32_t clientH = height;
     resolveOverlayClientSize(parentHwnd, width, height, clientW, clientH);
 
-    if (overlayHwnd_ && IsWindow(overlayHwnd_) && gameHwnd_ == parentHwnd) {
+    if (overlayHwnd_ && IsWindow(overlayHwnd_) && overlayParentHwnd_ == parentHwnd) {
+        gameHwnd_ = parentHwnd;
         syncOverlayWindowSize(clientW, clientH);
         return true;
     }
@@ -442,6 +454,7 @@ bool FgRuntime::ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t he
     }
 
     overlayHwnd_ = params.outHwnd;
+    overlayParentHwnd_ = overlayHwnd_ ? parentHwnd : nullptr;
     gameHwnd_ = parentHwnd;
     return overlayHwnd_ != nullptr;
 }
@@ -457,7 +470,7 @@ void FgRuntime::syncOverlayWindowSize(uint32_t fallbackWidth, uint32_t fallbackH
     if (GetClientRect(overlayHwnd_, &rc)) {
         const uint32_t curW = static_cast<uint32_t>((std::max)(0L, rc.right - rc.left));
         const uint32_t curH = static_cast<uint32_t>((std::max)(0L, rc.bottom - rc.top));
-        if (curW == width && curH == height) return;
+        if (curW == width && curH == height && IsWindowVisible(overlayHwnd_)) return;
     }
 
     const DWORD ownerTid = GetWindowThreadProcessId(overlayHwnd_, nullptr);
@@ -482,11 +495,52 @@ int formatDestroyChildFailure(wchar_t (&out)[224], bool sent, DWORD err, DWORD_P
                       static_cast<unsigned long long>(res));
 }
 
+int formatFgInputsDiagLog(wchar_t (&out)[320], const FgInputsDiagFields& f) {
+    const wchar_t* tag = L"Off";
+    switch (f.backend) {
+    case FrameGenerationBackend::AmdFsrFg: tag = L"AmdFsrFg"; break;
+    case FrameGenerationBackend::NvidiaDlssG: tag = L"NvidiaDlssG"; break;
+    case FrameGenerationBackend::Off:
+    default: break;
+    }
+    return swprintf_s(
+        out,
+        L"EDPE FgRuntime: FG inputs backend=%ls lowResMv=%d dilated=%d viewmodelNearScale=%.4f onFoot=%d weaponMatched=%u hudlessFmt=%u bbRawFmt=%u bbCleanFmt=%u render=%ux%u out=%ux%u hdr=%d",
+        tag,
+        f.lowResMv ? 1 : 0,
+        f.dilated ? 1 : 0,
+        f.viewmodelNearScale,
+        f.onFoot ? 1 : 0,
+        f.weaponMatched,
+        f.hudlessFmt,
+        f.bbRawFmt,
+        f.bbCleanFmt,
+        f.renderW, f.renderH,
+        f.outW, f.outH,
+        f.isHdr ? 1 : 0);
+}
+
+void FgRuntime::hideOverlayWindow() {
+    if (!overlayHwnd_ || !IsWindow(overlayHwnd_)) return;
+    HWND parent = gameHwnd_ ? gameHwnd_ : overlayParentHwnd_;
+    const DWORD ownerTid = GetWindowThreadProcessId(overlayHwnd_, nullptr);
+    if (ownerTid == GetCurrentThreadId()) {
+        ShowWindow(overlayHwnd_, SW_HIDE);
+    } else if (parent && IsWindow(parent)) {
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(parent, kWmEdpeFgShowChild,
+                            reinterpret_cast<WPARAM>(overlayHwnd_),
+                            static_cast<LPARAM>(SW_HIDE),
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &res);
+    }
+}
+
 void FgRuntime::destroyOverlayWindow() {
     if (!overlayHwnd_) return;
     HWND child = overlayHwnd_;
-    HWND parent = gameHwnd_;
+    HWND parent = gameHwnd_ ? gameHwnd_ : overlayParentHwnd_;
     overlayHwnd_ = nullptr;
+    overlayParentHwnd_ = nullptr;
     if (IsWindow(child)) {
         const DWORD ownerTid = GetWindowThreadProcessId(child, nullptr);
         if (ownerTid == GetCurrentThreadId()) {
@@ -851,7 +905,14 @@ void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
     }
     releaseBridgeResources();
     presenter_.shutdown(keepBridge);
-    destroyOverlayWindow();
+    // FG-01: Keep and hide the WS_CHILD overlay HWND across FG Off/On toggles (keepBridge=true)
+    // to avoid the ~175 ms DWM composition stall caused by DestroyWindow + CreateWindowExW.
+    // Destroy it unconditionally on full shutdown or when the window is no longer valid.
+    if (keepBridge && overlayHwnd_ && IsWindow(overlayHwnd_)) {
+        hideOverlayWindow();
+    } else {
+        destroyOverlayWindow();
+    }
     trackedSwapChain_ = nullptr;
     gameHwnd_ = nullptr;
     cachedDev11_.Reset();
@@ -864,9 +925,8 @@ void FgRuntime::shutdownLocked(bool keepBridge, const wchar_t* reason) {
     lastValidRenderW_ = 0;
     lastValidRenderH_ = 0;
     missedSnapLogCount_ = 0;
-    hasLoggedDlssgInputs_ = false;
-    lastLoggedDlssgDilated_ = false;
-    lastLoggedViewmodelNearScale_ = 1.0f;
+    hasLoggedFgInputs_ = false;
+    lastLoggedFgInputs_ = {};
 
     telemetry_.active = false;
     telemetry_.inGameVsyncActive = false;
@@ -1268,6 +1328,11 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     FgSceneSnapshot snap{};
     const bool hasSnap = ContextCensusGetFgSnapshot(&snap) && snap.valid;
 
+    const bool fgRenderSizeChanged =
+        hasSnap && snap.renderWidth > 0 && snap.renderHeight > 0 &&
+        lastValidRenderW_ > 0 && lastValidRenderH_ > 0 &&
+        (snap.renderWidth != lastValidRenderW_ || snap.renderHeight != lastValidRenderH_);
+
     if (hasSnap && snap.renderWidth > 0 && snap.renderHeight > 0) {
         lastValidRenderW_ = snap.renderWidth;
         lastValidRenderH_ = snap.renderHeight;
@@ -1308,7 +1373,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     in.overlayMenuVisible = overlayMenuVisible;
     in.frameTimeMs = (hasSnap && snap.frameTimeMs > 0.0f) ? snap.frameTimeMs : 16.6667f;
     in.frameIndex = monotonicFrameIndex_;
-    in.reset = !hasSnap || snap.reset || (monotonicFrameIndex_ == 1);
+    in.reset = !hasSnap || snap.reset || fgRenderSizeChanged || (monotonicFrameIndex_ == 1);
     in.isHdr = hasSnap ? snap.colorIsHdr : false;
     in.isPauseOrMenu = !canGenerateThisFrame;
 
@@ -1452,42 +1517,30 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         in.motionVectorsDilated = snap.motionVectorsDilated;
         in.isPauseOrMenu = !(in.depth != nullptr && in.motionVectors != nullptr);
         evalCtx.enabled = true;
-        if (manager_.selectedBackend() == FrameGenerationBackend::NvidiaDlssG) {
-            if (!hasLoggedDlssgInputs_ ||
-                snap.motionVectorsDilated != lastLoggedDlssgDilated_ ||
-                std::fabs(snap.viewmodelNearScale - lastLoggedViewmodelNearScale_) > 1e-3f ||
-                hudlessRawFmt != lastLoggedHudlessFmt_ ||
-                bbDesc.Format != lastLoggedBbRawFmt_ ||
-                cleanFormat != lastLoggedBbCleanFmt_ ||
-                renderW != lastLoggedDlssgRenderW_ ||
-                renderH != lastLoggedDlssgRenderH_ ||
-                bbDesc.Width != lastLoggedDlssgOutW_ ||
-                bbDesc.Height != lastLoggedDlssgOutH_ ||
-                in.isHdr != lastLoggedDlssgHdr_) {
-                hasLoggedDlssgInputs_ = true;
-                lastLoggedDlssgDilated_ = snap.motionVectorsDilated;
-                lastLoggedViewmodelNearScale_ = snap.viewmodelNearScale;
-                lastLoggedHudlessFmt_ = hudlessRawFmt;
-                lastLoggedBbRawFmt_ = bbDesc.Format;
-                lastLoggedBbCleanFmt_ = cleanFormat;
-                lastLoggedDlssgRenderW_ = renderW;
-                lastLoggedDlssgRenderH_ = renderH;
-                lastLoggedDlssgOutW_ = bbDesc.Width;
-                lastLoggedDlssgOutH_ = bbDesc.Height;
-                lastLoggedDlssgHdr_ = in.isHdr;
-                wchar_t dlssgMsg[256]{};
-                std::swprintf(
-                    dlssgMsg, 256,
-                    L"EDPE FgRuntime: DLSS-G inputs dilated=%d viewmodelNearScale=%.4f hudlessFmt=%u bbRawFmt=%u bbCleanFmt=%u render=%ux%u out=%ux%u hdr=%d",
-                    snap.motionVectorsDilated ? 1 : 0,
-                    snap.viewmodelNearScale,
-                    static_cast<unsigned>(hudlessRawFmt),
-                    static_cast<unsigned>(bbDesc.Format),
-                    static_cast<unsigned>(cleanFormat),
-                    renderW, renderH,
-                    bbDesc.Width, bbDesc.Height,
-                    in.isHdr ? 1 : 0);
-                EdpeLog(dlssgMsg);
+        const auto selectedFgBackend = manager_.selectedBackend();
+        if (selectedFgBackend == FrameGenerationBackend::NvidiaDlssG ||
+            selectedFgBackend == FrameGenerationBackend::AmdFsrFg) {
+            FgInputsDiagFields fields{};
+            fields.backend = selectedFgBackend;
+            fields.lowResMv = (renderW < bbDesc.Width) || (renderH < bbDesc.Height);
+            fields.dilated = snap.motionVectorsDilated;
+            fields.viewmodelNearScale = snap.viewmodelNearScale;
+            fields.onFoot = snap.onFootActive;
+            fields.weaponMatched = snap.weaponMatchedDraws;
+            fields.hudlessFmt = static_cast<uint32_t>(hudlessRawFmt);
+            fields.bbRawFmt = static_cast<uint32_t>(bbDesc.Format);
+            fields.bbCleanFmt = static_cast<uint32_t>(cleanFormat);
+            fields.renderW = renderW;
+            fields.renderH = renderH;
+            fields.outW = bbDesc.Width;
+            fields.outH = bbDesc.Height;
+            fields.isHdr = in.isHdr;
+            if (shouldEmitFgInputsDiagLog(hasLoggedFgInputs_, lastLoggedFgInputs_, fields)) {
+                hasLoggedFgInputs_ = true;
+                lastLoggedFgInputs_ = fields;
+                wchar_t fgDiagMsg[320]{};
+                formatFgInputsDiagLog(fgDiagMsg, fields);
+                EdpeLog(fgDiagMsg);
             }
         }
     } else {
@@ -1710,6 +1763,33 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     telemetry_.d3d12CopyMs = lastCopyMs_;
     telemetry_.d3d12PrepareMs = lastPrepareMs_;
     telemetry_.bridgeCpuWaitCount = presenter_.bridge().cpuWaitCount();
+    if (presentedOk && (Config::instance().devMode || Profiler::instance().isEnabled())) {
+        if (profWindowFrames_ == 0u) {
+            profWindowStartCpuWaits_ = telemetry_.bridgeCpuWaitCount;
+            profWindowPrepareMsSum_ = 0.0;
+            profWindowCopyMsSum_ = 0.0;
+        }
+        profWindowPrepareMsSum_ += lastPrepareMs_;
+        profWindowCopyMsSum_ += lastCopyMs_;
+        ++profWindowFrames_;
+        if (profWindowFrames_ >= 1000u) {
+            const uint64_t deltaWaits = (telemetry_.bridgeCpuWaitCount >= profWindowStartCpuWaits_)
+                ? (telemetry_.bridgeCpuWaitCount - profWindowStartCpuWaits_) : 0u;
+            const double avgPrep = profWindowPrepareMsSum_ / static_cast<double>(profWindowFrames_);
+            const double avgCopy = profWindowCopyMsSum_ / static_cast<double>(profWindowFrames_);
+            wchar_t fgProfMsg[256]{};
+            std::swprintf(fgProfMsg, 256,
+                L"EDPE PROFILE_SUB (1000f FG-01) | cpuWaits=%llu d3d12PrepareMs=%.3f d3d12CopyMs=%.3f idleExec=%llu idleCoalesced=%llu",
+                static_cast<unsigned long long>(deltaWaits),
+                avgPrep, avgCopy,
+                static_cast<unsigned long long>(presenter_.bridge().waitGpuIdleExecutedCount()),
+                static_cast<unsigned long long>(presenter_.bridge().waitGpuIdleCoalescedCount()));
+            EdpeLog(fgProfMsg);
+            profWindowFrames_ = 0u;
+        }
+    } else if (profWindowFrames_ > 0u) {
+        profWindowFrames_ = 0u;
+    }
     telemetry_.amdAntiLag2Dx12Available = (amdAntiLag2Dx12_ != nullptr && amdAntiLag2Dx12_->isAvailable());
     telemetry_.amdAntiLag2Dx12Active = (isAmdFsrFg && presentedOk && presentHr != DXGI_STATUS_OCCLUDED &&
                                         amdAntiLag2Dx12_ != nullptr && amdAntiLag2Dx12_->isActive());

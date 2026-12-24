@@ -86,6 +86,8 @@ struct AmdFsrFgBackend::Impl {
     uint32_t activeHeight = 0;
     uint32_t fgMaxRenderW = 0;
     uint32_t fgMaxRenderH = 0;
+    uint32_t lastRenderW = 0;
+    uint32_t lastRenderH = 0;
     DXGI_FORMAT activeBackbufferFmt = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT activeHudlessFmt = DXGI_FORMAT_UNKNOWN;
     bool activeIsHdr = false;
@@ -163,6 +165,8 @@ struct AmdFsrFgBackend::Impl {
             activeHeight = 0;
             fgMaxRenderW = 0;
             fgMaxRenderH = 0;
+            lastRenderW = 0;
+            lastRenderH = 0;
             activeHudlessFmt = DXGI_FORMAT_UNKNOWN;
             asyncWorkloadsSupported = false;
             hasRegisteredUiState = false;
@@ -204,6 +208,8 @@ struct AmdFsrFgBackend::Impl {
         activeHeight = 0;
         fgMaxRenderW = 0;
         fgMaxRenderH = 0;
+        lastRenderW = 0;
+        lastRenderH = 0;
         activeHudlessFmt = DXGI_FORMAT_UNKNOWN;
         asyncWorkloadsSupported = false;
         hasRegisteredUiState = false;
@@ -730,6 +736,14 @@ bool AmdFsrFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     prep.jitterOffset = {inputs.jitterX, inputs.jitterY};
     prep.motionVectorScale = {inputs.motionScaleX, inputs.motionScaleY};
     prep.frameTimeDelta = inputs.frameTimeMs;
+    const bool renderSizeChanged =
+        (impl_->lastRenderW != 0 && impl_->lastRenderH != 0) &&
+        (impl_->lastRenderW != inputs.renderWidth || impl_->lastRenderH != inputs.renderHeight);
+    if (renderSizeChanged) {
+        impl_->forceResetNext = true;
+    }
+    impl_->lastRenderW = inputs.renderWidth;
+    impl_->lastRenderH = inputs.renderHeight;
     prep.reset = inputs.reset || impl_->forceResetNext;
     // FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED | FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE:
     // FidelityFX swaps near/far for reversed-infinite depth (cameraNear=FLT_MAX, cameraFar=nearPlane).

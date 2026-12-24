@@ -23,11 +23,26 @@ enum class GpuProfileZone : uint32_t {
     UpscaleEval,
     UiComposite,
     HudBloom,
+    WeaponMotion,
+    FgDilate,
+    EmissiveCopy,
+    VisorDivert,
+    VisorTonemap,
+    TaaPrepass,
+    TaaPatchDiv,
+    TaaResolve,
+    TaaPostBlit,
+    RFlowPyr,
+    RFlowSearch,
+    RFlowApply,
     Count
 };
 
 class Profiler {
 public:
+    using GpuZoneBeginFn = void(*)(void* context, void* device, GpuProfileZone zone);
+    using GpuZoneEndFn = void(*)(void* context, GpuProfileZone zone);
+
     static Profiler& instance() {
         static Profiler s_instance;
         return s_instance;
@@ -39,6 +54,22 @@ public:
 
     bool isEnabled() const {
         return enabled_.load(std::memory_order_relaxed);
+    }
+
+    void setGpuZoneHooks(GpuZoneBeginFn beginFn, GpuZoneEndFn endFn) noexcept {
+        gpuZoneBeginFn_.store(beginFn, std::memory_order_release);
+        gpuZoneEndFn_.store(endFn, std::memory_order_release);
+    }
+
+    void beginGpuZone(void* context, void* device, GpuProfileZone zone) const noexcept {
+        if (!isEnabled()) return;
+        const auto fn = gpuZoneBeginFn_.load(std::memory_order_acquire);
+        if (fn) fn(context, device, zone);
+    }
+
+    void endGpuZone(void* context, GpuProfileZone zone) const noexcept {
+        const auto fn = gpuZoneEndFn_.load(std::memory_order_acquire);
+        if (fn) fn(context, zone);
     }
 
     void accumulate(ProfileZone zone, int64_t ticks) {
@@ -124,6 +155,8 @@ private:
     }
 
     std::atomic<bool> enabled_{false};
+    std::atomic<GpuZoneBeginFn> gpuZoneBeginFn_{nullptr};
+    std::atomic<GpuZoneEndFn> gpuZoneEndFn_{nullptr};
     std::atomic<bool> directColorActive_{false};
     std::atomic<uint32_t> directColorFormat_{0};
     LARGE_INTEGER freq_{};
@@ -156,6 +189,32 @@ private:
     ProfileZone zone_;
     int64_t multiplier_{1};
     LARGE_INTEGER start_{};
+};
+
+class ScopedGpuProfileZone {
+public:
+    inline ScopedGpuProfileZone(void* context, void* device, GpuProfileZone zone) noexcept
+        : context_(context), zone_(zone) {
+        auto& prof = Profiler::instance();
+        if (prof.isEnabled() && context_ && device) {
+            prof.beginGpuZone(context_, device, zone_);
+            active_ = true;
+        }
+    }
+
+    inline ~ScopedGpuProfileZone() noexcept {
+        if (active_) {
+            Profiler::instance().endGpuZone(context_, zone_);
+        }
+    }
+
+    ScopedGpuProfileZone(const ScopedGpuProfileZone&) = delete;
+    ScopedGpuProfileZone& operator=(const ScopedGpuProfileZone&) = delete;
+
+private:
+    void* context_ = nullptr;
+    GpuProfileZone zone_ = GpuProfileZone::Count;
+    bool active_ = false;
 };
 
 }

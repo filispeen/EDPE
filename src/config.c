@@ -10,6 +10,7 @@
 #include <cwctype>
 #include <windows.h>
 #include "profiler.h"
+#include "fxcfg_scanner.h"
 
 namespace edpe {
 
@@ -116,6 +117,11 @@ public:
         }
         devMode = (devVal > 0);
         debugViewActive = GetPrivateProfileIntW(L"Pipeline", L"DebugView", 0, path.c_str()) != 0;
+        const int vramHeadroom = static_cast<int>(GetPrivateProfileIntW(L"Linux", L"VramHeadroomMB", 0, path.c_str()));
+        linuxVramHeadroomMB = static_cast<uint32_t>(vramHeadroom > 0 ? (vramHeadroom > 65536 ? 65536 : vramHeadroom) : 0);
+        isolateWeaponsFire = GetPrivateProfileIntW(L"HUD", L"IsolateWeaponsFire", 1, path.c_str()) != 0;
+        amdVendorFix = GetPrivateProfileIntW(L"Linux", L"AmdVendorFix", 1, path.c_str()) != 0;
+        runtimeRvaScan = GetPrivateProfileIntW(L"Diagnostics", L"RuntimeRvaScan", 1, path.c_str()) != 0;
     }
 
     void save() {
@@ -178,6 +184,10 @@ public:
         WritePrivateProfileStringW(L"Overlay", L"MenuHeight", buf, path.c_str());
         WritePrivateProfileStringW(L"Overlay", L"DEV", devMode ? L"1" : L"0", path.c_str());
         WritePrivateProfileStringW(L"Pipeline", L"DebugView", debugViewActive ? L"1" : L"0", path.c_str());
+        WritePrivateProfileStringW(L"Linux", L"VramHeadroomMB", std::to_wstring(linuxVramHeadroomMB).c_str(), path.c_str());
+        WritePrivateProfileStringW(L"HUD", L"IsolateWeaponsFire", isolateWeaponsFire ? L"1" : L"0", path.c_str());
+        WritePrivateProfileStringW(L"Linux", L"AmdVendorFix", amdVendorFix ? L"1" : L"0", path.c_str());
+        WritePrivateProfileStringW(L"Diagnostics", L"RuntimeRvaScan", runtimeRvaScan ? L"1" : L"0", path.c_str());
     }
 
     static float getTargetSsaaMultiplier(int backend, int mode) {
@@ -195,23 +205,21 @@ public:
         return edpe::isRunningInEliteProcess();
     }
 
-    // Synchronizes Elite Dangerous's Custom.4.4.fxcfg <SSAAMultiplier> with the selected
-    // EDPE UpscaleMode so Cobra renders the 3D scene at true lower internal resolution.
-    bool syncEliteGraphicsConfig() const {
+    // Synchronizes Elite Dangerous's latest Custom.<major>.<minor>.fxcfg <SSAAMultiplier>
+    // with the selected EDPE UpscaleMode so Cobra renders at true lower internal resolution.
+    bool syncEliteGraphicsConfig(std::wstring* outSyncedFilename = nullptr) const {
+        if (outSyncedFilename) outSyncedFilename->clear();
         if (!autoSyncEliteConfig || !isRunningInEliteProcess()) return false;
 
         wchar_t localAppData[MAX_PATH]{};
         const DWORD envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
         if (!envLen || envLen >= MAX_PATH) return false;
 
-        std::filesystem::path gfxDir = std::filesystem::path(localAppData) /
+        const std::filesystem::path gfxDir = std::filesystem::path(localAppData) /
             L"Frontier Developments" / L"Elite Dangerous" / L"Options" / L"Graphics";
-        std::filesystem::path cfgPath = gfxDir / L"Custom.4.4.fxcfg";
-        std::error_code ec;
-        if (!std::filesystem::exists(cfgPath, ec)) {
-            cfgPath = gfxDir / L"Custom.4.0.fxcfg";
-            if (!std::filesystem::exists(cfgPath, ec)) return false;
-        }
+        const std::filesystem::path cfgPath = findLatestCustomFxcfg(gfxDir);
+        if (cfgPath.empty()) return false;
+        if (outSyncedFilename) *outSyncedFilename = cfgPath.filename().wstring();
 
         std::ifstream inFile(cfgPath, std::ios::binary);
         if (!inFile) return false;
@@ -298,6 +306,10 @@ public:
     float menuHeight = -1.0f;
     bool devMode = false;
     bool debugViewActive = false;
+    bool runtimeRvaScan = true;
+    uint32_t linuxVramHeadroomMB = 0u;
+    bool amdVendorFix = true;
+    bool isolateWeaponsFire = true;
 };
 
 } // namespace edpe

@@ -51,6 +51,11 @@ inline bool containsCaseInsensitive(const wchar_t* haystack, const wchar_t* need
     return false;
 }
 
+inline int& internalVramQueryDepth() noexcept {
+    thread_local int depth = 0;
+    return depth;
+}
+
 } // namespace detail
 
 // Classify the real GPU vendor, guarding against DXVK's Elite Dangerous profile
@@ -87,6 +92,48 @@ inline GpuVendor classifyGpuVendor(uint32_t vendorId, uint32_t deviceId,
     if (vendorId == 0x8086u) return GpuVendor::Intel;
     if (vendorId == 0u && (!description || description[0] == L'\0')) return GpuVendor::Unknown;
     return GpuVendor::Other;
+}
+
+// Returns true under Wine/Proton when DXVK's Elite Dangerous profile spoofs an AMD GPU's
+// PCI VendorId to 0x10DE (NVIDIA), which prevents AMD FidelityFX FSR 4 from initializing.
+inline bool isDxvkAmdVendorSpoofed(uint32_t vendorId, uint32_t deviceId,
+                                   const wchar_t* description, bool isWine) {
+    return isWine && vendorId == 0x10DEu &&
+           classifyGpuVendor(vendorId, deviceId, description, isWine) == GpuVendor::Amd;
+}
+
+// Minimum VRAM budget floor (256 MiB) for opt-in [Linux] VramHeadroomMB clamping.
+inline constexpr uint64_t kMinVramBudgetFloorBytes = 256ULL * 1024ULL * 1024ULL;
+
+// Subtracts opt-in Wine/Proton VRAM headroom from DXGI_QUERY_VIDEO_MEMORY_INFO::Budget
+// without underflowing or dropping below a safe floor. headroomMB == 0 is an exact no-op.
+inline uint64_t applyLinuxVramHeadroomBytes(uint64_t budgetBytes, uint32_t headroomMB) noexcept {
+    if (headroomMB == 0u || budgetBytes == 0u) {
+        return budgetBytes;
+    }
+    const uint64_t headroomBytes = static_cast<uint64_t>(headroomMB) * 1024ULL * 1024ULL;
+    const uint64_t floorBytes = (budgetBytes < kMinVramBudgetFloorBytes) ? budgetBytes : kMinVramBudgetFloorBytes;
+    if (headroomBytes >= budgetBytes || (budgetBytes - headroomBytes) < floorBytes) {
+        return floorBytes;
+    }
+    return budgetBytes - headroomBytes;
+}
+
+// TLS re-entrancy guard so EDPE's own IDXGIAdapter3::QueryVideoMemoryInfo calls
+// (e.g. PerfTracker overlay) bypass the PLAT-01 Cobra VRAM observer/headroom hook.
+struct ScopedInternalVramQueryGuard {
+    ScopedInternalVramQueryGuard() noexcept {
+        ++detail::internalVramQueryDepth();
+    }
+    ~ScopedInternalVramQueryGuard() noexcept {
+        --detail::internalVramQueryDepth();
+    }
+    ScopedInternalVramQueryGuard(const ScopedInternalVramQueryGuard&) = delete;
+    ScopedInternalVramQueryGuard& operator=(const ScopedInternalVramQueryGuard&) = delete;
+};
+
+inline bool isInsideInternalVramQuery() noexcept {
+    return detail::internalVramQueryDepth() > 0;
 }
 
 } // namespace edpe

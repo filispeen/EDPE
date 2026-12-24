@@ -714,9 +714,10 @@ int main() {
             float    uiBrightness;
             float    uiGamma;
             float    bgAttenGamma;
-            float    pad[2];
+            float    sharpenStrength;
+            uint32_t hasHdrUi;
         };
-        const UiLayerCb cbInit{{4, 4}, 0, 0, 1, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, {0.0f, 0.0f}};
+        const UiLayerCb cbInit{{4, 4}, 0, 0, 1, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1u};
         D3D11_BUFFER_DESC cbd{sizeof(UiLayerCb), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         D3D11_SUBRESOURCE_DATA cbData{&cbInit, 0, 0};
         ComPtr<ID3D11Buffer> cb;
@@ -875,7 +876,7 @@ int main() {
         context->Unmap(staging.Get(), 0);
 
         // Verify independent UI vs Backdrop tuning (UI brightness 1.5, Backdrop brightness 0.5)
-        const UiLayerCb cbTuned{{4, 4}, 0, 0, 1, 0.5f, 1.0f, 1.5f, 1.0f, 1.0f, {0.0f, 0.0f}};
+        const UiLayerCb cbTuned{{4, 4}, 0, 0, 1, 0.5f, 1.0f, 1.5f, 1.0f, 1.0f, 0.0f, 1u};
         context->UpdateSubresource(cb.Get(), 0, nullptr, &cbTuned, 0, 0);
         context->CSSetShaderResources(0, 6, srvs);
         context->CSSetSamplers(0, 1, smps);

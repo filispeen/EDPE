@@ -43,6 +43,8 @@ endif()
 
 option(EDPE_ENABLE_ASAN "Enable MSVC AddressSanitizer (/fsanitize=address)" OFF)
 option(EDPE_ENABLE_LTCG "Enable MSVC Whole Program Optimization (/GL + /LTCG) for EDPE_DXGI" ON)
+option(EDPE_EMBED_DEBUG_INFO "Compile EDPE runtime libraries with /Z7 for sccache-friendly PDB generation" OFF)
+option(EDPE_RELEASE_DEBUG_SYMBOLS "Emit Release debug symbols (/DEBUG + /MAP + dxgi.pdb) for EDPE_DXGI" OFF)
 if(EDPE_ENABLE_ASAN AND MSVC)
     add_compile_options(/fsanitize=address)
     # Prebuilt SDK static libraries (FidelityFX DX11) are compiled without ASan STL annotations.
@@ -51,6 +53,7 @@ if(EDPE_ENABLE_ASAN AND MSVC)
 endif()
 
 option(EDPE_BUILD_PROBES "Build standalone NGX probe executables by default" OFF)
+option(EDPE_BUILD_TEST_MODULE "Build the developer test module (tools/test_module) by default" OFF)
 
 set(NGX_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/DLSS")
 if(EXISTS "${NGX_SDK_DIR}/include/nvsdk_ngx.h")
@@ -188,6 +191,7 @@ add_library(EDPE_CORE STATIC
     src/discord_rpc.cpp
     src/dittosr_pass.cpp
     src/dxbc_hash.cpp
+    src/dxbc_skin_clone.cpp
     src/fg_backend.cpp
     src/fg_integration.cpp
     src/fg_ui_pack_pass.cpp
@@ -198,6 +202,7 @@ add_library(EDPE_CORE STATIC
     src/gbuffer_unpack_pass.cpp
     src/hud_debug_pass.cpp
     src/intel_xess_engine.cpp
+    src/keybinds.cpp
     src/latency_manager.cpp
     src/linear_blit_pass.cpp
     src/loading_mesh.cpp
@@ -210,9 +215,13 @@ add_library(EDPE_CORE STATIC
     src/nvapi_reflex_backend.cpp
     src/renderdoc_support.cpp
     src/residual_flow_pass.cpp
+    src/rva_resolver.cpp
+    src/cobra_render_scale_hook.cpp
     src/sampler_bias_manager.cpp
     src/shader_cache.cpp
+    src/shader_opt.cpp
     src/sharpen_pass.cpp
+    src/skinned_motion_tracker.cpp
     src/specular_aa_pass.cpp
     src/station_opt.cpp
     src/station_opt_hooks.cpp
@@ -230,6 +239,9 @@ target_include_directories(EDPE_CORE PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(EDPE_CORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/external")
 if(MSVC AND NOT EDPE_ENABLE_ASAN)
     target_compile_options(EDPE_CORE PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Oi;/Ot;/Gw>)
+    if(EDPE_EMBED_DEBUG_INFO OR EDPE_RELEASE_DEBUG_SYMBOLS)
+        target_compile_options(EDPE_CORE PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Z7>)
+    endif()
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/loading_dancer.bin")
     set_source_files_properties(src/loading_mesh.cpp PROPERTIES
@@ -390,6 +402,7 @@ endif()
 add_custom_target(edpe_runtime_dlls ${_edpe_runtime_dll_cmds})
 
 add_library(EDPE_DXGI SHARED
+    src/dxgi_proxy.def
     src/dllmain.cpp
     src/d3d11_proxy.cpp
     src/dxgi_proxy.cpp
@@ -409,7 +422,6 @@ add_library(EDPE_DXGI SHARED
     src/jitter_debug_pass.cpp
     src/motion_class_debug_pass.cpp
     src/jitter_view_recorder.cpp
-    src/dxgi_proxy.def
 )
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/loading_dancer.bin")
     target_sources(EDPE_DXGI PRIVATE src/loading_mesh.rc)
@@ -425,6 +437,12 @@ if(MSVC AND NOT EDPE_ENABLE_ASAN)
     else()
         target_compile_options(EDPE_DXGI PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Oi;/Ot;/Gw>)
         target_link_options(EDPE_DXGI PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/OPT:REF;/OPT:ICF>)
+    endif()
+    if(EDPE_EMBED_DEBUG_INFO OR EDPE_RELEASE_DEBUG_SYMBOLS)
+        target_compile_options(EDPE_DXGI PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Z7>)
+    endif()
+    if(EDPE_RELEASE_DEBUG_SYMBOLS)
+        target_link_options(EDPE_DXGI PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/DEBUG;/MAP;/PDBALTPATH:%_PDB%>)
     endif()
 endif()
 add_library(EDPE ALIAS EDPE_DXGI)
@@ -445,6 +463,9 @@ target_include_directories(EDPE_IMGUI PUBLIC external/imgui external/imgui/backe
 target_compile_definitions(EDPE_IMGUI PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MSVC AND NOT EDPE_ENABLE_ASAN)
     target_compile_options(EDPE_IMGUI PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Oi;/Ot;/Gw>)
+    if(EDPE_EMBED_DEBUG_INFO OR EDPE_RELEASE_DEBUG_SYMBOLS)
+        target_compile_options(EDPE_IMGUI PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Z7>)
+    endif()
 endif()
 target_link_libraries(EDPE_DXGI PRIVATE EDPE_CORE EDPE_IMGUI dxguid shell32)
 add_dependencies(EDPE_DXGI edpe_runtime_dlls)
@@ -464,11 +485,28 @@ target_compile_definitions(camera_trace_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMA
 target_include_directories(camera_trace_test PRIVATE src)
 target_link_libraries(camera_trace_test PRIVATE EDPE_CORE)
 add_test(NAME camera_trace COMMAND camera_trace_test)
+add_executable(binary_trace_replay_test tests/binary_trace_replay_test.cpp)
+target_compile_features(binary_trace_replay_test PRIVATE cxx_std_20)
+target_compile_definitions(binary_trace_replay_test PRIVATE EDPE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(binary_trace_replay_test PRIVATE src tests)
+add_test(NAME binary_trace_replay COMMAND binary_trace_replay_test)
+add_executable(jump_debug_trap_test tests/jump_debug_trap_test.cpp)
+target_compile_features(jump_debug_trap_test PRIVATE cxx_std_20)
+target_include_directories(jump_debug_trap_test PRIVATE src)
+add_test(NAME jump_debug_trap COMMAND jump_debug_trap_test)
+add_executable(renderdoc_trap_test tests/renderdoc_trap_test.cpp)
+target_compile_features(renderdoc_trap_test PRIVATE cxx_std_20)
+target_include_directories(renderdoc_trap_test PRIVATE src)
+add_test(NAME renderdoc_trap COMMAND renderdoc_trap_test)
 add_executable(motion_stage2_test tests/motion_stage2.cpp)
 target_compile_features(motion_stage2_test PRIVATE cxx_std_20)
 target_compile_definitions(motion_stage2_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(motion_stage2_test PRIVATE src)
 add_test(NAME motion_stage2 COMMAND motion_stage2_test)
+add_executable(depth_planarity_test tests/depth_planarity_test.cpp)
+target_compile_features(depth_planarity_test PRIVATE cxx_std_20)
+target_include_directories(depth_planarity_test PRIVATE src)
+add_test(NAME depth_planarity COMMAND depth_planarity_test)
 add_executable(station_motion_test tests/station_motion_test.cpp)
 target_compile_features(station_motion_test PRIVATE cxx_std_20)
 target_compile_definitions(station_motion_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -477,6 +515,17 @@ add_test(NAME station_motion COMMAND station_motion_test)
 add_executable(station_opt_test tests/station_opt_test.cpp)
 target_link_libraries(station_opt_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME station_opt COMMAND station_opt_test)
+add_executable(rva_resolver_test tests/rva_resolver_test.cpp)
+target_link_libraries(rva_resolver_test PRIVATE EDPE_CORE)
+add_test(NAME rva_resolver COMMAND rva_resolver_test)
+add_executable(render_scale_sync_test tests/render_scale_sync_test.cpp)
+target_compile_features(render_scale_sync_test PRIVATE cxx_std_20)
+target_include_directories(render_scale_sync_test PRIVATE src)
+add_test(NAME render_scale_sync COMMAND render_scale_sync_test)
+add_executable(drs_controller_test tests/drs_controller_test.cpp)
+target_compile_features(drs_controller_test PRIVATE cxx_std_20)
+target_include_directories(drs_controller_test PRIVATE src)
+add_test(NAME drs_controller COMMAND drs_controller_test)
 add_executable(capture_format_test tests/capture_format.cpp)
 target_compile_features(capture_format_test PRIVATE cxx_std_20)
 target_include_directories(capture_format_test PRIVATE src)
@@ -499,12 +548,76 @@ target_compile_features(context_state_shadow_test PRIVATE cxx_std_20)
 target_compile_definitions(context_state_shadow_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(context_state_shadow_test PRIVATE src)
 add_test(NAME context_state_shadow COMMAND context_state_shadow_test)
+add_executable(vs_cb1_cache_test tests/vs_cb1_cache_test.cpp)
+target_compile_features(vs_cb1_cache_test PRIVATE cxx_std_20)
+target_compile_definitions(vs_cb1_cache_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(vs_cb1_cache_test PRIVATE src)
+add_test(NAME vs_cb1_cache COMMAND vs_cb1_cache_test)
+add_executable(gpu_pass_profiler_test tests/gpu_pass_profiler_test.cpp)
+target_compile_features(gpu_pass_profiler_test PRIVATE cxx_std_20)
+target_compile_definitions(gpu_pass_profiler_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(gpu_pass_profiler_test PRIVATE src)
+add_test(NAME gpu_pass_profiler COMMAND gpu_pass_profiler_test)
+add_executable(shader_dump_targets_test tests/shader_dump_targets_test.cpp)
+target_compile_features(shader_dump_targets_test PRIVATE cxx_std_20)
+target_compile_definitions(shader_dump_targets_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(shader_dump_targets_test PRIVATE src)
+add_test(NAME shader_dump_targets COMMAND shader_dump_targets_test)
+
+add_executable(shadow_atlas_probe_test tests/shadow_atlas_probe_test.cpp)
+target_compile_features(shadow_atlas_probe_test PRIVATE cxx_std_20)
+target_compile_definitions(shadow_atlas_probe_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(shadow_atlas_probe_test PRIVATE src)
+add_test(NAME shadow_atlas_probe COMMAND shadow_atlas_probe_test)
+
+add_executable(shadow_cascade_probe_test tests/shadow_cascade_probe_test.cpp)
+target_compile_features(shadow_cascade_probe_test PRIVATE cxx_std_20)
+target_compile_definitions(shadow_cascade_probe_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(shadow_cascade_probe_test PRIVATE src)
+add_test(NAME shadow_cascade_probe COMMAND shadow_cascade_probe_test)
+
+add_executable(shadow_cascade_amortize_test tests/shadow_cascade_amortize_test.cpp)
+target_compile_features(shadow_cascade_amortize_test PRIVATE cxx_std_20)
+target_compile_definitions(shadow_cascade_amortize_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(shadow_cascade_amortize_test PRIVATE src)
+add_test(NAME shadow_cascade_amortize COMMAND shadow_cascade_amortize_test)
+
+add_executable(stutter_probe_test tests/stutter_probe_test.cpp)
+target_compile_features(stutter_probe_test PRIVATE cxx_std_20)
+target_compile_definitions(stutter_probe_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(stutter_probe_test PRIVATE src)
+add_test(NAME stutter_probe COMMAND stutter_probe_test)
+
+add_executable(shadow_atlas_upgrade_test tests/shadow_atlas_upgrade_test.cpp)
+target_compile_features(shadow_atlas_upgrade_test PRIVATE cxx_std_20)
+target_compile_definitions(shadow_atlas_upgrade_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(shadow_atlas_upgrade_test PRIVATE src)
+add_test(NAME shadow_atlas_upgrade COMMAND shadow_atlas_upgrade_test)
+
+add_executable(shader_opt_test tests/shader_opt_test.cpp)
+target_link_libraries(shader_opt_test PRIVATE EDPE_CORE d3dcompiler)
+add_test(NAME shader_opt COMMAND shader_opt_test)
 add_executable(sampler_bias_test tests/sampler_bias_test.cpp)
 target_link_libraries(sampler_bias_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME sampler_bias COMMAND sampler_bias_test)
 add_executable(atomic_file_test tests/atomic_file_test.cpp)
 target_link_libraries(atomic_file_test PRIVATE EDPE_CORE d3d11 dxgi)
 add_test(NAME atomic_file COMMAND atomic_file_test)
+add_executable(fxcfg_scanner_test tests/fxcfg_scanner_test.cpp)
+target_compile_features(fxcfg_scanner_test PRIVATE cxx_std_20)
+target_include_directories(fxcfg_scanner_test PRIVATE src)
+add_test(NAME fxcfg_scanner COMMAND fxcfg_scanner_test)
+add_executable(dxgi_vendor_fix_test tests/dxgi_vendor_fix_test.cpp)
+target_compile_features(dxgi_vendor_fix_test PRIVATE cxx_std_20)
+target_compile_definitions(dxgi_vendor_fix_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(dxgi_vendor_fix_test PRIVATE src)
+target_link_libraries(dxgi_vendor_fix_test PRIVATE dxgi dxguid)
+add_test(NAME dxgi_vendor_fix COMMAND dxgi_vendor_fix_test)
+add_executable(dxgi_chain_guard_test tests/dxgi_chain_guard_test.cpp)
+target_compile_features(dxgi_chain_guard_test PRIVATE cxx_std_20)
+target_compile_definitions(dxgi_chain_guard_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(dxgi_chain_guard_test PRIVATE src)
+add_test(NAME dxgi_chain_guard COMMAND dxgi_chain_guard_test)
 add_executable(shader_cache_test tests/shader_cache_test.cpp)
 target_link_libraries(shader_cache_test PRIVATE EDPE_CORE)
 add_test(NAME shader_cache COMMAND shader_cache_test)
@@ -539,6 +652,9 @@ add_test(NAME intel_xell COMMAND intel_xell_test)
 add_executable(perf_overlay_metrics_test tests/perf_overlay_metrics_test.cpp)
 target_link_libraries(perf_overlay_metrics_test PRIVATE EDPE_CORE)
 add_test(NAME perf_overlay_metrics COMMAND perf_overlay_metrics_test)
+add_executable(profiler_zones_test tests/profiler_zones_test.cpp)
+target_link_libraries(profiler_zones_test PRIVATE EDPE_CORE)
+add_test(NAME profiler_zones COMMAND profiler_zones_test)
 
 add_executable(d3d11_flip_model_test tests/d3d11_flip_model_test.cpp)
 target_link_libraries(d3d11_flip_model_test PRIVATE EDPE_CORE dxgi)
@@ -566,6 +682,12 @@ add_executable(ui_composite_test tests/ui_composite_test.cpp)
 target_compile_definitions(ui_composite_test PRIVATE EDPE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(ui_composite_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME ui_composite COMMAND ui_composite_test)
+
+add_executable(ui_weapons_layer_test tests/ui_weapons_layer_test.cpp)
+target_compile_features(ui_weapons_layer_test PRIVATE cxx_std_20)
+target_compile_definitions(ui_weapons_layer_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(ui_weapons_layer_test PRIVATE src)
+add_test(NAME ui_weapons_layer COMMAND ui_weapons_layer_test)
 add_executable(hud_debug_test tests/hud_debug_test.cpp)
 target_link_libraries(hud_debug_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME hud_debug COMMAND hud_debug_test)
@@ -575,6 +697,18 @@ add_test(NAME sharpen_pass COMMAND sharpen_pass_test)
 add_executable(dxbc_fanout_test tests/dxbc_fanout.cpp)
 target_link_libraries(dxbc_fanout_test PRIVATE EDPE_CORE d3d11)
 add_test(NAME dxbc_fanout COMMAND dxbc_fanout_test)
+
+add_executable(dxbc_skin_clone_test tests/dxbc_skin_clone_test.cpp)
+target_link_libraries(dxbc_skin_clone_test PRIVATE EDPE_CORE)
+add_test(NAME dxbc_skin_clone COMMAND dxbc_skin_clone_test)
+
+add_executable(dxbc_skin_clone_warp_test tests/dxbc_skin_clone_warp_test.cpp)
+target_link_libraries(dxbc_skin_clone_warp_test PRIVATE EDPE_CORE d3d11)
+add_test(NAME dxbc_skin_clone_warp COMMAND dxbc_skin_clone_warp_test)
+
+add_executable(skinned_motion_tracker_test tests/skinned_motion_tracker_test.cpp)
+target_link_libraries(skinned_motion_tracker_test PRIVATE EDPE_CORE)
+add_test(NAME skinned_motion_tracker COMMAND skinned_motion_tracker_test)
 add_executable(flare_stab_test tests/flare_stab_test.cpp)
 target_link_libraries(flare_stab_test PRIVATE EDPE_CORE d3d11 d3dcompiler)
 add_test(NAME flare_stab COMMAND flare_stab_test)
@@ -600,6 +734,18 @@ add_test(NAME discord_rpc COMMAND discord_rpc_test)
 add_executable(update_checker_test tests/update_checker_test.cpp)
 target_link_libraries(update_checker_test PRIVATE EDPE_CORE)
 add_test(NAME update_checker COMMAND update_checker_test)
+
+add_executable(keybinds_test tests/keybinds_test.cpp)
+target_link_libraries(keybinds_test PRIVATE EDPE_CORE)
+add_test(NAME keybinds COMMAND keybinds_test)
+
+add_executable(ui_keybinds_input_test tests/ui_keybinds_input_test.cpp)
+target_link_libraries(ui_keybinds_input_test PRIVATE EDPE_CORE)
+add_test(NAME ui_keybinds_input COMMAND ui_keybinds_input_test)
+add_executable(dev_mode_test tests/dev_mode_test.cpp)
+target_compile_features(dev_mode_test PRIVATE cxx_std_20)
+target_include_directories(dev_mode_test PRIVATE src)
+add_test(NAME dev_mode COMMAND dev_mode_test)
 if(EDPE_ENABLE_ASAN AND MSVC)
     # crash_logger_test intentionally triggers an access violation to verify SEH crash reporting.
     set_tests_properties(crash_logger PROPERTIES ENVIRONMENT "ASAN_OPTIONS=handle_segv=0")
@@ -662,6 +808,16 @@ add_executable(guarded_call_test tests/guarded_call_test.cpp)
 target_compile_features(guarded_call_test PRIVATE cxx_std_20)
 target_include_directories(guarded_call_test PRIVATE src)
 add_test(NAME guarded_call COMMAND guarded_call_test)
+
+# Per-site SEH FaultBudget & module+offset attribution tests.
+add_executable(fault_budget_test tests/fault_budget_test.cpp)
+target_compile_features(fault_budget_test PRIVATE cxx_std_20)
+target_compile_definitions(fault_budget_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(fault_budget_test PRIVATE src)
+add_test(NAME fault_budget COMMAND fault_budget_test)
+if(EDPE_ENABLE_ASAN AND MSVC)
+    set_tests_properties(fault_budget PROPERTIES ENVIRONMENT "ASAN_OPTIONS=handle_segv=0")
+endif()
 
 # FSR 4 engine smoke test (skips cleanly when the signed DLLs are not staged or the GPU does not offer FSR 4).
 add_executable(amd_fsr4_engine_test tests/amd_fsr4_engine_test.cpp)
@@ -806,17 +962,77 @@ add_test(NAME proxy_alias_smoke COMMAND "${EDPE_STAGE}/proxy_smoke.exe"
     "${EDPE_STAGE}/dxgi.dll" "${EDPE_STAGE}/edpe.log")
 set_tests_properties(proxy_alias_smoke PROPERTIES RUN_SERIAL TRUE)
 
-# Limit concurrent multi-threaded WARP GPU tests to prevent CPU oversubscription
-# and schedule the longest tests first under `ctest --parallel`.
-set_tests_properties(upscaler_dejitter PROPERTIES COST 100 PROCESSORS 2)
-set_tests_properties(residual_flow PROPERTIES COST 95 PROCESSORS 2)
-set_tests_properties(taa_motion_ghosting PROPERTIES COST 90 PROCESSORS 2)
-set_tests_properties(amd_fsr_fg PROPERTIES COST 80 PROCESSORS 2)
-set_tests_properties(fg_integration PROPERTIES COST 60 PROCESSORS 2)
-set_tests_properties(d3d11_d3d12_bridge PROPERTIES COST 50 PROCESSORS 2)
-set_tests_properties(nvidia_sl_fg PROPERTIES COST 30 PROCESSORS 2)
-set_tests_properties(d3d12_presenter PROPERTIES COST 20 PROCESSORS 2)
-set_tests_properties(motion_gpu PROPERTIES COST 15 PROCESSORS 2)
+# === Developer test module (tools/test_module) =====================================
+# In-game self-test + scripted capture: edpe_debug.dll (standalone, talks to the proxy through
+# the C ABI in tools/test_module/edpe_debug_api.h) plus a host hook compiled into EDPE_DXGI that
+# loads it when [Overlay] DEV=1. Built only with -DEDPE_BUILD_TEST_MODULE=ON — its own option,
+# separate from EDPE_BUILD_PROBES (which gates the standalone ngx_probe executables only):
+# release and CI default builds contain none of it: no sources, no gated exports, no module.
+# The hook uses only public EDPE headers and is FSR4-agnostic (EDPE_DEBUG_HAS_FSR4 probed from
+# the tree), so it compiles unchanged on FSR4 and pre-FSR4 trees. See tools/test_module/README.md.
+if(EDPE_BUILD_TEST_MODULE)
+    target_compile_definitions(EDPE_DXGI PRIVATE EDPE_TEST_EXPORTS=1)
+    # EDPE_CORE too: the DRED enable/register call sites live in src/d3d12_bridge.cpp, which this
+    # tree compiles into EDPE_CORE (not EDPE_DXGI). Without the define there the wrappers compile
+    # out, no call site reaches debug_dred.cpp's enableFactory/applySettings/registerDevice, LTCG
+    # prunes them (proven: 'forced on'/'tracking D3D12 device' strings absent from the linked
+    # dxgi.dll, zero EDPE DRED lines with [Test] Dred=1), and the toggle never arms.
+    target_compile_definitions(EDPE_CORE PRIVATE EDPE_TEST_EXPORTS=1)
+    target_include_directories(EDPE_CORE PRIVATE tools/test_module)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/amd_fsr4_engine.h")
+        target_compile_definitions(EDPE_DXGI PRIVATE EDPE_DEBUG_HAS_FSR4=1)
+    endif()
+    target_sources(EDPE_DXGI PRIVATE
+        tools/test_module/debug_hook.cpp
+        tools/test_module/debug_dred.cpp)
+    target_include_directories(EDPE_DXGI PRIVATE tools/test_module)
+
+    add_library(edpe_debug SHARED
+        tools/test_module/test_module.cpp
+        tools/test_module/capture_section.inc)
+    target_compile_features(edpe_debug PRIVATE cxx_std_20)
+    target_compile_definitions(edpe_debug PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_include_directories(edpe_debug PRIVATE tools/test_module external/imgui)
+    target_link_libraries(edpe_debug PRIVATE EDPE_IMGUI)  # dwmapi dropped: DwmGetCompositionTimingInfo is resolved via LoadLibraryExW+GetProcAddress (capture_section.inc), no static import
+    # Offline self-test report parser test: loads the built edpe_debug.dll and parses a fixture
+    # report through its exported EdpeDebugParseReport. No GPU, no game session; the whole test
+    # exists only under EDPE_BUILD_TEST_MODULE, so CI (which leaves the option OFF) never runs it.
+    add_executable(test_module_report_test tests/test_module_report_test.cpp)
+    if(MSVC)
+        # wmain: tell the linker this is a console app (the default /SUBSYSTEM depends on entry point).
+        set_target_properties(test_module_report_test PROPERTIES LINK_FLAGS "/SUBSYSTEM:CONSOLE")
+    endif()
+    target_compile_features(test_module_report_test PRIVATE cxx_std_20)
+    target_include_directories(test_module_report_test PRIVATE tools/test_module)
+    add_dependencies(test_module_report_test edpe_debug)
+    add_test(NAME test_module_report COMMAND test_module_report_test $<TARGET_FILE:edpe_debug>)
+endif()
+
+# Schedule tests in exact registration/numerical order (1..N) under `ctest --parallel`.
+# Explicit descending COST overrides persisted CTestCostData.txt ordering.
+get_property(_edpe_all_tests DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY TESTS)
+set(_edpe_test_cost 100000)
+foreach(_edpe_test IN LISTS _edpe_all_tests)
+    set_tests_properties(${_edpe_test} PROPERTIES COST ${_edpe_test_cost})
+    math(EXPR _edpe_test_cost "${_edpe_test_cost} - 1000")
+endforeach()
+
+# Isolate real-time 120 FPS wall-clock pacing checks from parallel WARP CPU contention.
+set_tests_properties(frame_limiter PROPERTIES RUN_SERIAL TRUE)
+
+# Limit concurrent multi-threaded WARP GPU tests to prevent CPU oversubscription.
+set_tests_properties(
+    upscaler_dejitter
+    residual_flow
+    taa_motion_ghosting
+    amd_fsr_fg
+    fg_integration
+    d3d11_d3d12_bridge
+    nvidia_sl_fg
+    d3d12_presenter
+    motion_gpu
+    dxbc_skin_clone_warp
+    PROPERTIES PROCESSORS 2)
 
 # === NGX PROBE (standalone, never part of EDPE.dll or the proxy) ===
 # ngx_probe       child: real NGX SDK calls on a hardware adapter, one log line per stage

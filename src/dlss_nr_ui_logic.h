@@ -1,12 +1,9 @@
 #pragma once
 
+#include "dev_mode.h"
 #include "dlss_nr_availability_logic.h"
 
 namespace edpe {
-
-// Dedicated tab identifier for the "Neural Rendering" overlay tab.
-// Chosen as 5 so it does not collide with tabs 0..4 across feat/phase-18 and feat/optimizations.
-inline constexpr int kUiTabNeuralRendering = 5;
 
 // Pure UI gating state for the "Neural Rendering" overlay tab.
 struct DlssNrTabUiState {

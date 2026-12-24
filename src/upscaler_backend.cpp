@@ -115,11 +115,13 @@ bool canWriteDirectOutputUav(const D3D11_TEXTURE2D_DESC& desc,
 void NvidiaUpscalerBackend::shutdown() {
     outputTexture_.Reset();
     outputUav_.Reset();
+    outputSrv_.Reset();
     outputDevice_ = nullptr;
     device_ = nullptr;
     outputWidth_ = 0;
     outputHeight_ = 0;
     outputFormat_ = DXGI_FORMAT_UNKNOWN;
+    lastEvalDeferredOutput_ = false;
     if (initialized_) {
         NgxContext::shutdown();
         initialized_ = false;
@@ -129,10 +131,12 @@ void NvidiaUpscalerBackend::shutdown() {
 void NvidiaUpscalerBackend::releaseResources() {
     outputTexture_.Reset();
     outputUav_.Reset();
+    outputSrv_.Reset();
     outputDevice_ = nullptr;
     outputWidth_ = 0;
     outputHeight_ = 0;
     outputFormat_ = DXGI_FORMAT_UNKNOWN;
+    lastEvalDeferredOutput_ = false;
     if (initialized_) {
         NgxContext::releaseFeature();
     }
@@ -140,12 +144,13 @@ void NvidiaUpscalerBackend::releaseResources() {
 
 bool NvidiaUpscalerBackend::ensureOutputTexture(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format) {
     const DXGI_FORMAT uavFormat = sanitizeConcreteUavFormat(format);
-    if (outputTexture_ && outputUav_ && outputDevice_ == device &&
+    if (outputTexture_ && outputUav_ && outputSrv_ && outputDevice_ == device &&
         outputWidth_ == width && outputHeight_ == height && outputFormat_ == uavFormat) {
         return true;
     }
     outputTexture_.Reset();
     outputUav_.Reset();
+    outputSrv_.Reset();
     outputDevice_ = nullptr;
     outputWidth_ = 0;
     outputHeight_ = 0;
@@ -179,6 +184,19 @@ bool NvidiaUpscalerBackend::ensureOutputTexture(ID3D11Device* device, uint32_t w
         return false;
     }
 
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = uavFormat;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MostDetailedMip = 0;
+    srvDesc.Texture2D.MipLevels = 1;
+
+    if (FAILED(device->CreateShaderResourceView(outputTexture_.Get(), &srvDesc, &outputSrv_))) {
+        EdpeLog(L"EDPE: failed to create DLAA intermediate output SRV");
+        outputUav_.Reset();
+        outputTexture_.Reset();
+        return false;
+    }
+
     outputDevice_ = device;
     outputWidth_ = width;
     outputHeight_ = height;
@@ -191,6 +209,7 @@ bool NvidiaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     ID3D11RenderTargetView* destinationRtv,
     ID3D11Texture2D* destinationTexture) {
     (void)destinationRtv;
+    lastEvalDeferredOutput_ = false;
     if (!isAvailable() || !context) return false;
 
     // Translate EDPE temporal conventions to NVIDIA NGX expectations.
@@ -213,7 +232,7 @@ bool NvidiaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     }
 
     const DXGI_FORMAT uavFormat = sanitizeConcreteUavFormat(outDesc.Format);
-    const bool directDest = canWriteDirectOutputUav(
+    const bool directDest = !deferCopyForSharpen_ && canWriteDirectOutputUav(
         outDesc, inputs.outputWidth, inputs.outputHeight, destinationTexture, inputs.color, uavFormat);
 
     if (!directDest) {
@@ -246,9 +265,13 @@ bool NvidiaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     }
 
     if (!directDest) {
-        ID3D11Texture2D* dest = destinationTexture ? destinationTexture : inputs.color;
-        if (dest) {
-            context->CopyResource(dest, outputTexture_.Get());
+        if (deferCopyForSharpen_ && outputSrv_) {
+            lastEvalDeferredOutput_ = true;
+        } else {
+            ID3D11Texture2D* dest = destinationTexture ? destinationTexture : inputs.color;
+            if (dest) {
+                context->CopyResource(dest, outputTexture_.Get());
+            }
         }
     }
     return true;
@@ -291,9 +314,14 @@ struct AmdUpscalerBackend::Impl {
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> outputTexture;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> outputUav;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outputSrv;
     uint32_t outputWidth = 0;
     uint32_t outputHeight = 0;
     DXGI_FORMAT outputFormat = DXGI_FORMAT_UNKNOWN;
+    bool deferCopyForSharpen = false;
+    bool lastEvalDeferredOutput = false;
+    bool lastEvalUsedFsr4 = false;
+    bool lastEvalFsr4Sharpened = false;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> dilatedDepthTexture;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> dilatedMotionVectorsTexture;
@@ -301,6 +329,8 @@ struct AmdUpscalerBackend::Impl {
 
     uint32_t maxRenderWidth = 0;
     uint32_t maxRenderHeight = 0;
+    uint32_t lastRenderWidth = 0;
+    uint32_t lastRenderHeight = 0;
     uint32_t maxOutputWidth = 0;
     uint32_t maxOutputHeight = 0;
     bool currentIsHdr = false;
@@ -414,11 +444,13 @@ struct AmdUpscalerBackend::Impl {
 #endif
 
     bool ensureOutputTexture(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format) {
-        if (outputTexture && outputWidth == width && outputHeight == height && outputFormat == format) {
+        if (outputTexture && outputUav && outputSrv &&
+            outputWidth == width && outputHeight == height && outputFormat == format) {
             return true;
         }
         outputTexture.Reset();
         outputUav.Reset();
+        outputSrv.Reset();
         outputWidth = 0;
         outputHeight = 0;
         outputFormat = DXGI_FORMAT_UNKNOWN;
@@ -453,6 +485,20 @@ struct AmdUpscalerBackend::Impl {
             return false;
         }
 
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format = format;
+        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MostDetailedMip = 0;
+        srvDesc.Texture2D.MipLevels = 1;
+        hr = device->CreateShaderResourceView(outputTexture.Get(), &srvDesc, &outputSrv);
+        if (FAILED(hr)) {
+            swprintf_s(lastErrorReason, L"CreateShaderResourceView failed (HRESULT 0x%08X)", static_cast<unsigned>(hr));
+            EdpeLog(L"EDPE: Failed to create AMD output SRV");
+            outputUav.Reset();
+            outputTexture.Reset();
+            return false;
+        }
+
         outputWidth = width;
         outputHeight = height;
         outputFormat = format;
@@ -465,6 +511,8 @@ struct AmdUpscalerBackend::Impl {
         dilatedMotionVectorsTexture.Reset();
         reconstructedPrevNearestDepthTexture.Reset();
         appliedVelocityFactor = -1.0f;
+        lastRenderWidth = 0;
+        lastRenderHeight = 0;
         if (contextCreated) {
             ffxFsr3UpscalerContextDestroy(&fsrContext);
             contextCreated = false;
@@ -480,6 +528,11 @@ struct AmdUpscalerBackend::Impl {
             outputW == maxOutputWidth && outputH == maxOutputHeight &&
             currentIsHdr == isHdr && currentDepthInfinite == depthInfinite &&
             dilatedDepthTexture && dilatedMotionVectorsTexture && reconstructedPrevNearestDepthTexture) {
+            if (lastRenderWidth != renderW || lastRenderHeight != renderH) {
+                lastRenderWidth = renderW;
+                lastRenderHeight = renderH;
+                resetRequested = true;
+            }
             return true;
         }
 
@@ -545,6 +598,8 @@ struct AmdUpscalerBackend::Impl {
         }
 
         applyVelocityFactorIfNeeded();
+        lastRenderWidth = renderW;
+        lastRenderHeight = renderH;
         resetRequested = true;
         return true;
 #else
@@ -765,6 +820,22 @@ void AmdUpscalerBackend::recordBridgeSlotExternalFence(uint32_t slot, ID3D12Fenc
     }
 }
 
+void AmdUpscalerBackend::setDeferCopyForSharpen(bool defer) {
+    if (impl_) impl_->deferCopyForSharpen = defer;
+}
+
+ID3D11ShaderResourceView* AmdUpscalerBackend::latestUnsharpenedOutputSrv() const {
+    return (impl_ && impl_->lastEvalDeferredOutput) ? impl_->outputSrv.Get() : nullptr;
+}
+
+ID3D11Texture2D* AmdUpscalerBackend::latestUnsharpenedOutputTexture() const {
+    return (impl_ && impl_->lastEvalDeferredOutput) ? impl_->outputTexture.Get() : nullptr;
+}
+
+bool AmdUpscalerBackend::lastEvalAppliedSharpening() const {
+    return impl_ && impl_->lastEvalUsedFsr4 && impl_->lastEvalFsr4Sharpened;
+}
+
 const wchar_t* AmdUpscalerBackend::fsr4LastError() const {
     if (impl_->fsr4SkipReason[0] != L'\0') return impl_->fsr4SkipReason;
     return impl_->fsr4 ? impl_->fsr4->lastError() : L"";
@@ -779,6 +850,10 @@ void AmdUpscalerBackend::shutdown() {
     impl_->destroyFsrContext();
     impl_->outputTexture.Reset();
     impl_->outputUav.Reset();
+    impl_->outputSrv.Reset();
+    impl_->lastEvalDeferredOutput = false;
+    impl_->lastEvalUsedFsr4 = false;
+    impl_->lastEvalFsr4Sharpened = false;
 #if defined(EDPE_ENABLE_FSR)
     impl_->scratchBuffer.clear();
 #endif
@@ -793,9 +868,13 @@ void AmdUpscalerBackend::releaseResources() {
     impl_->destroyFsrContext();
     impl_->outputTexture.Reset();
     impl_->outputUav.Reset();
+    impl_->outputSrv.Reset();
     impl_->outputWidth = 0;
     impl_->outputHeight = 0;
     impl_->outputFormat = DXGI_FORMAT_UNKNOWN;
+    impl_->lastEvalDeferredOutput = false;
+    impl_->lastEvalUsedFsr4 = false;
+    impl_->lastEvalFsr4Sharpened = false;
 }
 
 bool AmdUpscalerBackend::evaluate(ID3D11DeviceContext* context,
@@ -804,6 +883,9 @@ bool AmdUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     ID3D11Texture2D* destinationTexture) {
 #if defined(EDPE_ENABLE_FSR)
     if (!isAvailable() || !context || !impl_) return false;
+    impl_->lastEvalDeferredOutput = false;
+    impl_->lastEvalUsedFsr4 = false;
+    impl_->lastEvalFsr4Sharpened = false;
 
     // Initialize on first use when the startup probe did not leave the engine active (for example after a retry).
     if (impl_->fsr4State.needsInit()) tryInitFsr4();
@@ -833,6 +915,8 @@ bool AmdUpscalerBackend::evaluate(ID3D11DeviceContext* context,
         }
         if (impl_->fsr4->evaluate(context, inputs, fsr4Dest)) {
             impl_->fsr4State.onEvaluateSuccess();
+            impl_->lastEvalUsedFsr4 = true;
+            impl_->lastEvalFsr4Sharpened = (inputs.sharpness > 0.0f);
             return true;
         }
         const auto failure = impl_->fsr4State.onEvaluateFailure();
@@ -879,7 +963,7 @@ bool AmdUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     }
 
     const DXGI_FORMAT uavFormat = sanitizeConcreteUavFormat(outDesc.Format);
-    const bool directDest = canWriteDirectOutputUav(
+    const bool directDest = !impl_->deferCopyForSharpen && canWriteDirectOutputUav(
         outDesc, inputs.outputWidth, inputs.outputHeight, destinationTexture, inputs.color, uavFormat);
 
     if (!directDest &&
@@ -975,9 +1059,13 @@ bool AmdUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     }
 
     if (!directDest) {
-        ID3D11Texture2D* dest = destinationTexture ? destinationTexture : inputs.color;
-        if (dest) {
-            context->CopyResource(dest, impl_->outputTexture.Get());
+        if (impl_->deferCopyForSharpen && impl_->outputSrv) {
+            impl_->lastEvalDeferredOutput = true;
+        } else {
+            ID3D11Texture2D* dest = destinationTexture ? destinationTexture : inputs.color;
+            if (dest) {
+                context->CopyResource(dest, impl_->outputTexture.Get());
+            }
         }
     }
     return true;
@@ -1189,7 +1277,7 @@ bool BasicTaaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     const TemporalFrameInputs& inputs,
     ID3D11RenderTargetView* destinationRtv,
     ID3D11Texture2D* destinationTexture) {
-    if (!pass_.isInitialized() || !context || !inputs.color) {
+    if (!pass_.isInitialized() || !context || (!inputs.color && !inputs.colorSrv)) {
         return false;
     }
 
@@ -1217,19 +1305,37 @@ bool BasicTaaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
         colorSrv = cachedColorSrv_.Get();
     }
 
-    ID3D11ShaderResourceView* motionSrv = inputs.motionSrv;
-    if (!motionSrv && inputs.motionVectors) {
-        if (cachedMotionTex_ != inputs.motionVectors || cachedMotionW_ != inputs.renderWidth ||
-            cachedMotionH_ != inputs.renderHeight || !cachedMotionSrv_) {
-            cachedMotionSrv_.Reset();
-            cachedMotionTex_ = nullptr;
-            if (SUCCEEDED(device->CreateShaderResourceView(inputs.motionVectors, nullptr, &cachedMotionSrv_))) {
-                cachedMotionTex_ = inputs.motionVectors;
-                cachedMotionW_ = inputs.renderWidth;
-                cachedMotionH_ = inputs.renderHeight;
+    const bool useInlineMv = inputs.inlineBasicTaaMotion &&
+                             inputs.depthSrv != nullptr &&
+                             pass_.supportsInlineBasicMotion();
+    ID3D11ShaderResourceView* motionSrv = nullptr;
+    BasicTaaInlineMotionConfig inlineCfg{};
+    if (useInlineMv) {
+        inlineCfg.depthSrv = inputs.depthSrv;
+        inlineCfg.cameraNow = inputs.cameraNow;
+        inlineCfg.cameraPrevious = inputs.cameraPrevious;
+        inlineCfg.zeroTranslation = inputs.inlineMotionZeroTranslation;
+        inlineCfg.clampCockpit = inputs.inlineMotionClampCockpit;
+        inlineCfg.inSrv = inputs.inlineMotionInSrv;
+        inlineCfg.viewmodelNearScale = inputs.inlineMotionViewmodelNearScale;
+    } else {
+        motionSrv = inputs.motionSrv;
+        if (!motionSrv && inputs.motionVectors) {
+            if (cachedMotionTex_ != inputs.motionVectors || cachedMotionW_ != inputs.renderWidth ||
+                cachedMotionH_ != inputs.renderHeight || !cachedMotionSrv_) {
+                cachedMotionSrv_.Reset();
+                cachedMotionTex_ = nullptr;
+                if (SUCCEEDED(device->CreateShaderResourceView(inputs.motionVectors, nullptr, &cachedMotionSrv_))) {
+                    cachedMotionTex_ = inputs.motionVectors;
+                    cachedMotionW_ = inputs.renderWidth;
+                    cachedMotionH_ = inputs.renderHeight;
+                }
             }
+            motionSrv = cachedMotionSrv_.Get();
         }
-        motionSrv = cachedMotionSrv_.Get();
+    }
+    if (!useInlineMv && !motionSrv) {
+        return false;
     }
 
     return pass_.renderBasic(context,
@@ -1243,7 +1349,10 @@ bool BasicTaaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
         inputs.jitterY,
         inputs.reset,
         inputs.renderWidth,
-        inputs.renderHeight);
+        inputs.renderHeight,
+        /*callerRestoresState=*/true,
+        preferredOutputFormat_,
+        useInlineMv ? &inlineCfg : nullptr);
 }
 
 void BasicTaaUpscalerBackend::resetHistory() {
@@ -1365,9 +1474,21 @@ bool IntelUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     const TemporalFrameInputs& inputs,
     ID3D11RenderTargetView* /*destinationRtv*/,
     ID3D11Texture2D* destinationTexture) {
+    lastEvalDeferredOutput_ = false;
     if (!isAvailable() || !context) return false;
     ID3D11Texture2D* dest = destinationTexture ? destinationTexture : inputs.color;
-    return engine_.evaluate(context, inputs, dest);
+    const bool overrideZeroCopy = deferCopyForSharpen_ && !callerAllowZeroCopy_;
+    if (overrideZeroCopy) {
+        engine_.setAllowZeroCopyOutput(true);
+    }
+    const bool ok = engine_.evaluate(context, inputs, dest);
+    if (overrideZeroCopy) {
+        engine_.setAllowZeroCopyOutput(callerAllowZeroCopy_);
+    }
+    if (ok && deferCopyForSharpen_ && engine_.wasLastEvalZeroCopy() && engine_.latestOutputSrv()) {
+        lastEvalDeferredOutput_ = true;
+    }
+    return ok;
 }
 
 void IntelUpscalerBackend::resetHistory() {
@@ -1451,6 +1572,26 @@ void UpscalerManager::shutdown() {
     currentMode_ = UpscaleMode::Native;
     diagnostics_ = {};
     swprintf_s(diagnostics_.statusMessage, L"Upscaler shut down");
+}
+
+void UpscalerManager::releaseAllResources() {
+    nullBackend_.releaseResources();
+    nvidiaBackend_.releaseResources();
+    amdBackend_.releaseResources();
+    taaBackend_.releaseResources();
+    basicTaaBackend_.releaseResources();
+    dittoSrBackend_.releaseResources();
+    intelBackend_.releaseResources();
+    sharpenPass_.releaseResources();
+
+    for (auto& slot : timingRing_) {
+        slot.inFlight = false;
+    }
+    timingWriteIndex_ = 0;
+    for (auto& bt : backendTiming_) {
+        bt.slot.inFlight = false;
+    }
+    pendingReset_ = true;
 }
 
 IUpscalerBackend* UpscalerManager::getBackendInstance(UpscalerBackend backend) {
@@ -1610,6 +1751,72 @@ bool UpscalerManager::setMode(UpscaleMode mode) {
     return true;
 }
 
+namespace {
+bool canZeroCopySharpenTarget(ID3D11RenderTargetView* destinationRtv,
+                              ID3D11Texture2D* destinationTexture,
+                              uint32_t outputWidth,
+                              uint32_t outputHeight) {
+    if (destinationRtv != nullptr) return true;
+    if (!destinationTexture || outputWidth == 0 || outputHeight == 0) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    destinationTexture->GetDesc(&desc);
+    return desc.SampleDesc.Count == 1 &&
+           (desc.BindFlags & D3D11_BIND_RENDER_TARGET) != 0 &&
+           desc.Width == outputWidth &&
+           desc.Height == outputHeight;
+}
+
+struct DeferCopyForSharpenGuard {
+    IUpscalerBackend* backend = nullptr;
+    DeferCopyForSharpenGuard(IUpscalerBackend* b, bool enable) : backend(enable ? b : nullptr) {
+        if (backend) backend->setDeferCopyForSharpen(true);
+    }
+    ~DeferCopyForSharpenGuard() {
+        if (backend) backend->setDeferCopyForSharpen(false);
+    }
+};
+
+void applyPostEvalSharpen(SharpenPass& sharpenPass,
+                          ID3D11DeviceContext* context,
+                          IUpscalerBackend* backend,
+                          const TemporalFrameInputs& inputs,
+                          ID3D11RenderTargetView* destinationRtv,
+                          ID3D11Texture2D* destinationTexture,
+                          bool callerRestoresState) {
+    if (inputs.sharpness <= 0.0f || backend->lastEvalAppliedSharpening()) return;
+    ID3D11ShaderResourceView* unsharpenedSrv = backend->latestUnsharpenedOutputSrv();
+    ID3D11Texture2D* unsharpenedTex = backend->latestUnsharpenedOutputTexture();
+    ID3D11Texture2D* sharpenTarget = destinationTexture ? destinationTexture : inputs.color;
+
+    if (unsharpenedSrv != nullptr) {
+        bool sharpened = false;
+        if (destinationRtv != nullptr) {
+            sharpened = sharpenPass.applyToRtv(
+                context, unsharpenedSrv, destinationRtv,
+                inputs.outputWidth, inputs.outputHeight,
+                inputs.sharpness, inputs.colorIsHdr, callerRestoresState);
+        } else if (destinationTexture != nullptr) {
+            sharpened = sharpenPass.applyFromSrvToTexture(
+                context, unsharpenedSrv, destinationTexture,
+                inputs.sharpness, inputs.colorIsHdr, callerRestoresState);
+        }
+        if (sharpened) return;
+        if (unsharpenedTex && sharpenTarget && unsharpenedTex != sharpenTarget) {
+            context->CopyResource(sharpenTarget, unsharpenedTex);
+        }
+    }
+
+    if (sharpenTarget &&
+        !sharpenPass.apply(context, sharpenTarget, inputs.sharpness, inputs.colorIsHdr, callerRestoresState)) {
+        static bool s_sharpenFailLogged = false;
+        if (!s_sharpenFailLogged) {
+            s_sharpenFailLogged = true;
+            EdpeLog(L"EDPE: sharpen pass failed; output left unsharpened");
+        }
+    }
+}
+} // namespace
+
 bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
     const TemporalFrameInputs& inputs,
     ID3D11RenderTargetView* destinationRtv,
@@ -1661,6 +1868,17 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
         swprintf_s(diagnostics_.statusMessage, L"Bypass active (original rendering)");
         pendingReset_ = false;
         return true;
+    }
+
+    if (!inputs.motionVectors && !inputs.motionSrv) {
+        if (currentBackendType_ != UpscalerBackend::BasicTaa ||
+            !inputs.inlineBasicTaaMotion ||
+            !inputs.depthSrv ||
+            !isBasicTaaInlineMotionSupported()) {
+            diagnostics_.success = false;
+            swprintf_s(diagnostics_.statusMessage, L"Inputs invalid: motion vectors resource missing");
+            return false;
+        }
     }
 
     // Evaluate active upscaler backend.
@@ -1783,13 +2001,60 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
         }
 
         dittoSrBackend_.setCallerRestoresState(callerRestoresState);
-        evalSuccess = backend->evaluate(context, activeInputs, destinationRtv, destinationTexture);
+        const bool nrUpscaledRequested =
+            nrCfg.enabled && nrCfg.hookPoint == DlssNrHookPoint::Upscaled &&
+            device_ && context && inputs.depth && inputs.motionVectors &&
+            (destinationTexture != nullptr || inputs.color != nullptr);
+        const bool wantZeroCopySharpen =
+            !nrUpscaledRequested &&
+            (inputs.sharpness > 0.0f) &&
+            sharpenPass_.isInitialized() &&
+            canZeroCopySharpenTarget(destinationRtv, destinationTexture, inputs.outputWidth, inputs.outputHeight);
+        const bool basicDirectSharpen =
+            (currentBackendType_ == UpscalerBackend::BasicTaa) &&
+            wantZeroCopySharpen;
+        if (basicDirectSharpen) {
+            // Compute-only resolve into internal history ping-pong, then sharpen directly into destination.
+            evalSuccess = backend->evaluate(context, activeInputs, nullptr, nullptr);
+            if (evalSuccess) {
+                ID3D11ShaderResourceView* dispSrv = basicTaaBackend_.latestDisplaySrv();
+                bool sharpened = false;
+                if (dispSrv) {
+                    if (destinationRtv != nullptr) {
+                        sharpened = sharpenPass_.applyToRtv(context, dispSrv, destinationRtv,
+                            inputs.outputWidth, inputs.outputHeight, inputs.sharpness,
+                            inputs.colorIsHdr, callerRestoresState);
+                    } else if (destinationTexture != nullptr) {
+                        sharpened = sharpenPass_.applyFromSrvToTexture(context, dispSrv, destinationTexture,
+                            inputs.sharpness, inputs.colorIsHdr, callerRestoresState);
+                    }
+                }
+                if (!sharpened) {
+                    static bool s_sharpenFailLogged = false;
+                    if (!s_sharpenFailLogged) {
+                        s_sharpenFailLogged = true;
+                        EdpeLog(L"EDPE: sharpen pass failed on direct Classic TAA; blitting unsharpened output");
+                    }
+                    if (destinationRtv != nullptr) {
+                        basicTaaBackend_.blitLatestToRtv(context, destinationRtv,
+                            inputs.outputWidth, inputs.outputHeight, callerRestoresState);
+                    } else if (destinationTexture != nullptr && basicTaaBackend_.latestDisplayTexture()) {
+                        context->CopyResource(destinationTexture, basicTaaBackend_.latestDisplayTexture());
+                    }
+                }
+            }
+        } else {
+            const bool externalSharpen =
+                (currentBackendType_ != UpscalerBackend::Taa) &&
+                (currentBackendType_ != UpscalerBackend::DittoSr) &&
+                wantZeroCopySharpen;
+            DeferCopyForSharpenGuard deferGuard(backend, externalSharpen);
+            evalSuccess = backend->evaluate(context, activeInputs, destinationRtv, destinationTexture);
 
-        // HookPoint::Upscaled — run DLSS 5 NR at output resolution AFTER upscaler & strictly before UiLayer.
-        if (evalSuccess && nrCfg.enabled && nrCfg.hookPoint == DlssNrHookPoint::Upscaled &&
-            device_ && context && inputs.depth && inputs.motionVectors) {
+            // HookPoint::Upscaled — run DLSS 5 NR at output resolution AFTER upscaler & strictly before UiLayer.
+            bool nrUpscaledApplied = false;
             ID3D11Texture2D* upscaledTarget = destinationTexture ? destinationTexture : inputs.color;
-            if (upscaledTarget) {
+            if (evalSuccess && nrUpscaledRequested && upscaledTarget) {
                 DlssNrD3D11PassInputs nrIn{};
                 nrIn.device = device_;
                 nrIn.context = context;
@@ -1817,20 +2082,25 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
                 if (NvidiaDlssNrBackend::instance().executeD3D11Pass(nrIn, nrCfg, &nrColorTex, &nrColorSrv) &&
                     nrColorTex != nullptr) {
                     context->CopyResource(upscaledTarget, nrColorTex);
+                    nrUpscaledApplied = true;
                 }
             }
-        }
 
-        if (evalSuccess && inputs.sharpness > 0.0f &&
-            currentBackendType_ != UpscalerBackend::Taa &&
-            currentBackendType_ != UpscalerBackend::DittoSr) {
-            ID3D11Texture2D* sharpenTarget = destinationTexture ? destinationTexture : inputs.color;
-            if (sharpenTarget &&
-                !sharpenPass_.apply(context, sharpenTarget, inputs.sharpness, inputs.colorIsHdr, callerRestoresState)) {
-                static bool s_sharpenFailLogged = false;
-                if (!s_sharpenFailLogged) {
-                    s_sharpenFailLogged = true;
-                    EdpeLog(L"EDPE: sharpen pass failed; output left unsharpened");
+            if (evalSuccess &&
+                currentBackendType_ != UpscalerBackend::Taa &&
+                currentBackendType_ != UpscalerBackend::DittoSr) {
+                if (nrUpscaledApplied) {
+                    if (inputs.sharpness > 0.0f && upscaledTarget &&
+                        !sharpenPass_.apply(context, upscaledTarget, inputs.sharpness, inputs.colorIsHdr, callerRestoresState)) {
+                        static bool s_nrSharpenFailLogged = false;
+                        if (!s_nrSharpenFailLogged) {
+                            s_nrSharpenFailLogged = true;
+                            EdpeLog(L"EDPE: sharpen pass failed after DLSS 5 NR; output left unsharpened");
+                        }
+                    }
+                } else {
+                    applyPostEvalSharpen(sharpenPass_, context, backend, activeInputs,
+                        destinationRtv, destinationTexture, callerRestoresState);
                 }
             }
         }
@@ -1899,6 +2169,13 @@ bool UpscalerManager::evaluateBackend(UpscalerBackend backendType,
     auto* backend = getBackendInstance(backendType);
     if (!backend) return false;
     if (!backend->isModeSupported(currentMode_)) return false;
+    if (!inputs.motionVectors && !inputs.motionSrv &&
+        (backendType != UpscalerBackend::BasicTaa ||
+         !inputs.inlineBasicTaaMotion ||
+         !inputs.depthSrv ||
+         !isBasicTaaInlineMotionSupported())) {
+        return false;
+    }
 
     if (inputs.reset) {
         backend->resetHistory();
@@ -1940,18 +2217,19 @@ bool UpscalerManager::evaluateBackend(UpscalerBackend backendType,
     {
         EvaluatingUpscalerGuard evalGuard;
         dittoSrBackend_.setCallerRestoresState(false);
+        const bool externalSharpen =
+            (inputs.sharpness > 0.0f) &&
+            (backendType != UpscalerBackend::Taa) &&
+            (backendType != UpscalerBackend::DittoSr) &&
+            sharpenPass_.isInitialized() &&
+            canZeroCopySharpenTarget(destinationRtv, destinationTexture, inputs.outputWidth, inputs.outputHeight);
+        DeferCopyForSharpenGuard deferGuard(backend, externalSharpen);
         evalSuccess = backend->evaluate(context, inputs, destinationRtv, destinationTexture);
-        if (evalSuccess && inputs.sharpness > 0.0f &&
+        if (evalSuccess &&
             backendType != UpscalerBackend::Taa &&
             backendType != UpscalerBackend::DittoSr) {
-            ID3D11Texture2D* sharpenTarget = destinationTexture ? destinationTexture : inputs.color;
-            if (!sharpenPass_.apply(context, sharpenTarget, inputs.sharpness, inputs.colorIsHdr)) {
-                static bool s_sharpenFailLogged = false;
-                if (!s_sharpenFailLogged) {
-                    s_sharpenFailLogged = true;
-                    EdpeLog(L"EDPE: sharpen pass failed; output left unsharpened");
-                }
-            }
+            applyPostEvalSharpen(sharpenPass_, context, backend, inputs,
+                destinationRtv, destinationTexture, /*callerRestoresState=*/false);
         }
     }
     if (canQueryGpu) {

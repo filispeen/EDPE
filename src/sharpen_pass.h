@@ -12,6 +12,7 @@ public:
     ~SharpenPass() = default;
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context);
+    void releaseResources();
     void shutdown();
 
     bool apply(ID3D11DeviceContext* context, ID3D11Texture2D* target, float sharpness, bool hdr,
@@ -22,11 +23,20 @@ public:
                     uint32_t width, uint32_t height,
                     float sharpness, bool hdr,
                     bool callerRestoresState = false);
+    bool applyFromSrvToTexture(ID3D11DeviceContext* context,
+                               ID3D11ShaderResourceView* sourceSrv,
+                               ID3D11Texture2D* target,
+                               float sharpness, bool hdr,
+                               bool callerRestoresState = false);
 
     bool isInitialized() const { return device_ != nullptr; }
+    bool hasStagingCopyResources() const { return sourceTexture_ != nullptr || stagingTarget_ != nullptr; }
 
 private:
     bool ensureResources(const D3D11_TEXTURE2D_DESC& desc, bool directTarget);
+    ID3D11RenderTargetView* resolveTargetRtv(ID3D11Texture2D* target,
+                                             const D3D11_TEXTURE2D_DESC& desc,
+                                             Microsoft::WRL::ComPtr<ID3D11RenderTargetView>& tempRtv);
 
     ID3D11Device* device_ = nullptr;
 

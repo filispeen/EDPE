@@ -1,0 +1,6 @@
+# EDPE Compact Binary Trace Fixture Manifest (EDPT v1)
+# Columns: filename expected_frames expected_resets max_residual_px
+stationary_hangar.edpt 24 0 0.001
+hyperspace_reset.edpt 24 1 0.05
+onfoot_walk_turn.edpt 32 0 0.05
+menu_map_switch.edpt 28 2 0.05

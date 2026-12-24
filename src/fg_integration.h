@@ -10,6 +10,7 @@
 #include <dxgi1_6.h>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <thread>
@@ -47,6 +48,8 @@ struct FgSceneSnapshot {
     CameraProjection cameraPrevious{};
     bool motionVectorsDilated = false;
     float viewmodelNearScale = 1.0f;
+    bool onFootActive = false;
+    uint32_t weaponMatchedDraws = 0;
 };
 
 struct FgRuntimeTelemetry {
@@ -78,6 +81,44 @@ struct FgRuntimeTelemetry {
     uint64_t bridgeCpuWaitCount = 0;
     wchar_t statusMessage[256] = L"Off";
 };
+
+struct FgInputsDiagFields {
+    FrameGenerationBackend backend = FrameGenerationBackend::Off;
+    bool lowResMv = false;
+    bool dilated = false;
+    float viewmodelNearScale = 1.0f;
+    bool onFoot = false;
+    uint32_t weaponMatched = 0;
+    uint32_t hudlessFmt = 0;
+    uint32_t bbRawFmt = 0;
+    uint32_t bbCleanFmt = 0;
+    uint32_t renderW = 0;
+    uint32_t renderH = 0;
+    uint32_t outW = 0;
+    uint32_t outH = 0;
+    bool isHdr = false;
+};
+
+// Intentionally ignores weaponMatched so 0 <-> 1 flicker during ship/menu transitions
+// does not spam edpe.log; weaponMatched is still printed whenever another field changes.
+inline bool shouldEmitFgInputsDiagLog(bool hasLogged,
+                                      const FgInputsDiagFields& prev,
+                                      const FgInputsDiagFields& cur) noexcept {
+    if (!hasLogged) return true;
+    return cur.backend != prev.backend ||
+           cur.lowResMv != prev.lowResMv ||
+           cur.dilated != prev.dilated ||
+           std::fabs(cur.viewmodelNearScale - prev.viewmodelNearScale) > 1e-3f ||
+           cur.onFoot != prev.onFoot ||
+           cur.hudlessFmt != prev.hudlessFmt ||
+           cur.bbRawFmt != prev.bbRawFmt ||
+           cur.bbCleanFmt != prev.bbCleanFmt ||
+           cur.renderW != prev.renderW ||
+           cur.renderH != prev.renderH ||
+           cur.outW != prev.outW ||
+           cur.outH != prev.outH ||
+           cur.isHdr != prev.isHdr;
+}
 
 // Live runtime orchestrator bridging EDPE's D3D11 scene + HUD layers into
 // D3D12ProxyPresenter + FrameGenerationManager (Phase 14 FSR FG / Phase 15 DLSS-G).
@@ -168,6 +209,7 @@ private:
     ~FgRuntime();
 
     bool ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t height);
+    void hideOverlayWindow();
     void destroyOverlayWindow();
     void syncOverlayWindowSize(uint32_t fallbackWidth, uint32_t fallbackHeight);
 
@@ -209,6 +251,7 @@ private:
 
     IDXGISwapChain* trackedSwapChain_ = nullptr;
     HWND gameHwnd_ = nullptr;
+    HWND overlayParentHwnd_ = nullptr;
     HWND overlayHwnd_ = nullptr;
     ATOM overlayClassAtom_ = 0;
 
@@ -265,17 +308,12 @@ private:
     uint64_t missedSnapLogCount_ = 0;
     double lastCopyMs_ = 0.0;
     double lastPrepareMs_ = 0.0;
-    bool hasLoggedDlssgInputs_ = false;
-    bool lastLoggedDlssgDilated_ = false;
-    float lastLoggedViewmodelNearScale_ = 1.0f;
-    DXGI_FORMAT lastLoggedHudlessFmt_ = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT lastLoggedBbRawFmt_ = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT lastLoggedBbCleanFmt_ = DXGI_FORMAT_UNKNOWN;
-    uint32_t lastLoggedDlssgRenderW_ = 0;
-    uint32_t lastLoggedDlssgRenderH_ = 0;
-    uint32_t lastLoggedDlssgOutW_ = 0;
-    uint32_t lastLoggedDlssgOutH_ = 0;
-    bool lastLoggedDlssgHdr_ = false;
+    uint32_t profWindowFrames_ = 0u;
+    double profWindowPrepareMsSum_ = 0.0;
+    double profWindowCopyMsSum_ = 0.0;
+    uint64_t profWindowStartCpuWaits_ = 0u;
+    bool hasLoggedFgInputs_ = false;
+    FgInputsDiagFields lastLoggedFgInputs_{};
     bool capabilitiesProbed_ = false;
     bool uiPackPassInitialized_ = false;
     bool amdDllAvailable_ = false;
@@ -290,6 +328,8 @@ private:
 // Formats the destroy-child failure line for destroyOverlayWindow(). Exposed so the unit test asserts against
 // this exact formatter; a change to the wording here must be matched in the test's REQUIREs.
 int formatDestroyChildFailure(wchar_t (&out)[224], bool sent, DWORD err, DWORD_PTR res);
+
+int formatFgInputsDiagLog(wchar_t (&out)[320], const FgInputsDiagFields& f);
 
 // The gone-parent line destroyOverlayWindow() logs when no live parent can receive the destroy message.
 // Named here so the unit test pins this exact text instead of a copy that can drift.

@@ -23,7 +23,10 @@ public:
                 uint32_t width, uint32_t height,
                 float jitterPxX, float jitterPxY,
                 float prevJitterPxX, float prevJitterPxY,
-                bool reset);
+                bool reset,
+                ID3D11UnorderedAccessView* inPlaceMotionUav = nullptr,
+                ID3D11Texture2D* inPlaceMotionTex = nullptr,
+                ID3D11ShaderResourceView* inPlaceMotionSrv = nullptr);
 
     ID3D11ShaderResourceView* output() const {
         return activeOutputSrv_ ? activeOutputSrv_ : outMotionSrv_.Get();
@@ -32,6 +35,7 @@ public:
         return activeOutputTex_ ? activeOutputTex_.Get() : outMotionTex_.Get();
     }
     bool isInitialized() const { return initialized_; }
+    bool supportsInPlaceApply() const { return applyInPlaceCs_ != nullptr; }
 
 private:
     bool ensureTargets(uint32_t width, uint32_t height);
@@ -42,6 +46,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> coarseCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> refineCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> applyCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> applyInPlaceCs_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> cb_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> linearSampler_;
 

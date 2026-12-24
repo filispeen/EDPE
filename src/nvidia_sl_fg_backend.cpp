@@ -720,6 +720,8 @@ struct NvidiaStreamlineFgBackend::Impl {
     bool presetRecreatePending = false;
     bool debugView = false;
     bool forceResetNext = true;
+    uint32_t lastRenderW = 0;
+    uint32_t lastRenderH = 0;
     bool activeInLastEvaluate = false;
     bool renderSubmitActive = false;
     bool probeAttempted = false;
@@ -1287,6 +1289,8 @@ bool NvidiaStreamlineFgBackend::initialize(D3D12ProxyPresenter* presenter) {
     }
     impl_->initialized = true;
     impl_->forceResetNext = true;
+    impl_->lastRenderW = 0;
+    impl_->lastRenderH = 0;
     impl_->presetRecreatePending = false;
     g_dlssgRequestedPreset.store(static_cast<uint32_t>(impl_->dlssgPreset), std::memory_order_release);
     impl_->snapshot.requestedPreset = impl_->dlssgPreset;
@@ -1393,6 +1397,8 @@ void NvidiaStreamlineFgBackend::shutdown() {
     impl_->currentToken = nullptr;
     impl_->currentFrameIdx = 0;
     impl_->hasCurrentFrameIdx = false;
+    impl_->lastRenderW = 0;
+    impl_->lastRenderH = 0;
     impl_->pendingNextToken = nullptr;
     impl_->pendingNextFrameIdx = 0;
     impl_->hasPendingNextToken = false;
@@ -1572,6 +1578,14 @@ bool NvidiaStreamlineFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     consts.depthInverted = sl::Boolean::eTrue;
     consts.cameraMotionIncluded = sl::Boolean::eTrue;
     consts.motionVectors3D = sl::Boolean::eFalse;
+    const bool renderSizeChanged =
+        (impl_->lastRenderW != 0 && impl_->lastRenderH != 0) &&
+        (impl_->lastRenderW != inputs.renderWidth || impl_->lastRenderH != inputs.renderHeight);
+    if (renderSizeChanged) {
+        impl_->forceResetNext = true;
+    }
+    impl_->lastRenderW = inputs.renderWidth;
+    impl_->lastRenderH = inputs.renderHeight;
     consts.reset = (inputs.reset || impl_->forceResetNext) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     consts.orthographicProjection = sl::Boolean::eFalse;
     consts.motionVectorsDilated = mvecDilated ? sl::Boolean::eTrue : sl::Boolean::eFalse;
@@ -1847,7 +1861,9 @@ void NvidiaStreamlineFgBackend::setDlssgPreset(DlssgPreset preset) {
         impl_->snapshot.requestedPreset = clean;
         if (impl_->initialized) {
             impl_->presetRecreatePending = true;
+#if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
             impl_->hasCachedDlssgOpts = false;
+#endif
             impl_->forceResetNext = true;
         }
     }

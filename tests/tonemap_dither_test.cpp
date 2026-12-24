@@ -1,4 +1,5 @@
 #include "tonemap_dither.h"
+#include "bloom_stab.h"
 #include "linear_blit_pass.h"
 #include "d3d_compile_flags.h"
 
@@ -379,6 +380,175 @@ bool testLinearBlitPassDitherGpu(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     return true;
 }
 
+float halfToFloat(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    uint32_t bits = sign;
+    if (exp == 0u) {
+        if (mant != 0u) {
+            int e = -14;
+            uint32_t m = mant;
+            while ((m & 0x400u) == 0u) { m <<= 1; --e; }
+            m &= 0x3FFu;
+            bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp - 15u + 127u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+bool testBloomStabGpu(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    if (edpe::shouldStabilizeBloomForTonemap(true, true)) return false;
+    if (!edpe::shouldStabilizeBloomForTonemap(true, false)) return false;
+    if (edpe::shouldStabilizeBloomForTonemap(false, false)) return false;
+    if (edpe::shouldStabilizeBloomForTonemap(false, true)) return false;
+
+    ComPtr<ID3DBlob> csBlob, errBlob;
+    HRESULT hr = D3DCompile(
+        edpe::kBloomStabilizeCsHlsl, sizeof(edpe::kBloomStabilizeCsHlsl) - 1,
+        nullptr, nullptr, nullptr, "cs_main", "cs_5_0",
+        edpe::d3dCompileOptFlags(), 0, &csBlob, &errBlob);
+    if (FAILED(hr) || !csBlob) {
+        std::fprintf(stderr, "BloomStab CS compile failed: %s\n",
+                     errBlob ? static_cast<const char*>(errBlob->GetBufferPointer()) : "unknown");
+        return false;
+    }
+    ComPtr<ID3D11ComputeShader> cs;
+    if (FAILED(dev->CreateComputeShader(csBlob->GetBufferPointer(), csBlob->GetBufferSize(), nullptr, &cs))) {
+        return false;
+    }
+
+    constexpr UINT kW = 8u, kH = 8u, kSlices = 32u, kSampleCount = 16u, kWriteSlice = 15u;
+    std::vector<uint16_t> ringData(static_cast<size_t>(kW) * kH * kSlices * 4u, 0u);
+    auto setPx = [&](UINT slice, UINT x, UINT y, float r, float g, float b) {
+        const size_t idx = ((static_cast<size_t>(slice) * kH + y) * kW + x) * 4u;
+        ringData[idx + 0u] = floatToHalf(r);
+        ringData[idx + 1u] = floatToHalf(g);
+        ringData[idx + 2u] = floatToHalf(b);
+        ringData[idx + 3u] = floatToHalf(1.0f);
+    };
+
+    for (UINT i = 0u; i < kSampleCount; ++i) {
+        const UINT slice = (kWriteSlice + kSlices - i) & (kSlices - 1u);
+        const bool isCurr = (i == 0u);
+        for (UINT y = 0u; y < kH; ++y) {
+            for (UINT x = 0u; x < kW; ++x) {
+                if (x < 3u && y < 3u) {
+                    // Region 1: pure black current slice, bright orange stale history.
+                    if (isCurr) setPx(slice, x, y, 0.0f, 0.0f, 0.0f);
+                    else setPx(slice, x, y, 0.5f, 0.15f, 0.0f);
+                } else if (x >= 4u && y < 3u) {
+                    // Region 2: dim outer bloom halo current slice, bright stale history.
+                    if (isCurr) setPx(slice, x, y, 0.004f, 0.001f, 0.0f);
+                    else setPx(slice, x, y, 0.5f, 0.15f, 0.0f);
+                } else if (y >= 4u) {
+                    // Region 3: stationary jittering bloom oscillating between 0.40 and 0.50
+                    // within a [0.40, 0.50] 3x3 neighborhood.
+                    const float v = (((x + y + i) & 1u) == 0u) ? 0.50f : 0.40f;
+                    setPx(slice, x, y, v, v * 0.5f, v * 0.25f);
+                }
+            }
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC rd{};
+    rd.Width = kW;
+    rd.Height = kH;
+    rd.MipLevels = 1;
+    rd.ArraySize = kSlices;
+    rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    rd.SampleDesc.Count = 1;
+    rd.Usage = D3D11_USAGE_DEFAULT;
+    rd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::vector<D3D11_SUBRESOURCE_DATA> sub(kSlices);
+    for (UINT s = 0u; s < kSlices; ++s) {
+        sub[s].pSysMem = ringData.data() + static_cast<size_t>(s) * kW * kH * 4u;
+        sub[s].SysMemPitch = kW * 8u;
+        sub[s].SysMemSlicePitch = 0u;
+    }
+    ComPtr<ID3D11Texture2D> ringTex, outTex, staging;
+    ComPtr<ID3D11ShaderResourceView> ringSrv;
+    ComPtr<ID3D11UnorderedAccessView> outUav;
+    if (FAILED(dev->CreateTexture2D(&rd, sub.data(), &ringTex)) ||
+        FAILED(dev->CreateShaderResourceView(ringTex.Get(), nullptr, &ringSrv))) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC od = rd;
+    od.ArraySize = 1;
+    od.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    if (FAILED(dev->CreateTexture2D(&od, nullptr, &outTex)) ||
+        FAILED(dev->CreateUnorderedAccessView(outTex.Get(), nullptr, &outUav))) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC sd = od;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging))) return false;
+
+    struct Params { UINT texSize[2]; UINT writeSlice; UINT sampleCount; };
+    const Params params{{kW, kH}, kWriteSlice, kSampleCount};
+    D3D11_BUFFER_DESC cbd{};
+    cbd.ByteWidth = sizeof(params);
+    cbd.Usage = D3D11_USAGE_IMMUTABLE;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_SUBRESOURCE_DATA cbInit{&params, 0, 0};
+    ComPtr<ID3D11Buffer> cb;
+    if (FAILED(dev->CreateBuffer(&cbd, &cbInit, &cb))) return false;
+
+    ID3D11ShaderResourceView* srv = ringSrv.Get();
+    ID3D11UnorderedAccessView* uav = outUav.Get();
+    ID3D11Buffer* cbPtr = cb.Get();
+    ctx->CSSetShader(cs.Get(), nullptr, 0);
+    ctx->CSSetShaderResources(0, 1, &srv);
+    ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+    ctx->CSSetConstantBuffers(0, 1, &cbPtr);
+    ctx->Dispatch(1, 1, 1);
+
+    ctx->CopyResource(staging.Get(), outTex.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+    auto readRgb = [&](UINT x, UINT y, float& r, float& g, float& b) {
+        const auto* row = reinterpret_cast<const uint16_t*>(
+            static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch);
+        r = halfToFloat(row[x * 4u + 0u]);
+        g = halfToFloat(row[x * 4u + 1u]);
+        b = halfToFloat(row[x * 4u + 2u]);
+    };
+
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    readRgb(1u, 1u, r, g, b);
+    if (r != 0.0f || g != 0.0f || b != 0.0f) {
+        std::fprintf(stderr, "BloomStab lifted pure black: %f,%f,%f\n", r, g, b);
+        ctx->Unmap(staging.Get(), 0);
+        return false;
+    }
+
+    readRgb(5u, 1u, r, g, b);
+    if (r >= 0.0055f || g >= 0.002f) {
+        std::fprintf(stderr, "BloomStab smeared stale bright history onto dim halo: %f,%f,%f\n", r, g, b);
+        ctx->Unmap(staging.Get(), 0);
+        return false;
+    }
+
+    readRgb(4u, 5u, r, g, b);
+    if (std::fabs(r - 0.45f) >= 0.01f) {
+        std::fprintf(stderr, "BloomStab failed stationary stabilization: r=%f (expected ~0.45)\n", r);
+        ctx->Unmap(staging.Get(), 0);
+        return false;
+    }
+    ctx->Unmap(staging.Get(), 0);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -396,5 +566,6 @@ int main() {
 
     if (!testTonemapDitherResolveGpu(dev.Get(), ctx.Get())) return 3;
     if (!testLinearBlitPassDitherGpu(dev.Get(), ctx.Get())) return 4;
+    if (!testBloomStabGpu(dev.Get(), ctx.Get())) return 5;
     return 0;
 }

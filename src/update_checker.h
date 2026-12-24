@@ -43,7 +43,7 @@ std::string buildDownloadUrl(DistributionSource source, std::string_view latestT
 // Pure testable state machine driving the startup notification lifecycle:
 // - Waits for depth discovery OR 15s fallback after launch before showing.
 // - Once visible, auto-dismisses after 7s (with smooth fade-in / fade-out).
-// - Pressing F1 while visible dismisses and requests opening the download URL.
+// - Pressing the configured update hotkey (default F1) while visible dismisses and requests opening the download URL.
 class UpdateNotificationState {
 public:
     static constexpr double kFallbackDelaySec = 15.0;

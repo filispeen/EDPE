@@ -190,7 +190,27 @@ struct IntelXessEngine::Impl {
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> depthCs;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> ownDepthSrv;
     ID3D11Texture2D* ownDepthSrvSource = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> cachedCtx4Owner;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> cachedCtx4;
+    bool cachedCtx4Queried = false;
     unsigned evalCount = 0;
+
+    void resetCachedContext4() {
+        cachedCtx4.Reset();
+        cachedCtx4Owner.Reset();
+        cachedCtx4Queried = false;
+    }
+
+    ID3D11DeviceContext4* resolveContext4(ID3D11DeviceContext* context) {
+        if (!context) return nullptr;
+        if (!cachedCtx4Queried || cachedCtx4Owner.Get() != context) {
+            cachedCtx4.Reset();
+            cachedCtx4Owner = context;
+            cachedCtx4Queried = true;
+            context->QueryInterface(IID_PPV_ARGS(&cachedCtx4));
+        }
+        return cachedCtx4.Get();
+    }
     bool allowZeroCopyOutput = false;
     bool lastEvalZeroCopy = false;
     uint32_t lastOutputSlot = UINT32_MAX;
@@ -251,6 +271,7 @@ struct IntelXessEngine::Impl {
         releaseSlots();
         ownDepthSrv.Reset();
         ownDepthSrvSource = nullptr;
+        resetCachedContext4();
     }
 
     void shutdown() {
@@ -596,8 +617,8 @@ struct IntelXessEngine::Impl {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> keepInMotion(in.motionVectors);
         if (!ensureResources(in, colorDesc, motionDesc, destDesc)) return false;
 
-        Microsoft::WRL::ComPtr<ID3D11DeviceContext4> ctx4;
-        if (FAILED(context->QueryInterface(IID_PPV_ARGS(&ctx4)))) {
+        ID3D11DeviceContext4* ctx4 = resolveContext4(context);
+        if (!ctx4) {
             setError(L"ID3D11DeviceContext4 unavailable");
             return false;
         }
@@ -612,7 +633,7 @@ struct IntelXessEngine::Impl {
             appliedVelScaleY = in.motionScaleY;
         }
 
-        bridge.waitSlotExternalWaitsOnD3D11(ctx4.Get(), bridge.nextAllocatorSlot());
+        bridge.waitSlotExternalWaitsOnD3D11(ctx4, bridge.nextAllocatorSlot());
 
         uint32_t slotIndex = 0;
         ID3D12GraphicsCommandList* cl = bridge.beginCommandList(slotIndex);
@@ -646,9 +667,9 @@ struct IntelXessEngine::Impl {
         transitionSlot(cl, slot, false);
         fillSharedInputs(context, in, slot, depthSrv, directDepthCopy);
 
-        const uint64_t done = bridge.submitAfterD3D11Signal(ctx4.Get(), slotIndex);
+        const uint64_t done = bridge.submitAfterD3D11Signal(ctx4, slotIndex);
         if (done == 0) { setError(L"bridge submit failed"); return false; }
-        if (!bridge.waitOnD3D11(ctx4.Get(), done)) { setError(L"D3D11 wait on D3D12 fence failed"); return false; }
+        if (!bridge.waitOnD3D11(ctx4, done)) { setError(L"D3D11 wait on D3D12 fence failed"); return false; }
 
         lastOutputSlot = slotIndex;
         lastDoneFenceValue = done;

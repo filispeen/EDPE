@@ -60,7 +60,9 @@ public:
         bool keepPrevCanonicalDepth = false,
         const MotionPassExternalOutputs* externalOutputs = nullptr,
         bool conservativeReactive = false,
-        float viewmodelNearScale = 1.0f);
+        float viewmodelNearScale = 1.0f,
+        bool hasNpcOrShipMotion = true,
+        bool writeDepthOutput = true);
     bool renderGpuCameras(ID3D11ShaderResourceView* depth, ID3D11Buffer* now,
         ID3D11Buffer* previous, UINT width, UINT height,
         float jitterX = 0.0f, float jitterY = 0.0f,
@@ -71,6 +73,9 @@ public:
 
     ID3D11ShaderResourceView* output() const {
         return active_output_srv_ ? active_output_srv_ : output_srv_.Get();
+    }
+    ID3D11UnorderedAccessView* outputUav() const {
+        return active_output_uav_ ? active_output_uav_ : output_uav_.Get();
     }
     ID3D11Texture2D* outputTexture() const {
         return active_output_tex_ ? active_output_tex_ : output_texture_.Get();
@@ -95,8 +100,11 @@ public:
                            bool preserveContextState = false);
     ID3D11Texture2D* fgDilatedMotionTexture() const { return fg_dilated_tex_.Get(); }
     ID3D11ShaderResourceView* fgDilatedMotion() const { return fg_dilated_srv_.Get(); }
+    uint64_t fgDilateValidationHits() const { return fg_dilate_valid_hits_; }
+    uint64_t fgDilateValidationMisses() const { return fg_dilate_valid_misses_; }
     void clear(ID3D11DeviceContext* context);
     static bool hasPrecompiledShaders();
+    static bool isDiagEnabled();
     bool isUsingPrecompiledShaders() const { return using_precompiled_shaders_; }
     bool runDiagSmokeTest(ID3D11ShaderResourceView* depth,
                           ID3D11ShaderResourceView* prevDepth,
@@ -112,6 +120,7 @@ private:
         bool needPrevCanonicalDepth = false);
     bool ensureCockpitTileTexture(UINT width, UINT height);
     bool ensureFgDilatedOutput(UINT width, UINT height);
+    void invalidateFgDilateValidationCache();
     bool renderInternal(ID3D11ShaderResourceView* depth,
         ID3D11ShaderResourceView* prevDepth,
         ID3D11ShaderResourceView* weaponMotion,
@@ -165,6 +174,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depth_output_uav_[2];
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depth_output_srv_[2];
     ID3D11Texture2D* active_output_tex_ = nullptr;
+    ID3D11UnorderedAccessView* active_output_uav_ = nullptr;
     ID3D11ShaderResourceView* active_output_srv_ = nullptr;
     ID3D11Texture2D* active_depth_tex_ = nullptr;
     ID3D11ShaderResourceView* active_depth_srv_ = nullptr;
@@ -185,6 +195,23 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> fg_dilated_srv_;
     UINT fg_dilated_w_ = 0;
     UINT fg_dilated_h_ = 0;
+
+    struct FgDilateValidationEntry {
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depthSrv;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motionSrv;
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> outUav;
+        Microsoft::WRL::ComPtr<ID3D11Resource> depthRes;
+        Microsoft::WRL::ComPtr<ID3D11Resource> motionRes;
+        UINT width = 0;
+        UINT height = 0;
+        bool valid = false;
+    };
+    static constexpr std::size_t kFgDilateValidationCacheSize = 8;
+    FgDilateValidationEntry fg_dilate_valid_cache_[kFgDilateValidationCacheSize]{};
+    std::size_t fg_dilate_valid_next_ = 0;
+    uint64_t fg_dilate_valid_hits_ = 0;
+    uint64_t fg_dilate_valid_misses_ = 0;
 
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cached_stencil_srv_[2];
     ID3D11Resource* cached_stencil_res_[2] = {nullptr, nullptr};

@@ -153,9 +153,19 @@ public:
     void releaseNeuralRenderingSlots();
     const NeuralRenderingBridgeSlots& neuralRenderingSlots() const { return nrSlots_; }
 
-    // Allocates a D3D11 texture with SHARED_NTHANDLE and opens the matching ID3D12Resource.
+    enum class SharedTextureDirection : uint8_t {
+        None = 0,
+        D3D11ToD3D12 = 1,
+        D3D12ToD3D11 = 2,
+    };
+
+    // Allocates a D3D11 texture with SHARED_NTHANDLE and opens the matching ID3D12Resource,
+    // falling back to D3D12 D3D12_HEAP_FLAG_SHARED -> OpenSharedResource1 if D3D11->D3D12 fails.
     bool createSharedTexture(uint32_t width, uint32_t height, DXGI_FORMAT format,
                              UINT d3d11BindFlags, SharedBridgeTexture& out) const;
+
+    SharedTextureDirection lastSharedTextureDirection() const { return lastSharedTextureDirection_; }
+    void setForceD3D12SharedTextureFallbackForTest(bool force) { forceD3D12SharedTexFallback_ = force; }
 
     // Emits a D3D12 resource state transition barrier.
     static void transitionResource(ID3D12GraphicsCommandList* cmdList,
@@ -209,6 +219,8 @@ public:
 
     // Total number of CPU waits on allocator ring slots since initialize().
     uint64_t cpuWaitCount() const { return cpuWaitCount_; }
+    uint64_t waitGpuIdleExecutedCount() const { return waitGpuIdleExecutedCount_; }
+    uint64_t waitGpuIdleCoalescedCount() const { return waitGpuIdleCoalescedCount_; }
 
     // Overrides the active D3D12 command queue (e.g., with a Streamline-wrapped queue).
     // Passing nullptr restores the native queue created by initialize().
@@ -266,11 +278,18 @@ private:
     uint64_t d11ToD12Value_ = 0;
     uint64_t d12ToD11Value_ = 0;
     uint64_t cpuWaitCount_ = 0;
+    uint64_t lastIdleFenceValue_ = 0;
+    uint64_t waitGpuIdleExecutedCount_ = 0;
+    uint64_t waitGpuIdleCoalescedCount_ = 0;
+    bool hasPendingQueueWork_ = false;
     std::array<uint64_t, kAllocatorCount> allocatorFence_{};
     std::array<std::array<SlotExternalWait, 2>, kAllocatorCount> slotExternalWaits_{};
     uint32_t frameCounter_ = 0;
     uint64_t timestampFrequency_ = 0;
     NeuralRenderingBridgeSlots nrSlots_;
+    mutable SharedTextureDirection lastSharedTextureDirection_ = SharedTextureDirection::None;
+    mutable bool loggedSharedTextureDirection_ = false;
+    bool forceD3D12SharedTexFallback_ = false;
 };
 
 } // namespace edpe

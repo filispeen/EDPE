@@ -589,7 +589,52 @@ int main() {
     std::printf("[ResidualFlow] ParallaxPillarEdge: maxErr=%.4f\n", parallaxErrMax);
     if (parallaxErrMax > 0.05f) return 18;
 
-    // Test 12: Hardware GPU timing benchmark at 2580x1080 (75% of 3440x1440)
+    // Test 12: In-place UAV apply parity vs out-of-place
+    {
+        edpe::ResidualFlowPass oopFlow, ipFlow;
+        if (!oopFlow.initialize(gpu.device.Get()) || !ipFlow.initialize(gpu.device.Get())) return 20;
+        if (ipFlow.supportsInPlaceApply()) {
+            D3D11_TEXTURE2D_DESC mvDesc{};
+            mvDesc.Width = kW; mvDesc.Height = kH; mvDesc.MipLevels = mvDesc.ArraySize = 1;
+            mvDesc.Format = DXGI_FORMAT_R16G16_FLOAT; mvDesc.SampleDesc.Count = 1;
+            mvDesc.Usage = D3D11_USAGE_DEFAULT;
+            mvDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+            ComPtr<ID3D11Texture2D> ipTex;
+            ComPtr<ID3D11ShaderResourceView> ipSrv;
+            ComPtr<ID3D11UnorderedAccessView> ipUav;
+            if (FAILED(gpu.device->CreateTexture2D(&mvDesc, nullptr, &ipTex)) ||
+                FAILED(gpu.device->CreateShaderResourceView(ipTex.Get(), nullptr, &ipSrv)) ||
+                FAILED(gpu.device->CreateUnorderedAccessView(ipTex.Get(), nullptr, &ipUav))) {
+                return 21;
+            }
+            std::vector<uint32_t> cA(static_cast<size_t>(kW) * kH), cB(static_cast<size_t>(kW) * kH);
+            std::vector<float> dA(static_cast<size_t>(kW) * kH), dB(static_cast<size_t>(kW) * kH);
+            std::vector<uint32_t> mv0(static_cast<size_t>(kW) * kH, packHalf2(0.0f, 0.0f));
+            std::vector<uint8_t> cls(static_cast<size_t>(kW) * kH, 1u);
+            drawTexturedBox(cA, dA, kW, kH, 128.0f, 96.0f, 20.0f, 0.20f, 0.01f, 0.0f, 0.0f, 1u, &cls);
+            drawTexturedBox(cB, dB, kW, kH, 134.0f, 96.0f, 20.0f, 0.20f, 0.01f, 0.0f, 0.0f, 1u, &cls);
+
+            gpu.upload(cA, dA, dA, mv0, cls);
+            gpu.context->UpdateSubresource(ipTex.Get(), 0, nullptr, mv0.data(), kW * 4u, 0);
+            oopFlow.render(gpu.context.Get(), gpu.colorSrv.Get(), gpu.mvSrv.Get(), gpu.depthSrv.Get(), gpu.clsSrv.Get(), kW, kH, 0.0f, 0.0f, 0.0f, 0.0f, true);
+            ipFlow.render(gpu.context.Get(), gpu.colorSrv.Get(), ipSrv.Get(), gpu.depthSrv.Get(), gpu.clsSrv.Get(), kW, kH, 0.0f, 0.0f, 0.0f, 0.0f, true, ipUav.Get(), ipTex.Get(), ipSrv.Get());
+
+            gpu.upload(cB, dB, dA, mv0, cls);
+            oopFlow.render(gpu.context.Get(), gpu.colorSrv.Get(), gpu.mvSrv.Get(), gpu.depthSrv.Get(), gpu.clsSrv.Get(), kW, kH, 0.0f, 0.0f, 0.0f, 0.0f, false);
+            ipFlow.render(gpu.context.Get(), gpu.colorSrv.Get(), ipSrv.Get(), gpu.depthSrv.Get(), gpu.clsSrv.Get(), kW, kH, 0.0f, 0.0f, 0.0f, 0.0f, false, ipUav.Get(), ipTex.Get(), ipSrv.Get());
+
+            const auto oopMv = gpu.readMotion(oopFlow.outputTexture());
+            const auto ipMv = gpu.readMotion(ipFlow.outputTexture());
+            float maxDiff = 0.0f;
+            for (size_t i = 0; i < oopMv.size(); ++i) {
+                maxDiff = std::max(maxDiff, std::hypot(oopMv[i].first - ipMv[i].first, oopMv[i].second - ipMv[i].second));
+            }
+            std::printf("[ResidualFlow] InPlaceParity: maxDiff=%.5f\n", maxDiff);
+            if (maxDiff > 1e-4f) return 22;
+        }
+    }
+
+    // Test 13: Hardware GPU timing benchmark at 2580x1080 (75% of 3440x1440)
     if (gpu.isHardware) {
         constexpr uint32_t kBenchW = 2580;
         constexpr uint32_t kBenchH = 1080;

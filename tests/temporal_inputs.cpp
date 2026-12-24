@@ -550,5 +550,216 @@ int main() {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Test 15: selectTaaOutputPath matrix (Classic TAA vs Modded TAA)
+    // -------------------------------------------------------------------------
+    {
+        auto base = []() {
+            edpe::TaaOutputPathParams p{};
+            p.backend = edpe::UpscalerBackend::BasicTaa;
+            p.isHdrColor = false;
+            p.willCompositeUi = false;
+            p.fgActive = false;
+            p.needsPresentBlit = false;
+            p.allowBackbufferWrite = true;
+            p.hasBackbufferRtv = true;
+            p.cmpSeqActive = false;
+            p.hudDebugView = false;
+            p.renderWidth = 2560;
+            p.renderHeight = 1440;
+            p.outputWidth = 2560;
+            p.outputHeight = 1440;
+            p.outFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            p.sharpness = 0.0f;
+            p.canApplySharpenToRtv = true;
+            return p;
+        };
+
+        // Classic TAA + UI OFF + FG OFF + 1.0x + SDR (sharpness=0.0 and >0.0) -> direct backbuffer
+        for (float sh : {0.0f, 0.35f}) {
+            auto p = base();
+            p.sharpness = sh;
+            const auto res = edpe::selectTaaOutputPath(p);
+            if (!res.directToBackbuffer || res.useZeroCopy ||
+                res.inlineBasicSharpenToBackbuffer != (sh > 0.0f)) {
+                return 114;
+            }
+        }
+
+        // Classic TAA + sharpness>0 without SharpenPass -> zero-copy fallback (no wasted intermediate blit)
+        {
+            auto p = base();
+            p.sharpness = 0.35f;
+            p.canApplySharpenToRtv = false;
+            const auto res = edpe::selectTaaOutputPath(p);
+            if (res.directToBackbuffer || !res.useZeroCopy || res.inlineBasicSharpenToBackbuffer) {
+                return 115;
+            }
+        }
+
+        // Modded TAA + UI OFF + FG OFF + 1.0x + SDR -> direct backbuffer (ignores global sharpness)
+        {
+            auto p = base();
+            p.backend = edpe::UpscalerBackend::Taa;
+            p.sharpness = 0.5f;
+            p.canApplySharpenToRtv = false;
+            const auto res = edpe::selectTaaOutputPath(p);
+            if (!res.directToBackbuffer || res.useZeroCopy || res.inlineBasicSharpenToBackbuffer) {
+                return 116;
+            }
+        }
+
+        // Matrix checks: UI ON, FG ON, <1.0x upscaling, HDR, needsPresentBlit, !hasBackbufferRtv, !allowBackbufferWrite
+        for (auto b : {edpe::UpscalerBackend::BasicTaa, edpe::UpscalerBackend::Taa}) {
+            auto uiOn = base();
+            uiOn.backend = b;
+            uiOn.willCompositeUi = true;
+            auto rUi = edpe::selectTaaOutputPath(uiOn);
+            if (rUi.directToBackbuffer || !rUi.useZeroCopy) return 117;
+
+            auto fgOn = base();
+            fgOn.backend = b;
+            fgOn.fgActive = true;
+            auto rFg = edpe::selectTaaOutputPath(fgOn);
+            if (rFg.directToBackbuffer || rFg.useZeroCopy) return 118;
+
+            auto subRes = base();
+            subRes.backend = b;
+            subRes.renderWidth = 1706;
+            subRes.renderHeight = 960;
+            auto rSub = edpe::selectTaaOutputPath(subRes);
+            if (rSub.directToBackbuffer || !rSub.useZeroCopy) return 119;
+
+            auto hdr = base();
+            hdr.backend = b;
+            hdr.isHdrColor = true;
+            auto rHdr = edpe::selectTaaOutputPath(hdr);
+            if (rHdr.directToBackbuffer || rHdr.useZeroCopy) return 120;
+
+            auto blit = base();
+            blit.backend = b;
+            blit.needsPresentBlit = true;
+            auto rBlit = edpe::selectTaaOutputPath(blit);
+            if (rBlit.directToBackbuffer || !rBlit.useZeroCopy) return 121;
+
+            auto noRtv = base();
+            noRtv.backend = b;
+            noRtv.hasBackbufferRtv = false;
+            auto rNoRtv = edpe::selectTaaOutputPath(noRtv);
+            if (rNoRtv.directToBackbuffer || rNoRtv.useZeroCopy) return 122;
+
+            auto noWrite = base();
+            noWrite.backend = b;
+            noWrite.allowBackbufferWrite = false;
+            auto rNoWrite = edpe::selectTaaOutputPath(noWrite);
+            if (rNoWrite.directToBackbuffer || rNoWrite.useZeroCopy) return 123;
+        }
+
+        // Non-TAA backend -> both false
+        {
+            auto p = base();
+            p.backend = edpe::UpscalerBackend::NvidiaDlss;
+            const auto res = edpe::selectTaaOutputPath(p);
+            if (res.directToBackbuffer || res.useZeroCopy) return 124;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 16: canInlineBasicTaaMotion predicate matrix
+    // -------------------------------------------------------------------------
+    {
+        auto makeCam = []() {
+            edpe::CameraProjection c{};
+            c.worldFromView[0] = 1.0f;
+            c.worldFromView[5] = 1.0f;
+            c.worldFromView[10] = 1.0f;
+            c.worldFromView[15] = 1.0f;
+            c.scaleX = 1.5f;
+            c.scaleY = 2.6f;
+            c.depthB = 0.025f;
+            return c;
+        };
+        auto base = [&]() {
+            edpe::BasicTaaInlineMotionParams p{};
+            p.backend = edpe::UpscalerBackend::BasicTaa;
+            p.fgActive = false;
+            p.needsResidualFlow = false;
+            p.debugMvOverlay = false;
+            p.zeroMotionVectors = false;
+            p.cameraTraceMvReadback = false;
+            p.cmpSeqActive = false;
+            p.hasWeaponMotion = false;
+            p.hasCelestialMotion = false;
+            p.hasHoloMask = false;
+            p.clampCockpit = false;
+            p.hasPrevDepth = false;
+            p.hasDepthSrv = true;
+            p.cameraNow = makeCam();
+            p.cameraPrevious = makeCam();
+            p.renderWidth = 2560;
+            p.renderHeight = 1440;
+            p.jitterX = 0.125f;
+            p.jitterY = -0.25f;
+            return p;
+        };
+
+        if (!edpe::canInlineBasicTaaMotion(base())) return 125;
+
+        { auto p = base(); p.clampCockpit = true; p.hasPrevDepth = false; if (!edpe::canInlineBasicTaaMotion(p)) return 126; }
+        { auto p = base(); p.clampCockpit = true; p.hasPrevDepth = true;  if (edpe::canInlineBasicTaaMotion(p)) return 127; }
+        { auto p = base(); p.fgActive = true;              if (edpe::canInlineBasicTaaMotion(p)) return 128; }
+        { auto p = base(); p.needsResidualFlow = true;     if (edpe::canInlineBasicTaaMotion(p)) return 129; }
+        { auto p = base(); p.debugMvOverlay = true;        if (edpe::canInlineBasicTaaMotion(p)) return 130; }
+        { auto p = base(); p.zeroMotionVectors = true;     if (edpe::canInlineBasicTaaMotion(p)) return 131; }
+        { auto p = base(); p.cameraTraceMvReadback = true; if (edpe::canInlineBasicTaaMotion(p)) return 132; }
+        { auto p = base(); p.cmpSeqActive = true;          if (edpe::canInlineBasicTaaMotion(p)) return 133; }
+        { auto p = base(); p.hasWeaponMotion = true;       if (edpe::canInlineBasicTaaMotion(p)) return 134; }
+        { auto p = base(); p.hasCelestialMotion = true;    if (edpe::canInlineBasicTaaMotion(p)) return 135; }
+        { auto p = base(); p.hasHoloMask = true;           if (edpe::canInlineBasicTaaMotion(p)) return 136; }
+        { auto p = base(); p.hasDepthSrv = false;          if (edpe::canInlineBasicTaaMotion(p)) return 137; }
+        { auto p = base(); p.backend = edpe::UpscalerBackend::Taa; if (edpe::canInlineBasicTaaMotion(p)) return 138; }
+        { auto p = base(); p.cameraNow.scaleX = 0.0f;      if (edpe::canInlineBasicTaaMotion(p)) return 139; }
+        { auto p = base(); p.cameraPrevious.worldFromView[3] = std::numeric_limits<float>::quiet_NaN(); if (edpe::canInlineBasicTaaMotion(p)) return 140; }
+        { auto p = base(); p.renderWidth = 0;              if (edpe::canInlineBasicTaaMotion(p)) return 141; }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 17: TemporalFrameInputs::isValid and vendor translators with inlineBasicTaaMotion
+    // -------------------------------------------------------------------------
+    {
+        auto in = createValidTestInputs();
+        in.motionVectors = nullptr;
+        in.motionSrv = nullptr;
+        in.inlineBasicTaaMotion = true;
+        in.depthSrv = reinterpret_cast<ID3D11ShaderResourceView*>(0x4000);
+        const wchar_t* r = nullptr;
+        if (!in.isValid(&r)) return 142;
+
+        // Missing depthSrv must still fail when inlineBasicTaaMotion is requested without external MV
+        auto noDepthSrv = in;
+        noDepthSrv.depthSrv = nullptr;
+        r = nullptr;
+        if (noDepthSrv.isValid(&r) || !r) return 143;
+
+        // Without inlineBasicTaaMotion, missing MV must still fail
+        auto noInline = in;
+        noInline.inlineBasicTaaMotion = false;
+        r = nullptr;
+        if (noInline.isValid(&r) || !r) return 144;
+
+        // Vendor translators requiring external MV must reject inline-only inputs
+        edpe::NvidiaDlssInputParams nv{};
+        r = nullptr;
+        if (edpe::translateToNvidia(in, &nv, &r) || !r) return 145;
+
+        edpe::AmdFsrInputParams amd{};
+        r = nullptr;
+        if (edpe::translateToAmd(in, &amd, &r) || !r) return 146;
+
+        edpe::IntelXessInputParams intel{};
+        r = nullptr;
+        if (edpe::translateToIntel(in, &intel, &r) || !r) return 147;
+    }
+
     return 0; // All temporal input layer tests passed
 }

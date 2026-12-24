@@ -286,6 +286,44 @@ class TestPrepareReleaseEndToEnd(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((out_dir / "EDPE(v0.9.2).zip").is_file())
 
+    def test_prerelease_skips_nexus_archive_and_skip_github_builds_only_nexus(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            stage, readme, ini, tag_msg = self._create_fixture(tmp)
+
+            out_pre = tmp / "out-pre"
+            manifest_pre = pr.prepare_release(
+                tag="v0.9.2-rc1",
+                stage_dir=stage,
+                readme_path=readme,
+                ini_path=ini,
+                tag_message_file=tag_msg,
+                out_dir=out_pre,
+                prerelease=True,
+                nexus_web_mod_id="15",
+            )
+            self.assertTrue((out_pre / "EDPE(v0.9.2-rc1).zip").is_file())
+            self.assertTrue((out_pre / "EDPE(v0.9.2-rc1)-DEBUG.zip").is_file())
+            self.assertFalse((out_pre / "nexus-package" / "EDPE(v0.9.2-rc1).zip").exists())
+            self.assertEqual(manifest_pre["nexus_sha256"], "")
+
+            out_nexus = tmp / "out-nexus"
+            manifest_nexus = pr.prepare_release(
+                tag="v0.9.2",
+                stage_dir=stage,
+                readme_path=readme,
+                ini_path=ini,
+                tag_message_file=tag_msg,
+                out_dir=out_nexus,
+                prerelease=False,
+                skip_github=True,
+            )
+            self.assertFalse((out_nexus / "EDPE(v0.9.2).zip").exists())
+            self.assertFalse((out_nexus / "EDPE(v0.9.2)-DEBUG.zip").exists())
+            self.assertTrue((out_nexus / "nexus-package" / "EDPE(v0.9.2).zip").is_file())
+            self.assertEqual(manifest_nexus["sha256"], "")
+            self.assertNotEqual(manifest_nexus["nexus_sha256"], "")
+
     def test_missing_required_files_raise_errors(self):
         for kwargs in (
             {"include_pdb": False},

@@ -378,6 +378,8 @@ bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr
         return false; // Fail-open
     }
 
+    const bool nearCam = isNearCamera(snap->hasCamera, snap->cameraPos, sphere);
+
     if (ws) {
         if (nce.nodeClass == NodeClass::kPad) {
             GatherEvent ev{};
@@ -425,7 +427,7 @@ bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr
             isOwnShipForRig = (std::strncmp(nce.name, snap->ownShipPrefix, plen) == 0) &&
                               (nce.name[plen] == '_' || nce.name[plen] == '\0');
         }
-        const bool isProtectedNode = isSpecial || isOwnShipForRig;
+        const bool isProtectedNode = isSpecial || isOwnShipForRig || nearCam;
         if (currentRig != 0 && (snap->fullPass || isProtectedNode)) {
             GatherEvent ev{};
             ev.kind = GatherEventKind::kRigAssoc;
@@ -451,10 +453,12 @@ bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr
             isOwnShip = (std::strncmp(nce.name, snap->ownShipPrefix, plen) == 0) &&
                         (nce.name[plen] == '_' || nce.name[plen] == '\0');
         }
-        const KeepWhy why = keepNamedCell(snap->worldBox, sphere, nce.nodeClass, isOwnShip);
-        if (why == KeepWhy::kCull) {
-            shouldCull = true;
-            coord.addStoreCull();
+        if (!nearCam) {
+            const KeepWhy why = keepNamedCell(snap->worldBox, sphere, nce.nodeClass, isOwnShip);
+            if (why == KeepWhy::kCull) {
+                shouldCull = true;
+                coord.addStoreCull();
+            }
         }
     }
 
@@ -512,6 +516,9 @@ bool cbProducerBVeto(uintptr_t record, uintptr_t /*owner*/) {
         const size_t plen = std::strlen(snap->ownShipPrefix);
         isOwnShip = (std::strncmp(nce.name, snap->ownShipPrefix, plen) == 0) &&
                     (nce.name[plen] == '_' || nce.name[plen] == '\0');
+    }
+    if (isNearCamera(snap->hasCamera, snap->cameraPos, sphere)) {
+        return false;
     }
     if (keepNamedCell(snap->worldBox, sphere, nce.nodeClass, isOwnShip) == KeepWhy::kCull) {
         coord.addProducerVeto();
@@ -573,9 +580,12 @@ void Coordinator::reset() noexcept {
     m_worldCell = {};
     m_lastShellXform = {};
     m_activeShellAddr = 0;
+    m_cellPadAddr = 0;
+    m_cellPadLocalPos = {};
     m_padMissingStreak = 0;
     m_waitingStableTicks = 0;
     m_loggedWaiting = false;
+    m_loggedRateLimited = false;
     m_skipSunDraw.store(false, std::memory_order_release);
     m_skipSunShadowCascade.store(false, std::memory_order_release);
     m_rigs.clear();
@@ -660,8 +670,13 @@ void Coordinator::republishRigs(const WorldBox& box, bool sealed) {
         } else {
             const Vec3 center = (r.boundsMin + r.boundsMax) * 0.5f;
             const float radius = length(r.boundsMax - r.boundsMin) * 0.5f;
-            const KeepWhy why = keepNamedCell(box, {center, radius}, NodeClass::kOther, false);
-            r.verdict = (why == KeepWhy::kCull) ? RigVerdict::kOutside : RigVerdict::kMixed;
+            const WorldSphere rigSphere{center, radius};
+            if (isNearCamera(m_camHold.valid, m_camHold.pos, rigSphere)) {
+                r.verdict = RigVerdict::kMixed;
+            } else {
+                const KeepWhy why = keepNamedCell(box, rigSphere, NodeClass::kOther, false);
+                r.verdict = (why == KeepWhy::kCull) ? RigVerdict::kOutside : RigVerdict::kMixed;
+            }
         }
         r.epoch = epoch;
         m_rigPubScratch.push_back({r.rigAddr, r.verdict, epoch});
@@ -780,16 +795,34 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     if (shellIdx >= 0) {
         m_activeShellAddr = matchedShellAddr;
         m_lastShellXform = mergedShells[shellIdx].xform;
-        if (!m_localCell.valid || hangarChanged) {
+        const uintptr_t curPadAddr = mergedPads[ownPadIdx].addr;
+        const Vec3 dPad = mergedPads[ownPadIdx].pos - mergedShells[shellIdx].xform.pos;
+        const Vec3 padLocalPos{
+            dot(dPad, mergedShells[shellIdx].xform.basis.right),
+            dot(dPad, mergedShells[shellIdx].xform.basis.up),
+            dot(dPad, mergedShells[shellIdx].xform.basis.fwd),
+        };
+        const bool padChanged = (curPadAddr != m_cellPadAddr);
+        const bool padShiftedWhileUnsealed =
+            !m_seal.sealed && m_localCell.valid && isFinite(padLocalPos) &&
+            length(padLocalPos - m_cellPadLocalPos) > 1.0f;
+        if (!m_localCell.valid || hangarChanged || padChanged ||
+            m_hangarWatch.rearmedThisStep || padShiftedWhileUnsealed) {
             m_localCell = localizeCell(
                 mergedShells[shellIdx].xform,
                 mergedPads[ownPadIdx].pos,
                 mergedShells[shellIdx].rawHalfExtents,
                 mergedPads[ownPadIdx].size);
+            if (m_localCell.valid) {
+                m_cellPadAddr = curPadAddr;
+                m_cellPadLocalPos = padLocalPos;
+            }
         }
         m_worldCell = worldizeCell(mergedShells[shellIdx].xform, m_localCell);
     } else if (!docked) {
         m_activeShellAddr = 0;
+        m_cellPadAddr = 0;
+        m_cellPadLocalPos = {};
         m_localCell = {};
         m_worldCell = {};
         m_lastShellXform = {};
@@ -823,12 +856,18 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     }
 
     // 7. Seal state machine step
+    m_rateGuard.refresh(in.nowMs);
+    if (!m_rateGuard.blocked) {
+        m_loggedRateLimited = false;
+    }
+
     SealInput sIn{};
     sIn.settingOn = sealSettingOn;
     sIn.docked = docked;
     sIn.aboard = aboard;
     sIn.padInHangar = padQ.padInHangar;
     sIn.padR1 = padQ.r1Fresh ? padQ.r1 : -1;
+    sIn.hasOwnPad = (ownPadIdx >= 0);
     sIn.cameraInBay = cameraInBay;
     sIn.cameraOutsideDist = camOutDist;
     sIn.validCell = m_worldCell.valid && (m_seal.sealed || informative);
@@ -842,11 +881,18 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     sIn.nowMs = in.nowMs;
 
     const bool wasSealed = m_seal.sealed;
-    if (!wasSealed && sealSettingOn && docked && aboard && padQ.padInHangar && m_worldCell.valid &&
+    if (!wasSealed && sealSettingOn && docked && aboard && padQ.padInHangar &&
+        sIn.hasOwnPad && sIn.validCell &&
+        !in.originShifted && !hangarChanged && !mechEval.moved && !padMoved &&
+        m_padMissingStreak == 0 &&
         cameraInBay && m_seal.camInStreak + 1u == SealState::kCamEnterFrames &&
         !m_seal.shiftHold && !m_seal.waitingMechReturn && !m_rateGuard.blocked) {
         if (!m_rateGuard.recordAttempt(in.nowMs)) {
             sIn.rateLimited = true;
+            if (!m_loggedRateLimited) {
+                m_loggedRateLimited = true;
+                logLine("EDPE [StationOpt]: guard: seal rate-limited");
+            }
         }
     }
 
@@ -881,6 +927,8 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     } else if (m_seal.releasedThisStep) {
         m_shellMotion.reset();
         if (m_seal.lastReleaseReason == ReleaseReason::kPadMissing) {
+            m_stickyPad = {};
+            m_cellPadAddr = 0;
             logLine("EDPE [StationOpt]: guard: own pad missing");
         }
         char buf[128]{};
@@ -896,6 +944,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
             std::snprintf(
                 wbuf, sizeof(wbuf),
                 "EDPE [StationOpt]: waiting (pads=%zu shells=%zu cam=%d r1=%d fresh=%d recs=%u "
+                "own=%d cell=%d inBay=%d rl=%d hold=%d "
                 "probe[v=%d a1=0x%llX a2=0x%llX a3=0x%llX a4=0x%llX a5=0x%llX node=0x%llX])",
                 mergedPadCount,
                 mergedShellCount,
@@ -903,6 +952,11 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
                 padQ.r1,
                 padQ.r1Fresh ? 1 : 0,
                 static_cast<unsigned>(in.totalRecords),
+                (ownPadIdx >= 0) ? 1 : 0,
+                m_worldCell.valid ? 1 : 0,
+                cameraInBay ? 1 : 0,
+                m_rateGuard.blocked ? 1 : 0,
+                m_seal.shiftHold ? 1 : 0,
                 probe.valid ? 1 : 0,
                 static_cast<unsigned long long>(probe.a1),
                 static_cast<unsigned long long>(probe.a2),
@@ -950,6 +1004,8 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     nextSnap.sealed = m_seal.sealed;
     nextSnap.fullPass = PassGate::shouldRunFullPass(nextStamp, m_seal.sealed, pendingEngage);
     nextSnap.pendingEngage = pendingEngage;
+    nextSnap.hasCamera = m_camHold.valid;
+    nextSnap.cameraPos = m_camHold.pos;
     nextSnap.worldBox = m_worldCell;
     std::memcpy(nextSnap.ownShipPrefix, m_shipWatch.confirmedPrefix, sizeof(nextSnap.ownShipPrefix));
     m_snapshots.publish(nextSnap);
@@ -1133,24 +1189,24 @@ void onPresentBoundary() noexcept {
             const GatherEvent& ev = consumed.events[i];
             switch (ev.kind) {
                 case GatherEventKind::kPad:
-                    if (padCount < 32u) {
-                        pads[padCount++] = {ev.addr, ev.pos, ev.padSize, ev.padSuffix, true};
-                    }
+                    upsertPadCandidate(
+                        pads, padCount, 32u,
+                        {ev.addr, ev.pos, ev.padSize, ev.padSuffix, true});
                     break;
                 case GatherEventKind::kShell:
-                    if (shellCount < 32u) {
-                        shells[shellCount++] = {
-                            ev.addr, {ev.pos, ev.basis, true}, ev.auxVec, ev.padSize, false, true
-                        };
-                    }
+                    upsertShellCandidate(
+                        shells, shellCount, 32u,
+                        {ev.addr, {ev.pos, ev.basis, true}, ev.auxVec, ev.padSize, false, true});
                     break;
                 case GatherEventKind::kMechanism:
-                    if (mechCount < MechanismLatch::kMaxSlots) {
-                        mechs[mechCount++] = {ev.addr, ev.pos, ev.auxVec, true};
-                    }
+                    upsertMechanismSample(
+                        mechs, mechCount, MechanismLatch::kMaxSlots,
+                        {ev.addr, ev.pos, ev.auxVec, true});
                     break;
                 case GatherEventKind::kShipSample:
-                    if (ev.name[0] != '\0') {
+                    if (ev.name[0] != '\0' &&
+                        (!coord.camHold().valid ||
+                         length(ev.pos - coord.camHold().pos) <= ShipWatch::kMaxDistMeters)) {
                         bool matched = false;
                         for (size_t s = 0; s < shipCandCount; ++s) {
                             if (std::strcmp(shipCands[s].prefix, ev.name) == 0) {

@@ -219,5 +219,38 @@ struct PersistentEvalFailureGate {
     bool onFailure() { return ++consecutive >= kMaxConsecutiveEvalFailures; }
 };
 
+// Pre-dilation of motion vectors in EDPE is only valid for NVIDIA DLSS-G when explicitly enabled.
+// AMD FSR FG 3.1.6 always runs its own 3x3 nearest-depth dilation inside PrepareV2
+// (ReconstructAndDilate), so pre-dilating MVs in EDPE would double-dilate to a 5x5 halo
+// mismatched against 3x3 depth dilation.
+inline constexpr bool shouldPreDilateMotionVectorsForFg(
+    bool configDilateMvec,
+    bool isNvidiaDlssG,
+    bool fgMotionNeeded,
+    bool fgInitFailed,
+    bool zeroMotionVectors) noexcept {
+    return configDilateMvec && isNvidiaDlssG && fgMotionNeeded && !fgInitFailed && !zeroMotionVectors;
+}
+
+// Keep presentColor bit-identical to HUDLessColor on non-UI pixels when FG is active:
+// post-upscale TPDF dither (+/-1 LSB sRGB) on dark 3D surfaces triggers a large relative
+// linear-luminance delta in FSR FG CalculateStaticContentFactor, causing static UI
+// extraction to blend the un-interpolated current frame over the interpolated result.
+inline constexpr bool shouldApplyPostUpscaleOutputDither(
+    bool bloomDitherEnabled,
+    bool fgActive) noexcept {
+    return bloomDitherEnabled && !fgActive;
+}
+
+// When Pass 52 main tonemap is dithered while s_visor_ldr_tex is rendered undithered,
+// subtracting activeColorInputSrv from s_visor_ldr_tex injects +/-1 LSB noise across the
+// whole frame. Rendering a separate undithered clean LDR keeps visorDelta == 0 outside HUD pixels.
+inline constexpr bool shouldRenderSeparateVisorCleanLdr(
+    bool mainTonemapDithered,
+    bool hdrSlotResChanged,
+    bool hdrDirtiedAfterVisor) noexcept {
+    return mainTonemapDithered || hdrSlotResChanged || hdrDirtiedAfterVisor;
+}
+
 } // namespace fg_logic
 } // namespace edpe

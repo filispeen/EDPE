@@ -255,5 +255,102 @@ int main() {
         }
     }
 
+    // Test 4: ditherCb_ dirty-check across false -> true -> false, ditherFrame changes, and shutdown()/initialize() reset
+    {
+        constexpr UINT kW = 16, kH = 16;
+        const uint16_t r = floatToHalf(0.5f);
+        const uint16_t g = floatToHalf(0.5f);
+        const uint16_t b = floatToHalf(0.5f);
+        const uint16_t a = floatToHalf(1.0f);
+        std::vector<uint16_t> srcHalf(kW * kH * 4u);
+        for (size_t i = 0; i < kW * kH; ++i) {
+            srcHalf[i * 4 + 0] = r;
+            srcHalf[i * 4 + 1] = g;
+            srcHalf[i * 4 + 2] = b;
+            srcHalf[i * 4 + 3] = a;
+        }
+        D3D11_TEXTURE2D_DESC srcDesc{};
+        srcDesc.Width = kW;
+        srcDesc.Height = kH;
+        srcDesc.MipLevels = 1;
+        srcDesc.ArraySize = 1;
+        srcDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        srcDesc.SampleDesc.Count = 1;
+        srcDesc.Usage = D3D11_USAGE_DEFAULT;
+        srcDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init{srcHalf.data(), kW * 8u, 0};
+
+        D3D11_TEXTURE2D_DESC dstDesc = srcDesc;
+        dstDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        dstDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+        ComPtr<ID3D11Texture2D> srcTex, dstTex;
+        ComPtr<ID3D11ShaderResourceView> srcSrv;
+        ComPtr<ID3D11RenderTargetView> dstRtv;
+        if (FAILED(device->CreateTexture2D(&srcDesc, &init, &srcTex)) ||
+            FAILED(device->CreateShaderResourceView(srcTex.Get(), nullptr, &srcSrv)) ||
+            FAILED(device->CreateTexture2D(&dstDesc, nullptr, &dstTex)) ||
+            FAILED(device->CreateRenderTargetView(dstTex.Get(), nullptr, &dstRtv))) {
+            return 19;
+        }
+
+        edpe::LinearBlitPass ditherPass;
+        if (!ditherPass.initialize(device.Get()) || ditherPass.ditherCbUpdateCount() != 0u) {
+            return 20;
+        }
+
+        auto isUniform = [](const std::vector<uint32_t>& px) {
+            return std::all_of(px.begin(), px.end(), [&](uint32_t v) { return v == px[0]; });
+        };
+
+        std::vector<uint32_t> pxNoDither, pxDitherF0, pxDitherF1, pxOffAgain;
+        if (!ditherPass.blit(context.Get(), srcSrv.Get(), dstRtv.Get(), kW, kH, true, false, 0) ||
+            ditherPass.ditherCbUpdateCount() != 1u ||
+            !readRgba8Texture(device.Get(), context.Get(), dstTex.Get(), kW, kH, pxNoDither) ||
+            !isUniform(pxNoDither)) {
+            return 21;
+        }
+        // dither=false with a different frame index must NOT rewrite ditherCb_
+        if (!ditherPass.blit(context.Get(), srcSrv.Get(), dstRtv.Get(), kW, kH, true, false, 5) ||
+            ditherPass.ditherCbUpdateCount() != 1u) {
+            return 22;
+        }
+        // dither=true frame 0 updates CB once and produces spatial variance
+        if (!ditherPass.blit(context.Get(), srcSrv.Get(), dstRtv.Get(), kW, kH, true, true, 0) ||
+            ditherPass.ditherCbUpdateCount() != 2u ||
+            !readRgba8Texture(device.Get(), context.Get(), dstTex.Get(), kW, kH, pxDitherF0) ||
+            isUniform(pxDitherF0)) {
+            return 23;
+        }
+        // Identical dither=true frame 0 skips CB Map
+        if (!ditherPass.blit(context.Get(), srcSrv.Get(), dstRtv.Get(), kW, kH, true, true, 0) ||
+            ditherPass.ditherCbUpdateCount() != 2u) {
+            return 24;
+        }
+        // Changing ditherFrame updates CB and changes the pattern
+        if (!ditherPass.blit(context.Get(), srcSrv.Get(), dstRtv.Get(), kW, kH, true, true, 1) ||
+            ditherPass.ditherCbUpdateCount() != 3u ||
+            !readRgba8Texture(device.Get(), context.Get(), dstTex.Get(), kW, kH, pxDitherF1) ||
+            pxDitherF1 == pxDitherF0) {
+            return 25;
+        }
+        // Turning dither back off updates CB and restores uniform output
+        if (!ditherPass.blit(context.Get(), srcSrv.Get(), dstRtv.Get(), kW, kH, true, false, 2) ||
+            ditherPass.ditherCbUpdateCount() != 4u ||
+            !readRgba8Texture(device.Get(), context.Get(), dstTex.Get(), kW, kH, pxOffAgain) ||
+            !isUniform(pxOffAgain)) {
+            return 26;
+        }
+        // shutdown() + initialize() must invalidate ditherCbValid_
+        ditherPass.shutdown();
+        if (!ditherPass.initialize(device.Get()) || ditherPass.ditherCbUpdateCount() != 0u) {
+            return 27;
+        }
+        if (!ditherPass.blit(context.Get(), srcSrv.Get(), dstRtv.Get(), kW, kH, true, false, 0) ||
+            ditherPass.ditherCbUpdateCount() != 1u) {
+            return 28;
+        }
+    }
+
     return 0;
 }

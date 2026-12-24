@@ -97,6 +97,14 @@ Include:
 
 For rendering bugs, a short video or a RenderDoc capture helps a lot. Attach them to the issue instead of the repository.
 
+### Automated / CLI bug reports
+
+When filing a bug report via `gh issue create` or an AI agent:
+
+- Always pass `--label bug` and fill all four sections from `.github/ISSUE_TEMPLATE/bug_report.yml` (`### Problem type`, `### Game mode & Upscaler / FG`, `### What happens & Steps to reproduce`, `### Attachments (logs, config, media)`).
+- Paste the raw `EDPE Session Start` banner and `--- GPU & Driver ---` block in a fenced code block without line-number prefixes so `.github/workflows/issue-log-summary.yml` extracts environment details automatically.
+- Because `gh` CLI cannot upload file attachments, share the created issue URL with the reporter and ask them to attach the full `edpe.log`, `edpe.ini` (and `logs/crash_*.log` on crash) in a comment via the GitHub web UI.
+
 ## AI-assisted contributions
 
 AI coders are allowed. `AGENTS.md` is written for them. You are responsible for every line you submit: review it, build it, run the tests, and document what you tested.

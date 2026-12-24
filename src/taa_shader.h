@@ -38,8 +38,10 @@ Texture2D<float2> g_MotionVectors : register(t3);
 Texture2D<uint>   g_MotionClass   : register(t4);
 Texture2D<float>  g_ReactiveMask  : register(t5);
 
-// R16G16B16A16_FLOAT: RG = dilated MV (UV, prev - curr), B = disocclusion [0..1], A = thinFeature [0..1]
-RWTexture2D<float4> g_OutPrepass  : register(u0);
+// R16G16_FLOAT: RG = dilated MV (UV, prev - curr)
+RWTexture2D<float2> g_OutPrepassMv   : register(u0);
+// R8G8B8A8_UNORM: R = disocclusion, G = thinFeature, B = reactive, A = (class + 0.5) / 16.0
+RWTexture2D<float4> g_OutPrepassMeta : register(u1);
 
 SamplerState g_PointClamp : register(s0);
 
@@ -48,14 +50,20 @@ SamplerState g_PointClamp : register(s0);
 // vkd3d-shader (Wine/Proton) lacks SM4/SM5 isnan/isinf; !all(abs(x) <= FLT_MAX)
 // catches both NaN and Inf across scalars/vectors (Issue #33).
 float TonemapLuma(float3 c, bool effectiveHdr) {
+#ifdef EDPE_TAA_SDR
+    float l = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+    return l * rcp(1.0f + l);
+#else
     c = !all(abs(c) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(c, 0.0f);
     float l = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
     return l / (1.0f + l);
+#endif
 }
 
 #ifndef EDPE_NO_LDS
 groupshared float gsPreDepth[100];
 groupshared uint  gsPreClass[100];
+groupshared float gsPreLuma[100];
 #endif
 
 [numthreads(8, 8, 1)]
@@ -75,23 +83,17 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
 #ifndef EDPE_NO_LDS
     int2 tileOrigin = int2(gid.xy * 8u) - int2(1, 1);
     // Explicit 2-step LDS load instead of [unroll] for (li = gi; ...) (Issue #33).
-    if (hasDepth) {
+    {
         int2 lp0 = clamp(tileOrigin + int2(gi % 10u, gi / 10u), int2(0, 0), maxPx);
-        gsPreDepth[gi] = g_CurrDepth.Load(int3(lp0, 0));
-        gsPreClass[gi] = hasClass ? g_MotionClass.Load(int3(lp0, 0)) : kClassWorld;
+        gsPreLuma[gi] = TonemapLuma(g_CurrColor.Load(int3(lp0, 0)).rgb, effectiveHdr);
+        if (hasDepth) gsPreDepth[gi] = g_CurrDepth.Load(int3(lp0, 0));
+        if (hasClass) gsPreClass[gi] = g_MotionClass.Load(int3(lp0, 0));
         uint li1 = gi + 64u;
         if (li1 < 100u) {
             int2 lp1 = clamp(tileOrigin + int2(li1 % 10u, li1 / 10u), int2(0, 0), maxPx);
-            gsPreDepth[li1] = g_CurrDepth.Load(int3(lp1, 0));
-            gsPreClass[li1] = hasClass ? g_MotionClass.Load(int3(lp1, 0)) : kClassWorld;
-        }
-    } else if (hasClass) {
-        int2 lp0 = clamp(tileOrigin + int2(gi % 10u, gi / 10u), int2(0, 0), maxPx);
-        gsPreClass[gi] = g_MotionClass.Load(int3(lp0, 0));
-        uint li1 = gi + 64u;
-        if (li1 < 100u) {
-            int2 lp1 = clamp(tileOrigin + int2(li1 % 10u, li1 / 10u), int2(0, 0), maxPx);
-            gsPreClass[li1] = g_MotionClass.Load(int3(lp1, 0));
+            gsPreLuma[li1] = TonemapLuma(g_CurrColor.Load(int3(lp1, 0)).rgb, effectiveHdr);
+            if (hasDepth) gsPreDepth[li1] = g_CurrDepth.Load(int3(lp1, 0));
+            if (hasClass) gsPreClass[li1] = g_MotionClass.Load(int3(lp1, 0));
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -107,11 +109,12 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     int ldsCIdx = ldsCy * 10 + ldsCx;
     uint centerClass = hasClass ? gsPreClass[ldsCIdx] : kClassWorld;
     float centerDepthRaw = hasDepth ? gsPreDepth[ldsCIdx] : 0.0f;
+    float centerLuma = gsPreLuma[ldsCIdx];
 #else
     uint centerClass = hasClass ? g_MotionClass.Load(int3(px, 0)) : kClassWorld;
     float centerDepthRaw = hasDepth ? g_CurrDepth.Load(int3(px, 0)) : 0.0f;
+    float centerLuma = TonemapLuma(g_CurrColor.Load(int3(px, 0)).rgb, effectiveHdr);
 #endif
-    float3 centerRgb = g_CurrColor.Load(int3(px, 0)).rgb;
 
     bool centerIsSky = (hasDepth && centerDepthRaw <= 1e-6f) || (hasClass && centerClass == kClassSky);
     bool isCockpitStatic = (hasClass && centerClass == kClassCockpitStatic);
@@ -207,7 +210,7 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
             disocclusion = (mvMag < 0.35f && thinCurrDepth) ? 0.0f : 1.0f;
         } else {
             float depthB = (depthParams.x > 0.0f) ? depthParams.x : 0.025f;
-            float centerZ = depthB / centerDepthRaw;
+            float centerZ = depthB * rcp(centerDepthRaw);
             float expectedPrevZ = centerZ;
             if (hasRelCamZ) {
                 float2 rawPx = (float2(px) + 0.5f) - jitterParams.xy;
@@ -219,10 +222,10 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
             if (expectedPrevZ <= 1e-4f) {
                 disocclusion = 1.0f;
             } else {
-                float zL = (dL > 1e-6f) ? (depthB / dL) : 1e9f;
-                float zR = (dR > 1e-6f) ? (depthB / dR) : 1e9f;
-                float zU = (dU > 1e-6f) ? (depthB / dU) : 1e9f;
-                float zD = (dD > 1e-6f) ? (depthB / dD) : 1e9f;
+                float zL = (dL > 1e-6f) ? (depthB * rcp(dL)) : 1e9f;
+                float zR = (dR > 1e-6f) ? (depthB * rcp(dR)) : 1e9f;
+                float zU = (dU > 1e-6f) ? (depthB * rcp(dU)) : 1e9f;
+                float zD = (dD > 1e-6f) ? (depthB * rcp(dD)) : 1e9f;
 
                 // min-gradient: ignores silhouette cliffs, preserves actual grazing-angle plane slope
                 float dzdx = min(abs(zR - centerZ), abs(centerZ - zL));
@@ -233,12 +236,12 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
 
                 // Discrete 2x2 Point-Load footprint around prevDepthUV (no bilinear fake depths)
                 float minZDiff = 1e9f;
-                if (pd00 > 1e-6f) minZDiff = min(minZDiff, abs(expectedPrevZ - depthB / pd00));
-                if (pd10 > 1e-6f) minZDiff = min(minZDiff, abs(expectedPrevZ - depthB / pd10));
-                if (pd01 > 1e-6f) minZDiff = min(minZDiff, abs(expectedPrevZ - depthB / pd01));
-                if (pd11 > 1e-6f) minZDiff = min(minZDiff, abs(expectedPrevZ - depthB / pd11));
+                if (pd00 > 1e-6f) minZDiff = min(minZDiff, abs(expectedPrevZ - depthB * rcp(pd00)));
+                if (pd10 > 1e-6f) minZDiff = min(minZDiff, abs(expectedPrevZ - depthB * rcp(pd10)));
+                if (pd01 > 1e-6f) minZDiff = min(minZDiff, abs(expectedPrevZ - depthB * rcp(pd01)));
+                if (pd11 > 1e-6f) minZDiff = min(minZDiff, abs(expectedPrevZ - depthB * rcp(pd11)));
 
-                float depthDisocc = saturate((minZDiff - zThreshold) / max(zThreshold * 1.5f, 1e-4f));
+                float depthDisocc = saturate((minZDiff - zThreshold) * rcp(max(zThreshold * 1.5f, 1e-4f)));
 
                 // Suppress false grazing-angle OutReactive resets only on steep slopes where plane explains minZDiff,
                 // and suppress stationary sub-1.0 emissive OutReactive so static hangar lights still anti-alias.
@@ -287,18 +290,25 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     // plus morphological 1px isolated sky-star impulse detection strictly gated on dark sky).
     float thinFeature = 0.0f;
     if (!centerIsSky) {
-        float lC = TonemapLuma(centerRgb, effectiveHdr);
+        float lC = centerLuma;
+#ifndef EDPE_NO_LDS
+        float lL = gsPreLuma[ldsCy * 10 + (ldsCx - 1)];
+        float lR = gsPreLuma[ldsCy * 10 + (ldsCx + 1)];
+        float lU = gsPreLuma[(ldsCy - 1) * 10 + ldsCx];
+        float lD = gsPreLuma[(ldsCy + 1) * 10 + ldsCx];
+#else
         float lL = TonemapLuma(g_CurrColor.Load(int3(clamp(px + int2(-1, 0), int2(0, 0), maxPx), 0)).rgb, effectiveHdr);
         float lR = TonemapLuma(g_CurrColor.Load(int3(clamp(px + int2( 1, 0), int2(0, 0), maxPx), 0)).rgb, effectiveHdr);
         float lU = TonemapLuma(g_CurrColor.Load(int3(clamp(px + int2( 0,-1), int2(0, 0), maxPx), 0)).rgb, effectiveHdr);
         float lD = TonemapLuma(g_CurrColor.Load(int3(clamp(px + int2( 0, 1), int2(0, 0), maxPx), 0)).rgb, effectiveHdr);
+#endif
 
         float hRidge = min(abs(lC - lL), abs(lC - lR));
         float vRidge = min(abs(lC - lU), abs(lC - lD));
         float hSameSign = ((lC - lL) * (lC - lR) > 0.0f) ? 1.0f : 0.0f;
         float vSameSign = ((lC - lU) * (lC - lD) > 0.0f) ? 1.0f : 0.0f;
-        float hSym = saturate(3.5f - abs(lL - lR) / max(hRidge, 1e-4f));
-        float vSym = saturate(3.5f - abs(lU - lD) / max(vRidge, 1e-4f));
+        float hSym = saturate(3.5f - abs(lL - lR) * rcp(max(hRidge, 1e-4f)));
+        float vSym = saturate(3.5f - abs(lU - lD) * rcp(max(vRidge, 1e-4f)));
 
         float ridgeStrength = max(hRidge * hSameSign * hSym, vRidge * vSameSign * vSym);
         float lumaThin = saturate((ridgeStrength - 0.048f) * 10.0f);
@@ -310,7 +320,7 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
                disocclusion < 0.10f && mvMag < 0.75f && reactive < 0.10f) {
         // Isolated 1px star impulse on dark sky: bright center surrounded by 8 dark sky neighbors.
         // Never fires on multi-pixel HDR emitters, geometry silhouettes, reactive VFX, or fast pans.
-        float starLumaC = TonemapLuma(centerRgb, effectiveHdr);
+        float starLumaC = centerLuma;
         if (starLumaC > 0.12f) {
             float maxNbrLuma = 0.0f;
             bool allNeighborsSky = true;
@@ -319,7 +329,6 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
                 [unroll]
                 for (int sdx = -1; sdx <= 1; ++sdx) {
                     if (sdx == 0 && sdy == 0) continue;
-                    int2 starNp = clamp(px + int2(sdx, sdy), int2(0, 0), maxPx);
 #ifndef EDPE_NO_LDS
                     int starLIdx = (ldsCy + sdy) * 10 + (ldsCx + sdx);
                     if (hasDepth && gsPreDepth[starLIdx] > 1e-6f) {
@@ -328,15 +337,17 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
                     if (hasClass && gsPreClass[starLIdx] != kClassSky) {
                         allNeighborsSky = false;
                     }
+                    float starLumaN = gsPreLuma[starLIdx];
 #else
+                    int2 starNp = clamp(px + int2(sdx, sdy), int2(0, 0), maxPx);
                     if (hasDepth && g_CurrDepth.Load(int3(starNp, 0)) > 1e-6f) {
                         allNeighborsSky = false;
                     }
                     if (hasClass && g_MotionClass.Load(int3(starNp, 0)) != kClassSky) {
                         allNeighborsSky = false;
                     }
-#endif
                     float starLumaN = TonemapLuma(g_CurrColor.Load(int3(starNp, 0)).rgb, effectiveHdr);
+#endif
                     maxNbrLuma = max(maxNbrLuma, starLumaN);
                 }
             }
@@ -351,7 +362,9 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
         }
     }
 
-    g_OutPrepass[px] = float4(dilatedMvUV, disocclusion, thinFeature);
+    uint packedClass = hasClass ? min(centerClass, 15u) : 1u;
+    g_OutPrepassMv[px]   = dilatedMvUV;
+    g_OutPrepassMeta[px] = float4(saturate(disocclusion), saturate(thinFeature), saturate(reactive), (float(packedClass) + 0.5f) * (1.0f / 16.0f));
 }
 )";
 
@@ -369,17 +382,23 @@ cbuffer TaaPatchDivCB : register(b0) {
 
 Texture2D<float4> g_CurrColor    : register(t0);
 Texture2D<float4> g_HistoryColor : register(t1);
-Texture2D<float4> g_Prepass      : register(t2);
+Texture2D<float2> g_PrepassMv    : register(t2);
+Texture2D<float4> g_PrepassMeta  : register(t3);
 
-RWTexture2D<float2> g_OutPatchDiv : register(u0);
+RWTexture2D<float> g_OutPatchDiv : register(u0);
 
 SamplerState g_LinearClamp : register(s0);
 
 // Universal Peak-Karis compression (identical for LDR and HDR; sanitizes NaN/Inf/negatives).
 float3 TonemapForward(float3 rgb, bool effectiveHdr) {
+#ifdef EDPE_TAA_SDR
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    return rgb * rcp(1.0f + peak);
+#else
     rgb = !all(abs(rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
+#endif
 }
 
 float3 RGBToYCoCg(float3 rgb) {
@@ -389,6 +408,98 @@ float3 RGBToYCoCg(float3 rgb) {
     return float3(Y, Co, Cg);
 }
 
+#ifndef EDPE_NO_LDS
+groupshared float4 gsPdCurr[128]; // xyz = currYcc, w = valid (0/1)
+groupshared float4 gsPdHist[128]; // xyz = histYcc, w = absDiff
+groupshared float2 gsPdStat[128]; // x = changed (0/1), y = currY
+
+[numthreads(8, 16, 1)]
+void cs_taa_patch_div(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    bool effectiveHdr = (flags.x > 0.5f);
+    int2 maxRenderPx = int2(renderRes.xy) - 1;
+    int tx = int(gtid.x);
+    int ty = int(gtid.y);
+    int2 rp = clamp(int2(gid.xy * 16u) + int2(tx * 2 + (ty & 1), ty), int2(0, 0), maxRenderPx);
+
+    float3 cYcc = 0.0f;
+    float3 hYcc = 0.0f;
+    float pxDiff = 0.0f;
+    float valid = 0.0f;
+    float changed = 0.0f;
+
+    float disocc = g_PrepassMeta.Load(int3(rp, 0)).x;
+    if (disocc < 0.25f) {
+        float2 mvUV = g_PrepassMv.Load(int3(rp, 0));
+        float2 unjitUV = (float2(rp) + 0.5f - patchRes.zw) * renderRes.zw;
+        float2 prevUV = unjitUV + mvUV;
+        if (!any(prevUV < 0.0f) && !any(prevUV > 1.0f)) {
+            cYcc = RGBToYCoCg(TonemapForward(g_CurrColor.Load(int3(rp, 0)).rgb, effectiveHdr));
+            hYcc = RGBToYCoCg(TonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, prevUV, 0.0f).rgb, effectiveHdr));
+            pxDiff = abs(cYcc.x - hYcc.x) + 0.5f * length(cYcc.yz - hYcc.yz);
+            changed = (pxDiff > 0.14f) ? 1.0f : 0.0f;
+            valid = 1.0f;
+        }
+    }
+
+    gsPdCurr[gi] = float4(cYcc, valid);
+    gsPdHist[gi] = float4(hYcc, pxDiff);
+    gsPdStat[gi] = float2(changed, cYcc.x);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gi < 16u) {
+        uint obx = gi & 3u;
+        uint oby = gi >> 2u;
+        int2 hp = int2(gid.xy * 4u) + int2(obx, oby);
+        if (hp.x >= int(patchRes.x) || hp.y >= int(patchRes.y)) {
+            return;
+        }
+        float3 currSum = 0.0f;
+        float3 histSum = 0.0f;
+        float minCurrY =  1e9f;
+        float maxCurrY = -1e9f;
+        float absDiffSum = 0.0f;
+        float changedCount = 0.0f;
+        float validCount = 0.0f;
+        uint baseY = oby * 4u;
+        uint baseX = obx * 2u;
+        [unroll]
+        for (uint sy = 0u; sy < 4u; ++sy) {
+            uint rowOff = (baseY + sy) * 8u + baseX;
+            [unroll]
+            for (uint sx = 0u; sx < 2u; ++sx) {
+                uint idx = rowOff + sx;
+                float4 cd = gsPdCurr[idx];
+                if (cd.w > 0.5f) {
+                    float4 hd = gsPdHist[idx];
+                    float2 st = gsPdStat[idx];
+                    currSum += cd.xyz;
+                    histSum += hd.xyz;
+                    absDiffSum += hd.w;
+                    changedCount += st.x;
+                    minCurrY = min(minCurrY, st.y);
+                    maxCurrY = max(maxCurrY, st.y);
+                    validCount += 1.0f;
+                }
+            }
+        }
+        if (validCount < 4.0f) {
+            g_OutPatchDiv[hp] = 0.0f;
+            return;
+        }
+        float invN = rcp(validCount);
+        float3 currMean = currSum * invN;
+        float3 histMean = histSum * invN;
+        float diffY = currMean.x - histMean.x;
+        float diffMag = abs(diffY) + 0.6f * length(currMean.yz - histMean.yz);
+        float spatialRange = max(maxCurrY - minCurrY, 0.0f);
+        float edgeAllowance = 0.16f * spatialRange;
+        float coverage = changedCount * invN;
+        float meanAbsDiff = absDiffSum * invN;
+        float textureMoveScore = smoothstep(0.38f, 0.55f, coverage) * meanAbsDiff * 1.35f;
+        g_OutPatchDiv[hp] = max(max(diffMag - edgeAllowance, 0.0f), textureMoveScore);
+    }
+}
+#else
 [numthreads(8, 8, 1)]
 void cs_taa_patch_div(uint3 dtid : SV_DispatchThreadID) {
     int2 hp = int2(dtid.xy);
@@ -414,13 +525,14 @@ void cs_taa_patch_div(uint3 dtid : SV_DispatchThreadID) {
         for (int dx = 0; dx < 4; ++dx) {
             if (((dx + dy) & 1) != 0) continue; // Checkerboard 8/16 subsample (50% fewer fetches)
             int2 rp = clamp(basePx + int2(dx, dy), int2(0, 0), maxRenderPx);
-            float4 pre = g_Prepass.Load(int3(rp, 0));
+            float disocc = g_PrepassMeta.Load(int3(rp, 0)).x;
             // Exclude disoccluded silhouette pixels so silhouette motion never poisons the 4x4 block.
-            if (pre.z >= 0.25f) {
+            if (disocc >= 0.25f) {
                 continue;
             }
+            float2 mvUV = g_PrepassMv.Load(int3(rp, 0));
             float2 unjitUV = (float2(rp) + 0.5f - patchRes.zw) * renderRes.zw;
-            float2 prevUV = unjitUV + pre.xy;
+            float2 prevUV = unjitUV + mvUV;
             if (any(prevUV < 0.0f) || any(prevUV > 1.0f)) {
                 continue;
             }
@@ -440,7 +552,7 @@ void cs_taa_patch_div(uint3 dtid : SV_DispatchThreadID) {
     }
 
     if (validCount < 4) {
-        g_OutPatchDiv[hp] = float2(0.0f, 0.0f);
+        g_OutPatchDiv[hp] = 0.0f;
         return;
     }
 
@@ -450,19 +562,16 @@ void cs_taa_patch_div(uint3 dtid : SV_DispatchThreadID) {
     float diffY = currMean.x - histMean.x;
     float diffMag = abs(diffY) + 0.6f * length(currMean.yz - histMean.yz);
 
-    // Subpixel jitter & silhouette sampling shift around high-contrast edges can perturb
-    // mean 1-spp luma; subtract an edge-contrast allowance so static railings/edges stay calm.
     float spatialRange = max(maxCurrY - minCurrY, 0.0f);
     float edgeAllowance = 0.16f * spatialRange;
 
-    // Detect moving periodic textures (where block mean is constant across opposite-phase stripes
-    // but >=38-55% of interior pixels differ strongly) without firing on isolated 1px edges.
     float coverage = float(changedCount) * invN;
     float meanAbsDiff = absDiffSum * invN;
     float textureMoveScore = smoothstep(0.38f, 0.55f, coverage) * meanAbsDiff * 1.35f;
 
-    g_OutPatchDiv[hp] = float2(max(max(diffMag - edgeAllowance, 0.0f), textureMoveScore), diffY);
+    g_OutPatchDiv[hp] = max(max(diffMag - edgeAllowance, 0.0f), textureMoveScore);
 }
+#endif
 )";
 
 // ============================================================================
@@ -483,17 +592,16 @@ cbuffer TaaResolveCB : register(b0) {
     float4 extraParams;    // x: effectiveHdr (0/1), y: hasPrevPrepass (0/1), z: hasPatchDiv (0/1), w: unused
 };
 
-Texture2D<float4> g_CurrColor    : register(t0); // Render-res color (jittered)
-Texture2D<float4> g_HistoryColor : register(t1); // Output-res R16G16B16A16_FLOAT (prev frame)
-Texture2D<float4> g_HistoryAux   : register(t2); // Output-res R8G8B8A8_UNORM (sampleCount/64, lockLife, oscillation, 0)
-Texture2D<float4> g_Prepass      : register(t3); // Render-res RG=dilatedMvUV, B=disocc, A=thinFeature
-Texture2D<uint>   g_MotionClass  : register(t4); // Render-res R8_UINT
-Texture2D<float>  g_ReactiveMask : register(t5); // Render-res R8_UNORM
-Texture2D<float4> g_PrevPrepass  : register(t6); // Previous-frame Prepass for 2D vector velShock
-Texture2D<float2> g_PatchDiv     : register(t7); // Half-res unvectored-motion patch divergence
+Texture2D<float4> g_CurrColor     : register(t0); // Render-res color (jittered)
+Texture2D<float4> g_HistoryColor  : register(t1); // Output-res (R10G10B10A2_UNORM SDR / RGBA16F HDR)
+Texture2D<float4> g_HistoryAux    : register(t2); // Output-res R8G8B8A8_UNORM (sampleCount/64, lockLife, oscillation, 0)
+Texture2D<float2> g_PrepassMv     : register(t3); // Render-res R16G16_FLOAT dilatedMvUV
+Texture2D<float4> g_PrepassMeta   : register(t4); // Render-res R8G8B8A8_UNORM (disocc, thin, reactive, packedClass)
+Texture2D<float2> g_PrevPrepassMv : register(t5); // Previous-frame PrepassMv for 2D vector velShock
+Texture2D<float>  g_PatchDiv      : register(t6); // Quarter-res R16_FLOAT unvectored-motion patch divergence
 
-RWTexture2D<float4> g_OutColor   : register(u0); // Output-res R16G16B16A16_FLOAT
-RWTexture2D<float4> g_OutAux     : register(u1); // Output-res R8G8B8A8_UNORM
+RWTexture2D<float4> g_OutColor    : register(u0); // Output-res history
+RWTexture2D<float4> g_OutAux      : register(u1); // Output-res R8G8B8A8_UNORM
 
 SamplerState g_LinearClamp : register(s0);
 SamplerState g_PointClamp  : register(s1);
@@ -501,16 +609,26 @@ SamplerState g_PointClamp  : register(s1);
 // Universal Peak-Karis forward/inverse tonemapping (applied identically to LDR and HDR
 // so highlight dynamics remain smooth and NaN/Inf/negative inputs are sanitized upfront).
 float3 TonemapForward(float3 rgb, bool effectiveHdr) {
+#ifdef EDPE_TAA_SDR
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    return rgb * rcp(1.0f + peak);
+#else
     rgb = !all(abs(rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
+#endif
 }
 
 float3 TonemapInverse(float3 tm, bool effectiveHdr) {
+#ifdef EDPE_TAA_SDR
+    float peak = max(tm.r, max(tm.g, tm.b));
+    return saturate(tm * rcp(max(1.0f - peak, 1.0f / 65504.0f)));
+#else
     tm = !all(abs(tm) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
     float peak = max(tm.r, max(tm.g, tm.b));
     float3 rgb = tm / max(1.0f - peak, 1.0f / 65504.0f);
     return min(rgb, float3(65024.0f, 65024.0f, 64512.0f));
+#endif
 }
 
 float3 RGBToYCoCg(float3 rgb) {
@@ -532,7 +650,7 @@ float3 ClipAABBToward(float3 aabbMin, float3 aabbMax, float3 target, float3 hist
     float3 pClip = 0.5f * (aabbMax + aabbMin);
     float3 eClip = 0.5f * (aabbMax - aabbMin) + 1e-5f;
     float3 vClip = history - pClip;
-    float3 aUnit = abs(vClip / eClip);
+    float3 aUnit = abs(vClip * rcp(eClip));
     outMaUnit = max(aUnit.x, max(aUnit.y, aUnit.z));
     if (outMaUnit <= 1.0f) {
         return history;
@@ -540,14 +658,11 @@ float3 ClipAABBToward(float3 aabbMin, float3 aabbMax, float3 target, float3 hist
 
     float3 pTarget = clamp(target, aabbMin, aabbMax);
     float3 dir = history - pTarget;
-    float t = 1.0f;
-    if (dir.x > 1e-6f)       t = min(t, (aabbMax.x - pTarget.x) / dir.x);
-    else if (dir.x < -1e-6f) t = min(t, (aabbMin.x - pTarget.x) / dir.x);
-    if (dir.y > 1e-6f)       t = min(t, (aabbMax.y - pTarget.y) / dir.y);
-    else if (dir.y < -1e-6f) t = min(t, (aabbMin.y - pTarget.y) / dir.y);
-    if (dir.z > 1e-6f)       t = min(t, (aabbMax.z - pTarget.z) / dir.z);
-    else if (dir.z < -1e-6f) t = min(t, (aabbMin.z - pTarget.z) / dir.z);
-    return pTarget + dir * saturate(t);
+    float3 bound = (dir > 0.0f) ? aabbMax : aabbMin;
+    float3 invDir = (abs(dir) > 1e-6f) ? rcp(dir) : float3(0.0f, 0.0f, 0.0f);
+    float3 tVec = (abs(dir) > 1e-6f) ? ((bound - pTarget) * invDir) : float3(1.0f, 1.0f, 1.0f);
+    float t = saturate(min(tVec.x, min(tVec.y, tVec.z)));
+    return pTarget + dir * t;
 }
 
 float3 SampleHistoryCatmullRom(float2 uv, bool effectiveHdr) {
@@ -565,7 +680,7 @@ float3 SampleHistoryCatmullRom(float2 uv, bool effectiveHdr) {
     float2 w12  = w1 + w2;
     float2 tc0  = (tc1 - 1.0f) * outputRes.zw;
     float2 tc3  = (tc1 + 2.0f) * outputRes.zw;
-    float2 tc12 = (tc1 + w2 / max(w12, 1e-5f)) * outputRes.zw;
+    float2 tc12 = (tc1 + w2 * rcp(max(w12, 1e-5f))) * outputRes.zw;
 
     float3 s0 = TonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, float2(tc12.x, tc0.y),  0.0f).rgb, effectiveHdr);
     float3 s1 = TonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, float2(tc0.x,  tc12.y), 0.0f).rgb, effectiveHdr);
@@ -580,7 +695,7 @@ float3 SampleHistoryCatmullRom(float2 uv, bool effectiveHdr) {
     float wt4 = w12.x * w3.y;
 
     float weightSum = wt0 + wt1 + wt2 + wt3 + wt4;
-    float3 result = (s0 * wt0 + s1 * wt1 + s2 * wt2 + s3 * wt3 + s4 * wt4) / max(weightSum, 1e-5f);
+    float3 result = (s0 * wt0 + s1 * wt1 + s2 * wt2 + s3 * wt3 + s4 * wt4) * rcp(max(weightSum, 1e-5f));
 
     // Clamp to the 4 nearest point-sampled history texels (preserves Catmull-Rom negative
     // sharpening lobes on gradients without bilinear pre-blur, while preventing 1px impulse ringing).
@@ -595,14 +710,15 @@ float3 SampleHistoryCatmullRom(float2 uv, bool effectiveHdr) {
     return clamp(result, minP, maxP);
 }
 
-float FilterWeight(float2 offsetPx, float sigma) {
-    float d2 = dot(offsetPx, offsetPx);
-    return exp(-d2 / (2.0f * sigma * sigma));
+float SampleHistY(float2 uv, bool effectiveHdr) {
+    float3 rgb = g_HistoryColor.SampleLevel(g_LinearClamp, clamp(uv, 0.0f, 1.0f), 0.0f).rgb;
+    return RGBToYCoCg(TonemapForward(rgb, effectiveHdr)).x;
 }
 )" R"(
 #ifndef EDPE_NO_LDS
 groupshared float3 gsResYcc[100];
 groupshared float  gsResAlpha[100];
+groupshared float  gsPatchDiv[25];
 #endif
 
 [numthreads(8, 8, 1)]
@@ -616,11 +732,14 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     bool isSr           = (outputRes.x > renderRes.x + 0.5f) || (outputRes.y > renderRes.y + 0.5f);
 
     int2 maxRenderPx = int2(renderRes.xy) - 1;
+    int2 quarterDims = (int2(renderRes.xy) + 3) / 4;
+    int2 quarterMax = max(quarterDims - 1, int2(0, 0));
 #ifndef EDPE_NO_LDS
     bool useLds = (renderRes.x <= outputRes.x + 0.5f) && (renderRes.y <= outputRes.y + 0.5f);
     float2 grpMinUV = (float2(gid.xy * 8u) + 0.5f) * outputRes.zw;
     int2 grpMinRenderPx = clamp(int2(floor(grpMinUV * renderRes.xy + jitterAndAlpha.xy)), int2(0, 0), maxRenderPx);
     int2 ldsTileOrigin = grpMinRenderPx - int2(1, 1);
+    int2 pdTileOrigin = (grpMinRenderPx >> 2) - int2(1, 1);
 
     // Explicit 2-step LDS load avoids [unroll] on runtime SV_GroupIndex bounds (Issue #33).
     if (useLds) {
@@ -634,6 +753,10 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
             float4 rawS1 = g_CurrColor.Load(int3(lp1, 0));
             gsResYcc[li1] = RGBToYCoCg(TonemapForward(rawS1.rgb, effectiveHdr));
             gsResAlpha[li1] = rawS1.a;
+        }
+        if (hasPatchDiv && gi < 25u) {
+            int2 pdp = clamp(pdTileOrigin + int2(gi % 5u, gi / 5u), int2(0, 0), quarterMax);
+            gsPatchDiv[gi] = g_PatchDiv.Load(int3(pdp, 0));
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -653,17 +776,17 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     int2 baseRenderPx = clamp(int2(floor(renderPos)), int2(0, 0), maxRenderPx);
     int2 renderPx = clamp(int2(floor(currUV * renderRes.xy)), int2(0, 0), maxRenderPx);
 
-    float4 pre = g_Prepass.SampleLevel(g_PointClamp, currUV, 0.0f);
-    float2 mvUV = pre.xy;
-    float  disocc = pre.z;
-    float  thin = pre.w;
+    float2 mvUV = g_PrepassMv.Load(int3(renderPx, 0));
+    float4 meta = g_PrepassMeta.Load(int3(renderPx, 0));
+    float  disocc = meta.x;
+    float  thin = meta.y;
 
     uint resFlags = uint(gammaAndReset.w + 0.5f);
     bool hasClass    = (resFlags & 1u) != 0u;
     bool hasReactive = (resFlags & 2u) != 0u;
 
-    uint  mClass   = hasClass ? g_MotionClass.Load(int3(renderPx, 0)) : 1u;
-    float reactive = hasReactive ? g_ReactiveMask.Load(int3(renderPx, 0)) : 0.0f;
+    uint  mClass   = hasClass ? uint(meta.w * 16.0f) : 1u;
+    float reactive = hasReactive ? meta.z : 0.0f;
 
     float2 mvPxOut = mvUV * outputRes.xy;
     float  velMagPx = length(mvPxOut);
@@ -671,20 +794,31 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     // Unvectored-motion 2D patch divergence (0 on 1px static/panning wires, high on moving objects)
     float patchDiv = 0.0f;
     if (hasPatchDiv && !(hasClass && mClass == kClassCockpitStatic)) {
-        int2 quarterDims = (int2(renderRes.xy) + 3) / 4;
-        int2 quarterMax = max(quarterDims - 1, int2(0, 0));
         int2 qp = clamp(int2(floor(renderPos * 0.25f)), int2(0, 0), quarterMax);
-        float dC = g_PatchDiv.Load(int3(qp, 0)).x;
-        float dL = g_PatchDiv.Load(int3(clamp(qp + int2(-1, 0), int2(0, 0), quarterMax), 0)).x;
-        float dR = g_PatchDiv.Load(int3(clamp(qp + int2( 1, 0), int2(0, 0), quarterMax), 0)).x;
-        float dU = g_PatchDiv.Load(int3(clamp(qp + int2( 0,-1), int2(0, 0), quarterMax), 0)).x;
-        float dD = g_PatchDiv.Load(int3(clamp(qp + int2( 0, 1), int2(0, 0), quarterMax), 0)).x;
+        float dC, dL, dR, dU, dD;
+#ifndef EDPE_NO_LDS
+        int2 relQ = qp - pdTileOrigin;
+        if (useLds && relQ.x >= 1 && relQ.x <= 3 && relQ.y >= 1 && relQ.y <= 3) {
+            dC = gsPatchDiv[relQ.y * 5 + relQ.x];
+            dL = gsPatchDiv[relQ.y * 5 + (relQ.x - 1)];
+            dR = gsPatchDiv[relQ.y * 5 + (relQ.x + 1)];
+            dU = gsPatchDiv[(relQ.y - 1) * 5 + relQ.x];
+            dD = gsPatchDiv[(relQ.y + 1) * 5 + relQ.x];
+        } else
+#endif
+        {
+            dC = g_PatchDiv.Load(int3(qp, 0));
+            dL = g_PatchDiv.Load(int3(clamp(qp + int2(-1, 0), int2(0, 0), quarterMax), 0));
+            dR = g_PatchDiv.Load(int3(clamp(qp + int2( 1, 0), int2(0, 0), quarterMax), 0));
+            dU = g_PatchDiv.Load(int3(clamp(qp + int2( 0,-1), int2(0, 0), quarterMax), 0));
+            dD = g_PatchDiv.Load(int3(clamp(qp + int2( 0, 1), int2(0, 0), quarterMax), 0));
+        }
         float patch2D = min(max(dL, dR), max(dU, dD));
         float patchScore = min(dC, patch2D);
         patchDiv = smoothstep(0.075f, 0.20f, patchScore);
     }
 
-    // 1. 3x3 current-frame neighborhood in YCoCg + adaptive jitter-aware filter
+    // 1. 3x3 current-frame neighborhood in YCoCg + separable exp2 jitter-aware filter
     float3 m1 = 0.0f;
     float3 m2 = 0.0f;
     float3 min3x3   =  1e9f;
@@ -695,82 +829,88 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     float3 filteredCurr = 0.0f;
     float  filterWsum   = 0.0f;
     float3 centerYCoCg  = 0.0f;
+    float3 dejitX = 0.0f, dejitY = 0.0f, dejitXY = 0.0f;
     float  centerAlpha  = 1.0f;
 
-    float3 cTL = 0.0f, cTR = 0.0f, cBL = 0.0f, cBR = 0.0f;
-    float3 cT  = 0.0f, cB  = 0.0f, cL  = 0.0f, cR  = 0.0f;
     float filterSigma = lerp(0.47f, 0.44f, saturate(velMagPx * 0.25f + disocc + patchDiv));
+    float negInv = -1.44269504f * rcp(2.0f * filterSigma * filterSigma);
+    float wx[3];
+    wx[0] = exp2((-1.0f - fracOffset.x) * (-1.0f - fracOffset.x) * negInv);
+    wx[1] = exp2((-fracOffset.x) * (-fracOffset.x) * negInv);
+    wx[2] = exp2(( 1.0f - fracOffset.x) * ( 1.0f - fracOffset.x) * negInv);
+    float wy[3];
+    wy[0] = exp2((-1.0f - fracOffset.y) * (-1.0f - fracOffset.y) * negInv);
+    wy[1] = exp2((-fracOffset.y) * (-fracOffset.y) * negInv);
+    wy[2] = exp2(( 1.0f - fracOffset.y) * ( 1.0f - fracOffset.y) * negInv);
+    int dSignX = (fracOffset.x >= 0.0f) ? 1 : -1;
+    int dSignY = (fracOffset.y >= 0.0f) ? 1 : -1;
 
 #ifndef EDPE_NO_LDS
-    int2 relRender = baseRenderPx - ldsTileOrigin;
-    bool inLdsTile = useLds && (relRender.x >= 1 && relRender.x <= 8 && relRender.y >= 1 && relRender.y <= 8);
-#endif
-
-    [unroll]
-    for (int dy = -1; dy <= 1; ++dy) {
+    if (useLds) {
+        int2 relRender = clamp(baseRenderPx - ldsTileOrigin, int2(1, 1), int2(8, 8));
+        centerAlpha = gsResAlpha[relRender.y * 10 + relRender.x];
+        centerYCoCg = gsResYcc[relRender.y * 10 + relRender.x];
+        dejitX  = gsResYcc[relRender.y * 10 + (relRender.x + dSignX)];
+        dejitY  = gsResYcc[(relRender.y + dSignY) * 10 + relRender.x];
+        dejitXY = gsResYcc[(relRender.y + dSignY) * 10 + (relRender.x + dSignX)];
         [unroll]
-        for (int dx = -1; dx <= 1; ++dx) {
-            float3 ycc;
-#ifndef EDPE_NO_LDS
-            if (inLdsTile) {
-                int lIdx = (relRender.y + dy) * 10 + (relRender.x + dx);
-                ycc = gsResYcc[lIdx];
-                if (dx == 0 && dy == 0) {
-                    centerAlpha = gsResAlpha[lIdx];
+        for (int dy = -1; dy <= 1; ++dy) {
+            float wyv = wy[dy + 1];
+            int rowBase = (relRender.y + dy) * 10 + relRender.x;
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx) {
+                float3 ycc = gsResYcc[rowBase + dx];
+                m1 += ycc;
+                m2 += ycc * ycc;
+                min3x3 = min(min3x3, ycc);
+                max3x3 = max(max3x3, ycc);
+                if (abs(dx) + abs(dy) <= 1) {
+                    minCross = min(minCross, ycc);
+                    maxCross = max(maxCross, ycc);
                 }
-            } else
+                float w = wx[dx + 1] * wyv;
+                filteredCurr += ycc * w;
+                filterWsum   += w;
+            }
+        }
+    } else
 #endif
-            {
+    {
+        [loop]
+        for (int dy = -1; dy <= 1; ++dy) {
+            float wyv = wy[dy + 1];
+            [loop]
+            for (int dx = -1; dx <= 1; ++dx) {
                 int2 sp = clamp(baseRenderPx + int2(dx, dy), int2(0, 0), maxRenderPx);
                 float4 rawSample = g_CurrColor.Load(int3(sp, 0));
                 if (dx == 0 && dy == 0) {
                     centerAlpha = rawSample.a;
                 }
-                ycc = RGBToYCoCg(TonemapForward(rawSample.rgb, effectiveHdr));
+                float3 ycc = RGBToYCoCg(TonemapForward(rawSample.rgb, effectiveHdr));
+                if (dx == 0 && dy == 0) centerYCoCg = ycc;
+                if (dx == dSignX && dy == 0) dejitX = ycc;
+                if (dx == 0 && dy == dSignY) dejitY = ycc;
+                if (dx == dSignX && dy == dSignY) dejitXY = ycc;
+                m1 += ycc;
+                m2 += ycc * ycc;
+                min3x3 = min(min3x3, ycc);
+                max3x3 = max(max3x3, ycc);
+                if (abs(dx) + abs(dy) <= 1) {
+                    minCross = min(minCross, ycc);
+                    maxCross = max(maxCross, ycc);
+                }
+                float w = wx[dx + 1] * wyv;
+                filteredCurr += ycc * w;
+                filterWsum   += w;
             }
-
-            if (dy == -1) {
-                if (dx == -1) cTL = ycc;
-                else if (dx == 0) cT = ycc;
-                else cTR = ycc;
-            } else if (dy == 0) {
-                if (dx == -1) cL = ycc;
-                else if (dx == 0) centerYCoCg = ycc;
-                else cR = ycc;
-            } else {
-                if (dx == -1) cBL = ycc;
-                else if (dx == 0) cB = ycc;
-                else cBR = ycc;
-            }
-
-            m1 += ycc;
-            m2 += ycc * ycc;
-
-            min3x3 = min(min3x3, ycc);
-            max3x3 = max(max3x3, ycc);
-
-            if (abs(dx) + abs(dy) <= 1) {
-                minCross = min(minCross, ycc);
-                maxCross = max(maxCross, ycc);
-            }
-
-            float w = FilterWeight(float2(dx, dy) - fracOffset, filterSigma);
-            filteredCurr += ycc * w;
-            filterWsum   += w;
         }
     }
 
-    float yTL = cTL.x, yTR = cTR.x, yBL = cBL.x, yBR = cBR.x;
-    float3 dejitX = (fracOffset.x >= 0.0f) ? cR : cL;
-    float3 dejitY = (fracOffset.y >= 0.0f) ? cB : cT;
-    float3 dejitXY = (fracOffset.y >= 0.0f)
-        ? ((fracOffset.x >= 0.0f) ? cBR : cBL)
-        : ((fracOffset.x >= 0.0f) ? cTR : cTL);
     float dejitFx = abs(fracOffset.x);
     float dejitFy = abs(fracOffset.y);
     float3 dejitBilinear = lerp(lerp(centerYCoCg, dejitX, dejitFx), lerp(dejitY, dejitXY, dejitFx), dejitFy);
 
-    filteredCurr = clamp(filteredCurr / max(filterWsum, 1e-5f), min3x3, max3x3);
+    filteredCurr = clamp(filteredCurr * rcp(max(filterWsum, 1e-5f)), min3x3, max3x3);
     // Under disocclusion/motion/patchDiv (high alpha), enforce exact bilinear subpixel dejitter
     // so current-frame Halton offset never leaks as visible edge wobble.
     float exactDejitW = saturate(disocc + patchDiv + saturate((velMagPx - 0.35f) * 0.25f));
@@ -787,12 +927,13 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     // 2. History fetch: exact center bypass in static/cockpit, Catmull-Rom in motion
     float2 prevUV = currUV + mvUV;
     bool offscreen = any(prevUV < 0.0f) || any(prevUV > 1.0f);
+    bool skipHistory = offscreen || (disocc >= 0.999f);
 
     float3 histTm;
     float4 prevAux;
     float  prevSamples = 0.0f;
-    bool isExactStatHistory = !offscreen && ((hasClass && mClass == kClassCockpitStatic) || velMagPx < 0.05f);
-    if (offscreen) {
+    bool isExactStatHistory = !skipHistory && ((hasClass && mClass == kClassCockpitStatic) || velMagPx < 0.05f);
+    if (skipHistory) {
         histTm  = YCoCgToRGB(filteredCurr);
         prevAux = float4(0.0f, 0.0f, 0.0f, 0.0f);
         prevSamples = 0.0f;
@@ -833,8 +974,10 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
 
     // 3. 2D Vector velocity shock + Thin-feature lock update
     float velShock = 0.0f;
-    if (!offscreen && hasPrevPrepass) {
-        float2 prevMvUV = g_PrevPrepass.SampleLevel(g_PointClamp, clamp(prevUV, 0.0f, 1.0f), 0.0f).xy;
+    if (!skipHistory && hasPrevPrepass) {
+        float2 prevMvUV = (isExactStatHistory && !isSr)
+            ? g_PrevPrepassMv.Load(int3(renderPx, 0))
+            : g_PrevPrepassMv.SampleLevel(g_PointClamp, clamp(prevUV, 0.0f, 1.0f), 0.0f);
         float velDelta = length(mvPxOut - prevMvUV * outputRes.xy);
         velShock = saturate((velDelta - 1.25f) * 0.25f);
     }
@@ -889,6 +1032,7 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     float histThinRidge = 0.0f;
     if (maUnit > 1.0f && statRidgeWeight > 0.0f && patchDiv < 0.10f) {
         float centerDrop = histYCoCg.x - centerYCoCg.x;
+        float2 histBaseUv = isExactStatHistory ? currUV : prevUV;
         if (thin < 0.05f && abs(centerDrop) > 0.08f) {
             // Probe +-2..3 px only when neighbor lacked prior thin lock (nPrevLock < 0.05),
             // preventing false firing on static parallel railings spaced 2-3 px apart.
@@ -896,25 +1040,19 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
                 int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
                 int2(-3, 0), int2(3, 0), int2(0, -3), int2(0, 3)
             };
-            [unroll]
+            [loop]
             for (int si = 0; si < 8; ++si) {
-                float nPrevLock = 0.0f;
-                float hN = 0.0f;
-                if (isExactStatHistory) {
-                    int2 hp = clamp(px + kShiftOffs[si], int2(0, 0), maxOutPx);
-                    nPrevLock = g_HistoryAux.Load(int3(hp, 0)).y;
-                    hN = RGBToYCoCg(TonemapForward(g_HistoryColor.Load(int3(hp, 0)).rgb, effectiveHdr)).x;
-                } else {
-                    float2 hUv = clamp(prevUV + float2(kShiftOffs[si]) * outputRes.zw, 0.0f, 1.0f);
-                    nPrevLock = g_HistoryAux.SampleLevel(g_LinearClamp, hUv, 0.0f).y;
-                    hN = RGBToYCoCg(TonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, hUv, 0.0f).rgb, effectiveHdr)).x;
-                }
+                int2 off = kShiftOffs[si];
+                float2 hUv = histBaseUv + float2(off) * outputRes.zw;
+                float nPrevLock = g_HistoryAux.SampleLevel(g_LinearClamp, clamp(hUv, 0.0f, 1.0f), 0.0f).y;
                 if (nPrevLock < 0.05f) {
-                    int2 sp = clamp(baseRenderPx + kShiftOffs[si], int2(0, 0), maxRenderPx);
+                    float hN = SampleHistY(hUv, effectiveHdr);
+                    int2 sp = clamp(baseRenderPx + off, int2(0, 0), maxRenderPx);
                     float cN = RGBToYCoCg(TonemapForward(g_CurrColor.Load(int3(sp, 0)).rgb, effectiveHdr)).x;
                     float nGain = cN - hN;
                     if (nGain * centerDrop > 0.025f && abs(hN - centerYCoCg.x) < 0.06f) {
                         neighborShifted = 1.0f;
+                        break;
                     }
                 }
             }
@@ -928,27 +1066,15 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
             clippedHist = ClipAABBToward(tightMin, tightMax, filteredCurr, histYCoCg, maUnit);
         } else if (prevLockLife > 0.05f) {
             // Sub-pixel (<1px) stationary thin-ridge retention across missed Halton phases.
-            float hL, hR, hU, hD, hL2, hR2, hU2, hD2;
-            if (isExactStatHistory) {
-                hL  = RGBToYCoCg(TonemapForward(g_HistoryColor.Load(int3(clamp(px + int2(-1,  0), int2(0, 0), maxOutPx), 0)).rgb, effectiveHdr)).x;
-                hR  = RGBToYCoCg(TonemapForward(g_HistoryColor.Load(int3(clamp(px + int2( 1,  0), int2(0, 0), maxOutPx), 0)).rgb, effectiveHdr)).x;
-                hU  = RGBToYCoCg(TonemapForward(g_HistoryColor.Load(int3(clamp(px + int2( 0, -1), int2(0, 0), maxOutPx), 0)).rgb, effectiveHdr)).x;
-                hD  = RGBToYCoCg(TonemapForward(g_HistoryColor.Load(int3(clamp(px + int2( 0,  1), int2(0, 0), maxOutPx), 0)).rgb, effectiveHdr)).x;
-                hL2 = RGBToYCoCg(TonemapForward(g_HistoryColor.Load(int3(clamp(px + int2(-2,  0), int2(0, 0), maxOutPx), 0)).rgb, effectiveHdr)).x;
-                hR2 = RGBToYCoCg(TonemapForward(g_HistoryColor.Load(int3(clamp(px + int2( 2,  0), int2(0, 0), maxOutPx), 0)).rgb, effectiveHdr)).x;
-                hU2 = RGBToYCoCg(TonemapForward(g_HistoryColor.Load(int3(clamp(px + int2( 0, -2), int2(0, 0), maxOutPx), 0)).rgb, effectiveHdr)).x;
-                hD2 = RGBToYCoCg(TonemapForward(g_HistoryColor.Load(int3(clamp(px + int2( 0,  2), int2(0, 0), maxOutPx), 0)).rgb, effectiveHdr)).x;
-            } else {
-                float2 ht = outputRes.zw;
-                hL  = RGBToYCoCg(TonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, clamp(prevUV + float2(-ht.x, 0.0f), 0.0f, 1.0f), 0.0f).rgb, effectiveHdr)).x;
-                hR  = RGBToYCoCg(TonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, clamp(prevUV + float2( ht.x, 0.0f), 0.0f, 1.0f), 0.0f).rgb, effectiveHdr)).x;
-                hU  = RGBToYCoCg(TonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, clamp(prevUV + float2(0.0f, -ht.y), 0.0f, 1.0f), 0.0f).rgb, effectiveHdr)).x;
-                hD  = RGBToYCoCg(TonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, clamp(prevUV + float2(0.0f,  ht.y), 0.0f, 1.0f), 0.0f).rgb, effectiveHdr)).x;
-                hL2 = RGBToYCoCg(TonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, clamp(prevUV + float2(-2.0f * ht.x, 0.0f), 0.0f, 1.0f), 0.0f).rgb, effectiveHdr)).x;
-                hR2 = RGBToYCoCg(TonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, clamp(prevUV + float2( 2.0f * ht.x, 0.0f), 0.0f, 1.0f), 0.0f).rgb, effectiveHdr)).x;
-                hU2 = RGBToYCoCg(TonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, clamp(prevUV + float2(0.0f, -2.0f * ht.y), 0.0f, 1.0f), 0.0f).rgb, effectiveHdr)).x;
-                hD2 = RGBToYCoCg(TonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, clamp(prevUV + float2(0.0f,  2.0f * ht.y), 0.0f, 1.0f), 0.0f).rgb, effectiveHdr)).x;
-            }
+            float2 ht = outputRes.zw;
+            float hL  = SampleHistY(histBaseUv + float2(-ht.x,  0.0f), effectiveHdr);
+            float hR  = SampleHistY(histBaseUv + float2( ht.x,  0.0f), effectiveHdr);
+            float hU  = SampleHistY(histBaseUv + float2( 0.0f, -ht.y), effectiveHdr);
+            float hD  = SampleHistY(histBaseUv + float2( 0.0f,  ht.y), effectiveHdr);
+            float hL2 = SampleHistY(histBaseUv + float2(-2.0f * ht.x, 0.0f), effectiveHdr);
+            float hR2 = SampleHistY(histBaseUv + float2( 2.0f * ht.x, 0.0f), effectiveHdr);
+            float hU2 = SampleHistY(histBaseUv + float2(0.0f, -2.0f * ht.y), effectiveHdr);
+            float hD2 = SampleHistY(histBaseUv + float2(0.0f,  2.0f * ht.y), effectiveHdr);
 
             float ridgeX = max(0.0f, abs(histYCoCg.x - 0.5f * (hL + hR)) - 0.5f * abs(hL - hR));
             float ridgeY = max(0.0f, abs(histYCoCg.x - 0.5f * (hU + hD)) - 0.5f * abs(hU - hD));
@@ -1006,11 +1132,48 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     float alpha = max(convAlpha * lerp(1.0f, flickerDamp, saturate((newSamples - 6.0f) * 0.20f)),
                       max(minAlphaEff * flickerDamp, resampleBlur * 0.16f));
 
-    // Zero-fetch Edge-Aware Spatial AA fallback when history is thin (disocclusion / fast motion)
+    // Edge-Aware Spatial AA fallback when history is thin (disocclusion / fast motion)
     float3 currForBlend = filteredCurr;
     if (newSamples < 2.5f) {
-        float gx = (yTR + 2.0f * cR.x + yBR) - (yTL + 2.0f * cL.x + yBL);
-        float gy = (yBL + 2.0f * cB.x + yBR) - (yTL + 2.0f * cT.x + yTR);
+        float3 cT = 0.0f, cB = 0.0f, cL = 0.0f, cR = 0.0f;
+        float gx = 0.0f, gy = 0.0f;
+#ifndef EDPE_NO_LDS
+        if (useLds) {
+            int2 relRender = clamp(baseRenderPx - ldsTileOrigin, int2(1, 1), int2(8, 8));
+            float yTL = gsResYcc[(relRender.y - 1) * 10 + (relRender.x - 1)].x;
+            cT        = gsResYcc[(relRender.y - 1) * 10 +  relRender.x     ];
+            float yTR = gsResYcc[(relRender.y - 1) * 10 + (relRender.x + 1)].x;
+            cL        = gsResYcc[ relRender.y      * 10 + (relRender.x - 1)];
+            cR        = gsResYcc[ relRender.y      * 10 + (relRender.x + 1)];
+            float yBL = gsResYcc[(relRender.y + 1) * 10 + (relRender.x - 1)].x;
+            cB        = gsResYcc[(relRender.y + 1) * 10 +  relRender.x     ];
+            float yBR = gsResYcc[(relRender.y + 1) * 10 + (relRender.x + 1)].x;
+            gx = (yTR + 2.0f * cR.x + yBR) - (yTL + 2.0f * cL.x + yBL);
+            gy = (yBL + 2.0f * cB.x + yBR) - (yTL + 2.0f * cT.x + yTR);
+        } else
+#endif
+        {
+            float yTL = 0.0f, yTR = 0.0f, yBL = 0.0f, yBR = 0.0f;
+            [loop]
+            for (int sy = -1; sy <= 1; ++sy) {
+                [loop]
+                for (int sx = -1; sx <= 1; ++sx) {
+                    if (sx == 0 && sy == 0) continue;
+                    int2 sp = clamp(baseRenderPx + int2(sx, sy), int2(0, 0), maxRenderPx);
+                    float3 ycc = RGBToYCoCg(TonemapForward(g_CurrColor.Load(int3(sp, 0)).rgb, effectiveHdr));
+                    if (sy == -1 && sx == -1) yTL = ycc.x;
+                    else if (sy == -1 && sx == 0) cT = ycc;
+                    else if (sy == -1 && sx == 1) yTR = ycc.x;
+                    else if (sy == 0 && sx == -1) cL = ycc;
+                    else if (sy == 0 && sx == 1) cR = ycc;
+                    else if (sy == 1 && sx == -1) yBL = ycc.x;
+                    else if (sy == 1 && sx == 0) cB = ycc;
+                    else if (sy == 1 && sx == 1) yBR = ycc.x;
+                }
+            }
+            gx = (yTR + 2.0f * cR.x + yBR) - (yTL + 2.0f * cL.x + yBL);
+            gy = (yBL + 2.0f * cB.x + yBR) - (yTL + 2.0f * cT.x + yTR);
+        }
         float edgeMag = sqrt(gx * gx + gy * gy);
         if (edgeMag > 0.08f) {
             bool horizEdge = abs(gy) >= abs(gx);
@@ -1039,10 +1202,12 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     float3 resolvedYCoCg = lerp(clippedHist, currForBlend, saturate(alpha));
     float3 outRgb = TonemapInverse(YCoCgToRGB(resolvedYCoCg), effectiveHdr);
 
+#ifndef EDPE_TAA_SDR
     if (!all(abs(outRgb) <= 3.402823e38f)) {
         float3 fallbackRgb = g_CurrColor.Load(int3(renderPx, 0)).rgb;
         outRgb = !all(abs(fallbackRgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(fallbackRgb, 0.0f);
     }
+#endif
 
     g_OutColor[px] = float4(outRgb, centerAlpha);
     g_OutAux[px]   = float4(newSamples * (1.0f / 64.0f), lockLife, oscillation, 0.0f);
@@ -1066,16 +1231,26 @@ RWTexture2D<float4> g_OutFinal : register(u0);
 
 // Universal Peak-Karis compression for Post-RCAS (identical for LDR and HDR).
 float3 TonemapForward(float3 rgb, bool effectiveHdr) {
+#ifdef EDPE_TAA_SDR
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    return rgb * rcp(1.0f + peak);
+#else
     rgb = !all(abs(rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
+#endif
 }
 
 float3 TonemapInverse(float3 tm, bool effectiveHdr) {
+#ifdef EDPE_TAA_SDR
+    float peak = max(tm.r, max(tm.g, tm.b));
+    return saturate(tm * rcp(max(1.0f - peak, 1.0f / 65504.0f)));
+#else
     tm = !all(abs(tm) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
     float peak = max(tm.r, max(tm.g, tm.b));
     float3 rgb = tm / max(1.0f - peak, 1.0f / 65504.0f);
     return min(rgb, float3(65024.0f, 65024.0f, 64512.0f));
+#endif
 }
 
 #ifndef EDPE_NO_LDS
@@ -1142,12 +1317,13 @@ void cs_taa_post_rcas(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThr
 
     float3 minRGB = min(cTm, min(min(nTm, sTm), min(wTm, eTm)));
     float3 maxRGB = max(cTm, max(max(nTm, sTm), max(wTm, eTm)));
-    float3 amp    = saturate(min(minRGB, 2.0f - maxRGB) / max(maxRGB, 1e-4f));
+    float3 amp    = saturate(min(minRGB, 2.0f - maxRGB) * rcp(max(maxRGB, 1e-4f)));
     float  peak   = -0.20f * effSharp;
     float3 weight = sqrt(amp) * peak;
 
-    float3 sharpenedTm = saturate((cTm + (nTm + sTm + wTm + eTm) * weight) / max(1.0f + 4.0f * weight, 1e-4f));
+    float3 sharpenedTm = saturate((cTm + (nTm + sTm + wTm + eTm) * weight) * rcp(max(1.0f + 4.0f * weight, 1e-4f)));
     float3 outRgb = TonemapInverse(sharpenedTm, effectiveHdr);
+#ifndef EDPE_TAA_SDR
     if (!all(abs(outRgb) <= 3.402823e38f)) {
 #ifndef EDPE_NO_LDS
         float3 fallback = TonemapInverse(cTm, effectiveHdr);
@@ -1156,6 +1332,7 @@ void cs_taa_post_rcas(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThr
         outRgb = !all(abs(center.rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(center.rgb, 0.0f);
 #endif
     }
+#endif
     g_OutFinal[px] = float4(outRgb, centerA);
 }
 )";
@@ -1174,7 +1351,7 @@ cbuffer BlitCB : register(b0) {
 
 Texture2D<float4>   g_DisplayColor : register(t0);
 Texture2D<float4>   g_Aux          : register(t1);
-Texture2D<float4>   g_Prepass      : register(t2);
+Texture2D<float4>   g_PrepassMeta  : register(t2);
 RWTexture2D<float4> g_OutDebug     : register(u0);
 
 SamplerState g_PointClamp : register(s0);
@@ -1194,41 +1371,56 @@ VSOut vs_taa_blit(uint id : SV_VertexID) {
 
 // Universal Peak-Karis compression for inline Post-RCAS in ps_taa_blit (identical for LDR and HDR).
 float3 TonemapForwardBlit(float3 rgb) {
+#ifdef EDPE_TAA_SDR
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    return rgb * rcp(1.0f + peak);
+#else
     rgb = !all(abs(rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
+#endif
 }
 
 float3 TonemapInverseBlit(float3 tm) {
+#ifdef EDPE_TAA_SDR
+    float peak = max(tm.r, max(tm.g, tm.b));
+    return saturate(tm * rcp(max(1.0f - peak, 1.0f / 65504.0f)));
+#else
     tm = !all(abs(tm) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
     float peak = max(tm.r, max(tm.g, tm.b));
     float3 rgb = tm / max(1.0f - peak, 1.0f / 65504.0f);
     return min(rgb, float3(65024.0f, 65024.0f, 64512.0f));
+#endif
 }
 
 float4 applyInlinePostRcas(int2 px, int2 maxPx, float sharpness) {
     float4 center = g_DisplayColor.Load(int3(px, 0));
+    float4 aux = g_Aux.Load(int3(px, 0));
+    float sampleGate = saturate((aux.x * 64.0f - 1.0f) * 0.25f + 0.20f);
+    float effSharp = saturate(sharpness) * (1.0f - saturate(aux.z * 1.25f)) * sampleGate;
+    if (effSharp <= 1e-4f) {
+        return center;
+    }
+
     float3 cTm = TonemapForwardBlit(center.rgb);
     float3 nTm = TonemapForwardBlit(g_DisplayColor.Load(int3(clamp(px + int2( 0,-1), int2(0, 0), maxPx), 0)).rgb);
     float3 sTm = TonemapForwardBlit(g_DisplayColor.Load(int3(clamp(px + int2( 0, 1), int2(0, 0), maxPx), 0)).rgb);
     float3 wTm = TonemapForwardBlit(g_DisplayColor.Load(int3(clamp(px + int2(-1, 0), int2(0, 0), maxPx), 0)).rgb);
     float3 eTm = TonemapForwardBlit(g_DisplayColor.Load(int3(clamp(px + int2( 1, 0), int2(0, 0), maxPx), 0)).rgb);
 
-    float4 aux = g_Aux.Load(int3(px, 0));
-    float sampleGate = saturate((aux.x * 64.0f - 1.0f) * 0.25f + 0.20f);
-    float effSharp = saturate(sharpness) * (1.0f - saturate(aux.z * 1.25f)) * sampleGate;
-
     float3 minRGB = min(cTm, min(min(nTm, sTm), min(wTm, eTm)));
     float3 maxRGB = max(cTm, max(max(nTm, sTm), max(wTm, eTm)));
-    float3 amp    = saturate(min(minRGB, 2.0f - maxRGB) / max(maxRGB, 1e-4f));
+    float3 amp    = saturate(min(minRGB, 2.0f - maxRGB) * rcp(max(maxRGB, 1e-4f)));
     float  peak   = -0.20f * effSharp;
     float3 weight = sqrt(amp) * peak;
 
-    float3 sharpenedTm = saturate((cTm + (nTm + sTm + wTm + eTm) * weight) / max(1.0f + 4.0f * weight, 1e-4f));
+    float3 sharpenedTm = saturate((cTm + (nTm + sTm + wTm + eTm) * weight) * rcp(max(1.0f + 4.0f * weight, 1e-4f)));
     float3 outRgb = TonemapInverseBlit(sharpenedTm);
+#ifndef EDPE_TAA_SDR
     if (!all(abs(outRgb) <= 3.402823e38f)) {
         outRgb = !all(abs(center.rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(center.rgb, 0.0f);
     }
+#endif
     return float4(outRgb, center.a);
 }
 
@@ -1238,11 +1430,11 @@ float3 computeDebugColor(int2 px, float2 uv) {
     float bg = (baseLuma / (1.0f + baseLuma)) * 0.25f;
 
     float4 aux = g_Aux.Load(int3(px, 0));
-    float4 pre = g_Prepass.SampleLevel(g_PointClamp, uv, 0.0f);
+    float4 preMeta = g_PrepassMeta.SampleLevel(g_PointClamp, uv, 0.0f);
 
     if (debugInfo.x == 1u) {
         // 1 = Disocclusion (red/orange)
-        float v = saturate(pre.z);
+        float v = saturate(preMeta.x);
         return lerp(float3(bg, bg, bg), float3(1.0f, 0.15f, 0.05f), v);
     } else if (debugInfo.x == 2u) {
         // 2 = ThinFeatureLock (cyan/green)
@@ -1302,24 +1494,104 @@ cbuffer BasicTaaCB : register(b0) {
     float4 params;    // x: jitterX, y: jitterY, z: resetFlag, w: hasMotion
 };
 
+#ifdef EDPE_BASIC_TAA_INLINE_MV
+cbuffer BasicTaaInlineMotionCB : register(b1) {
+    float4 mRel0;
+    float4 mRel1;
+    float4 mRel2;
+    float4 mInvProj;          // 2/w, -2/h, 1/now.scaleX, 1/now.scaleY
+    float4 mPrevProjHalf;     // prev.scaleX*0.5*w, -prev.scaleY*0.5*h, 0.5*w, 0.5*h
+    float4 mMotionInfo;       // depthB, celestialDepthThresh, minWeaponDepth, flags (bit0=hasStencil, bit1=clampCockpit)
+    float4 mJitterAndCockpit; // jitterX, jitterY, minCockpitDepth, 0
+};
+#endif
+
 Texture2D<float4>   g_CurrColor     : register(t0);
 Texture2D<float4>   g_HistoryColor  : register(t1);
+#ifdef EDPE_BASIC_TAA_INLINE_MV
+Texture2D<float>    g_SceneDepth    : register(t2);
+Texture2D<uint2>    g_SceneStencil  : register(t3);
+#else
 Texture2D<float2>   g_MotionVectors : register(t2);
+#endif
 RWTexture2D<float4> g_OutColor      : register(u0);
 
 SamplerState g_LinearClamp : register(s0);
 
+#ifdef EDPE_BASIC_TAA_INLINE_MV
+float2 computeInlineBasicMv(int2 baseRenderPx) {
+    float depth = g_SceneDepth.Load(int3(baseRenderPx, 0));
+    float depthB = mMotionInfo.x;
+    float celestialDepthThresh = mMotionInfo.y;
+    float minWeaponDepth = mMotionInfo.z;
+    uint mFlags = (uint)(mMotionInfo.w + 0.1f);
+    bool hasStencil = (mFlags & 1u) != 0u;
+    bool clampCockpit = (mFlags & 2u) != 0u;
+    bool isSkyDepth = (depth <= 0.0f || depth > 1.0f || depth < celestialDepthThresh);
+
+    if (hasStencil && !isSkyDepth && (clampCockpit || depth > minWeaponDepth)) {
+        uint st = g_SceneStencil.Load(int3(baseRenderPx, 0)).g;
+        if (clampCockpit) {
+            if ((st & 0x80u) != 0u && depth > mJitterAndCockpit.z) {
+                return float2(0.0f, 0.0f);
+            }
+        } else {
+            if ((st & 0x80u) == 0u && depth > minWeaponDepth) {
+                return float2(0.0f, 0.0f);
+            }
+        }
+    }
+
+    float2 rawPixel = (float2(baseRenderPx) + 0.5f) - mJitterAndCockpit.xy;
+    float2 ndc = rawPixel * mInvProj.xy + float2(-1.0f, 1.0f);
+    float2 mv = float2(0.0f, 0.0f);
+    if (isSkyDepth) {
+        float3 viewRay = float3(ndc * mInvProj.zw, 1.0f);
+        float3 priorRay = float3(dot(mRel0.xyz, viewRay),
+                                 dot(mRel1.xyz, viewRay),
+                                 dot(mRel2.xyz, viewRay));
+        if (priorRay.z <= 0.0f) {
+            return float2(0.0f, 0.0f);
+        }
+        float2 priorPixel = priorRay.xy * rcp(priorRay.z) * mPrevProjHalf.xy + mPrevProjHalf.zw;
+        mv = priorPixel - rawPixel;
+    } else {
+        float z = depthB / depth;
+        float3 view = float3(ndc * mInvProj.zw * z, z);
+        float3 prior = float3(dot(mRel0.xyz, view) + mRel0.w,
+                              dot(mRel1.xyz, view) + mRel1.w,
+                              dot(mRel2.xyz, view) + mRel2.w);
+        if (prior.z <= 0.0f) {
+            return float2(0.0f, 0.0f);
+        }
+        float2 priorPixel = prior.xy * rcp(prior.z) * mPrevProjHalf.xy + mPrevProjHalf.zw;
+        mv = priorPixel - rawPixel;
+    }
+    return all(abs(mv) <= 3.402823e38f) ? clamp(mv, -65504.0f, 65504.0f) : float2(0.0f, 0.0f);
+}
+#endif
+
 float3 BasicTonemapForward(float3 rgb) {
+#ifdef EDPE_TAA_SDR
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    return rgb * rcp(1.0f + peak);
+#else
     rgb = !all(abs(rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(rgb, 0.0f);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb / (1.0f + peak);
+#endif
 }
 
 float3 BasicTonemapInverse(float3 tm) {
+#ifdef EDPE_TAA_SDR
+    float peak = max(tm.r, max(tm.g, tm.b));
+    return saturate(tm * rcp(max(1.0f - peak, 1.0f / 65504.0f)));
+#else
     tm = !all(abs(tm) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(tm, 0.0f);
     float peak = max(tm.r, max(tm.g, tm.b));
     float3 rgb = tm / max(1.0f - peak, 1.0f / 65504.0f);
     return min(rgb, float3(65024.0f, 65024.0f, 64512.0f));
+#endif
 }
 
 float3 BasicRGBToYCoCg(float3 rgb) {
@@ -1337,15 +1609,42 @@ float3 BasicYCoCgToRGB(float3 ycc) {
     return max(float3(r, g, b), 0.0f);
 }
 
+#ifndef EDPE_NO_LDS
+groupshared float3 gsBasicYcc[100];
+groupshared float  gsBasicAlpha[100];
+#endif
+
 [numthreads(8, 8, 1)]
-void cs_basic_taa_resolve(uint3 dtid : SV_DispatchThreadID) {
+void cs_basic_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     int2 px = int2(dtid.xy);
     int2 maxOutPx = int2(outputRes.xy) - 1;
+    int2 maxRenderPx = int2(renderRes.xy) - 1;
+
+#ifndef EDPE_NO_LDS
+    bool useLds = (renderRes.x <= outputRes.x + 0.5f) && (renderRes.y <= outputRes.y + 0.5f);
+    float2 grpMinUV = (float2(gid.xy * 8u) + 0.5f) * outputRes.zw;
+    int2 grpMinRenderPx = clamp(int2(floor(grpMinUV * renderRes.xy + params.xy)), int2(0, 0), maxRenderPx);
+    int2 ldsTileOrigin = grpMinRenderPx - int2(1, 1);
+    if (useLds) {
+        int2 lp0 = clamp(ldsTileOrigin + int2(gi % 10u, gi / 10u), int2(0, 0), maxRenderPx);
+        float4 raw0 = g_CurrColor.Load(int3(lp0, 0));
+        gsBasicYcc[gi] = BasicRGBToYCoCg(BasicTonemapForward(raw0.rgb));
+        gsBasicAlpha[gi] = raw0.a;
+        uint li1 = gi + 64u;
+        if (li1 < 100u) {
+            int2 lp1 = clamp(ldsTileOrigin + int2(li1 % 10u, li1 / 10u), int2(0, 0), maxRenderPx);
+            float4 raw1 = g_CurrColor.Load(int3(lp1, 0));
+            gsBasicYcc[li1] = BasicRGBToYCoCg(BasicTonemapForward(raw1.rgb));
+            gsBasicAlpha[li1] = raw1.a;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+#endif
+
     if (px.x > maxOutPx.x || px.y > maxOutPx.y) {
         return;
     }
 
-    int2 maxRenderPx = int2(renderRes.xy) - 1;
     float2 currUV = (float2(px) + 0.5f) * outputRes.zw;
     // EDPE projection shifts geometry by +jitterPx in render pixels; sample at +jitterPx to dejitter.
     float2 renderPos = currUV * renderRes.xy + params.xy;
@@ -1353,77 +1652,105 @@ void cs_basic_taa_resolve(uint3 dtid : SV_DispatchThreadID) {
     float2 fracOffset = renderPos - baseRenderTexel;
     int2 baseRenderPx = clamp(int2(floor(renderPos)), int2(0, 0), maxRenderPx);
 
-    float4 centerRaw = g_CurrColor.Load(int3(baseRenderPx, 0));
-
     float3 m1 = 0.0f;
     float3 m2 = 0.0f;
     float3 min3x3 =  1e9f;
     float3 max3x3 = -1e9f;
-    float3 cTL = 0.0f, cT = 0.0f, cTR = 0.0f;
-    float3 cL  = 0.0f, cC = 0.0f, cR  = 0.0f;
-    float3 cBL = 0.0f, cB = 0.0f, cBR = 0.0f;
-    [unroll]
-    for (int dy = -1; dy <= 1; ++dy) {
+    float3 cC = 0.0f, dejitX = 0.0f, dejitY = 0.0f, dejitXY = 0.0f;
+    float centerAlpha = 1.0f;
+#ifndef EDPE_TAA_SDR
+    float3 centerRawRgb = 0.0f;
+#endif
+    int dSignX = (fracOffset.x >= 0.0f) ? 1 : -1;
+    int dSignY = (fracOffset.y >= 0.0f) ? 1 : -1;
+
+#ifndef EDPE_NO_LDS
+    if (useLds) {
+        int2 relRender = clamp(baseRenderPx - ldsTileOrigin, int2(1, 1), int2(8, 8));
+        int cIdx = relRender.y * 10 + relRender.x;
+        centerAlpha = gsBasicAlpha[cIdx];
+        cC      = gsBasicYcc[cIdx];
+        dejitX  = gsBasicYcc[cIdx + dSignX];
+        dejitY  = gsBasicYcc[cIdx + dSignY * 10];
+        dejitXY = gsBasicYcc[cIdx + dSignY * 10 + dSignX];
         [unroll]
-        for (int dx = -1; dx <= 1; ++dx) {
-            int2 sp = clamp(baseRenderPx + int2(dx, dy), int2(0, 0), maxRenderPx);
-            float3 ycc = BasicRGBToYCoCg(BasicTonemapForward(g_CurrColor.Load(int3(sp, 0)).rgb));
-            if (dy == -1) {
-                if (dx == -1) cTL = ycc;
-                else if (dx == 0) cT = ycc;
-                else cTR = ycc;
-            } else if (dy == 0) {
-                if (dx == -1) cL = ycc;
-                else if (dx == 0) cC = ycc;
-                else cR = ycc;
-            } else {
-                if (dx == -1) cBL = ycc;
-                else if (dx == 0) cB = ycc;
-                else cBR = ycc;
+        for (int dy = -1; dy <= 1; ++dy) {
+            int rowBase = (relRender.y + dy) * 10 + relRender.x;
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx) {
+                float3 ycc = gsBasicYcc[rowBase + dx];
+                m1 += ycc;
+                m2 += ycc * ycc;
+                min3x3 = min(min3x3, ycc);
+                max3x3 = max(max3x3, ycc);
             }
-            m1 += ycc;
-            m2 += ycc * ycc;
-            min3x3 = min(min3x3, ycc);
-            max3x3 = max(max3x3, ycc);
+        }
+#ifndef EDPE_TAA_SDR
+        centerRawRgb = g_CurrColor.Load(int3(baseRenderPx, 0)).rgb;
+#endif
+    } else
+#endif
+    {
+        float4 centerRaw = g_CurrColor.Load(int3(baseRenderPx, 0));
+        centerAlpha = centerRaw.a;
+#ifndef EDPE_TAA_SDR
+        centerRawRgb = centerRaw.rgb;
+#endif
+        [loop]
+        for (int dy = -1; dy <= 1; ++dy) {
+            [loop]
+            for (int dx = -1; dx <= 1; ++dx) {
+                int2 sp = clamp(baseRenderPx + int2(dx, dy), int2(0, 0), maxRenderPx);
+                float3 ycc = BasicRGBToYCoCg(BasicTonemapForward(g_CurrColor.Load(int3(sp, 0)).rgb));
+                if (dx == 0 && dy == 0) cC = ycc;
+                if (dx == dSignX && dy == 0) dejitX = ycc;
+                if (dx == 0 && dy == dSignY) dejitY = ycc;
+                if (dx == dSignX && dy == dSignY) dejitXY = ycc;
+                m1 += ycc;
+                m2 += ycc * ycc;
+                min3x3 = min(min3x3, ycc);
+                max3x3 = max(max3x3, ycc);
+            }
         }
     }
 
-    float3 dejitX = (fracOffset.x >= 0.0f) ? cR : cL;
-    float3 dejitY = (fracOffset.y >= 0.0f) ? cB : cT;
-    float3 dejitXY = (fracOffset.y >= 0.0f)
-        ? ((fracOffset.x >= 0.0f) ? cBR : cBL)
-        : ((fracOffset.x >= 0.0f) ? cTR : cTL);
     float dejitFx = abs(fracOffset.x);
     float dejitFy = abs(fracOffset.y);
     float3 dejitCurr = lerp(lerp(cC, dejitX, dejitFx), lerp(dejitY, dejitXY, dejitFx), dejitFy);
 
     if (params.z > 0.5f) {
         float3 outReset = BasicTonemapInverse(BasicYCoCgToRGB(dejitCurr));
-        g_OutColor[px] = float4(outReset, centerRaw.a);
+        g_OutColor[px] = float4(outReset, centerAlpha);
         return;
     }
 
+#ifdef EDPE_BASIC_TAA_INLINE_MV
+    float2 mvPx = (params.w > 0.5f) ? computeInlineBasicMv(baseRenderPx) : float2(0.0f, 0.0f);
+#else
     float2 mvPx = (params.w > 0.5f) ? g_MotionVectors.Load(int3(baseRenderPx, 0)) : float2(0.0f, 0.0f);
+#endif
     float2 prevUV = currUV + mvPx * renderRes.zw;
     bool offscreen = any(prevUV < 0.0f) || any(prevUV > 1.0f);
 
     float3 resolvedYcc = dejitCurr;
     if (!offscreen) {
         float3 histYcc = BasicRGBToYCoCg(BasicTonemapForward(g_HistoryColor.SampleLevel(g_LinearClamp, prevUV, 0.0f).rgb));
-        float3 mean  = m1 / 9.0f;
-        float3 sigma = sqrt(max(m2 / 9.0f - mean * mean, 0.0f));
+        float3 mean  = m1 * (1.0f / 9.0f);
+        float3 sigma = sqrt(max(m2 * (1.0f / 9.0f) - mean * mean, 0.0f));
         float3 clipMin = max(mean - sigma, min3x3);
         float3 clipMax = min(mean + sigma, max3x3);
         float3 clampedHist = clamp(histYcc, clipMin, clipMax);
-        float alpha = (length(mvPx) > 0.5f) ? 0.12f : 0.08f;
+        float alpha = (dot(mvPx, mvPx) > 0.25f) ? 0.12f : 0.08f;
         resolvedYcc = lerp(clampedHist, dejitCurr, alpha);
     }
 
     float3 outRgb = BasicTonemapInverse(BasicYCoCgToRGB(resolvedYcc));
+#ifndef EDPE_TAA_SDR
     if (!all(abs(outRgb) <= 3.402823e38f)) {
-        outRgb = !all(abs(centerRaw.rgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(centerRaw.rgb, 0.0f);
+        outRgb = !all(abs(centerRawRgb) <= 3.402823e38f) ? float3(0.0f, 0.0f, 0.0f) : max(centerRawRgb, 0.0f);
     }
-    g_OutColor[px] = float4(outRgb, centerRaw.a);
+#endif
+    g_OutColor[px] = float4(outRgb, centerAlpha);
 }
 )";
 

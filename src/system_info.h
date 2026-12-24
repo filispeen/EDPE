@@ -16,6 +16,7 @@ struct SystemInfoSnapshot {
     bool isWine = false;
     bool isProton = false;
     bool vendorSpoofed = false;
+    bool dxvkAmdVendorSpoofed = false;
 
     DWORD pid = 0;
     uint32_t cpuThreads = 0;

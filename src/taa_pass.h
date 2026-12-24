@@ -1,5 +1,6 @@
 #pragma once
 
+#include "temporal_inputs.h"
 #include "temporal_math.h"
 
 #include <d3d11.h>
@@ -15,6 +16,80 @@ struct TaaSettings {
     float lockMaxGamma = 2.25f;
     float rcasSharpness = 0.30f;
     int debugView = 0; // 0=Off, 1=Disocclusion, 2=ThinFeatureLock, 3=LumaInstability, 4=SampleCount
+};
+
+struct TaaOutputPathParams {
+    UpscalerBackend backend = UpscalerBackend::None;
+    bool isHdrColor = false;
+    bool willCompositeUi = false;
+    bool fgActive = false;
+    bool needsPresentBlit = false;
+    bool allowBackbufferWrite = false;
+    bool hasBackbufferRtv = false;
+    bool cmpSeqActive = false;
+    bool hudDebugView = false;
+    uint32_t renderWidth = 0;
+    uint32_t renderHeight = 0;
+    uint32_t outputWidth = 0;
+    uint32_t outputHeight = 0;
+    DXGI_FORMAT outFormat = DXGI_FORMAT_UNKNOWN;
+    float sharpness = 0.0f;
+    bool canApplySharpenToRtv = true;
+};
+
+struct TaaOutputPath {
+    bool directToBackbuffer = false;
+    bool useZeroCopy = false;
+    bool inlineBasicSharpenToBackbuffer = false;
+};
+
+inline TaaOutputPath selectTaaOutputPath(const TaaOutputPathParams& p) noexcept {
+    TaaOutputPath out{};
+    const bool isAnyTaa =
+        (p.backend == UpscalerBackend::Taa || p.backend == UpscalerBackend::BasicTaa);
+    if (!isAnyTaa) {
+        return out;
+    }
+    const bool isNativeRes =
+        (p.renderWidth > 0u && p.renderHeight > 0u &&
+         p.renderWidth == p.outputWidth && p.renderHeight == p.outputHeight);
+    const bool basicNeedsSharpen =
+        (p.backend == UpscalerBackend::BasicTaa && p.sharpness > 0.0f);
+    const bool canInlineBasicSharpen = (!basicNeedsSharpen || p.canApplySharpenToRtv);
+
+    out.directToBackbuffer =
+        !p.isHdrColor &&
+        !p.willCompositeUi &&
+        !p.fgActive &&
+        !p.needsPresentBlit &&
+        isNativeRes &&
+        p.allowBackbufferWrite &&
+        p.hasBackbufferRtv &&
+        !p.cmpSeqActive &&
+        !p.hudDebugView &&
+        canInlineBasicSharpen;
+    out.inlineBasicSharpenToBackbuffer = out.directToBackbuffer && basicNeedsSharpen;
+    out.useZeroCopy =
+        !out.directToBackbuffer &&
+        !p.isHdrColor &&
+        !p.fgActive &&
+        !p.cmpSeqActive &&
+        !p.hudDebugView &&
+        (p.outFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+         p.willCompositeUi ||
+         (p.allowBackbufferWrite && p.hasBackbufferRtv));
+    return out;
+}
+
+struct BasicTaaInlineMotionConfig {
+    ID3D11ShaderResourceView* depthSrv = nullptr;
+    ID3D11ShaderResourceView* stencilSrv = nullptr;
+    CameraProjection cameraNow{};
+    CameraProjection cameraPrevious{};
+    bool zeroTranslation = false;
+    bool clampCockpit = true;
+    bool inSrv = false;
+    float viewmodelNearScale = 1.0f;
 };
 
 class TaaPass {
@@ -67,6 +142,18 @@ public:
         bool reset,
         uint32_t renderWidth = 0,
         uint32_t renderHeight = 0,
+        bool callerRestoresState = true,
+        DXGI_FORMAT preferredFormat = DXGI_FORMAT_UNKNOWN,
+        const BasicTaaInlineMotionConfig* inlineMotion = nullptr);
+
+    bool supportsInlineBasicMotion() const {
+        return basicResolveInlineMvCs_ != nullptr && basicInlineMotionCb_ != nullptr;
+    }
+
+    bool blitLatestToRtv(ID3D11DeviceContext* context,
+        ID3D11RenderTargetView* targetRtv,
+        uint32_t width,
+        uint32_t height,
         bool callerRestoresState = true);
 
     void resetHistory() {
@@ -100,13 +187,21 @@ private:
     ID3D11Device* device_ = nullptr;
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> prepassCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> prepassSdrCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> patchDivCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> patchDivSdrCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> resolveCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> resolveSdrCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> postRcasCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> postRcasSdrCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> debugCs_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> basicResolveCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> basicResolveSdrCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> basicResolveInlineMvCs_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> basicResolveInlineMvSdrCs_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> blitVs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> blitPs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> blitSdrPs_;
 
     Microsoft::WRL::ComPtr<ID3D11SamplerState> linearSampler_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> pointSampler_;
@@ -116,11 +211,19 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> postRcasCb_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> blitCb_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> basicResolveCb_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> basicInlineMotionCb_;
 
-    // Render-resolution buffers (ping-ponged prepass + half-res patch divergence)
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> prepassTex_[2];
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> prepassSrv_[2];
-    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> prepassUav_[2];
+    ID3D11Resource* cachedInlineStencilRes_[2] = {nullptr, nullptr};
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cachedInlineStencilSrv_[2];
+    int cachedInlineStencilNext_ = 0;
+
+    // Render-resolution buffers (ping-ponged MV prepass + single packed meta + quarter-res patch divergence)
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> prepassMvTex_[2];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> prepassMvSrv_[2];
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> prepassMvUav_[2];
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> prepassMetaTex_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> prepassMetaSrv_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> prepassMetaUav_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> patchDivTex_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> patchDivSrv_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> patchDivUav_;
@@ -165,6 +268,7 @@ private:
     uint32_t cachedColorDescW_ = 0;
     uint32_t cachedColorDescH_ = 0;
     bool cachedColorIsFloat_ = false;
+    bool supportsR10G10B10A2Uav_ = false;
     bool resetRequested_ = true;
     uint32_t framesSinceReset_ = 0;
 };

@@ -1,13 +1,18 @@
 #include "d3d11_proxy.h"
 #include "d3d11_flip_model.h"
 #include "config.h"
+#include "dxgi_vendor_fix.h"
+#include "gpu_vendor.h"
 #include "crash_logger.h"
 #include "log.h"
 #include "max_frame_latency.h"
 #include "system_dll.h"
 #include "ui.h"
 #include "context_census.h"
+#include "cobra_camera_inject.h"
+#include "cobra_render_scale_hook.h"
 #include "discord_rpc.h"
+#include "drs_controller.h"
 #include "fg_integration.h"
 #include "frame_limiter.h"
 #include "latency_manager.h"
@@ -48,6 +53,8 @@ struct HookTable {
     bool waitableEnabled = false;
     bool presentTearingBlocked = false;
     bool needsResizeAfterFullscreen = false;
+    bool fullscreenResizeFailed = false;
+    bool loggedFullscreenSuppressed = false;
     UINT flipBufferCount = 0;
     uint64_t resizeGen = 0;
     edpe::WaitableSwapChainController waitable;
@@ -58,6 +65,101 @@ std::atomic<bool> s_observedFlipUpgraded{false};
 std::atomic<bool> s_observedNativeFlipModel{false};
 std::atomic<bool> s_observedTearingEnabled{false};
 std::atomic<UINT> s_observedFlipBufferCount{0};
+
+// PLAT-01: Wine/Proton-only direct COM vtable hook on IDXGIAdapter3::QueryVideoMemoryInfo (slot 14).
+// Never wraps IDXGIAdapter* (preserves EDHM/3Dmigoto compatibility) and is strictly a no-op on native Windows.
+constexpr size_t kQueryVideoMemoryInfoSlot = 14;
+using QueryVideoMemoryInfoFn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGIAdapter3*, UINT, DXGI_MEMORY_SEGMENT_GROUP, DXGI_QUERY_VIDEO_MEMORY_INFO*);
+std::atomic<QueryVideoMemoryInfoFn> s_orig_query_vram_info{nullptr};
+std::atomic<bool> s_plat01_hook_attempted{false};
+std::atomic<uint64_t> s_plat01_vram_query_count{0};
+std::atomic<uint64_t> s_plat01_last_budget_bytes{0};
+std::atomic<uint64_t> s_plat01_last_usage_bytes{0};
+std::atomic<uint64_t> s_plat01_last_adjusted_budget_bytes{0};
+
+HRESULT STDMETHODCALLTYPE observedQueryVideoMemoryInfo(
+    IDXGIAdapter3* adapter, UINT nodeIndex, DXGI_MEMORY_SEGMENT_GROUP segmentGroup,
+    DXGI_QUERY_VIDEO_MEMORY_INFO* pVideoMemoryInfo) {
+    const auto orig = s_orig_query_vram_info.load(std::memory_order_acquire);
+    const HRESULT hr = orig ? orig(adapter, nodeIndex, segmentGroup, pVideoMemoryInfo) : E_FAIL;
+    if (edpe::isInsideInternalVramQuery() || FAILED(hr) || !pVideoMemoryInfo ||
+        segmentGroup != DXGI_MEMORY_SEGMENT_GROUP_LOCAL) {
+        return hr;
+    }
+    s_plat01_vram_query_count.fetch_add(1u, std::memory_order_relaxed);
+    s_plat01_last_budget_bytes.store(pVideoMemoryInfo->Budget, std::memory_order_relaxed);
+    s_plat01_last_usage_bytes.store(pVideoMemoryInfo->CurrentUsage, std::memory_order_relaxed);
+    const uint32_t headroomMB = edpe::Config::instance().linuxVramHeadroomMB;
+    if (headroomMB > 0u) {
+        pVideoMemoryInfo->Budget = edpe::applyLinuxVramHeadroomBytes(pVideoMemoryInfo->Budget, headroomMB);
+    }
+    s_plat01_last_adjusted_budget_bytes.store(pVideoMemoryInfo->Budget, std::memory_order_relaxed);
+    return hr;
+}
+
+bool hasLocalDxvkConf() {
+    wchar_t exePath[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (!len || len >= MAX_PATH) return false;
+    wchar_t* slash = wcsrchr(exePath, L'\\');
+    if (!slash) return false;
+    const size_t prefix = static_cast<size_t>((slash + 1) - exePath);
+    if (prefix + sizeof(L"dxvk.conf") / sizeof(wchar_t) > MAX_PATH) return false;
+    wcscpy_s(slash + 1, MAX_PATH - prefix, L"dxvk.conf");
+    return GetFileAttributesW(exePath) != INVALID_FILE_ATTRIBUTES;
+}
+
+void tryInstallWineVramObserver(ID3D11Device* device) {
+    if (!edpe::isRunningUnderWine() || !device) return;
+    if (s_plat01_hook_attempted.exchange(true, std::memory_order_acq_rel)) return;
+    IDXGIDevice* dxgiDev = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev))) || !dxgiDev) return;
+    IDXGIAdapter* adapter = nullptr;
+    if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter) {
+        DXGI_ADAPTER_DESC desc{};
+        if (SUCCEEDED(adapter->GetDesc(&desc))) {
+            const uint64_t vramMB = static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ULL * 1024ULL);
+            if (vramMB > 0u && vramMB <= 8192u && !hasLocalDxvkConf()) {
+                wchar_t warnMsg[320];
+                swprintf_s(warnMsg,
+                    L"EDPE: [PLAT-01] Wine/Proton <= 8 GB GPU (%llu MB) without local dxvk.conf; "
+                    L"set [Linux] VramHeadroomMB in edpe.ini or add dxvk.conf if experiencing VRAM oversubscription.",
+                    static_cast<unsigned long long>(vramMB));
+                EdpeLog(warnMsg);
+            }
+        }
+        IDXGIAdapter3* adapter3 = nullptr;
+        if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))) && adapter3) {
+            void** vtable = *reinterpret_cast<void***>(adapter3);
+            if (vtable) {
+                auto orig = reinterpret_cast<QueryVideoMemoryInfoFn>(vtable[kQueryVideoMemoryInfoSlot]);
+                if (orig && orig != &observedQueryVideoMemoryInfo) {
+                    s_orig_query_vram_info.store(orig, std::memory_order_release);
+                    DWORD oldProt = 0;
+                    if (VirtualProtect(vtable + kQueryVideoMemoryInfoSlot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
+                        void* prev = InterlockedCompareExchangePointer(
+                            reinterpret_cast<PVOID volatile*>(vtable + kQueryVideoMemoryInfoSlot),
+                            reinterpret_cast<void*>(&observedQueryVideoMemoryInfo),
+                            reinterpret_cast<void*>(orig));
+                        DWORD ignored = 0;
+                        VirtualProtect(vtable + kQueryVideoMemoryInfoSlot, sizeof(void*), oldProt, &ignored);
+                        if (prev == reinterpret_cast<void*>(orig)) {
+                            wchar_t okMsg[192];
+                            swprintf_s(okMsg,
+                                L"EDPE: [PLAT-01] IDXGIAdapter3::QueryVideoMemoryInfo hook active (VramHeadroomMB=%u)",
+                                edpe::Config::instance().linuxVramHeadroomMB);
+                            EdpeLog(okMsg);
+                        }
+                    }
+                }
+            }
+            adapter3->Release();
+        }
+        adapter->Release();
+    }
+    dxgiDev->Release();
+}
 std::atomic<bool> s_observedExclusiveFullscreen{false};
 std::atomic<bool> s_resetPacingQpc{true};
 
@@ -189,11 +291,48 @@ struct ScopedFlipOmRestore {
     }
 };
 
+bool isSwapChainWindowBorderlessFullMonitor(IDXGISwapChain* swap_chain) {
+    if (!swap_chain) return false;
+    DXGI_SWAP_CHAIN_DESC scDesc{};
+    if (FAILED(swap_chain->GetDesc(&scDesc)) || !scDesc.OutputWindow || !IsWindow(scDesc.OutputWindow)) {
+        return false;
+    }
+    const LONG_PTR style = GetWindowLongPtrW(scDesc.OutputWindow, GWL_STYLE);
+    if ((style & (WS_CAPTION | WS_THICKFRAME)) != 0) {
+        return false;
+    }
+    HMONITOR hmon = MonitorFromWindow(scDesc.OutputWindow, MONITOR_DEFAULTTONEAREST);
+    if (!hmon) return false;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hmon, &mi)) return false;
+    const LONG monW = mi.rcMonitor.right - mi.rcMonitor.left;
+    const LONG monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    if (monW <= 0 || monH <= 0) return false;
+    if (scDesc.BufferDesc.Width != static_cast<UINT>(monW) ||
+        scDesc.BufferDesc.Height != static_cast<UINT>(monH)) {
+        return false;
+    }
+    if (!IsIconic(scDesc.OutputWindow)) {
+        RECT wndRc{};
+        if (!GetWindowRect(scDesc.OutputWindow, &wndRc) ||
+            (wndRc.right - wndRc.left) != monW ||
+            (wndRc.bottom - wndRc.top) != monH) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool tryRecoverFlipSwapChainAfterFullscreen(IDXGISwapChain* swap_chain, HookTable* tbl, bool& exclusiveFs) {
     if (!swap_chain || !tbl) return false;
 
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
+    edpe::UpscalerManager::instance().releaseAllResources();
+    edpe::FrameLimiter::instance().invalidateDisplayRefresh();
+    edpe::LatencyManager::instance().onResizeOrFgTransition();
+    s_resetPacingQpc.store(true, std::memory_order_release);
     ContextCensusOnResize(swap_chain);
 
     ID3D11Device* dev = nullptr;
@@ -231,6 +370,7 @@ bool tryRecoverFlipSwapChainAfterFullscreen(IDXGISwapChain* swap_chain, HookTabl
     if (tbl->flipUpgraded && exclusiveFs) {
         const auto origSetFs = reinterpret_cast<SetFullscreenStateFn>(tbl->original[kSetFullscreenState]);
         origSetFs(swap_chain, FALSE, nullptr);
+        tbl->fullscreenResizeFailed = true;
         exclusiveFs = false;
         s_observedExclusiveFullscreen.store(false, std::memory_order_release);
         tbl->needsResizeAfterFullscreen = false;
@@ -256,8 +396,41 @@ HRESULT STDMETHODCALLTYPE observedSetFullscreenState(IDXGISwapChain* swap_chain,
     const auto origSetFs = reinterpret_cast<SetFullscreenStateFn>(tbl->original[kSetFullscreenState]);
     const uint64_t rzGenBefore = tbl->resizeGen;
 
+    BOOL currentlyFs = FALSE;
+    const bool hasCurFs = SUCCEEDED(swap_chain->GetFullscreenState(&currentlyFs, nullptr));
+    edpe::FlipFullscreenTransitionInput fsInput{};
+    fsInput.flipUpgraded = tbl->flipUpgraded;
+    fsInput.waitableEnabled = tbl->waitableEnabled;
+    fsInput.fullscreenResizeFailed = tbl->fullscreenResizeFailed;
+    fsInput.requestedFullscreen = (fullscreen != FALSE);
+    fsInput.hasCurrentState = hasCurFs;
+    fsInput.currentlyFullscreen = (currentlyFs != FALSE);
+    fsInput.windowAlreadyBorderlessFullMonitor =
+        (tbl->flipUpgraded && fullscreen != FALSE && !tbl->waitableEnabled && !tbl->fullscreenResizeFailed)
+            ? isSwapChainWindowBorderlessFullMonitor(swap_chain)
+            : false;
+
+    const auto action = edpe::classifyFlipFullscreenTransition(fsInput);
+    if (action == edpe::FlipFullscreenTransitionAction::RedundantNoOp) {
+        const HRESULT hr = origSetFs(swap_chain, fullscreen, target);
+        if (SUCCEEDED(hr)) {
+            s_observedExclusiveFullscreen.store(fullscreen != FALSE, std::memory_order_release);
+        }
+        return hr;
+    }
+    if (action == edpe::FlipFullscreenTransitionAction::KeepBorderlessFlip) {
+        s_observedExclusiveFullscreen.store(false, std::memory_order_release);
+        tbl->needsResizeAfterFullscreen = false;
+        if (!tbl->loggedFullscreenSuppressed) {
+            tbl->loggedFullscreenSuppressed = true;
+            EdpeLog(L"EDPE: PRES-01 kept Flip Model swapchain in Borderless on SetFullscreenState(1) (set [Latency] D3D11FlipModel=0 for legacy Exclusive Fullscreen)");
+        }
+        return S_OK;
+    }
+
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
+    edpe::UpscalerManager::instance().releaseAllResources();
     edpe::FrameLimiter::instance().invalidateDisplayRefresh();
     edpe::LatencyManager::instance().onResizeOrFgTransition();
     s_resetPacingQpc.store(true, std::memory_order_release);
@@ -313,8 +486,10 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers(IDXGISwapChain* swap_chain, UINT
     edpe::sanitizeD3d11FlipResizeParams(flipUpgraded, tearingEnabled, buffer_count, flags, tbl->waitableEnabled);
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
+    edpe::UpscalerManager::instance().releaseAllResources();
     edpe::FrameLimiter::instance().invalidateDisplayRefresh();
     edpe::LatencyManager::instance().onResizeOrFgTransition();
+    edpe::DrsRuntime::instance().onSwapchainOrFgTransition();
     s_resetPacingQpc.store(true, std::memory_order_release);
     ContextCensusOnResize(swap_chain);
     const HRESULT hr = original(swap_chain, buffer_count, width, height, format, flags);
@@ -347,8 +522,10 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers1(IDXGISwapChain3* swap_chain, UI
     edpe::sanitizeD3d11FlipResizeParams(flipUpgraded, tearingEnabled, buffer_count, flags, tbl->waitableEnabled);
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
+    edpe::UpscalerManager::instance().releaseAllResources();
     edpe::FrameLimiter::instance().invalidateDisplayRefresh();
     edpe::LatencyManager::instance().onResizeOrFgTransition();
+    edpe::DrsRuntime::instance().onSwapchainOrFgTransition();
     s_resetPacingQpc.store(true, std::memory_order_release);
     ContextCensusOnResize(swap_chain);
     const HRESULT hr = original(swap_chain, buffer_count, width, height, format, flags,
@@ -592,6 +769,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
             ID3D11Device* presentDevice = nullptr;
             if (SUCCEEDED(swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&presentDevice))) && presentDevice) {
                 processDeviceCreated(presentDevice, nullptr, 0, static_cast<D3D_FEATURE_LEVEL>(0));
+                tryInstallWineVramObserver(presentDevice);
                 ContextCensusLogPresentDevice(swap_chain, presentDevice);
                 presentDevice->Release();
             }
@@ -652,12 +830,44 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         edpe::setLastD3D11HResult(result);
         return result;
     }
+    bool recoveredThisFrame = false;
+    if (tbl->needsResizeAfterFullscreen && (flipUpgraded || nativeFlipModel) && !(flags & DXGI_PRESENT_TEST)) {
+        recoveredThisFrame = true;
+        BOOL isFs = FALSE;
+        bool preExclusiveFs = SUCCEEDED(swap_chain->GetFullscreenState(&isFs, nullptr)) && (isFs != FALSE);
+        tryRecoverFlipSwapChainAfterFullscreen(swap_chain, tbl, preExclusiveFs);
+    }
     const auto frame = present_count.fetch_add(1, std::memory_order_relaxed) + 1;
     if (frame <= 8 || (edpe::Config::instance().devMode && frame <= 32768 && frame % 1024 == 0)) {
         logContextDispatch(swap_chain, frame);
     }
     edpe::PerfTracker::instance().onPresentStart(swap_chain);
     ContextCensusOnPresent(swap_chain, frame, flags);
+    if (edpe::isRunningUnderWine() && edpe::Config::instance().devMode && (frame % 300) == 0) {
+        const uint64_t queries = s_plat01_vram_query_count.exchange(0u, std::memory_order_relaxed);
+        const uint64_t rawBudgetMB = s_plat01_last_budget_bytes.load(std::memory_order_relaxed) / (1024ULL * 1024ULL);
+        const uint64_t adjBudgetMB = s_plat01_last_adjusted_budget_bytes.load(std::memory_order_relaxed) / (1024ULL * 1024ULL);
+        const uint64_t usageMB = s_plat01_last_usage_bytes.load(std::memory_order_relaxed) / (1024ULL * 1024ULL);
+        wchar_t vramMsg[256];
+        swprintf_s(vramMsg,
+            L"EDPE PROFILE_SUB (300f PLAT-01 VRAM) frame=%llu | queries=%llu usage=%lluMB budget=%lluMB adjBudget=%lluMB headroom=%uMB",
+            frame,
+            static_cast<unsigned long long>(queries),
+            static_cast<unsigned long long>(usageMB),
+            static_cast<unsigned long long>(rawBudgetMB),
+            static_cast<unsigned long long>(adjBudgetMB),
+            edpe::Config::instance().linuxVramHeadroomMB);
+        EdpeLog(vramMsg);
+    }
+    if (edpe::Config::instance().jumpDebugTrap) {
+        static bool s_jump_trap_hotkey_down = false;
+        const auto bind = edpe::Config::instance().keybinds.get(edpe::KeybindAction::JumpTrapManualDump);
+        const bool comboDown = edpe::matchesAsyncKeybind(bind);
+        if (comboDown && !s_jump_trap_hotkey_down) {
+            ContextCensusTriggerJumpTrapManualDump();
+        }
+        s_jump_trap_hotkey_down = comboDown;
+    }
     if (edpe::isRunningInEliteProcess() && (frame == 1 || (frame % 60) == 0)) {
         const auto& cfg = edpe::Config::instance();
         const auto& upscaler = edpe::UpscalerManager::instance();
@@ -731,13 +941,6 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     } else {
         bool exclusiveFs = false;
         UINT presentFlags = resolvePresentFlags(flags, &exclusiveFs);
-        bool recoveredThisFrame = false;
-        if (tbl->needsResizeAfterFullscreen && (flipUpgraded || nativeFlipModel) && !(flags & DXGI_PRESENT_TEST)) {
-            recoveredThisFrame = true;
-            if (tryRecoverFlipSwapChainAfterFullscreen(swap_chain, tbl, exclusiveFs)) {
-                presentFlags = resolvePresentFlags(flags, &exclusiveFs);
-            }
-        }
         s_observedExclusiveFullscreen.store(exclusiveFs, std::memory_order_release);
 
         ScopedFlipOmRestore omRestore;
@@ -785,6 +988,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     if (presentedViaFgProxy != s_lastFgPresented) {
         s_lastFgPresented = presentedViaFgProxy;
         edpe::LatencyManager::instance().onResizeOrFgTransition();
+        edpe::DrsRuntime::instance().onSwapchainOrFgTransition();
         s_resetPacingQpc.store(true, std::memory_order_release);
     }
 
@@ -794,11 +998,13 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         return f;
     }();
     static LARGE_INTEGER s_lastPacingQpc{};
+    static float s_prevPacingWaitMs = 0.0f;
     LARGE_INTEGER nowQpc{};
     QueryPerformanceCounter(&nowQpc);
     float frameDeltaMs = 0.0f;
     if (s_resetPacingQpc.exchange(false, std::memory_order_acq_rel)) {
         frameDeltaMs = 0.0f;
+        s_prevPacingWaitMs = 0.0f;
     } else if (s_lastPacingQpc.QuadPart > 0 && s_qpcFreq.QuadPart > 0) {
         frameDeltaMs = static_cast<float>(
             static_cast<double>(nowQpc.QuadPart - s_lastPacingQpc.QuadPart) * 1000.0 /
@@ -807,7 +1013,9 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     s_lastPacingQpc = nowQpc;
     if (result == DXGI_STATUS_OCCLUDED) {
         s_resetPacingQpc.store(true, std::memory_order_release);
+        s_prevPacingWaitMs = 0.0f;
     }
+    const float prevPacingWaitMs = s_prevPacingWaitMs;
 
     const edpe::FgRuntimeTelemetry fgTelNow = (fgConfigured || presentedViaFgProxy)
         ? fgRt.telemetry()
@@ -832,12 +1040,63 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     const bool isExclusiveFsNow = s_observedExclusiveFullscreen.load(std::memory_order_acquire);
     pCtx.waitableSwapChainActive = (tbl->waitableEnabled && tbl->waitable.isActive() && !isExclusiveFsNow);
     pCtx.displayRefreshHz = refreshHz;
+    LARGE_INTEGER pacingStartQpc{};
+    QueryPerformanceCounter(&pacingStartQpc);
     const auto pDec = edpe::LatencyManager::instance().onPostPresent(pCtx, frameDeltaMs);
-    if (pDec.runWaitableSwapChainWait && tbl->waitableEnabled) {
+    const bool ranWaitableWait = (pDec.runWaitableSwapChainWait && tbl->waitableEnabled);
+    if (ranWaitableWait) {
         bool justDisabled = false;
         tbl->waitable.waitIfAllowed(true, (flags & DXGI_PRESENT_TEST) != 0, isExclusiveFsNow, &justDisabled);
         if (justDisabled) {
             EdpeLog(L"EDPE: Waitable SwapChain auto-disabled (timeout watchdog or wait error; fail-open).");
+        }
+    }
+    LARGE_INTEGER pacingEndQpc{};
+    QueryPerformanceCounter(&pacingEndQpc);
+    if (!pCtx.isPresentTest && !pCtx.isOccluded && s_qpcFreq.QuadPart > 0 &&
+        (pDec.runCpuFrameLimiter || pDec.runVendorSleep || ranWaitableWait)) {
+        const double waitMs = static_cast<double>(pacingEndQpc.QuadPart - pacingStartQpc.QuadPart) * 1000.0 /
+                              static_cast<double>(s_qpcFreq.QuadPart);
+        s_prevPacingWaitMs = (waitMs > 0.0) ? static_cast<float>(waitMs) : 0.0f;
+    } else {
+        s_prevPacingWaitMs = 0.0f;
+    }
+
+    {
+        const edpe::DrsConfig drsCfg{ cfg.drsEnabled, cfg.drsTargetFps, cfg.drsMinScale, cfg.drsMaxScale };
+        if (drsCfg.enabled || edpe::DrsRuntime::instance().diagnostics().active) {
+            const auto scaleSnap = edpe::cobra_render_scale::LiveRenderScaleHook::instance().snapshot();
+            const auto ub = edpe::UpscalerManager::instance().getBackend();
+            const bool srSupported = (ub == edpe::UpscalerBackend::NvidiaDlss ||
+                                      ub == edpe::UpscalerBackend::AmdFsr ||
+                                      ub == edpe::UpscalerBackend::IntelXess ||
+                                      ub == edpe::UpscalerBackend::DittoSr);
+            edpe::DrsFrameInput drsIn{};
+            drsIn.frameDeltaMs = frameDeltaMs;
+            drsIn.limiterWaitMs = prevPacingWaitMs;
+            drsIn.observedScale = scaleSnap.activeScale;
+            drsIn.observedSource = scaleSnap.lastSource;
+            drsIn.observedSwitchCount = scaleSnap.switchCount;
+            drsIn.windowW = scaleSnap.windowW;
+            drsIn.windowH = scaleSnap.windowH;
+            drsIn.effectiveGameCapFps = preCap.effectiveGameFps;
+            drsIn.displayRefreshHz = refreshHz;
+            drsIn.fgActive = fgTelNow.active && !fgTelNow.pausedForMenu;
+            drsIn.fgMultiplier = pCtx.fgMultiplier;
+            drsIn.liveHookActive = scaleSnap.active && !scaleSnap.failed;
+            drsIn.layoutValidated = scaleSnap.layoutValidated;
+            drsIn.srBackendSupported = srSupported;
+            drsIn.hasPrimarySceneDepth = censusPacing.hasPrimarySceneDepth;
+            drsIn.isPauseOrModalMenu = censusPacing.isPauseOrModalMenu;
+            drsIn.isLoadingHologram = censusPacing.isLoadingHologram;
+            drsIn.isMapMode = edpe::cobra_camera::MapFocusPoller::isMapGuiFocusActive();
+            drsIn.isPresentTest = pCtx.isPresentTest;
+            drsIn.isOccluded = pCtx.isOccluded;
+            const auto drsDec = edpe::DrsRuntime::instance().update(drsCfg, drsIn);
+            if (drsDec.requestScaleChange) {
+                edpe::cobra_render_scale::LiveRenderScaleHook::instance().requestScale(
+                    drsDec.targetScale, edpe::RenderScaleSource::kDrs);
+            }
         }
     }
 
@@ -1072,6 +1331,11 @@ void ObserveDxgiFactory(REFIID iid, void* factory) {
         iid != __uuidof(IDXGIFactory2) && iid != __uuidof(IDXGIFactory3) &&
         iid != __uuidof(IDXGIFactory4) && iid != __uuidof(IDXGIFactory5) &&
         iid != __uuidof(IDXGIFactory6) && iid != __uuidof(IDXGIFactory7)) return;
+    edpe::dxgi_vendor_fix::applyToFactory(
+        static_cast<IUnknown*>(factory),
+        edpe::Config::instance().amdVendorFix,
+        edpe::isRunningUnderWine(),
+        &EdpeLog);
     auto* object = static_cast<IDXGIFactory1*>(factory);
     void** current_vtable = *reinterpret_cast<void***>(object);
     if (current_vtable && current_vtable[kCreateSwapChain] == reinterpret_cast<void*>(&observedCreateSwapChain)) {

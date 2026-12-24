@@ -444,6 +444,24 @@ inline KeepWhy keepNamedCell(
     return KeepWhy::kCull;
 }
 
+// Unconditional fail-open protection for geometry/rigs near the active camera
+// (cockpit, canopy, pilot, dashboard, interior rigs) even before ShipWatch confirms
+// ownShipPrefix or if a node uses a non-hull prefix.
+inline constexpr float kCameraNearProtectMeters = 16.0f;
+
+inline bool isNearCamera(
+    bool hasCamera,
+    const Vec3& cameraPos,
+    const WorldSphere& sphere,
+    float protectRadius = kCameraNearProtectMeters) noexcept {
+    if (!hasCamera || !isFinite(cameraPos) ||
+        !isFinite(sphere.center) || !std::isfinite(sphere.radius)) {
+        return false;
+    }
+    const float r = std::max(0.0f, sphere.radius) + std::max(0.0f, protectRadius);
+    return lenSq(sphere.center - cameraPos) <= (r * r);
+}
+
 // ============================================================================
 // Pad & Shell Selection (Sticky)
 // ============================================================================
@@ -893,9 +911,8 @@ struct SealRateGuard {
         blocked = false;
     }
 
-    // Records a seal attempt; returns true if allowed, false if rate-limited (>6/min).
-    bool recordAttempt(uint64_t nowMs) {
-        if (blocked) return false;
+    // Prunes attempts older than kWindowMs and clears `blocked` once capacity frees up.
+    void refresh(uint64_t nowMs) noexcept {
         size_t keep = 0;
         for (size_t i = 0; i < count; ++i) {
             if (nowMs >= timestamps[i] && (nowMs - timestamps[i]) <= kWindowMs) {
@@ -903,11 +920,20 @@ struct SealRateGuard {
             }
         }
         count = keep;
+        if (blocked && count < kMaxInWindow) {
+            blocked = false;
+        }
+    }
+
+    // Records a seal attempt; returns true if allowed, false if rate-limited (>6/min).
+    bool recordAttempt(uint64_t nowMs) {
+        refresh(nowMs);
         if (count >= kMaxInWindow) {
             blocked = true;
             return false;
         }
         timestamps[count++] = nowMs;
+        blocked = false;
         return true;
     }
 };
@@ -949,6 +975,7 @@ struct SealInput {
     bool aboard = false;
     bool padInHangar = false;
     int padR1 = -1;
+    bool hasOwnPad = false;
     bool cameraInBay = false;
     float cameraOutsideDist = 0.0f;
     bool validCell = false;
@@ -968,6 +995,7 @@ struct SealState {
     static constexpr float kCamLeaveMarginMeters = 2.0f;
     static constexpr uint64_t kOriginShiftHoldMs = 2500;
     static constexpr uint64_t kPadMovedHoldMs = 1500;
+    static constexpr uint64_t kPadMissingHoldMs = 1500;
     static constexpr uint32_t kMechReturnFrames = 30;
     static constexpr uint32_t kPadMissingLimit = 3;
 
@@ -1075,6 +1103,9 @@ inline void sealStep(SealState& st, const SealInput& in) {
             } else if (reason == ReleaseReason::kPadMoved) {
                 st.holdUntilMs = in.nowMs + SealState::kPadMovedHoldMs;
                 st.shiftHold = true;
+            } else if (reason == ReleaseReason::kPadMissing) {
+                st.holdUntilMs = in.nowMs + SealState::kPadMissingHoldMs;
+                st.shiftHold = true;
             }
         }
     } else {
@@ -1090,6 +1121,7 @@ inline void sealStep(SealState& st, const SealInput& in) {
             in.docked &&
             in.aboard &&
             in.padInHangar &&
+            in.hasOwnPad &&
             in.validCell &&
             !in.originShifted &&
             !in.hangarChanged &&
@@ -1136,12 +1168,16 @@ struct SunShadowClearDecision {
 
 // Matches Cobra Engine's D16 sun shadow cascade atlas across all shadow
 // quality presets: horizontal strips (1024x512, 1536x512, 2048x1024,
-// 3072x1024, 4096x1024, 4096x2048, 6144x2048, 8192x2048) AND square
-// high/ultra atlases (2048x2048, 3072x3072, 4096x4096, 6144x6144), while
-// rejecting local spot/point shadow maps (256x256, 512x512, 1024x1024).
+// 3072x1024, 4096x1024, 4096x2048, 6144x2048, 8192x2048), 3x2 planetary
+// grids (3072x2048, 6144x4096), AND square high/ultra atlases (2048x2048,
+// 3072x3072, 4096x4096, 6144x6144), while rejecting local spot/point shadow
+// maps (256x256, 512x512, 1024x1024) and generic 3:2 render targets.
 inline constexpr bool isSunShadowAtlasSize(uint32_t width, uint32_t height) noexcept {
     if (width == height) {
         return width == 2048u || width == 3072u || width == 4096u || width == 6144u;
+    }
+    if ((height == 2048u || height == 4096u) && width * 2u == height * 3u) {
+        return true;
     }
     if (height != 512u && height != 1024u && height != 2048u && height != 4096u) {
         return false;

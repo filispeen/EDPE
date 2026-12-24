@@ -27,6 +27,7 @@ edpe::FgSceneSnapshot g_testSnap{};
 // Destroy-message constant of fg_integration.cpp, mirrored here (the .cpp keeps it file-local). The teardown
 // tests below drive FgRuntime::handleWindowMessage with it, mirroring how the game's hooked WndProc forwards it.
 constexpr UINT kWmEdpeFgDestroyChildForTest = WM_APP + 0x4E3;
+constexpr UINT kWmEdpeFgShowChildForTest = WM_APP + 0x4E4;
 
 LRESULT CALLBACK fgIntegrationTestWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     LRESULT fgRes = 0;
@@ -47,6 +48,19 @@ inline LRESULT CALLBACK fgDestroyHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPA
 // visibility is varied across scenarios to pin the handler's behavior in both states. Returns false on the
 // first failed check so the caller's REQUIRE() fails the process; a void helper would only print and exit 0.
 bool runDestroyOnceAndDuplicate(HWND parent, HWND child) {
+    // FG-01: Verify SW_HIDE/SW_SHOWNA reuse message keeps the child HWND alive without destroying it.
+    LRESULT hideRes = 0;
+    if (!edpe::FgRuntime::handleWindowMessage(
+            parent, kWmEdpeFgShowChildForTest, reinterpret_cast<WPARAM>(child), static_cast<LPARAM>(SW_HIDE), &hideRes) ||
+        hideRes != 1 || !IsWindow(child) || (GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE) != 0) {
+        return false;
+    }
+    LRESULT showRes = 0;
+    if (!edpe::FgRuntime::handleWindowMessage(
+            parent, kWmEdpeFgShowChildForTest, reinterpret_cast<WPARAM>(child), static_cast<LPARAM>(SW_SHOWNA), &showRes) ||
+        showRes != 1 || !IsWindow(child) || (GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE) == 0) {
+        return false;
+    }
     LRESULT res = 0;
     const bool handled = edpe::FgRuntime::handleWindowMessage(
         parent, kWmEdpeFgDestroyChildForTest, 0, reinterpret_cast<LPARAM>(child), &res);
@@ -127,6 +141,111 @@ int main() {
         REQUIRE(std::wcscmp(edpe::kFgDestroyChildNoParentMessage,
                             L"EDPE FG: overlay child left unreaped; no live game window to send the destroy message to") == 0);
         std::printf("gone-parent constant pinned\n");
+    }
+
+    // CPU-only check: FG input diagnostic formatter covers both AmdFsrFg and NvidiaDlssG.
+    {
+        wchar_t buf[320]{};
+        edpe::FgInputsDiagFields f{};
+        f.backend = edpe::FrameGenerationBackend::AmdFsrFg;
+        f.lowResMv = true;
+        f.dilated = false;
+        f.viewmodelNearScale = 0.3704f;
+        f.onFoot = true;
+        f.weaponMatched = 7u;
+        f.hudlessFmt = 28u;
+        f.bbRawFmt = 28u;
+        f.bbCleanFmt = 28u;
+        f.renderW = 1440u;
+        f.renderH = 810u;
+        f.outW = 1920u;
+        f.outH = 1080u;
+        f.isHdr = false;
+        REQUIRE(edpe::formatFgInputsDiagLog(buf, f) > 0);
+        REQUIRE(std::wcscmp(
+            buf,
+            L"EDPE FgRuntime: FG inputs backend=AmdFsrFg lowResMv=1 dilated=0 viewmodelNearScale=0.3704 onFoot=1 weaponMatched=7 hudlessFmt=28 bbRawFmt=28 bbCleanFmt=28 render=1440x810 out=1920x1080 hdr=0") == 0);
+
+        f.backend = edpe::FrameGenerationBackend::NvidiaDlssG;
+        f.lowResMv = false;
+        f.dilated = true;
+        f.onFoot = false;
+        f.weaponMatched = 0u;
+        f.isHdr = true;
+        REQUIRE(edpe::formatFgInputsDiagLog(buf, f) > 0);
+        REQUIRE(std::wcscmp(
+            buf,
+            L"EDPE FgRuntime: FG inputs backend=NvidiaDlssG lowResMv=0 dilated=1 viewmodelNearScale=0.3704 onFoot=0 weaponMatched=0 hudlessFmt=28 bbRawFmt=28 bbCleanFmt=28 render=1440x810 out=1920x1080 hdr=1") == 0);
+
+        // Deduplication: first call logs; weaponMatched flicker alone does not; every other field does.
+        const edpe::FgInputsDiagFields base = f;
+        REQUIRE(edpe::shouldEmitFgInputsDiagLog(false, base, base));
+        REQUIRE(!edpe::shouldEmitFgInputsDiagLog(true, base, base));
+        {
+            auto cur = base;
+            cur.weaponMatched = 1u;
+            REQUIRE(!edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+            REQUIRE(!edpe::shouldEmitFgInputsDiagLog(true, cur, base));
+            cur.weaponMatched = 20u;
+            REQUIRE(!edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+            REQUIRE(!edpe::shouldEmitFgInputsDiagLog(true, cur, base));
+            cur.weaponMatched = 0u;
+            cur.viewmodelNearScale = base.viewmodelNearScale + 0.0005f;
+            REQUIRE(!edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.backend = edpe::FrameGenerationBackend::AmdFsrFg;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.lowResMv = !base.lowResMv;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.dilated = !base.dilated;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.viewmodelNearScale = 1.0f;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.onFoot = !base.onFoot;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.hudlessFmt = 29u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.bbRawFmt = 29u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.bbCleanFmt = 29u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.renderW = 1280u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.renderH = 720u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.outW = 2560u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.outH = 1440u;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        {
+            auto cur = base; cur.isHdr = !base.isHdr;
+            REQUIRE(edpe::shouldEmitFgInputsDiagLog(true, base, cur));
+        }
+        std::printf("FG inputs diag formatter and dedup pinned\n");
     }
 
     // Destroy-message teardown scenarios (CPU-only windows, no FG required): the child is destroyed exactly once,

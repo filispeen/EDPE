@@ -7,6 +7,7 @@ Uses only the Python 3 standard library.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -14,9 +15,10 @@ import re
 import secrets
 import shutil
 import sys
+import time
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 _SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(?:[;#].*)?$")
@@ -231,12 +233,12 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest().upper()
 
 
-def copy_stage_tree(stage_dir: Path, dest_dir: Path) -> int:
-    """Recursively copy build/stage into dest_dir, excluding *.pdb and *.map."""
+def _collect_stage_files(stage_dir: Path) -> List[Tuple[str, Path]]:
+    """Return sorted (arcname, path) pairs from stage_dir, excluding *.pdb and *.map."""
     if not stage_dir.is_dir():
         raise FileNotFoundError(f"Stage directory not found: {stage_dir}")
 
-    copied = 0
+    entries: List[Tuple[str, Path]] = []
     for root, _dirs, files in os.walk(stage_dir):
         root_path = Path(root)
         rel_root = root_path.relative_to(stage_dir)
@@ -244,14 +246,23 @@ def copy_stage_tree(stage_dir: Path, dest_dir: Path) -> int:
             if filename.lower().endswith(_EXCLUDED_STAGE_SUFFIXES):
                 continue
             src_file = root_path / filename
-            dst_file = dest_dir / rel_root / filename
-            dst_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_file, dst_file)
-            copied += 1
+            arcname = (rel_root / filename).as_posix()
+            entries.append((arcname, src_file))
 
-    if copied == 0:
+    if not entries:
         raise RuntimeError(f"No runtime files found in stage directory: {stage_dir}")
-    return copied
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def copy_stage_tree(stage_dir: Path, dest_dir: Path) -> int:
+    """Recursively copy build/stage into dest_dir, excluding *.pdb and *.map."""
+    entries = _collect_stage_files(stage_dir)
+    for arcname, src_file in entries:
+        dst_file = dest_dir / arcname
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_file, dst_file)
+    return len(entries)
 
 
 def create_zip_from_dir(source_dir: Path, zip_path: Path) -> None:
@@ -268,6 +279,61 @@ def create_zip_from_dir(source_dir: Path, zip_path: Path) -> None:
         for file_path in files_to_pack:
             arcname = file_path.relative_to(source_dir).as_posix()
             zf.write(file_path, arcname=arcname)
+
+
+def _zip_info_for_bytes(arcname: str, mtime: Optional[float] = None) -> zipfile.ZipInfo:
+    dt = time.localtime(mtime if mtime is not None else time.time())[:6]
+    if dt[0] < 1980:
+        dt = (1980, 1, 1, 0, 0, 0)
+    zi = zipfile.ZipInfo(filename=arcname, date_time=dt)
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    zi.external_attr = 0o644 << 16
+    return zi
+
+
+def create_release_zip(
+    stage_files: Sequence[Tuple[str, Path]],
+    readme_path: Path,
+    ini_bytes: bytes,
+    ini_mtime: float,
+    zip_path: Path,
+) -> str:
+    """Pack a release archive directly from stage_files + README + in-memory edpe.ini."""
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    entries: Dict[str, Optional[Path]] = {arcname: src for arcname, src in stage_files}
+    entries["README.md"] = readme_path
+    entries["edpe.ini"] = None
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for arcname in sorted(entries):
+            src = entries[arcname]
+            if src is None:
+                zf.writestr(_zip_info_for_bytes(arcname, ini_mtime), ini_bytes)
+            else:
+                zf.write(src, arcname=arcname)
+
+    return sha256_file(zip_path)
+
+
+def create_symbols_zip(
+    stage_dir: Path,
+    readme_bytes: bytes,
+    zip_path: Path,
+) -> None:
+    """Pack debug symbol files and README.txt directly without staging copies."""
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    entries: Dict[str, Optional[Path]] = {
+        sym_file: stage_dir / sym_file for sym_file in _REQUIRED_SYMBOL_FILES
+    }
+    entries["README.txt"] = None
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for arcname in sorted(entries):
+            src = entries[arcname]
+            if src is None:
+                zf.writestr(_zip_info_for_bytes(arcname), readme_bytes)
+            else:
+                zf.write(src, arcname=arcname)
 
 
 def build_symbols_readme_lines(tag: str, symbols_archive_name: str) -> List[str]:
@@ -308,6 +374,8 @@ def prepare_release(
     nexus_web_mod_id: str = "",
     tag_message_file: Optional[Path] = None,
     github_output: Optional[Path] = None,
+    skip_github: bool = False,
+    skip_nexus: Optional[bool] = None,
 ) -> Dict[str, object]:
     """Build GitHub, Nexus, and Debug archives plus release metadata."""
     if not tag or not tag.strip():
@@ -320,79 +388,100 @@ def prepare_release(
     if not ini_path.is_file():
         raise FileNotFoundError(f"Required configuration file not found: {ini_path}")
 
-    for sym_file in _REQUIRED_SYMBOL_FILES:
-        sym_path = stage_dir / sym_file
-        if not sym_path.is_file():
-            raise FileNotFoundError(f"Required symbol file not found: {sym_path}")
+    build_github = not skip_github
+    build_nexus = (not prerelease) if skip_nexus is None else (not skip_nexus)
 
+    if build_github:
+        for sym_file in _REQUIRED_SYMBOL_FILES:
+            sym_path = stage_dir / sym_file
+            if not sym_path.is_file():
+                raise FileNotFoundError(f"Required symbol file not found: {sym_path}")
+
+    stage_files = _collect_stage_files(stage_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Stage GitHub package directory (Nexus=0)
-    gh_pkg_dir = out_dir / "EDPE-package"
-    if gh_pkg_dir.exists():
-        shutil.rmtree(gh_pkg_dir)
-    gh_pkg_dir.mkdir(parents=True, exist_ok=True)
-
-    copy_stage_tree(stage_dir, gh_pkg_dir)
-    shutil.copy2(readme_path, gh_pkg_dir / "README.md")
-
     raw_ini = _read_text_preserve_newlines(ini_path)
-    gh_ini_text = patch_update_nexus_flag(raw_ini, 0)
-    verify_update_nexus_flag(gh_ini_text, 0)
-    with (gh_pkg_dir / "edpe.ini").open("w", encoding="utf-8", newline="") as f:
-        f.write(gh_ini_text)
-    verify_update_nexus_flag(_read_text_preserve_newlines(gh_pkg_dir / "edpe.ini"), 0)
+    ini_mtime = ini_path.stat().st_mtime
 
     archive_name = f"EDPE({tag}).zip"
-    gh_archive_path = out_dir / archive_name
-    create_zip_from_dir(gh_pkg_dir, gh_archive_path)
-
-    gh_sha256 = sha256_file(gh_archive_path)
     gh_sha_name = f"{archive_name}.sha256"
+    symbols_archive_name = f"EDPE({tag})-DEBUG.zip"
+    symbols_readme_lines = build_symbols_readme_lines(tag, symbols_archive_name)
+
+    gh_archive_path = out_dir / archive_name
     gh_sha_path = out_dir / gh_sha_name
-    gh_sha_path.write_text(f"{gh_sha256}  {archive_name}\n", encoding="ascii")
-
-    # 2. Stage Nexus Mods package directory (Nexus=1)
-    nexus_pkg_dir = out_dir / "EDPE-package-nexus"
-    if nexus_pkg_dir.exists():
-        shutil.rmtree(nexus_pkg_dir)
-    shutil.copytree(gh_pkg_dir, nexus_pkg_dir)
-
-    nexus_ini_text = patch_update_nexus_flag(raw_ini, 1)
-    verify_update_nexus_flag(nexus_ini_text, 1)
-    with (nexus_pkg_dir / "edpe.ini").open("w", encoding="utf-8", newline="") as f:
-        f.write(nexus_ini_text)
-    verify_update_nexus_flag(_read_text_preserve_newlines(nexus_pkg_dir / "edpe.ini"), 1)
+    symbols_archive_path = out_dir / symbols_archive_name
 
     nexus_out_dir = out_dir / "nexus-package"
     if nexus_out_dir.exists():
         shutil.rmtree(nexus_out_dir)
     nexus_out_dir.mkdir(parents=True, exist_ok=True)
     nexus_archive_path = nexus_out_dir / archive_name
-    create_zip_from_dir(nexus_pkg_dir, nexus_archive_path)
-
-    nexus_sha256 = sha256_file(nexus_archive_path)
     nexus_sha_path = nexus_out_dir / gh_sha_name
-    nexus_sha_path.write_text(f"{nexus_sha256}  {archive_name}\n", encoding="ascii")
 
-    # 3. Stage Debug symbols archive
-    symbols_dir = out_dir / "EDPE-symbols"
-    if symbols_dir.exists():
-        shutil.rmtree(symbols_dir)
-    symbols_dir.mkdir(parents=True, exist_ok=True)
+    gh_ini_bytes: Optional[bytes] = None
+    if build_github:
+        gh_ini_text = patch_update_nexus_flag(raw_ini, 0)
+        verify_update_nexus_flag(gh_ini_text, 0)
+        gh_ini_bytes = gh_ini_text.encode("utf-8")
 
-    for sym_file in _REQUIRED_SYMBOL_FILES:
-        shutil.copy2(stage_dir / sym_file, symbols_dir / sym_file)
+    nexus_ini_bytes: Optional[bytes] = None
+    if build_nexus:
+        nexus_ini_text = patch_update_nexus_flag(raw_ini, 1)
+        verify_update_nexus_flag(nexus_ini_text, 1)
+        nexus_ini_bytes = nexus_ini_text.encode("utf-8")
 
-    symbols_archive_name = f"EDPE({tag})-DEBUG.zip"
-    symbols_readme_lines = build_symbols_readme_lines(tag, symbols_archive_name)
-    with (symbols_dir / "README.txt").open("w", encoding="utf-8", newline="") as f:
-        f.write("\r\n".join(symbols_readme_lines) + "\r\n")
+    symbols_readme_bytes = ("\r\n".join(symbols_readme_lines) + "\r\n").encode("utf-8")
 
-    symbols_archive_path = out_dir / symbols_archive_name
-    create_zip_from_dir(symbols_dir, symbols_archive_path)
+    # Pack independent archives concurrently (zlib releases the GIL)
+    gh_sha256 = ""
+    nexus_sha256 = ""
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        gh_future = (
+            pool.submit(
+                create_release_zip,
+                stage_files,
+                readme_path,
+                gh_ini_bytes,
+                ini_mtime,
+                gh_archive_path,
+            )
+            if build_github and gh_ini_bytes is not None
+            else None
+        )
+        nexus_future = (
+            pool.submit(
+                create_release_zip,
+                stage_files,
+                readme_path,
+                nexus_ini_bytes,
+                ini_mtime,
+                nexus_archive_path,
+            )
+            if build_nexus and nexus_ini_bytes is not None
+            else None
+        )
+        symbols_future = (
+            pool.submit(
+                create_symbols_zip,
+                stage_dir,
+                symbols_readme_bytes,
+                symbols_archive_path,
+            )
+            if build_github
+            else None
+        )
 
-    # 4. Build release body, Discord changelog, and Nexus plain-text changelog
+        if gh_future is not None:
+            gh_sha256 = gh_future.result()
+            gh_sha_path.write_text(f"{gh_sha256}  {archive_name}\n", encoding="ascii")
+        if nexus_future is not None:
+            nexus_sha256 = nexus_future.result()
+            nexus_sha_path.write_text(f"{nexus_sha256}  {archive_name}\n", encoding="ascii")
+        if symbols_future is not None:
+            symbols_future.result()
+
+    # Build release body, Discord changelog, and Nexus plain-text changelog
     raw_tag_msg = ""
     if tag_message_file is not None and tag_message_file.is_file():
         raw_tag_msg = tag_message_file.read_text(encoding="utf-8-sig").strip()
@@ -425,10 +514,9 @@ def prepare_release(
         nexus_changelog = f"EDPE Release {tag}"
     nexus_changelog_path = out_dir / "nexus-changelog.txt"
     nexus_changelog_path.write_text(nexus_changelog + "\n", encoding="utf-8")
-    # Also place a copy inside nexus-package/ so the Nexus job artifact is self-contained
     (nexus_out_dir / "nexus-changelog.txt").write_text(nexus_changelog + "\n", encoding="utf-8")
 
-    # 5. Write release-manifest.json
+    # Write release-manifest.json
     manifest: Dict[str, object] = {
         "tag": tag,
         "clean_version": clean_version,
@@ -436,8 +524,8 @@ def prepare_release(
         "archive_name": archive_name,
         "sha_file": gh_sha_name,
         "sha256": gh_sha256,
-        "nexus_archive_rel": f"nexus-package/{archive_name}",
-        "nexus_sha_file_rel": f"nexus-package/{gh_sha_name}",
+        "nexus_archive_rel": f"nexus-package/{archive_name}" if build_nexus else "",
+        "nexus_sha_file_rel": f"nexus-package/{gh_sha_name}" if build_nexus else "",
         "nexus_sha256": nexus_sha256,
         "symbols_archive_name": symbols_archive_name,
         "release_body_file": "release-body.md",
@@ -461,8 +549,8 @@ def prepare_release(
                 "archive_name": archive_name,
                 "sha_file": gh_sha_name,
                 "sha256": gh_sha256,
-                "nexus_archive_name": f"nexus-package/{archive_name}",
-                "nexus_sha_file": f"nexus-package/{gh_sha_name}",
+                "nexus_archive_name": f"nexus-package/{archive_name}" if build_nexus else "",
+                "nexus_sha_file": f"nexus-package/{gh_sha_name}" if build_nexus else "",
                 "nexus_sha256": nexus_sha256,
                 "symbols_archive_name": symbols_archive_name,
                 "release_body_file": str(release_body_path),
@@ -510,6 +598,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to $GITHUB_OUTPUT file",
     )
+    parser.add_argument(
+        "--skip-github",
+        action="store_true",
+        help="Skip building GitHub release and debug symbol archives (e.g. nexus-only mode)",
+    )
+    parser.add_argument(
+        "--skip-nexus",
+        action="store_true",
+        help="Skip building the Nexus Mods archive",
+    )
     return parser
 
 
@@ -527,10 +625,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         nexus_web_mod_id=args.nexus_web_mod_id,
         tag_message_file=args.tag_message_file,
         github_output=args.github_output,
+        skip_github=args.skip_github,
+        skip_nexus=True if args.skip_nexus else None,
     )
     print(
         f"Prepared {manifest['archive_name']} "
-        f"(GitHub SHA-256: {manifest['sha256']}, Nexus SHA-256: {manifest['nexus_sha256']})"
+        f"(GitHub SHA-256: {manifest['sha256'] or 'skipped'}, "
+        f"Nexus SHA-256: {manifest['nexus_sha256'] or 'skipped'})"
     )
     return 0
 

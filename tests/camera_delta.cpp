@@ -824,5 +824,41 @@ int main() {
         if (a4b.clearHudState || a4b.clearJitterTracking || !a4b.recordValidHudMask) return 174;
     }
 
+    // 45. shouldResetTemporalEval: steady-state frame does not reset, while each
+    // confirmed discontinuity (cameraReset, sceneCut, originReanchor, teleportHold,
+    // cameraFallback / recovery) forces a temporal history reset.
+    {
+        if (edpe::shouldResetTemporalEval({false, false, false, false, false})) return 175;
+        if (!edpe::shouldResetTemporalEval({true,  false, false, false, false})) return 176;
+        if (!edpe::shouldResetTemporalEval({false, true,  false, false, false})) return 177;
+        if (!edpe::shouldResetTemporalEval({false, false, true,  false, false})) return 178;
+        if (!edpe::shouldResetTemporalEval({false, false, false, true,  false})) return 179;
+        if (!edpe::shouldResetTemporalEval({false, false, false, false, true })) return 180;
+    }
+
+    // 46. hasFreshSceneJitter: upstream Cobra hook injections count as fresh jitter
+    // even when cb1WritesThisEval == 0, while CB1/scene fallback rules remain intact
+    // when upstreamInjectedDraws == 0.
+    {
+        if (!edpe::hasFreshSceneJitter(true,  0u, 0u, 63u)) return 181;
+        if (!edpe::hasFreshSceneJitter(false, 0u, 0u,  1u)) return 182;
+        if ( edpe::hasFreshSceneJitter(true,  0u, 5u,  0u)) return 183;
+        if (!edpe::hasFreshSceneJitter(true,  2u, 0u,  0u)) return 184;
+        if ( edpe::hasFreshSceneJitter(false, 2u, 0u,  0u)) return 185;
+        if (!edpe::hasFreshSceneJitter(false, 0u, 3u,  0u)) return 186;
+    }
+
+    // 47. resolveOnFootActive: Status.json OnFoot always wins; valid ship/SRV clears stale
+    // 300-frame visor history immediately; lagging/missing Status.json falls back to visor.
+    {
+        if (!edpe::resolveOnFootActive(true,  true,  false, false, false)) return 187;
+        if (!edpe::resolveOnFootActive(true,  true,  true,  false, false)) return 188;
+        if (!edpe::resolveOnFootActive(false, false, false, false, true )) return 189;
+        if (!edpe::resolveOnFootActive(true,  false, false, false, true )) return 190;
+        if ( edpe::resolveOnFootActive(true,  false, true,  false, true )) return 191;
+        if ( edpe::resolveOnFootActive(true,  false, false, true,  true )) return 192;
+        if ( edpe::resolveOnFootActive(false, false, false, false, false)) return 193;
+    }
+
     return 0;
 }
