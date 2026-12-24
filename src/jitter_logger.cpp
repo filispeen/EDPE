@@ -28,7 +28,7 @@ JitterLogger::~JitterLogger() {
 }
 
 void JitterLogger::ensureWorkerStarted() {
-    if (!Config::instance().devMode || !running_.load(std::memory_order_relaxed)) {
+    if (!Config::instance().isDevModeEnabled() || !running_.load(std::memory_order_relaxed)) {
         return;
     }
     std::lock_guard<std::mutex> lock(workerStartMutex_);
@@ -53,7 +53,7 @@ void JitterLogger::shutdown() {
 
 void JitterLogger::setLoggingEnabled(bool enabled) {
     enabled_.store(enabled, std::memory_order_relaxed);
-    if (enabled && Config::instance().devMode) {
+    if (enabled && Config::instance().isDevModeEnabled()) {
         ensureWorkerStarted();
     } else if (!enabled) {
         AcquireSRWLockExclusive(&cvLock_);
@@ -64,7 +64,7 @@ void JitterLogger::setLoggingEnabled(bool enabled) {
 }
 
 bool JitterLogger::isLoggingEnabled() const {
-    return Config::instance().devMode && enabled_.load(std::memory_order_relaxed);
+    return Config::instance().isDevModeEnabled() && enabled_.load(std::memory_order_relaxed);
 }
 
 void JitterLogger::setSampleInterval(uint32_t everyNFrames) {
@@ -87,7 +87,7 @@ uint32_t JitterLogger::getFlushIntervalMs() const {
 }
 
 bool JitterLogger::shouldSampleFrame(unsigned long long frame, bool forceOnAnomaly) const {
-    if (!Config::instance().devMode || !enabled_.load(std::memory_order_relaxed)) {
+    if (!Config::instance().isDevModeEnabled() || !enabled_.load(std::memory_order_relaxed)) {
         return false;
     }
     if (forceOnAnomaly) {
@@ -134,7 +134,7 @@ void JitterLogger::pushFrame(const JitterFrameLog& log) {
 }
 
 void JitterLogger::flush() {
-    if (!Config::instance().devMode) {
+    if (!Config::instance().isDevModeEnabled()) {
         return;
     }
     ensureWorkerStarted();
@@ -145,7 +145,7 @@ void JitterLogger::flush() {
 }
 
 void JitterLogger::clearFile() {
-    if (!Config::instance().devMode) {
+    if (!Config::instance().isDevModeEnabled()) {
         return;
     }
     const std::wstring path = getLogFilePath();
@@ -199,7 +199,7 @@ std::wstring JitterLogger::getLogFilePath() const {
 }
 
 void JitterLogger::workerThreadLoop() {
-    if (!Config::instance().devMode) {
+    if (!Config::instance().isDevModeEnabled()) {
         return;
     }
     const std::wstring path = getLogFilePath();
@@ -235,7 +235,7 @@ void JitterLogger::workerThreadLoop() {
         }
 
         flushRequested_.store(false, std::memory_order_relaxed);
-        if (!Config::instance().devMode) {
+        if (!Config::instance().isDevModeEnabled()) {
             readIdx_.store(writeIdx_.load(std::memory_order_relaxed), std::memory_order_release);
             continue;
         }
@@ -294,7 +294,7 @@ void JitterLogger::workerThreadLoop() {
     }
 
     // Flush remainder before thread exits
-    if (!Config::instance().devMode) {
+    if (!Config::instance().isDevModeEnabled()) {
         return;
     }
     const uint32_t w = writeIdx_.load(std::memory_order_acquire);

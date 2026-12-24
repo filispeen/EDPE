@@ -2266,7 +2266,7 @@ struct Gpu01HardwareTimer {
     }
 
     void onFrameEnd(ID3D11DeviceContext* ctx, unsigned long long frame) {
-        const bool active = edpe::Config::instance().devMode && edpe::Profiler::instance().isEnabled();
+        const bool active = edpe::Config::instance().isDevModeEnabled() && edpe::Profiler::instance().isEnabled();
         s_gpu01_timer_active.store(active, std::memory_order_relaxed);
         auto& slot = ring[writeIdx];
         if (slot.open && activeContext) {
@@ -4227,7 +4227,7 @@ static inline void recordPhaseAuditLocked(const float* jitteredProj16, const edp
     s_phase_audit_last_valid.store(res.valid, std::memory_order_relaxed);
     s_phase_audit_last_ok.store(res.matched, std::memory_order_relaxed);
     s_phase_audit_last_err_ndc.store(res.maxAbsError, std::memory_order_relaxed);
-    if (res.valid && !res.matched && edpe::Config::instance().devMode) {
+    if (res.valid && !res.matched && edpe::Config::instance().isDevModeEnabled()) {
         static std::atomic<unsigned> s_mismatch_log_budget{16};
         if (s_mismatch_log_budget.load(std::memory_order_relaxed) > 0 &&
             s_mismatch_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -6578,7 +6578,7 @@ HudDrawResult observeHudDrawImpl(ID3D11DeviceContext* context, char kind, UINT i
         }
         if (!isCandidateHudGlassOrStencilVs(vs_hash)) {
             const auto& cfgFast = edpe::Config::instance();
-            if (!(hud_first_match_seen && (cfgFast.devMode || !cfgFast.customHudAllowlist.empty()))) {
+            if (!(hud_first_match_seen && (cfgFast.isDevModeEnabled() || !cfgFast.customHudAllowlist.empty()))) {
                 return HudDrawResult::None;
             }
         }
@@ -6718,7 +6718,7 @@ HudDrawResult observeHudDrawImpl(ID3D11DeviceContext* context, char kind, UINT i
                     EdpeLog(cuMsg);
                 }
             }
-        } else if (cfg.devMode && vs_hash != 0 && ps_hash != 0 &&
+        } else if (cfg.isDevModeEnabled() && vs_hash != 0 && ps_hash != 0 &&
                    !edpe::edhm_hud::isExplicitlyExcludedWorldVs(vs_hash)) {
             struct UnmatchedPair { uint64_t vs; uint64_t ps; };
             static UnmatchedPair s_dev_unmatched[32]{};
@@ -8153,7 +8153,7 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
                                 return true;
                             }
                         }
-                    } else if (edpe::Config::instance().devMode) {
+                    } else if (edpe::Config::instance().isDevModeEnabled()) {
                         static unsigned s_pass53_target_fail_logs = 0;
                         if (s_pass53_target_fail_logs < 4) {
                             ++s_pass53_target_fail_logs;
@@ -8167,7 +8167,7 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
                         }
                     }
                 }
-            } else if (edpe::Config::instance().devMode) {
+            } else if (edpe::Config::instance().isDevModeEnabled()) {
                 static unsigned s_pass53_srv_fail_logs = 0;
                 if (s_pass53_srv_fail_logs < 8) {
                     const bool rtvEqBb = (rtvRes && rtvRes.Get() == bbRes);
@@ -8190,7 +8190,7 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
                     }
                 }
             }
-        } else if (edpe::Config::instance().devMode && wantUpscale && !s_upscale_evaluated_this_frame &&
+        } else if (edpe::Config::instance().isDevModeEnabled() && wantUpscale && !s_upscale_evaluated_this_frame &&
                    count >= 3 && count <= 6 && instance_count == 1) {
             static unsigned s_pass53_gate_fail_logs = 0;
             if (s_pass53_gate_fail_logs < 4) {
@@ -11639,7 +11639,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
     UINT subresource, D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE* mapped) {
     const MapFn forward = resolveOriginalMap(context);
     const bool mem01Read =
-        edpe::Config::instance().devMode &&
+        edpe::Config::instance().isDevModeEnabled() &&
         (type == D3D11_MAP_READ || type == D3D11_MAP_READ_WRITE);
     LARGE_INTEGER mem01T0{}, mem01T1{};
     if (mem01Read) QueryPerformanceCounter(&mem01T0);
@@ -13574,7 +13574,7 @@ void STDMETHODCALLTYPE observedUpdateSubresource(ID3D11DeviceContext* context,
                                 cbBytes - headerBytes);
                         }
                         if (forward) {
-                            const bool mem01Dev = edpe::Config::instance().devMode;
+                            const bool mem01Dev = edpe::Config::instance().isDevModeEnabled();
                             LARGE_INTEGER mem01T0{}, mem01T1{};
                             if (mem01Dev) QueryPerformanceCounter(&mem01T0);
                             forward(context, pDstResource, DstSubresource, pDstBox, patchedBuf, SrcRowPitch, SrcDepthPitch);
@@ -13590,7 +13590,7 @@ void STDMETHODCALLTYPE observedUpdateSubresource(ID3D11DeviceContext* context,
         }
     }
     if (forward) {
-        const bool mem01Dev = edpe::Config::instance().devMode;
+        const bool mem01Dev = edpe::Config::instance().isDevModeEnabled();
         LARGE_INTEGER mem01T0{}, mem01T1{};
         if (mem01Dev) QueryPerformanceCounter(&mem01T0);
         forward(context, pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
@@ -14164,7 +14164,7 @@ void logCameraDelta(unsigned long long frame, bool parsed, const edpe::CameraPro
 
 // Called at the first scene-MRT bind of a frame: retain the VS slot-1 buffer.
 void takeCameraDeltaSource(ID3D11DeviceContext* context, unsigned long long frame) {
-    if (!edpe::Config::instance().devMode || edpe::UpscalerManager::instance().isReconstructionActive()) return;
+    if (!edpe::Config::instance().isDevModeEnabled() || edpe::UpscalerManager::instance().isReconstructionActive()) return;
     if (camera_delta_disabled || camera_delta_source || camera_delta_taken_frame == frame) return;
     camera_delta_taken_frame = frame;
     ID3D11Buffer* buffer = nullptr;
@@ -14395,7 +14395,7 @@ void queueMotionColor(ID3D11DeviceContext* context, unsigned long long frame) {
 
 static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context, unsigned long long current_frame) {
     const auto& cfg = edpe::Config::instance();
-    const bool wantDebugView = cfg.devMode && s_gbuffer_debug_view.load(std::memory_order_relaxed);
+    const bool wantDebugView = cfg.isDevModeEnabled() && s_gbuffer_debug_view.load(std::memory_order_relaxed);
     const bool wantReactive = cfg.gbufferReactiveMaskEnabled &&
                               edpe::UpscalerManager::instance().isReconstructionActive();
     const bool wantSpecularAa = cfg.gbufferSpecularAaEnabled;
@@ -15485,7 +15485,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     auto& upscaler = edpe::UpscalerManager::instance();
     const bool upscale_active = upscaler.isReconstructionActive();
     const bool fg_active = edpe::FgRuntime::instance().isMotionNeeded();
-    const bool motion_class_debug = edpe::Config::instance().devMode && s_motion_class_debug_view.load(std::memory_order_relaxed);
+    const bool motion_class_debug = edpe::Config::instance().isDevModeEnabled() && s_motion_class_debug_view.load(std::memory_order_relaxed);
     const bool debug_view_active = s_jitter_debug_view.load(std::memory_order_relaxed) ||
                                    s_hud_debug_view.load(std::memory_order_relaxed) ||
                                    motion_class_debug;
@@ -15660,7 +15660,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             const bool ldrAvailable = (preserveUi && ldrCandidate != nullptr);
             rawColorChoice = ldrAvailable ? ldrCandidate : presentBackbuffer;
             static unsigned long long s_native_src_log = ~0ull;
-            if (edpe::Config::instance().devMode && (s_native_src_log == ~0ull || frame >= s_native_src_log + 300)) {
+            if (edpe::Config::instance().isDevModeEnabled() && (s_native_src_log == ~0ull || frame >= s_native_src_log + 300)) {
                 s_native_src_log = frame;
                 wchar_t msg[224];
                 swprintf_s(msg,
@@ -16255,7 +16255,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     const float prev_jx = eval_reset ? 0.0f : s_prev_eval_jitter_x;
     const float prev_jy = eval_reset ? 0.0f : s_prev_eval_jitter_y;
 
-    const bool want_motion_class_debug = edpe::Config::instance().devMode && s_motion_class_debug_view.load(std::memory_order_relaxed);
+    const bool want_motion_class_debug = edpe::Config::instance().isDevModeEnabled() && s_motion_class_debug_view.load(std::memory_order_relaxed);
     const bool need_motion = upscale_active ||
                              s_jitter_debug_view.load(std::memory_order_relaxed) ||
                              want_motion_class_debug ||
@@ -17316,7 +17316,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             // Pass 54 2D UI (Main Menu, Starport Services, ESC Menu, On-Foot HUD) has already been
             // drawn to the backbuffer (critical when Pass 53 is missed under Proton/Wine on Linux).
             const bool allowBackbufferWrite = evaluatedAtPass53 || chosenIsBackbuffer;
-            if (!evaluatedAtPass53 && !chosenIsBackbuffer && edpe::Config::instance().devMode) {
+            if (!evaluatedAtPass53 && !chosenIsBackbuffer && edpe::Config::instance().isDevModeEnabled()) {
                 static bool s_logged_pass53_miss = false;
                 if (!s_logged_pass53_miss) {
                     s_logged_pass53_miss = true;
@@ -18139,7 +18139,7 @@ void renderHudDebugView(ID3D11DeviceContext* context, unsigned long long rendere
 }
 
 void renderGBufferDebugView(ID3D11DeviceContext* context, unsigned long long rendered, ID3D11Texture2D* backbuffer) {
-    if (!context || !backbuffer || !edpe::Config::instance().devMode) return;
+    if (!context || !backbuffer || !edpe::Config::instance().isDevModeEnabled()) return;
     if (!s_gbuffer_debug_view.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::recursive_mutex> sceneLock(g_scene_ctx_mutex);
     const UINT sceneW = s_observed_scene_width.load(std::memory_order_relaxed);
@@ -18237,8 +18237,8 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
         upscale_active ||
         s_jitter_debug_view.load(std::memory_order_relaxed) ||
         s_hud_debug_view.load(std::memory_order_relaxed) ||
-        (edpe::Config::instance().devMode && s_motion_class_debug_view.load(std::memory_order_relaxed)) ||
-        (edpe::Config::instance().devMode && s_gbuffer_debug_view.load(std::memory_order_relaxed)) ||
+        (edpe::Config::instance().isDevModeEnabled() && s_motion_class_debug_view.load(std::memory_order_relaxed)) ||
+        (edpe::Config::instance().isDevModeEnabled() && s_gbuffer_debug_view.load(std::memory_order_relaxed)) ||
         edpe::Config::instance().gbufferSpecularAaEnabled ||
         edpe::FgRuntime::instance().isMotionNeeded();
     const auto current_frame = last_present_frame.load(std::memory_order_relaxed);
@@ -19441,7 +19441,7 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
     if (immediate) {
         postLock.lock();
     }
-    const bool vis02DevMode = edpe::Config::instance().devMode;
+    const bool vis02DevMode = edpe::Config::instance().isDevModeEnabled();
     const bool vis02R24G8 = isVis02R24G8Active();
     const bool gpu01Active = immediate && s_gpu01_timer_active.load(std::memory_order_relaxed);
     const bool gpu05Amortize = immediate && s_gpu05_amortize_enabled.load(std::memory_order_relaxed);
@@ -19568,7 +19568,7 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
     if (immediate) {
         postLock.lock();
     }
-    const bool vis02DevMode = edpe::Config::instance().devMode;
+    const bool vis02DevMode = edpe::Config::instance().isDevModeEnabled();
     const bool vis02R24G8 = isVis02R24G8Active();
     const bool gpu01Active = immediate && s_gpu01_timer_active.load(std::memory_order_relaxed);
     const bool gpu05Amortize = immediate && s_gpu05_amortize_enabled.load(std::memory_order_relaxed);
@@ -19985,7 +19985,7 @@ void STDMETHODCALLTYPE observedRSSetState(
         s_primary_shadow_state.invalidateRs();
     }
 
-    const bool devMode = edpe::Config::instance().devMode;
+    const bool devMode = edpe::Config::instance().isDevModeEnabled();
     const bool statsActive = s_state_bind_stats_active.load(std::memory_order_relaxed);
     if (!statsActive && !devMode) return;
     if (isPrimary) {
@@ -20025,7 +20025,7 @@ void STDMETHODCALLTYPE observedCopySubresourceRegion(
         guardVis02ShadowCopy(L"CopySubresourceRegion", pDstResource, pSrcResource)) {
         return;
     }
-    const bool mem01Dev = edpe::Config::instance().devMode;
+    const bool mem01Dev = edpe::Config::instance().isDevModeEnabled();
     LARGE_INTEGER mem01T0{}, mem01T1{};
     if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     if (forward) {
@@ -20055,7 +20055,7 @@ void STDMETHODCALLTYPE observedCopyResource(
         guardVis02ShadowCopy(L"CopyResource", pDstResource, pSrcResource)) {
         return;
     }
-    const bool mem01Dev = edpe::Config::instance().devMode;
+    const bool mem01Dev = edpe::Config::instance().isDevModeEnabled();
     LARGE_INTEGER mem01T0{}, mem01T1{};
     if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     if (forward) {
@@ -20170,7 +20170,7 @@ void STDMETHODCALLTYPE observedClearState(ID3D11DeviceContext* context) {
             s_vis02_saved_orig_rs.Reset();
             s_vis02_rs_swapped = false;
         }
-        if (edpe::Config::instance().devMode || isVis02R24G8Active() ||
+        if (edpe::Config::instance().isDevModeEnabled() || isVis02R24G8Active() ||
             s_gpu01_timer_active.load(std::memory_order_relaxed) ||
             s_gpu05_amortize_enabled.load(std::memory_order_relaxed) ||
             s_gpu05_amortizer.inSunShadow) {
@@ -20633,7 +20633,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         edpe::UpscalerManager::instance().setFsrVelocityFactor(cfg.fsrVelocityFactor);
         edpe::JitterLogger::instance().setSampleInterval(cfg.jitterLogInterval);
         edpe::JitterLogger::instance().setFlushIntervalMs(cfg.jitterLogFlushMs);
-        edpe::JitterLogger::instance().setLoggingEnabled(cfg.devMode && cfg.jitterLogEnabled);
+        edpe::JitterLogger::instance().setLoggingEnabled(cfg.isDevModeEnabled() && cfg.jitterLogEnabled);
 
         // Backend ids: 1 DLSS, 2 AMD FSR 3.1.2, 3 Modded TAA, 4 TAA, 5 AMD FSR 4.1.2, 6 DittoSR, 7 Intel XeSS.
         if (cfg.upscalerBackend >= 1 && cfg.upscalerBackend <= 7) {
@@ -20922,7 +20922,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
     }
     if (!(flags & DXGI_PRESENT_TEST) && observed_swap_chain == swap_chain) {
         s_primary_shadow_state.invalidate();
-        const bool bindStatsActive = edpe::Config::instance().devMode || edpe::Profiler::instance().isEnabled();
+        const bool bindStatsActive = edpe::Config::instance().isDevModeEnabled() || edpe::Profiler::instance().isEnabled();
         s_state_bind_stats_active.store(bindStatsActive, std::memory_order_relaxed);
         bool stateFilterActive = edpe::Config::instance().stateFilterEnabled;
         if (stateFilterActive && detectThirdPartyD3d11Overlay()) {
@@ -20951,7 +20951,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             s_state_bind_stats_frames = 0u;
             (void)s_primary_shadow_state.takeBindStats();
         }
-        if (edpe::Config::instance().devMode) {
+        if (edpe::Config::instance().isDevModeEnabled()) {
             mem01OnPresent(frame);
         }
         rearmContextHooks();
@@ -20972,7 +20972,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                 if (!s_upscale_evaluated_this_frame &&
                     (edpe::UpscalerManager::instance().isReconstructionActive() ||
                      debug_view_active || hud_debug_active ||
-                     (edpe::Config::instance().devMode && s_motion_class_debug_view.load(std::memory_order_relaxed)) ||
+                     (edpe::Config::instance().isDevModeEnabled() && s_motion_class_debug_view.load(std::memory_order_relaxed)) ||
                      edpe::FgRuntime::instance().isMotionNeeded())) {
                     tryTemporalUpscale(context, rendered_frame, backbuffer.Get());
                 }
@@ -20982,10 +20982,10 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                 if (hud_debug_active) {
                     renderHudDebugView(context, rendered_frame, backbuffer.Get());
                 }
-                if (edpe::Config::instance().devMode && s_motion_class_debug_view.load(std::memory_order_relaxed)) {
+                if (edpe::Config::instance().isDevModeEnabled() && s_motion_class_debug_view.load(std::memory_order_relaxed)) {
                     renderMotionClassDebugView(context, rendered_frame, backbuffer.Get());
                 }
-                if (edpe::Config::instance().devMode && s_gbuffer_debug_view.load(std::memory_order_relaxed)) {
+                if (edpe::Config::instance().isDevModeEnabled() && s_gbuffer_debug_view.load(std::memory_order_relaxed)) {
                     renderGBufferDebugView(context, rendered_frame, backbuffer.Get());
                 }
                 s_hud_mask_latest_draws.store(s_hud_draws_replayed_frame, std::memory_order_relaxed);
@@ -21120,7 +21120,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                 EdpeLog(line.c_str());
             }
         }
-        if (edpe::Config::instance().devMode && edpe::UpscalerManager::instance().isReconstructionActive()) {
+        if (edpe::Config::instance().isDevModeEnabled() && edpe::UpscalerManager::instance().isReconstructionActive()) {
             // HUD diagnostics: one summary line per 60 frames, plus detailed per-shader-pair
             // blink diagnostics ("HUD BLINK DIAG") on any frame where total or per-pair HUD draws
             // change, a draw is declined, hooks are overwritten, or evaluation stage changes.
@@ -21369,7 +21369,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             }
             static ULONGLONG s_last_hook_diag_ms = 0;
             const ULONGLONG nowTick = GetTickCount64();
-            if (edpe::Config::instance().devMode && hookMgr.isViewRefreshHooked() &&
+            if (edpe::Config::instance().isDevModeEnabled() && hookMgr.isViewRefreshHooked() &&
                 nowTick - s_last_hook_diag_ms >= 5000ull) {
                 s_last_hook_diag_ms = nowTick;
                 const uint64_t rFaults = win.readFaultsTotal.load(std::memory_order_relaxed);
@@ -21435,7 +21435,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             edpe::JitterLogger::instance().pushFrame(jlog);
         }
     }
-    const bool devModeEnabled = edpe::Config::instance().devMode;
+    const bool devModeEnabled = edpe::Config::instance().isDevModeEnabled();
     const bool periodicInterval =
         (observed_swap_chain == swap_chain) &&
         (frame == 1024 || (devModeEnabled && frame % 1024 == 0));
@@ -22699,7 +22699,7 @@ void ContextCensusApplyTaaSettings() {
     ts.baseGamma = cfg.taaBaseGamma;
     ts.lockMaxGamma = cfg.taaLockMaxGamma;
     ts.rcasSharpness = cfg.taaRcasSharpness;
-    ts.debugView = cfg.devMode ? std::clamp(cfg.taaDebugView, 0, 4) : 0;
+    ts.debugView = cfg.isDevModeEnabled() ? std::clamp(cfg.taaDebugView, 0, 4) : 0;
     edpe::UpscalerManager::instance().setTaaSettings(ts);
     ContextCensusRefreshMipLodBias();
 }
@@ -22713,7 +22713,7 @@ void ContextCensusApplyDittoSrSettings() {
     ds.sharpenMode = cfg.dittoSrSharpenMode;
     ds.antiShimmer = cfg.dittoSrAntiShimmer;
     ds.history10Bit = cfg.dittoSrHistory10Bit;
-    ds.debugView = cfg.devMode ? std::clamp(cfg.dittoSrDebugView, 0, 4) : 0;
+    ds.debugView = cfg.isDevModeEnabled() ? std::clamp(cfg.dittoSrDebugView, 0, 4) : 0;
     edpe::UpscalerManager::instance().setDittoSrSettings(ds);
 }
 
@@ -23124,7 +23124,7 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
                 original_rs_set_state.store(entry.orig_rs_set_state, std::memory_order_release);
             }
         }
-        if (edpe::Config::instance().devMode ||
+        if (edpe::Config::instance().isDevModeEnabled() ||
             edpe::Config::instance().shadowAtlasPrecisionActive != 0) {
             void* fwdCopySubres = nullptr;
             if (vtHook->hook(context, kCopySubresourceRegion,
@@ -23423,7 +23423,7 @@ void ContextCensusOnResourceCreated(ID3D11Resource* resource) {
     invalidateCachedResource(resource);
     s_weapon_motion.invalidateObservedVb0(resource);
     s_station_opt_shadow_tracker.onResourceCreated(resource);
-    if (edpe::Config::instance().devMode) {
+    if (edpe::Config::instance().isDevModeEnabled()) {
         mem01InvalidateResourceCacheEntry(resource);
     }
 }
@@ -23433,7 +23433,7 @@ void ContextCensusMem01SetPostSwapChain(bool active) {
 }
 
 void ContextCensusMem01RecordCreateShader(uint8_t stageKind, size_t bytecodeBytes, double ms) {
-    if (!edpe::Config::instance().devMode) return;
+    if (!edpe::Config::instance().isDevModeEnabled()) return;
     edpe::mem01::StutterCallKind kind = edpe::mem01::StutterCallKind::CreateVS;
     if (stageKind == 1u) {
         kind = edpe::mem01::StutterCallKind::CreatePS;
@@ -23463,7 +23463,7 @@ void ContextCensusMem01RecordCreateShader(uint8_t stageKind, size_t bytecodeByte
 }
 
 void ContextCensusMem01RecordCreateTexture2D(const D3D11_TEXTURE2D_DESC& desc, double ms) {
-    if (!edpe::Config::instance().devMode) return;
+    if (!edpe::Config::instance().isDevModeEnabled()) return;
     edpe::mem01::SpikeKey sk{};
     sk.kind = edpe::mem01::StutterCallKind::CreateTex2D;
     sk.dimA = desc.Width;
@@ -23487,7 +23487,7 @@ void ContextCensusMem01RecordCreateTexture2D(const D3D11_TEXTURE2D_DESC& desc, d
 }
 
 void ContextCensusMem01RecordCreateBuffer(const D3D11_BUFFER_DESC& desc, double ms) {
-    if (!edpe::Config::instance().devMode) return;
+    if (!edpe::Config::instance().isDevModeEnabled()) return;
     const bool postSC = s_mem01_post_swap_chain.load(std::memory_order_acquire);
     const bool edpeInternal = mem01IsEdpeInternal();
     edpe::mem01::SpikeKey sk{};

@@ -121,7 +121,7 @@ HRESULT STDMETHODCALLTYPE observedCreateBuffer(ID3D11Device* device,
     ID3D11Buffer** buffer) {
     const auto* entry = findDeviceVTableEntry(device);
     const auto forward = entry ? entry->create_buffer.load(std::memory_order_acquire) : nullptr;
-    const bool mem01Dev = edpe::Config::instance().devMode;
+    const bool mem01Dev = edpe::Config::instance().isDevModeEnabled();
     LARGE_INTEGER mem01T0{}, mem01T1{};
     if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     const HRESULT result = forward ? forward(device, desc, initialData, buffer) : E_FAIL;
@@ -151,7 +151,7 @@ HRESULT STDMETHODCALLTYPE observedCreateTexture2D(ID3D11Device* device,
         s_vis02_view_hooks_ready.load(std::memory_order_acquire) &&
         edpe::vis02::shouldPromoteShadowAtlas(*desc, activeMode);
 
-    const bool mem01Dev = edpe::Config::instance().devMode;
+    const bool mem01Dev = edpe::Config::instance().isDevModeEnabled();
     LARGE_INTEGER mem01T0{}, mem01T1{};
     if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     HRESULT result = E_FAIL;
@@ -205,7 +205,7 @@ HRESULT STDMETHODCALLTYPE observedCreateTexture2D(ID3D11Device* device,
             edpe::cobra_render_scale::LiveRenderScaleHook::tryRestoreEyeAdaptOnCreateTexture2D(
                 device, desc, *texture);
         }
-        if (edpe::Config::instance().devMode && desc) {
+        if (edpe::Config::instance().isDevModeEnabled() && desc) {
             const edpe::vis02::Texture2DProbeDesc probeDesc{
                 desc->Width,
                 desc->Height,
@@ -336,7 +336,7 @@ HRESULT STDMETHODCALLTYPE observedCreateVertexShader(ID3D11Device* device,
     const auto* entry = findDeviceVTableEntry(device);
     const auto forward = entry ? entry->create_vertex_shader.load(std::memory_order_acquire) : nullptr;
     if (!forward) return E_FAIL;
-    const bool mem01Dev = edpe::Config::instance().devMode;
+    const bool mem01Dev = edpe::Config::instance().isDevModeEnabled();
     LARGE_INTEGER mem01T0{}, mem01T1{};
     if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     const HRESULT result = forward(device, bytecode, size, linkage, shader);
@@ -470,7 +470,7 @@ std::wstring getShaderDumpDir() {
 void maybeDumpDevShader(edpe::ShaderDumpStage stage, uint64_t hash,
     const void* bytecode, SIZE_T size) {
     const auto& cfg = edpe::Config::instance();
-    if (!bytecode || size == 0 || !cfg.devMode || cfg.devDumpShaders.empty()) {
+    if (!bytecode || size == 0 || !cfg.isDevModeEnabled() || cfg.devDumpShaders.empty()) {
         return;
     }
 
@@ -556,7 +556,7 @@ HRESULT STDMETHODCALLTYPE observedCreatePixelShader(ID3D11Device* device,
     const auto* entry = findDeviceVTableEntry(device);
     const auto forward = entry ? entry->create_pixel_shader.load(std::memory_order_acquire) : nullptr;
     if (!forward) return E_FAIL;
-    const bool mem01Dev = edpe::Config::instance().devMode;
+    const bool mem01Dev = edpe::Config::instance().isDevModeEnabled();
     LARGE_INTEGER mem01T0{}, mem01T1{};
     if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     const HRESULT result = forward(device, bytecode, size, linkage, shader);
@@ -596,7 +596,7 @@ HRESULT STDMETHODCALLTYPE observedCreateComputeShader(ID3D11Device* device,
     ID3D11ComputeShader** shader) {
     const auto* entry = findDeviceVTableEntry(device);
     const auto forward = entry ? entry->create_compute_shader.load(std::memory_order_acquire) : nullptr;
-    const bool mem01Dev = edpe::Config::instance().devMode;
+    const bool mem01Dev = edpe::Config::instance().isDevModeEnabled();
     LARGE_INTEGER mem01T0{}, mem01T1{};
     if (mem01Dev) QueryPerformanceCounter(&mem01T0);
     const HRESULT result = forward ? forward(device, bytecode, size, linkage, shader) : E_FAIL;

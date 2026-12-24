@@ -1828,7 +1828,7 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
     telemetry_.d3d12CopyMs = lastCopyMs_;
     telemetry_.d3d12PrepareMs = lastPrepareMs_;
     telemetry_.bridgeCpuWaitCount = presenter_.bridge().cpuWaitCount();
-    if (presentedOk && (Config::instance().devMode || Profiler::instance().isEnabled())) {
+    if (presentedOk && (Config::instance().isDevModeEnabled() || Profiler::instance().isEnabled())) {
         if (profWindowFrames_ == 0u) {
             profWindowStartCpuWaits_ = telemetry_.bridgeCpuWaitCount;
             profWindowPrepareMsSum_ = 0.0;

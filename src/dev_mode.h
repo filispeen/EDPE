@@ -53,4 +53,18 @@ constexpr int sanitizeUiActiveTab(int activeTab, bool devModeEnabled) noexcept {
         : kUiTabUpscaling;
 }
 
+// Centralized runtime gate for DEV-only boolean toggles and debug views.
+// Guarantees that debug modes stay strictly inactive when DEV != 1, even if
+// legacy debug keys remain present in edpe.ini.
+constexpr bool isDevFeatureActive(bool devModeEnabled, bool configuredEnabled) noexcept {
+    return devModeEnabled && configuredEnabled;
+}
+
+constexpr int effectiveDevDebugView(bool devModeEnabled, int configuredView, int maxView) noexcept {
+    if (!devModeEnabled || configuredView <= 0 || maxView <= 0) {
+        return 0;
+    }
+    return (configuredView > maxView) ? maxView : configuredView;
+}
+
 } // namespace edpe

@@ -839,7 +839,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         tryRecoverFlipSwapChainAfterFullscreen(swap_chain, tbl, preExclusiveFs);
     }
     const auto frame = present_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (frame <= 8 || (edpe::Config::instance().devMode && frame <= 32768 && frame % 1024 == 0)) {
+    if (frame <= 8 || (edpe::Config::instance().isDevModeEnabled() && frame <= 32768 && frame % 1024 == 0)) {
         logContextDispatch(swap_chain, frame);
     }
     edpe::PerfTracker::instance().onPresentStart(swap_chain);
@@ -853,7 +853,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
             cfgForCompat.structuralHudMatch);
         edpe::mod_compat::logModEcosystemOnce();
     }
-    if (edpe::isRunningUnderWine() && edpe::Config::instance().devMode && (frame % 300) == 0) {
+    if (edpe::isRunningUnderWine() && edpe::Config::instance().isDevModeEnabled() && (frame % 300) == 0) {
         const uint64_t queries = s_plat01_vram_query_count.exchange(0u, std::memory_order_relaxed);
         const uint64_t rawBudgetMB = s_plat01_last_budget_bytes.load(std::memory_order_relaxed) / (1024ULL * 1024ULL);
         const uint64_t adjBudgetMB = s_plat01_last_adjusted_budget_bytes.load(std::memory_order_relaxed) / (1024ULL * 1024ULL);
