@@ -40,10 +40,10 @@ Only open items appear here. Shipped subsystems and resolved gates (`ENG-01`, `G
 
 | ID | Title | Domain | Layer | Priority | Win / Proton | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `ENG-02` | Light-grid cluster builder cache (20-slot per-context LRU state-swap) | Engine / CPU | `Cobra` | Tier 1 | Win + Proton | `RESEARCH_GATE` |
+| `ENG-02` | Light-grid cluster builder cache (20-slot per-context LRU state-swap) | Engine / CPU | `Cobra` | Tier 1 | Win + Proton | `READY_FOR_PROFILING` |
 | `MEM-03` | Cross-platform `IDXGIAdapter::GetDesc` `DedicatedVideoMemory` budget cap | VRAM / Memory | `D3D11/DXGI` | Tier 1 | Win + Proton | `CANDIDATE` |
 | `MEM-04` | Idle VRAM release for auxiliary `UiLayer`, map-AA, and diagnostic surfaces | VRAM / Memory | `D3D11` | Tier 1 | Win + Proton | `CANDIDATE` |
-| `ENG-03` | Hardware-tiered `StreamLoad` / `fRes` pool boost and refresh-aware completion pump | Engine / Streaming | `Cobra` | Tier 1 | Win + Proton | `RESEARCH_GATE` |
+| `ENG-03` | Hardware-tiered `StreamLoad` / `fRes` pool boost and refresh-aware completion pump | Engine / Streaming | `Cobra` | Tier 1 | Win + Proton | `READY_FOR_PROFILING` |
 | `CPU-02` | Single-load `Draw*` fast path and structural refusal stand-down | CPU / Hook Overhead | `D3D11` | Tier 2 | Win + Proton | `CANDIDATE` |
 | `CPU-03` | Split atomic epochs in `ContextShadowState` and DSV-generation memoization | CPU / Hook Overhead | `D3D11` | Tier 2 | Win + Proton | `CANDIDATE` |
 | `GPU-09` | Unified frame-level `TIMESTAMP_DISJOINT` domain and 1-in-16 overlay sub-sampling | GPU / Telemetry | `D3D11` | Tier 2 | Win + Proton | `CANDIDATE` |
@@ -59,10 +59,20 @@ Only open items appear here. Shipped subsystems and resolved gates (`ENG-01`, `G
 
 #### `ENG-02`: Light-grid cluster builder cache (20-slot per-context LRU state-swap)
 
-- Layer: `Cobra` | Platform: Windows + Linux/Proton.
-- Evidence: `[INFERRED: Cobra fragment-culling light-grid cluster builder uses a 1-slot camera-matrix memo that thrashes under 8-frame Halton TAA/upscaler jitter]` / `[HYPOTHESIS: needs profiling]` (requires ETW/WPA trace on build `337764` in Scene A/B).
-- Architecture: Resolve the light-grid cluster builder via [src/rva\_resolver.h](https://www.google.com/search?q=..%2Fsrc%2Frva_resolver.h) (`.pdata` + signature scan, avoiding brittle build-pinned RVAs). Maintain a per-context (`thread_local` / lock-free) 20-slot LRU cache using zero-copy state-swap (swapping output cluster buffer pointers with zero `memcpy` and zero hot-path heap allocations), keyed by camera matrix + light parameters. Run 1-in-1024 calls through the original builder for byte-exact self-verification; on any mismatch, immediately trip fail-open and log diagnostics.
-- Fail-open and `GO / NO-GO`: Opt-in/default toggle `[Engine] LightGridCache=1`, `uniqueness == 1` via `rva_resolver`, `FaultBudget` SEH trip, stale-slot recycle on system/scene transitions and full buffer release on `shutdown()`. `GO` if ETW/WPA confirms `>= 0.20 ms` CPU savings per frame in Scene A/B with `> 85%` cache hit rate and 0 self-verify mismatches.
+- Layer: `Cobra` | Platform: Windows + Linux/Proton | Status: `READY_FOR_PROFILING` (static REA gate closed on build `337764`).
+- Static REA findings (`[STATIC-REA]`, `EliteDangerous64.exe` `TimeDateStamp=0x6B2311B2`, `SizeOfImage=0x064DC000`):
+  - `fFragmentCulling` pass constructor: `RVA=0x0057D0D0` (`.pdata` `0x0057D0D0..0x0057E14A`, `0x107A` B) — creates `.ClusterLightList`, `.IndirectArgs`, `.IndirectData.IBLVolumes`, `.IndirectData.GlobalIBL`, and binds `g_outputDimensions`, `g_clusterLogDepthToSliceMultiply`, `g_clusterLogDepthToSliceAdd`, `g_numClusters`, `g_tileSize`.
+  - **CPU light-list / cluster-input prepare & upload (`vtable_1450eb260[16]`, `+0x80`):** `RVA=0x005853A0` (primary `.pdata` `0x005853A0..0x00585F71`, chained span `0x2BAF` across `6` chunks; safe 16B prologue `48 8B C4 48 89 58 20 55 56 57 41 54 41 55 41 56` with zero RIP-relative branches in first 40+ B). ABI: `void (void* this_subobj /*RCX*/, void* view_ctx /*RDX*/, const LightList* lights /*R8*/)`.
+  - **GPU compute pass execute (`vtable_1450ebb58[1]`, `+0x08`):** `RVA=0x005961D0` (primary `.pdata` `0x005961D0..0x0059639E`, chained span `0x1301` across `3` chunks; safe 16B prologue `48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55`) -> calls `0x005849E0` -> `0x005B4030` (compute dispatch) & `0x005A3C60`.
+  - **Memoization & side-effect audit:** Contrary to the prior assumption, `0x005853A0` contains **no** 1-slot camera-matrix memo — it runs unconditionally on every call, sorting lights (`0x0057B730`), transforming them into view space from `RDX` (`+0x20..+0x4C`, `+0x50`, `+0x190..+0x1CC`, `+0x250` bit 1 dirty flag), and uploading via staging map/unmap (`0x0051F280` / `0x00524350`). It mutates `RCX` in-place: refcounted GPU buffers/SRVs (`+0x28`, `+0x38`, `+0x58`, `+0x68`), capacities (`+0x78`, `+0x80`), 17 light counts (`+0x84..+0xC8`), and 23 buffer offset fields (`+0xCC..+0x144`).
+  - **Verified `.pdata` `MaskedPattern` anchors (`matches == 1` across `256,286` `.pdata` entries):**
+    - `kEng02LightGridPrepare` (`0x005853A0`, `61` B): `48 8B C4 48 89 58 20 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 D8 FA FF FF 48 81 EC F0 05 00 00 0F 29 70 B8 44 0F 29 98 68 FF FF FF 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 60 04 00 00`
+    - `kEng02FragCullExecute` (`0x005961D0`, `63` B): `48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 41 54 41 55 41 56 41 57 48 8D AC 24 E0 FA FF FF 48 81 EC 30 06 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 00 05 00 00 48 8B 85 70 05 00 00`
+- Architecture & invariants:
+  - Resolve `0x005853A0` (and optionally `0x005961D0` for telemetry) via [src/rva\_resolver.h](https://www.google.com/search?q=..%2Fsrc%2Frva_resolver.h) (`matches == 1`, fail-open if `!= 1`).
+  - **No naive single-pointer swap:** because downstream passes read the full `(buf1, buf2, srv1, srv2, +0x78..+0x144)` bundle, a 20-slot per-context (`thread_local` / lock-free) LRU cache must either snapshot/swap the entire refcounted buffer/SRV+metadata tuple (respecting Cobra intrusive refcount `LOCK INC`/`XADD` at `+0x08`) or skip re-upload only when the active `RCX` slot already holds the exact matching `(view_ctx, lights)` hash; never drop buffers while GPU-in-flight.
+  - Key on `RDX` view transform + all 17 light arrays/counts in `R8`; run 1-in-1024 calls through the original `0x005853A0` for byte-exact self-verification (trip fail-open on mismatch).
+- Fail-open, SEH & `GO / NO-GO`: `[Engine] LightGridCache=1`, `FaultBudget` / `guarded_call` SEH trip, release cached Cobra refcounted buffers on device reset / `shutdown()`. `GO` only if ETW/WPA (`[UNVERIFIED — потребує ETW/WPA]`) confirms `>= 0.20 ms` CPU/frame in `0x005853A0..0x00587F30` / `0x005961D0..0x005974D1` in Scene A/B with `> 85%` cache hit rate and 0 self-verify mismatches; otherwise `NO-GO`.
 
 #### `MEM-03`: Cross-platform `IDXGIAdapter::GetDesc` `DedicatedVideoMemory` budget cap
 
@@ -80,10 +90,22 @@ Only open items appear here. Shipped subsystems and resolved gates (`ENG-01`, `G
 
 #### `ENG-03`: Hardware-tiered `StreamLoad` / `fRes` pool boost and refresh-aware completion pump
 
-- Layer: `Cobra` | Platform: Windows + Linux/Proton.
-- Evidence: `[HYPOTHESIS: needs profiling]` (Cobra's stock streaming caps `StreamLoad=30`, `fRes=16`, and fixed `1000 us` render-thread completion pump are tuned for legacy HDDs and can throttle asset streaming or cause traversal hitches on NVMe SSDs).
-- Architecture: Resolve streaming cap and pump sites via [src/rva\_resolver.h](https://www.google.com/search?q=..%2Fsrc%2Frva_resolver.h) with `FaultBudget` protection. Detect storage class (NVMe / SATA SSD / Flash; mandatory stand-down on HDD) and system RAM tier to scale `StreamLoad` (`30 -> up to 256`) and `fRes` (`16 -> up to 63`). Tie the render-thread completion pump backoff dynamically to `0.85 * targetFrameTimeMs` from [src/frame\_limiter.cpp](https://www.google.com/search?q=..%2Fsrc%2Fframe_limiter.cpp) / [src/pacing\_metrics.h](https://www.google.com/search?q=..%2Fsrc%2Fpacing_metrics.h) (e.g., `~7.0 ms` at 120 Hz rather than a coarse `33 ms` / 30 fps threshold) so high-refresh flat-screen displays stay hitch-free.
-- Fail-open and `GO / NO-GO`: `[Engine] StreamBoost=Auto`, automatic stand-down on HDD, low RAM, or resolver mismatch; restore stock values on `shutdown()`. `GO` if Scene A/E A/B profiling on NVMe at 120-144 Hz shows faster station/Concourse asset load times with equal or better p99 frame time.
+- Layer: `Cobra` | Platform: Windows + Linux/Proton | Status: `READY_FOR_PROFILING` (static REA gate closed on build `337764`).
+- Static REA findings (`[STATIC-REA]`, `EliteDangerous64.exe` `TimeDateStamp=0x6B2311B2`, `SizeOfImage=0x064DC000`):
+  - **`fRes` scheduler & pool init (`0x006D7AD0`, `.pdata` `0x006D7AD0..0x006D7D40`):** creates `fResDiscardedStreamEvent`, `fResDiscardedStreamThread` (`0x006FF1F0`), and sizes the `fRes` pool via `0x006FECC0(pool, 1)` (`0x30`-byte slots, each owning an `0xA8` worker object `vtable 0x1451bb0d8`, `0x50` + `0x40` buffers). Called from `0x00701610` during engine startup (before/alongside D3D11 init).
+  - **Render-thread `fRes` completion pump (`vtable 0x04E8DA40` / `0x051CAF58`):** `RVA=0x007F9D90` (`.pdata` `0x007F9D90..0x007F9E56`, `0xC6` B; safe 16B prologue `48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57`). ABI: `uint64_t (void* ctx /*RCX*/, const uint32_t* budget_and_iters /*RDX*/)`, where `RDX[0]` is `budget_us` and `RDX[1]` is `max_iters`. Converts `budget_us` to QPC ticks `(budget_us * _DAT_145f38928) / 1000000` via `0x0054D3F0`, then loops `0x006DD700` + `0x006DAF40` (`0x006F8EE0` -> `0x006DE420`) until QPC deadline, `max_iters`, or empty queue (`+0xB9`/`+0xBA == 0`). Because `RDX` is passed per frame on the render thread, `budget_us` and `max_iters` are **100% live-controllable at runtime** without thread recreation.
+  - **Queue processor (`0x006F8EE0`, primary `.pdata` `0x006F8EE0..0x006F8F2C`, chained span `0x6BA` across `7` chunks):** `void (void* fres_mgr /*RCX*/, int64_t budget_us /*RDX*/)` — drains `*(RCX + 0x88)` completion list under QPC deadline, guarded by `_DAT_145ff1a78` vtable lock (`[0]`/`[8]`).
+  - **Config & thread-pool bounds:** `0x007F6D8E` parses `Display.Threads` (`NumWorkerThreads` clamped `<= 10`, `InitMTPerFrameTimeBudgetuS`, `InitRTPerFrameTimeBudgetuS`), while `0x0008A760` (`StreamUpdate`) and `0x0008A7C0` (`StreamLoad`) register `.CRT$XCU` static initializers.
+  - **Verified `.pdata` `MaskedPattern` anchors (`matches == 1` across `256,286` `.pdata` entries):**
+    - `kEng03FResRenderPump` (`0x007F9D90`, `59` B): `48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 20 4C 8B 35 ?? ?? ?? ?? 8B 2A 44 8B 7A 04 49 8B 76 10 E8 ?? ?? ?? ?? 4C 8B C0 8B CD 48 0F AF 0D ?? ?? ?? ??`
+    - `kEng03FResQueueProcess` (`0x006F8EE0`, `63` B): `4C 8B DC 55 57 41 55 41 56 49 8D AB 38 FC FF FF 48 81 EC A8 04 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 90 03 00 00 4C 8B B1 88 00 00 00 33 C0 48 8B FA 48 89 54 24 78 4C 8B E9 49 39 06`
+    - `kEng03FResPumpHelper` (`0x006DAF40`, `64` B): `48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 59 08 48 8B F2 48 8B F9 48 85 DB 74 08 48 8B 03 48 8B CB FF 10 48 8B 4F 10 48 8B D6 E8 ?? ?? ?? ?? 48 85 F6 74 05 48 85 C0 74 0C 48 8B 4F 10`
+    - `kEng03FResResizePool` (`0x006FECC0`, `46` B): `48 89 5C 24 20 56 57 41 56 48 83 EC 20 48 8B DA 48 8B F9 48 3B 51 28 0F 86 ?? ?? ?? ?? 4C 8B 71 10 48 89 51 28 4C 3B F2 0F 83 ?? ?? ?? ??`
+- Architecture & hardware-tier model:
+  - **Storage & RAM tiering (init-only, never on hot path):** query `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceSeekPenaltyProperty` + `BusTypeNvme` / `BusTypeSata`) for the game install volume. `NVMe` -> full boost; `SATA SSD` -> conservative boost; `HDD` (seek penalty present) or `< 16 GB` RAM -> **mandatory stand-down**.
+  - **Refresh-aware pump budget:** intercept `0x007F9D90` on the render thread and scale `budget_us` from `targetFrameTimeMs` ([src/frame\_limiter.cpp](https://www.google.com/search?q=..%2Fsrc%2Fframe_limiter.cpp), [src/pacing\_metrics.h](https://www.google.com/search?q=..%2Fsrc%2Fpacing_metrics.h)): `clamp(round(0.15 * targetFrameTimeUs), 1000, 4000)` during active gameplay (e.g., `~1250 us` at 120 Hz, `~1040 us` at 144 Hz, `~2500 us` at 60 Hz), with a `0.85 * targetFrameTimeUs` cap only when `fRes` backlog flags (`+0xB9`/`+0xBA`) indicate a loading transition — preventing p99 frame-time spikes on 120-144+ Hz displays.
+  - Pool expansion via `0x006FECC0` is only applied under `_DAT_145ff1a78` critical-section lock (or at `0x006D7AD0` init) if ETW/WPA shows queue-slot starvation.
+- Fail-open, SEH & `GO / NO-GO`: `[Engine] StreamBoost=Auto`, `uniqueness == 1` via `rva_resolver`, `FaultBudget` / `guarded_call` SEH trip, automatic stand-down on HDD / low RAM / resolver mismatch, pass-through stock `RDX[0..1]` on `shutdown()`. `GO` if ETW/WPA (`[UNVERIFIED — потребує ETW/WPA]`) on NVMe at 120-144 Hz in Scene A/E shows faster Concourse/station asset load or fewer traversal hitches with `<= 0%` p99 frame-time regression.
 
 ### 2.3 Tier 2 CPU, GPU, presentation, and culling candidates
 
@@ -209,7 +231,19 @@ No `[HYPOTHESIS]` candidate enters production code without live profiling under 
 1. FPS and frame pacing: PresentMon or CapFrameX (Windows) / MangoHud (Proton), `60 s` for Scenes A-D or `15-30 min` for Scene E after 30 s warmup. Record `Avg FPS`, `1% Low`, `0.1% Low`, `p99 MsBetweenPresents`, `PresentMode`, and `MsUntilDisplayed`.
 2. Per-pass GPU timings: built-in `DEV=1` `GPU-01` `ID3D11Query` pass profiler (`[Overlay] EnableProfiler=1`, `[Overlay] DEV=1`), Microsoft PIX (Windows), or AMD RGP / Nsight (Linux). Never use RenderDoc replay timings to rank GPU ms.
 3. Frame and shader inspection: RenderDoc with FG disabled (`FSR 3.1.2` or `TAAv2`, `[RenderDoc] EnableAnnotations=1`); on Proton use `WINEDLLOVERRIDES="dxgi=n,b" ENABLE_VULKAN_RENDERDOC_CAPTURE=1 DXVK_DEBUG=markers DXVK_ASYNC=0 %command%`. For DXBC/ASM dumps, set `[Overlay] DumpShaders` (`all`, `ps`, `cs`, `vs`, `targets`, or hex hashes) with `DEV=1`.
-4. CPU profiling: `EDPE PROFILE_SUB` (120-frame medians/p95 across `map`, `om`, `draw`, `wmCap`, `defVp`, `upscaleHook`), 15 s ETW/WPA traces (`CPU` + `DirectX`), and `hookbench`.
+4. CPU profiling: `EDPE PROFILE_SUB` (120-frame medians/p95 across `map`, `om`, `draw`, `wmCap`, `defVp`, `upscaleHook`), 30-60 s ETW/WPA traces (`CPU` + `DiskIO` + `FileIO`), and `hookbench`.
+   - **ETW/WPA capture protocol (`ENG-02` / `ENG-03` live gate, Windows 11 Build 26300, i7-10700K, RTX 3060 12 GB, 2560x1440):**
+     1. Start capture (elevated PowerShell): `wpr -start CPU -start DiskIO -start FileIO -filemode`
+     2. Run `30-60 s` steady window per scene:
+        - `ENG-02`: **Scene A** (Station Concourse), **Scene B** (Powered Settlement), **Scene C** (Asteroid Ring).
+        - `ENG-03`: **Scene A** (Concourse walk-in / turbolift), **Scene E** (Supercruise -> Station drop, Planetary Glide -> Settlement approach) on NVMe.
+     3. Stop & save: `wpr -stop C:\traces\edpe_<gate>_<scene>.etl`
+     4. **WPA RVA mapping without public PDBs:** open `.etl` in Windows Performance Analyzer (`wpa.exe`), load `Computation -> CPU Usage (Sampled)` and `CPU Usage (Precise)` (plus `Storage -> Disk Usage` / `File I/O` for `ENG-03`), filter `Process = EliteDangerous64.exe`, enable `Address` column, and sum `% Weight` / `Sampled CPU ms/frame` over the verified build `337764` RVA intervals:
+        - `ENG-02`: `+0x005853A0..+0x00587F4F` (`LightGridPrepare`), `+0x005961D0..+0x005974D1` (`FragCullExecute`).
+        - `ENG-03`: `+0x007F9D90..+0x007F9E56` (`FResRenderPump`), `+0x006F8EE0..+0x006F9595` (`FResQueueProcess`), `+0x006DE420..+0x006DE740` (`FResFinalize`).
+     5. **Quantitative `GO / NO-GO` thresholds (`[UNVERIFIED — потребує ETW/WPA]`):**
+        - `ENG-02` `GO`: `LightGridPrepare` + `FragCullExecute` CPU cost `>= 0.20 ms/frame` in Scene A/B AND input-key cache hit rate `> 85%` AND `0` self-verify mismatches; otherwise `NO-GO`.
+        - `ENG-03` `GO`: measurable asset-load/streaming-stutter reduction (fewer `> 16.6 ms` / `p99` traversal spikes or shorter Concourse/drop load time) on NVMe with `<= 0%` `p99` frame-time regression and `0` deadlocks/queue stalls at 120-144 Hz; otherwise `NO-GO`.
 5. Pre-PR automated checks:
    - `ctest --test-dir build-ninja --output-on-failure`
    - `python3 tests/check_linux_shaders.py` (plus `--vkd3d` in Linux CI) for any HLSL or DXBC change.
