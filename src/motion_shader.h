@@ -463,6 +463,7 @@ bool prevDepthMatches(float2 prevRasterPx, float expectedDepth, int2 maxCoord, o
 #if EDPE_MOTION_HAS_WEAPON
 bool sampleCockpitNeighborMotion(int2 pixCoord, int2 maxCoord, out float2 outMv) {
     outMv = float2(0.0, 0.0);
+    [branch]
     if ((int(info.w + 0.1) & 256) != 0) {
         int2 tileMax = int2(maxCoord.x >> 4, maxCoord.y >> 4);
         int2 tileCoord = clamp(pixCoord >> 4, int2(0, 0), tileMax);
@@ -1291,11 +1292,14 @@ MotionResult reprojectRel(int2 pixCoord,
     uint st = 0u;
     bool stLoaded = false;
 #if EDPE_MOTION_HAS_WEAPON
-    if (hasWeapon && !isSkyDepth && (clampCockpit || depth > minWeaponDepth)) {
-        st = sceneStencil.Load(int3(pixCoord, 0)).g;
-        stLoaded = true;
-        MotionResult wmRes;
-        if (tryWeaponOverride(pixCoord, depth, depthB, isReset, clampCockpit, st, wmRes)) return wmRes;
+    [branch]
+    if (hasWeapon) {
+        if (!isSkyDepth && (clampCockpit || depth > minWeaponDepth)) {
+            st = sceneStencil.Load(int3(pixCoord, 0)).g;
+            stLoaded = true;
+            MotionResult wmRes;
+            if (tryWeaponOverride(pixCoord, depth, depthB, isReset, clampCockpit, st, wmRes)) return wmRes;
+        }
     }
 #endif
 
@@ -1308,7 +1312,9 @@ MotionResult reprojectRel(int2 pixCoord,
     //     During external Camera Suite translation, falls back to worldMv if worldMatches.
     //   - On foot (!clampCockpit): bit 0x10/0x80 or zView < onFootWeaponMaxZ() fallback when WeaponMotion
     //     did not cover the pixel.
-    if (hasSceneStencil && !isSkyDepth && (clampCockpit || depth > minWeaponDepth)) {
+    [branch]
+    if (hasSceneStencil) {
+        if (!isSkyDepth && (clampCockpit || depth > minWeaponDepth)) {
         if (!stLoaded) {
             st = sceneStencil.Load(int3(pixCoord, 0)).g;
         }
@@ -1349,11 +1355,13 @@ MotionResult reprojectRel(int2 pixCoord,
                 return res;
             }
         }
+        }
     }
 
     // 0c. Cockpit 3D schematic holograms (Target & Own-Ship billboards, Pass 35) when Cockpit HUD
     //     Preservation is OFF: these quads write no depth or stencil, so over open space/world they
     //     otherwise inherit sky/world camera motion and jitter during ship movement/rotation.
+    [branch]
     if (clampCockpit && hasHoloMask) {
         float4 hm = holoMaskTex.Load(int3(pixCoord, 0));
         if (max(max(hm.r, hm.g), max(hm.b, hm.a)) > 0.01) {
@@ -1386,8 +1394,9 @@ MotionResult reprojectRel(int2 pixCoord,
         if (priorRay.z <= 0.0) return res;
         float2 priorPixel = priorRay.xy * rcp(priorRay.z) * prevProjHalf.xy + prevProjHalf.zw;
         res.mv = priorPixel - rawPixel;
-        if (!isReset && (modeFlags & 512) != 0 && hasPrevDepth &&
-            priorPixel.x >= 0.0 && priorPixel.x < info.y &&
+        [branch]
+        if (!isReset && (modeFlags & 512) != 0 && hasPrevDepth) {
+        if (priorPixel.x >= 0.0 && priorPixel.x < info.y &&
             priorPixel.y >= 0.0 && priorPixel.y < info.z) {
             int2 maxCoord = int2(info.y - 1.0, info.z - 1.0);
             float2 prevSamplePx = priorPixel + jitterInfo.zw;
@@ -1417,6 +1426,7 @@ MotionResult reprojectRel(int2 pixCoord,
                 res.reactive = 1.0;
             }
         }
+        }
         return res;
     }
 
@@ -1426,6 +1436,7 @@ MotionResult reprojectRel(int2 pixCoord,
 
 #if EDPE_MOTION_HAS_CELESTIAL
     // 2. Supercruise planetary body & rotating station motion override (CelestialRecords):
+    [branch]
     if (hasCelestial && celestialCount > 0u) {
         MotionResult celRes;
         bool isCockpitStencil = clampCockpit && hasSceneStencil && ((st & kCockpitStencilBit) != 0u) && (z < cockpitSkinnedMaxZ());
@@ -1464,23 +1475,29 @@ MotionResult reprojectRel(int2 pixCoord,
 void writeOutputs(int2 pixCoord, MotionResult res) {
     OutMotion[pixCoord] = sanitizeMotion(res.mv);
     int modeFlags = int(info.w + 0.1);
+    [branch]
     if ((modeFlags & 32768) == 0) {
         OutDepth[pixCoord] = isfinite(res.canonicalDepth) ? res.canonicalDepth : 0.0;
     }
+    [branch]
     if ((modeFlags & 4) != 0) {
         OutClass[pixCoord] = res.pixelClass;
     }
+    [branch]
     if ((modeFlags & 512) != 0) {
         float reactive = (res.pixelClass == kClassOffscreenFG ||
                           res.pixelClass == kClassReset) ? 1.0 : res.reactive;
-        if ((modeFlags & 2048) != 0 && reactive < 0.999 && res.pixelClass != kClassCockpitStatic) {
-            float3 em = max(emissiveTex.Load(int3(pixCoord, 0)), 0.0);
-            float ePeak = max(em.r, max(em.g, em.b));
-            float eLuma = dot(em, float3(0.2126, 0.7152, 0.0722));
-            float eSignal = max(ePeak, eLuma);
-            float emScale = saturate(prev0.w);
-            float emReactive = smoothstep(0.15, 1.50, eSignal) * emScale;
-            reactive = max(reactive, emReactive);
+        [branch]
+        if ((modeFlags & 2048) != 0) {
+            if (reactive < 0.999 && res.pixelClass != kClassCockpitStatic) {
+                float3 em = max(emissiveTex.Load(int3(pixCoord, 0)), 0.0);
+                float ePeak = max(em.r, max(em.g, em.b));
+                float eLuma = dot(em, float3(0.2126, 0.7152, 0.0722));
+                float eSignal = max(ePeak, eLuma);
+                float emScale = saturate(prev0.w);
+                float emReactive = smoothstep(0.15, 1.50, eSignal) * emScale;
+                reactive = max(reactive, emReactive);
+            }
         }
         OutReactive[pixCoord] = saturate(reactive);
     }

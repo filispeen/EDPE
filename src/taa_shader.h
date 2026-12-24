@@ -86,14 +86,14 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     {
         int2 lp0 = clamp(tileOrigin + int2(gi % 10u, gi / 10u), int2(0, 0), maxPx);
         gsPreLuma[gi] = TonemapLuma(g_CurrColor.Load(int3(lp0, 0)).rgb, effectiveHdr);
-        if (hasDepth) gsPreDepth[gi] = g_CurrDepth.Load(int3(lp0, 0));
-        if (hasClass) gsPreClass[gi] = g_MotionClass.Load(int3(lp0, 0));
+        [branch] if (hasDepth) gsPreDepth[gi] = g_CurrDepth.Load(int3(lp0, 0));
+        [branch] if (hasClass) gsPreClass[gi] = g_MotionClass.Load(int3(lp0, 0));
         uint li1 = gi + 64u;
         if (li1 < 100u) {
             int2 lp1 = clamp(tileOrigin + int2(li1 % 10u, li1 / 10u), int2(0, 0), maxPx);
             gsPreLuma[li1] = TonemapLuma(g_CurrColor.Load(int3(lp1, 0)).rgb, effectiveHdr);
-            if (hasDepth) gsPreDepth[li1] = g_CurrDepth.Load(int3(lp1, 0));
-            if (hasClass) gsPreClass[li1] = g_MotionClass.Load(int3(lp1, 0));
+            [branch] if (hasDepth) gsPreDepth[li1] = g_CurrDepth.Load(int3(lp1, 0));
+            [branch] if (hasClass) gsPreClass[li1] = g_MotionClass.Load(int3(lp1, 0));
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -111,8 +111,10 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     float centerDepthRaw = hasDepth ? gsPreDepth[ldsCIdx] : 0.0f;
     float centerLuma = gsPreLuma[ldsCIdx];
 #else
-    uint centerClass = hasClass ? g_MotionClass.Load(int3(px, 0)) : kClassWorld;
-    float centerDepthRaw = hasDepth ? g_CurrDepth.Load(int3(px, 0)) : 0.0f;
+    uint centerClass = kClassWorld;
+    [branch] if (hasClass) centerClass = g_MotionClass.Load(int3(px, 0));
+    float centerDepthRaw = 0.0f;
+    [branch] if (hasDepth) centerDepthRaw = g_CurrDepth.Load(int3(px, 0));
     float centerLuma = TonemapLuma(g_CurrColor.Load(int3(px, 0)).rgb, effectiveHdr);
 #endif
 
@@ -128,7 +130,9 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     float dU = centerDepthRaw;
     float dD = centerDepthRaw;
 
-    if (hasDepth && !isCockpitStatic) {
+    [branch]
+    if (hasDepth) {
+        if (!isCockpitStatic) {
         [unroll]
         for (int dy = -1; dy <= 1; ++dy) {
             [unroll]
@@ -141,7 +145,8 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
 #else
                 int2 p = clamp(px + int2(dx, dy), int2(0, 0), maxPx);
                 float d = g_CurrDepth.Load(int3(p, 0));
-                uint nbrCls = hasClass ? g_MotionClass.Load(int3(p, 0)) : kClassWorld;
+                uint nbrCls = kClassWorld;
+                [branch] if (hasClass) nbrCls = g_MotionClass.Load(int3(p, 0));
 #endif
                 if (dx == -1 && dy == 0) dL = d;
                 else if (dx == 1 && dy == 0) dR = d;
@@ -155,21 +160,29 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
                 }
             }
         }
+        }
     }
 
-    float2 centerMvPx = (isCockpitStatic || !hasMotion)
-        ? float2(0.0f, 0.0f)
-        : g_MotionVectors.Load(int3(px, 0));
+    float2 centerMvPx = float2(0.0f, 0.0f);
+    [branch]
+    if (hasMotion) {
+        if (!isCockpitStatic) {
+            centerMvPx = g_MotionVectors.Load(int3(px, 0));
+        }
+    }
     bool isDepthSilhouette = hasDepth && (bestDepthRaw > max(centerDepthRaw * 1.05f, 1e-6f));
     bool dilateMv = false;
     float2 dilatedMvPx = centerMvPx;
-    if (isDepthSilhouette && hasMotion && !isCockpitStatic) {
+    [branch]
+    if (hasMotion) {
+    if (isDepthSilhouette && !isCockpitStatic) {
         int2 bestCoord = clamp(px + bestOffset, int2(0, 0), maxPx);
         float2 bestMvPx = g_MotionVectors.Load(int3(bestCoord, 0));
         if (length(bestMvPx - centerMvPx) > 0.15f) {
             dilateMv = true;
             dilatedMvPx = bestMvPx;
         }
+    }
     }
     float2 dilatedMvUV = dilatedMvPx * renderRes.zw;
 
@@ -178,7 +191,11 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     float2 currUV = (float2(px) + 0.5f) * renderRes.zw;
     float2 prevUV = currUV + dilatedMvUV;
     float2 prevDepthUV = prevUV + (jitterParams.zw - jitterParams.xy) * renderRes.zw;
-    float reactive = hasReactive ? g_ReactiveMask.Load(int3(px, 0)) : 0.0f;
+    float reactive = 0.0f;
+    [branch]
+    if (hasReactive) {
+        reactive = g_ReactiveMask.Load(int3(px, 0));
+    }
     float mvMag = length(dilatedMvPx);
 
     float disocclusion = 0.0f;
@@ -187,7 +204,9 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
         disocclusion = 1.0f;
     } else if (isCockpitStatic) {
         disocclusion = 0.0f;
-    } else if (hasDepth && hasPrevDepth) {
+    } else {
+        [branch]
+        if (hasDepth && hasPrevDepth) {
         int2 maxPrevPx = maxPx;
         float2 prevRasterPx = clamp(prevDepthUV, 0.0f, 1.0f) * renderRes.xy;
         int2 basePrev = int2(floor(prevRasterPx - 0.5f));
@@ -284,6 +303,7 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
                                                  centerClass == kClassOffscreenFG ||
                                                  centerClass == kClassReset));
         disocclusion = allowStaticReactive ? reactive : 0.0f;
+        }
     }
 
     // 3. Thin-Feature Detection (1px luma ridges across asymmetric horizon + 1px depth spikes,
@@ -340,11 +360,11 @@ void cs_taa_prepass(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
                     float starLumaN = gsPreLuma[starLIdx];
 #else
                     int2 starNp = clamp(px + int2(sdx, sdy), int2(0, 0), maxPx);
-                    if (hasDepth && g_CurrDepth.Load(int3(starNp, 0)) > 1e-6f) {
-                        allNeighborsSky = false;
+                    [branch] if (hasDepth) {
+                        if (g_CurrDepth.Load(int3(starNp, 0)) > 1e-6f) allNeighborsSky = false;
                     }
-                    if (hasClass && g_MotionClass.Load(int3(starNp, 0)) != kClassSky) {
-                        allNeighborsSky = false;
+                    [branch] if (hasClass) {
+                        if (g_MotionClass.Load(int3(starNp, 0)) != kClassSky) allNeighborsSky = false;
                     }
                     float starLumaN = TonemapLuma(g_CurrColor.Load(int3(starNp, 0)).rgb, effectiveHdr);
 #endif
@@ -754,9 +774,12 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
             gsResYcc[li1] = RGBToYCoCg(TonemapForward(rawS1.rgb, effectiveHdr));
             gsResAlpha[li1] = rawS1.a;
         }
-        if (hasPatchDiv && gi < 25u) {
-            int2 pdp = clamp(pdTileOrigin + int2(gi % 5u, gi / 5u), int2(0, 0), quarterMax);
-            gsPatchDiv[gi] = g_PatchDiv.Load(int3(pdp, 0));
+        [branch]
+        if (hasPatchDiv) {
+            if (gi < 25u) {
+                int2 pdp = clamp(pdTileOrigin + int2(gi % 5u, gi / 5u), int2(0, 0), quarterMax);
+                gsPatchDiv[gi] = g_PatchDiv.Load(int3(pdp, 0));
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -793,7 +816,9 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
 
     // Unvectored-motion 2D patch divergence (0 on 1px static/panning wires, high on moving objects)
     float patchDiv = 0.0f;
-    if (hasPatchDiv && !(hasClass && mClass == kClassCockpitStatic)) {
+    [branch]
+    if (hasPatchDiv) {
+    if (!(hasClass && mClass == kClassCockpitStatic)) {
         int2 qp = clamp(int2(floor(renderPos * 0.25f)), int2(0, 0), quarterMax);
         float dC, dL, dR, dU, dD;
 #ifndef EDPE_NO_LDS
@@ -816,6 +841,7 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
         float patch2D = min(max(dL, dR), max(dU, dD));
         float patchScore = min(dC, patch2D);
         patchDiv = smoothstep(0.075f, 0.20f, patchScore);
+    }
     }
 
     // 1. 3x3 current-frame neighborhood in YCoCg + separable exp2 jitter-aware filter
@@ -974,12 +1000,18 @@ void cs_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
 
     // 3. 2D Vector velocity shock + Thin-feature lock update
     float velShock = 0.0f;
-    if (!skipHistory && hasPrevPrepass) {
-        float2 prevMvUV = (isExactStatHistory && !isSr)
-            ? g_PrevPrepassMv.Load(int3(renderPx, 0))
-            : g_PrevPrepassMv.SampleLevel(g_PointClamp, clamp(prevUV, 0.0f, 1.0f), 0.0f);
-        float velDelta = length(mvPxOut - prevMvUV * outputRes.xy);
-        velShock = saturate((velDelta - 1.25f) * 0.25f);
+    [branch]
+    if (hasPrevPrepass) {
+        if (!skipHistory) {
+            float2 prevMvUV;
+            if (isExactStatHistory && !isSr) {
+                prevMvUV = g_PrevPrepassMv.Load(int3(renderPx, 0));
+            } else {
+                prevMvUV = g_PrevPrepassMv.SampleLevel(g_PointClamp, clamp(prevUV, 0.0f, 1.0f), 0.0f);
+            }
+            float velDelta = length(mvPxOut - prevMvUV * outputRes.xy);
+            velShock = saturate((velDelta - 1.25f) * 0.25f);
+        }
     }
 
     bool isSkyPixel = hasClass && (mClass == kClassSky);
@@ -1529,7 +1561,9 @@ float2 computeInlineBasicMv(int2 baseRenderPx) {
     bool clampCockpit = (mFlags & 2u) != 0u;
     bool isSkyDepth = (depth <= 0.0f || depth > 1.0f || depth < celestialDepthThresh);
 
-    if (hasStencil && !isSkyDepth && (clampCockpit || depth > minWeaponDepth)) {
+    [branch]
+    if (hasStencil) {
+    if (!isSkyDepth && (clampCockpit || depth > minWeaponDepth)) {
         uint st = g_SceneStencil.Load(int3(baseRenderPx, 0)).g;
         if (clampCockpit) {
             if ((st & 0x80u) != 0u && depth > mJitterAndCockpit.z) {
@@ -1540,6 +1574,7 @@ float2 computeInlineBasicMv(int2 baseRenderPx) {
                 return float2(0.0f, 0.0f);
             }
         }
+    }
     }
 
     float2 rawPixel = (float2(baseRenderPx) + 0.5f) - mJitterAndCockpit.xy;
@@ -1727,7 +1762,11 @@ void cs_basic_taa_resolve(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_Group
 #ifdef EDPE_BASIC_TAA_INLINE_MV
     float2 mvPx = (params.w > 0.5f) ? computeInlineBasicMv(baseRenderPx) : float2(0.0f, 0.0f);
 #else
-    float2 mvPx = (params.w > 0.5f) ? g_MotionVectors.Load(int3(baseRenderPx, 0)) : float2(0.0f, 0.0f);
+    float2 mvPx = float2(0.0f, 0.0f);
+    [branch]
+    if (params.w > 0.5f) {
+        mvPx = g_MotionVectors.Load(int3(baseRenderPx, 0));
+    }
 #endif
     float2 prevUV = currUV + mvPx * renderRes.zw;
     bool offscreen = any(prevUV < 0.0f) || any(prevUV > 1.0f);
