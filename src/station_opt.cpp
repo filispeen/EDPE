@@ -434,6 +434,7 @@ bool cbAfterStore(uintptr_t renderCtx, uintptr_t record, uintptr_t node, uintptr
             ev.addr = currentRig;
             ev.auxAddr = 0; // Do not pass per-node address as rig collectionId
             ev.rigProtected = isProtectedNode;
+            ev.rigHasBounds = true;
             ev.pos = sphere.center;
             ev.radius = sphere.radius;
             ev.threadTag = tls.threadTag;
@@ -484,6 +485,7 @@ bool cbRigVeto(uintptr_t rig, uintptr_t /*poseCtx*/) {
                 GatherEvent ev{};
                 ev.kind = GatherEventKind::kRigAssoc;
                 ev.addr = rig;
+                ev.rigHasBounds = false; // Presence-only: fail-open (kUnknown) until cbAfterStore observes real bounds
                 ev.threadTag = tls.threadTag;
                 ws.pushBestEffort(ev);
             }
@@ -614,8 +616,11 @@ void Coordinator::logLine(const char* line) const noexcept {
 }
 
 void Coordinator::recordRigObservation(
-    uintptr_t rigAddr, uintptr_t collectionId, const WorldSphere& sphere, const char* name, bool isProtected) {
-    if (rigAddr == 0 || !isFinite(sphere.center) || !std::isfinite(sphere.radius)) return;
+    uintptr_t rigAddr, uintptr_t collectionId, const WorldSphere& sphere, const char* name,
+    bool isProtected, bool hasBounds) {
+    if (rigAddr == 0) return;
+    const bool validSphere = hasBounds && isFinite(sphere.center) && std::isfinite(sphere.radius);
+    if (hasBounds && !validSphere) return;
     RigCoordinatorEntry* found = nullptr;
     for (auto& r : m_rigs) {
         if (r.rigAddr == rigAddr) {
@@ -637,20 +642,22 @@ void Coordinator::recordRigObservation(
         found->hasProtectedNode = true;
     }
 
-    const float r = std::max(0.0f, sphere.radius);
-    const Vec3 bMin{sphere.center.x - r, sphere.center.y - r, sphere.center.z - r};
-    const Vec3 bMax{sphere.center.x + r, sphere.center.y + r, sphere.center.z + r};
-    if (!found->hasBounds) {
-        found->boundsMin = bMin;
-        found->boundsMax = bMax;
-        found->hasBounds = true;
-    } else {
-        found->boundsMin.x = std::min(found->boundsMin.x, bMin.x);
-        found->boundsMin.y = std::min(found->boundsMin.y, bMin.y);
-        found->boundsMin.z = std::min(found->boundsMin.z, bMin.z);
-        found->boundsMax.x = std::max(found->boundsMax.x, bMax.x);
-        found->boundsMax.y = std::max(found->boundsMax.y, bMax.y);
-        found->boundsMax.z = std::max(found->boundsMax.z, bMax.z);
+    if (validSphere) {
+        const float r = std::max(0.0f, sphere.radius);
+        const Vec3 bMin{sphere.center.x - r, sphere.center.y - r, sphere.center.z - r};
+        const Vec3 bMax{sphere.center.x + r, sphere.center.y + r, sphere.center.z + r};
+        if (!found->hasBounds) {
+            found->boundsMin = bMin;
+            found->boundsMax = bMax;
+            found->hasBounds = true;
+        } else {
+            found->boundsMin.x = std::min(found->boundsMin.x, bMin.x);
+            found->boundsMin.y = std::min(found->boundsMin.y, bMin.y);
+            found->boundsMin.z = std::min(found->boundsMin.z, bMin.z);
+            found->boundsMax.x = std::max(found->boundsMax.x, bMax.x);
+            found->boundsMax.y = std::max(found->boundsMax.y, bMax.y);
+            found->boundsMax.z = std::max(found->boundsMax.z, bMax.z);
+        }
     }
     if (name && *name && found->savedName[0] == '\0') {
         const size_t n = std::min(std::strlen(name), sizeof(found->savedName) - 1);
@@ -1224,7 +1231,7 @@ void onPresentBoundary() noexcept {
                     }
                     break;
                 case GatherEventKind::kRigAssoc:
-                    coord.recordRigObservation(ev.addr, ev.auxAddr, {ev.pos, ev.radius}, ev.name, ev.rigProtected);
+                    coord.recordRigObservation(ev.addr, ev.auxAddr, {ev.pos, ev.radius}, ev.name, ev.rigProtected, ev.rigHasBounds);
                     break;
                 case GatherEventKind::kRenderCtx:
                     if (isPlausibleWorldCoord(ev.pos)) {
