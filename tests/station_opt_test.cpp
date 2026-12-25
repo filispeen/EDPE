@@ -2051,6 +2051,82 @@ void testStage3WorldCellRefreshCockpitProtectionAndIssue60Timeline() {
     }
 }
 
+void testRigObservationWithoutBoundsNeverVetoes() {
+    // Regression: cbRigVeto miss registration pushes kRigAssoc with rigHasBounds=false
+    // and zero-initialized (0,0,0,r=0). When world origin (0,0,0) lies outside the hangar
+    // cell and camera-near radius (e.g. rotating station hangar), presence-only rig entries
+    // MUST stay RigVerdict::kUnknown (LookupResult::kAllow) and never veto the player's ship
+    // or own landing pad rig.
+    auto coord = std::make_unique<Coordinator>();
+    coord->setEnabled(true);
+
+    constexpr uintptr_t kPadObj = 0x9B0000;
+    constexpr uintptr_t kShipOrPadRig = 0x9C0001;
+    constexpr uintptr_t kFarRig = 0x9C0002;
+    uint64_t t = 50000;
+
+    // Hangar centered far from world origin (0,0,0)
+    PadCandidate pad{0x9D0000u, {300.0f, -25.0f, 300.0f}, PadSize::kLarge, 'A', true};
+    ShellCandidate shell{0x9E0000u, {{300.0f, -25.0f, 300.0f}, {}, true}, {75.0f, 20.0f, 75.0f},
+                         PadSize::kLarge, false, true};
+
+    // Presence-only registration from cbRigVeto (default {0,0,0}, r=0, hasBounds=false)
+    coord->recordRigObservation(kShipOrPadRig, 0, {{0.0f, 0.0f, 0.0f}, 0.0f}, "", false, false);
+    // Real far exterior rig with observed bounds
+    coord->recordRigObservation(kFarRig, 0, {{900.0f, 0.0f, 900.0f}, 8.0f}, "Station_Exterior", false, true);
+
+    for (uint32_t i = 0; i < SealState::kCamEnterFrames; ++i) {
+        t += 16;
+        PadOwnerFields f{};
+        coord->padTable().recordReader(kPadObj, 0, 1, t, f);
+        coord->padTable().recordReader(kPadObj, 1, 1, t, f);
+        SyntheticFrameInput in{};
+        in.nowMs = t;
+        in.docked = true;
+        in.aboard = true;
+        in.hasCamera = true;
+        in.cameraPos = {300.0f, -21.0f, 300.0f};
+        in.pads = &pad;
+        in.padCount = 1;
+        in.shells = &shell;
+        in.shellCount = 1;
+        in.totalRecords = 400;
+        coord->stepFrame(in);
+    }
+
+    CHECK(coord->sealState().sealed);
+    using RigRes = RigPubTable<4096, 32>::LookupResult;
+    // Presence-only rig MUST stay allowed (kUnknown -> kAllow), never vetoed
+    CHECK(coord->rigTable().queryAndStep(kShipOrPadRig) == RigRes::kAllow);
+    // Real far exterior rig is still vetoed
+    CHECK(coord->rigTable().queryAndStep(kFarRig) == RigRes::kVeto);
+
+    // Subsequent presence-only observation on an already-bounded far rig does not corrupt its bounds
+    coord->recordRigObservation(kFarRig, 0, {{0.0f, 0.0f, 0.0f}, 0.0f}, "", false, false);
+    // Subsequent real exterior bounds on the previously bounds-less rig DO allow vetoing it
+    coord->recordRigObservation(kShipOrPadRig, 0, {{950.0f, 0.0f, 950.0f}, 5.0f}, "FarRig", false, true);
+    t += 16;
+    {
+        PadOwnerFields f{};
+        coord->padTable().recordReader(kPadObj, 0, 1, t, f);
+        coord->padTable().recordReader(kPadObj, 1, 1, t, f);
+        SyntheticFrameInput in{};
+        in.nowMs = t;
+        in.docked = true;
+        in.aboard = true;
+        in.hasCamera = true;
+        in.cameraPos = {300.0f, -21.0f, 300.0f};
+        in.pads = &pad;
+        in.padCount = 1;
+        in.shells = &shell;
+        in.shellCount = 1;
+        in.totalRecords = 400;
+        coord->stepFrame(in);
+    }
+    CHECK(coord->rigTable().queryAndStep(kFarRig) == RigRes::kVeto);
+    CHECK(coord->rigTable().queryAndStep(kShipOrPadRig) == RigRes::kVeto);
+}
+
 } // namespace
 
 int main() {
@@ -2072,6 +2148,7 @@ int main() {
     testConcourseSunShadowCascadeSkip();
     testStage2OwnPadGateCooldownRateRecoveryAndDedup();
     testStage3WorldCellRefreshCockpitProtectionAndIssue60Timeline();
+    testRigObservationWithoutBoundsNeverVetoes();
 #ifdef _WIN32
     testD3D11WriteMaskAndSunShadowWarp();
 #endif

@@ -25,6 +25,7 @@ struct GatherEvent {
     PadSize padSize = PadSize::kNone;
     char padSuffix = '\0';
     bool rigProtected = false;
+    bool rigHasBounds = false;
     uintptr_t addr = 0;
     uintptr_t auxAddr = 0; // e.g., rigAddr or renderCtx or collectionId
     Vec3 pos{};
