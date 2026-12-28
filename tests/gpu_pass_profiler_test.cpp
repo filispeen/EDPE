@@ -341,11 +341,18 @@ int main() {
         static const GUID kSentinelGuid =
             {0x91e4b3c0, 0x7a21, 0x4b9d, {0x8e, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77}};
 
+        std::atomic<int> destroyedCount{0};
         Microsoft::WRL::ComPtr<ID3D11Device> dev;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
-        HRESULT hr = D3D11CreateDevice(
-            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_DEBUG,
-            nullptr, 0u, D3D11_SDK_VERSION, dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
+        wchar_t dbgEnv[8]{};
+        const DWORD dbgLen = GetEnvironmentVariableW(L"EDPE_TEST_D3D11_DEBUG", dbgEnv, 8);
+        const bool wantDebug = (dbgLen == 1u && dbgEnv[0] == L'1');
+        HRESULT hr = E_FAIL;
+        if (wantDebug) {
+            hr = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_DEBUG,
+                nullptr, 0u, D3D11_SDK_VERSION, dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
+        }
         if (FAILED(hr)) {
             hr = D3D11CreateDevice(
                 nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0u,
@@ -353,7 +360,6 @@ int main() {
         }
         EXPECT_TRUE(SUCCEEDED(hr) && dev && ctx);
 
-        std::atomic<int> destroyedCount{0};
         {
             Microsoft::WRL::ComPtr<ID3D11Query> qDisjoint;
             Microsoft::WRL::ComPtr<ID3D11Query> qStart;
