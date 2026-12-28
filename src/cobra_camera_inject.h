@@ -1398,6 +1398,7 @@ struct StationStatusSnapshot {
     bool docked = false;
     bool aboard = false;
     bool known = false;
+    bool mapGuiFocus = false;
 };
 
 class MapFocusPoller {
@@ -1440,6 +1441,7 @@ public:
         snap.docked = (bits & kBitDocked) != 0u;
         snap.aboard = (bits & kBitAboard) != 0u;
         snap.known  = (bits & kBitKnown) != 0u;
+        snap.mapGuiFocus = (bits & kBitMapOpen) != 0u;
         return snap;
     }
 

@@ -507,11 +507,12 @@ inline constexpr HookGatePlan computeHookGatePlan(
     bool docked,
     bool aboard,
     bool sealed,
-    bool faultTripped) noexcept {
+    bool faultTripped,
+    bool mapGuiFocus = false) noexcept {
     HookGatePlan p{};
     if (!enabled) return p;
     p.padGate = (!statusKnown || docked);
-    if (faultTripped) {
+    if (faultTripped || mapGuiFocus) {
         return p;
     }
     p.storeGate = statusKnown && docked && aboard;

@@ -46,6 +46,7 @@ struct SyntheticFrameInput {
     bool docked = false;
     bool aboard = false;
     bool statusKnown = true;
+    bool mapGuiFocus = false;
     bool hasCamera = false;
     Vec3 cameraPos{};
     bool originShifted = false;

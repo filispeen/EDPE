@@ -872,6 +872,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     sIn.settingOn = sealSettingOn;
     sIn.docked = docked;
     sIn.aboard = aboard;
+    sIn.mapGuiFocus = in.mapGuiFocus;
     sIn.padInHangar = padQ.padInHangar;
     sIn.padR1 = padQ.r1Fresh ? padQ.r1 : -1;
     sIn.hasOwnPad = (ownPadIdx >= 0);
@@ -888,7 +889,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     sIn.nowMs = in.nowMs;
 
     const bool wasSealed = m_seal.sealed;
-    if (!wasSealed && sealSettingOn && docked && aboard && padQ.padInHangar &&
+    if (!wasSealed && sealSettingOn && docked && aboard && !in.mapGuiFocus && padQ.padInHangar &&
         sIn.hasOwnPad && sIn.validCell &&
         !in.originShifted && !hangarChanged && !mechEval.moved && !padMoved &&
         m_padMissingStreak == 0 &&
@@ -942,7 +943,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
         std::snprintf(buf, sizeof(buf), "EDPE [StationOpt]: released (%s)",
                       releaseReasonName(m_seal.lastReleaseReason));
         logLine(buf);
-    } else if (!m_seal.sealed && docked && aboard && sealSettingOn) {
+    } else if (!m_seal.sealed && docked && aboard && !in.mapGuiFocus && sealSettingOn) {
         ++m_waitingStableTicks;
         if (m_waitingStableTicks == 8u && !m_loggedWaiting) {
             m_loggedWaiting = true;
@@ -986,7 +987,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     }
 
     // 8. Sun & SunShadow state machine
-    sunStep(m_sun, settingOn, docked, padQ.r0, padQ.r0Fresh);
+    sunStep(m_sun, settingOn, docked, padQ.r0, padQ.r0Fresh, in.mapGuiFocus);
     if (m_sun.changedThisStep) {
         logLine(m_sun.sunSkipped ? "EDPE [StationOpt]: sun off" : "EDPE [StationOpt]: sun on");
     }
@@ -994,9 +995,10 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     m_skipSunDraw.store(m_sun.sunSkipped, std::memory_order_release);
     // Skip D16 sun shadow cascade while sealed in hangar OR on foot in a sun-off
     // station concourse (outside floating-origin shiftHold). Never skips while
-    // seated in an unsealed ship (elevator/launch/surface) or on outpost surface (r0=0).
+    // seated in an unsealed ship (elevator/launch/surface), on outpost surface (r0=0),
+    // or while System/Galaxy Map / Orrery / FSS GuiFocus is active.
     const bool allowShadowSkip =
-        m_sun.sunSkipped && shadowOptOn &&
+        m_sun.sunSkipped && shadowOptOn && !in.mapGuiFocus &&
         (m_seal.sealed || (docked && !aboard && !m_seal.shiftHold));
     m_skipSunShadowCascade.store(allowShadowSkip, std::memory_order_release);
 
@@ -1004,7 +1006,7 @@ void Coordinator::stepFrame(const SyntheticFrameInput& in) {
     republishRigs(m_worldCell, m_seal.sealed);
 
     const uint64_t nextStamp = advanceStamp();
-    const bool pendingEngage = !m_seal.sealed && sealSettingOn && docked && aboard && padQ.padInHangar;
+    const bool pendingEngage = !m_seal.sealed && sealSettingOn && docked && aboard && !in.mapGuiFocus && padQ.padInHangar;
     RuntimeSnapshot nextSnap{};
     nextSnap.stamp = nextStamp;
     nextSnap.rigEpoch = m_rigTable.currentEpoch();
@@ -1170,6 +1172,7 @@ void onPresentBoundary() noexcept {
     in.docked = status.docked;
     in.aboard = status.aboard;
     in.statusKnown = status.known;
+    in.mapGuiFocus = status.mapGuiFocus;
 #endif
 
     PadCandidate pads[32]{};
@@ -1301,7 +1304,7 @@ void onPresentBoundary() noexcept {
 
     // Manage 60-frame read-only concourse diagnostic burst when docked & on foot
     bool concourseBurstGate = false;
-    const bool inConcourse = in.statusKnown && in.docked && !in.aboard &&
+    const bool inConcourse = in.statusKnown && in.docked && !in.aboard && !in.mapGuiFocus &&
                              coord.isEnabled() && !coord.isFaultTripped();
     if (inConcourse) {
         if (g_concourseDiag.onFootSinceMs == 0u) {
@@ -1341,7 +1344,8 @@ void onPresentBoundary() noexcept {
             in.docked,
             in.aboard,
             coord.sealState().sealed,
-            coord.isFaultTripped());
+            coord.isFaultTripped(),
+            in.mapGuiFocus);
         setStoreGate(plan.storeGate || concourseBurstGate);
         setRigVetoGate(plan.rigVetoGate);
         setProducerBGate(plan.producerBGate);

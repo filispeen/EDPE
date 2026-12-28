@@ -950,6 +950,7 @@ enum class ReleaseReason : uint8_t {
     kMechanismMoved = 8,
     kPadMoved = 9,
     kCameraLeft = 10,
+    kMapOpen = 11,
 };
 
 inline const char* releaseReasonName(ReleaseReason r) {
@@ -965,6 +966,7 @@ inline const char* releaseReasonName(ReleaseReason r) {
         case ReleaseReason::kMechanismMoved: return "mechanism_moved";
         case ReleaseReason::kPadMoved:       return "pad_moved";
         case ReleaseReason::kCameraLeft:     return "camera_left";
+        case ReleaseReason::kMapOpen:        return "map_open";
         default:                             return "unknown";
     }
 }
@@ -987,6 +989,7 @@ struct SealInput {
     uint32_t padMissingStreak = 0;
     bool rateLimited = false;
     uint64_t nowMs = 0;
+    bool mapGuiFocus = false;
 };
 
 struct SealState {
@@ -1061,13 +1064,15 @@ inline void sealStep(SealState& st, const SealInput& in) {
         }
 
         // Strict release priority:
-        // kSettingOff > kUndocked > kOnFoot > kOriginShift > kPadLeftHangar >
+        // kSettingOff > kUndocked > kMapOpen > kOnFoot > kOriginShift > kPadLeftHangar >
         // kHangarChanged > kPadMissing > kMechanismMoved > kPadMoved > kCameraLeft
         ReleaseReason reason = ReleaseReason::kNone;
         if (!in.settingOn) {
             reason = ReleaseReason::kSettingOff;
         } else if (!in.docked) {
             reason = ReleaseReason::kUndocked;
+        } else if (in.mapGuiFocus) {
+            reason = ReleaseReason::kMapOpen;
         } else if (!in.aboard) {
             reason = ReleaseReason::kOnFoot;
         } else if (in.originShifted) {
@@ -1109,7 +1114,7 @@ inline void sealStep(SealState& st, const SealInput& in) {
             }
         }
     } else {
-        if (in.originShifted) {
+        if (in.originShifted && !in.mapGuiFocus) {
             st.holdUntilMs = in.nowMs + SealState::kOriginShiftHoldMs;
             st.shiftHold = true;
             st.shouldBumpRigEpoch = true;
@@ -1120,6 +1125,7 @@ inline void sealStep(SealState& st, const SealInput& in) {
             in.settingOn &&
             in.docked &&
             in.aboard &&
+            !in.mapGuiFocus &&
             in.padInHangar &&
             in.hasOwnPad &&
             in.validCell &&
@@ -1153,10 +1159,10 @@ struct SunState {
     bool changedThisStep = false;
 };
 
-// Turns sun off when docked && settingOn && fresh (r0 == 1 || r0 == 3).
+// Turns sun off when docked && settingOn && !mapGuiFocus && fresh (r0 == 1 || r0 == 3).
 // Outpost surface (r0 == 0) does NOT disable sun.
-inline void sunStep(SunState& st, bool settingOn, bool docked, int r0, bool r0Fresh) {
-    const bool next = settingOn && docked && r0Fresh && (r0 == 1 || r0 == 3);
+inline void sunStep(SunState& st, bool settingOn, bool docked, int r0, bool r0Fresh, bool mapGuiFocus = false) {
+    const bool next = settingOn && docked && !mapGuiFocus && r0Fresh && (r0 == 1 || r0 == 3);
     st.changedThisStep = (next != st.sunSkipped);
     st.sunSkipped = next;
 }

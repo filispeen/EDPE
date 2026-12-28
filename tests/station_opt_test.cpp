@@ -2127,6 +2127,167 @@ void testRigObservationWithoutBoundsNeverVetoes() {
     CHECK(coord->rigTable().queryAndStep(kShipOrPadRig) == RigRes::kVeto);
 }
 
+void testMapGuiFocusBypass() {
+    // 1. Enum name
+    CHECK(std::strcmp(releaseReasonName(ReleaseReason::kMapOpen), "map_open") == 0);
+
+    // 2. Release priority: kSettingOff > kUndocked > kMapOpen > kOnFoot > kOriginShift
+    {
+        SealState st{};
+        st.sealed = true;
+        SealInput in{};
+        in.settingOn = true;
+        in.docked = true;
+        in.aboard = false;
+        in.mapGuiFocus = true;
+        in.originShifted = true;
+        in.padInHangar = true;
+        in.hasOwnPad = true;
+        in.validCell = true;
+        in.cameraInBay = true;
+        in.nowMs = 1000;
+        sealStep(st, in);
+        CHECK(!st.sealed);
+        CHECK(st.lastReleaseReason == ReleaseReason::kMapOpen);
+        CHECK(!st.shiftHold);
+        CHECK(!st.waitingMechReturn);
+
+        // kUndocked beats kMapOpen
+        st.sealed = true;
+        in.docked = false;
+        sealStep(st, in);
+        CHECK(st.lastReleaseReason == ReleaseReason::kUndocked);
+
+        // kSettingOff beats kUndocked and kMapOpen
+        st.sealed = true;
+        in.settingOn = false;
+        sealStep(st, in);
+        CHECK(st.lastReleaseReason == ReleaseReason::kSettingOff);
+    }
+
+    // 3. computeHookGatePlan closes store/rig/producer gates when mapGuiFocus is active
+    {
+        const auto pOpen = computeHookGatePlan(true, true, true, true, true, false, true);
+        CHECK(!pOpen.storeGate);
+        CHECK(!pOpen.rigVetoGate);
+        CHECK(!pOpen.producerBGate);
+        CHECK(pOpen.padGate);
+
+        const auto pClosed = computeHookGatePlan(true, true, true, true, true, false, false);
+        CHECK(pClosed.storeGate);
+        CHECK(pClosed.rigVetoGate);
+        CHECK(pClosed.producerBGate);
+        CHECK(pClosed.padGate);
+
+        const auto pOff = computeHookGatePlan(false, true, true, true, true, false, true);
+        CHECK(!pOff.storeGate && !pOff.rigVetoGate && !pOff.producerBGate && !pOff.padGate);
+    }
+
+    // 4. Coordinator transition: sealed -> mapGuiFocus=true -> mapGuiFocus=false (clean re-seal)
+    {
+        auto coord = std::make_unique<Coordinator>();
+        coord->setEnabled(true);
+        coord->setSunShadowsEnabled(true);
+
+        constexpr uintptr_t kPadObj = 0xAA1000;
+        uint64_t t = 10000;
+        PadCandidate pad{0xAA2000u, {100.0f, 0.0f, 100.0f}, PadSize::kLarge, 'A', true};
+        ShellCandidate shell{0xAA3000u, {{100.0f, 0.0f, 100.0f}, {}, true}, {75.0f, 20.0f, 75.0f},
+                             PadSize::kLarge, false, true};
+
+        auto step = [&](bool aboard, bool mapOpen) {
+            t += 16;
+            PadOwnerFields f{};
+            coord->padTable().recordReader(kPadObj, 0, 1, t, f);
+            coord->padTable().recordReader(kPadObj, 1, 1, t, f);
+            SyntheticFrameInput in{};
+            in.nowMs = t;
+            in.docked = true;
+            in.aboard = aboard;
+            in.mapGuiFocus = mapOpen;
+            in.hasCamera = true;
+            in.cameraPos = {100.0f, 4.0f, 100.0f};
+            in.pads = &pad;
+            in.padCount = 1;
+            in.shells = &shell;
+            in.shellCount = 1;
+            in.totalRecords = 200;
+            coord->stepFrame(in);
+        };
+
+        for (uint32_t i = 0; i < SealState::kCamEnterFrames; ++i) {
+            step(true, false);
+        }
+        CHECK(coord->sealState().sealed);
+        CHECK(coord->shouldSkipSunDraw());
+        CHECK(coord->shouldSkipSunShadowCascade());
+
+        // Open System/Galaxy Map: immediate kMapOpen release, sun & shadow skip off, gates closed
+        step(true, true);
+        CHECK(!coord->sealState().sealed);
+        CHECK(coord->sealState().lastReleaseReason == ReleaseReason::kMapOpen);
+        CHECK(!coord->sunState().sunSkipped);
+        CHECK(!coord->shouldSkipSunDraw());
+        CHECK(!coord->shouldSkipSunShadowCascade());
+        CHECK(!coord->sealState().waitingMechReturn);
+        CHECK(!coord->sealState().shiftHold);
+        CHECK(!coord->rateGuard().blocked);
+
+        const auto gMap = computeHookGatePlan(true, true, true, true, coord->sealState().sealed, false, true);
+        CHECK(!gMap.storeGate && !gMap.rigVetoGate && !gMap.producerBGate);
+
+        // Stay in map mode for several frames (also test originShifted while map open doesn't latch shiftHold)
+        for (uint32_t i = 0; i < 3; ++i) {
+            t += 16;
+            PadOwnerFields f{};
+            coord->padTable().recordReader(kPadObj, 0, 1, t, f);
+            coord->padTable().recordReader(kPadObj, 1, 1, t, f);
+            SyntheticFrameInput in{};
+            in.nowMs = t;
+            in.docked = true;
+            in.aboard = true;
+            in.mapGuiFocus = true;
+            in.originShifted = true;
+            in.hasCamera = true;
+            in.cameraPos = {100.0f, 4.0f, 100.0f};
+            in.pads = &pad;
+            in.padCount = 1;
+            in.shells = &shell;
+            in.shellCount = 1;
+            in.totalRecords = 200;
+            coord->stepFrame(in);
+        }
+        CHECK(!coord->sealState().sealed);
+        CHECK(!coord->sealState().shiftHold);
+        CHECK(!coord->shouldSkipSunDraw());
+        CHECK(!coord->shouldSkipSunShadowCascade());
+
+        // Close System/Galaxy Map: re-seals cleanly with no stuck waitingMechReturn or rateLimited
+        for (uint32_t i = 0; i < SealState::kCamEnterFrames; ++i) {
+            step(true, false);
+        }
+        CHECK(coord->sealState().sealed);
+        CHECK(!coord->sealState().waitingMechReturn);
+        CHECK(!coord->rateGuard().blocked);
+        CHECK(coord->shouldSkipSunDraw());
+        CHECK(coord->shouldSkipSunShadowCascade());
+
+        // 5. On-foot Concourse with map open disables sun shadow cascade skip; closing restores it
+        step(false, false);
+        CHECK(!coord->sealState().sealed);
+        CHECK(coord->shouldSkipSunDraw());
+        CHECK(coord->shouldSkipSunShadowCascade());
+
+        step(false, true);
+        CHECK(!coord->shouldSkipSunDraw());
+        CHECK(!coord->shouldSkipSunShadowCascade());
+
+        step(false, false);
+        CHECK(coord->shouldSkipSunDraw());
+        CHECK(coord->shouldSkipSunShadowCascade());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2149,6 +2310,7 @@ int main() {
     testStage2OwnPadGateCooldownRateRecoveryAndDedup();
     testStage3WorldCellRefreshCockpitProtectionAndIssue60Timeline();
     testRigObservationWithoutBoundsNeverVetoes();
+    testMapGuiFocusBypass();
 #ifdef _WIN32
     testD3D11WriteMaskAndSunShadowWarp();
 #endif
