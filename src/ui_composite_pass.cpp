@@ -1,4 +1,5 @@
 #include "ui_composite_pass.h"
+#include "config.h"
 #include <cstring>
 #include "ui_composite_shader.h"
 
@@ -8,18 +9,6 @@
 #include "shader_cache.h"
 
 namespace edpe {
-
-namespace {
-
-struct CompositeParams {
-    float renderSize[2];
-    float renderTexel[2];
-    float outputSize[2];
-    float outputTexel[2];
-    float flags[4]; // x: isHdr (1.0f = HDR, 0.0f = LDR), y: isNativeRes, z: preserveUi, w: isNativeHud
-};
-
-} // namespace
 
 bool UiCompositePass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
     if (!device || !context || device_ ||
@@ -75,6 +64,7 @@ bool UiCompositePass::initialize(ID3D11Device* device, ID3D11DeviceContext* cont
     if (FAILED(device->CreateBuffer(&bufDesc, nullptr, &constantBuffer_))) {
         return false;
     }
+    cbCache_.invalidate();
 
     D3D11_TEXTURE2D_DESC dummyDesc{};
     dummyDesc.Width = dummyDesc.Height = 1;
@@ -151,13 +141,8 @@ bool UiCompositePass::composite(ID3D11DeviceContext* /*context*/,
     params.flags[2] = preserveUi ? 1.0f : 0.0f;
     params.flags[3] = nativeHudFlag;
 
-    {
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (SUCCEEDED(context_->Map(constantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
-            std::memcpy(mapped.pData, &params, sizeof(params));
-            context_->Unmap(constantBuffer_.Get(), 0);
-        }
-    }
+    cbCache_.upload(context_.Get(), constantBuffer_.Get(), params,
+                    Config::instance().cbUploadCacheEnabled);
 
     Microsoft::WRL::ComPtr<ID3DDeviceContextState> prior;
     context_->SwapDeviceContextState(state_.Get(), &prior);

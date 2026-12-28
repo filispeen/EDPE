@@ -1,4 +1,5 @@
 #include "motion_pass.h"
+#include "config.h"
 #include "elite_camera.h"
 #include <cstring>
 #include "motion_shader.h"
@@ -224,6 +225,7 @@ bool MotionPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) 
     desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(device->CreateBuffer(&desc, nullptr, &constants_))) return false;
+    constantsCache_.invalidate();
     device_ = device;
     using_precompiled_shaders_ = usePrecompiled;
     wchar_t initMsg[192]{};
@@ -949,11 +951,10 @@ bool MotionPass::renderInternal(ID3D11ShaderResourceView* depth,
 
     patched[31] = static_cast<float>(flags);
     {
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (SUCCEEDED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
-            std::memcpy(mapped.pData, patched, sizeof(patched));
-            context_->Unmap(constants_.Get(), 0);
-        }
+        MotionConstantsBlock cbData{};
+        std::memcpy(cbData.values, patched, sizeof(patched));
+        constantsCache_.upload(context_.Get(), constants_.Get(), cbData,
+                               Config::instance().cbUploadCacheEnabled);
     }
 
     if (now && !ensureGpuComputeShader()) {
@@ -1363,16 +1364,12 @@ bool MotionPass::dilateMotionForFg(ID3D11ShaderResourceView* srcDepthSrv,
         targetUav = fg_dilated_uav_.Get();
     }
 
-    float values[40]{};
-    values[29] = static_cast<float>(width);
-    values[30] = static_cast<float>(height);
-    {
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
-            return false;
-        }
-        std::memcpy(mapped.pData, values, sizeof(values));
-        context_->Unmap(constants_.Get(), 0);
+    MotionConstantsBlock cbData{};
+    cbData.values[29] = static_cast<float>(width);
+    cbData.values[30] = static_cast<float>(height);
+    if (!constantsCache_.upload(context_.Get(), constants_.Get(), cbData,
+                                Config::instance().cbUploadCacheEnabled)) {
+        return false;
     }
 
     Microsoft::WRL::ComPtr<ID3DDeviceContextState> prior;
@@ -1411,6 +1408,7 @@ void MotionPass::clear(ID3D11DeviceContext* context) {
     active_depth_srv_ = nullptr;
     depth_slot_valid_[0] = depth_slot_valid_[1] = false;
     has_prev_canonical_depth_ = false;
+    constantsCache_.invalidate();
     invalidateFgDilateValidationCache();
     if (!context) return;
     const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};

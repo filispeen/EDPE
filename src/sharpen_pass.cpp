@@ -14,10 +14,6 @@ namespace edpe {
 
 namespace {
 
-struct SharpenConstants {
-    float params[4];
-};
-
 inline constexpr char kSharpenShader[] = R"(
 cbuffer SharpenConstants : register(b0) {
     float4 params;
@@ -157,6 +153,7 @@ void SharpenPass::releaseResources() {
     cachedTarget_ = nullptr;
     cachedRtv_.Reset();
     cachedDesc_ = {};
+    cbCache_.invalidate();
     width_ = 0;
     height_ = 0;
     format_ = DXGI_FORMAT_UNKNOWN;
@@ -165,6 +162,7 @@ void SharpenPass::releaseResources() {
 
 void SharpenPass::shutdown() {
     releaseResources();
+    cbCache_.invalidate();
     vertexShader_.Reset();
     pixelShader_.Reset();
     constantBuffer_.Reset();
@@ -284,13 +282,7 @@ bool SharpenPass::applyToRtv(ID3D11DeviceContext* context,
     cb.params[1] = static_cast<float>(width);
     cb.params[2] = static_cast<float>(height);
     cb.params[3] = hdr ? 1.0f : 0.0f;
-    {
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (SUCCEEDED(context->Map(constantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
-            std::memcpy(mapped.pData, &cb, sizeof(cb));
-            context->Unmap(constantBuffer_.Get(), 0);
-        }
-    }
+    cbCache_.upload(context, constantBuffer_.Get(), cb, Config::instance().cbUploadCacheEnabled);
 
     UINT origVpCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     D3D11_VIEWPORT origVps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};

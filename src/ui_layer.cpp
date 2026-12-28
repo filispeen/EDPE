@@ -882,7 +882,7 @@ void UiLayer::shutdown() {
     for (auto& a : holoPatchAttempted_) a = false;
     holoRemapCb_.Reset();
     isHoloRemapped_ = false;
-    hasHoloRemapCbData_ = false;
+    holoRemapCbCache_.invalidate();
 
     savedBarsGs_.Reset();
     savedBarsGsCb0_.Reset();
@@ -892,7 +892,7 @@ void UiLayer::shutdown() {
     barsRasterNoScissor_.Reset();
     barsRasterScissor_.Reset();
     isBarsActive_ = false;
-    hasBarsCbData_ = false;
+    supercruiseBarsCbCache_.invalidate();
 
     zeroBloomTex_.Reset();
     zeroBloomSrv_.Reset();
@@ -924,10 +924,7 @@ void UiLayer::shutdown() {
     visorSampler_.Reset();
     visorLdrSrv_.Reset();
     cleanLdrSrv_.Reset();
-    cbVisorMode_ = 0;
-    cbHasHdrDraws_ = false;
-    cbHasWeaponsLayer_ = false;
-    cbValid_ = false;
+    compositeCbCache_.invalidate();
     device_.Reset();
 
     isIntercepting_ = false;
@@ -979,7 +976,7 @@ void UiLayer::releaseHdrLayer() {
     hdrLayerSrv_.Reset();
     hdrLayerCleared_ = false;
     hdrLayerIdleSlot_.reset();
-    cbValid_ = false;
+    compositeCbCache_.invalidate();
 }
 
 void UiLayer::releaseLdrLayer() {
@@ -987,7 +984,7 @@ void UiLayer::releaseLdrLayer() {
     ldrLayerRtv_.Reset();
     ldrLayerSrv_.Reset();
     ldrLayerIdleSlot_.reset();
-    cbValid_ = false;
+    compositeCbCache_.invalidate();
 }
 
 void UiLayer::releaseMultLayer() {
@@ -996,7 +993,7 @@ void UiLayer::releaseMultLayer() {
     multLayerSrv_.Reset();
     multLayerCleared_ = false;
     multLayerIdleSlot_.reset();
-    cbValid_ = false;
+    compositeCbCache_.invalidate();
 }
 
 void UiLayer::releaseWeaponsHdrLayer() {
@@ -1004,7 +1001,7 @@ void UiLayer::releaseWeaponsHdrLayer() {
     weaponsHdrRtv_.Reset();
     weaponsHdrSrv_.Reset();
     weaponsHdrIdleSlot_.reset();
-    cbValid_ = false;
+    compositeCbCache_.invalidate();
 }
 
 void UiLayer::releaseWeaponsLdrLayer() {
@@ -1012,7 +1009,7 @@ void UiLayer::releaseWeaponsLdrLayer() {
     weaponsLdrRtv_.Reset();
     weaponsLdrSrv_.Reset();
     weaponsLdrIdleSlot_.reset();
-    cbValid_ = false;
+    compositeCbCache_.invalidate();
 }
 
 bool UiLayer::ensureHdrLayer(ID3D11DeviceContext* context) {
@@ -1055,7 +1052,7 @@ bool UiLayer::ensureHdrLayer(ID3D11DeviceContext* context) {
         hdrLayerCleared_ = true;
     }
     hdrLayerIdleSlot_.reset();
-    cbValid_ = false;
+    compositeCbCache_.invalidate();
     return true;
 }
 
@@ -1098,7 +1095,7 @@ bool UiLayer::ensureLdrLayer(ID3D11DeviceContext* context) {
         context->ClearRenderTargetView(ldrLayerRtv_.Get(), clearTransparent);
     }
     ldrLayerIdleSlot_.reset();
-    cbValid_ = false;
+    compositeCbCache_.invalidate();
     return true;
 }
 
@@ -1142,7 +1139,7 @@ bool UiLayer::ensureMultLayer(ID3D11DeviceContext* context) {
         multLayerCleared_ = true;
     }
     multLayerIdleSlot_.reset();
-    cbValid_ = false;
+    compositeCbCache_.invalidate();
     return true;
 }
 
@@ -1180,7 +1177,7 @@ bool UiLayer::ensureWeaponsHdrLayer() {
         return false;
     }
     weaponsHdrIdleSlot_.reset();
-    cbValid_ = false;
+    compositeCbCache_.invalidate();
     return true;
 }
 
@@ -1218,7 +1215,7 @@ bool UiLayer::ensureWeaponsLdrLayer() {
         return false;
     }
     weaponsLdrIdleSlot_.reset();
-    cbValid_ = false;
+    compositeCbCache_.invalidate();
     return true;
 }
 
@@ -1238,6 +1235,9 @@ void UiLayer::resize(ID3D11Device* device, UINT width, UINT height) {
     releaseMultLayer();
     releaseWeaponsHdrLayer();
     releaseWeaponsLdrLayer();
+    compositeCbCache_.invalidate();
+    holoRemapCbCache_.invalidate();
+    supercruiseBarsCbCache_.invalidate();
     weaponsState_.beginFrame();
     hasHdrDraws_ = false;
     hasMultiplyDraws_ = false;
@@ -1764,15 +1764,10 @@ bool UiLayer::beginHoloRemap(ID3D11DeviceContext* context, uint64_t psHash,
 
     savedHoloPs_ = origPs;
     context->PSGetConstantBuffers(13, 1, savedHoloCb13_.GetAddressOf());
-    if (!hasHoloRemapCbData_ || std::memcmp(lastHoloRemapWords_, &params, sizeof(params)) != 0) {
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (SUCCEEDED(context->Map(holoRemapCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
-            std::memcpy(mapped.pData, &params, sizeof(params));
-            context->Unmap(holoRemapCb_.Get(), 0);
-            std::memcpy(lastHoloRemapWords_, &params, sizeof(params));
-            hasHoloRemapCbData_ = true;
-        }
-    }
+    HoloRemapCbData holoCbData{};
+    std::memcpy(holoCbData.words, &params, sizeof(params));
+    holoRemapCbCache_.upload(context, holoRemapCb_.Get(), holoCbData,
+                             Config::instance().cbUploadCacheEnabled);
     ID3D11Buffer* cb13 = holoRemapCb_.Get();
     context->PSSetConstantBuffers(13, 1, &cb13);
     context->PSSetShader(holoPatchedPs_[slot].Get(), nullptr, 0);
@@ -1820,15 +1815,9 @@ bool UiLayer::beginSupercruiseBars(ID3D11DeviceContext* context, UINT renderW, U
         scissorOn = (rd.ScissorEnable != FALSE);
     }
 
-    if (!hasBarsCbData_ || std::memcmp(lastBarsStripParams_, stripParams, sizeof(stripParams)) != 0) {
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (SUCCEEDED(context->Map(supercruiseBarsCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
-            std::memcpy(mapped.pData, stripParams, sizeof(stripParams));
-            context->Unmap(supercruiseBarsCb_.Get(), 0);
-            std::memcpy(lastBarsStripParams_, stripParams, sizeof(stripParams));
-            hasBarsCbData_ = true;
-        }
-    }
+    SupercruiseBarsCbData barsCbData{{vpW, vpH, halfWidth, 0.01f}};
+    supercruiseBarsCbCache_.upload(context, supercruiseBarsCb_.Get(), barsCbData,
+                                   Config::instance().cbUploadCacheEnabled);
     ID3D11Buffer* cb0 = supercruiseBarsCb_.Get();
     context->GSSetConstantBuffers(0, 1, &cb0);
     context->RSSetState(scissorOn ? barsRasterScissor_.Get() : barsRasterNoScissor_.Get());
@@ -2073,62 +2062,27 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
     const uint32_t effDitherFrame = (ditherScale > 0.0f) ? (ditherFrame & 63u) : 0u;
     const bool effDitherSrgb = (ditherScale > 0.0f) && ditherIsSrgb;
     const bool effHasWeapons = hasWeaponsLayer();
-    if (cbValid_ && cbWidth_ == outputWidth && cbHeight_ == outputHeight &&
-        cbHasMult_ == hasMultiplyDraws_ && cbDebugView_ == debugView &&
-        cbVisorMode_ == visorMode && cbHasHdrDraws_ == hasHdrDraws_ &&
-        cbUiBrightness_ == t.uiBrightness && cbUiGamma_ == t.uiGamma &&
-        cbBgBrightness_ == t.bgBrightness && cbBgGamma_ == t.bgGamma &&
-        cbBgAttenGamma_ == t.bgAttenGamma &&
-        cbSharpenStrength_ == clampedSharpen &&
-        cbDitherScale_ == ditherScale &&
-        cbDitherFrame_ == effDitherFrame &&
-        cbDitherIsSrgb_ == effDitherSrgb &&
-        cbHasWeaponsLayer_ == effHasWeapons) {
-        return;
-    }
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (SUCCEEDED(context->Map(constantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        auto* data = reinterpret_cast<uint32_t*>(mapped.pData);
-        data[0] = outputWidth;
-        data[1] = outputHeight;
-        data[2] = hasMultiplyDraws_ ? 1 : 0;
-        data[3] = debugView ? 1 : 0;
-        data[4] = visorMode;
-        auto* fdata = reinterpret_cast<float*>(mapped.pData);
-        fdata[5] = t.bgBrightness;
-        fdata[6] = t.bgGamma;
-        fdata[7] = t.uiBrightness;
-        fdata[8] = t.uiGamma;
-        fdata[9] = t.bgAttenGamma;
-        fdata[10] = clampedSharpen;
-        data[11] = hasHdrDraws_ ? 0u : 1u;
-        fdata[12] = ditherScale;
-        data[13] = effDitherFrame;
-        data[14] = effDitherSrgb ? 1u : 0u;
-        data[15] = hasHdrDraws_ ? 1u : 0u;
-        data[16] = effHasWeapons ? 1u : 0u;
-        data[17] = 0u;
-        data[18] = 0u;
-        data[19] = 0u;
-        context->Unmap(constantBuffer_.Get(), 0);
-        cbWidth_ = outputWidth;
-        cbHeight_ = outputHeight;
-        cbHasMult_ = hasMultiplyDraws_;
-        cbDebugView_ = debugView;
-        cbVisorMode_ = visorMode;
-        cbHasHdrDraws_ = hasHdrDraws_;
-        cbUiBrightness_ = t.uiBrightness;
-        cbUiGamma_ = t.uiGamma;
-        cbBgBrightness_ = t.bgBrightness;
-        cbBgGamma_ = t.bgGamma;
-        cbBgAttenGamma_ = t.bgAttenGamma;
-        cbSharpenStrength_ = clampedSharpen;
-        cbDitherScale_ = ditherScale;
-        cbDitherFrame_ = effDitherFrame;
-        cbDitherIsSrgb_ = effDitherSrgb;
-        cbHasWeaponsLayer_ = effHasWeapons;
-        cbValid_ = true;
-    }
+
+    CompositeCbData cb{};
+    cb.outputWidth = outputWidth;
+    cb.outputHeight = outputHeight;
+    cb.hasMultiply = hasMultiplyDraws_ ? 1u : 0u;
+    cb.debugView = debugView ? 1u : 0u;
+    cb.visorMode = visorMode;
+    cb.bgBrightness = t.bgBrightness;
+    cb.bgGamma = t.bgGamma;
+    cb.uiBrightness = t.uiBrightness;
+    cb.uiGamma = t.uiGamma;
+    cb.bgAttenGamma = t.bgAttenGamma;
+    cb.sharpenStrength = clampedSharpen;
+    cb.skipBlackFloor = hasHdrDraws_ ? 0u : 1u;
+    cb.ditherScale = ditherScale;
+    cb.ditherFrame = effDitherFrame;
+    cb.ditherIsSrgb = effDitherSrgb ? 1u : 0u;
+    cb.hasHdrUi = hasHdrDraws_ ? 1u : 0u;
+    cb.hasWeaponsLayer = effHasWeapons ? 1u : 0u;
+    compositeCbCache_.upload(context, constantBuffer_.Get(), cb,
+                             Config::instance().cbUploadCacheEnabled);
 }
 
 bool UiLayer::composite(ID3D11DeviceContext* context,

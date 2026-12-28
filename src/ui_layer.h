@@ -1,6 +1,7 @@
 #pragma once
 
 #include "idle_resource_slot.h"
+#include "cb_upload_cache.h"
 
 #include <cstdint>
 
@@ -178,7 +179,7 @@ public:
         float bgAttenGamma = 2.2f;
     };
     TonemapTuning getTonemapTuning() const { return tonemapTuning_; }
-    void setTonemapTuning(const TonemapTuning& t) { tonemapTuning_ = t; cbValid_ = false; }
+    void setTonemapTuning(const TonemapTuning& t) { tonemapTuning_ = t; compositeCbCache_.invalidate(); }
 
     // Фінальний композитинг перед Pass 54 або Present (CS UAV або прямий PS RTV без проміжного копіювання):
     bool composite(ID3D11DeviceContext* context,
@@ -273,8 +274,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> savedHoloPs_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> savedHoloCb13_;
     bool isHoloRemapped_ = false;
-    float lastHoloRemapWords_[8]{};
-    bool hasHoloRemapCbData_ = false;
+    struct HoloRemapCbData {
+        float words[8];
+    };
+    CbUploadCache<HoloRemapCbData> holoRemapCbCache_;
 
     // Ресурси Geometry Shader для смуг суперкруїзу:
     Microsoft::WRL::ComPtr<ID3D11GeometryShader> supercruiseBarsGs_;
@@ -285,8 +288,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> savedBarsGsCb0_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> savedBarsRs_;
     bool isBarsActive_ = false;
-    float lastBarsStripParams_[4]{};
-    bool hasBarsCbData_ = false;
+    struct SupercruiseBarsCbData {
+        float params[4];
+    };
+    CbUploadCache<SupercruiseBarsCbData> supercruiseBarsCbCache_;
 
     // Позаекранні текстури інтерфейсу на нативній роздільності екрана D:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> hdrLayerTex_;       // R16G16B16A16_FLOAT
@@ -404,24 +409,29 @@ private:
                             bool dither8Bit,
                             uint32_t ditherFrame);
     void updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength, float ditherScale, uint32_t ditherFrame, bool ditherIsSrgb);
-    UINT cbWidth_ = 0;
-    UINT cbHeight_ = 0;
-    bool cbHasMult_ = false;
-    bool cbDebugView_ = false;
-    uint32_t cbVisorMode_ = 0;
-    bool cbHasHdrDraws_ = false;
+    struct CompositeCbData {
+        uint32_t outputWidth;
+        uint32_t outputHeight;
+        uint32_t hasMultiply;
+        uint32_t debugView;
+        uint32_t visorMode;
+        float bgBrightness;
+        float bgGamma;
+        float uiBrightness;
+        float uiGamma;
+        float bgAttenGamma;
+        float sharpenStrength;
+        uint32_t skipBlackFloor;
+        float ditherScale;
+        uint32_t ditherFrame;
+        uint32_t ditherIsSrgb;
+        uint32_t hasHdrUi;
+        uint32_t hasWeaponsLayer;
+        uint32_t padWeapons[3];
+    };
+    static_assert(sizeof(CompositeCbData) == sizeof(uint32_t) * 20, "CompositeCbData size mismatch");
+    CbUploadCache<CompositeCbData> compositeCbCache_;
     TonemapTuning tonemapTuning_{};
-    float cbUiBrightness_ = 1.0f;
-    float cbUiGamma_ = 1.0f;
-    float cbBgBrightness_ = 1.0f;
-    float cbBgGamma_ = 1.0f;
-    float cbBgAttenGamma_ = 1.0f;
-    float cbSharpenStrength_ = 0.0f;
-    float cbDitherScale_ = 0.0f;
-    uint32_t cbDitherFrame_ = 0;
-    bool cbDitherIsSrgb_ = false;
-    bool cbHasWeaponsLayer_ = false;
-    bool cbValid_ = false;
 };
 
 #endif // _WIN32

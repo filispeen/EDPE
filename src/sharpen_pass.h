@@ -3,6 +3,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <cstdint>
+#include "cb_upload_cache.h"
 
 namespace edpe {
 
@@ -43,6 +44,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vertexShader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixelShader_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constantBuffer_;
+    struct SharpenConstants {
+        float params[4];
+    };
+    CbUploadCache<SharpenConstants> cbCache_;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> sourceTexture_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sourceSrv_;

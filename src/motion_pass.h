@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <d3d11_1.h>
 #include <wrl/client.h>
+#include "cb_upload_cache.h"
 
 namespace edpe {
 
@@ -159,6 +160,10 @@ private:
     uint64_t diag_frame_counter_ = 0;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> point_sampler_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
+    struct MotionConstantsBlock {
+        float values[40];
+    };
+    CbUploadCache<MotionConstantsBlock> constantsCache_;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> cockpit_tile_tex_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> cockpit_tile_uav_;

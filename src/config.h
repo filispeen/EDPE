@@ -271,6 +271,7 @@ public:
         fastCockpitGlassEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastCockpitGlass", 1, path.c_str()) != 0;
         amortizeSunShadowC2Enabled = GetPrivateProfileIntW(L"Optimizations", L"AmortizeSunShadowC2", 1, path.c_str()) != 0;
         transientSurfacePoolEnabled = GetPrivateProfileIntW(L"Optimizations", L"TransientSurfacePool", 1, path.c_str()) != 0;
+        cbUploadCacheEnabled = GetPrivateProfileIntW(L"Optimizations", L"CbUploadCache", 1, path.c_str()) != 0;
         shadowAtlasPrecision = std::clamp(
             static_cast<int>(GetPrivateProfileIntW(L"Quality", L"ShadowAtlasPrecision", 2, path.c_str())),
             0, 2);
@@ -741,6 +742,7 @@ public:
         appendBool("FastCockpitGlass", fastCockpitGlassEnabled);
         appendBool("AmortizeSunShadowC2", amortizeSunShadowC2Enabled);
         appendBool("TransientSurfacePool", transientSurfacePoolEnabled);
+        appendBool("CbUploadCache", cbUploadCacheEnabled);
 
         appendSection("Quality");
         appendInt("ShadowAtlasPrecision", std::clamp(shadowAtlasPrecision, 0, 2));
@@ -1388,6 +1390,7 @@ public:
     bool fastCockpitGlassEnabled = true;
     bool amortizeSunShadowC2Enabled = true;
     bool transientSurfacePoolEnabled = true;
+    bool cbUploadCacheEnabled = true;
     // [Quality] VIS-02 directional sun-shadow atlas precision (0=Off, 1=R24G8, 2=R32 default; restart required).
     int shadowAtlasPrecision = 2;
     int shadowAtlasPrecisionActive = 2;
