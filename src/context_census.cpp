@@ -17,6 +17,7 @@
 #include "weapon_motion.h"
 #include "skinned_motion_tracker.h"
 #include "context_state_shadow.h"
+#include "structural_standdown.h"
 #include "edhm_hud_compat.h"
 #include "mod_compat.h"
 #include "vs_cb1_cache.h"
@@ -9496,6 +9497,47 @@ void dumpSceneShaders() {
     scene_shader_overflow_draws = 0;
 }
 
+static std::atomic<uint32_t> s_active_draw_features{edpe::kDrawFeatNone};
+static edpe::StructuralStandDown s_structural_standdown{};
+static std::atomic<bool> s_structural_standdown_active{false};
+static bool s_structural_refusal_observed_this_frame = false;
+
+static bool isLoadingMotionDiagEnabled() noexcept {
+    static const bool s_motion_diag = []() {
+        wchar_t env[16]{};
+        const DWORD len = GetEnvironmentVariableW(L"EDPE_MOTION_DIAG", env, 16);
+        return len > 0 && env[0] == L'1' && env[1] == L'\0';
+    }();
+    return s_motion_diag;
+}
+
+static void updateActiveDrawFeatureMask() noexcept {
+    const auto& cfg = edpe::Config::instance();
+    edpe::DrawFeatureInputs in{};
+    in.structuralStandDown = s_structural_standdown_active.load(std::memory_order_relaxed);
+    in.upscaleActive = edpe::UpscalerManager::instance().isReconstructionActive();
+    in.fgMotionNeeded = edpe::FgRuntime::instance().isMotionNeeded();
+    in.loadingDancerEnabled = edpe::LoadingMeshReplacer::instance().isEnabled();
+    in.loadingDiagEnabled = isLoadingMotionDiagEnabled();
+    in.drsEnabled = cfg.drsEnabled;
+    in.frameLimiterEnabled = (cfg.gameFpsLimit > 0.0f || cfg.frameLimiterVrrAutoCap);
+    in.stationOptActive =
+        edpe::station_opt::shouldSkipSunDraw() ||
+        edpe::station_opt::shouldSkipSunShadowCascade() ||
+        edpe::station_opt::isConcourseDiagActive() ||
+        s_gpu05_amortize_enabled.load(std::memory_order_relaxed) ||
+        s_gpu01_timer_active.load(std::memory_order_relaxed);
+    in.skinnedMotionCloneEnabled = cfg.skinnedMotionCloneEnabled;
+    in.motionPairActive = motion_pair_active;
+    in.drawProbeActive = draw_probe_active.load(std::memory_order_relaxed);
+    in.hudDrawProbeActive = hud_draw_probe_active.load(std::memory_order_relaxed);
+    in.jitterDebugView = s_jitter_debug_view.load(std::memory_order_relaxed);
+    in.hudDebugView = s_hud_debug_view.load(std::memory_order_relaxed);
+    in.bloomDither = s_bloom_dither.load(std::memory_order_relaxed);
+    in.jitterActive = ContextCensusIsJitterActive();
+    s_active_draw_features.store(edpe::computeActiveDrawFeatures(in), std::memory_order_relaxed);
+}
+
 void STDMETHODCALLTYPE observedVSSetConstantBuffers(ID3D11DeviceContext* context,
     UINT start, UINT count, ID3D11Buffer* const* buffers) {
     const auto forward = resolveOriginalVSSetConstantBuffers(context);
@@ -9510,6 +9552,7 @@ void STDMETHODCALLTYPE observedVSSetConstantBuffers(ID3D11DeviceContext* context
         syncPrimaryShadowEpoch();
         s_primary_shadow_state.onVSSetConstantBuffers(start, count, effective_buffers);
     }
+    if (s_structural_standdown_active.load(std::memory_order_relaxed)) return;
     rearmHudDrawProbeFast(context);
     if (!vs_buffer_probe_active.load(std::memory_order_acquire)) return;
     vs_buffer_calls.fetch_add(1, std::memory_order_relaxed);
@@ -9940,22 +9983,31 @@ static edpe::SkinnedMotionTracker s_skinned_motion;
 void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT count,
     UINT start, INT base) {
     const auto forward = resolveOriginalDrawIndexed(context);
+    const uint32_t drawFeatures = s_active_draw_features.load(std::memory_order_relaxed);
+    if (drawFeatures == 0u) {
+        if (forward) forward(context, count, start, base);
+        return;
+    }
     const bool immediate = isObservedImmediateContext(context);
-    if (immediate) {
+    if (immediate && (drawFeatures & edpe::kDrawFeatLoadingHolo)) {
         observeLoadingHologramDraw(context, count, 1u);
     }
-    if (immediate && forward) {
+    if (immediate && forward && (drawFeatures & edpe::kDrawFeatViewmodel)) {
         tryCaptureDynamicViewmodelDrawIndexed(context, count, start, base, forward);
     }
-    if (!immediate || !isHudDrawInterceptWindowActive()) {
+    if (!immediate || !(drawFeatures & edpe::kDrawFeatHudUiCapture) || !isHudDrawInterceptWindowActive()) {
         if (forward) {
-            const auto stAct = evaluateStationOptDrawGate(context, immediate, false);
+            const auto stAct = (drawFeatures & edpe::kDrawFeatStationOpt)
+                ? evaluateStationOptDrawGate(context, immediate, false)
+                : StationOptDrawAction::Pass;
             if (stAct != StationOptDrawAction::Skip) {
                 edpe::station_opt::DrawWriteMaskGuard stMask(
                     context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
-                DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
+                DeferredCb0ViewportJitterScope cb0VpScope(
+                    context, !immediate || !(drawFeatures & edpe::kDrawFeatDeferredCb0Vp));
                 edpe::SkinnedMotionTracker::ActiveOverride skinOverride;
-                if (immediate && s_inside_main_scene.load(std::memory_order_acquire)) {
+                if (immediate && (drawFeatures & edpe::kDrawFeatSkinnedMotion) &&
+                    s_inside_main_scene.load(std::memory_order_acquire)) {
                     s_skinned_motion.tryBeginSkinnedDraw(context, count, 1u, start, base, skinOverride);
                 }
                 forward(context, count, start, base);
@@ -10027,14 +10079,22 @@ void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT co
 
 void STDMETHODCALLTYPE observedDraw(ID3D11DeviceContext* context, UINT count, UINT start) {
     const auto forward = resolveOriginalDraw(context);
+    const uint32_t drawFeatures = s_active_draw_features.load(std::memory_order_relaxed);
+    if (drawFeatures == 0u) {
+        if (forward) forward(context, count, start);
+        return;
+    }
     const bool immediate = isObservedImmediateContext(context);
-    if (!immediate || !isHudDrawInterceptWindowActive()) {
+    if (!immediate || !(drawFeatures & edpe::kDrawFeatHudUiCapture) || !isHudDrawInterceptWindowActive()) {
         if (forward) {
-            const auto stAct = evaluateStationOptDrawGate(context, immediate, false);
+            const auto stAct = (drawFeatures & edpe::kDrawFeatStationOpt)
+                ? evaluateStationOptDrawGate(context, immediate, false)
+                : StationOptDrawAction::Pass;
             if (stAct != StationOptDrawAction::Skip) {
                 edpe::station_opt::DrawWriteMaskGuard stMask(
                     context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
-                DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
+                DeferredCb0ViewportJitterScope cb0VpScope(
+                    context, !immediate || !(drawFeatures & edpe::kDrawFeatDeferredCb0Vp));
                 forward(context, count, start);
             }
         }
@@ -10237,34 +10297,45 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
     UINT index_count, UINT instance_count, UINT start_index, INT base_vertex,
     UINT start_instance) {
     const auto forward = resolveOriginalDrawIndexedInstanced(context);
+    const uint32_t drawFeatures = s_active_draw_features.load(std::memory_order_relaxed);
+    if (drawFeatures == 0u) {
+        if (forward) forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
+        return;
+    }
     const bool immediate = isObservedImmediateContext(context);
-    if (immediate) {
+    if (immediate && (drawFeatures & edpe::kDrawFeatLoadingHolo)) {
         observeLoadingHologramDraw(context, index_count, instance_count);
     }
-    auto& dancer = edpe::LoadingMeshReplacer::instance();
-    const uint64_t curFrame = last_present_frame.load(std::memory_order_relaxed);
-    if (forward && instance_count == 1u && (index_count >= 1000u || dancer.hasReplacedInFrame(curFrame))) {
-        if (dancer.tryReplaceDrawIndexedInstanced(
-                context, index_count, instance_count, start_index, base_vertex, start_instance, forward, curFrame)) {
-            if (immediate) {
-                invalidatePrimaryShadowIfCtx(context);
+    if (drawFeatures & edpe::kDrawFeatLoadingHolo) {
+        auto& dancer = edpe::LoadingMeshReplacer::instance();
+        const uint64_t curFrame = last_present_frame.load(std::memory_order_relaxed);
+        if (forward && instance_count == 1u && (index_count >= 1000u || dancer.hasReplacedInFrame(curFrame))) {
+            if (dancer.tryReplaceDrawIndexedInstanced(
+                    context, index_count, instance_count, start_index, base_vertex, start_instance, forward, curFrame)) {
+                if (immediate) {
+                    invalidatePrimaryShadowIfCtx(context);
+                }
+                return;
             }
-            return;
         }
     }
-    if (immediate && forward) {
+    if (immediate && forward && (drawFeatures & edpe::kDrawFeatViewmodel)) {
         tryCaptureDynamicViewmodelDrawInstanced(context, index_count, instance_count,
             start_index, base_vertex, start_instance, forward);
     }
-    if (!immediate || !isHudDrawInterceptWindowActive()) {
+    if (!immediate || !(drawFeatures & edpe::kDrawFeatHudUiCapture) || !isHudDrawInterceptWindowActive()) {
         if (forward) {
-            const auto stAct = evaluateStationOptDrawGate(context, immediate, false);
+            const auto stAct = (drawFeatures & edpe::kDrawFeatStationOpt)
+                ? evaluateStationOptDrawGate(context, immediate, false)
+                : StationOptDrawAction::Pass;
             if (stAct != StationOptDrawAction::Skip) {
                 edpe::station_opt::DrawWriteMaskGuard stMask(
                     context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
-                DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
+                DeferredCb0ViewportJitterScope cb0VpScope(
+                    context, !immediate || !(drawFeatures & edpe::kDrawFeatDeferredCb0Vp));
                 edpe::SkinnedMotionTracker::ActiveOverride skinOverride;
-                if (immediate && s_inside_main_scene.load(std::memory_order_acquire)) {
+                if (immediate && (drawFeatures & edpe::kDrawFeatSkinnedMotion) &&
+                    s_inside_main_scene.load(std::memory_order_acquire)) {
                     s_skinned_motion.tryBeginSkinnedDraw(context, index_count, instance_count, start_index, base_vertex, skinOverride);
                 }
                 forward(context, index_count, instance_count, start_index, base_vertex, start_instance);
@@ -10509,17 +10580,26 @@ static bool isAdditiveBlendBound(ID3D11DeviceContext* context) {
 void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
     UINT vertex_count, UINT instance_count, UINT start_vertex, UINT start_instance) {
     const auto forward = resolveOriginalDrawInstanced(context);
-    const bool immediate = isObservedImmediateContext(context);
-    if (immediate && tryBlockBuiltinAntiAliasingDraw(context, vertex_count, instance_count)) {
+    const uint32_t drawFeatures = s_active_draw_features.load(std::memory_order_relaxed);
+    if (drawFeatures == 0u) {
+        if (forward) forward(context, vertex_count, instance_count, start_vertex, start_instance);
         return;
     }
-    if (!immediate || !isHudDrawInterceptWindowActive()) {
+    const bool immediate = isObservedImmediateContext(context);
+    if (immediate && (drawFeatures & edpe::kDrawFeatHudUiCapture) &&
+        tryBlockBuiltinAntiAliasingDraw(context, vertex_count, instance_count)) {
+        return;
+    }
+    if (!immediate || !(drawFeatures & edpe::kDrawFeatHudUiCapture) || !isHudDrawInterceptWindowActive()) {
         if (forward) {
-            const auto stAct = evaluateStationOptDrawGate(context, immediate, false);
+            const auto stAct = (drawFeatures & edpe::kDrawFeatStationOpt)
+                ? evaluateStationOptDrawGate(context, immediate, false)
+                : StationOptDrawAction::Pass;
             if (stAct != StationOptDrawAction::Skip) {
                 edpe::station_opt::DrawWriteMaskGuard stMask(
                     context, s_station_opt_write_mask, stAct == StationOptDrawAction::WriteMask);
-                DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
+                DeferredCb0ViewportJitterScope cb0VpScope(
+                    context, !immediate || !(drawFeatures & edpe::kDrawFeatDeferredCb0Vp));
                 forward(context, vertex_count, instance_count, start_vertex, start_instance);
             }
         }
@@ -10921,6 +11001,7 @@ void beginHudDrawProbe() {
     glass_replayed_draws = glass_replay_declined = 0;
     glass_replay_reason_logged = false;
     hud_draw_probe_active.store(hud_draw_hook_mask != 0, std::memory_order_release);
+    updateActiveDrawFeatureMask();
     wchar_t message[128];
     swprintf_s(message, L"EDPE: HUD draw probe armed mask=0x%X frame=%llu",
         hud_draw_hook_mask, motion_color_frame);
@@ -11169,6 +11250,7 @@ void rearmHudDrawProbe(ID3D11DeviceContext* activeCtx) {
 void endHudDrawProbe() {
     if (!hud_draw_hook_mask) return;
     hud_draw_probe_active.store(false, std::memory_order_release);
+    updateActiveDrawFeatureMask();
     restoreHudStateRearmHooks();
     const size_t tblCount = loadHookedTableCountSafe();
     unsigned restored = 0;
@@ -11985,6 +12067,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
         }
     };
     if (!s_in_edpe_present.load(std::memory_order_acquire) &&
+        !s_structural_standdown_active.load(std::memory_order_relaxed) &&
         unmap_hook_active.load(std::memory_order_acquire) &&
         resource &&
         isObservedImmediateContext(context)) {
@@ -13876,6 +13959,7 @@ void beginDrawProbe() {
     if (drawIndexedReady) {
         draw_indexed_hook_active.store(!drawIndexedAlreadyHooked, std::memory_order_release);
         draw_probe_active.store(true, std::memory_order_release);
+        updateActiveDrawFeatureMask();
         auto draw_forward = reinterpret_cast<DrawFn>(patched_table[kDraw]);
         auto indexed_instanced_forward = reinterpret_cast<DrawIndexedInstancedFn>(
             patched_table[kDrawIndexedInstanced]);
@@ -15723,7 +15807,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
 
     D3D11_TEXTURE2D_DESC backbufferDesc{};
     presentBackbuffer->GetDesc(&backbufferDesc);
-    if (!backbufferDesc.Width || !backbufferDesc.Height || backbufferDesc.SampleDesc.Count != 1) return;
+    if (!backbufferDesc.Width || !backbufferDesc.Height || backbufferDesc.SampleDesc.Count != 1) {
+        s_structural_refusal_observed_this_frame = true;
+        return;
+    }
 
     const UINT reconW = s_recon_output_width.load(std::memory_order_relaxed);
     const UINT reconH = s_recon_output_height.load(std::memory_order_relaxed);
@@ -15735,6 +15822,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     scene_depth_source->GetDesc(&depthDesc);
     if (!depthDesc.Width || !depthDesc.Height ||
         depthDesc.Width > outW || depthDesc.Height > outH) {
+        s_structural_refusal_observed_this_frame = true;
         return;
     }
 
@@ -15805,6 +15893,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     s_camera_reset = true;
                 }
             }
+            s_structural_refusal_observed_this_frame = true;
             return;
         }
     } else {
@@ -15844,6 +15933,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     frame, depthDesc.Width, depthDesc.Height);
                 EdpeLog(msg);
             }
+            s_structural_refusal_observed_this_frame = true;
             return;
         }
     }
@@ -16067,9 +16157,11 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
     if (!sameD3D11Device(colorSource, device.Get()) ||
         !sameD3D11Device(backbuffer, device.Get()) ||
         !sameD3D11Device(scene_depth_source.Get(), device.Get())) {
+        s_structural_refusal_observed_this_frame = true;
         return;
     }
     if (srcColorDesc.Width != depthDesc.Width || srcColorDesc.Height != depthDesc.Height) {
+        s_structural_refusal_observed_this_frame = true;
         return;
     }
     const bool camOriginZero = edpe::isCameraOriginNearZero(s_camera_now);
@@ -17467,6 +17559,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
             s_prev_eval_jitter_y = jy;
             s_vm_jittered_prev = curVmJit;
             s_upscale_evaluated_this_frame = true;
+            s_structural_refusal_observed_this_frame = false;
             if (!chosenIsBackbuffer) {
                 s_last_offscreen_upscale_frame.store(rendered, std::memory_order_relaxed);
             }
@@ -17743,6 +17836,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                    (s_hud_draws_replayed_frame > 0 ||
                     (s_visor_diverted_frame == rendered && s_visor_ldr_ready_frame == rendered && s_visor_ldr_srv)) &&
                    !isPauseOrModalMenuActive(rendered) && s_backbuffer_rtv) {
+            s_structural_refusal_observed_this_frame = true;
             if (s_hud_draws_replayed_frame == 0) {
                 edpe::UiLayer::instance().beginFrame(context);
             }
@@ -20913,6 +21007,35 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             (isPauseMenu ? 2u : 0u) |
             (isLoadingHolo ? 4u : 0u);
         s_pacing_state_bits.store(bits, std::memory_order_release);
+        const bool wantReconNow = edpe::UpscalerManager::instance().isReconstructionActive();
+        if (!wantReconNow) {
+            s_structural_standdown.reset();
+            s_structural_standdown_active.store(false, std::memory_order_release);
+            s_structural_refusal_observed_this_frame = false;
+        } else {
+            const uint64_t nowMs = GetTickCount64();
+            const bool wasActiveOrProbing = !s_structural_standdown_active.load(std::memory_order_relaxed);
+            if (wasActiveOrProbing) {
+                const auto prevState = s_structural_standdown.state();
+                if (s_upscale_evaluated_this_frame) {
+                    s_structural_standdown.recordOutcome(false, nowMs);
+                    if (prevState != edpe::StructuralStandDown::State::kActive) {
+                        EdpeLog(L"EDPE: structural stand-down recovered");
+                    }
+                } else if (!isPauseMenu && !isLoadingHolo &&
+                           (s_structural_refusal_observed_this_frame || s_consecutive_skipped_frames > 0u)) {
+                    s_structural_standdown.recordOutcome(true, nowMs);
+                    if (prevState == edpe::StructuralStandDown::State::kActive &&
+                        s_structural_standdown.isStoodDown()) {
+                        EdpeLog(L"EDPE: structural stand-down active after 5000ms continuous refusal (probing every 1500ms)");
+                    }
+                }
+            }
+            const bool allowNext = s_structural_standdown.shouldAllowInspection(nowMs);
+            s_structural_standdown_active.store(!allowNext, std::memory_order_release);
+            s_structural_refusal_observed_this_frame = false;
+        }
+        updateActiveDrawFeatureMask();
         last_present_frame.store(frame, std::memory_order_relaxed);
         edpe::setCrashFrameNumber(frame);
         s_skinned_motion.beginFrame(frame + 1ull);
@@ -22112,6 +22235,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI EDPE_BeginDrawHooksForTest() {
     beginHudDrawProbe();
     // active mirrors hook installation: mask 0 means no observer, so the liveness gate must not pass.
     hud_draw_probe_active.store(hud_draw_hook_mask != 0, std::memory_order_release);
+    updateActiveDrawFeatureMask();
     return hud_draw_hook_mask != 0 ? TRUE : FALSE;
 }
 
@@ -22626,6 +22750,10 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     (void)s_primary_shadow_state.takeBindStats();
     s_primary_ctx_data.store(nullptr, std::memory_order_release);
     s_any_pipeline_sample_active.store(false, std::memory_order_release);
+    s_structural_standdown.reset();
+    s_structural_standdown_active.store(false, std::memory_order_release);
+    s_structural_refusal_observed_this_frame = false;
+    s_active_draw_features.store(edpe::kDrawFeatNone, std::memory_order_release);
     s_scene_window_closed_frame.store(~0ull, std::memory_order_release);
     s_last_jitter_active_frame.store(~0ull, std::memory_order_release);
     clearSmoothMotionTracking();
@@ -22654,6 +22782,7 @@ void ContextCensusSetJitterEnabled(bool enabled) {
     auto& cfg = edpe::Config::instance();
     cfg.jitterEnabled = enabled;
     cfg.save();
+    updateActiveDrawFeatureMask();
 }
 
 bool ContextCensusGetJitterEnabled() {
@@ -22665,6 +22794,7 @@ void ContextCensusSetJitterTestOverride(bool override) {
         clearRejectedResourceCache();
     }
     jitter_test_override.store(override, std::memory_order_relaxed);
+    updateActiveDrawFeatureMask();
 }
 
 bool ContextCensusGetJitterTestOverride() {
@@ -22675,6 +22805,7 @@ bool ContextCensusIsJitterActive() {
     if (!jitter_enabled.load(std::memory_order_relaxed)) return false;
     if (jitter_test_override.load(std::memory_order_relaxed)) return true;
     if (s_jitter_debug_view.load(std::memory_order_relaxed)) return true;
+    if (s_structural_standdown_active.load(std::memory_order_relaxed)) return false;
     if (last_present_frame.load(std::memory_order_relaxed) < s_jitter_standdown_until.load(std::memory_order_relaxed)) return false;
     if (edpe::cobra_camera::frameWindow().mapModeActive.load(std::memory_order_relaxed)) return false;
     return edpe::UpscalerManager::instance().isReconstructionActive();
@@ -22811,6 +22942,7 @@ bool ContextCensusGetPreserveCockpitHud() {
 void ContextCensusSetBloomDither(bool enable) {
     s_bloom_dither.store(enable, std::memory_order_relaxed);
     edpe::Config::instance().bloomDither = enable;
+    updateActiveDrawFeatureMask();
 }
 bool ContextCensusGetBloomDither() {
     return s_bloom_dither.load(std::memory_order_relaxed);
@@ -23006,6 +23138,7 @@ void ContextCensusSetJitterDebugView(bool enable) {
         edpe::FgRuntime::instance().setFgDebugView(false);
     }
     s_jitter_debug_view.store(active, std::memory_order_relaxed);
+    updateActiveDrawFeatureMask();
 }
 
 void ContextCensusSetMotionClassDebugView(bool enable) {
@@ -23097,6 +23230,7 @@ void ContextCensusSetHudDebugView(bool enable) {
     auto& cfg = edpe::Config::instance();
     cfg.hudDebugView = enable;
     s_hud_debug_view.store(cfg.isHudDebugViewEnabled(), std::memory_order_relaxed);
+    updateActiveDrawFeatureMask();
 }
 
 bool ContextCensusGetHudDebugView() {
@@ -23146,6 +23280,7 @@ unsigned ContextCensusGetHudDrawsReplayed() {
 
 void ContextCensusSetAmortizeSunShadowC2(bool enabled) {
     s_gpu05_amortize_enabled.store(enabled, std::memory_order_release);
+    updateActiveDrawFeatureMask();
 }
 
 bool ContextCensusGetAmortizeSunShadowC2() {
