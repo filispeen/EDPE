@@ -23,6 +23,7 @@
 #include "renderdoc_support.h"
 #include "keybinds.h"
 #include "fxcfg_scanner.h"
+#include "vram_budget_cap.h"
 
 namespace edpe {
 
@@ -524,6 +525,10 @@ public:
         const int vramHeadroom = static_cast<int>(GetPrivateProfileIntW(L"Linux", L"VramHeadroomMB", 0, path.c_str()));
         linuxVramHeadroomMB = static_cast<uint32_t>(std::clamp(vramHeadroom, 0, 65536));
         amdVendorFix = GetPrivateProfileIntW(L"Linux", L"AmdVendorFix", 1, path.c_str()) != 0;
+        gameVramCap = GetPrivateProfileIntW(L"Memory", L"GameVramCap", 1, path.c_str()) != 0;
+        wchar_t vramResBuf[64]{};
+        GetPrivateProfileStringW(L"Memory", L"VramReserveMB", L"Auto", vramResBuf, 64, path.c_str());
+        vramReserveMB = edpe::vram_cap::parseVramReserveMB(vramResBuf);
         int nexusVal = GetPrivateProfileIntW(L"Update", L"Nexus", -1, path.c_str());
         if (nexusVal < 0) {
             nexusVal = GetPrivateProfileIntW(L"General", L"Nexus", 0, path.c_str());
@@ -840,6 +845,14 @@ public:
         appendSection("Linux");
         appendUInt("VramHeadroomMB", linuxVramHeadroomMB);
         appendBool("AmdVendorFix", amdVendorFix);
+
+        appendSection("Memory");
+        appendBool("GameVramCap", gameVramCap);
+        if (vramReserveMB == 0u) {
+            appendStr("VramReserveMB", "Auto");
+        } else {
+            appendUInt("VramReserveMB", vramReserveMB);
+        }
 
         appendSection("Update");
         appendBool("CheckForUpdates", checkForUpdates);
@@ -1526,6 +1539,8 @@ public:
 
     uint32_t linuxVramHeadroomMB = 0u;
     bool amdVendorFix = true;
+    bool gameVramCap = true;
+    uint32_t vramReserveMB = 0u; // 0 = Auto, >0 = manual MB (forces cap on >= 16 GiB)
     bool checkForUpdates = true;
     bool distributionNexus = false;
 };

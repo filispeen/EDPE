@@ -1049,6 +1049,8 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     const edpe::FgRuntimeTelemetry fgTelNow = (fgConfigured || presentedViaFgProxy)
         ? fgRt.telemetry()
         : edpe::FgRuntimeTelemetry{};
+    edpe::dxgi_vendor_fix::setVramCapFgActive(
+        cfg.frameGenBackend != 0 || (fgTelNow.active && !fgTelNow.pausedForMenu));
     edpe::PacingFrameContext pCtx{};
     pCtx.isPresentTest = (flags & DXGI_PRESENT_TEST) != 0;
     pCtx.isOccluded = (result == DXGI_STATUS_OCCLUDED);
@@ -1360,10 +1362,15 @@ void ObserveDxgiFactory(REFIID iid, void* factory) {
         iid != __uuidof(IDXGIFactory2) && iid != __uuidof(IDXGIFactory3) &&
         iid != __uuidof(IDXGIFactory4) && iid != __uuidof(IDXGIFactory5) &&
         iid != __uuidof(IDXGIFactory6) && iid != __uuidof(IDXGIFactory7)) return;
-    edpe::dxgi_vendor_fix::applyToFactory(
+    const auto& cfg = edpe::Config::instance();
+    edpe::dxgi_vendor_fix::applyAdapterHooksToFactory(
         static_cast<IUnknown*>(factory),
-        edpe::Config::instance().amdVendorFix,
+        cfg.amdVendorFix,
         edpe::isRunningUnderWine(),
+        cfg.gameVramCap,
+        cfg.vramReserveMB,
+        cfg.frameGenBackend != 0,
+        edpe::isRunningInEliteProcess(),
         &EdpeLog);
     auto* object = static_cast<IDXGIFactory1*>(factory);
     void** current_vtable = *reinterpret_cast<void***>(object);
