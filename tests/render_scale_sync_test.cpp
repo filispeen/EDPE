@@ -174,6 +174,67 @@ void testInvalidAndExtremeInputs() {
     check(zeroSz.width == 0u && zeroSz.height == 0u, "0x0 window returns 0x0");
 }
 
+void testSupersamplingGuardrails() {
+    using R = edpe::SupersamplingGuardrailReason;
+    // Extreme low: 0.25 and 0.49 clamp up to 0.50
+    {
+        const auto r025 = edpe::evaluateSupersamplingGuardrail(0.25f, 0.25f, 2560u, 1440u, true);
+        check(near(r025.safeScale, 0.50f) && r025.clamped && !r025.failOpen && r025.reason == R::kClampedBelowMin,
+              "0.25 clamped to 0.50");
+        const auto r049 = edpe::evaluateSupersamplingGuardrail(0.49f, 0.49f, 2560u, 1440u, true);
+        check(near(r049.safeScale, 0.50f) && r049.clamped && !r049.failOpen && r049.reason == R::kClampedBelowMin,
+              "0.49 clamped to 0.50");
+    }
+    // Boundary accepted values: 0.50 and 2.00
+    {
+        const auto r050 = edpe::evaluateSupersamplingGuardrail(0.50f, 0.50f, 2560u, 1440u, true);
+        check(near(r050.safeScale, 0.50f) && !r050.clamped && !r050.failOpen && r050.reason == R::kOk,
+              "0.50 accepted unchanged");
+        const auto r200 = edpe::evaluateSupersamplingGuardrail(2.00f, 2.00f, 2560u, 1440u, true);
+        check(near(r200.safeScale, 2.00f) && !r200.clamped && !r200.failOpen && r200.reason == R::kOk,
+              "2.00 accepted unchanged");
+    }
+    // Extreme high: 3.00 clamps down to 2.00
+    {
+        const auto r300 = edpe::evaluateSupersamplingGuardrail(3.00f, 3.00f, 2560u, 1440u, true);
+        check(near(r300.safeScale, 2.00f) && r300.clamped && !r300.failOpen && r300.reason == R::kClampedAboveMax,
+              "3.00 clamped to 2.00");
+    }
+    // Anisotropic ratio: fail-open to 1.0
+    {
+        const auto rAniso = edpe::evaluateSupersamplingGuardrail(0.75f, 1.00f, 2560u, 1440u, true);
+        check(near(rAniso.safeScale, 1.0f) && rAniso.clamped && rAniso.failOpen && rAniso.reason == R::kAnisotropicRatio,
+              "anisotropic scale fails open to 1.0");
+        const auto rSzAniso = edpe::evaluateSupersamplingRatioFromSizes(1920u, 1440u, 2560u, 1440u, true);
+        check(near(rSzAniso.safeScale, 1.0f) && rSzAniso.failOpen && rSzAniso.reason == R::kAnisotropicRatio,
+              "anisotropic render/output sizes fail open to 1.0");
+    }
+    // Invalid inputs: NaN, +Inf, -Inf, 0.0, negative, zero dimensions
+    {
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        const float badVals[] = { nan, inf, -inf, 0.0f, -0.5f };
+        for (float v : badVals) {
+            const auto rOn = edpe::evaluateSupersamplingGuardrail(v, 1.0f, 2560u, 1440u, true);
+            const auto rOff = edpe::evaluateSupersamplingGuardrail(v, 1.0f, 2560u, 1440u, false);
+            check(near(rOn.safeScale, 1.0f) && rOn.failOpen && rOn.reason == R::kInvalidInput,
+                  "invalid scale fails open with guardrails on");
+            check(near(rOff.safeScale, 1.0f) && rOff.failOpen && rOff.reason == R::kInvalidInput,
+                  "invalid scale fails open even with guardrails off");
+        }
+        const auto z0 = edpe::evaluateSupersamplingRatioFromSizes(0u, 1440u, 2560u, 1440u, true);
+        const auto z1 = edpe::evaluateSupersamplingRatioFromSizes(1280u, 720u, 0u, 1440u, true);
+        check(z0.failOpen && z0.reason == R::kInvalidInput && z1.failOpen && z1.reason == R::kInvalidInput,
+              "zero dimensions fail open safely");
+    }
+    // Guardrails disabled: 0.333333 passes through without clamping to 0.50
+    {
+        const auto rOff = edpe::evaluateSupersamplingGuardrail(0.333333f, 0.333333f, 2560u, 1440u, false);
+        check(near(rOff.safeScale, 0.333333f) && !rOff.clamped && !rOff.failOpen && rOff.reason == R::kOk,
+              "guardrails disabled preserves 0.333333");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -181,6 +242,7 @@ int main() {
     testBidirectionalSyncAndEchoSuppression();
     testConsecutiveSwitchSequence();
     testInvalidAndExtremeInputs();
+    testSupersamplingGuardrails();
     if (g_failures > 0) {
         std::fprintf(stderr, "render_scale_sync_test: %d failure(s)\n", g_failures);
         return 1;

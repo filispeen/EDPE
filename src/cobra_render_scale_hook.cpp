@@ -1,6 +1,7 @@
 #include "cobra_render_scale_hook.h"
 
 #include "cobra_camera_inject.h"
+#include "config.h"
 
 #include <chrono>
 #include <cmath>
@@ -506,7 +507,17 @@ void __fastcall hookRenderFrame(void* renderSystem, float dt) {
                     logLayoutNow = true;
                 }
 
-                menuEv = rt.sync.onGameObserved(fields.outputW, fields.outputH, fields.reqScale, fields.actScale);
+                float obsReqScale = fields.reqScale;
+                float obsActScale = fields.actScale;
+                if (edpe::Config::instance().renderScaleGuardrailsEnabled) {
+                    if (!std::isfinite(obsReqScale) || obsReqScale <= 0.0f || obsReqScale > kSupersamplingGuardrailMax) {
+                        obsReqScale = 1.0f;
+                    }
+                    if (!std::isfinite(obsActScale) || obsActScale <= 0.0f || obsActScale > kSupersamplingGuardrailMax) {
+                        obsActScale = obsReqScale;
+                    }
+                }
+                menuEv = rt.sync.onGameObserved(fields.outputW, fields.outputH, obsReqScale, obsActScale);
                 if (rt.sync.consumePendingApply(fields.outputW, fields.outputH, &writeScale, &applyEv)) {
                     needWrite = true;
                     rt.pendingRebuildMeta = { true, applyEv.source, applyEv.prevScale, applyEv.nextScale };

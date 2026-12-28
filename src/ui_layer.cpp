@@ -77,6 +77,8 @@ cbuffer CompositeParams : register(b0) {
     uint   hasHdrUi;
     uint   hasWeaponsLayer;
     uint3  padWeapons;
+    uint2  dirtyOrigin;
+    uint2  dirtyLimit;
 };
 
 float3 ditherLinearToSrgb(float3 c) {
@@ -187,13 +189,16 @@ float4 loadWorldSharpenedLds(int2 p, int2 gtid) {
 
 [numthreads(32, 8, 1)]
 void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    bool hasDirtyRect = (dirtyLimit.x > dirtyOrigin.x && dirtyLimit.y > dirtyOrigin.y);
+    uint2 rectOrigin = hasDirtyRect ? min(dirtyOrigin, outputSize) : uint2(0u, 0u);
+    uint2 rectLimit  = hasDirtyRect ? min(dirtyLimit, outputSize) : outputSize;
 #ifndef EDPE_NO_LDS
     if (gi == 0u) {
         gsUiBlackFloor = sampleUiBlackFloor();
     }
     if (sharpenStrength > 1e-4 && debugView == 0) {
         int2 hi = max(int2(outputSize) - int2(1, 1), int2(0, 0));
-        int2 tileOrigin = int2(gid.x * 32u, gid.y * 8u) - int2(1, 1);
+        int2 tileOrigin = int2(rectOrigin.x + gid.x * 32u, rectOrigin.y + gid.y * 8u) - int2(1, 1);
         // Explicit 2-step LDS load avoids [unroll] on runtime SV_GroupIndex bounds (Issue #33).
         {
             int2 lp0 = clamp(tileOrigin + int2(gi % 34u, gi / 34u), int2(0, 0), hi);
@@ -210,8 +215,9 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     GroupMemoryBarrierWithGroupSync();
 #endif
 
-    if (id.x >= outputSize.x || id.y >= outputSize.y) return;
-    int3 p = int3(id.xy, 0);
+    uint2 px = rectOrigin + id.xy;
+    if (px.x >= rectLimit.x || px.y >= rectLimit.y) return;
+    int3 p = int3(px, 0);
 
     // Fast path for visor-only frames (no HDR HUD draws and no multiply layer): skip tHdrUi.Load.
     if (debugView == 0 && hasHdrUi == 0 && hasMultiply == 0) {
@@ -225,7 +231,7 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
             float2 uv = (float2(p.xy) + 0.5) / float2(outputSize);
             worldOnly.rgb = saturate(worldOnly.rgb + (tVisorLdr.SampleLevel(sLinear, uv, 0).rgb - tCleanLdr.SampleLevel(sLinear, uv, 0).rgb));
         }
-        uOut[id.xy] = float4(applyOutputDither(worldOnly.rgb, float2(id.xy) + 0.5), worldOnly.a);
+        uOut[px] = float4(applyOutputDither(worldOnly.rgb, float2(px) + 0.5), worldOnly.a);
         return;
     }
 
@@ -251,7 +257,7 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
         if (hasVisorDelta != 0u) {
             worldOnly.rgb = saturate(worldOnly.rgb + visorDelta);
         }
-        uOut[id.xy] = float4(applyOutputDither(worldOnly.rgb, float2(id.xy) + 0.5), worldOnly.a);
+        uOut[px] = float4(applyOutputDither(worldOnly.rgb, float2(px) + 0.5), worldOnly.a);
         return;
     }
 
@@ -277,7 +283,7 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     if (debugView != 0) {
         // Режим діагностики: UI поверх темно-синього фону
         float3 dbg = uiPart + float3(0.0, 0.05, 0.2) * (1.0 - transmittance);
-        uOut[id.xy] = float4(saturate(dbg), 1.0);
+        uOut[px] = float4(saturate(dbg), 1.0);
         return;
     }
 
@@ -333,7 +339,7 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint
     }
     float3 finalSrgb = pow(max(sumLin, 0.0), 1.0 / 2.2);
     float3 finalRgb = finalSrgb + visorDelta * atten;
-    uOut[id.xy] = float4(applyOutputDither(finalRgb, float2(id.xy) + 0.5), world.a);
+    uOut[px] = float4(applyOutputDither(finalRgb, float2(px) + 0.5), world.a);
 }
 )hlsl";
 
@@ -365,6 +371,8 @@ cbuffer CompositeParams : register(b0) {
     uint   hasHdrUi;
     uint   hasWeaponsLayer;
     uint3  padWeapons;
+    uint2  dirtyOrigin;
+    uint2  dirtyLimit;
 };
 
 float3 ditherLinearToSrgb(float3 c) {
@@ -750,7 +758,7 @@ bool UiLayer::initialize(ID3D11Device* device) {
         }
     }
     D3D11_BUFFER_DESC cbd{};
-    cbd.ByteWidth = sizeof(uint32_t) * 20;
+    cbd.ByteWidth = sizeof(CompositeCbData);
     cbd.Usage = D3D11_USAGE_DYNAMIC;
     cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -939,6 +947,8 @@ void UiLayer::shutdown() {
     viewportModified_ = false;
     width_ = 0;
     height_ = 0;
+    dirtyRect_.reset();
+    lastCompositeUsedLocalizedScissor_ = false;
     TransientSurfacePool::instance().reset();
 }
 
@@ -1239,6 +1249,8 @@ void UiLayer::resize(ID3D11Device* device, UINT width, UINT height) {
     holoRemapCbCache_.invalidate();
     supercruiseBarsCbCache_.invalidate();
     weaponsState_.beginFrame();
+    dirtyRect_.reset();
+    lastCompositeUsedLocalizedScissor_ = false;
     hasHdrDraws_ = false;
     hasMultiplyDraws_ = false;
 
@@ -1256,6 +1268,7 @@ void UiLayer::setVisorDeltaSrvs(ID3D11ShaderResourceView* visorLdr, ID3D11Shader
         cleanLdrSrv_ = cleanLdr;
         visorW_ = visorW;
         visorH_ = visorH;
+        dirtyRect_.markFullScreen();
     } else {
         visorLdrSrv_.Reset();
         cleanLdrSrv_.Reset();
@@ -1274,6 +1287,8 @@ void UiLayer::resetVisorDelta() {
 void UiLayer::beginFrame(ID3D11DeviceContext* context) {
     resetVisorDelta();
     weaponsState_.beginFrame();
+    dirtyRect_.reset();
+    lastCompositeUsedLocalizedScissor_ = false;
     if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
 
     TransientSurfacePool::instance().tickFrame();
@@ -1453,7 +1468,17 @@ void UiLayer::beginInterceptImpl(ID3D11DeviceContext* context, float jitterX, fl
     }
 
     // Оновлюємо в'юпорти та scissor-прямокутники лише якщо потрібен масштаб або зсув джиттера:
+    const bool guardrailsOn = Config::instance().renderScaleGuardrailsEnabled;
+    bool scaleRatioSafe = true;
+    if (guardrailsOn) {
+        const auto gr = evaluateSupersamplingRatioFromSizes(renderW, renderH, width_, height_, true);
+        if (gr.reason == SupersamplingGuardrailReason::kInvalidInput ||
+            gr.reason == SupersamplingGuardrailReason::kAnisotropicRatio) {
+            scaleRatioSafe = false;
+        }
+    }
     const bool needViewportTransform =
+        scaleRatioSafe &&
         (renderW != width_ || renderH != height_ ||
          std::fabs(jitterX) > 1e-4f || std::fabs(jitterY) > 1e-4f);
     viewportModified_ = needViewportTransform;
@@ -1468,8 +1493,8 @@ void UiLayer::beginInterceptImpl(ID3D11DeviceContext* context, float jitterX, fl
         const float cancelX = -jitterX * ax;
         const float cancelY = -jitterY * ay;
 
+        D3D11_VIEWPORT layerVps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
         if (savedViewportCount_ > 0) {
-            D3D11_VIEWPORT layerVps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
             for (UINT i = 0; i < savedViewportCount_; ++i) {
                 layerVps[i].TopLeftX = savedViewports_[i].TopLeftX * ax + cancelX;
                 layerVps[i].TopLeftY = savedViewports_[i].TopLeftY * ay + cancelY;
@@ -1484,8 +1509,8 @@ void UiLayer::beginInterceptImpl(ID3D11DeviceContext* context, float jitterX, fl
             context->RSSetViewports(1, &layerVp);
         }
 
+        D3D11_RECT layerScissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
         if (savedScissorCount_ > 0) {
-            D3D11_RECT layerScissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
             const LONG maxW = static_cast<LONG>(width_);
             const LONG maxH = static_cast<LONG>(height_);
             for (UINT i = 0; i < savedScissorCount_; ++i) {
@@ -1501,6 +1526,76 @@ void UiLayer::beginInterceptImpl(ID3D11DeviceContext* context, float jitterX, fl
             }
             context->RSSetScissorRects(savedScissorCount_, layerScissors);
         }
+
+        if (Config::instance().localizedUiScissorEnabled && !dirtyRect_.fullScreen) {
+            Microsoft::WRL::ComPtr<ID3D11RasterizerState> rs;
+            context->RSGetState(rs.GetAddressOf());
+            bool scissorOn = false;
+            if (rs) {
+                D3D11_RASTERIZER_DESC rd{};
+                rs->GetDesc(&rd);
+                scissorOn = (rd.ScissorEnable != FALSE);
+            }
+            if (scissorOn && savedScissorCount_ > 0) {
+                for (UINT i = 0; i < savedScissorCount_; ++i) {
+                    dirtyRect_.addRect(layerScissors[i].left, layerScissors[i].top,
+                                       layerScissors[i].right, layerScissors[i].bottom,
+                                       width_, height_);
+                }
+            } else if (savedViewportCount_ > 0) {
+                for (UINT i = 0; i < savedViewportCount_; ++i) {
+                    const int32_t l = static_cast<int32_t>(std::floor(layerVps[i].TopLeftX));
+                    const int32_t t = static_cast<int32_t>(std::floor(layerVps[i].TopLeftY));
+                    const int32_t r = static_cast<int32_t>(std::ceil(layerVps[i].TopLeftX + layerVps[i].Width));
+                    const int32_t b = static_cast<int32_t>(std::ceil(layerVps[i].TopLeftY + layerVps[i].Height));
+                    dirtyRect_.addRect(l, t, r, b, width_, height_);
+                }
+            } else {
+                dirtyRect_.markFullScreen();
+            }
+        } else {
+            dirtyRect_.markFullScreen();
+        }
+    } else if (Config::instance().localizedUiScissorEnabled && !dirtyRect_.fullScreen) {
+        Microsoft::WRL::ComPtr<ID3D11RasterizerState> rs;
+        context->RSGetState(rs.GetAddressOf());
+        bool scissorOn = false;
+        if (rs) {
+            D3D11_RASTERIZER_DESC rd{};
+            rs->GetDesc(&rd);
+            scissorOn = (rd.ScissorEnable != FALSE);
+        }
+        if (scissorOn) {
+            D3D11_RECT curScissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+            UINT curScissorCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            context->RSGetScissorRects(&curScissorCount, curScissors);
+            if (curScissorCount > 0) {
+                for (UINT i = 0; i < curScissorCount; ++i) {
+                    dirtyRect_.addRect(curScissors[i].left, curScissors[i].top,
+                                       curScissors[i].right, curScissors[i].bottom,
+                                       width_, height_);
+                }
+            } else {
+                dirtyRect_.markFullScreen();
+            }
+        } else {
+            D3D11_VIEWPORT curVps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+            UINT curVpCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            context->RSGetViewports(&curVpCount, curVps);
+            if (curVpCount > 0) {
+                for (UINT i = 0; i < curVpCount; ++i) {
+                    const int32_t l = static_cast<int32_t>(std::floor(curVps[i].TopLeftX));
+                    const int32_t t = static_cast<int32_t>(std::floor(curVps[i].TopLeftY));
+                    const int32_t r = static_cast<int32_t>(std::ceil(curVps[i].TopLeftX + curVps[i].Width));
+                    const int32_t b = static_cast<int32_t>(std::ceil(curVps[i].TopLeftY + curVps[i].Height));
+                    dirtyRect_.addRect(l, t, r, b, width_, height_);
+                }
+            } else {
+                dirtyRect_.markFullScreen();
+            }
+        }
+    } else {
+        dirtyRect_.markFullScreen();
     }
 
     if (isHdr) {
@@ -1604,6 +1699,7 @@ void UiLayer::beginWeaponsIntercept(ID3D11DeviceContext* context, float jitterX,
     if (!context || isIntercepting_ || width_ == 0 || height_ == 0 || g_uiLayerFaultBudget.isTripped()) return;
     if (!ensureWeaponsHdrLayer()) return;
     weaponsHdrIdleSlot_.markUsed();
+    dirtyRect_.markFullScreen();
     if (renderW == 0) renderW = width_;
     if (renderH == 0) renderH = height_;
     EvaluatingUpscalerGuard guard;
@@ -1640,7 +1736,14 @@ void UiLayer::beginWeaponsIntercept(ID3D11DeviceContext* context, float jitterX,
         context->ClearRenderTargetView(weaponsHdrRtv_.Get(), clearBlack);
     }
 
+    const bool weapScaleSafe = !Config::instance().renderScaleGuardrailsEnabled ||
+        [&]() {
+            const auto gr = evaluateSupersamplingRatioFromSizes(renderW, renderH, width_, height_, true);
+            return gr.reason != SupersamplingGuardrailReason::kInvalidInput &&
+                   gr.reason != SupersamplingGuardrailReason::kAnisotropicRatio;
+        }();
     const bool needViewportTransform =
+        weapScaleSafe &&
         (renderW != width_ || renderH != height_ ||
          std::fabs(jitterX) > 1e-4f || std::fabs(jitterY) > 1e-4f);
     viewportModified_ = needViewportTransform;
@@ -1748,6 +1851,14 @@ bool UiLayer::beginHoloRemap(ID3D11DeviceContext* context, uint64_t psHash,
         }
     }
     if (!holoPatchedPs_[slot]) return false;
+
+    if (Config::instance().renderScaleGuardrailsEnabled) {
+        const auto gr = evaluateSupersamplingRatioFromSizes(renderW, renderH, width_, height_, true);
+        if (gr.reason == SupersamplingGuardrailReason::kInvalidInput ||
+            gr.reason == SupersamplingGuardrailReason::kAnisotropicRatio) {
+            return false;
+        }
+    }
 
     const float invScaleX = static_cast<float>(renderW) / static_cast<float>(width_);
     const float invScaleY = static_cast<float>(renderH) / static_cast<float>(height_);
@@ -2052,7 +2163,7 @@ bool matchesDevice(ID3D11DeviceChild* child, ID3D11Device* expectedDevice) {
 
 } // namespace
 
-void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength, float ditherScale, uint32_t ditherFrame, bool ditherIsSrgb) {
+void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength, float ditherScale, uint32_t ditherFrame, bool ditherIsSrgb, UINT dirtyOriginX, UINT dirtyOriginY, UINT dirtyLimitX, UINT dirtyLimitY) {
     uint32_t visorMode = 0u;
     if (visorLdrSrv_ != nullptr && cleanLdrSrv_ != nullptr) {
         visorMode = (visorW_ > 0u && visorW_ == outputWidth && visorH_ == outputHeight) ? 2u : 1u;
@@ -2081,6 +2192,10 @@ void UiLayer::updateCompositeConstants(ID3D11DeviceContext* context, UINT output
     cb.ditherIsSrgb = effDitherSrgb ? 1u : 0u;
     cb.hasHdrUi = hasHdrDraws_ ? 1u : 0u;
     cb.hasWeaponsLayer = effHasWeapons ? 1u : 0u;
+    cb.dirtyOriginX = dirtyOriginX;
+    cb.dirtyOriginY = dirtyOriginY;
+    cb.dirtyLimitX = dirtyLimitX;
+    cb.dirtyLimitY = dirtyLimitY;
     compositeCbCache_.upload(context, constantBuffer_.Get(), cb,
                              Config::instance().cbUploadCacheEnabled);
 }
@@ -2169,8 +2284,61 @@ bool UiLayer::compositeImpl(ID3D11DeviceContext* context,
         context->OMSetRenderTargets(1, &nullRtv, nullptr);
     }
 
+    // Determine whether localized dirty-rect tile-bounds dispatch is safe.
+    const float clampedSharpen = std::clamp(sharpenStrength, 0.0f, 1.0f);
+    const bool hasVisor = (visorLdrSrv_ != nullptr && cleanLdrSrv_ != nullptr);
+    uint32_t dirtyMinX = 0u, dirtyMinY = 0u, dirtyMaxX = outputWidth, dirtyMaxY = outputHeight;
+    bool useLocalized =
+        Config::instance().localizedUiScissorEnabled &&
+        !debugView &&
+        clampedSharpen <= 1e-4f &&
+        ditherScale <= 0.0f &&
+        !hasVisor &&
+        !hasWeaponsLayer() &&
+        dirtyRect_.resolveLocalizedBounds(outputWidth, outputHeight,
+                                          dirtyMinX, dirtyMinY, dirtyMaxX, dirtyMaxY);
+
+    if (useLocalized) {
+        Microsoft::WRL::ComPtr<ID3D11Resource> worldRes;
+        Microsoft::WRL::ComPtr<ID3D11Resource> uavRes;
+        worldReconstruction->GetResource(&worldRes);
+        backbufferUav->GetResource(&uavRes);
+        if (!worldRes || !uavRes) {
+            useLocalized = false;
+        } else if (worldRes.Get() != uavRes.Get()) {
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> worldTex;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> uavTex;
+            if (SUCCEEDED(worldRes.As(&worldTex)) && SUCCEEDED(uavRes.As(&uavTex)) && worldTex && uavTex) {
+                D3D11_TEXTURE2D_DESC wd{};
+                D3D11_TEXTURE2D_DESC ud{};
+                worldTex->GetDesc(&wd);
+                uavTex->GetDesc(&ud);
+                if (wd.Width == ud.Width && wd.Height == ud.Height && wd.Format == ud.Format &&
+                    wd.MipLevels == ud.MipLevels && wd.ArraySize == ud.ArraySize &&
+                    wd.SampleDesc.Count == ud.SampleDesc.Count) {
+                    context->CopyResource(uavRes.Get(), worldRes.Get());
+                } else {
+                    useLocalized = false;
+                }
+            } else {
+                useLocalized = false;
+            }
+        }
+        if (!useLocalized) {
+            dirtyMinX = 0u;
+            dirtyMinY = 0u;
+            dirtyMaxX = outputWidth;
+            dirtyMaxY = outputHeight;
+        }
+    }
+    lastCompositeUsedLocalizedScissor_ = useLocalized;
+
     // Оновлюємо константи композитингу
-    updateCompositeConstants(context, outputWidth, outputHeight, debugView, sharpenStrength, ditherScale, ditherFrame, false);
+    updateCompositeConstants(context, outputWidth, outputHeight, debugView, sharpenStrength, ditherScale, ditherFrame, false,
+                             useLocalized ? dirtyMinX : 0u,
+                             useLocalized ? dirtyMinY : 0u,
+                             useLocalized ? dirtyMaxX : outputWidth,
+                             useLocalized ? dirtyMaxY : outputHeight);
 
     // Біндимо ресурси (t0 = world, t1 = ldrUi, t2 = mult, t3 = hdrUi, t4 = visorLdr, t5 = cleanLdr, t6 = weaponsLdr)
     ID3D11ShaderResourceView* srvs[7] = {
@@ -2189,9 +2357,11 @@ bool UiLayer::compositeImpl(ID3D11DeviceContext* context,
     context->CSSetConstantBuffers(0, 1, constantBuffer_.GetAddressOf());
     context->CSSetShader(compositeCs_.Get(), nullptr, 0);
 
-    // Запуск обчислювальної сітки 32x8
-    const UINT groupsX = (outputWidth + 31) / 32;
-    const UINT groupsY = (outputHeight + 7) / 8;
+    // Запуск обчислювальної сітки 32x8 (обрізаний tile-bounds при локальному dirty rect)
+    const UINT dispatchW = useLocalized ? (dirtyMaxX - dirtyMinX) : outputWidth;
+    const UINT dispatchH = useLocalized ? (dirtyMaxY - dirtyMinY) : outputHeight;
+    const UINT groupsX = (dispatchW + 31u) / 32u;
+    const UINT groupsY = (dispatchH + 7u) / 8u;
     context->Dispatch(groupsX, groupsY, 1);
 
     // Розбіндинг

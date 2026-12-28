@@ -24,6 +24,9 @@ namespace edpe {
 
 inline constexpr float    kRenderScaleMin             = 0.333333f;
 inline constexpr float    kRenderScaleMax             = 2.000000f;
+inline constexpr float    kSupersamplingGuardrailMin  = 0.500000f;
+inline constexpr float    kSupersamplingGuardrailMax  = 2.000000f;
+inline constexpr float    kSupersamplingAnisoEpsilon  = 0.020000f;
 inline constexpr float    kRenderScaleEpsilon         = 1.0e-4f;
 inline constexpr float    kRenderScalePresetTolerance = 0.015f;
 inline constexpr uint32_t kRenderMinWidth             = 256u;
@@ -159,6 +162,96 @@ inline bool isMainSceneDepthSizeValid(uint32_t depthW, uint32_t depthH, uint32_t
         if (static_cast<uint64_t>(depthH) * 100ull < static_cast<uint64_t>(outH) * 32ull) return false;
     }
     return true;
+}
+
+enum class SupersamplingGuardrailReason : uint8_t {
+    kOk               = 0,
+    kInvalidInput     = 1,
+    kClampedBelowMin  = 2,
+    kClampedAboveMax  = 3,
+    kAnisotropicRatio = 4,
+};
+
+struct SupersamplingGuardrailResult {
+    float safeScale = 1.0f;
+    float observedScaleX = 1.0f;
+    float observedScaleY = 1.0f;
+    bool clamped = false;
+    bool failOpen = false;
+    SupersamplingGuardrailReason reason = SupersamplingGuardrailReason::kOk;
+};
+
+// Guards against NaN/Inf/zero, extreme (< 0.5 or > 2.0), or anisotropic (|scaleX - scaleY| > eps)
+// supersampling ratios. Invalid inputs always fail open to 1.0 even when guardrailsEnabled is false.
+inline SupersamplingGuardrailResult evaluateSupersamplingGuardrail(
+    float scaleX,
+    float scaleY,
+    uint32_t outputW = 0u,
+    uint32_t outputH = 0u,
+    bool guardrailsEnabled = true) noexcept {
+    SupersamplingGuardrailResult res{};
+    if (!std::isfinite(scaleX) || !std::isfinite(scaleY) || scaleX <= 0.0f || scaleY <= 0.0f) {
+        res.safeScale = 1.0f;
+        res.clamped = true;
+        res.failOpen = true;
+        res.reason = SupersamplingGuardrailReason::kInvalidInput;
+        return res;
+    }
+    res.observedScaleX = scaleX;
+    res.observedScaleY = scaleY;
+    if (!guardrailsEnabled) {
+        res.safeScale = clampRenderScale(scaleX, outputW, outputH);
+        res.clamped = false;
+        res.failOpen = false;
+        res.reason = SupersamplingGuardrailReason::kOk;
+        return res;
+    }
+    if (std::fabs(scaleX - scaleY) > kSupersamplingAnisoEpsilon) {
+        res.safeScale = 1.0f;
+        res.clamped = true;
+        res.failOpen = true;
+        res.reason = SupersamplingGuardrailReason::kAnisotropicRatio;
+        return res;
+    }
+    const float avg = 0.5f * (scaleX + scaleY);
+    if (avg < kSupersamplingGuardrailMin) {
+        res.safeScale = clampRenderScale(kSupersamplingGuardrailMin, outputW, outputH);
+        res.clamped = true;
+        res.failOpen = false;
+        res.reason = SupersamplingGuardrailReason::kClampedBelowMin;
+        return res;
+    }
+    if (avg > kSupersamplingGuardrailMax) {
+        res.safeScale = kSupersamplingGuardrailMax;
+        res.clamped = true;
+        res.failOpen = false;
+        res.reason = SupersamplingGuardrailReason::kClampedAboveMax;
+        return res;
+    }
+    res.safeScale = clampRenderScale(avg, outputW, outputH);
+    res.clamped = (std::fabs(res.safeScale - avg) > kRenderScaleEpsilon);
+    res.failOpen = false;
+    res.reason = SupersamplingGuardrailReason::kOk;
+    return res;
+}
+
+inline SupersamplingGuardrailResult evaluateSupersamplingRatioFromSizes(
+    uint32_t renderW,
+    uint32_t renderH,
+    uint32_t outputW,
+    uint32_t outputH,
+    bool guardrailsEnabled = true) noexcept {
+    if (renderW == 0u || renderH == 0u || outputW == 0u || outputH == 0u) {
+        SupersamplingGuardrailResult res{};
+        res.safeScale = 1.0f;
+        res.clamped = true;
+        res.failOpen = true;
+        res.reason = SupersamplingGuardrailReason::kInvalidInput;
+        return res;
+    }
+    const float scaleX = static_cast<float>(renderW) / static_cast<float>(outputW);
+    const float scaleY = static_cast<float>(renderH) / static_cast<float>(outputH);
+    return evaluateSupersamplingGuardrail(scaleX, scaleY, outputW, outputH, guardrailsEnabled);
 }
 
 class RenderScaleSync {

@@ -19,6 +19,8 @@ cbuffer CompositeParams : register(b0) {
     float  bgAttenGamma;
     float  sharpenStrength;
     uint   hasHdrUi;
+    uint2  dirtyOrigin;
+    uint2  dirtyLimit;
 };
 
 float4 loadWorldSharpened(int2 p) {
@@ -54,8 +56,12 @@ float4 loadWorldSharpened(int2 p) {
 
 [numthreads(32, 8, 1)]
 void cs_main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= outputSize.x || id.y >= outputSize.y) return;
-    int3 p = int3(id.xy, 0);
+    bool hasDirtyRect = (dirtyLimit.x > dirtyOrigin.x && dirtyLimit.y > dirtyOrigin.y);
+    uint2 rectOrigin = hasDirtyRect ? min(dirtyOrigin, outputSize) : uint2(0u, 0u);
+    uint2 rectLimit  = hasDirtyRect ? min(dirtyLimit, outputSize) : outputSize;
+    uint2 px = rectOrigin + id.xy;
+    if (px.x >= rectLimit.x || px.y >= rectLimit.y) return;
+    int3 p = int3(px, 0);
 
     // Fast path for visor-only frames (no HDR HUD draws and no multiply layer): skip tHdrUi.Load.
     if (debugView == 0 && hasHdrUi == 0 && hasMultiply == 0) {
@@ -66,7 +72,7 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
             float2 uv = (float2(p.xy) + 0.5) / float2(outputSize);
             worldOnly.rgb = saturate(worldOnly.rgb + (tVisorLdr.SampleLevel(sLinear, uv, 0).rgb - tCleanLdr.SampleLevel(sLinear, uv, 0).rgb));
         }
-        uOut[id.xy] = worldOnly;
+        uOut[px] = worldOnly;
         return;
     }
 
@@ -89,7 +95,7 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
         if (hasVisorDelta != 0u) {
             worldOnly.rgb = saturate(worldOnly.rgb + visorDelta);
         }
-        uOut[id.xy] = worldOnly;
+        uOut[px] = worldOnly;
         return;
     }
 
@@ -124,7 +130,7 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     if (debugView != 0) {
         // Режим діагностики: UI поверх темно-синього фону
         float3 dbg = uiPart + float3(0.0, 0.05, 0.2) * (1.0 - transmittance);
-        uOut[id.xy] = float4(saturate(dbg), 1.0);
+        uOut[px] = float4(saturate(dbg), 1.0);
         return;
     }
 
@@ -174,5 +180,5 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     }
     float3 finalSrgb = pow(max(sumLin, 0.0), 1.0 / 2.2);
     float3 finalRgb = finalSrgb + visorDelta * atten;
-    uOut[id.xy] = float4(saturate(finalRgb), world.a);
+    uOut[px] = float4(saturate(finalRgb), world.a);
 }

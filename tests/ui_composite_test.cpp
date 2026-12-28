@@ -6,6 +6,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -716,8 +718,10 @@ int main() {
             float    bgAttenGamma;
             float    sharpenStrength;
             uint32_t hasHdrUi;
+            uint32_t dirtyOrigin[2];
+            uint32_t dirtyLimit[2];
         };
-        const UiLayerCb cbInit{{4, 4}, 0, 0, 1, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1u};
+        const UiLayerCb cbInit{{4, 4}, 0, 0, 1, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1u, {0u, 0u}, {0u, 0u}};
         D3D11_BUFFER_DESC cbd{sizeof(UiLayerCb), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         D3D11_SUBRESOURCE_DATA cbData{&cbInit, 0, 0};
         ComPtr<ID3D11Buffer> cb;
@@ -876,7 +880,7 @@ int main() {
         context->Unmap(staging.Get(), 0);
 
         // Verify independent UI vs Backdrop tuning (UI brightness 1.5, Backdrop brightness 0.5)
-        const UiLayerCb cbTuned{{4, 4}, 0, 0, 1, 0.5f, 1.0f, 1.5f, 1.0f, 1.0f, 0.0f, 1u};
+        const UiLayerCb cbTuned{{4, 4}, 0, 0, 1, 0.5f, 1.0f, 1.5f, 1.0f, 1.0f, 0.0f, 1u, {0u, 0u}, {0u, 0u}};
         context->UpdateSubresource(cb.Get(), 0, nullptr, &cbTuned, 0, 0);
         context->CSSetShaderResources(0, 6, srvs);
         context->CSSetSamplers(0, 1, smps);
@@ -895,6 +899,190 @@ int main() {
             return 112;
         }
         context->Unmap(staging.Get(), 0);
+    }
+
+    // Test 22: Localized menu scissor tile-bounds dispatch in ui_layer_composite_cs.hlsl
+    // Verifies byte-for-byte identity vs full-screen dispatch across a 96x40 target,
+    // zero writes outside the dirty rect [17, 9, 55, 29), and EDPE_NO_LDS=1 compilation.
+    {
+        const wchar_t* hlslPath = L"" EDPE_SOURCE_DIR "/src/shaders/ui_layer_composite_cs.hlsl";
+        const D3D_SHADER_MACRO noLdsMacros[] = {
+            {"EDPE_NO_LDS", "1"},
+            {nullptr, nullptr}
+        };
+        ComPtr<ID3DBlob> csBlob, errBlob;
+        if (FAILED(D3DCompileFromFile(hlslPath, noLdsMacros, nullptr, "cs_main", "cs_5_0", 0, 0, &csBlob, &errBlob)) ||
+            !csBlob) {
+            return 120;
+        }
+        ComPtr<ID3D11ComputeShader> layerCs;
+        if (FAILED(device->CreateComputeShader(csBlob->GetBufferPointer(), csBlob->GetBufferSize(), nullptr, &layerCs))) {
+            return 121;
+        }
+
+        constexpr UINT kW = 96u;
+        constexpr UINT kH = 40u;
+        constexpr UINT kMinX = 17u, kMinY = 9u, kMaxX = 55u, kMaxY = 29u;
+
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        ComPtr<ID3D11SamplerState> smp;
+        if (FAILED(device->CreateSamplerState(&sd, &smp))) return 122;
+
+        struct UiLayerCb {
+            uint32_t outputSize[2];
+            uint32_t hasMultiply;
+            uint32_t debugView;
+            uint32_t hasVisorDelta;
+            float    bgBrightness;
+            float    bgGamma;
+            float    uiBrightness;
+            float    uiGamma;
+            float    bgAttenGamma;
+            float    sharpenStrength;
+            uint32_t hasHdrUi;
+            uint32_t dirtyOrigin[2];
+            uint32_t dirtyLimit[2];
+        };
+
+        const UiLayerCb cbFull{{kW, kH}, 0, 0, 0, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1u, {0u, 0u}, {0u, 0u}};
+        const UiLayerCb cbLoc{{kW, kH}, 0, 0, 0, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1u, {kMinX, kMinY}, {kMaxX, kMaxY}};
+        D3D11_BUFFER_DESC cbd{sizeof(UiLayerCb), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        ComPtr<ID3D11Buffer> cb;
+        if (FAILED(device->CreateBuffer(&cbd, nullptr, &cb))) return 123;
+
+        auto packRgbaA = [](uint8_t r, uint8_t g, uint8_t b, uint8_t a) -> uint32_t {
+            return (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(b) << 16) |
+                   (static_cast<uint32_t>(g) << 8) | r;
+        };
+
+        std::vector<uint32_t> wPx(kW * kH), uiPx(kW * kH, 0u), mPx(kW * kH, packRgbaA(255, 255, 255, 255));
+        std::vector<uint32_t> sentinelPx(kW * kH, packRgbaA(0x33, 0x22, 0x11, 0xFF));
+        std::vector<float> hPx(kW * kH * 4u, 0.0f);
+        for (UINT y = 0; y < kH; ++y) {
+            for (UINT x = 0; x < kW; ++x) {
+                const UINT idx = y * kW + x;
+                wPx[idx] = packRgbaA(
+                    static_cast<uint8_t>((x * 2u + 13u) & 0xFFu),
+                    static_cast<uint8_t>((y * 5u + 37u) & 0xFFu),
+                    static_cast<uint8_t>(((x + y) * 3u) & 0xFFu),
+                    255u);
+                hPx[idx * 4u + 3u] = 1.0f;
+                if (x >= kMinX && x < kMaxX && y >= kMinY && y < kMaxY) {
+                    uiPx[idx] = packRgbaA(220u, 140u, 40u, 255u);
+                    hPx[idx * 4u + 0u] = 0.65f;
+                    hPx[idx * 4u + 1u] = 0.25f;
+                    hPx[idx * 4u + 2u] = 0.02f;
+                    hPx[idx * 4u + 3u] = 0.35f;
+                }
+            }
+        }
+
+        D3D11_TEXTURE2D_DESC td = outDesc;
+        td.Width = kW;
+        td.Height = kH;
+        D3D11_TEXTURE2D_DESC hdrTd = td;
+        hdrTd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        D3D11_TEXTURE2D_DESC uavTd = td;
+        uavTd.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        D3D11_TEXTURE2D_DESC stgTd = td;
+        stgTd.Usage = D3D11_USAGE_STAGING;
+        stgTd.BindFlags = 0;
+        stgTd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+        D3D11_SUBRESOURCE_DATA wInit{wPx.data(), kW * 4u, 0};
+        D3D11_SUBRESOURCE_DATA uiInit{uiPx.data(), kW * 4u, 0};
+        D3D11_SUBRESOURCE_DATA mInit{mPx.data(), kW * 4u, 0};
+        D3D11_SUBRESOURCE_DATA hInit{hPx.data(), kW * 16u, 0};
+        D3D11_SUBRESOURCE_DATA sentInit{sentinelPx.data(), kW * 4u, 0};
+
+        ComPtr<ID3D11Texture2D> wTex, uiTex, mTex, hTex, refTex, locTex, sentTex, stgRef, stgLoc;
+        ComPtr<ID3D11ShaderResourceView> wSrv, uiSrv, mSrv, hSrv;
+        ComPtr<ID3D11UnorderedAccessView> refUav, locUav, sentUav;
+        if (FAILED(device->CreateTexture2D(&td, &wInit, &wTex)) ||
+            FAILED(device->CreateShaderResourceView(wTex.Get(), nullptr, &wSrv)) ||
+            FAILED(device->CreateTexture2D(&td, &uiInit, &uiTex)) ||
+            FAILED(device->CreateShaderResourceView(uiTex.Get(), nullptr, &uiSrv)) ||
+            FAILED(device->CreateTexture2D(&td, &mInit, &mTex)) ||
+            FAILED(device->CreateShaderResourceView(mTex.Get(), nullptr, &mSrv)) ||
+            FAILED(device->CreateTexture2D(&hdrTd, &hInit, &hTex)) ||
+            FAILED(device->CreateShaderResourceView(hTex.Get(), nullptr, &hSrv)) ||
+            FAILED(device->CreateTexture2D(&uavTd, nullptr, &refTex)) ||
+            FAILED(device->CreateUnorderedAccessView(refTex.Get(), nullptr, &refUav)) ||
+            FAILED(device->CreateTexture2D(&uavTd, nullptr, &locTex)) ||
+            FAILED(device->CreateUnorderedAccessView(locTex.Get(), nullptr, &locUav)) ||
+            FAILED(device->CreateTexture2D(&uavTd, &sentInit, &sentTex)) ||
+            FAILED(device->CreateUnorderedAccessView(sentTex.Get(), nullptr, &sentUav)) ||
+            FAILED(device->CreateTexture2D(&stgTd, nullptr, &stgRef)) ||
+            FAILED(device->CreateTexture2D(&stgTd, nullptr, &stgLoc))) {
+            return 124;
+        }
+
+        ID3D11ShaderResourceView* srvs[6] = {wSrv.Get(), uiSrv.Get(), mSrv.Get(), hSrv.Get(), wSrv.Get(), wSrv.Get()};
+        ID3D11ShaderResourceView* nullSrvs[6]{};
+        ID3D11Buffer* cbs[1] = {cb.Get()};
+        ID3D11SamplerState* smps[1] = {smp.Get()};
+        ID3D11UnorderedAccessView* nullUav = nullptr;
+
+        auto dispatchPass = [&](const UiLayerCb& params, ID3D11UnorderedAccessView* uav, UINT gx, UINT gy) {
+            context->UpdateSubresource(cb.Get(), 0, nullptr, &params, 0, 0);
+            context->CSSetShaderResources(0, 6, srvs);
+            context->CSSetSamplers(0, 1, smps);
+            context->CSSetConstantBuffers(0, 1, cbs);
+            context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+            context->CSSetShader(layerCs.Get(), nullptr, 0);
+            context->Dispatch(gx, gy, 1);
+            context->CSSetShaderResources(0, 6, nullSrvs);
+            context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+        };
+
+        // Full-screen reference dispatch
+        dispatchPass(cbFull, refUav.Get(), (kW + 31u) / 32u, (kH + 7u) / 8u);
+
+        // Localized dispatch over copied world background: must match full-screen byte-for-byte
+        context->CopyResource(locTex.Get(), wTex.Get());
+        dispatchPass(cbLoc, locUav.Get(), ((kMaxX - kMinX) + 31u) / 32u, ((kMaxY - kMinY) + 7u) / 8u);
+
+        context->CopyResource(stgRef.Get(), refTex.Get());
+        context->CopyResource(stgLoc.Get(), locTex.Get());
+        D3D11_MAPPED_SUBRESOURCE mapRef{}, mapLoc{};
+        if (FAILED(context->Map(stgRef.Get(), 0, D3D11_MAP_READ, 0, &mapRef)) ||
+            FAILED(context->Map(stgLoc.Get(), 0, D3D11_MAP_READ, 0, &mapLoc))) {
+            return 125;
+        }
+        bool exactMatch = true;
+        for (UINT y = 0; y < kH && exactMatch; ++y) {
+            const auto* rRow = static_cast<const uint8_t*>(mapRef.pData) + y * mapRef.RowPitch;
+            const auto* lRow = static_cast<const uint8_t*>(mapLoc.pData) + y * mapLoc.RowPitch;
+            if (std::memcmp(rRow, lRow, kW * 4u) != 0) {
+                exactMatch = false;
+            }
+        }
+        context->Unmap(stgLoc.Get(), 0);
+        context->Unmap(stgRef.Get(), 0);
+        if (!exactMatch) return 126;
+
+        // Sentinel test: zero writes outside [kMinX, kMaxX) x [kMinY, kMaxY)
+        dispatchPass(cbLoc, sentUav.Get(), ((kMaxX - kMinX) + 31u) / 32u, ((kMaxY - kMinY) + 7u) / 8u);
+        context->CopyResource(stgLoc.Get(), sentTex.Get());
+        if (FAILED(context->Map(stgLoc.Get(), 0, D3D11_MAP_READ, 0, &mapLoc))) return 127;
+        const uint32_t expectedSentinel = packRgbaA(0x33, 0x22, 0x11, 0xFF);
+        bool outsideUntouched = true;
+        for (UINT y = 0; y < kH && outsideUntouched; ++y) {
+            const auto* lRow = reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(mapLoc.pData) + y * mapLoc.RowPitch);
+            for (UINT x = 0; x < kW; ++x) {
+                const bool inside = (x >= kMinX && x < kMaxX && y >= kMinY && y < kMaxY);
+                if (!inside && lRow[x] != expectedSentinel) {
+                    outsideUntouched = false;
+                    break;
+                }
+            }
+        }
+        context->Unmap(stgLoc.Get(), 0);
+        if (!outsideUntouched) return 128;
     }
 
     return 0;

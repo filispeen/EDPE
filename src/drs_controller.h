@@ -226,7 +226,7 @@ public:
             in.fgMultiplier);
         const float budgetMs = 1000.0f / targetFps;
         const float observedScale = (std::isfinite(in.observedScale) && in.observedScale > 0.0f)
-            ? std::clamp(in.observedScale, kDrsScaleMin, kRenderScaleMax)
+            ? std::clamp(in.observedScale, kDrsScaleMin, kSupersamplingGuardrailMax)
             : 1.0f;
 
         DrsDecision dec{};

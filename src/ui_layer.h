@@ -2,6 +2,7 @@
 
 #include "idle_resource_slot.h"
 #include "cb_upload_cache.h"
+#include "render_scale_sync.h"
 
 #include <cstdint>
 
@@ -92,6 +93,97 @@ struct WeaponsLayerFrameState {
     }
 };
 
+// Tracks clamped dirty bounding box for localized menu/UI composite compute dispatch.
+// Falls back cleanly to full-screen whenever any full-screen draw or unknown state is observed.
+struct UiDirtyRect {
+    uint32_t minX = 0;
+    uint32_t minY = 0;
+    uint32_t maxX = 0;
+    uint32_t maxY = 0;
+    bool valid = false;
+    bool fullScreen = false;
+
+    void reset() noexcept {
+        minX = 0;
+        minY = 0;
+        maxX = 0;
+        maxY = 0;
+        valid = false;
+        fullScreen = false;
+    }
+
+    void markFullScreen() noexcept {
+        fullScreen = true;
+        valid = false;
+    }
+
+    void addRect(int32_t left, int32_t top, int32_t right, int32_t bottom,
+                 uint32_t outputW, uint32_t outputH) noexcept {
+        if (fullScreen || outputW == 0u || outputH == 0u) {
+            return;
+        }
+        if (right <= left || bottom <= top) {
+            return;
+        }
+        const int64_t w64 = static_cast<int64_t>(outputW);
+        const int64_t h64 = static_cast<int64_t>(outputH);
+        const int64_t cL = std::max<int64_t>(0, std::min<int64_t>(left, w64));
+        const int64_t cT = std::max<int64_t>(0, std::min<int64_t>(top, h64));
+        const int64_t cR = std::max<int64_t>(0, std::min<int64_t>(right, w64));
+        const int64_t cB = std::max<int64_t>(0, std::min<int64_t>(bottom, h64));
+        if (cR <= cL || cB <= cT) {
+            return;
+        }
+        const uint32_t uL = static_cast<uint32_t>(cL);
+        const uint32_t uT = static_cast<uint32_t>(cT);
+        const uint32_t uR = static_cast<uint32_t>(cR);
+        const uint32_t uB = static_cast<uint32_t>(cB);
+        if (!valid) {
+            minX = uL;
+            minY = uT;
+            maxX = uR;
+            maxY = uB;
+            valid = true;
+        } else {
+            minX = std::min(minX, uL);
+            minY = std::min(minY, uT);
+            maxX = std::max(maxX, uR);
+            maxY = std::max(maxY, uB);
+        }
+        if (minX == 0u && minY == 0u && maxX >= outputW && maxY >= outputH) {
+            fullScreen = true;
+        }
+    }
+
+    bool resolveLocalizedBounds(uint32_t outputW, uint32_t outputH,
+                                uint32_t& outMinX, uint32_t& outMinY,
+                                uint32_t& outMaxX, uint32_t& outMaxY) const noexcept {
+        if (outputW == 0u || outputH == 0u || fullScreen || !valid) {
+            outMinX = 0u;
+            outMinY = 0u;
+            outMaxX = outputW;
+            outMaxY = outputH;
+            return false;
+        }
+        const uint32_t cL = std::min(minX, outputW);
+        const uint32_t cT = std::min(minY, outputH);
+        const uint32_t cR = std::min(maxX, outputW);
+        const uint32_t cB = std::min(maxY, outputH);
+        if (cR <= cL || cB <= cT || (cL == 0u && cT == 0u && cR == outputW && cB == outputH)) {
+            outMinX = 0u;
+            outMinY = 0u;
+            outMaxX = outputW;
+            outMaxY = outputH;
+            return false;
+        }
+        outMinX = cL;
+        outMinY = cT;
+        outMaxX = cR;
+        outMaxY = cB;
+        return true;
+    }
+};
+
 #ifdef _WIN32
 
 class UiLayer {
@@ -170,6 +262,13 @@ public:
     void endWeaponsTonemapReissue(ID3D11DeviceContext* context);
     bool isWeaponsLayerDirty() const noexcept { return weaponsState_.dirty; }
     bool hasWeaponsLayer() const noexcept { return weaponsState_.hasWeaponsLayer() && weaponsLdrSrv_ != nullptr; }
+
+    void recordDirtyRect(int32_t left, int32_t top, int32_t right, int32_t bottom) noexcept {
+        dirtyRect_.addRect(left, top, right, bottom, width_, height_);
+    }
+    void markFullScreenDirty() noexcept { dirtyRect_.markFullScreen(); }
+    const UiDirtyRect& dirtyRect() const noexcept { return dirtyRect_; }
+    bool lastCompositeUsedLocalizedScissor() const noexcept { return lastCompositeUsedLocalizedScissor_; }
 
     struct TonemapTuning {
         float uiBrightness = 1.0f;
@@ -408,7 +507,7 @@ private:
                             float sharpenStrength,
                             bool dither8Bit,
                             uint32_t ditherFrame);
-    void updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength, float ditherScale, uint32_t ditherFrame, bool ditherIsSrgb);
+    void updateCompositeConstants(ID3D11DeviceContext* context, UINT outputWidth, UINT outputHeight, bool debugView, float sharpenStrength, float ditherScale, uint32_t ditherFrame, bool ditherIsSrgb, UINT dirtyOriginX = 0, UINT dirtyOriginY = 0, UINT dirtyLimitX = 0, UINT dirtyLimitY = 0);
     struct CompositeCbData {
         uint32_t outputWidth;
         uint32_t outputHeight;
@@ -428,10 +527,16 @@ private:
         uint32_t hasHdrUi;
         uint32_t hasWeaponsLayer;
         uint32_t padWeapons[3];
+        uint32_t dirtyOriginX;
+        uint32_t dirtyOriginY;
+        uint32_t dirtyLimitX;
+        uint32_t dirtyLimitY;
     };
-    static_assert(sizeof(CompositeCbData) == sizeof(uint32_t) * 20, "CompositeCbData size mismatch");
+    static_assert(sizeof(CompositeCbData) == sizeof(uint32_t) * 24, "CompositeCbData size mismatch");
     CbUploadCache<CompositeCbData> compositeCbCache_;
     TonemapTuning tonemapTuning_{};
+    UiDirtyRect dirtyRect_{};
+    bool lastCompositeUsedLocalizedScissor_ = false;
 };
 
 #endif // _WIN32
