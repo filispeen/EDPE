@@ -4871,6 +4871,22 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             setItemTooltipAllowDisabled(
                                 "Adaptively caches and reuses the distant directional sun-shadow cascade (C2) via CopyResource + SV_Depth restore when near-stationary (1/4 rate), reverting immediately to full 1/1 updates during camera motion or turns. Near/mid cascades (C0/C1) always render every frame.");
 
+                            bool disableScDust = cfg.disableSupercruiseDust;
+                            if (toggleSwitch("Disable Supercruise Space Dust", &disableScDust, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.disableSupercruiseDust = disableScDust;
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Opt-in toggle to skip verified supercruise space-dust particle draw calls (default off; fail-open on unknown hashes; never affects orbit lines or HUD).");
+
+                            bool disableNsDust = cfg.disableNormalSpaceDust;
+                            if (toggleSwitch("Disable Normal-Space Dust", &disableNsDust, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.disableNormalSpaceDust = disableNsDust;
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Opt-in toggle to skip verified normal-space dust particle draw calls (default off; fail-open on unknown hashes; never affects orbit lines or HUD).");
+
                             bool skinClone = cfg.skinnedMotionCloneEnabled;
                             if (toggleSwitch("Skinned Motion VS Clone (Experimental)", &skinClone, mStyle.useSwitches, mStyle, uiScale)) {
                                 cfg.skinnedMotionCloneEnabled = skinClone;

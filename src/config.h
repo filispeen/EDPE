@@ -274,6 +274,8 @@ public:
         cbUploadCacheEnabled = GetPrivateProfileIntW(L"Optimizations", L"CbUploadCache", 1, path.c_str()) != 0;
         localizedUiScissorEnabled = GetPrivateProfileIntW(L"Optimizations", L"LocalizedUiScissor", 1, path.c_str()) != 0;
         renderScaleGuardrailsEnabled = GetPrivateProfileIntW(L"Optimizations", L"RenderScaleGuardrails", 1, path.c_str()) != 0;
+        disableSupercruiseDust = GetPrivateProfileIntW(L"Optimizations", L"DisableSupercruiseDust", 0, path.c_str()) != 0;
+        disableNormalSpaceDust = GetPrivateProfileIntW(L"Optimizations", L"DisableNormalSpaceDust", 0, path.c_str()) != 0;
         shadowAtlasPrecision = std::clamp(
             static_cast<int>(GetPrivateProfileIntW(L"Quality", L"ShadowAtlasPrecision", 2, path.c_str())),
             0, 2);
@@ -747,6 +749,8 @@ public:
         appendBool("CbUploadCache", cbUploadCacheEnabled);
         appendBool("LocalizedUiScissor", localizedUiScissorEnabled);
         appendBool("RenderScaleGuardrails", renderScaleGuardrailsEnabled);
+        appendBool("DisableSupercruiseDust", disableSupercruiseDust);
+        appendBool("DisableNormalSpaceDust", disableNormalSpaceDust);
 
         appendSection("Quality");
         appendInt("ShadowAtlasPrecision", std::clamp(shadowAtlasPrecision, 0, 2));
@@ -1397,6 +1401,8 @@ public:
     bool cbUploadCacheEnabled = true;
     bool localizedUiScissorEnabled = true;
     bool renderScaleGuardrailsEnabled = true;
+    bool disableSupercruiseDust = false;
+    bool disableNormalSpaceDust = false;
     // [Quality] VIS-02 directional sun-shadow atlas precision (0=Off, 1=R24G8, 2=R32 default; restart required).
     int shadowAtlasPrecision = 2;
     int shadowAtlasPrecisionActive = 2;

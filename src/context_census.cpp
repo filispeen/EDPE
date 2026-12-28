@@ -42,6 +42,7 @@
 #include "loading_mesh.h"
 #include "ngx_context.h"
 #include "config.h"
+#include "space_dust_opt.h"
 #include "transient_surface_pool.h"
 #include "cb_map_bounce.h"
 #include "ui_layer.h"
@@ -9646,6 +9647,7 @@ void dumpSceneShaders() {
 }
 
 static std::atomic<uint32_t> s_active_draw_features{edpe::kDrawFeatNone};
+static std::atomic<uint64_t> s_space_dust_skipped_draws{0};
 static edpe::StructuralStandDown s_structural_standdown{};
 static std::atomic<bool> s_structural_standdown_active{false};
 static bool s_structural_refusal_observed_this_frame = false;
@@ -9683,7 +9685,26 @@ static void updateActiveDrawFeatureMask() noexcept {
     in.hudDebugView = s_hud_debug_view.load(std::memory_order_relaxed);
     in.bloomDither = s_bloom_dither.load(std::memory_order_relaxed);
     in.jitterActive = ContextCensusIsJitterActive();
+    in.disableSpaceDust = cfg.disableSupercruiseDust || cfg.disableNormalSpaceDust;
     s_active_draw_features.store(edpe::computeActiveDrawFeatures(in), std::memory_order_relaxed);
+}
+
+static inline bool shouldSkipSpaceDustDrawOnContext(ID3D11DeviceContext* context) noexcept {
+    const auto& cfg = edpe::Config::instance();
+    if (!cfg.disableSupercruiseDust && !cfg.disableNormalSpaceDust) {
+        return false;
+    }
+    const std::uint64_t vsHash = getFastBoundVsHash(context);
+    if (!edpe::space_dust::isSpaceDustCandidateVs(vsHash)) {
+        return false;
+    }
+    const std::uint64_t psHash = getFastBoundPsHash(context);
+    if (edpe::space_dust::shouldSkipSpaceDustDraw(
+            vsHash, psHash, cfg.disableSupercruiseDust, cfg.disableNormalSpaceDust)) {
+        s_space_dust_skipped_draws.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
 }
 
 void STDMETHODCALLTYPE observedVSSetConstantBuffers(ID3D11DeviceContext* context,
@@ -10137,6 +10158,10 @@ void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT co
         return;
     }
     const bool immediate = isObservedImmediateContext(context);
+    if (immediate && (drawFeatures & edpe::kDrawFeatSpaceDust) &&
+        shouldSkipSpaceDustDrawOnContext(context)) {
+        return;
+    }
     if (immediate && (drawFeatures & edpe::kDrawFeatLoadingHolo)) {
         observeLoadingHologramDraw(context, count, 1u);
     }
@@ -10233,6 +10258,10 @@ void STDMETHODCALLTYPE observedDraw(ID3D11DeviceContext* context, UINT count, UI
         return;
     }
     const bool immediate = isObservedImmediateContext(context);
+    if (immediate && (drawFeatures & edpe::kDrawFeatSpaceDust) &&
+        shouldSkipSpaceDustDrawOnContext(context)) {
+        return;
+    }
     if (!immediate || !(drawFeatures & edpe::kDrawFeatHudUiCapture) || !isHudDrawInterceptWindowActive()) {
         if (forward) {
             const auto stAct = (drawFeatures & edpe::kDrawFeatStationOpt)
@@ -10451,6 +10480,10 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
         return;
     }
     const bool immediate = isObservedImmediateContext(context);
+    if (immediate && (drawFeatures & edpe::kDrawFeatSpaceDust) &&
+        shouldSkipSpaceDustDrawOnContext(context)) {
+        return;
+    }
     if (immediate && (drawFeatures & edpe::kDrawFeatLoadingHolo)) {
         observeLoadingHologramDraw(context, index_count, instance_count);
     }
@@ -10734,6 +10767,10 @@ void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
         return;
     }
     const bool immediate = isObservedImmediateContext(context);
+    if (immediate && (drawFeatures & edpe::kDrawFeatSpaceDust) &&
+        shouldSkipSpaceDustDrawOnContext(context)) {
+        return;
+    }
     if (immediate && (drawFeatures & edpe::kDrawFeatHudUiCapture) &&
         tryBlockBuiltinAntiAliasingDraw(context, vertex_count, instance_count)) {
         return;

@@ -14,6 +14,7 @@ enum DrawFeatureBits : uint32_t {
     kDrawFeatSkinnedMotion = 1u << 3, // SkinnedMotionTracker clone override
     kDrawFeatHudUiCapture = 1u << 4,  // HUD/UI replay, Pass 52/53 tonemap intercept, draw probe, motion pair, AA blocker
     kDrawFeatDeferredCb0Vp = 1u << 5, // DeferredCb0ViewportJitterScope while projection jitter is active
+    kDrawFeatSpaceDust = 1u << 6,     // Opt-in space-dust draw skip (MEM-05; default off)
 };
 
 struct DrawFeatureInputs {
@@ -33,6 +34,7 @@ struct DrawFeatureInputs {
     bool hudDebugView = false;
     bool bloomDither = false;
     bool jitterActive = false;
+    bool disableSpaceDust = false;
 };
 
 // Pure computation of s_active_draw_features. When structuralStandDown is true,
@@ -65,6 +67,9 @@ inline constexpr uint32_t computeActiveDrawFeatures(const DrawFeatureInputs& in)
     }
     if (!in.structuralStandDown && in.jitterActive) {
         mask |= kDrawFeatDeferredCb0Vp;
+    }
+    if (in.disableSpaceDust) {
+        mask |= kDrawFeatSpaceDust;
     }
     return mask;
 }

@@ -160,6 +160,17 @@ void testFeatureMaskComputation() {
         CHECK((m & edpe::kDrawFeatViewmodel) == 0u);
         CHECK((m & edpe::kDrawFeatSkinnedMotion) == 0u);
         CHECK((m & edpe::kDrawFeatDeferredCb0Vp) == 0u);
+        CHECK((m & edpe::kDrawFeatSpaceDust) == 0u);
+    }
+
+    // Opt-in space-dust toggle sets kDrawFeatSpaceDust independently of upscaler stand-down.
+    {
+        edpe::DrawFeatureInputs in{};
+        in.structuralStandDown = true;
+        in.disableSpaceDust = true;
+        const uint32_t m = edpe::computeActiveDrawFeatures(in);
+        CHECK((m & edpe::kDrawFeatSpaceDust) != 0u);
+        CHECK((m & edpe::kDrawFeatHudUiCapture) == 0u);
     }
 }
 
