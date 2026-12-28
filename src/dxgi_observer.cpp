@@ -18,6 +18,7 @@
 #include "frame_limiter.h"
 #include "latency_manager.h"
 #include "perf_overlay.h"
+#include "transient_surface_pool.h"
 #include "upscaler_backend.h"
 #include "vtable_hook.h"
 
@@ -488,6 +489,7 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers(IDXGISwapChain* swap_chain, UINT
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
     edpe::UpscalerManager::instance().releaseAllResources();
+    edpe::TransientSurfacePool::instance().reset();
     edpe::FrameLimiter::instance().invalidateDisplayRefresh();
     edpe::LatencyManager::instance().onResizeOrFgTransition();
     edpe::DrsRuntime::instance().onSwapchainOrFgTransition();
@@ -524,6 +526,7 @@ HRESULT STDMETHODCALLTYPE observedResizeBuffers1(IDXGISwapChain3* swap_chain, UI
     UiOnResize(swap_chain);
     edpe::FgRuntime::instance().onResize(swap_chain);
     edpe::UpscalerManager::instance().releaseAllResources();
+    edpe::TransientSurfacePool::instance().reset();
     edpe::FrameLimiter::instance().invalidateDisplayRefresh();
     edpe::LatencyManager::instance().onResizeOrFgTransition();
     edpe::DrsRuntime::instance().onSwapchainOrFgTransition();

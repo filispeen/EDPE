@@ -1,4 +1,6 @@
 #include "sharpen_pass.h"
+#include "config.h"
+#include "transient_surface_pool.h"
 #include <cstring>
 #include "log.h"
 
@@ -489,31 +491,75 @@ bool SharpenPass::apply(ID3D11DeviceContext* context, ID3D11Texture2D* target, f
     }
 
     const bool direct = (desc.BindFlags & D3D11_BIND_RENDER_TARGET) != 0;
-    if (!ensureResources(desc, direct)) {
-        EdpeLog(L"EDPE: sharpen apply failed: ensureResources returned false");
-        return false;
+    const DXGI_FORMAT concreteFormat = toConcreteRtvFormat(desc.Format);
+
+    TransientSurfacePool::Lease pooledSrc;
+    TransientSurfacePool::Lease pooledStaging;
+    ID3D11Texture2D* copySrcTex = nullptr;
+    ID3D11ShaderResourceView* copySrcSrv = nullptr;
+    ID3D11Texture2D* copyDstTex = nullptr;
+    ID3D11RenderTargetView* targetRtv = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> tempRtv;
+
+    bool usePool = false;
+    if (Config::instance().transientSurfacePoolEnabled) {
+        auto& pool = TransientSurfacePool::instance();
+        pooledSrc = pool.acquire(device_, desc.Width, desc.Height, concreteFormat,
+                                 D3D11_BIND_SHADER_RESOURCE, "EDPE_SharpenPoolSrc");
+        if (pooledSrc) {
+            if (direct) {
+                usePool = true;
+            } else {
+                pooledStaging = pool.acquire(device_, desc.Width, desc.Height, concreteFormat,
+                                             D3D11_BIND_RENDER_TARGET, "EDPE_SharpenPoolStaging");
+                if (pooledStaging) {
+                    usePool = true;
+                } else {
+                    pooledSrc.release();
+                }
+            }
+        }
     }
 
-    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> tempRtv;
-    ID3D11RenderTargetView* targetRtv = nullptr;
-    if (direct) {
-        targetRtv = resolveTargetRtv(target, desc, tempRtv);
-        if (!targetRtv) {
-            return false;
+    if (usePool) {
+        copySrcTex = pooledSrc.texture();
+        copySrcSrv = pooledSrc.srv();
+        if (direct) {
+            targetRtv = resolveTargetRtv(target, desc, tempRtv);
+            if (!targetRtv) {
+                return false;
+            }
+        } else {
+            copyDstTex = pooledStaging.texture();
+            targetRtv = pooledStaging.rtv();
         }
     } else {
-        targetRtv = stagingRtv_.Get();
+        if (!ensureResources(desc, direct)) {
+            EdpeLog(L"EDPE: sharpen apply failed: ensureResources returned false");
+            return false;
+        }
+        copySrcTex = sourceTexture_.Get();
+        copySrcSrv = sourceSrv_.Get();
+        if (direct) {
+            targetRtv = resolveTargetRtv(target, desc, tempRtv);
+            if (!targetRtv) {
+                return false;
+            }
+        } else {
+            copyDstTex = stagingTarget_.Get();
+            targetRtv = stagingRtv_.Get();
+        }
     }
 
-    context->CopyResource(sourceTexture_.Get(), target);
+    context->CopyResource(copySrcTex, target);
 
-    if (!applyToRtv(context, sourceSrv_.Get(), targetRtv, desc.Width, desc.Height,
+    if (!applyToRtv(context, copySrcSrv, targetRtv, desc.Width, desc.Height,
                     sharpness, hdr, callerRestoresState)) {
         return false;
     }
 
-    if (!direct) {
-        context->CopyResource(target, stagingTarget_.Get());
+    if (!direct && copyDstTex) {
+        context->CopyResource(target, copyDstTex);
     }
     return true;
 }

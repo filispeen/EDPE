@@ -6,6 +6,7 @@
 #include "temporal_math.h"
 #include "amd_fsr4_engine.h"
 #include "config.h"
+#include "transient_surface_pool.h"
 #include "fsr4_logic.h"
 #include "gpu_vendor.h"
 #include "nvidia_dlss_nr_backend.h"
@@ -235,6 +236,7 @@ bool NvidiaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     const bool directDest = !deferCopyForSharpen_ && canWriteDirectOutputUav(
         outDesc, inputs.outputWidth, inputs.outputHeight, destinationTexture, inputs.color, uavFormat);
 
+    TransientSurfacePool::Lease pooledOut;
     if (!directDest) {
         ID3D11Device* dev = device_;
         Microsoft::WRL::ComPtr<ID3D11Device> localDevice;
@@ -242,12 +244,34 @@ bool NvidiaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
             context->GetDevice(&localDevice);
             dev = localDevice.Get();
         }
-        if (!ensureOutputTexture(dev, inputs.outputWidth, inputs.outputHeight, outDesc.Format)) {
+        if (!deferCopyForSharpen_ && Config::instance().transientSurfacePoolEnabled) {
+            auto& pool = TransientSurfacePool::instance();
+            pooledOut = pool.acquire(dev, inputs.outputWidth, inputs.outputHeight, uavFormat,
+                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET,
+                "EDPE_UpscalerPoolOut");
+            if (!pooledOut) {
+                pooledOut = pool.acquire(dev, inputs.outputWidth, inputs.outputHeight, uavFormat,
+                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+                    "EDPE_UpscalerPoolOut");
+            }
+            if (pooledOut) {
+                outputTexture_.Reset();
+                outputUav_.Reset();
+                outputSrv_.Reset();
+                outputDevice_ = nullptr;
+                outputWidth_ = 0;
+                outputHeight_ = 0;
+                outputFormat_ = DXGI_FORMAT_UNKNOWN;
+            }
+        }
+        if (!pooledOut && !ensureOutputTexture(dev, inputs.outputWidth, inputs.outputHeight, outDesc.Format)) {
             return false;
         }
     }
 
-    ID3D11Texture2D* evalOut = directDest ? destinationTexture : outputTexture_.Get();
+    ID3D11Texture2D* evalOut = directDest
+        ? destinationTexture
+        : (pooledOut ? pooledOut.texture() : outputTexture_.Get());
     ID3D11Resource* colorIn = inputs.color;
     ID3D11Resource* depthIn = inputs.depth;
     ID3D11Resource* motionIn = inputs.motionVectors;
@@ -270,7 +294,7 @@ bool NvidiaUpscalerBackend::evaluate(ID3D11DeviceContext* context,
         } else {
             ID3D11Texture2D* dest = destinationTexture ? destinationTexture : inputs.color;
             if (dest) {
-                context->CopyResource(dest, outputTexture_.Get());
+                context->CopyResource(dest, evalOut);
             }
         }
     }
@@ -966,9 +990,31 @@ bool AmdUpscalerBackend::evaluate(ID3D11DeviceContext* context,
     const bool directDest = !impl_->deferCopyForSharpen && canWriteDirectOutputUav(
         outDesc, inputs.outputWidth, inputs.outputHeight, destinationTexture, inputs.color, uavFormat);
 
-    if (!directDest &&
-        !impl_->ensureOutputTexture(device, inputs.outputWidth, inputs.outputHeight, uavFormat)) {
-        return false;
+    TransientSurfacePool::Lease pooledOut;
+    if (!directDest) {
+        if (!impl_->deferCopyForSharpen && Config::instance().transientSurfacePoolEnabled) {
+            auto& pool = TransientSurfacePool::instance();
+            pooledOut = pool.acquire(device, inputs.outputWidth, inputs.outputHeight, uavFormat,
+                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET,
+                "EDPE_UpscalerPoolOut");
+            if (!pooledOut) {
+                pooledOut = pool.acquire(device, inputs.outputWidth, inputs.outputHeight, uavFormat,
+                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+                    "EDPE_UpscalerPoolOut");
+            }
+            if (pooledOut) {
+                impl_->outputTexture.Reset();
+                impl_->outputUav.Reset();
+                impl_->outputSrv.Reset();
+                impl_->outputWidth = 0;
+                impl_->outputHeight = 0;
+                impl_->outputFormat = DXGI_FORMAT_UNKNOWN;
+            }
+        }
+        if (!pooledOut &&
+            !impl_->ensureOutputTexture(device, inputs.outputWidth, inputs.outputHeight, uavFormat)) {
+            return false;
+        }
     }
 
     if (!impl_->ensureFsrContext(device, inputs.renderWidth, inputs.renderHeight,
@@ -1005,7 +1051,9 @@ bool AmdUpscalerBackend::evaluate(ID3D11DeviceContext* context,
             GetFfxResourceDescriptionDX11(inputs.reactiveMask), L"FSR3_Reactive", FFX_RESOURCE_STATE_COMPUTE_READ);
     }
 
-    ID3D11Texture2D* evalOut = directDest ? destinationTexture : impl_->outputTexture.Get();
+    ID3D11Texture2D* evalOut = directDest
+        ? destinationTexture
+        : (pooledOut ? pooledOut.texture() : impl_->outputTexture.Get());
     dispatchDesc.output = ffxGetResourceDX11_Fsr31(evalOut,
         GetFfxResourceDescriptionDX11(evalOut), L"FSR3_Output", FFX_RESOURCE_STATE_UNORDERED_ACCESS);
 
@@ -1064,7 +1112,7 @@ bool AmdUpscalerBackend::evaluate(ID3D11DeviceContext* context,
         } else {
             ID3D11Texture2D* dest = destinationTexture ? destinationTexture : inputs.color;
             if (dest) {
-                context->CopyResource(dest, impl_->outputTexture.Get());
+                context->CopyResource(dest, evalOut);
             }
         }
     }
@@ -1555,6 +1603,7 @@ void UpscalerManager::shutdown() {
     intelBackend_.shutdown();
     sharpenPass_.shutdown();
     NvidiaDlssNrBackend::instance().shutdown();
+    TransientSurfacePool::instance().reset();
 
     for (auto& slot : timingRing_) {
         slot = {};
@@ -1583,6 +1632,7 @@ void UpscalerManager::releaseAllResources() {
     dittoSrBackend_.releaseResources();
     intelBackend_.releaseResources();
     sharpenPass_.releaseResources();
+    TransientSurfacePool::instance().reset();
 
     for (auto& slot : timingRing_) {
         slot.inFlight = false;

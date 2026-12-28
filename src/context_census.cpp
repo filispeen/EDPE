@@ -42,6 +42,7 @@
 #include "loading_mesh.h"
 #include "ngx_context.h"
 #include "config.h"
+#include "transient_surface_pool.h"
 #include "cb_map_bounce.h"
 #include "ui_layer.h"
 #include "ui.h"
@@ -17891,8 +17892,27 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                         bloomDither,
                         ditherFrame);
                 } else {
-                    ID3D11UnorderedAccessView* targetUav =
-                        (s_backbuffer_uav && allowBackbufferWrite) ? s_backbuffer_uav.Get() : s_comp_final_uav.Get();
+                    edpe::TransientSurfacePool::Lease pooledComp;
+                    ID3D11UnorderedAccessView* targetUav = nullptr;
+                    ID3D11Texture2D* copySrcTex = nullptr;
+                    if (s_backbuffer_uav && allowBackbufferWrite) {
+                        targetUav = s_backbuffer_uav.Get();
+                    } else {
+                        if (edpe::Config::instance().transientSurfacePoolEnabled) {
+                            pooledComp = edpe::TransientSurfacePool::instance().acquire(
+                                device.Get(), backbufferDesc.Width, backbufferDesc.Height, bbFormat,
+                                D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+                                "EDPE_CompositePool");
+                            if (pooledComp) {
+                                targetUav = pooledComp.uav();
+                                copySrcTex = pooledComp.texture();
+                            }
+                        }
+                        if (!targetUav) {
+                            targetUav = s_comp_final_uav.Get();
+                            copySrcTex = s_comp_final_tex.Get();
+                        }
+                    }
                     if (targetUav) {
                         compOk = edpe::UiLayer::instance().composite(
                             context,
@@ -17904,8 +17924,8 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                             deferredSharpen,
                             bloomDither,
                             ditherFrame);
-                        if (compOk && targetUav == s_comp_final_uav.Get() && s_comp_final_tex && allowBackbufferWrite) {
-                            context->CopyResource(backbuffer, s_comp_final_tex.Get());
+                        if (compOk && copySrcTex && allowBackbufferWrite) {
+                            context->CopyResource(backbuffer, copySrcTex);
                         }
                     }
                 }
@@ -22444,6 +22464,7 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     s_backbuffer_rtv.Reset();
     s_backbuffer_uav.Reset();
     s_comp_final_uav.Reset();
+    edpe::TransientSurfacePool::instance().reset();
     s_recon_composite_tex.Reset();
     s_recon_composite_srv.Reset();
     s_recon_composite_rtv.Reset();
@@ -22486,6 +22507,7 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
 
 void ContextCensusOnSwapChainRelease(IUnknown* object) {
     if (object != observed_swap_chain) return;
+    edpe::TransientSurfacePool::instance().reset();
     s_vs_cb1_create_epoch.fetch_add(1u, std::memory_order_release);
     s_shadow_combined_epoch.fetch_add(1u, std::memory_order_release);
     std::vector<std::wstring> camTraceToFlush;

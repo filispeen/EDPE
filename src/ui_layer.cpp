@@ -1,5 +1,6 @@
 #include "ui_layer.h"
 #include "config.h"
+#include "transient_surface_pool.h"
 #include "edhm_hud_compat.h"
 #include "context_census.h"
 #include "guarded_call.h"
@@ -941,6 +942,7 @@ void UiLayer::shutdown() {
     viewportModified_ = false;
     width_ = 0;
     height_ = 0;
+    TransientSurfacePool::instance().reset();
 }
 
 HRESULT UiLayer::createTexture2D(const D3D11_TEXTURE2D_DESC* desc,
@@ -1273,6 +1275,8 @@ void UiLayer::beginFrame(ID3D11DeviceContext* context) {
     resetVisorDelta();
     weaponsState_.beginFrame();
     if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+
+    TransientSurfacePool::instance().tickFrame();
 
     // MEM-04: release idle auxiliary UI surfaces strictly on the immediate D3D11 context thread.
     if (hdrLayerIdleSlot_.tickAndShouldRelease(hdrLayerTex_ != nullptr)) {
