@@ -44,11 +44,11 @@ Only open items appear here. Shipped subsystems and resolved gates (`ENG-01`, `G
 | `MEM-03` | Cross-platform `IDXGIAdapter::GetDesc` `DedicatedVideoMemory` budget cap | VRAM / Memory | `D3D11/DXGI` | Tier 1 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
 | `MEM-04` | Idle VRAM release for auxiliary `UiLayer`, map-AA, and diagnostic surfaces | VRAM / Memory | `D3D11` | Tier 1 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
 | `ENG-03` | Hardware-tiered `StreamLoad` / `fRes` pool boost and refresh-aware completion pump | Engine / Streaming | `Cobra` | Tier 1 | Win + Proton | `READY_FOR_PROFILING` |
-| `CPU-02` | Single-load `Draw*` fast path and structural refusal stand-down | CPU / Hook Overhead | `D3D11` | Tier 2 | Win + Proton | `CANDIDATE` |
-| `CPU-03` | Split atomic epochs in `ContextShadowState` and DSV-generation memoization | CPU / Hook Overhead | `D3D11` | Tier 2 | Win + Proton | `CANDIDATE` |
-| `GPU-09` | Unified frame-level `TIMESTAMP_DISJOINT` domain and 1-in-16 overlay sub-sampling | GPU / Telemetry | `D3D11` | Tier 2 | Win + Proton | `CANDIDATE` |
-| `PRES-04` | Early Per-Monitor DPI awareness (`SetProcessDpiAwarenessContext`) for Windows scaling >100% | Presentation / Scaling | `D3D11/DXGI` | Tier 2 | Win | `CANDIDATE` |
-| `CULL-01` | Extend `edpe::station_opt` with `GuiFocus` System/Galaxy Map bypass (Phase 1A `CANDIDATE`) and Concourse/interior culling (Phase 1B `NO-GO`) | Scene Culling | `Cobra` | Tier 2 | Win + Proton | `CANDIDATE` (1A) / `NO-GO` (1B) |
+| `CPU-02` | Single-load `Draw*` fast path and structural refusal stand-down | CPU / Hook Overhead | `D3D11` | Tier 2 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
+| `CPU-03` | Split atomic epochs in `ContextShadowState` and DSV-generation memoization | CPU / Hook Overhead | `D3D11` | Tier 2 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
+| `GPU-09` | Unified frame-level `TIMESTAMP_DISJOINT` domain and 1-in-16 overlay sub-sampling | GPU / Telemetry | `D3D11` | Tier 2 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
+| `PRES-04` | Early Per-Monitor DPI awareness (`SetProcessDpiAwarenessContext`) for Windows scaling >100% | Presentation / Scaling | `D3D11/DXGI` | Tier 2 | Win | `IMPLEMENTED (pending live A/B)` |
+| `CULL-01` | Extend `edpe::station_opt` with `GuiFocus` System/Galaxy Map bypass (Phase 1A `IMPLEMENTED (pending live A/B)`) and Concourse/interior culling (Phase 1B `NO-GO`) | Scene Culling | `Cobra` | Tier 2 | Win + Proton | `IMPLEMENTED` (1A, pending live A/B) / `NO-GO` (1B) |
 | `MEM-05` | Transient surface pool aliasing, dirty-checked CB `UploadCache`, localized menu scissor, and space-dust toggles | VRAM / GPU Bandwidth | `D3D11` | Tier 3 | Win + Proton | `CANDIDATE` |
 | `CULL-02` | Instancing and LOD audit for asteroid rings and planetary scatter (0% ring / 6.94% scatter in `Pass 06`; no deterministic D3D11 filter) | Scene Culling / GPU | `D3D11` / `Cobra` | Tier 3 | Win + Proton | `NO-GO` |
 | `VIS-03` | Orbit-line DXBC shader replacement (vanilla PS already has analytic `smoothstep` AA; `renderScale` width bloat solvable in `UiLayer` `cb1[331]`) | GPU Shading / Quality | `DXBC` | Tier 3 | Win + Proton | `NO-GO` |
@@ -113,31 +113,35 @@ Only open items appear here. Shipped subsystems and resolved gates (`ENG-01`, `G
 
 #### `CPU-02`: Single-load `Draw*` fast path and structural refusal stand-down
 
-- Layer: `D3D11` | Platform: Windows + Linux/Proton.
-- Evidence: `[VERIFIED: src/context_census.cpp, src/seh_fault_budget.h]` (`observedDrawIndexed` currently runs loading-hologram, viewmodel, `station_opt`, and `s_skinned_motion` checks without a single-load fast-path bypass when features are off, and `FaultBudget` only trips on SEH exceptions, not on continuously incompatible post-chains).
-- Architecture: Maintain a single relaxed-atomic feature bitmask (`s_active_draw_features`) in `observedDraw*` so `mask == 0` executes `return forward(...)` in one branch. Add a timed structural stand-down (`5000 ms` continuous refusal trigger, `1500 ms` probe interval) that pauses per-draw/CB inspection when an incompatible third-party hook chain or unexpected render target format prevents upscaling.
-- Fail-open and `GO / NO-GO`: Automatically re-engages on the next valid probe; zero state mutation during stand-down. `GO` after hookbench / `PROFILE_SUB` verification confirming near-zero hook overhead with upscaler off or post-chain refused.
+- Layer: `D3D11` | Platform: Windows + Linux/Proton | Status: `IMPLEMENTED (pending live A/B)`.
+- Implementation: [src/structural_standdown.h](../src/structural_standdown.h), [src/context_census.cpp](../src/context_census.cpp), [tests/structural_standdown_test.cpp](../tests/structural_standdown_test.cpp).
+- Evidence: `[VERIFIED: src/context_census.cpp, src/seh_fault_budget.h]` (`observedDrawIndexed` previously ran loading-hologram, viewmodel, `station_opt`, and `s_skinned_motion` checks without a single-load fast-path bypass when features are off, and `FaultBudget` only tripped on SEH exceptions, not on continuously incompatible post-chains).
+- Architecture: Single relaxed-atomic feature bitmask (`s_active_draw_features`) in all four `observedDraw*` hooks so `mask == 0` branches directly to `return forward(...)`. Pure `StructuralStandDown` state machine (`kTriggerMs = 5000`, `kProbeIntervalMs = 1500`) pauses per-draw/CB/jitter inspection on continuous refusal and auto-recovers on the first valid probe.
+- Fail-open and verification: Automatically re-engages on the next valid probe; zero state or CB mutation during stand-down (projection jitter gated off). Unit-verified in `structural_standdown` (`53` checks: `4999/5000 ms` trigger, `1499/1500 ms` probe/recovery, timer reset on valid frame, non-monotonic clock guard, feature mask gating).
 
 #### `CPU-03`: Split atomic epochs in `ContextShadowState` and DSV-generation memoization
 
-- Layer: `D3D11` | Platform: Windows + Linux/Proton.
-- Evidence: `[VERIFIED: src/context_state_shadow.h, src/profiler.h]` (`ContextShadowState` tracks bindings but lacks granular invalidation epochs for zero-COM-query validation in `observedDraw*`, `UiLayer`, and `SkinnedMotionTracker`).
-- Architecture: Add granular monotonic epochs (`omDepthEpoch`, `omOutputEpoch`, `auxStageEpoch`, `cb1Epoch`) to [src/context\_state\_shadow.h](https://www.google.com/search?q=..%2Fsrc%2Fcontext_state_shadow.h), memoize DSV resolution against `omDepthEpoch`, and replace full sorts in periodic telemetry percentile dumps with `std::nth_element`.
-- Fail-open and `GO / NO-GO`: Reset all epochs on `ClearState`, `ResizeBuffers`, and deferred-context boundaries. `GO` if `PROFILE_SUB` confirms lower `draw` / `om` CPU medians in Scene A/B with zero stale-state regressions.
+- Layer: `D3D11` | Platform: Windows + Linux/Proton | Status: `IMPLEMENTED (pending live A/B)`.
+- Implementation: [src/context_state_shadow.h](../src/context_state_shadow.h), [src/context_census.cpp](../src/context_census.cpp), [src/profiler.h](../src/profiler.h), [src/stutter_probe.h](../src/stutter_probe.h), [tests/context_state_shadow_test.cpp](../tests/context_state_shadow_test.cpp).
+- Evidence: `[VERIFIED: src/context_state_shadow.h, src/profiler.h]` (`ContextShadowState` previously lacked granular invalidation epochs for zero-COM-query validation in `observedDraw*` / post-HUD passes).
+- Architecture: Monotonic split epochs (`omDepthEpoch`, `omOutputEpoch`, `auxStageEpoch`, `cb1Epoch`, initialized to `1u` and never reset to `0u` to prevent ABA) plus ABA-safe `DsvResolutionMemo` in [src/context_state_shadow.h](../src/context_state_shadow.h), memoizing Pass 52/53 DSV resolution against `omDepthEpoch`, plus O(N) `computePercentilesNthElement` (`std::nth_element`) in [src/profiler.h](../src/profiler.h) and `std::partial_sort` top-K selection in [src/stutter_probe.h](../src/stutter_probe.h).
+- Fail-open and verification: All 4 epochs strictly increment on `ClearState`, `ExecuteCommandList(false)`, `ResizeBuffers`, and `SwapDeviceContextState` boundaries. Unit-verified in `context_state_shadow` (epoch isolation, monotonic bumps, `DsvResolutionMemo` ABA miss, and exact parity of `computePercentilesNthElement` against reference `std::sort` across even/odd sample sizes).
 
 #### `GPU-09`: Unified frame-level `TIMESTAMP_DISJOINT` domain and 1-in-16 overlay sub-sampling
 
-- Layer: `D3D11` | Platform: Windows + Linux/Proton.
-- Evidence: `[VERIFIED: src/context_census.cpp]` (currently instantiates three separate `D3D11_QUERY_TIMESTAMP_DISJOINT` query rings at lines 1769, 1952, and 2434, even though each already polls with `D3D11_ASYNC_GETDATA_DONOTFLUSH`).
-- Architecture: Consolidate into a single per-frame disjoint-clock domain shared across all GPU pass timers, and add optional `1-in-16` frame sub-sampling (`frameSeq & 15 == 0`) for always-on F7 overlay metrics while keeping full-rate sampling for `DEV=1` benchmark windows.
-- Fail-open and `GO / NO-GO`: Release all query COM objects on device change and `shutdown()`. `GO` once verified with D3D11 Debug Layer (0 warnings) and unchanged profiler accuracy.
+- Layer: `D3D11` | Platform: Windows + Linux/Proton | Status: `IMPLEMENTED (pending live A/B)`.
+- Implementation: [src/gpu_pass_profiler.h](../src/gpu_pass_profiler.h), [src/context_census.cpp](../src/context_census.cpp), [tests/gpu_pass_profiler_test.cpp](../tests/gpu_pass_profiler_test.cpp).
+- Evidence: `[VERIFIED: src/context_census.cpp]` (previously instantiated three separate `D3D11_QUERY_TIMESTAMP_DISJOINT` query rings for `GpuPassTimer`, `Gpu01HardwareTimer`, and `Gpu05ShadowCascadeProbe`).
+- Architecture: Consolidated into a single `UnifiedGpuDisjointDomain` (`DisjointClockRing<4u>`) shared by all three GPU timestamp consumers with `D3D11_ASYNC_GETDATA_DONOTFLUSH` preserved, plus `shouldSampleGpuTimersThisFrame` (`1-in-16` `(frameSeq & 15u) == 0u` for always-on overlay metrics, `1/1` full rate for `DEV=1` benchmarks).
+- Fail-open and verification: Releases all `ID3D11Query` COM objects on device change and swapchain release / `shutdown()` (including `s_gpu_pass_timer.reset()`). Unit-verified in `gpu_pass_profiler` (`1-in-16` vs `1/1` gate, 3-consumer `DisjointClockRing` valid/disjoint/shutdown retirement, and WARP D3D11 query lifecycle with `SetPrivateDataInterface` `refcount == 0` destruction proof).
 
 #### `PRES-04`: Early Per-Monitor DPI awareness (`SetProcessDpiAwarenessContext`) for Windows scaling >100%
 
-- Layer: `D3D11/DXGI` | Platform: Windows.
-- Evidence: `[VERIFIED: src/dxgi_observer.cpp, src/d3d11_flip_model.h]` (EDPE does not currently set process DPI awareness; on Windows 10/11 systems with 125%-200% Display Scaling, Cobra may render to a DPI-scaled logical backbuffer unless manual compatibility flags are configured).
-- Architecture: Resolve `SetProcessDpiAwarenessContext` dynamically from `user32.dll` (`GetProcAddress`) and invoke it with `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE` (`-3`) early before game window creation, gated by `[Display] ForcePerMonitorDpi=1`.
-- Fail-open and `GO / NO-GO`: Strict no-op if `user32.dll` export is missing (pre-Win10 1703), under Wine/Proton, or if already DPI-aware. `GO` after testing at 125%/150% Windows Display Scaling in windowed, borderless, and fullscreen modes.
+- Layer: `D3D11/DXGI` | Platform: Windows | Status: `IMPLEMENTED (pending live A/B)`.
+- Implementation: [src/dpi_awareness.h](../src/dpi_awareness.h), [src/config.h](../src/config.h), [src/dxgi_proxy.cpp](../src/dxgi_proxy.cpp), [edpe.ini](../edpe.ini), [tests/dpi_awareness_test.cpp](../tests/dpi_awareness_test.cpp).
+- Evidence: `[VERIFIED: src/dxgi_observer.cpp, src/d3d11_flip_model.h]` (EDPE previously did not configure process DPI awareness on Windows 10/11 systems with 125%-200% Display Scaling).
+- Architecture: Dynamic `GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")` called early in `syncConfigOnce()` with `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE` (`-3`), gated by `[Display] ForcePerMonitorDpi=1`.
+- Fail-open and verification: Strict no-op when disabled, under Wine/Proton, on pre-Win10 1703 (`nullptr` export), or when already DPI-aware (`ERROR_ACCESS_DENIED`). Logs one concise status line per process. Unit-verified in `dpi_awareness` (all policy outcomes plus INI round-trip for `0`/`1`). Pending live verification at 125%/150% Windows Display Scaling.
 
 #### `CULL-01`: `edpe::station_opt` `GuiFocus` System/Galaxy Map bypass (Phase 1A) and Concourse/interior culling (Phase 1B)
 
@@ -150,9 +154,9 @@ Only open items appear here. Shipped subsystems and resolved gates (`ENG-01`, `G
     - **Cobra already runs `MaskedOcclusionCulling`:** `0x0439CE60` already executes per-view frustum culling (`0x004F6090`) and Intel `MaskedOcclusionCulling` (`RenderOcclusionRasteriseJob`/`RenderOcclusionCullJob` at `0x028ACDD0`; group test `0x028D3990` gated by `0x05F6BA72`, record test `0x028D2F30` gated by `0x05F6BA73`) on main camera views (`view+0x68D` bit 0).
   - **No native Concourse/Settlement portal-room graph:** Neither `AdmissionStore` (`0x0439FEA0`), `0x0439CE60`, nor `0x043AE210` contains `room`/`portal`/`door` visibility markers. `LandingPadHangarPortal` (`0x0292EDD9`), `TurboLiftDoor*`, `AirlockLogicComponent`, and `IsDoorOpen` (`0x00FBD5E2`) are gameplay/UI/audio components, not scene-graph culling portals. External ship parts (`Pivot`, `RightBarrel`, `Exhaust`, `Ext_Drive`) in `ConcourseDiag` are admitted because the panoramic Concourse window is non-occluding to `MaskedOcclusionCulling`.
   - **`RigVeto` (`RVA=0x043A8E80`, virtual thunk `0x0436D000` -> `.rdata` `0x0564D700`):** Generic skeletal/animated rig culler (`rig+0x3A8 == 4`, `*(rig+0x370)+0x629` visible flag) shared by NPCs, players, mechanisms, and ship rigs — no static `isNpc`/`isPlayer` discriminator exists in `0x043A8E80`.
-- **Phase 1A (`GuiFocus` System/Galaxy Map bypass) — `CANDIDATE`:**
-  - `MapFocusPoller::isMapGuiFocusActive()` (`src/cobra_camera_inject.h:1405`) already polls `Status.json` every `250 ms` (Windows `FOLDERID_SavedGames` and Wine/Proton prefix) and parses `GuiFocus 6..9` (`parseEliteStatusJsonFlags`, `src/temporal_math.h:399`), which `0x02EAE006` writes immediately on map transition (>300 ms camera fade). No new native hook is needed.
-  - Contract: propagate `mapGuiFocus` into `StationStatusSnapshot`, `SyntheticFrameInput`, and `SealInput`; add `ReleaseReason::kMapOpen` in `sealStep()`; reset `m_skipSunDraw` / `m_skipSunShadowCascade` and close `storeGate`/`rigVetoGate`/`producerBGate` in `computeHookGatePlan()` while `mapGuiFocus` is active; add unit tests in `tests/station_opt_test.cpp`.
+- **Phase 1A (`GuiFocus` System/Galaxy Map bypass) — `IMPLEMENTED (pending live A/B)`:**
+  - `MapFocusPoller::isMapGuiFocusActive()` (`src/cobra_camera_inject.h`) polls `Status.json` every `250 ms` (Windows `FOLDERID_SavedGames` and Wine/Proton prefix) and parses `GuiFocus 6..9` (`parseEliteStatusJsonFlags`, `src/temporal_math.h:399`), which `0x02EAE006` writes immediately on map transition (>300 ms camera fade). No new native hook added.
+  - Implemented across [src/cobra_camera_inject.h](../src/cobra_camera_inject.h), [src/station_opt_core.h](../src/station_opt_core.h), [src/station_opt_hooks.h](../src/station_opt_hooks.h), [src/station_opt.h](../src/station_opt.h), and [src/station_opt.cpp](../src/station_opt.cpp): `mapGuiFocus` propagated into `StationStatusSnapshot`, `SyntheticFrameInput`, and `SealInput`; `ReleaseReason::kMapOpen` (`"map_open"`) ordered above `kOnFoot`/`kOriginShift`; `m_skipSunDraw` / `m_skipSunShadowCascade` disabled and `storeGate`/`rigVetoGate`/`producerBGate` + `concourseBurstGate` closed while `mapGuiFocus` is active. Unit-verified in [tests/station_opt_test.cpp](../tests/station_opt_test.cpp) (`testMapGuiFocusBypass`, `854` checks, `0` failures).
 - **Phase 1B (Concourse / Settlement interior culling) — `NO-GO`:**
   - Closed-door/room culling is already handled by Cobra's `MaskedOcclusionCulling`; heuristic prefix/bounds culling of exterior ship nodes in Concourse risks **window popping**, and enabling `RigVeto` without a native `isNpc` flag risks **culling NPCs/players**. Keep `ConcourseDiag` strictly read-only (optionally expanding `ConcoursePrefixCensus::kSlots` from `64` to `256` if `overflow > 0`).
 

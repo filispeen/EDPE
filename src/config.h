@@ -201,6 +201,7 @@ public:
         const int maxLatVal = static_cast<int>(GetPrivateProfileIntW(L"Latency", L"MaxFrameLatency", 0, path.c_str()));
         latencyMaxFrameLatency = static_cast<unsigned>(std::clamp(maxLatVal, 0, 3));
         latencyFlashIndicator = GetPrivateProfileIntW(L"Latency", L"FlashIndicator", 0, path.c_str()) != 0;
+        displayForcePerMonitorDpi = GetPrivateProfileIntW(L"Display", L"ForcePerMonitorDpi", 1, path.c_str()) != 0;
 
         // Backward-compatibility migration: Mode=2 synchronizes ReflexBoost=1, while
         // Mode=0 preserves an existing [FrameGeneration] ReflexBoost=1 setting.
@@ -664,6 +665,9 @@ public:
         appendUInt("FlipBufferCount", latencyFlipBufferCount);
         appendUInt("MaxFrameLatency", latencyMaxFrameLatency);
         appendBool("FlashIndicator", latencyFlashIndicator);
+
+        appendSection("Display");
+        appendBool("ForcePerMonitorDpi", displayForcePerMonitorDpi);
 
         appendSection("Jitter");
         appendBool("Enabled", jitterEnabled);
@@ -1325,6 +1329,7 @@ public:
     unsigned latencyFlipBufferCount = 2;
     unsigned latencyMaxFrameLatency = 0;
     bool latencyFlashIndicator = false;
+    bool displayForcePerMonitorDpi = true;
 
     static int parseJitterModeString(const wchar_t* s) {
         if (!s || !s[0]) return 0;

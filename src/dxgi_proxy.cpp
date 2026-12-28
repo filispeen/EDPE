@@ -1,6 +1,7 @@
 #include "d3d11_proxy.h"
 #include "crash_logger.h"
 #include "config.h"
+#include "dpi_awareness.h"
 #include "discord_rpc.h"
 #include "frame_limiter.h"
 #include "log.h"
@@ -99,6 +100,20 @@ void syncConfigOnce() {
     std::call_once(s_once, [] {
         auto& cfg = edpe::Config::instance();
         cfg.load();
+        {
+            const auto dpiRes = edpe::applyEarlyPerMonitorDpiAwareness(
+                cfg.displayForcePerMonitorDpi, edpe::isRunningUnderWine());
+            wchar_t dpiMsg[160]{};
+            if (dpiRes.outcome == edpe::DpiAwarenessOutcome::kFailed) {
+                swprintf_s(dpiMsg, L"EDPE: DPI awareness (Per-Monitor) %ls (err=%lu)",
+                    edpe::dpiAwarenessOutcomeWideName(dpiRes.outcome),
+                    static_cast<unsigned long>(dpiRes.lastError));
+            } else {
+                swprintf_s(dpiMsg, L"EDPE: DPI awareness (Per-Monitor) %ls",
+                    edpe::dpiAwarenessOutcomeWideName(dpiRes.outcome));
+            }
+            EdpeLog(dpiMsg);
+        }
         edpe::FrameLimiter::instance().configure(cfg.gameFpsLimit);
         edpe::MaxFrameLatencyController::instance().setConfiguredLatency(cfg.latencyMaxFrameLatency);
         edpe::RenderDocBridge::instance().refresh();
