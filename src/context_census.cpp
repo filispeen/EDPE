@@ -369,6 +369,7 @@ static std::atomic<void**> s_primary_live_table{nullptr};
 static std::atomic<edpe::VTableHook*> s_primary_vtable_hook{nullptr};
 static std::atomic<bool> s_primary_live_mode{false};
 static edpe::ContextShadowState s_primary_shadow_state{};
+static edpe::DsvResolutionMemo s_dsv_res_memo{};
 static std::atomic<bool> s_state_bind_stats_active{false};
 static std::atomic<bool> s_state_filter_active{false};
 static std::atomic<bool> s_state_filter_overlay_warned{false};
@@ -472,12 +473,14 @@ static inline void syncPrimaryShadowEpoch() noexcept {
 static inline void invalidatePrimaryShadowOmIfCtx(ID3D11DeviceContext* context) noexcept {
     if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
         s_primary_shadow_state.invalidateOm();
+        s_dsv_res_memo.invalidate();
     }
 }
 
 static inline void invalidatePrimaryShadowIfCtx(ID3D11DeviceContext* context) noexcept {
     if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
         s_primary_shadow_state.invalidate();
+        s_dsv_res_memo.invalidate();
         s_vs_cb1_cache.invalidateAll();
     }
 }
@@ -8210,9 +8213,19 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
             context->OMGetRenderTargets(1, curRtv.GetAddressOf(), curDsv.GetAddressOf());
             bool dsvIsSceneDepth = false;
             if (curDsv && scene_depth_source) {
-                Microsoft::WRL::ComPtr<ID3D11Resource> dsvRes;
-                curDsv->GetResource(&dsvRes);
-                dsvIsSceneDepth = (dsvRes && dsvRes.Get() == static_cast<ID3D11Resource*>(scene_depth_source.Get()));
+                const bool isPrimaryCtx = (context == s_primary_hook_ctx.load(std::memory_order_acquire));
+                const uint64_t depthEpoch = isPrimaryCtx ? s_primary_shadow_state.omDepthEpoch : 0u;
+                if (isPrimaryCtx && s_primary_shadow_state.omValid &&
+                    s_dsv_res_memo.matches(depthEpoch, curDsv.Get())) {
+                    dsvIsSceneDepth = s_dsv_res_memo.isSceneDepth;
+                } else {
+                    Microsoft::WRL::ComPtr<ID3D11Resource> dsvRes;
+                    curDsv->GetResource(&dsvRes);
+                    dsvIsSceneDepth = (dsvRes && dsvRes.Get() == static_cast<ID3D11Resource*>(scene_depth_source.Get()));
+                    if (isPrimaryCtx && s_primary_shadow_state.omValid) {
+                        s_dsv_res_memo.store(depthEpoch, curDsv.Get(), dsvRes.Get(), dsvIsSceneDepth);
+                    }
+                }
             }
             Microsoft::WRL::ComPtr<ID3D11Resource> rtvRes;
             if (curRtv && !dsvIsSceneDepth) {
@@ -8359,6 +8372,10 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> curRtv;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> rtvTex;
     {
+        if (context == s_primary_hook_ctx.load(std::memory_order_acquire) &&
+            s_primary_shadow_state.omValid && s_primary_shadow_state.dsv != nullptr) {
+            return false;
+        }
         Microsoft::WRL::ComPtr<ID3D11DepthStencilView> curDsv;
         context->OMGetRenderTargets(1, curRtv.GetAddressOf(), curDsv.GetAddressOf());
         if (!curRtv || curDsv != nullptr) {
@@ -18984,6 +19001,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                 if (accepted) {
                     is_main_scene = true;
                     scene_depth_source = depthTex;
+                    s_dsv_res_memo.invalidate();
             s_scene_depth_raw.store(scene_depth_source.Get(), std::memory_order_release);
                     s_scene_depth_dsv_ptr = dsv;
                     s_scene_depth_dsv_raw.store(dsv, std::memory_order_release);
@@ -19696,7 +19714,8 @@ void STDMETHODCALLTYPE observedOMSetRenderTargets(ID3D11DeviceContext* context, 
     if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
         syncPrimaryShadowEpoch();
         const bool hasRtv0 = (count > 0u && targets != nullptr && targets[0] != nullptr);
-        s_primary_shadow_state.onOMSetRenderTargets(hasRtv0, dsv);
+        const void* rtv0Ptr = hasRtv0 ? static_cast<const void*>(targets[0]) : nullptr;
+        s_primary_shadow_state.onOMSetRenderTargets(hasRtv0, dsv, rtv0Ptr);
     }
 
     std::unique_lock<std::recursive_mutex> postLock(g_scene_ctx_mutex, std::defer_lock);
@@ -19824,7 +19843,8 @@ void STDMETHODCALLTYPE observedOMSetRenderTargetsAndUnorderedAccessViews(
     if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
         syncPrimaryShadowEpoch();
         const bool hasRtv0 = (numRTVs > 0u && targets != nullptr && targets[0] != nullptr);
-        s_primary_shadow_state.onOMSetRenderTargets(hasRtv0, dsv);
+        const void* rtv0Ptr = hasRtv0 ? static_cast<const void*>(targets[0]) : nullptr;
+        s_primary_shadow_state.onOMSetRenderTargets(hasRtv0, dsv, rtv0Ptr);
     }
     std::unique_lock<std::recursive_mutex> postLock(g_scene_ctx_mutex, std::defer_lock);
     if (immediate) {
@@ -20445,7 +20465,13 @@ void STDMETHODCALLTYPE observedClearState(ID3D11DeviceContext* context) {
             s_gpu05_amortizer.onSunShadowBindState(context, false, nullptr);
         }
     }
-    invalidatePrimaryShadowIfCtx(context);
+    if (context && context == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        s_primary_shadow_state.onClearState();
+        s_dsv_res_memo.invalidate();
+        s_vs_cb1_cache.invalidateAll();
+    } else {
+        invalidatePrimaryShadowIfCtx(context);
+    }
 }
 
 void STDMETHODCALLTYPE observedSwapDeviceContextState(
@@ -20457,7 +20483,13 @@ void STDMETHODCALLTYPE observedSwapDeviceContextState(
     if (forward) {
         forward(context, pState, ppPreviousState);
     }
-    invalidatePrimaryShadowIfCtx(baseCtx);
+    if (baseCtx && baseCtx == s_primary_hook_ctx.load(std::memory_order_acquire)) {
+        s_primary_shadow_state.onDeferredContextBoundary();
+        s_dsv_res_memo.invalidate();
+        s_vs_cb1_cache.invalidateAll();
+    } else {
+        invalidatePrimaryShadowIfCtx(baseCtx);
+    }
 }
 
 void STDMETHODCALLTYPE observedExecuteCommandList(
@@ -21964,6 +21996,7 @@ void ContextCensusAfterOverlay(IDXGISwapChain* swap_chain, UINT flags) {
             motion_depth_view.Reset();
             s_scene_depth_raw.store(nullptr, std::memory_order_release);
     scene_depth_source.Reset();
+            s_dsv_res_memo.invalidate();
             s_scene_depth_dsv_ptr = nullptr;
         s_scene_depth_dsv_raw.store(nullptr, std::memory_order_release);
             s_scene_depth_bound.store(false, std::memory_order_release);
@@ -22251,10 +22284,12 @@ extern "C" __declspec(dllexport) void WINAPI EDPE_SetSceneDepthForTest(ID3D11Tex
     std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
     if (!depth) {
         scene_depth_source.Reset();
+        s_dsv_res_memo.invalidate();
         s_scene_depth_raw.store(nullptr, std::memory_order_release);
         return;
     }
     scene_depth_source = depth;  // ComPtr assign AddRefs
+    s_dsv_res_memo.invalidate();
     s_scene_depth_raw.store(scene_depth_source.Get(), std::memory_order_release);
 }
 #endif // EDPE_TEST_EXPORTS
@@ -22303,6 +22338,8 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     s_prev_eval_render_height = 0;
     s_prev_eval_output_width = 0;
     s_prev_eval_output_height = 0;
+    s_primary_shadow_state.onResizeBuffers();
+    s_dsv_res_memo.invalidate();
     s_vs_cb1_create_epoch.fetch_add(1u, std::memory_order_release);
     s_shadow_combined_epoch.fetch_add(1u, std::memory_order_release);
     s_trap_resized_since_last_eval.store(true, std::memory_order_release);
@@ -22743,6 +22780,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     edpe::vis02::ShadowAtlasUpgradeRegistry::instance().reset();
     original_swap_ctx_state.store(nullptr, std::memory_order_release);
     s_primary_shadow_state.invalidate();
+    s_dsv_res_memo.invalidate();
     s_state_bind_stats_active.store(false, std::memory_order_release);
     s_state_filter_active.store(false, std::memory_order_release);
     s_state_filter_overlay_warned.store(false, std::memory_order_release);

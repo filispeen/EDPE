@@ -389,15 +389,16 @@ public:
 
         if (spikeBucketCount_ > 0u) {
             std::array<SpikeBucket, kMaxSpikeBuckets> sorted = spikeBuckets_;
-            std::sort(
+            out.topSpikeCount = std::min(spikeBucketCount_, StutterProbeSummary::kMaxTopEntries);
+            std::partial_sort(
                 sorted.begin(),
+                sorted.begin() + static_cast<std::ptrdiff_t>(out.topSpikeCount),
                 sorted.begin() + static_cast<std::ptrdiff_t>(spikeBucketCount_),
                 [](const SpikeBucket& a, const SpikeBucket& b) noexcept {
                     if (a.totalMs != b.totalMs) return a.totalMs > b.totalMs;
                     if (a.maxMs != b.maxMs) return a.maxMs > b.maxMs;
                     return a.count > b.count;
                 });
-            out.topSpikeCount = std::min(spikeBucketCount_, StutterProbeSummary::kMaxTopEntries);
             for (size_t i = 0; i < out.topSpikeCount; ++i) {
                 out.topSpikes[i] = sorted[i];
             }
@@ -405,15 +406,16 @@ public:
 
         if (gpu04BucketCount_ > 0u) {
             std::array<Gpu04BufferBucket, kMaxGpu04Buckets> sorted = gpu04Buckets_;
-            std::sort(
+            out.topGpu04Count = std::min(gpu04BucketCount_, StutterProbeSummary::kMaxTopEntries);
+            std::partial_sort(
                 sorted.begin(),
+                sorted.begin() + static_cast<std::ptrdiff_t>(out.topGpu04Count),
                 sorted.begin() + static_cast<std::ptrdiff_t>(gpu04BucketCount_),
                 [](const Gpu04BufferBucket& a, const Gpu04BufferBucket& b) noexcept {
                     if (a.totalCalls != b.totalCalls) return a.totalCalls > b.totalCalls;
                     if (a.totalMs != b.totalMs) return a.totalMs > b.totalMs;
                     return a.key.byteWidth > b.key.byteWidth;
                 });
-            out.topGpu04Count = std::min(gpu04BucketCount_, StutterProbeSummary::kMaxTopEntries);
             for (size_t i = 0; i < out.topGpu04Count; ++i) {
                 out.topGpu04[i] = sorted[i];
             }

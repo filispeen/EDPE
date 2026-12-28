@@ -1,6 +1,11 @@
 #include "context_state_shadow.h"
+#include "profiler.h"
 
+#include <algorithm>
+#include <cmath>
 #include <iostream>
+#include <random>
+#include <vector>
 
 #define EXPECT_TRUE(cond)                                                                \
     do {                                                                                 \
@@ -305,6 +310,136 @@ int main() {
     // Already evaluated / evaluating upscaler.
     { auto g = makeGate(); g.upscaleEvaluatedThisFrame = true; EXPECT_TRUE(edpe::shouldSkipWeaponCaptureFast(g)); }
     { auto g = makeGate(); g.isEvaluatingUpscaler = true; EXPECT_TRUE(edpe::shouldSkipWeaponCaptureFast(g)); }
+
+    // 13. CPU-03: Split monotonic epochs & ABA-safe DsvResolutionMemo.
+    {
+        edpe::ContextShadowState ep{};
+        EXPECT_TRUE(ep.omDepthEpoch == 1u);
+        EXPECT_TRUE(ep.omOutputEpoch == 1u);
+        EXPECT_TRUE(ep.auxStageEpoch == 1u);
+        EXPECT_TRUE(ep.cb1Epoch == 1u);
+
+        auto* cb1A = reinterpret_cast<ID3D11Buffer*>(0x10001000ull);
+        auto* cb1B = reinterpret_cast<ID3D11Buffer*>(0x10002000ull);
+        auto* rtvA = reinterpret_cast<const void*>(0x20001000ull);
+        auto* rtvB = reinterpret_cast<const void*>(0x20002000ull);
+        auto* dsvA = reinterpret_cast<const void*>(0x30001000ull);
+        auto* dsvB = reinterpret_cast<const void*>(0x30002000ull);
+
+        // Changing only VS b1 increments cb1Epoch, NOT omDepthEpoch / omOutputEpoch / auxStageEpoch.
+        ep.onVSSetConstantBuffers(1u, 1u, &cb1A);
+        EXPECT_TRUE(ep.cb1Epoch == 2u);
+        EXPECT_TRUE(ep.omDepthEpoch == 1u);
+        EXPECT_TRUE(ep.omOutputEpoch == 1u);
+        EXPECT_TRUE(ep.auxStageEpoch == 1u);
+        // Redundant same VS b1 bind does not increment.
+        ep.onVSSetConstantBuffers(1u, 1u, &cb1A);
+        EXPECT_TRUE(ep.cb1Epoch == 2u);
+        // Slot 0/2 bind does not touch cb1Epoch.
+        ep.onVSSetConstantBuffers(0u, 1u, &cb1B);
+        EXPECT_TRUE(ep.cb1Epoch == 2u);
+
+        // First OM bind increments both omDepthEpoch and omOutputEpoch.
+        ep.onOMSetRenderTargets(true, dsvA, rtvA);
+        EXPECT_TRUE(ep.omDepthEpoch == 2u);
+        EXPECT_TRUE(ep.omOutputEpoch == 2u);
+        EXPECT_TRUE(ep.cb1Epoch == 2u);
+        EXPECT_TRUE(ep.auxStageEpoch == 1u);
+
+        // Redundant OM bind increments nothing.
+        ep.onOMSetRenderTargets(true, dsvA, rtvA);
+        EXPECT_TRUE(ep.omDepthEpoch == 2u);
+        EXPECT_TRUE(ep.omOutputEpoch == 2u);
+
+        // Changing only RTV0 increments omOutputEpoch, NOT omDepthEpoch.
+        ep.onOMSetRenderTargets(true, dsvA, rtvB);
+        EXPECT_TRUE(ep.omDepthEpoch == 2u);
+        EXPECT_TRUE(ep.omOutputEpoch == 3u);
+
+        // Changing DSV increments omDepthEpoch, NOT omOutputEpoch.
+        ep.onOMSetRenderTargets(true, dsvB, rtvB);
+        EXPECT_TRUE(ep.omDepthEpoch == 3u);
+        EXPECT_TRUE(ep.omOutputEpoch == 3u);
+
+        // Auxiliary stage changes increment auxStageEpoch only.
+        const uint64_t aux0 = ep.auxStageEpoch;
+        ep.onPSSetShader(fakePsA, 0u, false);
+        EXPECT_TRUE(ep.auxStageEpoch == aux0 + 1u);
+        ep.onPSSetShader(fakePsA, 0u, false); // redundant
+        EXPECT_TRUE(ep.auxStageEpoch == aux0 + 1u);
+        ep.onRSSetState(fakeRsA, false);
+        EXPECT_TRUE(ep.auxStageEpoch == aux0 + 2u);
+        ep.onOMSetBlendState(fakeBsA, nullptr, 0xFFFFFFFFu, false, true);
+        EXPECT_TRUE(ep.auxStageEpoch == aux0 + 3u);
+        ep.onOMSetDepthStencilState(fakeDs, 0x10u, 0x0Fu, false);
+        EXPECT_TRUE(ep.auxStageEpoch == aux0 + 4u);
+        EXPECT_TRUE(ep.omDepthEpoch == 3u);
+        EXPECT_TRUE(ep.omOutputEpoch == 3u);
+        EXPECT_TRUE(ep.cb1Epoch == 2u);
+
+        // ClearState, ExecuteCommandList(false), ResizeBuffers, DeferredContextBoundary increment all 4 epochs (never 0).
+        auto checkAllBumped = [&](auto&& fn) -> int {
+            const uint64_t d0 = ep.omDepthEpoch;
+            const uint64_t o0 = ep.omOutputEpoch;
+            const uint64_t a0 = ep.auxStageEpoch;
+            const uint64_t c0 = ep.cb1Epoch;
+            fn();
+            EXPECT_TRUE(ep.omDepthEpoch > d0 && ep.omDepthEpoch != 0u);
+            EXPECT_TRUE(ep.omOutputEpoch > o0 && ep.omOutputEpoch != 0u);
+            EXPECT_TRUE(ep.auxStageEpoch > a0 && ep.auxStageEpoch != 0u);
+            EXPECT_TRUE(ep.cb1Epoch > c0 && ep.cb1Epoch != 0u);
+            return 0;
+        };
+        if (checkAllBumped([&]() { ep.onClearState(); }) != 0) return 1;
+        if (checkAllBumped([&]() { ep.onExecuteCommandList(false); }) != 0) return 1;
+        if (checkAllBumped([&]() { ep.onResizeBuffers(); }) != 0) return 1;
+        if (checkAllBumped([&]() { ep.onDeferredContextBoundary(); }) != 0) return 1;
+
+        // DsvResolutionMemo hit/miss on omDepthEpoch (ABA-safe).
+        edpe::DsvResolutionMemo memo{};
+        EXPECT_FALSE(memo.matches(ep.omDepthEpoch, dsvA));
+        memo.store(ep.omDepthEpoch, dsvA, reinterpret_cast<const void*>(0x40000000ull), true);
+        EXPECT_TRUE(memo.matches(ep.omDepthEpoch, dsvA));
+        EXPECT_FALSE(memo.matches(ep.omDepthEpoch, dsvB));
+        ep.onOMSetRenderTargets(true, dsvA, rtvA); // bumps omDepthEpoch from invalidated state
+        EXPECT_FALSE(memo.matches(ep.omDepthEpoch, dsvA));
+        memo.store(ep.omDepthEpoch, dsvA, reinterpret_cast<const void*>(0x40000000ull), true);
+        EXPECT_TRUE(memo.matches(ep.omDepthEpoch, dsvA));
+        ep.onClearState(); // bumps omDepthEpoch -> recycled dsvA pointer MUST miss
+        EXPECT_FALSE(memo.matches(ep.omDepthEpoch, dsvA));
+    }
+
+    // 14. CPU-03: computePercentilesNthElement matches reference std::sort on even & odd sizes.
+    {
+        std::mt19937 rng(0xC0FFEE42u);
+        std::uniform_real_distribution<float> dist(0.5f, 120.0f);
+        const size_t sizes[] = {1, 2, 3, 4, 5, 10, 11, 20, 99, 100, 120, 121, 500, 501};
+        for (size_t n : sizes) {
+            for (int trial = 0; trial < 3; ++trial) {
+                std::vector<float> a(n);
+                for (size_t i = 0; i < n; ++i) {
+                    if (trial == 0) a[i] = dist(rng);
+                    else if (trial == 1) a[i] = static_cast<float>(n - i); // reverse sorted
+                    else a[i] = static_cast<float>((i % 7u) * 3u + 1u);    // duplicates
+                }
+                std::vector<float> ref = a;
+                std::sort(ref.begin(), ref.end());
+                const size_t p99Rank = (std::max)(size_t(1u), static_cast<size_t>(std::ceil(static_cast<double>(n) * 0.99)));
+                const size_t p95Rank = (std::max)(size_t(1u), static_cast<size_t>(std::ceil(static_cast<double>(n) * 0.95)));
+                const float refP99 = ref[(std::min)(n - 1u, p99Rank - 1u)];
+                const float refP95 = ref[(std::min)(n - 1u, p95Rank - 1u)];
+                const float refMed = (n & 1u) ? ref[n / 2u] : 0.5f * (ref[n / 2u - 1u] + ref[n / 2u]);
+
+                const auto got = edpe::computePercentilesNthElement(a.data(), a.size());
+                EXPECT_TRUE(got.valid && got.count == n);
+                EXPECT_TRUE(std::fabs(got.median - refMed) <= 1e-5f);
+                EXPECT_TRUE(std::fabs(got.p95 - refP95) <= 1e-5f);
+                EXPECT_TRUE(std::fabs(got.p99 - refP99) <= 1e-5f);
+            }
+        }
+        const auto empty = edpe::computePercentilesNthElement(nullptr, 0u);
+        EXPECT_FALSE(empty.valid);
+    }
 
     std::cout << "All context_state_shadow checks passed successfully\n";
     return 0;

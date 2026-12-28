@@ -1,10 +1,80 @@
 #pragma once
 
 #include <windows.h>
-#include <cstdint>
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 
 namespace edpe {
+
+struct PercentileSummary {
+    float median = 0.0f;
+    float p95 = 0.0f;
+    float p99 = 0.0f;
+    size_t count = 0u;
+    bool valid = false;
+};
+
+// Computes median, p95, and p99 in-place in O(N) using std::nth_element (avoids full std::sort).
+// Matches sorted order-statistics:
+//   p99:    sorted[ceil(n * 0.99) - 1]
+//   p95:    sorted[ceil(n * 0.95) - 1]
+//   median: odd n -> sorted[n/2]; even n -> 0.5 * (sorted[n/2 - 1] + sorted[n/2]).
+inline PercentileSummary computePercentilesNthElement(float* data, size_t count) noexcept {
+    PercentileSummary out{};
+    out.count = count;
+    if (!data || count == 0u) {
+        return out;
+    }
+    if (count == 1u) {
+        out.median = out.p95 = out.p99 = data[0];
+        out.valid = true;
+        return out;
+    }
+
+    auto rankIdx = [&](double q) noexcept -> size_t {
+        const size_t rank = (std::max)(size_t(1u), static_cast<size_t>(std::ceil(static_cast<double>(count) * q)));
+        return (std::min)(count - 1u, rank - 1u);
+    };
+    const size_t p99Idx = rankIdx(0.99);
+    const size_t p95Idx = rankIdx(0.95);
+    const size_t midIdx = count / 2u;
+
+    std::nth_element(data, data + static_cast<std::ptrdiff_t>(p99Idx), data + static_cast<std::ptrdiff_t>(count));
+    out.p99 = data[p99Idx];
+
+    if (p95Idx == p99Idx) {
+        out.p95 = out.p99;
+    } else {
+        std::nth_element(data, data + static_cast<std::ptrdiff_t>(p95Idx), data + static_cast<std::ptrdiff_t>(p99Idx));
+        out.p95 = data[p95Idx];
+    }
+
+    if (midIdx <= p95Idx) {
+        if (midIdx == p95Idx) {
+            out.median = out.p95;
+        } else {
+            std::nth_element(data, data + static_cast<std::ptrdiff_t>(midIdx), data + static_cast<std::ptrdiff_t>(p95Idx));
+            out.median = data[midIdx];
+        }
+    } else {
+        std::nth_element(data + static_cast<std::ptrdiff_t>(p95Idx + 1u),
+                         data + static_cast<std::ptrdiff_t>(midIdx),
+                         data + static_cast<std::ptrdiff_t>(count));
+        out.median = data[midIdx];
+    }
+
+    if ((count & 1u) == 0u) {
+        float* loEnd = data + static_cast<std::ptrdiff_t>(midIdx);
+        const float lowMid = *std::max_element(data, loEnd);
+        out.median = 0.5f * (lowMid + out.median);
+    }
+
+    out.valid = true;
+    return out;
+}
 
 enum class ProfileZone : uint32_t {
     MapUnmap = 0,

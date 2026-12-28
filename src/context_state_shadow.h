@@ -67,6 +67,7 @@ struct ContextShadowState {
 
     bool omValid = false;
     bool rtv0NonNull = false;
+    const void* rtv0 = nullptr;
     const void* dsv = nullptr;
 
     uint16_t psSamplerValidMask = 0u;
@@ -76,9 +77,18 @@ struct ContextShadowState {
     ID3D11Buffer* vsCb1 = nullptr;
     uint64_t vsCb1BindGen = 0u;
 
+    // Monotonic split epochs (CPU-03): initialized to 1u and never reset to 0u (ABA-safe).
+    uint64_t omDepthEpoch = 1u;
+    uint64_t omOutputEpoch = 1u;
+    uint64_t auxStageEpoch = 1u;
+    uint64_t cb1Epoch = 1u;
+
     StateBindStats bindStats{};
 
     void onVSSetShader(ID3D11VertexShader* shader) noexcept {
+        if (!vsValid || vs != shader) {
+            ++auxStageEpoch;
+        }
         vs = shader;
         vsValid = true;
     }
@@ -92,16 +102,24 @@ struct ContextShadowState {
         if (!vsCb1Valid || vsCb1 != incoming) {
             vsCb1 = incoming;
             ++vsCb1BindGen;
+            ++cb1Epoch;
         }
         vsCb1Valid = true;
     }
 
     void onOMSetDepthStencilState(const ID3D11DepthStencilState* state, uint32_t ref,
                                   uint8_t flags = 0u, bool isDepthWriteZero = false) noexcept {
-        dsNonNull = (state != nullptr);
-        depthWriteZero = (state != nullptr) && isDepthWriteZero;
+        const bool nextNonNull = (state != nullptr);
+        const bool nextDepthWriteZero = nextNonNull && isDepthWriteZero;
+        const uint8_t nextFlags = nextNonNull ? flags : 0u;
+        if (!dsValid || dsNonNull != nextNonNull || depthWriteZero != nextDepthWriteZero ||
+            stencilRef != ref || dsFlags != nextFlags) {
+            ++auxStageEpoch;
+        }
+        dsNonNull = nextNonNull;
+        depthWriteZero = nextDepthWriteZero;
         stencilRef = ref;
-        dsFlags = dsNonNull ? flags : 0u;
+        dsFlags = nextFlags;
         dsValid = true;
     }
 
@@ -109,10 +127,21 @@ struct ContextShadowState {
         return dsValid && depthWriteZero;
     }
 
-    void onOMSetRenderTargets(bool hasRtv0, const void* boundDsv) noexcept {
+    void onOMSetRenderTargets(bool hasRtv0, const void* boundDsv,
+                              const void* boundRtv0 = nullptr) noexcept {
+        const bool dsvChanged = !omValid || (dsv != boundDsv);
+        const bool outChanged = !omValid || (rtv0NonNull != hasRtv0) ||
+                                (rtv0 != boundRtv0) || (hasRtv0 && boundRtv0 == nullptr);
         rtv0NonNull = hasRtv0;
+        rtv0 = boundRtv0;
         dsv = boundDsv;
         omValid = true;
+        if (dsvChanged) {
+            ++omDepthEpoch;
+        }
+        if (outChanged) {
+            ++omOutputEpoch;
+        }
     }
 
     bool onPSSetShader(ID3D11PixelShader* shader, uint32_t numClassInstances, bool recordStats = true) noexcept {
@@ -131,6 +160,7 @@ struct ContextShadowState {
         }
         ps = shader;
         psValid = true;
+        ++auxStageEpoch;
         return false;
     }
 
@@ -146,6 +176,7 @@ struct ContextShadowState {
         }
         rs = state;
         rsValid = true;
+        ++auxStageEpoch;
         return false;
     }
 
@@ -174,6 +205,7 @@ struct ContextShadowState {
         bsSampleMask = sampleMask;
         bsOpaque = opaque;
         bsValid = true;
+        ++auxStageEpoch;
         return false;
     }
 
@@ -204,10 +236,19 @@ struct ContextShadowState {
             }
             return true;
         }
+        ++auxStageEpoch;
         return false;
     }
 
     void onClearState() noexcept {
+        invalidate();
+    }
+
+    void onResizeBuffers() noexcept {
+        invalidate();
+    }
+
+    void onDeferredContextBoundary() noexcept {
         invalidate();
     }
 
@@ -220,11 +261,13 @@ struct ContextShadowState {
     void invalidatePs() noexcept {
         psValid = false;
         ps = nullptr;
+        ++auxStageEpoch;
     }
 
     void invalidateRs() noexcept {
         rsValid = false;
         rs = nullptr;
+        ++auxStageEpoch;
     }
 
     void invalidateBs() noexcept {
@@ -236,6 +279,7 @@ struct ContextShadowState {
         bsBlendFactor[3] = 1.0f;
         bsSampleMask = 0xFFFFFFFFu;
         bsOpaque = true;
+        ++auxStageEpoch;
     }
 
     void invalidateDs() noexcept {
@@ -244,12 +288,16 @@ struct ContextShadowState {
         depthWriteZero = false;
         stencilRef = 0u;
         dsFlags = 0u;
+        ++auxStageEpoch;
     }
 
     void invalidateOm() noexcept {
         omValid = false;
         rtv0NonNull = false;
+        rtv0 = nullptr;
         dsv = nullptr;
+        ++omDepthEpoch;
+        ++omOutputEpoch;
     }
 
     void invalidatePsSamplers() noexcept {
@@ -257,23 +305,50 @@ struct ContextShadowState {
         for (uint32_t i = 0u; i < kMaxPsSamplers; ++i) {
             psSamplers[i] = nullptr;
         }
+        ++auxStageEpoch;
     }
 
     void invalidateVsCb1() noexcept {
         vsCb1Valid = false;
         vsCb1 = nullptr;
+        ++cb1Epoch;
     }
 
     void invalidate() noexcept {
         vsValid = false;
         vs = nullptr;
-        invalidateDs();
-        invalidateOm();
-        invalidatePs();
-        invalidateRs();
-        invalidateBs();
-        invalidatePsSamplers();
-        invalidateVsCb1();
+        dsValid = false;
+        dsNonNull = false;
+        depthWriteZero = false;
+        stencilRef = 0u;
+        dsFlags = 0u;
+        omValid = false;
+        rtv0NonNull = false;
+        rtv0 = nullptr;
+        dsv = nullptr;
+        psValid = false;
+        ps = nullptr;
+        rsValid = false;
+        rs = nullptr;
+        bsValid = false;
+        bs = nullptr;
+        bsBlendFactor[0] = 1.0f;
+        bsBlendFactor[1] = 1.0f;
+        bsBlendFactor[2] = 1.0f;
+        bsBlendFactor[3] = 1.0f;
+        bsSampleMask = 0xFFFFFFFFu;
+        bsOpaque = true;
+        psSamplerValidMask = 0u;
+        for (uint32_t i = 0u; i < kMaxPsSamplers; ++i) {
+            psSamplers[i] = nullptr;
+        }
+        vsCb1Valid = false;
+        vsCb1 = nullptr;
+        // Strictly monotonic: increment every epoch once per full invalidation (never reset to 0).
+        ++omDepthEpoch;
+        ++omOutputEpoch;
+        ++auxStageEpoch;
+        ++cb1Epoch;
     }
 
     StateBindStats takeBindStats() noexcept {
@@ -301,6 +376,33 @@ struct ContextShadowState {
         if (h.hasPs && h.ps == nullptr) return true;
         if (h.hasBs && h.bsSampleMask == 0u) return true;
         return false;
+    }
+};
+
+// ABA-safe memoization of resolved DSV backing resource / scene-depth classification,
+// keyed strictly on ContextShadowState::omDepthEpoch and raw DSV identity.
+struct DsvResolutionMemo {
+    uint64_t epoch = 0u;
+    const void* dsv = nullptr;
+    const void* resource = nullptr;
+    bool isSceneDepth = false;
+
+    bool matches(uint64_t curEpoch, const void* curDsv) const noexcept {
+        return epoch != 0u && epoch == curEpoch && dsv == curDsv;
+    }
+
+    void store(uint64_t curEpoch, const void* curDsv, const void* res, bool sceneDepth) noexcept {
+        epoch = curEpoch;
+        dsv = curDsv;
+        resource = res;
+        isSceneDepth = sceneDepth;
+    }
+
+    void invalidate() noexcept {
+        epoch = 0u;
+        dsv = nullptr;
+        resource = nullptr;
+        isSceneDepth = false;
     }
 };
 
