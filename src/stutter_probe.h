@@ -1,5 +1,7 @@
 #pragma once
 
+#include "idle_resource_slot.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -359,6 +361,14 @@ public:
         ++windowFrames_;
     }
 
+    // MEM-04: diagnostic staging idle tracking (120-frame threshold).
+    void markDiagnosticStagingUsed() noexcept { stagingIdleSlot_.markUsed(); }
+    bool tickDiagnosticStagingIdle(bool isResident) noexcept {
+        return stagingIdleSlot_.tickAndShouldRelease(isResident);
+    }
+    void resetDiagnosticStagingIdle() noexcept { stagingIdleSlot_.reset(); }
+    uint32_t diagnosticStagingIdleFrames() const noexcept { return stagingIdleSlot_.idleFrames(); }
+
     // Produces a sorted top-8 summary for the completed window, resets window counters,
     // refills the immediate-log token bucket, and preserves sticky post-swapchain and
     // Copy* destination registries across windows.
@@ -422,6 +432,7 @@ public:
         postScDescCount_ = 0u;
         copyDstDescCount_ = 0u;
         immediateLogTokens_ = immediateLogBurst_;
+        stagingIdleSlot_.reset();
     }
 
 private:
@@ -509,6 +520,8 @@ private:
     uint32_t overflowSpikes_ = 0u;
     uint32_t overflowGpu04_ = 0u;
     uint32_t suppressedImmediateLogs_ = 0u;
+
+    edpe::IdleResourceSlot stagingIdleSlot_{edpe::kIdleThresholdDiagnosticFrames};
 };
 
 } // namespace edpe::mem01

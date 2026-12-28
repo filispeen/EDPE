@@ -31,6 +31,22 @@ void logUiLayerFault(const char* site, const edpe::FaultLocation& loc, bool nowT
     EdpeLog(msg);
 }
 
+} // namespace
+
+uint32_t UiLayer::faultCountForTests() noexcept {
+    return g_uiLayerFaultBudget.faultCount();
+}
+
+bool UiLayer::isFaultBudgetTrippedForTests() noexcept {
+    return g_uiLayerFaultBudget.isTripped();
+}
+
+void UiLayer::resetFaultBudgetForTests() noexcept {
+    g_uiLayerFaultBudget.reset();
+}
+
+namespace {
+
 inline constexpr char kUiLayerCompositeCsHlsl[] = R"hlsl(
 Texture2D<float4>   tWorld      : register(t0); // Апскейлений 3D світ (після DLSS/FSR/TAA)
 Texture2D<float4>   tUi         : register(t1); // Тонемаплений колір UI (LdrLayer.rgb = T(H))
@@ -881,21 +897,11 @@ void UiLayer::shutdown() {
     zeroBloomSrv_.Reset();
 
 
-    hdrLayerTex_.Reset();
-    hdrLayerRtv_.Reset();
-    hdrLayerSrv_.Reset();
-    ldrLayerTex_.Reset();
-    ldrLayerRtv_.Reset();
-    ldrLayerSrv_.Reset();
-    multLayerTex_.Reset();
-    multLayerRtv_.Reset();
-    multLayerSrv_.Reset();
-    weaponsHdrTex_.Reset();
-    weaponsHdrRtv_.Reset();
-    weaponsHdrSrv_.Reset();
-    weaponsLdrTex_.Reset();
-    weaponsLdrRtv_.Reset();
-    weaponsLdrSrv_.Reset();
+    releaseHdrLayer();
+    releaseLdrLayer();
+    releaseMultLayer();
+    releaseWeaponsHdrLayer();
+    releaseWeaponsLdrLayer();
     weaponsState_.beginFrame();
     isWeaponsTonemapReissuing_ = false;
 
@@ -929,6 +935,7 @@ void UiLayer::shutdown() {
     hdrLayerCleared_ = false;
     hasMultiplyDraws_ = false;
     multLayerCleared_ = false;
+    resizedOnce_ = false;
     visorW_ = 0;
     visorH_ = 0;
     viewportModified_ = false;
@@ -936,83 +943,308 @@ void UiLayer::shutdown() {
     height_ = 0;
 }
 
-void UiLayer::resize(ID3D11Device* device, UINT width, UINT height) {
-    if (!device || width == 0 || height == 0) return;
-    if (!compositeCs_ || !compositePs_ || device_.Get() != device) {
-        initialize(device);
+HRESULT UiLayer::createTexture2D(const D3D11_TEXTURE2D_DESC* desc,
+                                 const D3D11_SUBRESOURCE_DATA* init,
+                                 ID3D11Texture2D** out) {
+    if (!device_ || !desc || !out) return E_INVALIDARG;
+    if (createTex2DHook_) {
+        return createTex2DHook_(device_.Get(), desc, init, out);
     }
-    if (width == width_ && height == height_ && hdrLayerTex_ && ldrLayerTex_ && multLayerTex_) return;
-    width_ = width;
-    height_ = height;
+    return device_->CreateTexture2D(desc, init, out);
+}
 
+void UiLayer::recordAllocationFault(const char* layerName, HRESULT hr) {
+    FaultLocation loc{};
+    loc.exceptionCode = static_cast<uint32_t>(hr);
+    const bool nowTripped = g_uiLayerFaultBudget.recordFault(loc, GetTickCount64());
+    if (g_uiLayerFaultBudget.consumeFirstLogFlag() || (nowTripped && g_uiLayerFaultBudget.consumeTrippedLogFlag())) {
+        wchar_t msg[256]{};
+        std::swprintf(
+            msg, 256,
+            L"EDPE: UiLayer CreateTexture2D failed for %hs hr=0x%08X (count=%u/%u, tripped=%d) — fail-open",
+            layerName ? layerName : "unknown",
+            static_cast<unsigned>(hr),
+            g_uiLayerFaultBudget.faultCount(),
+            g_uiLayerFaultBudget.maxFaults(),
+            nowTripped ? 1 : 0);
+        EdpeLog(msg);
+    }
+}
 
-    hdrLayerTex_.Reset(); hdrLayerRtv_.Reset(); hdrLayerSrv_.Reset();
-    ldrLayerTex_.Reset(); ldrLayerRtv_.Reset(); ldrLayerSrv_.Reset();
-    multLayerTex_.Reset(); multLayerRtv_.Reset(); multLayerSrv_.Reset();
-    weaponsHdrTex_.Reset(); weaponsHdrRtv_.Reset(); weaponsHdrSrv_.Reset();
-    weaponsLdrTex_.Reset(); weaponsLdrRtv_.Reset(); weaponsLdrSrv_.Reset();
-    weaponsState_.beginFrame();
+void UiLayer::releaseHdrLayer() {
+    hdrLayerTex_.Reset();
+    hdrLayerRtv_.Reset();
+    hdrLayerSrv_.Reset();
+    hdrLayerCleared_ = false;
+    hdrLayerIdleSlot_.reset();
+    cbValid_ = false;
+}
 
-    // 1. Створюємо HDR шар для Pass 35 Cockpit HUD
+void UiLayer::releaseLdrLayer() {
+    ldrLayerTex_.Reset();
+    ldrLayerRtv_.Reset();
+    ldrLayerSrv_.Reset();
+    ldrLayerIdleSlot_.reset();
+    cbValid_ = false;
+}
+
+void UiLayer::releaseMultLayer() {
+    multLayerTex_.Reset();
+    multLayerRtv_.Reset();
+    multLayerSrv_.Reset();
+    multLayerCleared_ = false;
+    multLayerIdleSlot_.reset();
+    cbValid_ = false;
+}
+
+void UiLayer::releaseWeaponsHdrLayer() {
+    weaponsHdrTex_.Reset();
+    weaponsHdrRtv_.Reset();
+    weaponsHdrSrv_.Reset();
+    weaponsHdrIdleSlot_.reset();
+    cbValid_ = false;
+}
+
+void UiLayer::releaseWeaponsLdrLayer() {
+    weaponsLdrTex_.Reset();
+    weaponsLdrRtv_.Reset();
+    weaponsLdrSrv_.Reset();
+    weaponsLdrIdleSlot_.reset();
+    cbValid_ = false;
+}
+
+bool UiLayer::ensureHdrLayer(ID3D11DeviceContext* context) {
+    if (hdrLayerTex_ && hdrLayerRtv_ && hdrLayerSrv_) return true;
+    if (!device_ || width_ == 0 || height_ == 0) return false;
+    releaseHdrLayer();
+
     D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = width;
-    desc.Height = height;
+    desc.Width = width_;
+    desc.Height = height_;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
     desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    device->CreateTexture2D(&desc, nullptr, &hdrLayerTex_);
+    HRESULT hr = createTexture2D(&desc, nullptr, &hdrLayerTex_);
+    if (FAILED(hr) || !hdrLayerTex_) {
+        releaseHdrLayer();
+        recordAllocationFault("hdrLayer", FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
     SetD3D11DebugName(hdrLayerTex_.Get(), "EDPE_UiLayer_HDR");
-    device->CreateRenderTargetView(hdrLayerTex_.Get(), nullptr, &hdrLayerRtv_);
-    device->CreateShaderResourceView(hdrLayerTex_.Get(), nullptr, &hdrLayerSrv_);
-
-    // 2. Створюємо LDR шар для результату тонемапу
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    device->CreateTexture2D(&desc, nullptr, &ldrLayerTex_);
-    SetD3D11DebugName(ldrLayerTex_.Get(), "EDPE_UiLayer_LDR");
-    device->CreateRenderTargetView(ldrLayerTex_.Get(), nullptr, &ldrLayerRtv_);
-    device->CreateShaderResourceView(ldrLayerTex_.Get(), nullptr, &ldrLayerSrv_);
-
-    // 3. Створюємо Mult шар для затемнення бекдропів
-    device->CreateTexture2D(&desc, nullptr, &multLayerTex_);
-    SetD3D11DebugName(multLayerTex_.Get(), "EDPE_UiLayer_Mult");
-    device->CreateRenderTargetView(multLayerTex_.Get(), nullptr, &multLayerRtv_);
-    device->CreateShaderResourceView(multLayerTex_.Get(), nullptr, &multLayerSrv_);
-
-    // 4. Окремий адитивний HDR/LDR шар спалахів зброї та ударів по щитах
-    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &weaponsHdrTex_)) && weaponsHdrTex_) {
-        SetD3D11DebugName(weaponsHdrTex_.Get(), "EDPE_UiLayer_WeaponsHDR");
-        device->CreateRenderTargetView(weaponsHdrTex_.Get(), nullptr, &weaponsHdrRtv_);
-        device->CreateShaderResourceView(weaponsHdrTex_.Get(), nullptr, &weaponsHdrSrv_);
+    hr = device_->CreateRenderTargetView(hdrLayerTex_.Get(), nullptr, &hdrLayerRtv_);
+    if (FAILED(hr) || !hdrLayerRtv_) {
+        releaseHdrLayer();
+        recordAllocationFault("hdrLayer_rtv", FAILED(hr) ? hr : E_FAIL);
+        return false;
     }
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &weaponsLdrTex_)) && weaponsLdrTex_) {
-        SetD3D11DebugName(weaponsLdrTex_.Get(), "EDPE_UiLayer_WeaponsLDR");
-        device->CreateRenderTargetView(weaponsLdrTex_.Get(), nullptr, &weaponsLdrRtv_);
-        device->CreateShaderResourceView(weaponsLdrTex_.Get(), nullptr, &weaponsLdrSrv_);
+    hr = device_->CreateShaderResourceView(hdrLayerTex_.Get(), nullptr, &hdrLayerSrv_);
+    if (FAILED(hr) || !hdrLayerSrv_) {
+        releaseHdrLayer();
+        recordAllocationFault("hdrLayer_srv", FAILED(hr) ? hr : E_FAIL);
+        return false;
     }
-
-    hdrLayerCleared_ = false;
-    multLayerCleared_ = false;
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext> immCtx;
-    device->GetImmediateContext(&immCtx);
-    if (immCtx) {
+    if (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
         EvaluatingUpscalerGuard guard;
         const float clearTransparent[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-        const float clearMult[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-        if (hdrLayerRtv_) {
-            immCtx->ClearRenderTargetView(hdrLayerRtv_.Get(), clearTransparent);
-            hdrLayerCleared_ = true;
-        }
-        if (ldrLayerRtv_) immCtx->ClearRenderTargetView(ldrLayerRtv_.Get(), clearTransparent);
-        if (multLayerRtv_) {
-            immCtx->ClearRenderTargetView(multLayerRtv_.Get(), clearMult);
-            multLayerCleared_ = true;
-        }
+        context->ClearRenderTargetView(hdrLayerRtv_.Get(), clearTransparent);
+        hdrLayerCleared_ = true;
     }
+    hdrLayerIdleSlot_.reset();
+    cbValid_ = false;
+    return true;
+}
+
+bool UiLayer::ensureLdrLayer(ID3D11DeviceContext* context) {
+    if (ldrLayerTex_ && ldrLayerRtv_ && ldrLayerSrv_) return true;
+    if (!device_ || width_ == 0 || height_ == 0) return false;
+    releaseLdrLayer();
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width_;
+    desc.Height = height_;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    HRESULT hr = createTexture2D(&desc, nullptr, &ldrLayerTex_);
+    if (FAILED(hr) || !ldrLayerTex_) {
+        releaseLdrLayer();
+        recordAllocationFault("ldrLayer", FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
+    SetD3D11DebugName(ldrLayerTex_.Get(), "EDPE_UiLayer_LDR");
+    hr = device_->CreateRenderTargetView(ldrLayerTex_.Get(), nullptr, &ldrLayerRtv_);
+    if (FAILED(hr) || !ldrLayerRtv_) {
+        releaseLdrLayer();
+        recordAllocationFault("ldrLayer_rtv", FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
+    hr = device_->CreateShaderResourceView(ldrLayerTex_.Get(), nullptr, &ldrLayerSrv_);
+    if (FAILED(hr) || !ldrLayerSrv_) {
+        releaseLdrLayer();
+        recordAllocationFault("ldrLayer_srv", FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
+    if (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+        EvaluatingUpscalerGuard guard;
+        const float clearTransparent[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        context->ClearRenderTargetView(ldrLayerRtv_.Get(), clearTransparent);
+    }
+    ldrLayerIdleSlot_.reset();
+    cbValid_ = false;
+    return true;
+}
+
+bool UiLayer::ensureMultLayer(ID3D11DeviceContext* context) {
+    if (multLayerTex_ && multLayerRtv_ && multLayerSrv_) return true;
+    if (!device_ || width_ == 0 || height_ == 0) return false;
+    releaseMultLayer();
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width_;
+    desc.Height = height_;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    HRESULT hr = createTexture2D(&desc, nullptr, &multLayerTex_);
+    if (FAILED(hr) || !multLayerTex_) {
+        releaseMultLayer();
+        recordAllocationFault("multLayer", FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
+    SetD3D11DebugName(multLayerTex_.Get(), "EDPE_UiLayer_Mult");
+    hr = device_->CreateRenderTargetView(multLayerTex_.Get(), nullptr, &multLayerRtv_);
+    if (FAILED(hr) || !multLayerRtv_) {
+        releaseMultLayer();
+        recordAllocationFault("multLayer_rtv", FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
+    hr = device_->CreateShaderResourceView(multLayerTex_.Get(), nullptr, &multLayerSrv_);
+    if (FAILED(hr) || !multLayerSrv_) {
+        releaseMultLayer();
+        recordAllocationFault("multLayer_srv", FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
+    if (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+        EvaluatingUpscalerGuard guard;
+        const float clearMult[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        context->ClearRenderTargetView(multLayerRtv_.Get(), clearMult);
+        multLayerCleared_ = true;
+    }
+    multLayerIdleSlot_.reset();
+    cbValid_ = false;
+    return true;
+}
+
+bool UiLayer::ensureWeaponsHdrLayer() {
+    if (weaponsHdrTex_ && weaponsHdrRtv_ && weaponsHdrSrv_) return true;
+    if (!device_ || width_ == 0 || height_ == 0) return false;
+    releaseWeaponsHdrLayer();
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width_;
+    desc.Height = height_;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    HRESULT hr = createTexture2D(&desc, nullptr, &weaponsHdrTex_);
+    if (FAILED(hr) || !weaponsHdrTex_) {
+        releaseWeaponsHdrLayer();
+        recordAllocationFault("weaponsHdr", FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
+    SetD3D11DebugName(weaponsHdrTex_.Get(), "EDPE_UiLayer_WeaponsHDR");
+    hr = device_->CreateRenderTargetView(weaponsHdrTex_.Get(), nullptr, &weaponsHdrRtv_);
+    if (FAILED(hr) || !weaponsHdrRtv_) {
+        releaseWeaponsHdrLayer();
+        recordAllocationFault("weaponsHdr_rtv", FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
+    hr = device_->CreateShaderResourceView(weaponsHdrTex_.Get(), nullptr, &weaponsHdrSrv_);
+    if (FAILED(hr) || !weaponsHdrSrv_) {
+        releaseWeaponsHdrLayer();
+        recordAllocationFault("weaponsHdr_srv", FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
+    weaponsHdrIdleSlot_.reset();
+    cbValid_ = false;
+    return true;
+}
+
+bool UiLayer::ensureWeaponsLdrLayer() {
+    if (weaponsLdrTex_ && weaponsLdrRtv_ && weaponsLdrSrv_) return true;
+    if (!device_ || width_ == 0 || height_ == 0) return false;
+    releaseWeaponsLdrLayer();
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width_;
+    desc.Height = height_;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    HRESULT hr = createTexture2D(&desc, nullptr, &weaponsLdrTex_);
+    if (FAILED(hr) || !weaponsLdrTex_) {
+        releaseWeaponsLdrLayer();
+        recordAllocationFault("weaponsLdr", FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
+    SetD3D11DebugName(weaponsLdrTex_.Get(), "EDPE_UiLayer_WeaponsLDR");
+    hr = device_->CreateRenderTargetView(weaponsLdrTex_.Get(), nullptr, &weaponsLdrRtv_);
+    if (FAILED(hr) || !weaponsLdrRtv_) {
+        releaseWeaponsLdrLayer();
+        recordAllocationFault("weaponsLdr_rtv", FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
+    hr = device_->CreateShaderResourceView(weaponsLdrTex_.Get(), nullptr, &weaponsLdrSrv_);
+    if (FAILED(hr) || !weaponsLdrSrv_) {
+        releaseWeaponsLdrLayer();
+        recordAllocationFault("weaponsLdr_srv", FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
+    weaponsLdrIdleSlot_.reset();
+    cbValid_ = false;
+    return true;
+}
+
+void UiLayer::resize(ID3D11Device* device, UINT width, UINT height) {
+    if (!device || width == 0 || height == 0) return;
+    if (!compositeCs_ || !compositePs_ || device_.Get() != device) {
+        initialize(device);
+    }
+    // Do not re-allocate layers that were legitimately idle-released when size is unchanged.
+    if (resizedOnce_ && width == width_ && height == height_ && device_.Get() == device) return;
+    width_ = width;
+    height_ = height;
+    resizedOnce_ = true;
+
+    releaseHdrLayer();
+    releaseLdrLayer();
+    releaseMultLayer();
+    releaseWeaponsHdrLayer();
+    releaseWeaponsLdrLayer();
+    weaponsState_.beginFrame();
+    hasHdrDraws_ = false;
+    hasMultiplyDraws_ = false;
+
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> immCtx;
+    device->GetImmediateContext(&immCtx);
+    // Primary HDR/LDR layers are allocated on resize; mult/weapons layers allocate lazily on first draw.
+    ensureHdrLayer(immCtx.Get());
+    ensureLdrLayer(immCtx.Get());
 }
 
 void UiLayer::setVisorDeltaSrvs(ID3D11ShaderResourceView* visorLdr, ID3D11ShaderResourceView* cleanLdr,
@@ -1040,19 +1272,37 @@ void UiLayer::resetVisorDelta() {
 void UiLayer::beginFrame(ID3D11DeviceContext* context) {
     resetVisorDelta();
     weaponsState_.beginFrame();
-    if (!context || !hdrLayerRtv_) return;
+    if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+
+    // MEM-04: release idle auxiliary UI surfaces strictly on the immediate D3D11 context thread.
+    if (hdrLayerIdleSlot_.tickAndShouldRelease(hdrLayerTex_ != nullptr)) {
+        releaseHdrLayer();
+    }
+    if (ldrLayerIdleSlot_.tickAndShouldRelease(ldrLayerTex_ != nullptr)) {
+        releaseLdrLayer();
+    }
+    if (multLayerIdleSlot_.tickAndShouldRelease(multLayerTex_ != nullptr)) {
+        releaseMultLayer();
+    }
+    if (weaponsHdrIdleSlot_.tickAndShouldRelease(weaponsHdrTex_ != nullptr)) {
+        releaseWeaponsHdrLayer();
+    }
+    if (weaponsLdrIdleSlot_.tickAndShouldRelease(weaponsLdrTex_ != nullptr)) {
+        releaseWeaponsLdrLayer();
+    }
+
     EvaluatingUpscalerGuard guard;
 
-    // Очищуємо HdrLayer лише якщо у попередньому кадрі були HDR-виклики (або після resize).
+    // Очищуємо HdrLayer лише якщо він резидентний і у попередньому кадрі були HDR-виклики (або після resize).
     // LdrLayer повністю перезаписується під час Tonemap Re-issue (BlendEnable=FALSE),
-    // а MultLayer очищується лише якщо в попередньому кадрі були мультиплікативні виклики.
-    if (hasHdrDraws_ || !hdrLayerCleared_) {
+    // а MultLayer очищується лише якщо він резидентний і в попередньому кадрі були мультиплікативні виклики.
+    if (hdrLayerRtv_ && (hasHdrDraws_ || !hdrLayerCleared_)) {
         const float clearTransparent[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         context->ClearRenderTargetView(hdrLayerRtv_.Get(), clearTransparent);
         hdrLayerCleared_ = true;
     }
 
-    if ((hasMultiplyDraws_ || !multLayerCleared_) && multLayerRtv_) {
+    if (multLayerRtv_ && (hasMultiplyDraws_ || !multLayerCleared_)) {
         const float clearMult[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         context->ClearRenderTargetView(multLayerRtv_.Get(), clearMult);
         multLayerCleared_ = true;
@@ -1140,6 +1390,41 @@ void UiLayer::beginInterceptImpl(ID3D11DeviceContext* context, float jitterX, fl
     if (renderW == 0) renderW = width_;
     if (renderH == 0) renderH = height_;
     EvaluatingUpscalerGuard guard;
+
+    Microsoft::WRL::ComPtr<ID3D11BlendState> peekBlend;
+    FLOAT peekBlendFactor[4]{};
+    UINT peekSampleMask = 0xFFFFFFFF;
+    if (knownOrigBlendFactor) {
+        peekBlend = knownOrigBlend;
+        peekBlendFactor[0] = knownOrigBlendFactor[0];
+        peekBlendFactor[1] = knownOrigBlendFactor[1];
+        peekBlendFactor[2] = knownOrigBlendFactor[2];
+        peekBlendFactor[3] = knownOrigBlendFactor[3];
+        peekSampleMask = knownOrigSampleMask;
+    } else {
+        context->OMGetBlendState(peekBlend.GetAddressOf(), peekBlendFactor, &peekSampleMask);
+    }
+
+    bool wantsMultLayer = false;
+    if (!isHdr && !overrideBlend && peekBlend) {
+        D3D11_BLEND_DESC bd{};
+        peekBlend->GetDesc(&bd);
+        const auto& rt0 = bd.RenderTarget[0];
+        wantsMultLayer = (rt0.BlendEnable && rt0.DestBlend == D3D11_BLEND_SRC_COLOR);
+    }
+
+    // Lazily re-allocate target layer BEFORE mutating context state (clean fail-open on OOM).
+    if (isHdr) {
+        if (!ensureHdrLayer(context)) return;
+        hdrLayerIdleSlot_.markUsed();
+    } else if (wantsMultLayer) {
+        if (!ensureMultLayer(context)) return;
+        multLayerIdleSlot_.markUsed();
+    } else {
+        if (!ensureLdrLayer(context)) return;
+        ldrLayerIdleSlot_.markUsed();
+    }
+
     isIntercepting_ = true;
 
     if (knownOrigRtv) {
@@ -1149,16 +1434,12 @@ void UiLayer::beginInterceptImpl(ID3D11DeviceContext* context, float jitterX, fl
         context->OMGetRenderTargets(1, savedRtv_.GetAddressOf(), savedDsv_.GetAddressOf());
     }
 
-    if (knownOrigBlendFactor) {
-        savedBlend_ = knownOrigBlend;
-        savedBlendFactor_[0] = knownOrigBlendFactor[0];
-        savedBlendFactor_[1] = knownOrigBlendFactor[1];
-        savedBlendFactor_[2] = knownOrigBlendFactor[2];
-        savedBlendFactor_[3] = knownOrigBlendFactor[3];
-        savedSampleMask_ = knownOrigSampleMask;
-    } else {
-        context->OMGetBlendState(savedBlend_.GetAddressOf(), savedBlendFactor_, &savedSampleMask_);
-    }
+    savedBlend_ = peekBlend;
+    savedBlendFactor_[0] = peekBlendFactor[0];
+    savedBlendFactor_[1] = peekBlendFactor[1];
+    savedBlendFactor_[2] = peekBlendFactor[2];
+    savedBlendFactor_[3] = peekBlendFactor[3];
+    savedSampleMask_ = peekSampleMask;
 
     if (knownOrigDsState || knownOrigRtv) {
         savedDsState_ = knownOrigDsState;
@@ -1316,7 +1597,9 @@ void UiLayer::beginWeaponsIntercept(ID3D11DeviceContext* context, float jitterX,
                                     UINT knownOrigSampleMask,
                                     ID3D11DepthStencilState* knownOrigDsState,
                                     UINT knownOrigStencilRef) {
-    if (!context || !weaponsHdrRtv_ || isIntercepting_) return;
+    if (!context || isIntercepting_ || width_ == 0 || height_ == 0 || g_uiLayerFaultBudget.isTripped()) return;
+    if (!ensureWeaponsHdrLayer()) return;
+    weaponsHdrIdleSlot_.markUsed();
     if (renderW == 0) renderW = width_;
     if (renderH == 0) renderH = height_;
     EvaluatingUpscalerGuard guard;
@@ -1568,9 +1851,13 @@ bool UiLayer::beginTonemapReissue(ID3D11DeviceContext* context,
                                   ID3D11Buffer* gameExposureCb,
                                   int hdrSlot,
                                   uint64_t psHash) {
-    if (!context || !hdrLayerSrv_ || !ldrLayerRtv_ || !toneRgbOnlyBlend_ || isTonemapReissuing_) {
+    if (!context || !hdrLayerSrv_ || !toneRgbOnlyBlend_ || isTonemapReissuing_ ||
+        g_uiLayerFaultBudget.isTripped()) {
         return false;
     }
+    if (!ensureLdrLayer(context)) return false;
+    hdrLayerIdleSlot_.markUsed();
+    ldrLayerIdleSlot_.markUsed();
     EvaluatingUpscalerGuard guard;
     isTonemapReissuing_ = true;
 
@@ -1668,10 +1955,14 @@ bool UiLayer::beginWeaponsTonemapReissue(ID3D11DeviceContext* context,
                                          ID3D11Buffer* gameExposureCb,
                                          int hdrSlot,
                                          uint64_t psHash) {
-    if (!context || !weaponsState_.dirty || !weaponsHdrSrv_ || !weaponsLdrRtv_ ||
-        !toneRgbOnlyBlend_ || isTonemapReissuing_ || isWeaponsTonemapReissuing_) {
+    if (!context || !weaponsState_.dirty || !weaponsHdrSrv_ ||
+        !toneRgbOnlyBlend_ || isTonemapReissuing_ || isWeaponsTonemapReissuing_ ||
+        g_uiLayerFaultBudget.isTripped()) {
         return false;
     }
+    if (!ensureWeaponsLdrLayer()) return false;
+    weaponsHdrIdleSlot_.markUsed();
+    weaponsLdrIdleSlot_.markUsed();
     EvaluatingUpscalerGuard guard;
     isWeaponsTonemapReissuing_ = true;
 
@@ -1884,8 +2175,16 @@ bool UiLayer::compositeImpl(ID3D11DeviceContext* context,
                             float sharpenStrength,
                             bool dither8Bit,
                             uint32_t ditherFrame) {
-    if (!context || !worldReconstruction || !backbufferUav || !compositeCs_ ||
-        !hdrLayerSrv_ || !device_) return false;
+    if (!context || !worldReconstruction || !backbufferUav || !compositeCs_ || !device_) return false;
+    if (debugView && (!ensureHdrLayer(context) || !ensureLdrLayer(context))) return false;
+    if (hasHdrDraws_ && (!hdrLayerSrv_ || !ldrLayerSrv_)) return false;
+    if (hasMultiplyDraws_ && !multLayerSrv_) return false;
+    if (hasHdrDraws_ || debugView) {
+        hdrLayerIdleSlot_.markUsed();
+        ldrLayerIdleSlot_.markUsed();
+    }
+    if (hasMultiplyDraws_) multLayerIdleSlot_.markUsed();
+    if (hasWeaponsLayer()) weaponsLdrIdleSlot_.markUsed();
     if (!matchesDevice(context, device_.Get()) ||
         !matchesDevice(worldReconstruction, device_.Get()) ||
         !matchesDevice(backbufferUav, device_.Get())) {
@@ -2003,9 +2302,18 @@ bool UiLayer::compositeToRtvImpl(ID3D11DeviceContext* context,
                                  bool dither8Bit,
                                  uint32_t ditherFrame) {
     if (!context || !worldReconstruction || !targetRtv ||
-        !coverageVs_ || !compositePs_ || !hdrLayerSrv_ || !device_) {
+        !coverageVs_ || !compositePs_ || !device_) {
         return false;
     }
+    if (debugView && (!ensureHdrLayer(context) || !ensureLdrLayer(context))) return false;
+    if (hasHdrDraws_ && (!hdrLayerSrv_ || !ldrLayerSrv_)) return false;
+    if (hasMultiplyDraws_ && !multLayerSrv_) return false;
+    if (hasHdrDraws_ || debugView) {
+        hdrLayerIdleSlot_.markUsed();
+        ldrLayerIdleSlot_.markUsed();
+    }
+    if (hasMultiplyDraws_) multLayerIdleSlot_.markUsed();
+    if (hasWeaponsLayer()) weaponsLdrIdleSlot_.markUsed();
     if (!matchesDevice(context, device_.Get()) ||
         !matchesDevice(worldReconstruction, device_.Get()) ||
         !matchesDevice(targetRtv, device_.Get())) {

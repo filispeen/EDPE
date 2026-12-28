@@ -3745,6 +3745,16 @@ Microsoft::WRL::ComPtr<ID3D11Texture2D> s_hud_mask_staging;
 UINT s_hud_mask_staging_width = 0;
 UINT s_hud_mask_staging_height = 0;
 unsigned long long s_hud_mask_coverage_pending_frame = ~0ull;
+// MEM-04: idle VRAM release slots (immediate D3D11 context thread only).
+edpe::IdleResourceSlot s_hud_mask_staging_idle_slot{edpe::kIdleThresholdDiagnosticFrames};
+edpe::IdleResourceSlot s_hud_mask_prev_idle_slot{edpe::kIdleThresholdDiagnosticFrames};
+edpe::IdleResourceSlot s_flare_depth_idle_slot{edpe::kIdleThresholdMapOnlyFrames};
+edpe::IdleResourceSlot s_flare_color_idle_slot{edpe::kIdleThresholdMapOnlyFrames};
+edpe::IdleResourceSlot s_bloom_stab_idle_slot{edpe::kIdleThresholdMapOnlyFrames};
+edpe::IdleResourceSlot s_visor_idle_slot{edpe::kIdleThresholdMapOnlyFrames};
+edpe::IdleResourceSlot s_far_linear_depth_idle_slot{edpe::kIdleThresholdMapOnlyFrames};
+unsigned long long s_idle_vram_last_tick_frame = ~0ull;
+ID3D11Device* s_visor_prewarmed_device = nullptr;
 Microsoft::WRL::ComPtr<ID3D11ComputeShader> s_flare_depth_cs;
 Microsoft::WRL::ComPtr<ID3D11Buffer> s_flare_depth_cb;
 Microsoft::WRL::ComPtr<ID3D11Texture2D> s_flare_depth_tex[2];
@@ -5146,6 +5156,17 @@ static void resetHudMaskResources(ID3D11Device* newDevice = nullptr) {
     s_hud_mask_last_valid_frame = ~0ull;
     s_hud_mask_last_valid_draws = 0;
     s_hud_mask_coverage_pending_frame = ~0ull;
+    s_hud_mask_staging_idle_slot.reset();
+    s_hud_mask_prev_idle_slot.reset();
+    s_flare_depth_idle_slot.reset();
+    s_flare_color_idle_slot.reset();
+    s_bloom_stab_idle_slot.reset();
+    s_visor_idle_slot.reset();
+    s_far_linear_depth_idle_slot.reset();
+    s_idle_vram_last_tick_frame = ~0ull;
+    s_visor_prewarmed_device = nullptr;
+    s_mem01_probe.resetDiagnosticStagingIdle();
+    edpe::vis02::ShadowAtlasProbeState::instance().resetDiagnosticStagingIdle();
     s_flare_depth_cs.Reset();
     s_flare_depth_cb.Reset();
     for (int i = 0; i < 2; ++i) {
@@ -5612,6 +5633,103 @@ void ensureHudMaskStaging(ID3D11Device* device, UINT width, UINT height) {
     if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &s_hud_mask_staging))) {
         s_hud_mask_staging_width = width;
         s_hud_mask_staging_height = height;
+        s_hud_mask_staging_idle_slot.markUsed();
+    }
+}
+
+static void syncHudMaskAliasesFromUiLayer() {
+    auto& ui = edpe::UiLayer::instance();
+    s_hud_mask_texture = ui.hdrLayerTexture();
+    s_hud_mask_rtv = ui.hdrLayerRtv();
+    s_hud_mask_srv = ui.hdrLayerSrv();
+    s_hud_tonemapped_texture = ui.ldrLayerTexture();
+    s_hud_tonemapped_rtv = ui.ldrLayerRtv();
+    s_hud_tonemapped_srv = ui.ldrLayerSrv();
+}
+
+static bool hasVisorScratchAllocated();
+static void resetVisorJitterAlign();
+
+static void tickContextIdleVramResources(ID3D11DeviceContext* context) {
+    if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+    const unsigned long long curFrame = last_present_frame.load(std::memory_order_relaxed);
+    if (s_idle_vram_last_tick_frame == curFrame) return;
+    s_idle_vram_last_tick_frame = curFrame;
+
+    // Diagnostic staging / debug buffers: 120 idle frames.
+    if (s_hud_mask_staging_idle_slot.tickAndShouldRelease(s_hud_mask_staging != nullptr)) {
+        s_hud_mask_staging.Reset();
+        s_hud_mask_staging_width = 0;
+        s_hud_mask_staging_height = 0;
+        s_hud_mask_coverage_pending_frame = ~0ull;
+    }
+    if (s_hud_mask_prev_idle_slot.tickAndShouldRelease(
+            s_hud_mask_prev_texture != nullptr || s_hud_tonemapped_prev_texture != nullptr)) {
+        s_hud_mask_prev_texture.Reset();
+        s_hud_mask_prev_srv.Reset();
+        s_hud_tonemapped_prev_texture.Reset();
+        s_hud_tonemapped_prev_srv.Reset();
+    }
+    (void)s_mem01_probe.tickDiagnosticStagingIdle(false);
+    (void)edpe::vis02::ShadowAtlasProbeState::instance().tickDiagnosticStagingIdle(false);
+
+    // Map-only / intermittent scene targets: 450 idle frames.
+    if (s_flare_depth_idle_slot.tickAndShouldRelease(
+            s_flare_depth_tex[0] != nullptr || s_flare_depth_tex[1] != nullptr)) {
+        for (int i = 0; i < 2; ++i) {
+            s_flare_depth_tex[i].Reset();
+            s_flare_depth_srv[i].Reset();
+            s_flare_depth_uav[i].Reset();
+        }
+        s_flare_depth_width = 0;
+        s_flare_depth_height = 0;
+        s_flare_depth_idx = 0;
+        s_flare_depth_has_history = false;
+        s_flare_depth_last_frame = ~0ull;
+        s_flare_depth_valid_frame = ~0ull;
+        s_flare_depth_last_raw = nullptr;
+        s_flare_has_last_cam = false;
+        s_flare_depth_prev_cam = {};
+        s_flare_depth_has_prev_cam = false;
+    }
+    if (s_flare_color_idle_slot.tickAndShouldRelease(
+            s_flare_curr_tex != nullptr ||
+            s_flare_color_slots[0].hist_tex[0] != nullptr ||
+            s_flare_color_slots[1].hist_tex[0] != nullptr)) {
+        s_flare_curr_tex.Reset();
+        s_flare_curr_rtv.Reset();
+        s_flare_curr_srv.Reset();
+        for (auto& slot : s_flare_color_slots) {
+            slot.reset();
+        }
+    }
+    if (s_bloom_stab_idle_slot.tickAndShouldRelease(
+            s_bloom_stab_ring_tex != nullptr || s_bloom_stab_tex != nullptr)) {
+        s_bloom_stab_ring_tex.Reset();
+        s_bloom_stab_ring_srv.Reset();
+        s_bloom_stab_tex.Reset();
+        s_bloom_stab_srv.Reset();
+        s_bloom_stab_uav.Reset();
+        s_bloom_stab_width = 0;
+        s_bloom_stab_height = 0;
+        s_bloom_stab_ring_fmt = DXGI_FORMAT_UNKNOWN;
+        s_bloom_stab_write_idx = 0;
+        s_bloom_stab_count = 0;
+        s_bloom_stab_last_frame = ~0ull;
+        s_bloom_stab_valid_frame = ~0ull;
+        s_bloom_stab_last_raw = nullptr;
+        s_bloom_stab_has_last_cam = false;
+        s_bloom_stab_prev_cam = {};
+        s_bloom_stab_has_prev_cam = false;
+    }
+    if (s_far_linear_depth_idle_slot.tickAndShouldRelease(s_far_linear_depth_texture != nullptr)) {
+        s_far_linear_depth_texture.Reset();
+        s_far_linear_depth_rtv.Reset();
+        s_far_linear_depth_srv.Reset();
+        s_far_linear_depth_cleared = false;
+    }
+    if (s_visor_idle_slot.tickAndShouldRelease(hasVisorScratchAllocated())) {
+        resetVisorJitterAlign();
     }
 }
 
@@ -5889,7 +6007,7 @@ enum class HudReplayResult : uint8_t {
 
 HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT count, UINT instance_count,
                               UINT start_index_or_vertex, INT base_vertex, UINT start_instance) {
-    if (!context || !s_hud_mask_rtv || !s_hud_mask_blend_add || !s_hud_mask_blend_alpha || !s_hud_mask_active_pass) {
+    if (!context || edpe::UiLayer::instance().width() == 0 || !s_hud_mask_blend_add || !s_hud_mask_blend_alpha || !s_hud_mask_active_pass) {
         return HudReplayResult::Declined;
     }
 
@@ -6323,6 +6441,7 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
             context, s_current_hud_ps_hash, srcW, srcH, sceneJx, sceneJy, s_last_cb1_row120_z);
     }
     if (isHoloBillboard && !holoRemapped && s_far_linear_depth_srv) {
+        s_far_linear_depth_idle_slot.markUsed();
         if (s_far_linear_depth_rtv && !s_far_linear_depth_cleared) {
             const float farDepth[4] = {10000.0f, 10000.0f, 10000.0f, 10000.0f};
             context->ClearRenderTargetView(s_far_linear_depth_rtv.Get(), farDepth);
@@ -6345,6 +6464,7 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
         depth_to_bind, roDs, original_stencil_ref, blend_to_use,
         orig_rtv0, depth.Get(), original_blend.Get(), original_blend_factor,
         original_sample_mask, original_ds.Get(), original_stencil_ref);
+    syncHudMaskAliasesFromUiLayer();
     if (isSupercruiseBars) {
         edpe::UiLayer::instance().beginSupercruiseBars(context, srcW, srcH);
     }
@@ -7274,6 +7394,7 @@ ID3D11ShaderResourceView* stabilizeFlareDepthForDraw(ID3D11DeviceContext* contex
                                                      ID3D11ShaderResourceView* rawDepthSrv,
                                                      unsigned long long current_frame) {
     if (!context || !rawDepthSrv) return nullptr;
+    s_flare_depth_idle_slot.markUsed();
     if (s_flare_depth_valid_frame == current_frame &&
         s_flare_depth_last_raw == rawDepthSrv &&
         s_flare_depth_srv[s_flare_depth_idx]) {
@@ -7438,6 +7559,7 @@ bool issueAndStabilizeAdditiveFlareDraw(ID3D11DeviceContext* context,
             slot.width, slot.height, slot.idx, slot.has_history)) {
         return false;
     }
+    s_flare_color_idle_slot.markUsed();
     if (!s_flare_curr_tex || s_flare_curr_rtv == nullptr) {
         D3D11_TEXTURE2D_DESC fd{};
         fd.Width = sceneW;
@@ -7642,6 +7764,7 @@ ID3D11ShaderResourceView* stabilizeBloomForTonemap(ID3D11DeviceContext* context,
             s_bloom_stab_cs, s_bloom_stab_cb)) {
         return nullptr;
     }
+    s_bloom_stab_idle_slot.markUsed();
     if (!s_bloom_stab_ring_tex || !s_bloom_stab_ring_srv || !s_bloom_stab_tex ||
         s_bloom_stab_width != srcW || s_bloom_stab_height != srcH || s_bloom_stab_ring_fmt != td.Format) {
         s_bloom_stab_ring_tex.Reset();
@@ -8495,6 +8618,7 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
         context->PSGetConstantBuffers(2, 1, gameExposureCb.GetAddressOf());
         if (edpe::UiLayer::instance().beginTonemapReissue(
                 context, psSrvs[0], gameExposureCb.Get(), hdrSlot, ps_hash)) {
+            syncHudMaskAliasesFromUiLayer();
             issueDraw();
             rearmHudDrawProbe(context);
             edpe::UiLayer::instance().endTonemapReissue(context);
@@ -8629,7 +8753,12 @@ Microsoft::WRL::ComPtr<ID3D11Texture2D> s_visor_clean_ldr_tex;
 Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_visor_clean_ldr_rtv;
 Microsoft::WRL::ComPtr<ID3D11Resource> s_visor_diverted_hdr_res;
 
-void resetVisorJitterAlign() {
+static bool hasVisorScratchAllocated() {
+    return s_visor_pre_hdr_tex != nullptr || s_visor_hdr_tex != nullptr ||
+           s_visor_ldr_tex != nullptr || s_visor_clean_ldr_tex != nullptr;
+}
+
+static void resetVisorJitterAlign() {
     s_visor_device = nullptr;
     s_visor_jitter_cb.Reset();
     s_visor_patched_cache.clear();
@@ -9091,6 +9220,7 @@ bool tryVisorJitterAlignDraw(ID3D11DeviceContext* context, UINT vertex_count, UI
             D3D11_TEXTURE2D_DESC srcDesc{};
             srcTex->GetDesc(&srcDesc);
             if (ensureVisorScratchHdr(device.Get(), srcDesc)) {
+                s_visor_idle_slot.markUsed();
                 Microsoft::WRL::ComPtr<ID3D11BlendState> origBlend;
                 FLOAT origBlendFactor[4]{};
                 UINT origSampleMask = 0xFFFFFFFF;
@@ -15417,7 +15547,7 @@ struct ScopedD3D11PipelineState {
 //   into the native-resolution backbuffer (outputWidth x outputHeight).
 // `rendered` is the last_present_frame value seen while this frame rendered.
 void finalizeHudMaskForFrame(ID3D11DeviceContext* context, unsigned long long cur_rendered) {
-    if (!context || !s_hud_mask_rtv || s_hud_mask_finalized_frame == cur_rendered) return;
+    if (!context || edpe::UiLayer::instance().width() == 0 || s_hud_mask_finalized_frame == cur_rendered) return;
     s_hud_mask_finalized_frame = cur_rendered;
 
     const auto actions = edpe::decideHudFinalizeActions(
@@ -15428,6 +15558,8 @@ void finalizeHudMaskForFrame(ID3D11DeviceContext* context, unsigned long long cu
     if (actions.clearHudState) {
         if (s_hud_mask_active_pass) {
             edpe::UiLayer::instance().beginFrame(context);
+            syncHudMaskAliasesFromUiLayer();
+            tickContextIdleVramResources(context);
         }
         s_hud_draws_replayed_frame = 0;
         hud_first_match_seen = false;
@@ -15438,9 +15570,29 @@ void finalizeHudMaskForFrame(ID3D11DeviceContext* context, unsigned long long cu
         resetAllCb0JitterState();
     }
     if (actions.recordValidHudMask) {
-        if (s_hud_debug_view.load(std::memory_order_relaxed) &&
-            s_hud_mask_prev_texture && s_hud_mask_texture) {
-            context->CopyResource(s_hud_mask_prev_texture.Get(), s_hud_mask_texture.Get());
+        if (s_hud_debug_view.load(std::memory_order_relaxed) && s_hud_mask_texture) {
+            if (!s_hud_mask_prev_texture && s_hud_mask_device && s_hud_mask_width > 0 && s_hud_mask_height > 0) {
+                D3D11_TEXTURE2D_DESC prevTd{};
+                prevTd.Width = s_hud_mask_width;
+                prevTd.Height = s_hud_mask_height;
+                prevTd.MipLevels = 1;
+                prevTd.ArraySize = 1;
+                prevTd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                prevTd.SampleDesc.Count = 1;
+                prevTd.Usage = D3D11_USAGE_DEFAULT;
+                prevTd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                if (SUCCEEDED(s_hud_mask_device->CreateTexture2D(&prevTd, nullptr, &s_hud_mask_prev_texture))) {
+                    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+                    srvDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                    srvDesc.Texture2D.MipLevels = 1;
+                    s_hud_mask_device->CreateShaderResourceView(s_hud_mask_prev_texture.Get(), &srvDesc, &s_hud_mask_prev_srv);
+                }
+            }
+            if (s_hud_mask_prev_texture) {
+                s_hud_mask_prev_idle_slot.markUsed();
+                context->CopyResource(s_hud_mask_prev_texture.Get(), s_hud_mask_texture.Get());
+            }
         }
         if (s_hud_tonemapped_valid_frame == cur_rendered) {
             s_hud_tonemapped_last_valid_frame = cur_rendered;
@@ -15931,9 +16083,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         return;
     }
 
-    // Pre-warm on-foot visor HDR scratch textures once at target resolution so building airlock
+    // Pre-warm on-foot visor HDR scratch textures once per device so building airlock
     // transitions do not allocate full-screen textures inside DrawInstanced.
     if (preserveUi && !hdrInput && motion_color_source && !s_visor_hdr_tex &&
+        s_visor_prewarmed_device != device.Get() &&
         sameD3D11Device(motion_color_source.Get(), device.Get())) {
         Microsoft::WRL::ComPtr<ID3D11Resource> mcRes;
         motion_color_source->GetResource(&mcRes);
@@ -15946,7 +16099,10 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                     resetVisorJitterAlign();
                     s_visor_device = device.Get();
                 }
-                ensureVisorScratchHdr(device.Get(), mcDesc);
+                if (ensureVisorScratchHdr(device.Get(), mcDesc)) {
+                    s_visor_prewarmed_device = device.Get();
+                    s_visor_idle_slot.markUsed();
+                }
             }
         }
     }
@@ -17446,8 +17602,11 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
                 }
                 if (!hudWasDiverted && !weaponsWasDiverted && !s_hud_debug_view.load(std::memory_order_relaxed)) {
                     edpe::UiLayer::instance().beginFrame(context);
+                    syncHudMaskAliasesFromUiLayer();
+                    tickContextIdleVramResources(context);
                 }
                 if (visorWasDiverted) {
+                    s_visor_idle_slot.markUsed();
                     const bool useSepClean = (s_visor_use_separate_clean_ldr_frame == rendered && s_visor_clean_ldr_srv);
                     ID3D11ShaderResourceView* cleanSrv = useSepClean
                         ? s_visor_clean_ldr_srv.Get()
@@ -18481,9 +18640,10 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                 const UINT swapW = reconW ? reconW : s_swapchain_width.load(std::memory_order_relaxed);
                 const UINT swapH = reconH ? reconH : s_swapchain_height.load(std::memory_order_relaxed);
                 const bool hudMaskReady =
-                    s_hud_mask_texture &&
                     swapW > 0 && swapH > 0 &&
                     s_hud_mask_width == swapW && s_hud_mask_height == swapH &&
+                    edpe::UiLayer::instance().width() == swapW &&
+                    edpe::UiLayer::instance().height() == swapH &&
                     areEquivalentD3D11Devices(s_hud_mask_device, s_scene_device.load(std::memory_order_relaxed));
                 if (!hudMaskReady) {
                     Microsoft::WRL::ComPtr<ID3D11Device> dev;
@@ -18505,8 +18665,10 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                         }
                     }
                 }
-                if (s_hud_mask_rtv && !s_hud_mask_cleared_for_frame) {
+                if (edpe::UiLayer::instance().width() > 0 && !s_hud_mask_cleared_for_frame) {
                     edpe::UiLayer::instance().beginFrame(context);
+                    syncHudMaskAliasesFromUiLayer();
+                    tickContextIdleVramResources(context);
                     s_hud_mask_cleared_for_frame = true;
                     s_hud_depth_stencil_seeded = false;
                     s_hud_depth_only_seeded = false;
@@ -21007,12 +21169,14 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                         if (rendered_frame % check_interval == 0) {
                             ensureHudMaskStaging(s_hud_mask_device, s_hud_mask_width, s_hud_mask_height);
                             if (s_hud_mask_staging) {
+                                s_hud_mask_staging_idle_slot.markUsed();
                                 hudCtx->CopyResource(s_hud_mask_staging.Get(), s_hud_mask_texture.Get());
                                 s_hud_mask_coverage_pending_frame = rendered_frame;
                             }
                         }
                         if (s_hud_mask_staging && s_hud_mask_coverage_pending_frame != ~0ull &&
                             rendered_frame > s_hud_mask_coverage_pending_frame) {
+                            s_hud_mask_staging_idle_slot.markUsed();
                             D3D11_MAPPED_SUBRESOURCE mapped{};
                             const HRESULT hr = hudCtx->Map(s_hud_mask_staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
                             if (SUCCEEDED(hr)) {
@@ -22000,6 +22164,7 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     if (s_gbuffer_reactive_pass) s_gbuffer_reactive_pass->onResize();
     if (s_specular_aa_pass) s_specular_aa_pass->onResize();
     edpe::NvidiaDlssNrBackend::instance().onResize();
+    resetHudMaskResources(nullptr);
     s_specular_aa_last_frame = ~0ull;
     s_swapchain_backbuffer.store(nullptr, std::memory_order_relaxed);
     resetTemporalPathDebounce();

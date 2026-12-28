@@ -1,5 +1,7 @@
 #pragma once
 
+#include "idle_resource_slot.h"
+
 #include <cstdint>
 
 #ifdef _WIN32
@@ -209,6 +211,29 @@ public:
     ID3D11RenderTargetView* multLayerRtv() const { return multLayerRtv_.Get(); }
     ID3D11ShaderResourceView* multLayerSrv() const { return multLayerSrv_.Get(); }
 
+    ID3D11Texture2D* weaponsHdrTexture() const { return weaponsHdrTex_.Get(); }
+    ID3D11RenderTargetView* weaponsHdrRtv() const { return weaponsHdrRtv_.Get(); }
+    ID3D11ShaderResourceView* weaponsHdrSrv() const { return weaponsHdrSrv_.Get(); }
+
+    ID3D11Texture2D* weaponsLdrTexture() const { return weaponsLdrTex_.Get(); }
+    ID3D11RenderTargetView* weaponsLdrRtv() const { return weaponsLdrRtv_.Get(); }
+    ID3D11ShaderResourceView* weaponsLdrSrv() const { return weaponsLdrSrv_.Get(); }
+
+    uint32_t hdrLayerIdleFrames() const noexcept { return hdrLayerIdleSlot_.idleFrames(); }
+    uint32_t ldrLayerIdleFrames() const noexcept { return ldrLayerIdleSlot_.idleFrames(); }
+    uint32_t multLayerIdleFrames() const noexcept { return multLayerIdleSlot_.idleFrames(); }
+    uint32_t weaponsHdrIdleFrames() const noexcept { return weaponsHdrIdleSlot_.idleFrames(); }
+    uint32_t weaponsLdrIdleFrames() const noexcept { return weaponsLdrIdleSlot_.idleFrames(); }
+
+    using CreateTex2DFn = HRESULT (*)(ID3D11Device*,
+                                      const D3D11_TEXTURE2D_DESC*,
+                                      const D3D11_SUBRESOURCE_DATA*,
+                                      ID3D11Texture2D**);
+    void setCreateTexture2DHookForTests(CreateTex2DFn fn) noexcept { createTex2DHook_ = fn; }
+    static uint32_t faultCountForTests() noexcept;
+    static bool isFaultBudgetTrippedForTests() noexcept;
+    static void resetFaultBudgetForTests() noexcept;
+
     ID3D11ShaderResourceView* zeroBloomSrv() const { return zeroBloomSrv_.Get(); }
 
     UINT width() const { return width_; }
@@ -320,10 +345,33 @@ private:
     bool hdrLayerCleared_ = false;
     bool hasMultiplyDraws_ = false;
     bool multLayerCleared_ = false;
+    bool resizedOnce_ = false;
     UINT visorW_ = 0;
     UINT visorH_ = 0;
     UINT width_ = 0;
     UINT height_ = 0;
+
+    IdleResourceSlot hdrLayerIdleSlot_{kIdleThresholdUiAuxFrames};
+    IdleResourceSlot ldrLayerIdleSlot_{kIdleThresholdUiAuxFrames};
+    IdleResourceSlot multLayerIdleSlot_{kIdleThresholdUiAuxFrames};
+    IdleResourceSlot weaponsHdrIdleSlot_{kIdleThresholdUiAuxFrames};
+    IdleResourceSlot weaponsLdrIdleSlot_{kIdleThresholdUiAuxFrames};
+    CreateTex2DFn createTex2DHook_ = nullptr;
+
+    HRESULT createTexture2D(const D3D11_TEXTURE2D_DESC* desc,
+                            const D3D11_SUBRESOURCE_DATA* init,
+                            ID3D11Texture2D** out);
+    void recordAllocationFault(const char* layerName, HRESULT hr);
+    bool ensureHdrLayer(ID3D11DeviceContext* context);
+    bool ensureLdrLayer(ID3D11DeviceContext* context);
+    bool ensureMultLayer(ID3D11DeviceContext* context);
+    bool ensureWeaponsHdrLayer();
+    bool ensureWeaponsLdrLayer();
+    void releaseHdrLayer();
+    void releaseLdrLayer();
+    void releaseMultLayer();
+    void releaseWeaponsHdrLayer();
+    void releaseWeaponsLdrLayer();
 
     void beginInterceptImpl(ID3D11DeviceContext* context, float jitterX, float jitterY,
                             UINT renderW, UINT renderH, bool isHdr,

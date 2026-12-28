@@ -1,5 +1,6 @@
 #pragma once
 
+#include "idle_resource_slot.h"
 #include "station_opt_core.h"
 
 #include <atomic>
@@ -170,6 +171,24 @@ public:
         return loggedSunShadowCopies_.insert(key).second;
     }
 
+    // MEM-04: diagnostic staging idle tracking (120-frame threshold).
+    void markDiagnosticStagingUsed() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stagingIdleSlot_.markUsed();
+    }
+    bool tickDiagnosticStagingIdle(bool isResident) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return stagingIdleSlot_.tickAndShouldRelease(isResident);
+    }
+    void resetDiagnosticStagingIdle() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stagingIdleSlot_.reset();
+    }
+    uint32_t diagnosticStagingIdleFrames() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return stagingIdleSlot_.idleFrames();
+    }
+
     void reset() {
         std::lock_guard<std::mutex> lock(mutex_);
         seenD16Textures_.clear();
@@ -181,6 +200,7 @@ public:
         seenD16Count_.store(0u, std::memory_order_release);
         knownSunShadowCount_.store(0u, std::memory_order_release);
         loggedSunShadowRsCount_.store(0u, std::memory_order_release);
+        stagingIdleSlot_.reset();
     }
 
 private:
@@ -201,6 +221,7 @@ private:
     std::atomic<size_t> seenD16Count_{0u};
     std::atomic<size_t> knownSunShadowCount_{0u};
     std::atomic<size_t> loggedSunShadowRsCount_{0u};
+    edpe::IdleResourceSlot stagingIdleSlot_{edpe::kIdleThresholdDiagnosticFrames};
 };
 
 } // namespace edpe::vis02
