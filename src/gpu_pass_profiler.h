@@ -448,4 +448,176 @@ private:
     size_t shaderCount_ = 0u;
 };
 
+// GPU-09: Sub-sampling gate for GPU timestamp timers.
+// DEV=1 benchmark mode always samples at full 1/1 rate; always-on overlay metrics
+// sample 1-in-16 frames ((frameSeq & 15u) == 0u).
+inline constexpr bool shouldSampleGpuTimersThisFrame(
+    uint64_t frameSeq,
+    bool devBenchmarkMode,
+    bool overlayMetricsActive) noexcept {
+    if (devBenchmarkMode) return true;
+    if (!overlayMetricsActive) return false;
+    return (frameSeq & 15u) == 0u;
+}
+
+inline constexpr uint8_t kGpuTimerConsumerPass  = 1u << 0;
+inline constexpr uint8_t kGpuTimerConsumerGpu01 = 1u << 1;
+inline constexpr uint8_t kGpuTimerConsumerGpu05 = 1u << 2;
+
+enum class DisjointPollState : uint8_t {
+    kPending = 0,
+    kValid = 1,
+    kDisjoint = 2,
+};
+
+// Pure-C++ ring state machine coordinating multiple GPU timestamp consumers over a
+// single per-frame D3D11_QUERY_TIMESTAMP_DISJOINT clock domain (GPU-09).
+template <uint32_t kRingSize = 4u>
+class DisjointClockRing {
+public:
+    static_assert(kRingSize >= 2u, "DisjointClockRing requires at least 2 slots");
+
+    struct Slot {
+        uint64_t token = 0u;
+        uint8_t consumerMask = 0u;
+        bool open = false;
+        bool submitted = false;
+        bool resolved = false;
+        bool disjoint = false;
+        uint64_t frequency = 0u;
+    };
+
+    void reset() noexcept {
+        for (auto& s : slots_) {
+            s = {};
+        }
+        openSlot_ = 0u;
+        writeIdx_ = 0u;
+        readIdx_ = 0u;
+        inFlight_ = 0u;
+        hasOpen_ = false;
+        nextToken_ = 1u;
+    }
+
+    bool hasOpenFrame() const noexcept { return hasOpen_; }
+    uint32_t inFlightCount() const noexcept { return inFlight_; }
+    uint32_t openSlotIndex() const noexcept { return openSlot_; }
+
+    // Opens a shared disjoint slot (setting outNeedBeginQuery=true only for the first
+    // consumer this frame) or joins the already-open frame slot.
+    bool ensureOpen(uint8_t consumerBit, uint32_t& outSlotIdx, uint64_t& outToken,
+                    bool& outNeedBeginQuery) noexcept {
+        outNeedBeginQuery = false;
+        if (consumerBit == 0u) return false;
+        if (hasOpen_) {
+            auto& slot = slots_[openSlot_];
+            slot.consumerMask = static_cast<uint8_t>(slot.consumerMask | consumerBit);
+            outSlotIdx = openSlot_;
+            outToken = slot.token;
+            return true;
+        }
+        if (inFlight_ >= kRingSize) {
+            return false;
+        }
+        auto& slot = slots_[writeIdx_];
+        if (slot.submitted || slot.open || slot.consumerMask != 0u) {
+            return false;
+        }
+        slot = {};
+        slot.token = nextToken_++;
+        if (slot.token == 0u) slot.token = nextToken_++;
+        slot.consumerMask = consumerBit;
+        slot.open = true;
+        openSlot_ = writeIdx_;
+        hasOpen_ = true;
+        outSlotIdx = openSlot_;
+        outToken = slot.token;
+        outNeedBeginQuery = true;
+        return true;
+    }
+
+    // Closes the open frame slot; returns true if the caller must call End(disjoint[outSlotIdx]).
+    bool closeFrame(uint32_t& outSlotIdx) noexcept {
+        if (!hasOpen_) return false;
+        auto& slot = slots_[openSlot_];
+        slot.open = false;
+        slot.submitted = true;
+        outSlotIdx = openSlot_;
+        hasOpen_ = false;
+        writeIdx_ = (writeIdx_ + 1u) % kRingSize;
+        ++inFlight_;
+        return true;
+    }
+
+    // Finds the oldest submitted slot whose D3D11_QUERY_TIMESTAMP_DISJOINT result is pending.
+    bool peekPendingResolve(uint32_t& outSlotIdx) const noexcept {
+        for (uint32_t i = 0u; i < inFlight_; ++i) {
+            const uint32_t idx = (readIdx_ + i) % kRingSize;
+            const auto& slot = slots_[idx];
+            if (slot.submitted && !slot.resolved) {
+                outSlotIdx = idx;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void markResolved(uint32_t slotIdx, bool isDisjoint, uint64_t frequency) noexcept {
+        if (slotIdx >= kRingSize) return;
+        auto& slot = slots_[slotIdx];
+        if (!slot.submitted) return;
+        slot.resolved = true;
+        slot.disjoint = isDisjoint || (frequency == 0u);
+        slot.frequency = slot.disjoint ? 0u : frequency;
+        retireReady();
+    }
+
+    DisjointPollState querySlot(uint32_t slotIdx, uint64_t expectedToken,
+                                uint64_t& outFrequency) const noexcept {
+        outFrequency = 0u;
+        if (slotIdx >= kRingSize || expectedToken == 0u) return DisjointPollState::kDisjoint;
+        const auto& slot = slots_[slotIdx];
+        if (slot.token != expectedToken) return DisjointPollState::kDisjoint;
+        if (!slot.resolved) return DisjointPollState::kPending;
+        if (slot.disjoint || slot.frequency == 0u) return DisjointPollState::kDisjoint;
+        outFrequency = slot.frequency;
+        return DisjointPollState::kValid;
+    }
+
+    void releaseConsumer(uint32_t slotIdx, uint64_t expectedToken, uint8_t consumerBit) noexcept {
+        if (slotIdx < kRingSize && expectedToken != 0u && slots_[slotIdx].token == expectedToken) {
+            slots_[slotIdx].consumerMask = static_cast<uint8_t>(slots_[slotIdx].consumerMask & ~consumerBit);
+            retireReady();
+        }
+    }
+
+    void releaseAllForConsumer(uint8_t consumerBit) noexcept {
+        for (auto& slot : slots_) {
+            slot.consumerMask = static_cast<uint8_t>(slot.consumerMask & ~consumerBit);
+        }
+        retireReady();
+    }
+
+private:
+    void retireReady() noexcept {
+        while (inFlight_ > 0u) {
+            auto& slot = slots_[readIdx_];
+            if (!slot.submitted || !slot.resolved || slot.consumerMask != 0u) {
+                break;
+            }
+            slot = {};
+            readIdx_ = (readIdx_ + 1u) % kRingSize;
+            --inFlight_;
+        }
+    }
+
+    std::array<Slot, kRingSize> slots_{};
+    uint32_t openSlot_ = 0u;
+    uint32_t writeIdx_ = 0u;
+    uint32_t readIdx_ = 0u;
+    uint32_t inFlight_ = 0u;
+    bool hasOpen_ = false;
+    uint64_t nextToken_ = 1u;
+};
+
 } // namespace edpe

@@ -1,7 +1,13 @@
 #include "gpu_pass_profiler.h"
 
+#include <atomic>
 #include <cmath>
 #include <iostream>
+
+#ifdef _WIN32
+#include <d3d11.h>
+#include <wrl/client.h>
+#endif
 
 #define EXPECT_TRUE(cond)                                                                \
     do {                                                                                 \
@@ -246,6 +252,147 @@ int main() {
     EXPECT_TRUE(emptySum.sampleFrames == 0u);
     EXPECT_TRUE(emptySum.topShaderCount == 0u);
     EXPECT_TRUE(emptySum.topSigCount == 0u);
+
+    // 16. GPU-09: Sub-sampling gate (1-in-16 for F7 overlay, 1/1 for DEV=1 benchmark).
+    {
+        uint32_t sampledOverlay = 0u;
+        uint32_t sampledDev = 0u;
+        for (uint64_t f = 0u; f < 64u; ++f) {
+            EXPECT_TRUE(!shouldSampleGpuTimersThisFrame(f, false, false));
+            const bool ov = shouldSampleGpuTimersThisFrame(f, false, true);
+            EXPECT_TRUE(ov == ((f & 15u) == 0u));
+            if (ov) ++sampledOverlay;
+            if (shouldSampleGpuTimersThisFrame(f, true, false)) ++sampledDev;
+            EXPECT_TRUE(shouldSampleGpuTimersThisFrame(f, true, true));
+        }
+        EXPECT_TRUE(sampledOverlay == 4u);
+        EXPECT_TRUE(sampledDev == 64u);
+    }
+
+    // 17. GPU-09: Unified DisjointClockRing across 3 consumers (valid + disjoint + shutdown release).
+    {
+        DisjointClockRing<4u> ring;
+        uint32_t s0 = 99u, s1 = 99u, s2 = 99u;
+        uint64_t t0 = 0u, t1 = 0u, t2 = 0u;
+        bool needBegin0 = false, needBegin1 = false, needBegin2 = false;
+
+        EXPECT_TRUE(ring.ensureOpen(kGpuTimerConsumerPass, s0, t0, needBegin0));
+        EXPECT_TRUE(needBegin0);
+        EXPECT_TRUE(ring.ensureOpen(kGpuTimerConsumerGpu01, s1, t1, needBegin1));
+        EXPECT_TRUE(!needBegin1 && s1 == s0 && t1 == t0);
+        EXPECT_TRUE(ring.ensureOpen(kGpuTimerConsumerGpu05, s2, t2, needBegin2));
+        EXPECT_TRUE(!needBegin2 && s2 == s0 && t2 == t0);
+
+        uint32_t closedIdx = 99u;
+        EXPECT_TRUE(ring.closeFrame(closedIdx));
+        EXPECT_TRUE(closedIdx == s0);
+        EXPECT_TRUE(ring.inFlightCount() == 1u);
+
+        uint64_t freq = 0u;
+        EXPECT_TRUE(ring.querySlot(s0, t0, freq) == DisjointPollState::kPending);
+        uint32_t pendingIdx = 99u;
+        EXPECT_TRUE(ring.peekPendingResolve(pendingIdx) && pendingIdx == s0);
+
+        // Disjoint == FALSE -> all 3 consumers share frequency; slot retires only after all 3 release.
+        ring.markResolved(pendingIdx, false, 1000000000ull);
+        EXPECT_TRUE(!ring.peekPendingResolve(pendingIdx));
+        EXPECT_TRUE(ring.querySlot(s0, t0, freq) == DisjointPollState::kValid && freq == 1000000000ull);
+        ring.releaseConsumer(s0, t0, kGpuTimerConsumerPass);
+        EXPECT_TRUE(ring.inFlightCount() == 1u);
+        ring.releaseConsumer(s1, t1, kGpuTimerConsumerGpu01);
+        EXPECT_TRUE(ring.inFlightCount() == 1u);
+        ring.releaseConsumer(s2, t2, kGpuTimerConsumerGpu05);
+        EXPECT_TRUE(ring.inFlightCount() == 0u);
+
+        // Disjoint == TRUE -> ignored cleanly.
+        EXPECT_TRUE(ring.ensureOpen(kGpuTimerConsumerPass, s0, t0, needBegin0) && needBegin0);
+        EXPECT_TRUE(ring.ensureOpen(kGpuTimerConsumerGpu01, s1, t1, needBegin1) && !needBegin1);
+        EXPECT_TRUE(ring.closeFrame(closedIdx));
+        ring.markResolved(closedIdx, true, 1000000000ull);
+        EXPECT_TRUE(ring.querySlot(s0, t0, freq) == DisjointPollState::kDisjoint);
+        ring.releaseConsumer(s0, t0, kGpuTimerConsumerPass);
+        ring.releaseAllForConsumer(kGpuTimerConsumerGpu01); // unblocks retirement on shutdown/reset
+        EXPECT_TRUE(ring.inFlightCount() == 0u);
+    }
+
+#ifdef _WIN32
+    // 18. GPU-09: WARP D3D11 unified query lifecycle, DONOTFLUSH poll, and COM destruction proof.
+    {
+        struct DestroySentinel final : IUnknown {
+            std::atomic<ULONG> refs{1};
+            std::atomic<int>* destroyed = nullptr;
+            explicit DestroySentinel(std::atomic<int>* d) : destroyed(d) {}
+            HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+                if (!ppv) return E_POINTER;
+                if (riid == __uuidof(IUnknown)) { *ppv = static_cast<IUnknown*>(this); AddRef(); return S_OK; }
+                *ppv = nullptr;
+                return E_NOINTERFACE;
+            }
+            ULONG STDMETHODCALLTYPE AddRef() override { return refs.fetch_add(1u) + 1u; }
+            ULONG STDMETHODCALLTYPE Release() override {
+                const ULONG r = refs.fetch_sub(1u) - 1u;
+                if (r == 0u) {
+                    if (destroyed) destroyed->fetch_add(1);
+                    delete this;
+                }
+                return r;
+            }
+        };
+        static const GUID kSentinelGuid =
+            {0x91e4b3c0, 0x7a21, 0x4b9d, {0x8e, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77}};
+
+        Microsoft::WRL::ComPtr<ID3D11Device> dev;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+        HRESULT hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_DEBUG,
+            nullptr, 0u, D3D11_SDK_VERSION, dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
+        if (FAILED(hr)) {
+            hr = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0u,
+                nullptr, 0u, D3D11_SDK_VERSION, dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
+        }
+        EXPECT_TRUE(SUCCEEDED(hr) && dev && ctx);
+
+        std::atomic<int> destroyedCount{0};
+        {
+            Microsoft::WRL::ComPtr<ID3D11Query> qDisjoint;
+            Microsoft::WRL::ComPtr<ID3D11Query> qStart;
+            Microsoft::WRL::ComPtr<ID3D11Query> qEnd;
+            D3D11_QUERY_DESC dq{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+            D3D11_QUERY_DESC tq{D3D11_QUERY_TIMESTAMP, 0};
+            EXPECT_TRUE(SUCCEEDED(dev->CreateQuery(&dq, qDisjoint.GetAddressOf())));
+            EXPECT_TRUE(SUCCEEDED(dev->CreateQuery(&tq, qStart.GetAddressOf())));
+            EXPECT_TRUE(SUCCEEDED(dev->CreateQuery(&tq, qEnd.GetAddressOf())));
+
+            for (ID3D11Query* q : {qDisjoint.Get(), qStart.Get(), qEnd.Get()}) {
+                auto* s = new DestroySentinel(&destroyedCount);
+                EXPECT_TRUE(SUCCEEDED(q->SetPrivateDataInterface(kSentinelGuid, s)));
+                s->Release();
+            }
+
+            ctx->Begin(qDisjoint.Get());
+            ctx->End(qStart.Get());
+            ctx->End(qEnd.Get());
+            ctx->End(qDisjoint.Get());
+            ctx->Flush();
+
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dData{};
+            HRESULT pollHr = S_FALSE;
+            for (int tries = 0; tries < 200; ++tries) {
+                pollHr = ctx->GetData(qDisjoint.Get(), &dData, sizeof(dData), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                if (pollHr == S_OK) break;
+                SwitchToThread();
+            }
+            EXPECT_TRUE(pollHr == S_OK);
+            qDisjoint.Reset();
+            qStart.Reset();
+            qEnd.Reset();
+        }
+        ctx->ClearState();
+        ctx->Flush();
+        EXPECT_TRUE(destroyedCount.load() == 3);
+    }
+#endif
 
     std::cout << "All gpu_pass_profiler checks passed successfully\n";
     return 0;

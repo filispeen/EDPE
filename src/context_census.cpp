@@ -1741,14 +1741,109 @@ static DXGI_FORMAT s_hud_merged_hdr_format = DXGI_FORMAT_UNKNOWN;
 static ID3D11Resource* s_hud_merged_hdr_source_res = nullptr;
 static unsigned long long s_hud_merged_hdr_frame = ~0ull;
 
+// GPU-09: Single unified per-frame D3D11_QUERY_TIMESTAMP_DISJOINT domain shared by
+// GpuPassTimer, Gpu01HardwareTimer, and Gpu05ShadowCascadeProbe.
+struct UnifiedGpuDisjointDomain {
+    static constexpr uint32_t kRingSize = 4u;
+
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* activeContext = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11Query> disjoint[kRingSize]{};
+    edpe::DisjointClockRing<kRingSize> ring{};
+
+    void reset() {
+        for (auto& q : disjoint) {
+            q.Reset();
+        }
+        ring.reset();
+        device = nullptr;
+        activeContext = nullptr;
+    }
+
+    bool ensureInit(ID3D11Device* dev) {
+        if (!dev) return false;
+        if (device != dev) {
+            reset();
+            D3D11_QUERY_DESC dq{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+            for (auto& q : disjoint) {
+                if (FAILED(dev->CreateQuery(&dq, &q))) {
+                    reset();
+                    return false;
+                }
+            }
+            device = dev;
+        }
+        return true;
+    }
+
+    void poll(ID3D11DeviceContext* ctx) {
+        if (!ctx) return;
+        uint32_t idx = 0u;
+        while (ring.peekPendingResolve(idx)) {
+            if (!disjoint[idx]) {
+                ring.markResolved(idx, true, 0u);
+                continue;
+            }
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dData{};
+            if (ctx->GetData(disjoint[idx].Get(), &dData, sizeof(dData), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+                break;
+            }
+            ring.markResolved(idx, dData.Disjoint != FALSE || dData.Frequency == 0u, dData.Frequency);
+        }
+    }
+
+    bool ensureFrameOpen(ID3D11DeviceContext* ctx, ID3D11Device* dev, uint8_t consumerBit,
+                         uint32_t& outSlotIdx, uint64_t& outToken) {
+        if (!ctx || !dev) return false;
+        if (!ensureInit(dev)) return false;
+        poll(ctx);
+        if (ring.hasOpenFrame() && activeContext != ctx) {
+            return false;
+        }
+        bool needBegin = false;
+        if (!ring.ensureOpen(consumerBit, outSlotIdx, outToken, needBegin)) {
+            return false;
+        }
+        if (needBegin) {
+            activeContext = ctx;
+            ctx->Begin(disjoint[outSlotIdx].Get());
+        }
+        return true;
+    }
+
+    void endFrame() {
+        uint32_t idx = 0u;
+        if (ring.closeFrame(idx)) {
+            if (activeContext && disjoint[idx]) {
+                activeContext->End(disjoint[idx].Get());
+            }
+            activeContext = nullptr;
+        }
+    }
+
+    edpe::DisjointPollState querySlot(uint32_t slotIdx, uint64_t expectedToken, uint64_t& outFrequency) const noexcept {
+        return ring.querySlot(slotIdx, expectedToken, outFrequency);
+    }
+
+    void releaseConsumer(uint32_t slotIdx, uint64_t expectedToken, uint8_t consumerBit) noexcept {
+        ring.releaseConsumer(slotIdx, expectedToken, consumerBit);
+    }
+
+    void releaseAllForConsumer(uint8_t consumerBit) noexcept {
+        ring.releaseAllForConsumer(consumerBit);
+    }
+};
+static UnifiedGpuDisjointDomain s_gpu_disjoint_domain;
+
 struct GpuPassTimer {
     static constexpr uint32_t kRingSize = 4;
     static constexpr uint32_t kZoneCount = static_cast<uint32_t>(edpe::GpuProfileZone::Count);
 
     struct FrameQueries {
-        Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
         Microsoft::WRL::ComPtr<ID3D11Query> start[kZoneCount];
         Microsoft::WRL::ComPtr<ID3D11Query> end[kZoneCount];
+        uint32_t disjointSlotIdx = 0u;
+        uint64_t disjointToken = 0u;
         uint32_t startedMask = 0;
         uint32_t activeMask = 0;
         unsigned long long frameId = ~0ull;
@@ -1764,12 +1859,14 @@ struct GpuPassTimer {
     uint32_t inFlight = 0;
 
     void reset() {
+        s_gpu_disjoint_domain.releaseAllForConsumer(edpe::kGpuTimerConsumerPass);
         for (auto& slot : ring) {
-            slot.disjoint.Reset();
             for (uint32_t z = 0; z < kZoneCount; ++z) {
                 slot.start[z].Reset();
                 slot.end[z].Reset();
             }
+            slot.disjointSlotIdx = 0u;
+            slot.disjointToken = 0u;
             slot.startedMask = 0;
             slot.activeMask = 0;
             slot.frameId = ~0ull;
@@ -1785,13 +1882,8 @@ struct GpuPassTimer {
         if (!dev) return false;
         if (device != dev) {
             reset();
-            D3D11_QUERY_DESC dq{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
             D3D11_QUERY_DESC tq{D3D11_QUERY_TIMESTAMP, 0};
             for (auto& slot : ring) {
-                if (FAILED(dev->CreateQuery(&dq, &slot.disjoint))) {
-                    reset();
-                    return false;
-                }
                 for (uint32_t z = 0; z < kZoneCount; ++z) {
                     if (FAILED(dev->CreateQuery(&tq, &slot.start[z])) ||
                         FAILED(dev->CreateQuery(&tq, &slot.end[z]))) {
@@ -1807,14 +1899,16 @@ struct GpuPassTimer {
 
     void harvest(ID3D11DeviceContext* ctx) {
         if (!ctx) return;
+        s_gpu_disjoint_domain.poll(ctx);
         while (inFlight > 0) {
             auto& slot = ring[readIdx];
-            if (!slot.submitted || !slot.disjoint) break;
-            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dData{};
-            if (ctx->GetData(slot.disjoint.Get(), &dData, sizeof(dData), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+            if (!slot.submitted) break;
+            uint64_t frequency = 0u;
+            const auto dState = s_gpu_disjoint_domain.querySlot(slot.disjointSlotIdx, slot.disjointToken, frequency);
+            if (dState == edpe::DisjointPollState::kPending) {
                 break;
             }
-            if (!dData.Disjoint && dData.Frequency > 0) {
+            if (dState == edpe::DisjointPollState::kValid && frequency > 0u) {
                 double zoneMs[kZoneCount]{};
                 bool allReady = true;
                 for (uint32_t z = 0; z < kZoneCount; ++z) {
@@ -1826,12 +1920,14 @@ struct GpuPassTimer {
                         break;
                     }
                     if (t1 >= t0) {
-                        zoneMs[z] = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(dData.Frequency);
+                        zoneMs[z] = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(frequency);
                     }
                 }
                 if (!allReady) break;
                 edpe::Profiler::instance().submitGpuSample(zoneMs);
             }
+            s_gpu_disjoint_domain.releaseConsumer(slot.disjointSlotIdx, slot.disjointToken, edpe::kGpuTimerConsumerPass);
+            slot.disjointToken = 0u;
             slot.submitted = false;
             slot.startedMask = 0;
             slot.activeMask = 0;
@@ -1841,17 +1937,27 @@ struct GpuPassTimer {
     }
 
     void beginZone(ID3D11DeviceContext* ctx, ID3D11Device* dev, edpe::GpuProfileZone zone) {
-        if (!edpe::Profiler::instance().isEnabled() || !ctx || !dev) return;
+        const bool profEnabled = edpe::Profiler::instance().isEnabled();
+        if (!profEnabled || !ctx || !dev) return;
+        const bool devMode = edpe::Config::instance().isDevModeEnabled();
+        const uint64_t frameSeq = last_present_frame.load(std::memory_order_relaxed);
+        if (!edpe::shouldSampleGpuTimersThisFrame(frameSeq, devMode, profEnabled)) return;
         if (!ensureInit(dev)) return;
         harvest(ctx);
         auto& slot = ring[writeIdx];
         if (!slot.open) {
             if (slot.submitted || inFlight >= kRingSize) return;
+            uint32_t dSlot = 0u;
+            uint64_t dToken = 0u;
+            if (!s_gpu_disjoint_domain.ensureFrameOpen(ctx, dev, edpe::kGpuTimerConsumerPass, dSlot, dToken)) {
+                return;
+            }
+            slot.disjointSlotIdx = dSlot;
+            slot.disjointToken = dToken;
             slot.startedMask = 0;
             slot.activeMask = 0;
             slot.open = true;
             activeContext = ctx;
-            ctx->Begin(slot.disjoint.Get());
         } else if (activeContext != ctx) {
             return;
         }
@@ -1871,15 +1977,19 @@ struct GpuPassTimer {
         slot.activeMask |= (1u << zi);
     }
 
-    void endFrame() {
+    void closeOpenFrame() {
         auto& slot = ring[writeIdx];
         if (!slot.open || !activeContext) return;
-        activeContext->End(slot.disjoint.Get());
         slot.open = false;
         slot.submitted = true;
         activeContext = nullptr;
         writeIdx = (writeIdx + 1) % kRingSize;
         ++inFlight;
+    }
+
+    void endFrame() {
+        closeOpenFrame();
+        s_gpu_disjoint_domain.endFrame();
     }
 };
 static GpuPassTimer s_gpu_pass_timer;
@@ -1917,9 +2027,10 @@ struct Gpu01HardwareTimer {
     };
 
     struct FrameSlot {
-        Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
         Microsoft::WRL::ComPtr<ID3D11Query> ts[kMaxTimestamps];
         Span spans[kMaxSpans]{};
+        uint32_t disjointSlotIdx = 0u;
+        uint64_t disjointToken = 0u;
         uint16_t tsCursor = 0u;
         uint16_t spanCount = 0u;
         uint32_t droppedSpans = 0u;
@@ -1944,11 +2055,13 @@ struct Gpu01HardwareTimer {
     UINT64 harvestTsVals[kMaxTimestamps]{};
 
     void reset() {
+        s_gpu_disjoint_domain.releaseAllForConsumer(edpe::kGpuTimerConsumerGpu01);
         for (auto& slot : ring) {
-            slot.disjoint.Reset();
             for (uint16_t i = 0; i < kMaxTimestamps; ++i) {
                 slot.ts[i].Reset();
             }
+            slot.disjointSlotIdx = 0u;
+            slot.disjointToken = 0u;
             slot.tsCursor = 0u;
             slot.spanCount = 0u;
             slot.droppedSpans = 0u;
@@ -1968,13 +2081,8 @@ struct Gpu01HardwareTimer {
         if (!dev) return false;
         if (device != dev) {
             reset();
-            D3D11_QUERY_DESC dq{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
             D3D11_QUERY_DESC tq{D3D11_QUERY_TIMESTAMP, 0};
             for (auto& slot : ring) {
-                if (FAILED(dev->CreateQuery(&dq, &slot.disjoint))) {
-                    reset();
-                    return false;
-                }
                 for (uint16_t i = 0; i < kMaxTimestamps; ++i) {
                     if (FAILED(dev->CreateQuery(&tq, &slot.ts[i]))) {
                         reset();
@@ -2008,14 +2116,17 @@ struct Gpu01HardwareTimer {
 
     void harvest(ID3D11DeviceContext* ctx) {
         if (!ctx) return;
+        s_gpu_disjoint_domain.poll(ctx);
         while (inFlight > 0u) {
             auto& slot = ring[readIdx];
-            if (!slot.submitted || !slot.disjoint) break;
-            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dData{};
-            if (ctx->GetData(slot.disjoint.Get(), &dData, sizeof(dData), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+            if (!slot.submitted) break;
+            uint64_t frequency = 0u;
+            const auto dState = s_gpu_disjoint_domain.querySlot(slot.disjointSlotIdx, slot.disjointToken, frequency);
+            if (dState == edpe::DisjointPollState::kPending) {
                 break;
             }
-            if (!dData.Disjoint && dData.Frequency > 0 && slot.frameEndIdx > 0u && slot.frameEndIdx < kMaxTimestamps) {
+            if (dState == edpe::DisjointPollState::kValid && frequency > 0u &&
+                slot.frameEndIdx > 0u && slot.frameEndIdx < kMaxTimestamps) {
                 bool allReady = true;
                 const uint16_t needed = static_cast<uint16_t>(slot.frameEndIdx + 1u);
                 for (uint16_t i = 0; i < needed; ++i) {
@@ -2025,7 +2136,7 @@ struct Gpu01HardwareTimer {
                     }
                 }
                 if (!allReady) break;
-                const double toMs = 1000.0 / static_cast<double>(dData.Frequency);
+                const double toMs = 1000.0 / static_cast<double>(frequency);
                 const double frameMs = (harvestTsVals[slot.frameEndIdx] >= harvestTsVals[0])
                     ? static_cast<double>(harvestTsVals[slot.frameEndIdx] - harvestTsVals[0]) * toMs
                     : 0.0;
@@ -2038,6 +2149,8 @@ struct Gpu01HardwareTimer {
                     }
                 }
             }
+            s_gpu_disjoint_domain.releaseConsumer(slot.disjointSlotIdx, slot.disjointToken, edpe::kGpuTimerConsumerGpu01);
+            slot.disjointToken = 0u;
             slot.submitted = false;
             slot.open = false;
             slot.hasOpenRaster = false;
@@ -2059,6 +2172,13 @@ struct Gpu01HardwareTimer {
         auto& slot = ring[writeIdx];
         if (!slot.open) {
             if (slot.submitted || inFlight >= kRingSize) return false;
+            uint32_t dSlot = 0u;
+            uint64_t dToken = 0u;
+            if (!s_gpu_disjoint_domain.ensureFrameOpen(ctx, dev.Get(), edpe::kGpuTimerConsumerGpu01, dSlot, dToken)) {
+                return false;
+            }
+            slot.disjointSlotIdx = dSlot;
+            slot.disjointToken = dToken;
             slot.tsCursor = 0u;
             slot.spanCount = 0u;
             slot.droppedSpans = 0u;
@@ -2066,7 +2186,6 @@ struct Gpu01HardwareTimer {
             slot.hasOpenRaster = false;
             slot.open = true;
             activeContext = ctx;
-            ctx->Begin(slot.disjoint.Get());
             ctx->End(slot.ts[0].Get());
             slot.tsCursor = 1u;
             return true;
@@ -2269,23 +2388,25 @@ struct Gpu01HardwareTimer {
         }
     }
 
+    void closeOpenFrame() {
+        auto& slot = ring[writeIdx];
+        if (!slot.open || !activeContext) return;
+        closeOpenRaster(activeContext, slot);
+        if (slot.tsCursor < kMaxTimestamps) {
+            slot.frameEndIdx = slot.tsCursor++;
+            activeContext->End(slot.ts[slot.frameEndIdx].Get());
+        }
+        slot.open = false;
+        slot.submitted = true;
+        activeContext = nullptr;
+        writeIdx = (writeIdx + 1u) % kRingSize;
+        ++inFlight;
+    }
+
     void onFrameEnd(ID3D11DeviceContext* ctx, unsigned long long frame) {
         const bool active = edpe::Config::instance().isDevModeEnabled() && edpe::Profiler::instance().isEnabled();
         s_gpu01_timer_active.store(active, std::memory_order_relaxed);
-        auto& slot = ring[writeIdx];
-        if (slot.open && activeContext) {
-            closeOpenRaster(activeContext, slot);
-            if (slot.tsCursor < kMaxTimestamps) {
-                slot.frameEndIdx = slot.tsCursor++;
-                activeContext->End(slot.ts[slot.frameEndIdx].Get());
-            }
-            activeContext->End(slot.disjoint.Get());
-            slot.open = false;
-            slot.submitted = true;
-            activeContext = nullptr;
-            writeIdx = (writeIdx + 1u) % kRingSize;
-            ++inFlight;
-        }
+        closeOpenFrame();
         if (ctx && inFlight > 0u) {
             harvest(ctx);
         }
@@ -2395,9 +2516,10 @@ struct Gpu05ShadowCascadeProbe {
     };
 
     struct FrameSlot {
-        Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
         Microsoft::WRL::ComPtr<ID3D11Query> ts[kMaxTimestamps];
         Span spans[kMaxSpans]{};
+        uint32_t disjointSlotIdx = 0u;
+        uint64_t disjointToken = 0u;
         uint16_t tsCursor = 0u;
         uint16_t spanCount = 0u;
         bool open = false;
@@ -2420,11 +2542,13 @@ struct Gpu05ShadowCascadeProbe {
     UINT64 harvestTsVals[kMaxTimestamps]{};
 
     void releaseQueries() {
+        s_gpu_disjoint_domain.releaseAllForConsumer(edpe::kGpuTimerConsumerGpu05);
         for (auto& slot : ring) {
-            slot.disjoint.Reset();
             for (uint16_t i = 0u; i < kMaxTimestamps; ++i) {
                 slot.ts[i].Reset();
             }
+            slot.disjointSlotIdx = 0u;
+            slot.disjointToken = 0u;
             slot.tsCursor = 0u;
             slot.spanCount = 0u;
             slot.open = false;
@@ -2450,14 +2574,8 @@ struct Gpu05ShadowCascadeProbe {
             releaseQueries();
             device = dev;
             queryInitFailed = false;
-            D3D11_QUERY_DESC dq{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
             D3D11_QUERY_DESC tq{D3D11_QUERY_TIMESTAMP, 0};
             for (auto& slot : ring) {
-                if (FAILED(dev->CreateQuery(&dq, &slot.disjoint))) {
-                    releaseQueries();
-                    queryInitFailed = true;
-                    return false;
-                }
                 for (uint16_t i = 0u; i < kMaxTimestamps; ++i) {
                     if (FAILED(dev->CreateQuery(&tq, &slot.ts[i]))) {
                         releaseQueries();
@@ -2472,14 +2590,16 @@ struct Gpu05ShadowCascadeProbe {
 
     void harvest(ID3D11DeviceContext* ctx) {
         if (!ctx) return;
+        s_gpu_disjoint_domain.poll(ctx);
         while (inFlight > 0u) {
             auto& slot = ring[readIdx];
-            if (!slot.submitted || !slot.disjoint) break;
-            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dData{};
-            if (ctx->GetData(slot.disjoint.Get(), &dData, sizeof(dData), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+            if (!slot.submitted) break;
+            uint64_t frequency = 0u;
+            const auto dState = s_gpu_disjoint_domain.querySlot(slot.disjointSlotIdx, slot.disjointToken, frequency);
+            if (dState == edpe::DisjointPollState::kPending) {
                 break;
             }
-            if (dData.Disjoint || dData.Frequency == 0u) {
+            if (dState == edpe::DisjointPollState::kDisjoint || frequency == 0u) {
                 aggregator.recordFrameGpuMs({}, false);
             } else if (slot.spanCount == 0u || slot.tsCursor == 0u) {
                 aggregator.recordFrameGpuMs({0.0, 0.0, 0.0, 0.0}, true);
@@ -2493,7 +2613,7 @@ struct Gpu05ShadowCascadeProbe {
                     }
                 }
                 if (!allReady) break;
-                const double toMs = 1000.0 / static_cast<double>(dData.Frequency);
+                const double toMs = 1000.0 / static_cast<double>(frequency);
                 std::array<double, edpe::gpu05::kShadowCascadeBucketCount> cascadeMs{0.0, 0.0, 0.0, 0.0};
                 for (uint16_t s = 0u; s < slot.spanCount; ++s) {
                     const auto& sp = slot.spans[s];
@@ -2506,6 +2626,8 @@ struct Gpu05ShadowCascadeProbe {
                 }
                 aggregator.recordFrameGpuMs(cascadeMs, true);
             }
+            s_gpu_disjoint_domain.releaseConsumer(slot.disjointSlotIdx, slot.disjointToken, edpe::kGpuTimerConsumerGpu05);
+            slot.disjointToken = 0u;
             slot.submitted = false;
             slot.open = false;
             slot.hasOpenSpan = false;
@@ -2525,12 +2647,18 @@ struct Gpu05ShadowCascadeProbe {
         auto& slot = ring[writeIdx];
         if (!slot.open) {
             if (slot.submitted || inFlight >= kRingSize) return false;
+            uint32_t dSlot = 0u;
+            uint64_t dToken = 0u;
+            if (!s_gpu_disjoint_domain.ensureFrameOpen(ctx, dev.Get(), edpe::kGpuTimerConsumerGpu05, dSlot, dToken)) {
+                return false;
+            }
+            slot.disjointSlotIdx = dSlot;
+            slot.disjointToken = dToken;
             slot.tsCursor = 0u;
             slot.spanCount = 0u;
             slot.hasOpenSpan = false;
             slot.open = true;
             activeContext = ctx;
-            ctx->Begin(slot.disjoint.Get());
             return true;
         }
         return activeContext == ctx;
@@ -2636,17 +2764,19 @@ struct Gpu05ShadowCascadeProbe {
         }
     }
 
-    void onFrameEnd(ID3D11DeviceContext* ctx, unsigned long long frame, bool drawHooksArmed) {
+    void closeOpenFrame() {
         auto& slot = ring[writeIdx];
-        if (slot.open && activeContext) {
-            closeOpenSpan(activeContext, slot);
-            activeContext->End(slot.disjoint.Get());
-            slot.open = false;
-            slot.submitted = true;
-            activeContext = nullptr;
-            writeIdx = (writeIdx + 1u) % kRingSize;
-            ++inFlight;
-        }
+        if (!slot.open || !activeContext) return;
+        closeOpenSpan(activeContext, slot);
+        slot.open = false;
+        slot.submitted = true;
+        activeContext = nullptr;
+        writeIdx = (writeIdx + 1u) % kRingSize;
+        ++inFlight;
+    }
+
+    void onFrameEnd(ID3D11DeviceContext* ctx, unsigned long long frame, bool drawHooksArmed) {
+        closeOpenFrame();
         boundAtlasW = 0u;
         boundAtlasH = 0u;
         if (ctx && inFlight > 0u) {
@@ -16164,6 +16294,7 @@ void tryTemporalUpscale(ID3D11DeviceContext* context, unsigned long long rendere
         s_gpu_pass_timer.reset();
         s_gpu01_pass_timer.reset();
         s_gpu05_probe.reset();
+        s_gpu_disjoint_domain.reset();
         s_gpu05_amortizer.reset();
         mem01ClearAllState();
         s_cam_trace.releaseGpuResources();
@@ -21849,8 +21980,15 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         }
     }
     if (!(flags & DXGI_PRESENT_TEST) && observed_swap_chain == swap_chain) {
-        s_gpu_pass_timer.endFrame();
+        s_gpu_pass_timer.closeOpenFrame();
+        s_gpu01_pass_timer.closeOpenFrame();
+        s_gpu05_probe.closeOpenFrame();
+        s_gpu_disjoint_domain.endFrame();
         ID3D11DeviceContext* endCtx = observed_context.load(std::memory_order_acquire);
+        if (endCtx) {
+            s_gpu_disjoint_domain.poll(endCtx);
+            s_gpu_pass_timer.harvest(endCtx);
+        }
         s_gpu01_pass_timer.onFrameEnd(endCtx, frame);
         s_gpu05_probe.onFrameEnd(endCtx, frame, hud_draw_probe_active.load(std::memory_order_relaxed));
         s_gpu05_amortizer.onFrameEnd(frame);
@@ -22767,8 +22905,10 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     original_dispatch.store(nullptr, std::memory_order_release);
     original_dispatch_indirect.store(nullptr, std::memory_order_release);
     s_gpu01_timer_active.store(false, std::memory_order_release);
+    s_gpu_pass_timer.reset();
     s_gpu01_pass_timer.reset();
     s_gpu05_probe.reset();
+    s_gpu_disjoint_domain.reset();
     s_gpu05_amortizer.reset();
     original_clear_dsv.store(nullptr, std::memory_order_release);
     original_clear_state.store(nullptr, std::memory_order_release);
