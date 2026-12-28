@@ -21186,7 +21186,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                         EdpeLog(L"EDPE: structural stand-down recovered");
                     }
                 } else if (!isPauseMenu && !isLoadingHolo &&
-                           (s_structural_refusal_observed_this_frame || s_consecutive_skipped_frames > 0u)) {
+                           s_structural_refusal_observed_this_frame) {
                     s_structural_standdown.recordOutcome(true, nowMs);
                     if (prevState == edpe::StructuralStandDown::State::kActive &&
                         s_structural_standdown.isStoodDown()) {
@@ -21499,6 +21499,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                     }
                 }
                 if (edpe::UpscalerManager::instance().isReconstructionActive() &&
+                    !s_structural_standdown_active.load(std::memory_order_relaxed) &&
                     jittered_writes_count.load(std::memory_order_relaxed) == 0 &&
                     motion_color_frame == rendered_frame) {
                     static unsigned long long s_last_zero_write_warn = 0;
