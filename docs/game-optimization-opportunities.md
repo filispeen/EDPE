@@ -1,8 +1,9 @@
 # Elite Dangerous: Odyssey optimization catalog for EDPE
 
-- Audit date: 2026-12-24
-- EDPE baseline: `v0.10.1` (`feat/optimizations` / `master` commit `c66a6db`) `[VERIFIED: git log]`
+- Audit date: 2026-12-29
+- EDPE baseline: `v0.10.1` (`feat/optimizations` commit `86dcae3`) `[VERIFIED: git log]`
 - Target game: Elite Dangerous: Odyssey 2D Direct3D 11 renderer on Cobra Engine, 4.5.x branch (verified builds `337337`, `337574`, `337764`) `[VERIFIED: src/station_opt_hooks.h]`
+- Static binary audit provenance: `EliteDangerous64.exe` build `337764` (`PE32+`, `size=104,334,336 B`, `TimeDateStamp=0x6B2311B2`, `SizeOfImage=0x064DC000`, `ImageBase=0x140000000`, `.pdata=256,286` entries) analyzed with `zword 0.2.5` (`commit 913f9cd1616e`, external `--store`) `[VERIFIED: zword]`
 - Target platforms: Windows 10/11 (native D3D11 and the D3D11/D3D12 bridge for FSR 4, XeSS 3, and Frame Generation) and Linux/Proton (DXVK, `vkd3d-shader`, `vkd3d-proton`) `[VERIFIED: STATUS.md, docs/linux-proton-and-renderdoc-research.md]`
 - Related docs: [PLAN.md](https://www.google.com/search?q=..%2FPLAN.md), [STATUS.md](https://www.google.com/search?q=..%2FSTATUS.md), [elite\_dangerous\_optimization\_roadmap.md](https://www.google.com/search?q=elite_dangerous_optimization_roadmap.md), [v0.8.2-optimizations.md](https://www.google.com/search?q=v0.8.2-optimizations.md), [renderdoc-pipeline-analysis.md](https://www.google.com/search?q=renderdoc-pipeline-analysis.md), [runtime\_rva\_resolver\_design.md](https://www.google.com/search?q=runtime_rva_resolver_design.md), [eng01\_runtime\_render\_scale\_design.md](https://www.google.com/search?q=eng01_runtime_render_scale_design.md), [phase-17-low-latency-framework-research.md](https://www.google.com/search?q=phase-17-low-latency-framework-research.md), [phase-18-nvidia-dlss-rr-research.md](https://www.google.com/search?q=phase-18-nvidia-dlss-rr-research.md), [phase-19-mod-compatibility-research.md](https://www.google.com/search?q=phase-19-mod-compatibility-research.md)
 
@@ -44,8 +45,13 @@ Only open items appear here. Shipped subsystems and resolved gates (`ENG-01`, `G
 | `MEM-03` | Cross-platform `IDXGIAdapter::GetDesc` `DedicatedVideoMemory` budget cap | VRAM / Memory | `D3D11/DXGI` | Tier 1 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
 | `MEM-04` | Idle VRAM release for auxiliary `UiLayer`, map-AA, and diagnostic surfaces | VRAM / Memory | `D3D11` | Tier 1 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
 | `ENG-03` | Hardware-tiered `StreamLoad` / `fRes` pool boost and refresh-aware completion pump | Engine / Streaming | `Cobra` | Tier 1 | Win + Proton | `READY_FOR_PROFILING` |
+| `CPU-04` | Extended `StateFilter` (`VS`/`PS`/`CS` CB/SRV/Sampler dedup) and 384-slot null-SRV clear-storm trimming (`0x00510C30`, `0x00511240`) | CPU / D3D11 Overhead | `D3D11` / `Cobra` | Tier 1 | Win + Proton | `CANDIDATE` |
+| `ENG-04` | Time-budgeted `PrePresent` texture mip-streaming upload pump (`0x00513B90` -> `0x005107A0`/`0x00511F80`) and empty `ClearState()` skip | Engine / Streaming | `Cobra` | Tier 1 | Win + Proton | `READY_FOR_PROFILING` |
+| `ENG-05` | Native Cobra `JobSystem` optimization: Main/Render P-core/CCD placement (Phase 1), lifting `<= 8` core / `<= 6` worker clamp & `SRWLOCK`/`CV` wakeup tuning (Phase 2) | Engine / Threading | `Cobra` | Tier 1 | Win + Proton | `READY_FOR_PROFILING` |
 | `CPU-02` | Single-load `Draw*` fast path and structural refusal stand-down | CPU / Hook Overhead | `D3D11` | Tier 2 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
 | `CPU-03` | Split atomic epochs in `ContextShadowState` and DSV-generation memoization | CPU / Hook Overhead | `D3D11` | Tier 2 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
+| `CPU-05` | Per-draw `f3dxEffect::UploadConstantBuffers` (`0x005027B0`) single-thread lock elision and `f3dDescriptorSet::Prepare` (`0x0050EBA0`) active-count zeroing | CPU / Engine Overhead | `Cobra` | Tier 2 | Win + Proton | `RESEARCH_GATE` |
+| `CPU-06` | Decoupled worker-prepared instancing / draw coalescing for linked-list geometry buckets and post-Present `f3dQuery_DX11` (`0x0051FCA0`) poll audit | CPU / Draw Prep | `Cobra` / `D3D11` | Tier 2 | Win + Proton | `RESEARCH_GATE` |
 | `GPU-09` | Unified frame-level `TIMESTAMP_DISJOINT` domain and 1-in-16 overlay sub-sampling | GPU / Telemetry | `D3D11` | Tier 2 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
 | `PRES-04` | Early Per-Monitor DPI awareness (`SetProcessDpiAwarenessContext`) for Windows scaling >100% | Presentation / Scaling | `D3D11/DXGI` | Tier 2 | Win | `IMPLEMENTED (pending live A/B)` |
 | `CULL-01` | Extend `edpe::station_opt` with `GuiFocus` System/Galaxy Map bypass (Phase 1A `IMPLEMENTED (pending live A/B)`) and Concourse/interior culling (Phase 1B `NO-GO`) | Scene Culling | `Cobra` | Tier 2 | Win + Proton | `IMPLEMENTED` (1A, pending live A/B) / `NO-GO` (1B) |
@@ -109,6 +115,54 @@ Only open items appear here. Shipped subsystems and resolved gates (`ENG-01`, `G
   - Pool expansion via `0x006FECC0` is only applied under `_DAT_145ff1a78` critical-section lock (or at `0x006D7AD0` init) if ETW/WPA shows queue-slot starvation.
 - Fail-open, SEH & `GO / NO-GO`: `[Engine] StreamBoost=Auto`, `uniqueness == 1` via `rva_resolver`, `FaultBudget` / `guarded_call` SEH trip, automatic stand-down on HDD / low RAM / resolver mismatch, pass-through stock `RDX[0..1]` on `shutdown()`. `GO` if ETW/WPA (`[UNVERIFIED — потребує ETW/WPA]`) on NVMe at 120-144 Hz in Scene A/E shows faster Concourse/station asset load or fewer traversal hitches with `<= 0%` p99 frame-time regression.
 
+#### `CPU-04`: Extended `StateFilter` (`VS`/`PS`/`CS` CB/SRV/Sampler dedup) and null-SRV clear-storm trimming
+
+- Layer: `D3D11` / `Cobra` | Platform: Windows + Linux/Proton | Status: `CANDIDATE` (static `zword` audit closed on build `337764`).
+- Note on closed `NO-GO` boundary: does **not** reopen `PS`/`RS`/`BS` state filtering (`GPU-02` proved Cobra already caches Shaders, BS, DS/RS, IL/VB, IB in `0x00511240` with `0.0%` redundant binds). Targets **only** descriptor-set binds (`CB`/`SRV`/`Sampler` across `VS`/`PS`/`CS`) and oversized null-SRV clears, which have zero software shadow filtering inside Cobra.
+- Static `zword` findings (`[VERIFIED: zword]`, `EliteDangerous64.exe` build `337764`):
+  - **`f3dDescriptorSet_DX11::Apply` (`RVA=0x00510C30..0x00511238`, `0x608` B):** dispatches via 3 jump tables (`CB_JT 0x005111F0`, `SRV_JT 0x00511208`, `SAMP_JT 0x00511220`) to all 18 D3D11 stage-bind calls (`VS/PS/CS/GS/HS/DS` CB `+0x38/+0x80/+0x238/+0xB0/+0x1F0/+0x210`, SRV `+0xC8/+0x40/+0x218/+0xF8/+0x1D8/+0x1F8`, Sampler `+0xD0/+0x50/+0x230/+0x100/+0x1E8/+0x208`) plus `CSSetUnorderedAccessViews` (`+0x220`). Tracks only the SRV high-water count at `cmdList+0x3F0`; performs **zero** redundancy comparison against currently bound pointers.
+  - **`f3dPipelineState_DX11::Apply` (`RVA=0x00511240..0x005116E6`, `0x4A6` B):** on every RTV change (`dirty & 3`) or Graphics-to-Compute transition (`v1 != r8->field_190`), `memset`s `1024 B` and unconditionally emits **3x 128-slot null SRV unbinds** (`VSSetShaderResources(0, 128, null)`, `PSSetShaderResources(0, 128, null)`, `CSSetShaderResources(0, 128, null)`) plus `CSSetUnorderedAccessViews(0, 8, null)` regardless of how many slots were actually bound.
+  - **Verified `.pdata` `MaskedPattern` anchors (`matches == 1` across `256,286` entries):**
+    - `kCpu05PsoApply` (`0x00511240`, `47` B): `40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 38 FC FF FF 48 81 EC C8 04 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 B0 03 00 00 FF 05`
+- Architecture & invariants:
+  - **Phase 1 (D3D11 layer, zero Cobra hooks):** extend `edpe::ContextShadowState` (`src/context_state_shadow.h`) beyond `PSSetSamplers` (`GPU-02`) to shadow and deduplicate `VS`/`PS`/`CS` Constant Buffers, SRVs, and Samplers (strictly on the Immediate Context thread; invalidate affected ranges on `ClearState`, `ExecuteCommandList(false)`, `OMSetRenderTargets*` hazard unbind, and `CSSetUnorderedAccessViews`).
+  - **Phase 2 (null-SRV clear-storm trim):** track the highest non-null bound SRV slot per stage in `ContextShadowState`; when Cobra emits a `NumViews == 128` all-null unbind call, clamp `NumViews` down to the tracked high-water slot (skipping the call entirely when `highWater == 0`).
+  - **Compatibility note:** verify D3D11 hazard-free aliasing (never keep stale SRV bindings alive across an RTV/UAV bind on the same resource — always pass through null unbinds for every slot that *was* non-null).
+- Fail-open & `GO / NO-GO`: gate behind `[Optimizations] StateFilter=1` (separate sub-flags for CB/SRV/NullTrim during A/B). Verify 0 D3D11 Debug Layer warnings/hazards, zero flicker in `UiLayer`/`MotionPass`/`SkinnedMotionTracker`, and measure redundant-bind % plus `CPU` driver-thread reduction (`[HYPOTHESIS: needs profiling]`) in Scenes A/B. `GO` if Scene B CPU frame time improves measurably with 0 Debug Layer errors.
+
+#### `ENG-04`: Time-budgeted `PrePresent` texture mip-streaming upload pump and empty `ClearState()` skip
+
+- Layer: `Cobra` | Platform: Windows + Linux/Proton | Status: `READY_FOR_PROFILING` (static `zword` audit closed on build `337764`).
+- Static `zword` findings (`[VERIFIED: zword]`, `EliteDangerous64.exe` build `337764`):
+  - **Call chain:** `0x00595100` -> `0x0051FE70` -> `0x00513B90` (`0x117` B chained) -> `0x00513030` -> `0x005107A0` (`0x3B2` B) / `0x00511F80` (`0x45` B), executing **every frame immediately before `Present` (`0x00510670`)**.
+  - **Unbounded drain & wasted `ClearState()`:** `0x00513B90` unconditionally acquires a `f3dCommandList_DX11` via `0x0051E860` (which calls `ID3D11DeviceContext::ClearState()` at vtable `+0x370` on the Immediate Context), then drains the **entire** pending mip-resize linked list (`rcx+0x1128`) in an unbounded `while` loop with **zero QPC time budget**, issuing `CreateTexture2D` (`0x0051BE40`) + `CopySubresourceRegion` loops synchronously on the render thread.
+  - **Direct link to prior live evidence:** correlates directly with `MEM-01` Scene E stutter audit (`PID 17844`): `262` `CreateTex2D` spikes (`25.8%` of all `>= 1.0 ms` Cobra spikes, `1.0-4.9 ms` in flight and `42.21 ms` peak at load) `[VERIFIED: Section 4.4 MEM-01]`.
+  - **Verified `.pdata` `MaskedPattern` anchors (`matches == 1` across `256,286` entries):**
+    - `kEng04MipResizeDrain` (`0x00513B90`, `48` B): `40 53 56 57 41 54 41 57 48 83 EC 20 4C 8B F9 4C 8B E2 33 C9 E8 ?? ?? ?? ?? 49 39 87 88 11 00 00 74 1B 49 8D 8F 58 11 00 00 FF 15 ?? ?? ?? ?? 33`
+    - `kEng04MipUploadSub` (`0x005107A0`, `48` B): `48 89 5C 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 70 48 8B 91 D8 00 00 00 4C 8B F1 44 8B 89 E8 00 00 00 4D 8B E0 48 8B 81`
+- Architecture & invariants:
+  - Hook `0x00513B90` via `edpe::rva_resolver` (`matches == 1`). Fast-exit immediately before `0x0051E860` (`ClearState()`) when the pending list (`rcx+0x1128`) is empty.
+  - When non-empty, enforce a QPC deadline budget per frame (e.g., `1.0-2.0 ms` during active gameplay, relaxed during loading transitions) so remaining items stay safely linked for the next frame instead of bursting `4.9 ms`+ before `Present`.
+  - Preserve linked-list head/tail invariants and mutex discipline around `rcx+0x1158` so no texture node is dropped or double-freed. Never bypass or fake `Map(READ)` or `CreateTexture2D` return values.
+- Fail-open & `GO / NO-GO`: `[Engine] TimeBudgetMipDrain=1`, `FaultBudget` / SEH guard, full-drain fallback on `shutdown()` or device reset. `GO` if ETW/WPA + `stutter_probe` in Scene E/A eliminates/amortizes `1.0-4.9 ms` `CreateTex2D` `PrePresent` spikes with zero missing textures or pop-in regression.
+
+#### `ENG-05`: Native Cobra `JobSystem` optimization (affinity, `<= 8` core clamp, and wakeup tuning)
+
+- Layer: `Cobra` | Platform: Windows + Linux/Proton | Status: `READY_FOR_PROFILING` (static `zword` audit closed on build `337764`).
+- Static `zword` findings (`[VERIFIED: zword]`, `EliteDangerous64.exe` build `337764`):
+  - **Hard `<= 8` core / `<= 6` worker clamp:** `JobSystem` ctor (`0x005D5740`, `0x1F4` B), init (`0x005D9CD0`, `0xE5` B), topology builder (`0x005D7150`, `0x2B5` B), and worker spawner (`0x005D74D0`, `0x13D` B) query `GetNativeSystemInfo().dwNumberOfProcessors` and **hard-clamp `if (v8 > 8) v8 = 8`**. The engine allocates 8-entry arrays, initializes 8 bitmasks (`0x01..0x80`), hardcodes an 8-slot search order `{0, 2, 4, 6, 1, 3, 5, 7}`, and only defines 8 stack names `"Worker 1".."Worker 8"` (actual count stored in `g_145FF04E0`). Subtracting Main + Render leaves **`<= 6` workers maximum** on all 12/16/24/32-thread CPUs. Note: `<Threads>` XML (`0x007F6D60`) parses `NumWorkerThreads` clamped `<= 10`, which exceeds `JobSystem`'s `<= 8` array bound.
+  - **No `SetThreadAffinityMask`:** `0x00557000` only stores `rcx[0x11]` in memory; Cobra never pins Main, Render, or worker threads to P-cores or a single V-Cache CCD on hybrid Intel (12th-14th gen / Core Ultra) or AMD X3D CPUs.
+  - **Thundering-herd wakeup:** `JobSystem` idle wait (`0x005D9580`, `0xC2` B) uses a single global `SRWLOCK` + `CONDITION_VARIABLE` (`10 ms` timeout) and wakes workers with exclusive-lock `WakeAllConditionVariable`.
+  - **Verified `.pdata` `MaskedPattern` anchors (`matches == 1` across `256,286` entries):**
+    - `kEng05JobSysCtor` (`0x005D5740`, `48` B): `48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 50 33 F6 48 8B D9 48 89 71 08 48 8B FA 48 89 71 10 8B C6 48 89 71 18 48 89 71 20 48 8B 49 08 48 83 F9`
+    - `kEng05JobSysInit` (`0x005D9CD0`, `48` B): `48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 B9 10 00 00 00 E8 ?? ?? ?? ?? 33 FF 48 8B D8 48 85 C0 74 09 48 89`
+    - `kEng05SpawnWorkers` (`0x005D74D0`, `48` B): `4C 8B DC 56 57 41 54 48 81 EC 00 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 D0 00 00 00 66 0F 6F 05 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48`
+    - `kEng05IdleWait` (`0x005D9580`, `48` B): `48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 83 3D ?? ?? ?? ?? 00 48 8B F1 48 8B 05 ?? ?? ?? ?? 48 8B 59 08 48 8B B8 90 00 00 00 75 42 48 8B CF`
+- Architecture & invariants:
+  - **Phase 1 (low-risk, OS API only, zero Cobra struct changes):** query `GetLogicalProcessorInformationEx` once at init to place the Main thread and single Render thread (`"Application.RenderQueue"`) on distinct physical P-cores (or within the V-Cache CCD on dual-CCD X3D CPUs); leave E-cores / secondary CCD free for OS and worker threads. Optional and strictly opt-in / auto-detected only on asymmetric topologies.
+  - **Phase 2 (high-risk, requires full bitmask/array audit before coding):** lifting the `<= 8` clamp requires auditing every reader of `g_145FF04E0`, every 8-bit `uint8_t` worker mask (`0x01..0x80`), and callers like `RenderOcclusionRasteriseJob` (`0x02841E00`, which already allocates 10 job slots) and `SkinningTask` (`0x001500C0`) — **never** patch the `8` literal in isolation without widening the backing arrays and search order `{0,2,4,6,1,3,5,7}`. Separately benchmark replacing `WakeAllConditionVariable` under exclusive lock with targeted `WakeConditionVariable` / post-unlock wakeup in `0x005D9580`.
+- Fail-open & `GO / NO-GO`: Phase 1 is standalone (reset affinity mask on `shutdown()`). Phase 2 stays gated behind ETW/WPA (`CPU Usage (Precise)` wait/ready-to-run latency + `RenderOcclusionRasteriseJob`/`SkinningTask` worker saturation) in Scenes A/B (`[HYPOTHESIS: needs profiling]`).
+
 ### 2.3 Tier 2 CPU, GPU, presentation, and culling candidates
 
 #### `CPU-02`: Single-load `Draw*` fast path and structural refusal stand-down
@@ -159,6 +213,30 @@ Only open items appear here. Shipped subsystems and resolved gates (`ENG-01`, `G
   - Implemented across [src/cobra_camera_inject.h](../src/cobra_camera_inject.h), [src/station_opt_core.h](../src/station_opt_core.h), [src/station_opt_hooks.h](../src/station_opt_hooks.h), [src/station_opt.h](../src/station_opt.h), and [src/station_opt.cpp](../src/station_opt.cpp): `mapGuiFocus` propagated into `StationStatusSnapshot`, `SyntheticFrameInput`, and `SealInput`; `ReleaseReason::kMapOpen` (`"map_open"`) ordered above `kOnFoot`/`kOriginShift`; `m_skipSunDraw` / `m_skipSunShadowCascade` disabled and `storeGate`/`rigVetoGate`/`producerBGate` + `concourseBurstGate` closed while `mapGuiFocus` is active. Unit-verified in [tests/station_opt_test.cpp](../tests/station_opt_test.cpp) (`testMapGuiFocusBypass`, `854` checks, `0` failures).
 - **Phase 1B (Concourse / Settlement interior culling) — `NO-GO`:**
   - Closed-door/room culling is already handled by Cobra's `MaskedOcclusionCulling`; heuristic prefix/bounds culling of exterior ship nodes in Concourse risks **window popping**, and enabling `RigVeto` without a native `isNpc` flag risks **culling NPCs/players**. Keep `ConcourseDiag` strictly read-only (optionally expanding `ConcoursePrefixCensus::kSlots` from `64` to `256` if `overflow > 0`).
+
+#### `CPU-05`: Per-draw `f3dxEffect::UploadConstantBuffers` lock elision and `f3dDescriptorSet::Prepare` active-count zeroing
+
+- Layer: `Cobra` | Platform: Windows + Linux/Proton | Status: `RESEARCH_GATE` (static `zword` audit closed on build `337764`).
+- Static `zword` findings (`[VERIFIED: zword]`, `EliteDangerous64.exe` build `337764`):
+  - **`f3dxEffect::UploadConstantBuffers` (`RVA=0x005027B0`, `0x34` B chained):** called per draw from `f3dxEffect::Apply` (`0x004F9E10`, TLS-indexed via `gs:[0x58]`). For **every** CB slot on every draw, `0x005027B0` acquires a `CRITICAL_SECTION` (`v17+0xB8`), performs hash lookup `0x004FD500`, and on version mismatch calls `0x0051C800` (`0xDE` B: `Map(WRITE_DISCARD)` + `memcpy` + `Unmap(0x00524350)`).
+  - **`f3dDescriptorSet_DX11::Prepare` (`RVA=0x0050EBA0`, `0x3F` B chained):** when dirty (`+0x68`), unconditionally reserves and zeroes `0x80` (`128`) SRV pointer slots per active shader stage (up to 6 stages = **`6 KB` `memset`**) regardless of the actual slot count at `field_84`.
+  - **Verified `.pdata` `MaskedPattern` anchors (`matches == 1` across `256,286` entries):**
+    - `kCpu05EffectCbUpload` (`0x005027B0`, `48` B): `4C 89 44 24 18 48 89 54 24 10 48 89 4C 24 08 55 48 8D 6C 24 B0 48 81 EC 50 01 00 00 48 8B 41 30 4D 8B D8 33 C9 48 89 4C 24 38 48 39 48 70 0F 86`
+    - `kCpu05DescSetPrep` (`0x0050EBA0`, `48` B): `40 57 48 83 EC 20 80 79 68 00 48 8B F9 0F 84 ?? ?? ?? ?? FF 05 ?? ?? ?? ?? B8 FF FF 00 00 66 89 81 88 00 00 00 33 D2 66 89 81 94 00 00 00 45 33`
+- Hypothesis & gate:
+  - In Cobra's single-Render-Thread model, `v17+0xB8` `CRITICAL_SECTION` acquisitions per draw may be uncontended (pure atomic/TLS overhead) or lightly contended with background streaming; **do not** elide the lock until ETW/WPA proves both thread exclusivity and `>= 0.25 ms/frame` CPU cost across `0x005027B0` + `0x004FD500` in Scene B (`[HYPOTHESIS: needs profiling]`).
+  - Zeroing only `field_84` slots (plus trailing sentinel) in `0x0050EBA0` depends on verifying no caller reads past `field_84` before `field_84` is raised; audit all readers of `descSet+0x84` first.
+
+#### `CPU-06`: Decoupled worker-prepared instancing / draw coalescing and post-Present `f3dQuery_DX11` poll audit
+
+- Layer: `Cobra` / `D3D11` | Platform: Windows + Linux/Proton | Status: `RESEARCH_GATE` (static `zword` audit closed on build `337764`).
+- Static `zword` findings (`[VERIFIED: zword]`, `EliteDangerous64.exe` build `337764`):
+  - **High-level non-instanced geometry loops:** `0x028B6270` -> `0x028B22F0` / `0x028B31F0`, `0x036C4CD0` -> `0x0375CF30`, `0x036EF220` -> `0x036ED800`, and `0x03725810` iterate linked lists **per object**, calling `0x00589270`, `0x005DBB20` (`f3dxEffect::Apply`), `0x00588AF0`, `0x004F9EE0`/`0x004FC9E0`, and `0x0051CBF0` (`DrawIndexed`). These are prime CPU-bound draw-call generators in Odyssey Settlements/Concourse (`2,500-5,000+` draws/frame).
+  - **Post-Present query polling loop:** `0x0051F970` -> `0x0051FCA0` (`0x1C9` B) -> `0x0051EF60` / `0x005204E0` polls 5 query pools under a per-pool `CRITICAL_SECTION`, executing nested `while (minFrame <= maxFrame)` x `for (0..field_10)` calling `GetData(..., D3D11_ASYNC_GETDATA_DONOTFLUSH)`.
+- Hypothesis & gate:
+  - **Producer/consumer draw coalescing (Architecture B):** prepare sorted command descriptors / per-instance transform streams on Cobra worker threads (or an EDPE worker pool fed from read-only snapshot data) and drain them in a tight Immediate-Context loop, batching identical `(mesh, material, PSO)` tuples into `DrawIndexedInstanced` where shader semantics allow. Must preserve exact render-order semantics for transparency and EDPE `SkinnedMotionTracker` / `MotionPass` tracking.
+  - **Query poll audit:** measure `0x0051FCA0` CPU time and lock holds in ETW/WPA (`[HYPOTHESIS: needs profiling]`); only consider capping stale/empty pool scans if `>= 0.10 ms/frame`.
+  - Verdict stays `RESEARCH_GATE` pending ETW/WPA attribution of `0x028B22F0`, `0x028B31F0`, `0x03725810`, `0x0375CF30`, `0x036ED800`, and `0x0051FCA0` in Scene B.
 
 ### 2.4 Tier 3 incremental candidates and research gates
 
@@ -263,11 +341,11 @@ No `[HYPOTHESIS]` candidate enters production code without live profiling under 
 
 | Scene | Location and conditions | Primary load profile | Target candidates |
 | :--- | :--- | :--- | :--- |
-| Scene A: Station Hangar / Concourse | Coriolis/Orbis station: sealed hangar plus Concourse by the panoramic window | Directional CSM (`Pass 06`), `Pass 25-29`, light-grid clustering, GPU-bound presentation queue, UI/HUD, skinned NPCs, VRAM pressure | `ENG-02`, `ENG-03`, `MEM-03`, `MEM-04`, `CPU-02`, `CPU-03`, `GPU-09`, `CULL-01` |
-| Scene B: Powered On-Foot Settlement | Powered Odyssey surface settlement at night or dusk with active spotlights and NPCs | Worst-case CPU draw calls (2,500-5,000+), light-grid clustering, Spot Shadows, SSAO (`Pass 14-16`), Deferred Lighting (`Pass 23-24`), Bloom (`Pass 36-45`) | `ENG-02`, `CPU-02`, `CPU-03`, `CULL-01` |
+| Scene A: Station Hangar / Concourse | Coriolis/Orbis station: sealed hangar plus Concourse by the panoramic window | Directional CSM (`Pass 06`), `Pass 25-29`, light-grid clustering, GPU-bound presentation queue, UI/HUD, skinned NPCs, VRAM pressure | `ENG-02`, `ENG-03`, `ENG-04`, `ENG-05`, `CPU-04`, `MEM-03`, `MEM-04`, `CPU-02`, `CPU-03`, `GPU-09`, `CULL-01` |
+| Scene B: Powered On-Foot Settlement | Powered Odyssey surface settlement at night or dusk with active spotlights and NPCs | Worst-case CPU draw calls (2,500-5,000+), light-grid clustering, Spot Shadows, SSAO (`Pass 14-16`), Deferred Lighting (`Pass 23-24`), Bloom (`Pass 36-45`) | `ENG-02`, `ENG-05`, `CPU-04`, `CPU-05`, `CPU-06`, `CPU-02`, `CPU-03`, `CULL-01` |
 | Scene C: Asteroid Ring (RES) | Dense planetary ring with dust/fog and direct sunlight | Instanced geometry/LOD, `Pass 27` transparent overdraw, `MotionPass`, `ResidualFlow`, `FgDilate` | `CULL-02` |
 | Scene D: Planetary Surface (Atmosphere) | Low flight and landing on a thin-atmosphere planet with dense scatter | Atmospheric raymarching, planetary scatter, far shadow cascade (`Pass 06` Cascade 2), viewmodel MV, SRV depth-tested HUD | `CULL-02` |
-| Scene E: Supercruise and Orbital Glide | Supercruise jump, dark nebula, orbit lines, orbital glide, and settlement landing (15-30 min) | Asset streaming, `Create*`/staging/readback stalls, 8-12 GB VRAM pressure, DPI scaling, orbit lines, space dust, `eval_reset` | `MEM-03`, `MEM-04`, `MEM-05`, `ENG-03`, `PRES-04`, `VIS-03` |
+| Scene E: Supercruise and Orbital Glide | Supercruise jump, dark nebula, orbit lines, orbital glide, and settlement landing (15-30 min) | Asset streaming, `Create*`/staging/readback stalls, 8-12 GB VRAM pressure, DPI scaling, orbit lines, space dust, `eval_reset` | `MEM-03`, `MEM-04`, `MEM-05`, `ENG-03`, `ENG-04`, `PRES-04`, `VIS-03` |
 
 ### 4.2 Tools and mandatory checks
 
@@ -284,9 +362,16 @@ No `[HYPOTHESIS]` candidate enters production code without live profiling under 
      4. **WPA RVA mapping without public PDBs:** open `.etl` in Windows Performance Analyzer (`wpa.exe`), load `Computation -> CPU Usage (Sampled)` and `CPU Usage (Precise)` (plus `Storage -> Disk Usage` / `File I/O` for `ENG-03`), filter `Process = EliteDangerous64.exe`, enable `Address` column, and sum `% Weight` / `Sampled CPU ms/frame` over the verified build `337764` RVA intervals:
         - `ENG-02`: `+0x005853A0..+0x00587F4F` (`LightGridPrepare`), `+0x005961D0..+0x005974D1` (`FragCullExecute`).
         - `ENG-03`: `+0x007F9D90..+0x007F9E56` (`FResRenderPump`), `+0x006F8EE0..+0x006F9595` (`FResQueueProcess`), `+0x006DE420..+0x006DE740` (`FResFinalize`).
+        - `ENG-04`: `+0x00513B90..+0x00513CA7` (`MipResizeDrain`), `+0x005107A0..+0x00510B52` (`MipUploadSub`), `+0x00511F80..+0x00511FC5` (`MipHelper`).
+        - `ENG-05`: `+0x005D9580..+0x005D9642` (`JobSysIdleWait`), `+0x02841E00` (`RenderOcclusionRasteriseJob`), `+0x028ACDD0` (`RenderOcclusionCullJob`), `+0x001500C0` (`SkinningTask`).
+        - `CPU-04` / `CPU-05`: `+0x00510C30..+0x00511238` (`DescriptorSet::Apply`), `+0x00511240..+0x005116E6` (`PipelineState::Apply`), `+0x0050EBA0..+0x0050EBDF` (`DescriptorSet::Prepare`), `+0x005027B0..+0x005027E4` (`Effect::UploadConstantBuffers`), `+0x0051C800..+0x0051C8DE` (`BufferUpload`).
+        - `CPU-06`: `+0x028B22F0`, `+0x028B31F0`, `+0x03725810`, `+0x0375CF30`, `+0x036ED800` (non-instanced geometry draw loops), `+0x0051FCA0..+0x0051FE69` (`QueryPoolPoll`).
      5. **Quantitative `GO / NO-GO` thresholds (`[UNVERIFIED — потребує ETW/WPA]`):**
         - `ENG-02` `GO`: `LightGridPrepare` + `FragCullExecute` CPU cost `>= 0.20 ms/frame` in Scene A/B AND input-key cache hit rate `> 85%` AND `0` self-verify mismatches; otherwise `NO-GO`.
         - `ENG-03` `GO`: measurable asset-load/streaming-stutter reduction (fewer `> 16.6 ms` / `p99` traversal spikes or shorter Concourse/drop load time) on NVMe with `<= 0%` `p99` frame-time regression and `0` deadlocks/queue stalls at 120-144 Hz; otherwise `NO-GO`.
+        - `ENG-04` `GO`: eliminates/amortizes `>= 1.0 ms` `PrePresent` `CreateTex2D` spikes in Scene E/A with zero missing textures or pop-in.
+        - `ENG-05` `GO`: Phase 1 reduces cross-CCD/E-core scheduling jitter (`1% Low` / `p99`); Phase 2 lifts `<= 6` worker cap only if `RenderOcclusionRasteriseJob`/`SkinningTask` saturation justifies widening all 8-bit masks.
+        - `CPU-04` / `CPU-05` / `CPU-06` `GO`: Scene B render-thread CPU reduction `>= 0.25 ms/frame` (or `>= 0.10 ms/frame` for `QueryPoolPoll`) with `0` D3D11 Debug Layer errors.
 5. Pre-PR automated checks:
    - `ctest --test-dir build-ninja --output-on-failure`
    - `python3 tests/check_linux_shaders.py` (plus `--vkd3d` in Linux CI) for any HLSL or DXBC change.
@@ -367,3 +452,81 @@ RTX 3060, `2560x1440` Native DLAA, `VIS-02 R32`, `3072x1024` sun shadow atlas (`
 | Optimizing `EliteDangerous64.exe` AI, physics, networking, or P2P instancing | Out of rendering scope, unreachable from D3D11, and carries crash, desync, and ToS/anti-cheat risk. | `[VERIFIED: PLAN.md §1]` |
 | `CULL-02` `Pass 06` asteroid-ring / planetary-scatter D3D11 culling | Ring asteroids are `0.0%` (`0/122`) of `Pass 06` draws in Scene C (G-Buffer already instanced into `24` draws / `1,063` inst); true planetary scatter in Scene D is `6.94%` (`20/288` draws, `0.53%` tris), and the `161` `C1` draws under universal static-mesh `VS 0x375AE7C20C37CED4` mix buildings/walls/ships (`12..48` idx up to `37x66 px`) with small props so no deterministic filter exists. | `[RENDERDOC: scene_c_asteroid_ring.rdc, scene_d_planetary_scatter.rdc]` |
 | `VIS-03` Orbit-line DXBC shader replacement (`fwidth` PS AA / AMD `LINELIST` hack) | Orbit lines render as `TriangleStrip` expanded quads (`8194` verts, `VS 0x922068CF3AB866A7`), already isolated into `EDPE_UiLayer_HDR`, and vanilla `PS 0x6EEF165A350DA30F` already computes exact analytic cubic `smoothstep(1.0, cb2[1].z, abs(v1.x / v2.w))`. Any `renderScale < 1.0` thickness bloat is solvable via `UiLayer` `cb1[331]` without custom DXBC shaders. | `[RENDERDOC: gameplay_supercruise.rdc EID 3876]` |
+| `MT-DRAW` Architecture A: D3D11 Deferred Contexts (`CreateDeferredContext` / `FinishCommandList` / `ExecuteCommandList`) | Dead code in `EliteDangerous64.exe` (`0` call sites for `CreateDeferredContext`, `FinishCommandList`, `ExecuteCommandList`, and `IID_ID3D10Multithread`); `f3dResource_DX11::Unmap` (`0x00524350`, `125` callers) hardcodes Immediate Context `f3dDevice+0x2048`; single `fRenderGlobalThreadState::Graphics`; `DriverCommandLists=FALSE` on AMD/DXVK; breaks `ContextShadowState`, `UiLayer`, `MotionPass`, and `SkinnedMotionTracker` ordering. See Section 6. | `[VERIFIED: zword, build 337764]` |
+
+## 6. Multi-threaded draw call submission and CPU-bound analysis (`zword` static audit)
+
+Static audit of `EliteDangerous64.exe` (`build 337764`, `TimeDateStamp=0x6B2311B2`, `SizeOfImage=0x064DC000`, `ImageBase=0x140000000`, `.pdata=256,286` entries) via `zword 0.2.5` (`commit 913f9cd1616e`). Purpose: determine whether Cobra Engine's CPU-bound D3D11 draw submission can be spread across additional CPU cores/threads, and document verified D3D11 + EDPE constraints.
+
+### 6.1 Cobra `f3d` DX11 RVA map and dead-code proof
+
+- **D3D11 & DXGI imports (`[VERIFIED: zword]`):**
+  - `d3d11.dll!D3D11CreateDevice`: `IAT RVA=0x04E64C70`, thunk `0x049BE27D`, sole caller `0x0050F6C0` (sites `0x0050F75A`, `0x0050F8B3`).
+  - `dxgi.dll!CreateDXGIFactory1`: `IAT RVA=0x04E64C90`, thunk `0x049BE283`.
+- **Exhaustive dead-code proof for D3D11 multi-threading / Deferred Contexts (`[VERIFIED: zword]`):**
+  - Embedded `.data` D3D11 API diagnostic string table (`0x145F384A0`, `enum_id = idx - 8`) retains unused strings `"CreateDeferredContext"` (`0x145F38510`, enum `0x0E`), `"ExecuteCommandList"` (`0x145F38578`, enum `0x1B`), and `"FinishCommandList"` (`0x145F385C0`, enum `0x24`).
+  - Byte scan of the entire 104 MB image for `IID_ID3D10Multithread` (`00 4e 7e 9b 2c 34 06 41 a1 9f 4f 27 04 f6 89 f0`): **`0` hits**.
+  - Scan across `f3d` (`0x00500000..0x00535000`): **`0` call sites** for `CreateDeferredContext` (vtable `+0xD8` / enum `0x0E`; note `0x00514DD4` is `ID3D11DeviceContext::Begin` enum `0x39` in `f3dFrequencyQuery_DX11.cpp`, and `0x0051EA4E` is `inc dword ptr [rdi+0xD8]`), **`0` call sites** for `ExecuteCommandList` (`+0x1D0` / enum `0x1B`), and **`0` call sites** for `FinishCommandList` (`+0x390` / enum `0x24`).
+
+| Subsystem / Function | RVA / Span | Role & Verified Behavior (`[VERIFIED: zword]`) |
+| :--- | :--- | :--- |
+| `f3dSystem_DX11::CreateDevice` | `0x0050F6C0..0x0050F9F7` (`0x337`) | Sole caller of `D3D11CreateDevice` (`Flags=0`, `SDK=7`, no `SINGLETHREADED`); constructs `f3dDevice_DX11` (`0x00506540`). |
+| `f3dDevice_DX11` ctor | `0x00506540..0x00506A11` (`0x4D1`) | Stores `ID3D11Device*` at `+0x2030` and Immediate `ID3D11DeviceContext*` at `+0x2048`. Calls `CheckFeatureSupport` (`+0x108`) **only** for `D3D11_FEATURE_DOUBLES` (`1`) and `D3D11_FEATURE_D3D11_OPTIONS` (`5`); never queries `D3D11_FEATURE_THREADING` (`0`). |
+| `f3dCommandList_DX11` ctor | `0x005058F0..0x00505BF1` (`0x301`) | Sole caller `0x0051E860`; copies Immediate Context (`f3dDevice+0x2048`) directly into `cmdList+0x268` and `AddRef`s it; never calls `CreateDeferredContext`. |
+| `f3dCommandListPool::Acquire` | `0x0051E860..0x0051E86A` (chained) | Acquires/creates `f3dCommandList_DX11`, resets software caches (`0x005229F0`, `0x00522890`), and calls **`ID3D11DeviceContext::ClearState()` (`+0x370`)** on the Immediate Context. |
+| `Close` / `Submit` / `Flush` | `0x0051D120` / `0x00523E50` / `0x0051DE80` | Software state reset (`0x00515D80`), push to `f3dCommandQueue_DX11` under `CRITICAL_SECTION`, recycle to pool (`0x00523B60`). Zero `FinishCommandList`/`ExecuteCommandList`. |
+| Draw / Dispatch wrappers | `0x0051CB40` (`Draw`), `0x0051CBF0` (`DrawIndexed`), `0x0051CCB0` (`DrawIndexedInstanced`), `0x0051CD70` (`DrawIndexedInstancedIndirect`), `0x0051CE90` (`DrawInstanced`), `0x0051C8E0` (`Dispatch`), `0x0051CA00` (`DispatchIndirect`) | All call `FlushState` (`0x00511C70`) then invoke `cmdList+0x268` directly on the Immediate Context. |
+| `FlushState` | `0x00511C70..0x00511ED5` (`0x265`) | Calls `0x00511240` (`f3dPipelineState_DX11::Apply`) if `(dirty & 0xFBFFFF) != 0` and `0x00510C30` (`f3dDescriptorSet_DX11::Apply`) if `dirty & 0x40000`. |
+| `f3dPipelineState_DX11::Apply` | `0x00511240..0x005116E6` (`0x4A6`) | Caches Shaders (`0x00523730`), BS (`0x00523120`), DS/RS (`0x00523500`), IL/VB (`0x00523C10`), IB (`+0xE0`). On RTV change (`dirty & 3`) or Graphics<->Compute switch (`v1 != r8->field_190`), `memset`s `1024 B` and emits **3x 128-slot null SRV unbinds** + `CSSetUnorderedAccessViews(0, 8, null)`. |
+| `f3dDescriptorSet_DX11::Prepare` | `0x0050EBA0..0x0050EBDF` (chained) | When dirty (`+0x68`), zeroes `0x80` (`128`) SRV slots per active stage (up to 6 stages = `6 KB` `memset`) ignoring `field_84`. |
+| `f3dDescriptorSet_DX11::Apply` | `0x00510C30..0x00511238` (`0x608`) | Calls `0x0050EBA0`, dispatches 3 jump tables (`CB_JT 0x005111F0`, `SRV_JT 0x00511208`, `SAMP_JT 0x00511220`) to all 18 stage-bind calls + UAV `+0x220` with zero redundancy filtering (only SRV high-water count at `cmdList+0x3F0`). |
+| `f3dResource_DX11::Map` / `Unmap` | `0x00510200..0x00510445` (`0x0051F280`) / `0x00524350..0x0052442C` | `Map` uses `cmdList+0x268` (`WRITE_DISCARD` when dynamic bit `0x8` set; retries after `Flush()` only on `E_OUTOFMEMORY`). **`Unmap` (`0x00524350`, `125` callers) hardcodes `f3dDevice+0x2048` (Immediate Context)**, ignoring command lists. |
+| `f3dxEffect::Apply` / `UploadCB` / `BufferUpload` | `0x004F9E10` / `0x005027B0` / `0x0051C800` | TLS-indexed (`gs:[0x58]`); acquires `CRITICAL_SECTION` (`v17+0xB8`), hashes via `0x004FD500`, and on mismatch runs `Map(WRITE_DISCARD)` + `memcpy` + `Unmap(0x00524350)`. |
+| `fRenderGlobalThreadState::Graphics` | `0x006C2270` -> `0x0057F3A0` -> `0x00589500` (`0x0058C180`) | Single global graphics state (`0x1E0 B`) acquiring one `f3dCommandList_DX11`; `0x0059AAC0` (from `0x006C2460`) submits it in `0x00595100`. |
+| `PrePresent` mip-resize drain | `0x00595100` -> `0x0051FE70` -> `0x00513B90` -> `0x00513030` -> `0x005107A0` / `0x00511F80` | Unbounded `while` loop over `rcx+0x1128` before `Present` (`0x00510670`); calls `0x0051E860` (`ClearState()`), `CreateTexture2D` (`0x0051BE40`), and `CopySubresourceRegion`. |
+| Post-Present query poll | `0x0051F970` -> `0x0051FCA0` -> `0x0051EF60` / `0x005204E0` | Polls 5 pools under per-pool `CRITICAL_SECTION`: nested `while (minFrame <= maxFrame)` x `for (0..field_10)` calling `GetData(..., DONOTFLUSH)`. |
+| `Application::Init` & `<Threads>` XML | `0x007F3ED0` (`0xE84`) / `0x007F6D60` (`0x2E` chained) | Parses `RenderThreadStackSize`, `WorkerThreadStackSize`, `NumWorkerThreads` (`<= 10`), `RenderJobQueueSize`, `KernelJobQueueSize`, `MinSpareCores`, `OverThreads`, `OptimiseForPerformance`, `PerformanceScaling`, `UseThreadPriorities`, `Sleep`, `bypass`. Creates `"Application.KernelQueue"` (Main, mask `1`), `"Application.RenderQueue"` (single `"Render"` thread), `SubscriberCollection_MT` (`Workers \| Main`), `SubscriberCollection_RT` (`Workers \| Render`). |
+| `JobSystem` & workers | `0x005D5740` / `0x005D9CD0` / `0x005D7150` / `0x005D74D0` / `0x005D6940` / `0x005D9580` | Hard-clamps `dwNumberOfProcessors <= 8` (`<= 6` workers after Main+Render); 8-bit masks `0x01..0x80`, search order `{0,2,4,6,1,3,5,7}`, `"Worker 1".."Worker 8"` (`g_145FF04E0`). `0x005D9580` uses global `SRWLOCK`+`CONDITION_VARIABLE` (`10 ms`) + exclusive-lock `WakeAllConditionVariable`. No `SetThreadAffinityMask` (`0x00557000` only writes `rcx[0x11]`). |
+| Non-instanced draw loops | `0x028B6270` -> `0x028B22F0` / `0x028B31F0`; `0x036C4CD0` -> `0x0375CF30`; `0x036EF220` -> `0x036ED800`; `0x03725810` | Per-object linked-list walks calling `0x00589270`, `0x005DBB20` (`f3dxEffect::Apply`), `0x00588AF0`, `0x004F9EE0`/`0x004FC9E0`, and `0x0051CBF0` (`DrawIndexed`). |
+| Parallel occlusion & skinning | `0x02841E00`, `0x028ACDD0`, `0x001500C0` | `RenderOcclusionRasteriseJob` (allocates 10 job slots, reads `g_145FF04E0`), `RenderOcclusionCullJob`, `SkinningTask`. |
+
+Verified `.pdata` `MaskedPattern` anchors for multi-threading analysis (`matches == 1` across `256,286` entries `[VERIFIED: zword/PE scan]`):
+- `kMtCmdListCtor` (`0x005058F0`, `48` B): `48 89 5C 24 18 55 56 57 48 83 EC 20 4C 89 49 38 48 8D 05 ?? ?? ?? ?? 33 ED 0F 57 C0 89 69 08 49 8B D8 48 89 01 48 8B F9 8B 44 24 60 8B F5 89 41`
+- `kMtResourceUnmap` (`0x00524350`, `48` B): `48 89 5C 24 10 57 48 83 EC 20 4C 8B 91 50 01 00 00 48 8B F9 44 8B 81 68 01 00 00 4D 85 D2 48 8B DA 48 8B 91 40 01 00 00 B9 10 00 00 00 49 8D 82`
+
+### 6.2 Per-draw CPU bottleneck anatomy
+
+On every non-instanced draw in Odyssey Concourse/Settlements (`2,500-5,000+` draws/frame), Cobra's **single Render Thread** executes the following serial chain (`[VERIFIED: zword]`):
+1. Linked-list object traversal (`0x028B22F0` / `0x028B31F0` / `0x03725810` / `0x0375CF30` / `0x036ED800`).
+2. `f3dxEffect::Apply` (`0x004F9E10`) -> per-CB-slot `CRITICAL_SECTION` lock (`v17+0xB8`) + hash lookup (`0x004FD500`) + on miss `Map(WRITE_DISCARD)` + `memcpy` + Immediate-Context `Unmap` (`0x00524350`).
+3. `FlushState` (`0x00511C70`):
+   - `f3dPipelineState_DX11::Apply` (`0x00511240`) — already skips redundant PS/RS/BS/DS/IL/VB/IB, but emits **3x 128-slot null SRV clears** + 1 KB `memset` on every RTV or Graphics<->Compute transition.
+   - `f3dDescriptorSet_DX11::Prepare` (`0x0050EBA0`) — zeroes `128` SRV slots per active stage (up to `6 KB` `memset`) when dirty.
+   - `f3dDescriptorSet_DX11::Apply` (`0x00510C30`) — emits raw D3D11 `CB`/`SRV`/`Sampler` binds across up to 6 stages with **no** redundancy filter.
+4. Direct Immediate-Context `ID3D11DeviceContext::Draw*` (`cmdList+0x268`).
+
+### 6.3 Architecture comparison and verdicts
+
+| Architecture | Mechanism | Target Bottleneck | Risk & Complexity | Expected ROI (`[HYPOTHESIS]`) | Verdict |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **A: D3D11 Deferred Contexts** | Worker threads record `ID3D11CommandList` via `CreateDeferredContext` + `FinishCommandList`; Render Thread calls `ExecuteCommandList` | Split `ID3D11DeviceContext` API calls across cores | **Extreme**: zero game support, hardcoded Immediate `Unmap`, `DriverCommandLists=FALSE` on AMD/DXVK, breaks EDPE pass ordering | Negative on AMD/DXVK and single-thread lock contention; fragile even on NVIDIA | **`NO-GO`** |
+| **B: Decoupled Producer/Consumer & Immediate-Context Trim** | Eliminate redundant Immediate-Context work (`CPU-04`, `CPU-05`) + worker-prepare sorted/coalesced instancing buffers drained on Immediate Context (`CPU-06`) | API bind spam, clear storms, CB lock/zeroing overhead, per-object linked-list draw count | **Low–Medium**: Phase 1 (`CPU-04`) is pure D3D11 vtable; `CPU-05`/`CPU-06` gated by ETW/WPA | High on **all** vendors (NVIDIA, AMD, Intel, DXVK/Proton) with zero Deferred Context penalties | **`CANDIDATE` (`CPU-04`) / `RESEARCH_GATE` (`CPU-05`, `CPU-06`)** |
+| **C: Native Cobra `JobSystem` Tuning** | Phase 1: OS thread affinity (Main/Render on distinct P-cores / V-Cache CCD). Phase 2: lift `<= 8` core / `<= 6` worker clamp and fix `SRWLOCK`/`CV` thundering herd (`ENG-05`) | Scheduling jitter, hybrid/CCD latency, worker starvation for occlusion/skinning jobs | **Low** (Phase 1 OS API) / **High** (Phase 2 widening 8-bit masks) | Improves `1% Low` / `p99` and parallel culling/skinning throughput without touching D3D11 | **`READY_FOR_PROFILING` (`ENG-05`)** |
+
+- **Why Architecture A is `NO-GO`:** Cobra's `f3d` renderer contains **zero** Deferred Context infrastructure despite retaining `.data` diagnostic strings. Retrofitting `CreateDeferredContext` from outside via EDPE requires rewriting `f3dCommandList_DX11` (`0x005058F0`), fixing `125` call sites of `f3dResource_DX11::Unmap` (`0x00524350`, hardcoded to `f3dDevice+0x2048`), splitting `fRenderGlobalThreadState::Graphics` (`0x1E0 B` singleton) into thread-local shadow caches, providing per-thread dynamic CB/VB ring pools, and risking worse performance under `ID3D10Multithread` or `DriverCommandLists=FALSE`.
+- **Why Architecture B + C is the viable path:** Shaving redundant binds and 384-slot null clears (`CPU-04`), eliminating unbounded `PrePresent` mip drains (`ENG-04`), placing Main/Render on optimal cores (`ENG-05` Phase 1), and evaluating `CPU-05`/`CPU-06` via ETW/WPA delivers cross-vendor CPU-bound relief while keeping EDPE's Immediate-Context invariants intact.
+
+### 6.4 D3D11 threading contract and EDPE invariant compatibility matrix
+
+| Constraint / EDPE Subsystem | Impact of Arch A (Deferred Contexts) | Impact of Arch B (`CPU-04..06`) & Arch C (`ENG-05`) |
+| :--- | :--- | :--- |
+| `ID3D11DeviceContext` single-thread contract | Violated unless wrapped in `ID3D10Multithread` or strictly isolated per-thread contexts. | Preserved: **all** D3D11 calls stay on Cobra's single Render Thread (Immediate Context). |
+| `ID3D10Multithread::SetMultithreadProtected(TRUE)` | Binary has `0` hits for `IID_ID3D10Multithread`; forcing it adds a global mutex around every D3D11 call (measurable CPU regression). | Not needed (`0` lock overhead). |
+| `FinishCommandList` state reset | Resets the deferred context to default pipeline state unless `RestoreDeferredContextState=TRUE` (slow snapshot/replay); Cobra assumes persistent sequential state in `f3dPipelineState_DX11`. | Not applicable (no `FinishCommandList` calls). |
+| `Map()` on deferred contexts | Restricted exclusively to `D3D11_MAP_WRITE_DISCARD` / `WRITE_NO_OVERWRITE` on `D3D11_USAGE_DYNAMIC`; Cobra's `Unmap` (`0x00524350`) ignores deferred contexts and hits Immediate Context directly. | Preserved: `Map`/`Unmap` remain on Immediate Context. |
+| `D3D11_FEATURE_DATA_THREADING::DriverCommandLists` | `NVIDIA` supports native driver command lists; `AMD` and `DXVK/Proton` commonly report `FALSE` (software emulation adds overhead and can regress FPS). Cobra never queries `D3D11_FEATURE_THREADING` (`0`). | Vendor-neutral: benefits NVIDIA, AMD, Intel, and DXVK/Proton equally. |
+| `edpe::ContextShadowState` (`src/context_state_shadow.h`) | Breaks sequential tracking across parallel deferred chunks; `observedExecuteCommandList` (`src/context_census.cpp:20683`) calls `onExecuteCommandList(!restore)` which invalidates all 4 split epochs (`omDepthEpoch`, `omOutputEpoch`, `auxStageEpoch`, `cb1Epoch`). | **Extended** cleanly by `CPU-04` on the Immediate Context thread; epochs remain strictly monotonic and hazard-safe. |
+| `edpe::VsCb1Cache` (`src/vs_cb1_cache.h`) | Per-thread deferred CB rings invalidate single-context CB1 memoization and risk mismatched jitter/projection matrices. | Preserved intact. |
+| `UiLayer` (`src/ui_layer.cpp`) & `MotionPass` (`src/motion_pass.cpp`) | Reordering or splitting G-Buffer/HUD draws across deferred lists breaks `EDPE_UiLayer_HDR` routing, `DSV #2` depth seeding, and per-frame motion-vector ordering. | Preserved intact (UI/HUD remains on ordered Immediate Context). |
+| `edpe::SkinnedMotionTracker` (`src/skinned_motion_tracker.cpp`) | Parallelizing skeletal draws out of order breaks `SharedPalettePoolCache`/`PaletteRingCache` frame correlation. | Preserved intact (skinning jobs in `0x001500C0` remain CPU matrix prep only). |
+| `edpe::rva_resolver` (`src/rva_resolver.h`) | Would require unstable multi-site patching across `125` `Unmap` callers and `fRenderGlobalThreadState`. | All `11` cited `Cobra` anchor patterns (`ENG-04`, `ENG-05`, `CPU-04`, `CPU-05`, `kMt*`) verified `matches == 1` across `256,286` `.pdata` entries on build `337764`. |
