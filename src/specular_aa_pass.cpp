@@ -7,10 +7,109 @@
 #include "shader_cache.h"
 
 #include <d3dcompiler.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
 namespace edpe {
+
+namespace {
+
+bool isSameComIdentity(IUnknown* a, IUnknown* b) {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    Microsoft::WRL::ComPtr<IUnknown> unkA, unkB;
+    if (FAILED(a->QueryInterface(IID_PPV_ARGS(&unkA))) ||
+        FAILED(b->QueryInterface(IID_PPV_ARGS(&unkB)))) {
+        return false;
+    }
+    return unkA.Get() == unkB.Get();
+}
+
+bool viewReferencesTexture(ID3D11View* view, IUnknown* targetUnk) {
+    if (!view || !targetUnk) return false;
+    Microsoft::WRL::ComPtr<ID3D11Resource> res;
+    view->GetResource(&res);
+    if (!res) return false;
+    Microsoft::WRL::ComPtr<IUnknown> resUnk;
+    if (FAILED(res->QueryInterface(IID_PPV_ARGS(&resUnk)))) return false;
+    return resUnk.Get() == targetUnk;
+}
+
+template <size_t N>
+bool anyViewReferencesTexture(ID3D11ShaderResourceView* const (&srvs)[N], IUnknown* targetUnk) {
+    for (size_t i = 0; i < N; ++i) {
+        if (viewReferencesTexture(srvs[i], targetUnk)) return true;
+    }
+    return false;
+}
+
+template <typename T, size_t N>
+void releaseComArray(T* (&arr)[N]) {
+    for (size_t i = 0; i < N; ++i) {
+        if (arr[i]) {
+            arr[i]->Release();
+            arr[i] = nullptr;
+        }
+    }
+}
+
+// Verifies that liveRtv0Tex is not currently bound as an RTV, OM/CS UAV, or SRV (VS/PS/CS)
+// so a direct CS UAV write can never trigger an RTV<->UAV or SRV<->UAV hazard or silently
+// unbind Cobra's live shader resource views without using SwapDeviceContextState.
+bool isTextureBoundOnContext(ID3D11DeviceContext* context, ID3D11Texture2D* tex) {
+    if (!context || !tex) return true;
+    Microsoft::WRL::ComPtr<IUnknown> targetUnk;
+    if (FAILED(tex->QueryInterface(IID_PPV_ARGS(&targetUnk))) || !targetUnk) return true;
+
+    bool bound = false;
+
+    ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    ID3D11UnorderedAccessView* omUavs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    context->OMGetRenderTargetsAndUnorderedAccessViews(
+        D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, nullptr,
+        0, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, omUavs);
+    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT && !bound; ++i) {
+        if (viewReferencesTexture(rtvs[i], targetUnk.Get()) ||
+            viewReferencesTexture(omUavs[i], targetUnk.Get())) {
+            bound = true;
+        }
+    }
+    releaseComArray(rtvs);
+    releaseComArray(omUavs);
+
+    if (!bound) {
+        ID3D11UnorderedAccessView* csUavs[D3D11_PS_CS_UAV_REGISTER_COUNT]{};
+        context->CSGetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, csUavs);
+        for (UINT i = 0; i < D3D11_PS_CS_UAV_REGISTER_COUNT && !bound; ++i) {
+            if (viewReferencesTexture(csUavs[i], targetUnk.Get())) bound = true;
+        }
+        releaseComArray(csUavs);
+    }
+
+    if (!bound) {
+        ID3D11ShaderResourceView* psSrvs[32]{};
+        context->PSGetShaderResources(0, 32, psSrvs);
+        bound = anyViewReferencesTexture(psSrvs, targetUnk.Get());
+        releaseComArray(psSrvs);
+    }
+    if (!bound) {
+        ID3D11ShaderResourceView* csSrvs[32]{};
+        context->CSGetShaderResources(0, 32, csSrvs);
+        bound = anyViewReferencesTexture(csSrvs, targetUnk.Get());
+        releaseComArray(csSrvs);
+    }
+    if (!bound) {
+        ID3D11ShaderResourceView* vsSrvs[16]{};
+        context->VSGetShaderResources(0, 16, vsSrvs);
+        bound = anyViewReferencesTexture(vsSrvs, targetUnk.Get());
+        releaseComArray(vsSrvs);
+    }
+
+    return bound;
+}
+
+} // namespace
 
 bool SpecularAaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
     if (!device || !context || device_ ||
@@ -19,26 +118,25 @@ bool SpecularAaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* conte
         return false;
     }
 
-    Microsoft::WRL::ComPtr<ID3D11Device1> device1;
-    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device1))) ||
-        FAILED(context->QueryInterface(IID_PPV_ARGS(&context_)))) {
-        return false;
-    }
-
-    const auto level = device->GetFeatureLevel();
-    const UINT flags = (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
-        ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED : 0;
-    if (FAILED(device1->CreateDeviceContextState(flags, &level, 1, D3D11_SDK_VERSION,
-            __uuidof(ID3D11Device1), nullptr, &state_))) {
+    const UINT compileFlags = edpe::d3dCompileOptFlags();
+    Microsoft::WRL::ComPtr<ID3DBlob> csBlob;
+    Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
+    const HRESULT compileHr = edpe::compileShaderCached(
+        kSpecularAaShader, sizeof(kSpecularAaShader) - 1,
+        nullptr, nullptr, nullptr, "cs_main", "cs_5_0", compileFlags, 0, &csBlob, &errBlob);
+    if (FAILED(compileHr) || !csBlob) {
+        if (errBlob && errBlob->GetBufferPointer() && errBlob->GetBufferSize() > 0) {
+            const char* err = static_cast<const char*>(errBlob->GetBufferPointer());
+            const int maxErrLen = static_cast<int>((std::min)(errBlob->GetBufferSize(), size_t{400}));
+            wchar_t wmsg[512];
+            swprintf_s(wmsg, L"EDPE: SpecularAaPass shader compile failed (0x%08X): %.*hs",
+                       static_cast<unsigned>(compileHr), maxErrLen, err);
+            EdpeLog(wmsg);
+        }
         shutdown();
         return false;
     }
-
-    const UINT compileFlags = edpe::d3dCompileOptFlags();
-    Microsoft::WRL::ComPtr<ID3DBlob> csBlob;
-    if (FAILED(edpe::compileShaderCached(kSpecularAaShader, sizeof(kSpecularAaShader) - 1,
-            nullptr, nullptr, nullptr, "cs_main", "cs_5_0", compileFlags, 0, &csBlob, nullptr)) ||
-        FAILED(device->CreateComputeShader(csBlob->GetBufferPointer(), csBlob->GetBufferSize(),
+    if (FAILED(device->CreateComputeShader(csBlob->GetBufferPointer(), csBlob->GetBufferSize(),
             nullptr, &computeShader_))) {
         shutdown();
         return false;
@@ -72,10 +170,23 @@ bool SpecularAaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* conte
     }
 
     device_ = device;
+    context_ = context;
     return true;
 }
 
+void SpecularAaPass::clearLiveUavCache() {
+    for (auto& entry : liveUavCache_) {
+        entry.uav.Reset();
+        entry.tex.Reset();
+    }
+    liveUavNextSlot_ = 0;
+    liveWidth_ = 0;
+    liveHeight_ = 0;
+    liveFormat_ = DXGI_FORMAT_UNKNOWN;
+}
+
 void SpecularAaPass::onResize() {
+    clearLiveUavCache();
     scratchUav_.Reset();
     scratchTex_.Reset();
     width_ = 0;
@@ -89,10 +200,42 @@ void SpecularAaPass::shutdown() {
     dummyDepthTex_.Reset();
     constants_.Reset();
     computeShader_.Reset();
-    state_.Reset();
     context_.Reset();
     device_.Reset();
     loggedResearchGate_ = false;
+    loggedDirectUav_ = false;
+    loggedHasDepth_ = false;
+    loggedWidth_ = 0;
+    loggedHeight_ = 0;
+}
+
+ID3D11UnorderedAccessView* SpecularAaPass::getOrCreateLiveUav(ID3D11Texture2D* liveRtv0Tex,
+                                                              DXGI_FORMAT uavFormat) {
+    if (!device_ || !liveRtv0Tex || uavFormat != DXGI_FORMAT_R10G10B10A2_UNORM) {
+        return nullptr;
+    }
+    for (auto& entry : liveUavCache_) {
+        if (entry.tex.Get() == liveRtv0Tex && entry.uav) {
+            return entry.uav.Get();
+        }
+    }
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+    uavDesc.Format = uavFormat;
+    uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    uavDesc.Texture2D.MipSlice = 0;
+
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> newUav;
+    if (FAILED(device_->CreateUnorderedAccessView(liveRtv0Tex, &uavDesc, &newUav)) || !newUav) {
+        return nullptr;
+    }
+
+    auto& slot = liveUavCache_[liveUavNextSlot_];
+    slot.uav.Reset();
+    slot.tex = liveRtv0Tex;
+    slot.uav = newUav;
+    liveUavNextSlot_ = (liveUavNextSlot_ + 1u) % kLiveUavCacheSize;
+    return slot.uav.Get();
 }
 
 bool SpecularAaPass::ensureScratch(uint32_t width, uint32_t height, DXGI_FORMAT format) {
@@ -102,7 +245,11 @@ bool SpecularAaPass::ensureScratch(uint32_t width, uint32_t height, DXGI_FORMAT 
     if (scratchTex_ && scratchUav_ && width_ == width && height_ == height && format_ == format) {
         return true;
     }
-    onResize();
+    scratchUav_.Reset();
+    scratchTex_.Reset();
+    width_ = 0;
+    height_ = 0;
+    format_ = DXGI_FORMAT_UNKNOWN;
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
@@ -116,7 +263,8 @@ bool SpecularAaPass::ensureScratch(uint32_t width, uint32_t height, DXGI_FORMAT 
 
     if (FAILED(device_->CreateTexture2D(&td, nullptr, &scratchTex_)) ||
         FAILED(device_->CreateUnorderedAccessView(scratchTex_.Get(), nullptr, &scratchUav_))) {
-        onResize();
+        scratchUav_.Reset();
+        scratchTex_.Reset();
         return false;
     }
     edpe::SetD3D11DebugName(scratchTex_.Get(), "EDPE_SpecularAA_ScratchRTV0");
@@ -132,14 +280,25 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
                               ID3D11Texture2D* liveRtv0Tex,
                               bool isLoadingOrMenu,
                               const SpecularAaParams& params) {
-    if (!device_ || !context || !computeShader_ || !liveRtv0Tex) return false;
+    if (!device_ || !context || !context_ || !computeShader_ || !liveRtv0Tex) {
+        return false;
+    }
+    if (!isSameComIdentity(context, context_.Get())) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Device> rtv0Dev;
+    liveRtv0Tex->GetDevice(&rtv0Dev);
+    if (!isSameComIdentity(rtv0Dev.Get(), device_.Get())) return false;
 
     D3D11_TEXTURE2D_DESC rtv0Desc{};
     liveRtv0Tex->GetDesc(&rtv0Desc);
-    if (rtv0Desc.SampleDesc.Count != 1) return false;
+    if (rtv0Desc.SampleDesc.Count != 1 || rtv0Desc.MipLevels != 1 || rtv0Desc.ArraySize != 1) {
+        return false;
+    }
 
-    // Cobra allocates RTV0 as R10G10B10A2_TYPELESS; CopyResource between R10G10B10A2_UNORM and
-    // R10G10B10A2_TYPELESS is valid in D3D11 because both belong to the same typeless family.
+    // Cobra allocates RTV0 as R10G10B10A2_TYPELESS; both direct UAV creation with an explicit
+    // R10G10B10A2_UNORM view desc and CopyResource fallback are valid within the typeless family.
     const DXGI_FORMAT effectiveRtv0Format =
         (rtv0Desc.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS)
             ? DXGI_FORMAT_R10G10B10A2_UNORM
@@ -152,18 +311,54 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
         return false;
     }
 
-    if (!ensureScratch(rtv0Desc.Width, rtv0Desc.Height, effectiveRtv0Format)) {
-        return false;
+    // Release cached strong RTV0 refs immediately if Cobra reallocates G-Buffer dimensions/format
+    // dynamically without triggering a swapchain ResizeBuffers.
+    if (rtv0Desc.Width != liveWidth_ ||
+        rtv0Desc.Height != liveHeight_ ||
+        effectiveRtv0Format != liveFormat_) {
+        clearLiveUavCache();
+        liveWidth_ = rtv0Desc.Width;
+        liveHeight_ = rtv0Desc.Height;
+        liveFormat_ = effectiveRtv0Format;
     }
 
-    if (!loggedResearchGate_) {
+    // Prefer direct UAV writes into Cobra's live RTV0 when it supports UAV, is distinct from the
+    // input snapshot SRV, and is not currently bound on any active pipeline slot.
+    ID3D11UnorderedAccessView* targetUav = nullptr;
+    bool usingDirectUav = false;
+    if ((rtv0Desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0 &&
+        liveRtv0Tex != gbuffer.packedNormalsTex &&
+        !isTextureBoundOnContext(context, liveRtv0Tex)) {
+        targetUav = getOrCreateLiveUav(liveRtv0Tex, effectiveRtv0Format);
+        usingDirectUav = (targetUav != nullptr);
+    }
+
+    if (!usingDirectUav) {
+        if (!ensureScratch(rtv0Desc.Width, rtv0Desc.Height, effectiveRtv0Format)) {
+            return false;
+        }
+        targetUav = scratchUav_.Get();
+    }
+
+    const bool hasDepth = (gbuffer.depthSrv != nullptr);
+    if (!loggedResearchGate_ ||
+        loggedDirectUav_ != usingDirectUav ||
+        loggedHasDepth_ != hasDepth ||
+        loggedWidth_ != rtv0Desc.Width ||
+        loggedHeight_ != rtv0Desc.Height) {
         loggedResearchGate_ = true;
+        loggedDirectUav_ = usingDirectUav;
+        loggedHasDepth_ = hasDepth;
+        loggedWidth_ = rtv0Desc.Width;
+        loggedHeight_ = rtv0Desc.Height;
         wchar_t msg[256];
         swprintf_s(msg,
-            L"EDPE: Phase 18.2b Geometric Specular AA active (DXBC-verified RTV0.r GGX r^4) %ux%u RTV0 fmt=%u uav=%u dxbcVerified=%u normalEnc=%u",
+            L"EDPE: Phase 18.2b Geometric Specular AA active (JCGT 2021 RTV0.r GGX r^4) %ux%u RTV0 fmt=%u uav=%u directUav=%u hasDepth=%u dxbcVerified=%u normalEnc=%u",
             rtv0Desc.Width, rtv0Desc.Height,
             static_cast<unsigned>(rtv0Desc.Format),
             gbuffer.rtv0SupportsUav ? 1u : 0u,
+            usingDirectUav ? 1u : 0u,
+            hasDepth ? 1u : 0u,
             gbuffer.encoding.dxbcVerified ? 1u : 0u,
             static_cast<unsigned>(gbuffer.encoding.normalEncoding));
         EdpeLog(msg);
@@ -180,49 +375,64 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
     cb.dims[3] = 0u;
     cb.params[0] = std::clamp(params.varianceScale, 0.0f, 1.0f);
     cb.params[1] = std::clamp(params.maxKernelVariance, 0.0f, 1.0f);
-    cb.params[2] = (gbuffer.depthSrv != nullptr) ? 1.0f : 0.0f;
+    cb.params[2] = hasDepth ? 1.0f : 0.0f;
     cb.params[3] = 0.0f;
-
-    Microsoft::WRL::ComPtr<ID3DDeviceContextState> prior;
-    context_->SwapDeviceContextState(state_.Get(), &prior);
 
     {
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (SUCCEEDED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
-            std::memcpy(mapped.pData, &cb, sizeof(cb));
-            context_->Unmap(constants_.Get(), 0);
+        if (FAILED(context->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
+            return false;
         }
+        std::memcpy(mapped.pData, &cb, sizeof(cb));
+        context->Unmap(constants_.Get(), 0);
     }
+
+    // Save/restore only CS pipeline state directly on the context (never call
+    // SwapDeviceContextState mid-frame, as it swaps CContext's vtable and unhooks observers).
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> origCs;
+    ID3D11Buffer* origCsCb[1] = {nullptr};
+    ID3D11ShaderResourceView* origCsSrvs[2] = {nullptr, nullptr};
+    ID3D11UnorderedAccessView* origCsUav[1] = {nullptr};
+    context->CSGetShader(origCs.GetAddressOf(), nullptr, nullptr);
+    context->CSGetConstantBuffers(0, 1, origCsCb);
+    context->CSGetShaderResources(0, 2, origCsSrvs);
+    context->CSGetUnorderedAccessViews(0, 1, origCsUav);
 
     ID3D11Buffer* cbs[1] = {constants_.Get()};
     ID3D11ShaderResourceView* srvs[2] = {
         gbuffer.packedNormalsSrv,
-        gbuffer.depthSrv ? gbuffer.depthSrv : dummyDepthSrv_.Get(),
+        hasDepth ? gbuffer.depthSrv : dummyDepthSrv_.Get(),
     };
-    ID3D11UnorderedAccessView* uavs[1] = {scratchUav_.Get()};
+    ID3D11UnorderedAccessView* uavs[1] = {targetUav};
+    const UINT keepCount = UINT(-1);
 
-    context_->CSSetShader(computeShader_.Get(), nullptr, 0);
-    context_->CSSetConstantBuffers(0, 1, cbs);
-    context_->CSSetShaderResources(0, 2, srvs);
-    context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+    context->CSSetShader(computeShader_.Get(), nullptr, 0);
+    context->CSSetConstantBuffers(0, 1, cbs);
+    context->CSSetShaderResources(0, 2, srvs);
+    context->CSSetUnorderedAccessViews(0, 1, uavs, &keepCount);
 
     const UINT gx = (rtv0Desc.Width + 7u) / 8u;
     const UINT gy = (rtv0Desc.Height + 7u) / 8u;
-    context_->Dispatch(gx, gy, 1u);
+    context->Dispatch(gx, gy, 1u);
 
     ID3D11UnorderedAccessView* nullUav[1] = {nullptr};
     ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
-    ID3D11Buffer* nullCb[1] = {nullptr};
-    context_->CSSetUnorderedAccessViews(0, 1, nullUav, nullptr);
-    context_->CSSetShaderResources(0, 2, nullSrvs);
-    context_->CSSetConstantBuffers(0, 1, nullCb);
-    context_->CSSetShader(nullptr, nullptr, 0);
+    context->CSSetUnorderedAccessViews(0, 1, nullUav, &keepCount);
+    context->CSSetShaderResources(0, 2, nullSrvs);
 
-    // Copy filtered RTV0 (roughness .r filtered, normals .gba preserved) back into Cobra's live RTV0
-    // before Pass 23 deferred lighting reads it.
-    context_->CopyResource(liveRtv0Tex, scratchTex_.Get());
+    if (!usingDirectUav) {
+        // Fallback: copy filtered scratch RTV0 back into Cobra's live RTV0 before Pass 23 lighting.
+        context->CopyResource(liveRtv0Tex, scratchTex_.Get());
+    }
 
-    context_->SwapDeviceContextState(prior.Get(), nullptr);
+    context->CSSetConstantBuffers(0, 1, origCsCb);
+    context->CSSetShaderResources(0, 2, origCsSrvs);
+    context->CSSetUnorderedAccessViews(0, 1, origCsUav, &keepCount);
+    context->CSSetShader(origCs.Get(), nullptr, 0);
+
+    releaseComArray(origCsCb);
+    releaseComArray(origCsSrvs);
+    releaseComArray(origCsUav);
     return true;
 }
 

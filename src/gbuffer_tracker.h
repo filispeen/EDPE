@@ -37,7 +37,8 @@ public:
                            bool captureNormalsMaterial,
                            ID3D11Texture2D* emissiveTex = nullptr,
                            ID3D11ShaderResourceView* emissiveSrv = nullptr,
-                           ID3D11ShaderResourceView* depthSrvOverride = nullptr);
+                           ID3D11ShaderResourceView* depthSrvOverride = nullptr,
+                           bool captureDepth = false);
 
     // Returns a non-owning GBufferFrameInputs view for the specified frame & render resolution.
     // Fails open (validForCurrentFrame = false) on stale frame, resize, or missing copies.
@@ -102,8 +103,12 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> normalsCopySrv_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> materialCopyTex_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> materialCopySrv_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> depthCopyTex_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depthCopySrv_;
+    uint64_t depthCopyFrame_ = ~0ull;
 
     bool loggedAuditSummary_ = false;
+    bool loggedDepthSkip_ = false;
     uint32_t loggedWidth_ = 0;
     uint32_t loggedHeight_ = 0;
 };

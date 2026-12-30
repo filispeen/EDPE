@@ -297,10 +297,10 @@ public:
             gbufferReactiveMaskStrength = 0.65f;
         }
         gbufferSpecularAaEnabled = GetPrivateProfileIntW(L"GBuffer", L"GeometricSpecularAA", 0, path.c_str()) != 0;
-        GetPrivateProfileStringW(L"GBuffer", L"SpecularAaStrength", L"0.25", buf, 64, path.c_str());
+        GetPrivateProfileStringW(L"GBuffer", L"SpecularAaStrength", L"0.16", buf, 64, path.c_str());
         gbufferSpecularAaStrength = static_cast<float>(_wtof(buf));
         if (!std::isfinite(gbufferSpecularAaStrength) || gbufferSpecularAaStrength < 0.0f || gbufferSpecularAaStrength > 1.0f) {
-            gbufferSpecularAaStrength = 0.25f;
+            gbufferSpecularAaStrength = 0.16f;
         }
 
         neuralRenderingEnabled = GetPrivateProfileIntW(L"NeuralRendering", L"Enabled", 0, path.c_str()) != 0;
@@ -1412,7 +1412,7 @@ public:
     bool gbufferReactiveMaskEnabled = true;
     float gbufferReactiveMaskStrength = 0.65f;
     bool gbufferSpecularAaEnabled = false;
-    float gbufferSpecularAaStrength = 0.25f;
+    float gbufferSpecularAaStrength = 0.16f;
     bool neuralRenderingEnabled = false;
     std::wstring neuralRenderingLibraryPath;
     int neuralRenderingHookPoint = 0;        // 0=Render (pre-upscale), 1=Upscaled (post-upscale)

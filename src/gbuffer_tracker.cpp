@@ -34,6 +34,20 @@ bool sameDevice(ID3D11Resource* resource, ID3D11Device* device) {
     return resDev.Get() == device;
 }
 
+DXGI_FORMAT resolveDepthSrvFormat(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+            return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_R32_FLOAT:
+            return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R24G8_TYPELESS:
+            return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        default:
+            return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
 } // namespace
 
 void GBufferTracker::observePrimaryMrtBind(ID3D11RenderTargetView* const* targets,
@@ -142,7 +156,8 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
                                        bool captureNormalsMaterial,
                                        ID3D11Texture2D* emissiveTex,
                                        ID3D11ShaderResourceView* emissiveSrv,
-                                       ID3D11ShaderResourceView* depthSrvOverride) {
+                                       ID3D11ShaderResourceView* depthSrvOverride,
+                                       bool captureDepth) {
     if (!context || observedFrame_ != frameIndex ||
         !observedRtv0_ || !observedRtv1_ || !observedRtv2_ || !observedDepth_) {
         return false;
@@ -172,6 +187,11 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
         EdpeLog(msg);
     }
 
+    if (captureDepth && !captureAlbedo && !captureNormalsMaterial) {
+        depthCopyFrame_ = ~0ull;
+        observedDepthSrv_ = nullptr;
+        return false;
+    }
     if (!captureAlbedo && !captureNormalsMaterial) {
         return false;
     }
@@ -181,6 +201,18 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
     if (!device ||
         !sameDevice(observedRtv0_.Get(), device.Get()) ||
         !sameDevice(observedRtv2_.Get(), device.Get())) {
+        depthCopyFrame_ = ~0ull;
+        observedDepthSrv_ = nullptr;
+        state_.reset();
+        return false;
+    }
+
+    if (d0.MipLevels != 1 || d0.ArraySize != 1 ||
+        d1.MipLevels != 1 || d1.ArraySize != 1 ||
+        d2.MipLevels != 1 || d2.ArraySize != 1) {
+        depthCopyFrame_ = ~0ull;
+        observedDepthSrv_ = nullptr;
+        state_.reset();
         return false;
     }
 
@@ -191,6 +223,10 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
         normalsCopySrv_.Reset();
         materialCopyTex_.Reset();
         materialCopySrv_.Reset();
+        depthCopyTex_.Reset();
+        depthCopySrv_.Reset();
+        depthCopyFrame_ = ~0ull;
+        loggedDepthSkip_ = false;
         copyDevice_ = device.Get();
         copyWidth_ = d0.Width;
         copyHeight_ = d0.Height;
@@ -200,27 +236,70 @@ bool GBufferTracker::latchAtPass10Exit(ID3D11DeviceContext* context,
     //   RTV0 (R10G10B10A2_TYPELESS / UNORM, UAV=1) = R: Perceptual Roughness, GB: Lambert Azimuthal View-Space Normal
     //   RTV1 (R8G8B8A8_TYPELESS / UNORM)           = RGB: Diffuse Albedo, A: Material Flags
     //   RTV2 (R8G8B8A8_TYPELESS / UNORM, UAV=1)    = RGB: Specular Reflectance F0, A: AO / Cavity
+    // Prepare all requested targets before issuing any CopyResource to avoid partial updates.
     if (captureAlbedo) {
         if (!sameDevice(observedRtv1_.Get(), device.Get()) ||
             !ensureCopyTarget(device.Get(), d1, observedRtv1ViewFmt_, albedoCopyTex_, albedoCopySrv_, "EDPE_GBuffer_RTV1_Albedo")) {
+            depthCopyFrame_ = ~0ull;
+            observedDepthSrv_ = nullptr;
+            state_.reset();
             return false;
         }
-        context->CopyResource(albedoCopyTex_.Get(), observedRtv1_.Get());
     }
 
     if (captureNormalsMaterial) {
         if (!ensureCopyTarget(device.Get(), d0, observedRtv0ViewFmt_, normalsCopyTex_, normalsCopySrv_, "EDPE_GBuffer_RTV0_RoughNorm") ||
             !ensureCopyTarget(device.Get(), d2, observedRtv2ViewFmt_, materialCopyTex_, materialCopySrv_, "EDPE_GBuffer_RTV2_F0AO")) {
+            depthCopyFrame_ = ~0ull;
+            observedDepthSrv_ = nullptr;
+            state_.reset();
             return false;
         }
+    }
+
+    if (captureAlbedo) {
+        context->CopyResource(albedoCopyTex_.Get(), observedRtv1_.Get());
+    }
+    if (captureNormalsMaterial) {
         context->CopyResource(normalsCopyTex_.Get(), observedRtv0_.Get());
         context->CopyResource(materialCopyTex_.Get(), observedRtv2_.Get());
     }
 
     observedEmissiveTex_ = emissiveTex;
     observedEmissiveSrv_ = emissiveSrv;
-    if (depthSrvOverride) {
-        observedDepthSrv_ = depthSrvOverride;
+    // Always replace observedDepthSrv_ so a prior frame's override never lingers when nullptr.
+    // Callers with captureDepth=false may observe depthSrv == nullptr and must apply their fallback.
+    observedDepthSrv_ = depthSrvOverride;
+    depthCopyFrame_ = ~0ull;
+
+    // Note: Under DXVK/Vulkan, CopyResource from a bound DSV forces a render-pass break and
+    // depth layout transition; keep captureDepth enabled only for consumers that require
+    // current-frame Pass 10 depth (Specular AA / Debug View).
+    if (captureDepth && observedDepth_ && sameDevice(observedDepth_.Get(), device.Get())) {
+        D3D11_TEXTURE2D_DESC depthDesc{};
+        observedDepth_->GetDesc(&depthDesc);
+        const DXGI_FORMAT depthSrvFmt = resolveDepthSrvFormat(depthDesc.Format);
+        const bool depthOk =
+            depthDesc.Width == d0.Width &&
+            depthDesc.Height == d0.Height &&
+            depthDesc.MipLevels == 1 &&
+            depthDesc.ArraySize == 1 &&
+            depthDesc.SampleDesc.Count == 1 &&
+            depthSrvFmt != DXGI_FORMAT_UNKNOWN;
+        if (depthOk &&
+            ensureCopyTarget(device.Get(), depthDesc, depthSrvFmt, depthCopyTex_, depthCopySrv_, "EDPE_GBuffer_Depth")) {
+            context->CopyResource(depthCopyTex_.Get(), observedDepth_.Get());
+            depthCopyFrame_ = frameIndex;
+        } else if (!loggedDepthSkip_) {
+            loggedDepthSkip_ = true;
+            wchar_t msg[256];
+            swprintf_s(msg,
+                L"EDPE: G-Buffer Pass 10 depth snapshot skipped (%ux%u fmt=%u mips=%u arr=%u msaa=%u vs %ux%u); failing open without depth-edge gating",
+                depthDesc.Width, depthDesc.Height, static_cast<unsigned>(depthDesc.Format),
+                depthDesc.MipLevels, depthDesc.ArraySize, depthDesc.SampleDesc.Count,
+                d0.Width, d0.Height);
+            EdpeLog(msg);
+        }
     }
 
     return state_.recordLatch(
@@ -250,8 +329,13 @@ GBufferFrameInputs GBufferTracker::currentInputs(uint64_t frameIndex,
     out.materialSrv = materialCopySrv_.Get();
     out.emissiveTex = observedEmissiveTex_;
     out.emissiveSrv = observedEmissiveSrv_;
-    out.depthTex = observedDepth_.Get();
-    out.depthSrv = observedDepthSrv_;
+    if (depthCopyFrame_ == frameIndex && depthCopyTex_ && depthCopySrv_) {
+        out.depthTex = depthCopyTex_.Get();
+        out.depthSrv = depthCopySrv_.Get();
+    } else {
+        out.depthTex = observedDepth_.Get();
+        out.depthSrv = observedDepthSrv_;
+    }
 
     out.width = diag.width;
     out.height = diag.height;
@@ -288,6 +372,10 @@ void GBufferTracker::onResize() {
     normalsCopySrv_.Reset();
     materialCopyTex_.Reset();
     materialCopySrv_.Reset();
+    depthCopyTex_.Reset();
+    depthCopySrv_.Reset();
+    depthCopyFrame_ = ~0ull;
+    loggedDepthSkip_ = false;
     copyWidth_ = 0;
     copyHeight_ = 0;
 }
@@ -295,6 +383,13 @@ void GBufferTracker::onResize() {
 void GBufferTracker::onLoadingOrMenu() {
     state_.onLoadingOrMenu();
     observedFrame_ = ~0ull;
+    observedRtv0_.Reset();
+    observedRtv1_.Reset();
+    observedRtv2_.Reset();
+    observedRtv3_.Reset();
+    observedDepth_.Reset();
+    observedDepthSrv_ = nullptr;
+    depthCopyFrame_ = ~0ull;
     observedEmissiveTex_ = nullptr;
     observedEmissiveSrv_ = nullptr;
 }
@@ -303,6 +398,7 @@ void GBufferTracker::shutdown() {
     onResize();
     copyDevice_ = nullptr;
     loggedAuditSummary_ = false;
+    loggedDepthSkip_ = false;
     loggedWidth_ = 0;
     loggedHeight_ = 0;
 }

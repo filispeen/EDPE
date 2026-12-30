@@ -248,8 +248,8 @@ struct GBufferFrameInputs {
   - Config (`edpe.ini` `[GBuffer]`): `ReactiveMask=1` (default ON), `ReactiveStrength=0.65`.
   - Unit test: `gbuffer_reactive_pass` (`tests/gbuffer_reactive_pass_test.cpp`).
 - **Phase 18.2b (`P1`, Opt-In) — Pre-Lighting Geometric Specular AA:**
-  - Modules: `src/specular_aa_logic.h`, `src/specular_aa_shader.h`, `src/specular_aa_pass.h/.cpp` (Tokuyoshi/Kaplanyan projected-space normal variance roughness filter on `RTV2` between Pass 10 exit and Pass 23 deferred lighting, depth-edge gated, `kappa=0.18`, full D3D11 state save/restore, clean pass-through when `RTV2` lacks UAV support or `GBufferFrameInputs` is invalid).
-  - Config (`edpe.ini` `[GBuffer]`): `GeometricSpecularAA=0` (default OFF), `SpecularAaStrength=0.25`.
+  - Modules: `src/specular_aa_logic.h`, `src/specular_aa_shader.h`, `src/specular_aa_pass.h/.cpp` (Tokuyoshi & Kaplanyan JCGT 2021 p. 47 Listing 5 projected-space normal variance roughness filter on `RTV0.r` between Pass 10 exit and Pass 23 deferred lighting, symmetric 4-neighbor depth-edge gated using current-frame Pass 10 `DSV #2` snapshot, `kappa=0.18`, `sigma^2=1/(2*pi) ~= 0.15915494`, CS-only state save/restore, direct UAV write into live `RTV0` when unbound and UAV-capable with scratch+`CopyResource` fallback, clean fail-open when scratch allocation or `GBufferFrameInputs` fails).
+  - Config (`edpe.ini` `[GBuffer]`): `GeometricSpecularAA=0` (default OFF), `SpecularAaStrength=0.16`.
   - Unit test: `specular_aa_pass` (`tests/specular_aa_pass_test.cpp`).
 - **Phase 18.3b (`P0`/`P1`, `DEV=1` / Opt-In) — Direct User-Staged NVIDIA DLSS 5 Neural Rendering (`nvngx_dlssnr.dll`, NGX Feature 18):**
   - ABI & mapping specification: `docs/phase-18-dlss5-nr-abi-spec.md` (derived from `DLSS5oneclick` / `OptiScaler_DLSSNR` / `optiscaler-dlss5`; distinguishes `[VERIFIED-IN-SRC]` vs `[NEEDS-LIVE-PROBE]` items).

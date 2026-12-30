@@ -2,12 +2,14 @@
 
 namespace edpe {
 
-// Pre-Lighting Geometric Specular AA Compute Shader (Phase 18.2b, Tokuyoshi & Kaplanyan 2019/2021).
+// Pre-Lighting Geometric Specular AA Compute Shader (Phase 18.2b, Tokuyoshi & Kaplanyan JCGT 2021, p. 47 Listing 5).
 // DXBC-verified Cobra 4.5.x layout:
 //   RTV0 (R10G10B10A2_UNORM) packs perceptual roughness in .r (alpha = r^2, alpha^2 = r^4)
 //   and Lambert Azimuthal view-space normals in .gb.
 // Filters ONLY RTV0.r between Pass 10 exit and Pass 23 deferred lighting while preserving
 // RTV0.gba (normals + 2-bit alpha) verbatim.
+// Uses symmetric 4-neighbor depth-gated finite differences so right/bottom silhouette edges
+// fall back to left/top neighbors without bleeding across depth discontinuities.
 // Linux/Proton (vkd3d-shader) compliant: zero isfinite/isnan/isinf (uses abs(x) <= 3.402823e38),
 // zero [unroll] on SV_GroupIndex, zero TGSM, single-pass [numthreads(8, 8, 1)].
 inline constexpr char kSpecularAaShader[] = R"(
@@ -17,12 +19,18 @@ cbuffer SpecularAaConstants : register(b0) {
 };
 
 Texture2D<float4> gRtv0In : register(t0); // RTV0 Pass 10 snapshot (R10G10B10A2_UNORM: R=Roughness, GB=Normal)
-Texture2D<float>  gDepth  : register(t1); // Optional DSV #2 reversed-Z depth
+Texture2D<float>  gDepth  : register(t1); // Optional current-frame DSV #2 reversed-Z depth
 
-RWTexture2D<unorm float4> gRtv0Out : register(u0); // Filtered RTV0 scratch UAV (R10G10B10A2_UNORM)
+RWTexture2D<unorm float4> gRtv0Out : register(u0); // Live RTV0 UAV or scratch UAV (R10G10B10A2_UNORM)
 
 float safeSat(float x) {
     return (abs(x) <= 3.402823e38) ? saturate(x) : 0.0;
+}
+
+bool isDepthEdgeValid(float dNeighbor, float dCenter) {
+    if (!(abs(dNeighbor) <= 3.402823e38) || dNeighbor <= 1e-6) return false;
+    float rel = abs(dNeighbor - dCenter) / max(dCenter, 1e-5);
+    return rel < 0.05;
 }
 
 float3 decodeUnitNormal(float4 texel, uint enc) {
@@ -64,6 +72,12 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     int2 maxP = int2(int(dims.x) - 1, int(dims.y) - 1);
     float4 rtv0In = gRtv0In.Load(int3(p, 0));
 
+    float rough = safeSat(rtv0In.r);
+    if (rough >= 0.999) {
+        gRtv0Out[tid.xy] = rtv0In;
+        return;
+    }
+
     bool hasDepth = (params.z > 0.5);
     float depthC = hasDepth ? gDepth.Load(int3(p, 0)) : 1.0;
     if (hasDepth && (!(abs(depthC) <= 3.402823e38) || depthC <= 1e-6)) {
@@ -71,28 +85,62 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    float3 nC = decodeUnitNormal(rtv0In, dims.z);
     int2 pR = min(p + int2(1, 0), maxP);
+    int2 pL = max(p - int2(1, 0), int2(0, 0));
     int2 pD = min(p + int2(0, 1), maxP);
-    float3 nR = decodeUnitNormal(gRtv0In.Load(int3(pR, 0)), dims.z);
-    float3 nD = decodeUnitNormal(gRtv0In.Load(int3(pD, 0)), dims.z);
+    int2 pU = max(p - int2(0, 1), int2(0, 0));
 
-    float wR = 1.0;
-    float wD = 1.0;
+    bool okR = (p.x < maxP.x);
+    bool okL = (p.x > 0);
+    bool okD = (p.y < maxP.y);
+    bool okU = (p.y > 0);
+
     if (hasDepth) {
-        float dR = gDepth.Load(int3(pR, 0));
-        float dD = gDepth.Load(int3(pD, 0));
-        float relR = abs(dR - depthC) / max(depthC, 1e-5);
-        float relD = abs(dD - depthC) / max(depthC, 1e-5);
-        wR = (dR > 1e-6 && relR < 0.05) ? 1.0 : 0.0;
-        wD = (dD > 1e-6 && relD < 0.05) ? 1.0 : 0.0;
+        if (okR) okR = isDepthEdgeValid(gDepth.Load(int3(pR, 0)), depthC);
+        if (okL) okL = isDepthEdgeValid(gDepth.Load(int3(pL, 0)), depthC);
+        if (okD) okD = isDepthEdgeValid(gDepth.Load(int3(pD, 0)), depthC);
+        if (okU) okU = isDepthEdgeValid(gDepth.Load(int3(pU, 0)), depthC);
     }
 
-    float3 du = (nR - nC) * wR;
-    float3 dv = (nD - nC) * wD;
-    float derivSq = min(dot(du, du) + dot(dv, dv), 8.0);
+    if (!okR && !okL && !okD && !okU) {
+        gRtv0Out[tid.xy] = rtv0In;
+        return;
+    }
 
-    float rough = safeSat(rtv0In.r);
+    float3 nC = decodeUnitNormal(rtv0In, dims.z);
+
+    float duSq = 0.0;
+    if (okR && okL) {
+        float3 dR = decodeUnitNormal(gRtv0In.Load(int3(pR, 0)), dims.z) - nC;
+        float3 dL = nC - decodeUnitNormal(gRtv0In.Load(int3(pL, 0)), dims.z);
+        duSq = 0.5 * (dot(dR, dR) + dot(dL, dL));
+    } else if (okR) {
+        float3 dR = decodeUnitNormal(gRtv0In.Load(int3(pR, 0)), dims.z) - nC;
+        duSq = dot(dR, dR);
+    } else if (okL) {
+        float3 dL = nC - decodeUnitNormal(gRtv0In.Load(int3(pL, 0)), dims.z);
+        duSq = dot(dL, dL);
+    }
+
+    float dvSq = 0.0;
+    if (okD && okU) {
+        float3 dD = decodeUnitNormal(gRtv0In.Load(int3(pD, 0)), dims.z) - nC;
+        float3 dU = nC - decodeUnitNormal(gRtv0In.Load(int3(pU, 0)), dims.z);
+        dvSq = 0.5 * (dot(dD, dD) + dot(dU, dU));
+    } else if (okD) {
+        float3 dD = decodeUnitNormal(gRtv0In.Load(int3(pD, 0)), dims.z) - nC;
+        dvSq = dot(dD, dD);
+    } else if (okU) {
+        float3 dU = nC - decodeUnitNormal(gRtv0In.Load(int3(pU, 0)), dims.z);
+        dvSq = dot(dU, dU);
+    }
+
+    float derivSq = min(duSq + dvSq, 8.0);
+    if (!(abs(derivSq) <= 3.402823e38) || derivSq <= 1e-8) {
+        gRtv0Out[tid.xy] = rtv0In;
+        return;
+    }
+
     float sigma2 = safeSat(params.x);
     float kappa = safeSat(params.y);
     float kernelVar = min(2.0 * sigma2 * derivSq, kappa);

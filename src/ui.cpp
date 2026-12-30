@@ -5206,6 +5206,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 cfg.gbufferSpecularAaStrength = std::clamp(cfg.gbufferSpecularAaStrength, 0.0f, 1.0f);
                             }
                             if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            ImGui::SetItemTooltip("Tokuyoshi & Kaplanyan (JCGT 2021, Listing 5) projected-space roughness filter (default: 0.16).");
                             if (!cfg.gbufferSpecularAaEnabled) ImGui::EndDisabled();
 
                             bool flowRan = false, rtv3Active = false;

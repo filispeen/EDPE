@@ -27,35 +27,145 @@ void expectNear(float actual, float expected, float eps, const char* msg) {
 void testTokuyoshiKaplanyanFormula() {
     // 1. Zero normal gradient -> exact identity (roughness' == roughness)
     for (float r : {0.0f, 0.1f, 0.35f, 0.7f, 1.0f}) {
-        const float out = edpe::filterRoughnessTokuyoshiKaplanyan(r, 0.0f, 0.25f, 0.18f);
+        const float out = edpe::filterRoughnessTokuyoshiKaplanyan(
+            r, 0.0f, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa);
         expectNear(out, r, 1e-6f, "zero normal gradient must preserve roughness exactly");
     }
 
-    // 2. Monotonicity and bounds [0, 1] across varying derivatives
+    // 2. Monotonicity and bounds [0, 1] across varying derivatives (JCGT 2021 sigma^2 = 1/(2*pi))
     float prev = 0.20f;
     for (float deriv : {0.01f, 0.05f, 0.20f, 0.50f, 2.0f, 100.0f}) {
-        const float out = edpe::filterRoughnessTokuyoshiKaplanyan(0.20f, deriv, 0.25f, 0.18f);
+        const float out = edpe::filterRoughnessTokuyoshiKaplanyan(
+            0.20f, deriv, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa);
         expectTrue(out >= prev - 1e-6f, "filtered roughness must be monotonically non-decreasing");
         expectTrue(out >= 0.20f && out <= 1.0f, "filtered roughness must stay in [r, 1]");
         prev = out;
     }
 
-    // 3. Kappa upper bound check in Cobra DXBC GGX alpha^2 = r^4 space:
+    // 3. Exact JCGT 2021 Listing 5 intermediate check (sigma^2 = 0.15915494, derivSq = 0.25):
+    //    kernelVar = 2 * 0.15915494 * 0.25 = 0.07957747 < kappa (0.18)
+    //    r_bar = (0.2^4 + 0.07957747)^0.25
+    const float expectedMid = std::sqrt(std::sqrt(0.0016f + 2.0f * edpe::kJcgt2021Sigma2 * 0.25f));
+    const float actualMid = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.20f, 0.25f, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa);
+    expectNear(actualMid, expectedMid, 1e-5f,
+               "JCGT 2021 sigma^2 must match (r^4 + 2*sigma^2*derivSq)^0.25");
+
+    // 4. Kappa upper bound check in Cobra DXBC GGX alpha^2 = r^4 space:
     //    r_bar = sqrt(sqrt(0.2^4 + 0.18)) = (0.0016 + 0.18)^0.25
-    const float capped = edpe::filterRoughnessTokuyoshiKaplanyan(0.20f, 50.0f, 1.0f, 0.18f);
+    const float capped = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.20f, 50.0f, 1.0f, edpe::kJcgt2021Kappa);
     expectNear(capped, std::sqrt(std::sqrt(0.0016f + 0.18f)), 1e-5f,
                "variance must be clamped by kappa in GGX r^4 space");
 
-    // 4. NaN / Inf resilience
+    // 5. NaN / Inf / negative / out-of-range resilience
     const float nanVal = std::numeric_limits<float>::quiet_NaN();
     const float infVal = std::numeric_limits<float>::infinity();
-    const float outNanDeriv = edpe::filterRoughnessTokuyoshiKaplanyan(0.30f, nanVal, 0.25f, 0.18f);
+    const float outNanDeriv = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.30f, nanVal, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa);
     expectNear(outNanDeriv, 0.30f, 1e-6f, "NaN derivative must preserve roughness");
-    const float outInfDeriv = edpe::filterRoughnessTokuyoshiKaplanyan(0.30f, infVal, 0.25f, 0.18f);
+    const float outInfDeriv = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.30f, infVal, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa);
     expectNear(outInfDeriv, 0.30f, 1e-6f, "Inf derivative must preserve roughness");
-    const float outNanRough = edpe::filterRoughnessTokuyoshiKaplanyan(nanVal, 0.5f, 0.25f, 0.18f);
+    const float outNegDeriv = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.30f, -0.5f, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa);
+    expectNear(outNegDeriv, 0.30f, 1e-6f, "negative derivative must preserve roughness");
+    const float outNanSigma = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.30f, 0.5f, nanVal, edpe::kJcgt2021Kappa);
+    expectNear(outNanSigma, 0.30f, 1e-6f, "NaN sigma^2 must preserve roughness");
+    const float outNegSigma = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.30f, 0.5f, -0.1f, edpe::kJcgt2021Kappa);
+    expectNear(outNegSigma, 0.30f, 1e-6f, "negative sigma^2 must preserve roughness");
+    const float outNanKappa = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.20f, 50.0f, 1.0f, nanVal);
+    expectNear(outNanKappa, std::sqrt(std::sqrt(0.0016f + edpe::kJcgt2021Kappa)), 1e-5f,
+               "NaN kappa must fall back to default kappa");
+    const float outNanRough = edpe::filterRoughnessTokuyoshiKaplanyan(
+        nanVal, 0.5f, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa);
     expectTrue(std::isfinite(outNanRough) && outNanRough >= 0.0f && outNanRough <= 1.0f,
                "NaN roughness must return finite [0,1]");
+    const float outInfRough = edpe::filterRoughnessTokuyoshiKaplanyan(
+        infVal, 0.5f, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa);
+    expectTrue(std::isfinite(outInfRough) && outInfRough >= 0.0f && outInfRough <= 1.0f,
+               "Inf roughness must return finite [0,1]");
+    const float outOverRough = edpe::filterRoughnessTokuyoshiKaplanyan(
+        1.5f, 0.5f, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa);
+    expectNear(outOverRough, 1.0f, 1e-6f, "roughness > 1 must clamp to 1.0");
+    const float outUnderRough = edpe::filterRoughnessTokuyoshiKaplanyan(
+        -0.5f, 0.0f, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa);
+    expectNear(outUnderRough, 0.0f, 1e-6f, "roughness < 0 must clamp to 0.0");
+}
+
+void testSymmetricNormalDerivSq() {
+    const float nUp[3] = {0.0f, 0.0f, 1.0f};
+    const float nRight[3] = {0.6f, 0.0f, 0.8f};
+    const float nLeft[3] = {-0.6f, 0.0f, 0.8f};
+    const float nDown[3] = {0.0f, 0.8f, 0.6f};
+    const float nTop[3] = {0.0f, -0.8f, 0.6f};
+
+    // 1. Flat surface -> 0
+    expectNear(edpe::computeSymmetricNormalDerivSq(
+                   nUp, nUp, true, nUp, true, nUp, true, nUp, true),
+               0.0f, 1e-6f, "flat surface normal derivative must be 0");
+
+    // 2. Linear ramp (both neighbors valid along X and Y):
+    //    |nRight - nUp|^2 = 0.36 + 0.04 = 0.40, |nUp - nLeft|^2 = 0.40 -> duSq = 0.40
+    //    |nDown  - nUp|^2 = 0.64 + 0.16 = 0.80, |nUp - nTop|^2  = 0.80 -> dvSq = 0.80
+    expectNear(edpe::computeSymmetricNormalDerivSq(
+                   nUp, nRight, true, nLeft, true, nDown, true, nTop, true),
+               1.20f, 1e-5f, "symmetric ramp derivative must equal |du|^2 + |dv|^2");
+
+    // 3. Right & bottom silhouette edge (okR=false, okD=false): must fall back to left & up
+    expectNear(edpe::computeSymmetricNormalDerivSq(
+                   nUp, nRight, false, nLeft, true, nDown, false, nTop, true),
+               1.20f, 1e-5f, "right/bottom edge must fall back to left/top neighbors");
+
+    // 4. Left & top silhouette edge (okL=false, okU=false): must fall back to right & down
+    expectNear(edpe::computeSymmetricNormalDerivSq(
+                   nUp, nRight, true, nLeft, false, nDown, true, nTop, false),
+               1.20f, 1e-5f, "left/top edge must fall back to right/down neighbors");
+
+    // 5. 1-pixel specular peak/ridge (nL == nR != nC): must NOT cancel out to 0
+    const float ridge = edpe::computeSymmetricNormalDerivSq(
+        nUp, nRight, true, nRight, true, nUp, true, nUp, true);
+    expectNear(ridge, 0.40f, 1e-5f, "1px ridge must yield non-zero derivative");
+
+    // 6. Isolated 1-pixel foreground sliver (no valid neighbors) -> 0 (no background bleed)
+    expectNear(edpe::computeSymmetricNormalDerivSq(
+                   nUp, nRight, false, nLeft, false, nDown, false, nTop, false),
+               0.0f, 1e-6f, "isolated pixel with no valid neighbors must return 0");
+
+    // 7. Extreme opposite normals clamp at 8.0
+    const float nPos[3] = {0.0f, 0.0f, 2.0f};
+    const float nNeg[3] = {0.0f, 0.0f, -2.0f};
+    expectNear(edpe::computeSymmetricNormalDerivSq(
+                   nPos, nNeg, true, nNeg, true, nNeg, true, nNeg, true),
+               8.0f, 1e-5f, "normal derivative must clamp at 8.0");
+
+    // 8. NaN & nullptr resilience on center and every neighbor
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const float nNan[3] = {nanVal, 0.0f, 1.0f};
+    expectNear(edpe::computeSymmetricNormalDerivSq(
+                   nullptr, nRight, true, nLeft, true, nDown, true, nTop, true),
+               0.0f, 1e-6f, "null center normal must return 0");
+    expectNear(edpe::computeSymmetricNormalDerivSq(
+                   nNan, nRight, true, nLeft, true, nDown, true, nTop, true),
+               0.0f, 1e-6f, "NaN center normal must return 0");
+    expectNear(edpe::computeSymmetricNormalDerivSq(
+                   nUp, nNan, true, nLeft, true, nDown, true, nTop, true),
+               1.20f, 1e-5f, "NaN right neighbor must fall back to valid left neighbor");
+    expectNear(edpe::computeSymmetricNormalDerivSq(
+                   nUp, nRight, true, nNan, true, nDown, true, nTop, true),
+               1.20f, 1e-5f, "NaN left neighbor must fall back to valid right neighbor");
+    expectNear(edpe::computeSymmetricNormalDerivSq(
+                   nUp, nRight, true, nLeft, true, nNan, true, nTop, true),
+               1.20f, 1e-5f, "NaN down neighbor must fall back to valid top neighbor");
+    expectNear(edpe::computeSymmetricNormalDerivSq(
+                   nUp, nRight, true, nLeft, true, nDown, true, nNan, true),
+               1.20f, 1e-5f, "NaN top neighbor must fall back to valid down neighbor");
+    expectNear(edpe::computeSymmetricNormalDerivSq(
+                   nUp, nullptr, true, nLeft, true, nullptr, true, nTop, true),
+               1.20f, 1e-5f, "null neighbors must fall back cleanly to valid opposite neighbors");
 }
 
 void testSpecularAaResearchGate() {
@@ -74,9 +184,13 @@ void testSpecularAaResearchGate() {
     gb.frameIndex = 77;
     gb.validForCurrentFrame = true;
 
-    // Default params must be OFF (opt-in Research Gate)
+    // Default params must be OFF (opt-in Research Gate) and match JCGT 2021 Listing 5 constants
     edpe::SpecularAaParams params{};
     expectTrue(!params.enabled, "SpecularAaParams must default to enabled=false");
+    expectNear(params.varianceScale, 0.15915494f, 1e-6f,
+               "SpecularAaParams::varianceScale must default to JCGT 2021 1/(2*pi)");
+    expectNear(params.maxKernelVariance, 0.18f, 1e-6f,
+               "SpecularAaParams::maxKernelVariance must default to JCGT 2021 kappa=0.18");
     auto r = edpe::evaluateSpecularAaGate(
         gb, 77, 2560, 1440, true, edpe::kDxgiFormatR10G10B10A2Unorm, false, params);
     expectTrue(!r.shouldRun, "default disabled gate must not run");
@@ -86,6 +200,22 @@ void testSpecularAaResearchGate() {
     r = edpe::evaluateSpecularAaGate(
         gb, 77, 2560, 1440, true, edpe::kDxgiFormatR10G10B10A2Unorm, false, params);
     expectTrue(r.shouldRun, "enabled gate with valid RTV0 (R10G10B10A2_UNORM) must run");
+
+    // Fail-open on invalid varianceScale / maxKernelVariance
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const float infVal = std::numeric_limits<float>::infinity();
+    for (float bad : {0.0f, -0.1f, nanVal, infVal}) {
+        edpe::SpecularAaParams badSigma = params;
+        badSigma.varianceScale = bad;
+        expectTrue(!edpe::evaluateSpecularAaGate(
+                       gb, 77, 2560, 1440, true, edpe::kDxgiFormatR10G10B10A2Unorm, false, badSigma).shouldRun,
+                   "invalid varianceScale must fail open");
+        edpe::SpecularAaParams badKappa = params;
+        badKappa.maxKernelVariance = bad;
+        expectTrue(!edpe::evaluateSpecularAaGate(
+                       gb, 77, 2560, 1440, true, edpe::kDxgiFormatR10G10B10A2Unorm, false, badKappa).shouldRun,
+                   "invalid maxKernelVariance must fail open");
+    }
 
     // Fail-open on null live RTV0
     r = edpe::evaluateSpecularAaGate(
@@ -106,12 +236,25 @@ void testSpecularAaResearchGate() {
     r = edpe::evaluateSpecularAaGate(
         gb, 77, 1920, 1080, true, edpe::kDxgiFormatR10G10B10A2Unorm, false, params);
     expectTrue(!r.shouldRun, "resolution mismatch must fail open");
+
+    // Fail-open on stale frame
+    r = edpe::evaluateSpecularAaGate(
+        gb, 76, 2560, 1440, true, edpe::kDxgiFormatR10G10B10A2Unorm, false, params);
+    expectTrue(!r.shouldRun, "stale frame must fail open");
+
+    // Fail-open on missing packedNormalsSrv
+    edpe::GBufferFrameInputs noNorm = gb;
+    noNorm.packedNormalsSrv = nullptr;
+    r = edpe::evaluateSpecularAaGate(
+        noNorm, 77, 2560, 1440, true, edpe::kDxgiFormatR10G10B10A2Unorm, false, params);
+    expectTrue(!r.shouldRun, "missing packedNormalsSrv must fail open");
 }
 
 } // namespace
 
 int main() {
     testTokuyoshiKaplanyanFormula();
+    testSymmetricNormalDerivSq();
     testSpecularAaResearchGate();
     if (g_failures > 0) {
         std::fprintf(stderr, "specular_aa_pass_test: %d failure(s)\n", g_failures);

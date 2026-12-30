@@ -4409,6 +4409,7 @@ static std::unique_ptr<edpe::SpecularAaPass> s_specular_aa_pass;
 static ID3D11Device* s_specular_aa_device = nullptr;
 static bool s_specular_aa_init_failed = false;
 static unsigned long long s_specular_aa_last_frame = ~0ull;
+static unsigned long long s_gbuffer_exit_pending_frame = ~0ull;
 static ID3D11Device* s_gb_dbg_device = nullptr;
 static std::unique_ptr<edpe::GBufferDebugPass> s_gb_dbg_pass;
 static Microsoft::WRL::ComPtr<ID3D11RenderTargetView> s_gbuffer_debug_backbuffer_rtv;
@@ -14798,7 +14799,31 @@ void queueMotionColor(ID3D11DeviceContext* context, unsigned long long frame) {
     EdpeLog(message);
 }
 
-static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context, unsigned long long current_frame) {
+static bool isTextureBoundInRtvs(ID3D11Texture2D* tex,
+                                 ID3D11RenderTargetView* const* targets,
+                                 UINT count) {
+    if (!tex || !targets || count == 0) return false;
+    Microsoft::WRL::ComPtr<IUnknown> texUnk;
+    if (FAILED(tex->QueryInterface(IID_PPV_ARGS(&texUnk))) || !texUnk) return false;
+    const UINT maxSlots = (std::min)(count, UINT{D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT});
+    for (UINT i = 0; i < maxSlots; ++i) {
+        if (!targets[i]) continue;
+        Microsoft::WRL::ComPtr<ID3D11Resource> res;
+        targets[i]->GetResource(&res);
+        if (!res) continue;
+        Microsoft::WRL::ComPtr<IUnknown> resUnk;
+        if (SUCCEEDED(res->QueryInterface(IID_PPV_ARGS(&resUnk))) &&
+            resUnk.Get() == texUnk.Get()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context,
+                                     unsigned long long current_frame,
+                                     ID3D11RenderTargetView* const* nextTargets = nullptr,
+                                     UINT nextTargetCount = 0) {
     const auto& cfg = edpe::Config::instance();
     const bool wantDebugView = cfg.isDevModeEnabled() && s_gbuffer_debug_view.load(std::memory_order_relaxed);
     const bool wantReactive = cfg.gbufferReactiveMaskEnabled &&
@@ -14806,7 +14831,18 @@ static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context, unsigned long
     const bool wantSpecularAa = cfg.gbufferSpecularAaEnabled;
     const bool wantNr = cfg.neuralRenderingEnabled &&
                         edpe::NvidiaDlssNrBackend::instance().isLibraryAvailableFast();
-    if (!wantDebugView && !wantReactive && !wantSpecularAa && !wantNr) return;
+    if (!wantDebugView && !wantReactive && !wantSpecularAa && !wantNr) {
+        s_gbuffer_exit_pending_frame = ~0ull;
+        return;
+    }
+    // Do not snapshot or rewrite live RTV0 while it is still bound to an intermediate pass
+    // that dropped RTV3; remember the pending exit so the next OMSetRenderTargets retries.
+    if (nextTargets && nextTargetCount > 0 &&
+        isTextureBoundInRtvs(s_gbuffer_tracker.liveRtv0Texture(current_frame), nextTargets, nextTargetCount)) {
+        s_gbuffer_exit_pending_frame = current_frame;
+        return;
+    }
+    s_gbuffer_exit_pending_frame = ~0ull;
     edpe::GBufferEncodingProfile prof{};
     prof.normalEncoding = static_cast<edpe::GBufferNormalEncoding>(
         std::clamp(s_gbuffer_normal_encoding.load(std::memory_order_relaxed), 0, 3));
@@ -14816,11 +14852,12 @@ static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context, unsigned long
         /*captureAlbedo=*/wantDebugView || wantNr,
         /*captureNormalsMaterial=*/wantDebugView || wantReactive || wantSpecularAa || wantNr,
         s_emissive_rtv3_tex.Get(), s_emissive_rtv3_srv.Get(),
-        motion_pass ? motion_pass->canonicalDepth() : nullptr);
+        /*depthSrvOverride=*/nullptr,
+        /*captureDepth=*/wantSpecularAa || wantDebugView);
     if (latched && wantSpecularAa && s_specular_aa_last_frame != current_frame && context) {
-        s_specular_aa_last_frame = current_frame;
         ID3D11Texture2D* liveRtv0 = s_gbuffer_tracker.liveRtv0Texture(current_frame);
         if (liveRtv0) {
+            s_specular_aa_last_frame = current_frame;
             Microsoft::WRL::ComPtr<ID3D11Device> dev;
             context->GetDevice(&dev);
             if (dev) {
@@ -14835,6 +14872,7 @@ static void latchGBufferAtPass10Exit(ID3D11DeviceContext* context, unsigned long
                         s_specular_aa_pass = std::move(pass);
                     } else {
                         s_specular_aa_init_failed = true;
+                        EdpeLog(L"EDPE: Phase 18.2b Geometric Specular AA init failed; failing open");
                     }
                 }
                 if (s_specular_aa_pass) {
@@ -18878,7 +18916,7 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
             s_visor_separation_active_pass = false;
             s_holo_motion_mask_pass = false;
             captureEmissiveRtv3ForReactive(context, current_frame);
-            latchGBufferAtPass10Exit(context, current_frame);
+            latchGBufferAtPass10Exit(context, current_frame, targets, count);
             if (motion_pair_active && !motion_color_first_exit_logged) {
                 motion_color_first_exit_logged = true;
                 wchar_t message[160];
@@ -18890,9 +18928,9 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
             }
 
         } else if (is_hdr_slot0) {
-            if (motion_color_bound) {
-                captureEmissiveRtv3ForReactive(context, current_frame);
-                latchGBufferAtPass10Exit(context, current_frame);
+            if (motion_color_bound || s_gbuffer_exit_pending_frame == current_frame) {
+                if (motion_color_bound) captureEmissiveRtv3ForReactive(context, current_frame);
+                latchGBufferAtPass10Exit(context, current_frame, targets, count);
             }
             // Transitioned from 4-MRT G-buffer (Binds 1-3) to RTV0 deferred lighting/HUD (Binds 4-7)
             s_inside_main_scene.store(false, std::memory_order_release);
@@ -18979,6 +19017,8 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                 s_hud_depth_only_seeded = false;
                 s_hud_stencil_bits_seeded = 0;
             }
+        } else if (!bound && s_gbuffer_exit_pending_frame == current_frame) {
+            latchGBufferAtPass10Exit(context, current_frame, targets, count);
         }
         if (!motion_color_bound && bound) motion_color_rebound = true;
         motion_color_bound = bound;
@@ -22519,6 +22559,7 @@ void ContextCensusOnResize(IDXGISwapChain* swap_chain) {
     s_gbuffer_tracker.onResize();
     if (s_gbuffer_reactive_pass) s_gbuffer_reactive_pass->onResize();
     if (s_specular_aa_pass) s_specular_aa_pass->onResize();
+    s_gbuffer_exit_pending_frame = ~0ull;
     edpe::NvidiaDlssNrBackend::instance().onResize();
     resetHudMaskResources(nullptr);
     s_specular_aa_last_frame = ~0ull;
@@ -22703,6 +22744,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_specular_aa_device = nullptr;
         s_specular_aa_init_failed = false;
         s_specular_aa_last_frame = ~0ull;
+        s_gbuffer_exit_pending_frame = ~0ull;
         if (s_gb_dbg_pass) {
             s_gb_dbg_pass->shutdown();
             s_gb_dbg_pass.reset();
