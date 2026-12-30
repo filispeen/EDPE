@@ -401,7 +401,7 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
         loggedActiveTriggerTag_ = resolvedTrigger;
         wchar_t msg[288];
         swprintf_s(msg,
-            L"EDPE: Phase 18.2b Geometric Specular AA active (JCGT 2021 RTV0.r GGX r^4) trigger=%hs %ux%u RTV0 fmt=%u uav=%u directUav=%u hasDepth=%u dxbcVerified=%u normalEnc=%u",
+            L"EDPE: Phase 18.2b Geometric Specular AA active (JCGT 2021 RTV0.r r^2 A/B test) trigger=%hs %ux%u RTV0 fmt=%u uav=%u directUav=%u hasDepth=%u dxbcVerified=%u normalEnc=%u",
             resolvedTrigger,
             rtv0Desc.Width, rtv0Desc.Height,
             static_cast<unsigned>(rtv0Desc.Format),

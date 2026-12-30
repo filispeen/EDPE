@@ -2,9 +2,11 @@
 
 namespace edpe {
 
-// Pre-Lighting Geometric Specular AA Compute Shader (Phase 18.2b, Tokuyoshi & Kaplanyan JCGT 2021, p. 47 Listing 5).
+// Pre-Lighting Geometric Specular AA Compute Shader (Phase 18.2b A/B test variant matching commit 87f7a0b).
+// Uses sqrt(saturate(rough * rough + kernelVar)) without the extra square/sqrt, while keeping
+// the verified Pass 23 + RTV0.r + Lambert Azimuthal pipeline intact for isolated comparison.
 // DXBC-verified Cobra 4.5.x layout:
-//   RTV0 (R10G10B10A2_UNORM) packs perceptual roughness in .r (alpha = r^2, alpha^2 = r^4)
+//   RTV0 (R10G10B10A2_UNORM) packs perceptual roughness in .r (Cobra GGX uses alpha = r^2, alpha^2 = r^4)
 //   and Lambert Azimuthal view-space normals in .gb.
 // Filters ONLY RTV0.r immediately before Pass 23 deferred lighting (after Pass 09/10/13) while preserving
 // RTV0.gba (normals + 2-bit alpha) verbatim.
@@ -144,9 +146,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float sigma2 = safeSat(params.x);
     float kappa = safeSat(params.y);
     float kernelVar = min(2.0 * sigma2 * derivSq, kappa);
-    float alpha = rough * rough;
-    float alpha2 = alpha * alpha;
-    float filtered = sqrt(sqrt(saturate(alpha2 + kernelVar)));
+    float filtered = sqrt(saturate(rough * rough + kernelVar));
     filtered = max(rough, safeSat(filtered));
 
     // Preserve RTV0.gba (packed Lambert Azimuthal normal + 2-bit alpha) verbatim.

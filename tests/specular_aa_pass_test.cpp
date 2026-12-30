@@ -42,21 +42,21 @@ void testTokuyoshiKaplanyanFormula() {
         prev = out;
     }
 
-    // 3. Exact JCGT 2021 Listing 5 intermediate check (sigma^2 = 0.15915494, derivSq = 0.25):
+    // 3. A/B test 87f7a0b formula check (sigma^2 = 0.15915494, derivSq = 0.25):
     //    kernelVar = 2 * 0.15915494 * 0.25 = 0.07957747 < kappa (0.18)
-    //    r_bar = (0.2^4 + 0.07957747)^0.25
-    const float expectedMid = std::sqrt(std::sqrt(0.0016f + 2.0f * edpe::kJcgt2021Sigma2 * 0.25f));
+    //    r_bar = sqrt(0.2^2 + 0.07957747)
+    const float expectedMid = std::sqrt(0.04f + 2.0f * edpe::kJcgt2021Sigma2 * 0.25f);
     const float actualMid = edpe::filterRoughnessTokuyoshiKaplanyan(
         0.20f, 0.25f, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa);
     expectNear(actualMid, expectedMid, 1e-5f,
-               "JCGT 2021 sigma^2 must match (r^4 + 2*sigma^2*derivSq)^0.25");
+               "A/B test sigma^2 must match sqrt(r^2 + 2*sigma^2*derivSq)");
 
-    // 4. Kappa upper bound check in Cobra DXBC GGX alpha^2 = r^4 space:
-    //    r_bar = sqrt(sqrt(0.2^4 + 0.18)) = (0.0016 + 0.18)^0.25
+    // 4. Kappa upper bound check in r^2 space (87f7a0b A/B test):
+    //    r_bar = sqrt(0.2^2 + 0.18)
     const float capped = edpe::filterRoughnessTokuyoshiKaplanyan(
         0.20f, 50.0f, 1.0f, edpe::kJcgt2021Kappa);
-    expectNear(capped, std::sqrt(std::sqrt(0.0016f + 0.18f)), 1e-5f,
-               "variance must be clamped by kappa in GGX r^4 space");
+    expectNear(capped, std::sqrt(0.04f + 0.18f), 1e-5f,
+               "variance must be clamped by kappa in r^2 space");
 
     // 5. NaN / Inf / negative / out-of-range resilience
     const float nanVal = std::numeric_limits<float>::quiet_NaN();
@@ -78,7 +78,7 @@ void testTokuyoshiKaplanyanFormula() {
     expectNear(outNegSigma, 0.30f, 1e-6f, "negative sigma^2 must preserve roughness");
     const float outNanKappa = edpe::filterRoughnessTokuyoshiKaplanyan(
         0.20f, 50.0f, 1.0f, nanVal);
-    expectNear(outNanKappa, std::sqrt(std::sqrt(0.0016f + edpe::kJcgt2021Kappa)), 1e-5f,
+    expectNear(outNanKappa, std::sqrt(0.04f + edpe::kJcgt2021Kappa), 1e-5f,
                "NaN kappa must fall back to default kappa");
     const float outNanRough = edpe::filterRoughnessTokuyoshiKaplanyan(
         nanVal, 0.5f, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa);

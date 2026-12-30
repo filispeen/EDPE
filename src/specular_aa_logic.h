@@ -157,10 +157,9 @@ inline float computeSymmetricNormalDerivSq(
     return std::clamp(total, 0.0f, 8.0f);
 }
 
-// Tokuyoshi & Kaplanyan (JCGT 2021, p. 47 Listing 5) geometric specular AA roughness variance
-// filter calibrated to Cobra 4.5.x DXBC GGX parameterization (alpha = r^2, alpha^2 = r^4):
-//   alpha_bar^2 = clamp(r^4 + min(2 * varianceScale * normalDerivSq, kappa), 0, 1)
-//   r_bar = sqrt(sqrt(alpha_bar^2))
+// A/B test variant matching commit 87f7a0b roughness formula (r^2 -> sqrt, without extra square/sqrt):
+//   r_bar = sqrt(clamp(r^2 + min(2 * varianceScale * normalDerivSq, kappa), 0, 1))
+// Keeps the Pass 23 + RTV0.r + Lambert Azimuthal pipeline intact for isolated visual comparison.
 // Guarantees:
 //   - monotonicity: r_bar >= r
 //   - range: r_bar in [0, 1]
@@ -182,10 +181,8 @@ inline float filterRoughnessTokuyoshiKaplanyan(
     const float sigma2 = std::clamp(varianceScale, 0.0f, 1.0f);
     const float traceSigma = (std::min)(normalDerivSq, 8.0f);
     const float kernelVar = (std::min)(2.0f * sigma2 * traceSigma, kappa);
-    const float alpha = r * r;
-    const float alpha2 = alpha * alpha;
-    const float filteredAlpha2 = std::clamp(alpha2 + kernelVar, 0.0f, 1.0f);
-    const float filtered = std::sqrt(std::sqrt(filteredAlpha2));
+    const float filteredR2 = std::clamp(r * r + kernelVar, 0.0f, 1.0f);
+    const float filtered = std::sqrt(filteredR2);
     return std::clamp((std::max)(r, filtered), 0.0f, 1.0f);
 }
 
