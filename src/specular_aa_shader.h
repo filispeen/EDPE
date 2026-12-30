@@ -3,11 +3,13 @@
 namespace edpe {
 
 // Pre-Lighting Geometric Specular AA Compute Shader (Phase 18.2b A/B test variant matching commit 87f7a0b).
-// Uses sqrt(saturate(rough * rough + kernelVar)) without the extra square/sqrt, while keeping
-// the verified Pass 23 + RTV0.r + Lambert Azimuthal pipeline intact for isolated comparison.
+// Uses sqrt(saturate(rough * rough + kernelVar * (1 - F0))) without the extra square/sqrt, where
+// F0 = max(RTV2.rgb) when params.w > 0.5, while keeping the verified Pass 23 + RTV0.r + Lambert Azimuthal
+// pipeline intact for isolated comparison.
 // DXBC-verified Cobra 4.5.x layout:
 //   RTV0 (R10G10B10A2_UNORM) packs perceptual roughness in .r (Cobra GGX uses alpha = r^2, alpha^2 = r^4)
 //   and Lambert Azimuthal view-space normals in .gb.
+//   RTV2 (R8G8B8A8_UNORM) packs specular reflectance F0 in .rgb and AO/cavity in .a.
 // Filters ONLY RTV0.r immediately before Pass 23 deferred lighting (after Pass 09/10/13) while preserving
 // RTV0.gba (normals + 2-bit alpha) verbatim.
 // Uses symmetric 4-neighbor depth-gated finite differences so right/bottom silhouette edges
@@ -17,11 +19,12 @@ namespace edpe {
 inline constexpr char kSpecularAaShader[] = R"(
 cbuffer SpecularAaConstants : register(b0) {
     uint4 dims;    // x: width, y: height, z: normalEncoding (0=LambertAzimuthalGb, 1..3 fallbacks), w: reserved
-    float4 params; // x: varianceScale (sigma^2), y: maxKernelVariance (kappa), z: hasDepth (0|1), w: reserved
+    float4 params; // x: varianceScale (sigma^2), y: maxKernelVariance (kappa), z: hasDepth (0|1), w: hasMaterial (0|1)
 };
 
-Texture2D<float4> gRtv0In : register(t0); // RTV0 Pass 10 snapshot (R10G10B10A2_UNORM: R=Roughness, GB=Normal)
-Texture2D<float>  gDepth  : register(t1); // Optional current-frame DSV #2 reversed-Z depth
+Texture2D<float4> gRtv0In   : register(t0); // RTV0 Pass 10 snapshot (R10G10B10A2_UNORM: R=Roughness, GB=Normal)
+Texture2D<float>  gDepth    : register(t1); // Optional current-frame DSV #2 reversed-Z depth
+Texture2D<float4> gMaterial : register(t2); // Optional RTV2 Pass 10 snapshot (R8G8B8A8_UNORM: RGB=F0, A=AO)
 
 RWTexture2D<unorm float4> gRtv0Out : register(u0); // Live RTV0 UAV or scratch UAV (R10G10B10A2_UNORM)
 
@@ -143,9 +146,15 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
+    float f0Scale = 1.0;
+    if (params.w > 0.5) {
+        float3 f0Rgb = gMaterial.Load(int3(p, 0)).rgb;
+        float f0 = safeSat(max(f0Rgb.r, max(f0Rgb.g, f0Rgb.b)));
+        f0Scale = 1.0 - f0;
+    }
     float sigma2 = safeSat(params.x);
     float kappa = safeSat(params.y);
-    float kernelVar = min(2.0 * sigma2 * derivSq, kappa);
+    float kernelVar = min(2.0 * sigma2 * derivSq, kappa) * f0Scale;
     float filtered = sqrt(saturate(rough * rough + kernelVar));
     filtered = max(rough, safeSat(filtered));
 

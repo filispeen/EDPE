@@ -94,6 +94,52 @@ void testTokuyoshiKaplanyanFormula() {
     const float outUnderRough = edpe::filterRoughnessTokuyoshiKaplanyan(
         -0.5f, 0.0f, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa);
     expectNear(outUnderRough, 0.0f, 1e-6f, "roughness < 0 must clamp to 0.0");
+
+    // 6. (1 - F0) reflectivity scaling checks & high-roughness saturation
+    const float f0Zero = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.20f, 0.25f, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa, 0.0f);
+    expectNear(f0Zero, actualMid, 1e-6f, "F0=0 must match unscaled r^2 baseline");
+    const float f0HalfMid = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.20f, 0.25f, edpe::kJcgt2021Sigma2, edpe::kJcgt2021Kappa, 0.5f);
+    expectNear(f0HalfMid, std::sqrt(0.04f + 0.5f * 2.0f * edpe::kJcgt2021Sigma2 * 0.25f), 1e-5f,
+               "F0=0.5 must halve intermediate kernelVar");
+    const float f0HalfCap = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.20f, 50.0f, 1.0f, edpe::kJcgt2021Kappa, 0.5f);
+    expectNear(f0HalfCap, std::sqrt(0.04f + 0.5f * edpe::kJcgt2021Kappa), 1e-5f,
+               "F0=0.5 must halve capped kappa variance");
+    const float f0Chrome = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.20f, 50.0f, 1.0f, edpe::kJcgt2021Kappa, 0.85f);
+    expectNear(f0Chrome, std::sqrt(0.04f + 0.15f * edpe::kJcgt2021Kappa), 1e-5f,
+               "F0=0.85 must attenuate variance to 15% of kappa");
+    const float f0One = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.20f, 50.0f, 1.0f, edpe::kJcgt2021Kappa, 1.0f);
+    expectNear(f0One, 0.20f, 1e-6f, "F0=1.0 must produce exact identity");
+    const float f0Nan = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.20f, 50.0f, 1.0f, edpe::kJcgt2021Kappa, nanVal);
+    expectNear(f0Nan, capped, 1e-5f, "NaN F0 must fall back to F0=0");
+    const float f0PosInf = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.20f, 50.0f, 1.0f, edpe::kJcgt2021Kappa, infVal);
+    expectNear(f0PosInf, capped, 1e-5f, "+Inf F0 must fall back to F0=0");
+    const float f0NegInf = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.20f, 50.0f, 1.0f, edpe::kJcgt2021Kappa, -infVal);
+    expectNear(f0NegInf, capped, 1e-5f, "-Inf F0 must fall back to F0=0");
+    const float f0Neg = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.20f, 50.0f, 1.0f, edpe::kJcgt2021Kappa, -0.5f);
+    expectNear(f0Neg, capped, 1e-5f, "negative F0 must clamp to F0=0");
+    const float f0Over = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.20f, 50.0f, 1.0f, edpe::kJcgt2021Kappa, 1.5f);
+    expectNear(f0Over, 0.20f, 1e-6f, "F0 > 1 must clamp to F0=1 (identity)");
+    float prevF0Out = 1.0f;
+    for (float f0Sample : {0.0f, 0.04f, 0.25f, 0.5f, 0.85f, 1.0f}) {
+        const float out = edpe::filterRoughnessTokuyoshiKaplanyan(
+            0.20f, 50.0f, 1.0f, edpe::kJcgt2021Kappa, f0Sample);
+        expectTrue(out <= prevF0Out + 1e-6f, "filtered roughness must be non-increasing as F0 rises");
+        expectTrue(out >= 0.20f && out <= 1.0f, "F0-scaled roughness must stay in [r, 1]");
+        prevF0Out = out;
+    }
+    const float highRoughSat = edpe::filterRoughnessTokuyoshiKaplanyan(
+        0.95f, 50.0f, 1.0f, edpe::kJcgt2021Kappa, 0.0f);
+    expectNear(highRoughSat, 1.0f, 1e-6f, "r=0.95 with kappa=0.18 in r^2 space must saturate to 1.0");
 }
 
 void testSymmetricNormalDerivSq() {

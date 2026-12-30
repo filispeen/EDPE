@@ -53,6 +53,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> dummyDepthTex_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> dummyDepthSrv_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> dummyMaterialTex_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> dummyMaterialSrv_;
 
     std::array<CachedLiveUav, kLiveUavCacheSize> liveUavCache_{};
     size_t liveUavNextSlot_ = 0;
@@ -69,6 +71,7 @@ private:
     bool loggedGateSkip_ = false;
     bool loggedDirectUav_ = false;
     bool loggedHasDepth_ = false;
+    bool loggedHasMaterial_ = false;
     uint32_t loggedWidth_ = 0;
     uint32_t loggedHeight_ = 0;
     std::string loggedActiveTriggerTag_;

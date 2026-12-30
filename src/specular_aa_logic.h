@@ -157,19 +157,20 @@ inline float computeSymmetricNormalDerivSq(
     return std::clamp(total, 0.0f, 8.0f);
 }
 
-// A/B test variant matching commit 87f7a0b roughness formula (r^2 -> sqrt, without extra square/sqrt):
-//   r_bar = sqrt(clamp(r^2 + min(2 * varianceScale * normalDerivSq, kappa), 0, 1))
+// A/B test variant matching commit 87f7a0b roughness formula scaled by (1 - F0):
+//   r_bar = sqrt(clamp(r^2 + min(2 * varianceScale * normalDerivSq, kappa) * (1 - F0), 0, 1))
 // Keeps the Pass 23 + RTV0.r + Lambert Azimuthal pipeline intact for isolated visual comparison.
 // Guarantees:
 //   - monotonicity: r_bar >= r
 //   - range: r_bar in [0, 1]
-//   - identity on flat surfaces: normalDerivSq == 0 => r_bar == r
+//   - identity on flat surfaces or perfect mirrors (F0 == 1): r_bar == r
 //   - full NaN/Inf safety
 inline float filterRoughnessTokuyoshiKaplanyan(
     float perceptualRoughness,
     float normalDerivSq,
     float varianceScale,
-    float maxKernelVariance = kJcgt2021Kappa) {
+    float maxKernelVariance = kJcgt2021Kappa,
+    float specularF0 = 0.0f) {
     const float r = clamp01Finite(perceptualRoughness, 0.0f);
     if (!isFiniteFloat(normalDerivSq) || normalDerivSq <= 0.0f ||
         !isFiniteFloat(varianceScale) || varianceScale <= 0.0f) {
@@ -180,7 +181,9 @@ inline float filterRoughnessTokuyoshiKaplanyan(
         0.0f, 1.0f);
     const float sigma2 = std::clamp(varianceScale, 0.0f, 1.0f);
     const float traceSigma = (std::min)(normalDerivSq, 8.0f);
-    const float kernelVar = (std::min)(2.0f * sigma2 * traceSigma, kappa);
+    const float f0 = clamp01Finite(specularF0, 0.0f);
+    const float f0Scale = 1.0f - f0;
+    const float kernelVar = (std::min)(2.0f * sigma2 * traceSigma, kappa) * f0Scale;
     const float filteredR2 = std::clamp(r * r + kernelVar, 0.0f, 1.0f);
     const float filtered = std::sqrt(filteredR2);
     return std::clamp((std::max)(r, filtered), 0.0f, 1.0f);

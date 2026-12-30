@@ -169,6 +169,23 @@ bool SpecularAaPass::initialize(ID3D11Device* device, ID3D11DeviceContext* conte
         return false;
     }
 
+    const uint32_t zeroMaterial = 0u;
+    D3D11_TEXTURE2D_DESC md{};
+    md.Width = 1;
+    md.Height = 1;
+    md.MipLevels = 1;
+    md.ArraySize = 1;
+    md.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    md.SampleDesc.Count = 1;
+    md.Usage = D3D11_USAGE_IMMUTABLE;
+    md.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA matInitData{&zeroMaterial, 4, 4};
+    if (FAILED(device->CreateTexture2D(&md, &matInitData, &dummyMaterialTex_)) ||
+        FAILED(device->CreateShaderResourceView(dummyMaterialTex_.Get(), nullptr, &dummyMaterialSrv_))) {
+        shutdown();
+        return false;
+    }
+
     device_ = device;
     context_ = context;
     return true;
@@ -196,6 +213,8 @@ void SpecularAaPass::onResize() {
 
 void SpecularAaPass::shutdown() {
     onResize();
+    dummyMaterialSrv_.Reset();
+    dummyMaterialTex_.Reset();
     dummyDepthSrv_.Reset();
     dummyDepthTex_.Reset();
     constants_.Reset();
@@ -206,6 +225,7 @@ void SpecularAaPass::shutdown() {
     loggedGateSkip_ = false;
     loggedDirectUav_ = false;
     loggedHasDepth_ = false;
+    loggedHasMaterial_ = false;
     loggedWidth_ = 0;
     loggedHeight_ = 0;
     loggedActiveTriggerTag_.clear();
@@ -360,6 +380,7 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
     }
 
     const bool hasDepth = (gbuffer.depthSrv != nullptr);
+    const bool hasMaterial = (gbuffer.materialSrv != nullptr);
     struct SpecAaCb {
         uint32_t dims[4];
         float params[4];
@@ -372,7 +393,7 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
     cb.params[0] = std::clamp(params.varianceScale, 0.0f, 1.0f);
     cb.params[1] = std::clamp(params.maxKernelVariance, 0.0f, 1.0f);
     cb.params[2] = hasDepth ? 1.0f : 0.0f;
-    cb.params[3] = 0.0f;
+    cb.params[3] = hasMaterial ? 1.0f : 0.0f;
 
     {
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -390,24 +411,27 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
     if (!loggedResearchGate_ ||
         loggedDirectUav_ != usingDirectUav ||
         loggedHasDepth_ != hasDepth ||
+        loggedHasMaterial_ != hasMaterial ||
         loggedWidth_ != rtv0Desc.Width ||
         loggedHeight_ != rtv0Desc.Height ||
         loggedActiveTriggerTag_ != resolvedTrigger) {
         loggedResearchGate_ = true;
         loggedDirectUav_ = usingDirectUav;
         loggedHasDepth_ = hasDepth;
+        loggedHasMaterial_ = hasMaterial;
         loggedWidth_ = rtv0Desc.Width;
         loggedHeight_ = rtv0Desc.Height;
         loggedActiveTriggerTag_ = resolvedTrigger;
-        wchar_t msg[288];
+        wchar_t msg[320];
         swprintf_s(msg,
-            L"EDPE: Phase 18.2b Geometric Specular AA active (JCGT 2021 RTV0.r r^2 A/B test) trigger=%hs %ux%u RTV0 fmt=%u uav=%u directUav=%u hasDepth=%u dxbcVerified=%u normalEnc=%u",
+            L"EDPE: Phase 18.2b Geometric Specular AA active (87f7a0b RTV0.r r^2 + var*(1-F0) A/B test) trigger=%.32hs %ux%u RTV0 fmt=%u uav=%u directUav=%u hasDepth=%u hasMat=%u dxbcVerified=%u normalEnc=%u",
             resolvedTrigger,
             rtv0Desc.Width, rtv0Desc.Height,
             static_cast<unsigned>(rtv0Desc.Format),
             gbuffer.rtv0SupportsUav ? 1u : 0u,
             usingDirectUav ? 1u : 0u,
             hasDepth ? 1u : 0u,
+            hasMaterial ? 1u : 0u,
             gbuffer.encoding.dxbcVerified ? 1u : 0u,
             static_cast<unsigned>(gbuffer.encoding.normalEncoding));
         EdpeLog(msg);
@@ -417,24 +441,25 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
     // SwapDeviceContextState mid-frame, as it swaps CContext's vtable and unhooks observers).
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> origCs;
     ID3D11Buffer* origCsCb[1] = {nullptr};
-    ID3D11ShaderResourceView* origCsSrvs[2] = {nullptr, nullptr};
+    ID3D11ShaderResourceView* origCsSrvs[3] = {nullptr, nullptr, nullptr};
     ID3D11UnorderedAccessView* origCsUav[1] = {nullptr};
     context->CSGetShader(origCs.GetAddressOf(), nullptr, nullptr);
     context->CSGetConstantBuffers(0, 1, origCsCb);
-    context->CSGetShaderResources(0, 2, origCsSrvs);
+    context->CSGetShaderResources(0, 3, origCsSrvs);
     context->CSGetUnorderedAccessViews(0, 1, origCsUav);
 
     ID3D11Buffer* cbs[1] = {constants_.Get()};
-    ID3D11ShaderResourceView* srvs[2] = {
+    ID3D11ShaderResourceView* srvs[3] = {
         gbuffer.packedNormalsSrv,
         hasDepth ? gbuffer.depthSrv : dummyDepthSrv_.Get(),
+        hasMaterial ? gbuffer.materialSrv : dummyMaterialSrv_.Get(),
     };
     ID3D11UnorderedAccessView* uavs[1] = {targetUav};
     const UINT keepCount = UINT(-1);
 
     context->CSSetShader(computeShader_.Get(), nullptr, 0);
     context->CSSetConstantBuffers(0, 1, cbs);
-    context->CSSetShaderResources(0, 2, srvs);
+    context->CSSetShaderResources(0, 3, srvs);
     context->CSSetUnorderedAccessViews(0, 1, uavs, &keepCount);
 
     const UINT gx = (rtv0Desc.Width + 7u) / 8u;
@@ -442,9 +467,9 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
     context->Dispatch(gx, gy, 1u);
 
     ID3D11UnorderedAccessView* nullUav[1] = {nullptr};
-    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
+    ID3D11ShaderResourceView* nullSrvs[3] = {nullptr, nullptr, nullptr};
     context->CSSetUnorderedAccessViews(0, 1, nullUav, &keepCount);
-    context->CSSetShaderResources(0, 2, nullSrvs);
+    context->CSSetShaderResources(0, 3, nullSrvs);
 
     if (!usingDirectUav) {
         // Fallback: copy filtered scratch RTV0 back into Cobra's live RTV0 before Pass 23 lighting.
@@ -452,7 +477,7 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
     }
 
     context->CSSetConstantBuffers(0, 1, origCsCb);
-    context->CSSetShaderResources(0, 2, origCsSrvs);
+    context->CSSetShaderResources(0, 3, origCsSrvs);
     context->CSSetUnorderedAccessViews(0, 1, origCsUav, &keepCount);
     context->CSSetShader(origCs.Get(), nullptr, 0);
 
