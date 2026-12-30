@@ -6,11 +6,13 @@
 #include <wrl/client.h>
 #include <array>
 #include <cstdint>
+#include <string>
 
 namespace edpe {
 
 // Pre-Lighting Geometric Specular AA pass (Phase 18.2b, Tokuyoshi & Kaplanyan JCGT 2021, p. 47 Listing 5).
-// Executes between Pass 10 exit and Pass 23 deferred lighting, filtering RTV0.r perceptual
+// Executes once per frame immediately before Pass 23 deferred lighting (CS-DefLight / RTV-DefLight)
+// after Pass 09 world, Pass 10 cockpit, and Pass 13 decals complete, filtering RTV0.r perceptual
 // roughness (R10G10B10A2_TYPELESS / UNORM) in GGX alpha^2 = r^4 space.
 // Saves/restores only CS state (never calls SwapDeviceContextState mid-frame).
 // Writes directly into a cached UAV on live RTV0 when UAV-capable and completely unbound;
@@ -26,7 +28,8 @@ public:
                   uint64_t expectedFrame,
                   ID3D11Texture2D* liveRtv0Tex,
                   bool isLoadingOrMenu,
-                  const SpecularAaParams& params);
+                  const SpecularAaParams& params,
+                  const char* triggerTag = nullptr);
 
     bool isInitialized() const { return device_ != nullptr && computeShader_ != nullptr; }
 
@@ -63,10 +66,14 @@ private:
     uint32_t height_ = 0;
     DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
     bool loggedResearchGate_ = false;
+    bool loggedGateSkip_ = false;
     bool loggedDirectUav_ = false;
     bool loggedHasDepth_ = false;
     uint32_t loggedWidth_ = 0;
     uint32_t loggedHeight_ = 0;
+    std::string loggedActiveTriggerTag_;
+    std::string loggedSkipTriggerTag_;
+    std::string loggedSkipReason_;
 };
 
 } // namespace edpe

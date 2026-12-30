@@ -25,6 +25,42 @@ struct SpecularAaGateResult {
     const char* reason = "unknown";
 };
 
+// Coordinates one-shot per-frame Specular AA execution at Pass 23 Deferred Lighting entry
+// rather than the first G-Buffer MRT exit (Cobra binds 4-MRT multiple times per frame:
+// Pass 09 world/exterior, Pass 10 cockpit/ship interior, and Pass 13 decals).
+struct SpecularAaFrameTrigger {
+    uint64_t armedFrame = ~0ull;
+    uint64_t lastDispatchedFrame = ~0ull;
+
+    void onPrimaryGbufferObserved(uint64_t frameIndex, bool enabled) {
+        if (!enabled) {
+            armedFrame = ~0ull;
+            return;
+        }
+        if (lastDispatchedFrame != frameIndex) {
+            armedFrame = frameIndex;
+        }
+    }
+
+    bool isArmedFor(uint64_t frameIndex) const {
+        return armedFrame == frameIndex && lastDispatchedFrame != frameIndex;
+    }
+
+    bool tryConsumeTrigger(uint64_t frameIndex, bool enabled, bool isDeferredLightTrigger) {
+        if (!enabled || !isDeferredLightTrigger || !isArmedFor(frameIndex)) {
+            return false;
+        }
+        armedFrame = ~0ull;
+        lastDispatchedFrame = frameIndex;
+        return true;
+    }
+
+    void reset() {
+        armedFrame = ~0ull;
+        lastDispatchedFrame = ~0ull;
+    }
+};
+
 // Evaluates whether Phase 18.2b Pre-Lighting Geometric Specular AA may execute on Cobra's
 // live RTV0 texture (R10G10B10A2_TYPELESS / R10G10B10A2_UNORM), which stores perceptual
 // roughness in .r and Lambert Azimuthal view-space normals in .gb.

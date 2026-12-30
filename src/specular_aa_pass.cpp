@@ -88,20 +88,20 @@ bool isTextureBoundOnContext(ID3D11DeviceContext* context, ID3D11Texture2D* tex)
     }
 
     if (!bound) {
-        ID3D11ShaderResourceView* psSrvs[32]{};
-        context->PSGetShaderResources(0, 32, psSrvs);
+        ID3D11ShaderResourceView* psSrvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT]{};
+        context->PSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, psSrvs);
         bound = anyViewReferencesTexture(psSrvs, targetUnk.Get());
         releaseComArray(psSrvs);
     }
     if (!bound) {
-        ID3D11ShaderResourceView* csSrvs[32]{};
-        context->CSGetShaderResources(0, 32, csSrvs);
+        ID3D11ShaderResourceView* csSrvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT]{};
+        context->CSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, csSrvs);
         bound = anyViewReferencesTexture(csSrvs, targetUnk.Get());
         releaseComArray(csSrvs);
     }
     if (!bound) {
-        ID3D11ShaderResourceView* vsSrvs[16]{};
-        context->VSGetShaderResources(0, 16, vsSrvs);
+        ID3D11ShaderResourceView* vsSrvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT]{};
+        context->VSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, vsSrvs);
         bound = anyViewReferencesTexture(vsSrvs, targetUnk.Get());
         releaseComArray(vsSrvs);
     }
@@ -203,10 +203,14 @@ void SpecularAaPass::shutdown() {
     context_.Reset();
     device_.Reset();
     loggedResearchGate_ = false;
+    loggedGateSkip_ = false;
     loggedDirectUav_ = false;
     loggedHasDepth_ = false;
     loggedWidth_ = 0;
     loggedHeight_ = 0;
+    loggedActiveTriggerTag_.clear();
+    loggedSkipTriggerTag_.clear();
+    loggedSkipReason_.clear();
 }
 
 ID3D11UnorderedAccessView* SpecularAaPass::getOrCreateLiveUav(ID3D11Texture2D* liveRtv0Tex,
@@ -279,7 +283,9 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
                               uint64_t expectedFrame,
                               ID3D11Texture2D* liveRtv0Tex,
                               bool isLoadingOrMenu,
-                              const SpecularAaParams& params) {
+                              const SpecularAaParams& params,
+                              const char* triggerTag) {
+    const char* resolvedTrigger = (triggerTag && triggerTag[0] != '\0') ? triggerTag : "unknown";
     if (!device_ || !context || !context_ || !computeShader_ || !liveRtv0Tex) {
         return false;
     }
@@ -308,6 +314,19 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
         gbuffer, expectedFrame, rtv0Desc.Width, rtv0Desc.Height,
         true, static_cast<uint32_t>(effectiveRtv0Format), isLoadingOrMenu, params);
     if (!gate.shouldRun) {
+        if (params.enabled && !isLoadingOrMenu) {
+            const char* reason = gate.reason ? gate.reason : "unknown";
+            if (!loggedGateSkip_ || loggedSkipReason_ != reason || loggedSkipTriggerTag_ != resolvedTrigger) {
+                loggedGateSkip_ = true;
+                loggedSkipReason_ = reason;
+                loggedSkipTriggerTag_ = resolvedTrigger;
+                wchar_t msg[256];
+                swprintf_s(msg,
+                    L"EDPE: Phase 18.2b Geometric Specular AA skipped (trigger=%hs reason=%hs)",
+                    resolvedTrigger, reason);
+                EdpeLog(msg);
+            }
+        }
         return false;
     }
 
@@ -341,29 +360,6 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
     }
 
     const bool hasDepth = (gbuffer.depthSrv != nullptr);
-    if (!loggedResearchGate_ ||
-        loggedDirectUav_ != usingDirectUav ||
-        loggedHasDepth_ != hasDepth ||
-        loggedWidth_ != rtv0Desc.Width ||
-        loggedHeight_ != rtv0Desc.Height) {
-        loggedResearchGate_ = true;
-        loggedDirectUav_ = usingDirectUav;
-        loggedHasDepth_ = hasDepth;
-        loggedWidth_ = rtv0Desc.Width;
-        loggedHeight_ = rtv0Desc.Height;
-        wchar_t msg[256];
-        swprintf_s(msg,
-            L"EDPE: Phase 18.2b Geometric Specular AA active (JCGT 2021 RTV0.r GGX r^4) %ux%u RTV0 fmt=%u uav=%u directUav=%u hasDepth=%u dxbcVerified=%u normalEnc=%u",
-            rtv0Desc.Width, rtv0Desc.Height,
-            static_cast<unsigned>(rtv0Desc.Format),
-            gbuffer.rtv0SupportsUav ? 1u : 0u,
-            usingDirectUav ? 1u : 0u,
-            hasDepth ? 1u : 0u,
-            gbuffer.encoding.dxbcVerified ? 1u : 0u,
-            static_cast<unsigned>(gbuffer.encoding.normalEncoding));
-        EdpeLog(msg);
-    }
-
     struct SpecAaCb {
         uint32_t dims[4];
         float params[4];
@@ -385,6 +381,36 @@ bool SpecularAaPass::dispatch(ID3D11DeviceContext* context,
         }
         std::memcpy(mapped.pData, &cb, sizeof(cb));
         context->Unmap(constants_.Get(), 0);
+    }
+
+    loggedGateSkip_ = false;
+    loggedSkipReason_.clear();
+    loggedSkipTriggerTag_.clear();
+
+    if (!loggedResearchGate_ ||
+        loggedDirectUav_ != usingDirectUav ||
+        loggedHasDepth_ != hasDepth ||
+        loggedWidth_ != rtv0Desc.Width ||
+        loggedHeight_ != rtv0Desc.Height ||
+        loggedActiveTriggerTag_ != resolvedTrigger) {
+        loggedResearchGate_ = true;
+        loggedDirectUav_ = usingDirectUav;
+        loggedHasDepth_ = hasDepth;
+        loggedWidth_ = rtv0Desc.Width;
+        loggedHeight_ = rtv0Desc.Height;
+        loggedActiveTriggerTag_ = resolvedTrigger;
+        wchar_t msg[288];
+        swprintf_s(msg,
+            L"EDPE: Phase 18.2b Geometric Specular AA active (JCGT 2021 RTV0.r GGX r^4) trigger=%hs %ux%u RTV0 fmt=%u uav=%u directUav=%u hasDepth=%u dxbcVerified=%u normalEnc=%u",
+            resolvedTrigger,
+            rtv0Desc.Width, rtv0Desc.Height,
+            static_cast<unsigned>(rtv0Desc.Format),
+            gbuffer.rtv0SupportsUav ? 1u : 0u,
+            usingDirectUav ? 1u : 0u,
+            hasDepth ? 1u : 0u,
+            gbuffer.encoding.dxbcVerified ? 1u : 0u,
+            static_cast<unsigned>(gbuffer.encoding.normalEncoding));
+        EdpeLog(msg);
     }
 
     // Save/restore only CS pipeline state directly on the context (never call

@@ -6,7 +6,7 @@ namespace edpe {
 // DXBC-verified Cobra 4.5.x layout:
 //   RTV0 (R10G10B10A2_UNORM) packs perceptual roughness in .r (alpha = r^2, alpha^2 = r^4)
 //   and Lambert Azimuthal view-space normals in .gb.
-// Filters ONLY RTV0.r between Pass 10 exit and Pass 23 deferred lighting while preserving
+// Filters ONLY RTV0.r immediately before Pass 23 deferred lighting (after Pass 09/10/13) while preserving
 // RTV0.gba (normals + 2-bit alpha) verbatim.
 // Uses symmetric 4-neighbor depth-gated finite differences so right/bottom silhouette edges
 // fall back to left/top neighbors without bleeding across depth discontinuities.

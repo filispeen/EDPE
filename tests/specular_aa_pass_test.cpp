@@ -250,12 +250,68 @@ void testSpecularAaResearchGate() {
     expectTrue(!r.shouldRun, "missing packedNormalsSrv must fail open");
 }
 
+void testSpecularAaFrameTrigger() {
+    edpe::SpecularAaFrameTrigger trig;
+
+    // 1. Disabled config must never arm or fire
+    trig.onPrimaryGbufferObserved(10, false);
+    expectTrue(!trig.isArmedFor(10), "disabled trigger must not arm");
+    expectTrue(!trig.tryConsumeTrigger(10, false, true), "disabled trigger must not fire");
+
+    // 2. Multi-bind G-Buffer sequence (Pass 09 world -> Pass 09 exit -> Pass 10 cockpit
+    //    -> Pass 13 decals/SSAO -> Pass 23 lighting -> Pass 24 second lighting dispatch)
+    trig.onPrimaryGbufferObserved(10, true); // Pass 09 world bind
+    expectTrue(trig.isArmedFor(10), "Pass 09 bind must arm trigger");
+    expectTrue(!trig.tryConsumeTrigger(10, true, false), "Pass 09 non-lighting exit must not fire");
+    expectTrue(trig.isArmedFor(10), "trigger must remain armed after Pass 09 exit");
+
+    trig.onPrimaryGbufferObserved(10, true); // Pass 10 cockpit bind
+    expectTrue(trig.isArmedFor(10), "Pass 10 cockpit bind must keep trigger armed");
+    expectTrue(!trig.tryConsumeTrigger(10, true, false), "Pass 13 decals / Pass 15 SSAO must not fire");
+
+    expectTrue(trig.tryConsumeTrigger(10, true, true), "Pass 23 Deferred Lighting must fire once");
+    expectTrue(!trig.isArmedFor(10), "trigger must disarm after firing");
+    expectTrue(!trig.tryConsumeTrigger(10, true, true), "Pass 24 subsequent lighting must not double-filter");
+
+    // Re-observing the same frame's G-Buffer after dispatch must not re-arm
+    trig.onPrimaryGbufferObserved(10, true);
+    expectTrue(!trig.isArmedFor(10), "same frame must not re-arm after dispatch");
+
+    // 3. Next frame re-arms cleanly and fires once
+    trig.onPrimaryGbufferObserved(11, true);
+    expectTrue(trig.isArmedFor(11), "next frame must re-arm");
+    expectTrue(trig.tryConsumeTrigger(11, true, true), "next frame must fire once");
+    expectTrue(!trig.tryConsumeTrigger(11, true, true), "next frame must not fire twice");
+
+    // 4. Unarmed/mismatched frame consume, non-lighting consume while armed, and disable/re-enable guard
+    trig.reset();
+    expectTrue(!trig.isArmedFor(11), "reset must clear armed state");
+    expectTrue(!trig.tryConsumeTrigger(11, true, true), "unarmed frame must not fire");
+    trig.onPrimaryGbufferObserved(11, true);
+    expectTrue(trig.isArmedFor(11), "frame after reset must be able to re-arm");
+    expectTrue(!trig.tryConsumeTrigger(12, true, true), "mismatched frame index must not fire");
+    expectTrue(trig.isArmedFor(11), "mismatched frame consume must keep armed frame intact");
+    expectTrue(!trig.tryConsumeTrigger(11, true, false), "non-lighting consume while armed must not fire");
+    expectTrue(trig.isArmedFor(11), "non-lighting consume must keep armed frame intact");
+    trig.onPrimaryGbufferObserved(11, false);
+    expectTrue(!trig.isArmedFor(11), "disabled observation must disarm an already-armed frame");
+
+    // Dispatch on frame 12, then toggle off and back on within the same frame: must not double-dispatch
+    trig.onPrimaryGbufferObserved(12, true);
+    expectTrue(trig.tryConsumeTrigger(12, true, true), "frame 12 must fire once");
+    trig.onPrimaryGbufferObserved(12, false);
+    trig.onPrimaryGbufferObserved(12, true);
+    expectTrue(!trig.isArmedFor(12), "disable/re-enable on same frame after dispatch must not re-arm");
+    expectTrue(!trig.tryConsumeTrigger(12, true, true), "disable/re-enable on same frame must not double-fire");
+}
+
 } // namespace
 
 int main() {
     testTokuyoshiKaplanyanFormula();
     testSymmetricNormalDerivSq();
     testSpecularAaResearchGate();
+    testSpecularAaFrameTrigger();
     if (g_failures > 0) {
         std::fprintf(stderr, "specular_aa_pass_test: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
