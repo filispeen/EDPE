@@ -249,9 +249,12 @@ void testWarpSrvHazardAndTrim() {
     applySrvPlan(ctx.Get(), shadow, edpe::ShaderStage::kPS, 2u, 1u, &oneA, &plan);
     expectedPs[2] = oneA;
     verifyD3d11SrvParity(ctx.Get(), edpe::ShaderStage::kPS, 128u, expectedPs);
-    applySrvPlan(ctx.Get(), shadow, edpe::ShaderStage::kPS, 2u, 1u, nullptr, &plan);
+    // Do not invoke D3D11 PSSetShaderResources(2, 1, nullptr) on WARP (NumViews > 0 with
+    // nullptr dereferences NULL in d3d11.dll); exercise shadow invalidation directly and
+    // verify the subsequent valid rebind forwards instead of skipping.
+    plan = shadow.onStageSetShaderResources(edpe::ShaderStage::kPS, 2u, 1u, nullptr, false, false, false);
     CHECK(plan.action == edpe::SrvBindAction::kForward);
-    // D3D11 treats nullptr array as no-op or unbind depending on driver; shadow invalidated slot 2 so rebind forwards.
+    // Shadow invalidated slot 2, so the valid rebind below must forward.
     applySrvPlan(ctx.Get(), shadow, edpe::ShaderStage::kPS, 2u, 1u, &oneA, &plan);
     CHECK(plan.action == edpe::SrvBindAction::kForward);
     expectedPs[2] = oneA;

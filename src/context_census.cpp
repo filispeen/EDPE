@@ -14387,15 +14387,22 @@ void endVSBufferProbe() {
     edpe::VTableHook* primaryHook = s_primary_vtable_hook.load(std::memory_order_acquire);
     const bool liveCopyPrimary = primaryHook && primaryHook->isInitialized() &&
         primaryHook->mode() == edpe::HookMode::LiveCopy;
-    const bool keepVsCbHook = (s_primary_orig_vs_cb.load(std::memory_order_acquire) != nullptr);
-    const bool restored = !keepVsCbHook &&
-        (liveCopyPrimary || !hud_draw_probe_active.load(std::memory_order_acquire)) &&
-        patched_table && patchSlot(patched_table,
-        kVSSetConstantBuffers, reinterpret_cast<void*>(&observedVSSetConstantBuffers),
-        reinterpret_cast<void*>(resolveOriginalForTable(
+    void** const primaryLiveTbl = s_primary_live_table.load(std::memory_order_acquire);
+    const bool keepVsCbHook =
+        (s_primary_orig_vs_cb.load(std::memory_order_acquire) != nullptr) &&
+        patched_table && (patched_table == primaryLiveTbl) &&
+        (patched_table[kVSSetConstantBuffers] == reinterpret_cast<void*>(&observedVSSetConstantBuffers));
+    auto* const forward = patched_table
+        ? reinterpret_cast<void*>(resolveOriginalForTable(
             patched_table, kVSSetConstantBuffers,
             reinterpret_cast<void*>(&observedVSSetConstantBuffers),
-            &HookedTableEntry::orig_vs_cb, original_vs_set_buffers)));
+            &HookedTableEntry::orig_vs_cb, original_vs_set_buffers))
+        : nullptr;
+    const bool restored = keepVsCbHook ||
+        ((liveCopyPrimary || !hud_draw_probe_active.load(std::memory_order_acquire)) &&
+         patched_table && patchSlot(patched_table,
+         kVSSetConstantBuffers, reinterpret_cast<void*>(&observedVSSetConstantBuffers),
+         forward));
     wchar_t message[256];
     swprintf_s(message,
         L"EDPE: depth-pass VS bindings calls=%u sceneBufferCalls=%u first=%p last=%p switches=%u slotRestored=%u bind=%u",
@@ -14406,6 +14413,11 @@ void endVSBufferProbe() {
         vs_scene_buffer_switches.load(std::memory_order_relaxed), restored,
         vs_probe_bind_ordinal.load(std::memory_order_relaxed));
     EdpeLog(message);
+    if (!restored && patched_table) {
+        swprintf_s(message, L"EDPE: VSSetConstantBuffers slot changed current=%p forward=%p",
+            patched_table[kVSSetConstantBuffers], forward);
+        EdpeLog(message);
+    }
 }
 
 void beginVSBufferProbe(ID3D11DeviceContext* context, unsigned bind_ordinal) {

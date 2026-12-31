@@ -219,10 +219,8 @@ struct ContextShadowState {
         if (numBuffers == 0u || startSlot >= kMaxConstantBuffers) {
             return false;
         }
-        if (numBuffers > (kMaxConstantBuffers - startSlot) || !buffers) {
-            const uint32_t endSlot = (numBuffers > (kMaxConstantBuffers - startSlot))
-                ? kMaxConstantBuffers : (startSlot + numBuffers);
-            for (uint32_t slot = startSlot; slot < endSlot; ++slot) {
+        if (numBuffers > (kMaxConstantBuffers - startSlot)) {
+            for (uint32_t slot = startSlot; slot < kMaxConstantBuffers; ++slot) {
                 const uint16_t bit = static_cast<uint16_t>(1u << slot);
                 cbValidMask[0] = static_cast<uint16_t>(cbValidMask[0] & ~bit);
                 cbs[0][slot] = nullptr;
@@ -234,6 +232,29 @@ struct ContextShadowState {
                 }
             }
             ++auxStageEpoch;
+            return false;
+        }
+        if (!buffers) {
+            const uint32_t endSlot = startSlot + numBuffers;
+            bool nonCb1Changed = false;
+            for (uint32_t slot = startSlot; slot < endSlot; ++slot) {
+                const uint16_t bit = static_cast<uint16_t>(1u << slot);
+                cbValidMask[0] = static_cast<uint16_t>(cbValidMask[0] & ~bit);
+                cbs[0][slot] = nullptr;
+                if (slot == 1u) {
+                    if (!vsCb1Valid || vsCb1 != nullptr) {
+                        vsCb1 = nullptr;
+                        ++vsCb1BindGen;
+                        ++cb1Epoch;
+                    }
+                    vsCb1Valid = true;
+                } else {
+                    nonCb1Changed = true;
+                }
+            }
+            if (nonCb1Changed) {
+                ++auxStageEpoch;
+            }
             return false;
         }
         const uint32_t endSlot = startSlot + numBuffers;
