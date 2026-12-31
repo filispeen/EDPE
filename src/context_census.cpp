@@ -42,6 +42,7 @@
 #include "loading_mesh.h"
 #include "ngx_context.h"
 #include "config.h"
+#include "ab_perf_telemetry.h"
 #include "space_dust_opt.h"
 #include "transient_surface_pool.h"
 #include "cb_map_bounce.h"
@@ -457,6 +458,20 @@ static bool detectThirdPartyD3d11Overlay() noexcept {
            GetModuleHandleW(L"dxgi_reshade.dll") != nullptr;
 }
 static uint32_t s_state_bind_stats_frames = 0u;
+static uint32_t s_ctx_mem04_releases = 0u;
+static uint64_t s_ctx_mem04_freed_bytes = 0u;
+static uint64_t s_dsv_memo_hits = 0u;
+static uint64_t s_dsv_memo_misses = 0u;
+static uint32_t s_cpu02_sd_frames = 0u;
+static uint32_t s_cpu02_sd_transitions = 0u;
+static uint32_t s_ui_scissor_frames = 0u;
+static bool s_opt_baselines_init = false;
+static uint64_t s_prev_pool_hits = 0u;
+static uint64_t s_prev_pool_misses = 0u;
+static uint64_t s_prev_pool_evictions = 0u;
+static uint64_t s_prev_cb_uploads = 0u;
+static uint64_t s_prev_cb_skips = 0u;
+static uint64_t s_prev_space_dust_skips = 0u;
 static std::atomic<uint64_t> s_shadow_vs_epoch{1u};
 static uint64_t s_seen_shadow_vs_epoch = 0u;
 static std::atomic<uint64_t> s_shadow_ps_epoch{1u};
@@ -1831,6 +1846,11 @@ struct UnifiedGpuDisjointDomain {
     Microsoft::WRL::ComPtr<ID3D11Query> disjoint[kRingSize]{};
     edpe::DisjointClockRing<kRingSize> ring{};
 
+    uint32_t winBegins = 0u;
+    uint32_t winPolls = 0u;
+    uint32_t winResolved = 0u;
+    uint32_t winDropped = 0u;
+
     void reset() {
         for (auto& q : disjoint) {
             q.Reset();
@@ -1838,6 +1858,22 @@ struct UnifiedGpuDisjointDomain {
         ring.reset();
         device = nullptr;
         activeContext = nullptr;
+        winBegins = 0u;
+        winPolls = 0u;
+        winResolved = 0u;
+        winDropped = 0u;
+    }
+
+    void takeWindowStats(uint32_t& outBegins, uint32_t& outPolls,
+                         uint32_t& outResolved, uint32_t& outDropped) noexcept {
+        outBegins = winBegins;
+        outPolls = winPolls;
+        outResolved = winResolved;
+        outDropped = winDropped;
+        winBegins = 0u;
+        winPolls = 0u;
+        winResolved = 0u;
+        winDropped = 0u;
     }
 
     bool ensureInit(ID3D11Device* dev) {
@@ -1862,13 +1898,21 @@ struct UnifiedGpuDisjointDomain {
         while (ring.peekPendingResolve(idx)) {
             if (!disjoint[idx]) {
                 ring.markResolved(idx, true, 0u);
+                ++winDropped;
                 continue;
             }
             D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dData{};
+            ++winPolls;
             if (ctx->GetData(disjoint[idx].Get(), &dData, sizeof(dData), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
                 break;
             }
-            ring.markResolved(idx, dData.Disjoint != FALSE || dData.Frequency == 0u, dData.Frequency);
+            const bool isDisjoint = (dData.Disjoint != FALSE || dData.Frequency == 0u);
+            ring.markResolved(idx, isDisjoint, dData.Frequency);
+            if (isDisjoint) {
+                ++winDropped;
+            } else {
+                ++winResolved;
+            }
         }
     }
 
@@ -1887,6 +1931,7 @@ struct UnifiedGpuDisjointDomain {
         if (needBegin) {
             activeContext = ctx;
             ctx->Begin(disjoint[outSlotIdx].Get());
+            ++winBegins;
         }
         return true;
     }
@@ -5864,6 +5909,89 @@ static void syncHudMaskAliasesFromUiLayer() {
 static bool hasVisorScratchAllocated();
 static void resetVisorJitterAlign();
 
+static uint64_t dxgiFormatBytesPerPixel(DXGI_FORMAT fmt) noexcept {
+    switch (fmt) {
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+        return 16u;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_TYPELESS:
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        return 8u;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_UINT:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UINT:
+    case DXGI_FORMAT_R8G8B8A8_SNORM:
+    case DXGI_FORMAT_R8G8B8A8_SINT:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R16G16_TYPELESS:
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R16G16_SNORM:
+    case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        return 4u;
+    case DXGI_FORMAT_R8G8_TYPELESS:
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8_UINT:
+    case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT:
+        return 2u;
+    case DXGI_FORMAT_R8_TYPELESS:
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT:
+        return 1u;
+    default:
+        return 4u;
+    }
+}
+
+static uint64_t estimateTexture2DBytes(ID3D11Texture2D* tex) noexcept {
+    if (!tex) return 0u;
+    D3D11_TEXTURE2D_DESC td{};
+    tex->GetDesc(&td);
+    const uint64_t slices = (td.ArraySize > 0u) ? static_cast<uint64_t>(td.ArraySize) : 1u;
+    const uint64_t samples = (td.SampleDesc.Count > 0u) ? static_cast<uint64_t>(td.SampleDesc.Count) : 1u;
+    return static_cast<uint64_t>(td.Width) *
+           static_cast<uint64_t>(td.Height) *
+           slices *
+           samples *
+           dxgiFormatBytesPerPixel(td.Format);
+}
+
 static void tickContextIdleVramResources(ID3D11DeviceContext* context) {
     if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
     const unsigned long long curFrame = last_present_frame.load(std::memory_order_relaxed);
@@ -5871,7 +5999,12 @@ static void tickContextIdleVramResources(ID3D11DeviceContext* context) {
     s_idle_vram_last_tick_frame = curFrame;
 
     // Diagnostic staging / debug buffers: 120 idle frames.
+    const bool logMem04 = s_state_bind_stats_active.load(std::memory_order_relaxed);
     if (s_hud_mask_staging_idle_slot.tickAndShouldRelease(s_hud_mask_staging != nullptr)) {
+        if (logMem04) {
+            ++s_ctx_mem04_releases;
+            s_ctx_mem04_freed_bytes += estimateTexture2DBytes(s_hud_mask_staging.Get());
+        }
         s_hud_mask_staging.Reset();
         s_hud_mask_staging_width = 0;
         s_hud_mask_staging_height = 0;
@@ -5879,6 +6012,11 @@ static void tickContextIdleVramResources(ID3D11DeviceContext* context) {
     }
     if (s_hud_mask_prev_idle_slot.tickAndShouldRelease(
             s_hud_mask_prev_texture != nullptr || s_hud_tonemapped_prev_texture != nullptr)) {
+        if (logMem04) {
+            ++s_ctx_mem04_releases;
+            s_ctx_mem04_freed_bytes += estimateTexture2DBytes(s_hud_mask_prev_texture.Get());
+            s_ctx_mem04_freed_bytes += estimateTexture2DBytes(s_hud_tonemapped_prev_texture.Get());
+        }
         s_hud_mask_prev_texture.Reset();
         s_hud_mask_prev_srv.Reset();
         s_hud_tonemapped_prev_texture.Reset();
@@ -5890,6 +6028,11 @@ static void tickContextIdleVramResources(ID3D11DeviceContext* context) {
     // Map-only / intermittent scene targets: 450 idle frames.
     if (s_flare_depth_idle_slot.tickAndShouldRelease(
             s_flare_depth_tex[0] != nullptr || s_flare_depth_tex[1] != nullptr)) {
+        if (logMem04) {
+            ++s_ctx_mem04_releases;
+            s_ctx_mem04_freed_bytes += estimateTexture2DBytes(s_flare_depth_tex[0].Get());
+            s_ctx_mem04_freed_bytes += estimateTexture2DBytes(s_flare_depth_tex[1].Get());
+        }
         for (int i = 0; i < 2; ++i) {
             s_flare_depth_tex[i].Reset();
             s_flare_depth_srv[i].Reset();
@@ -5910,6 +6053,15 @@ static void tickContextIdleVramResources(ID3D11DeviceContext* context) {
             s_flare_curr_tex != nullptr ||
             s_flare_color_slots[0].hist_tex[0] != nullptr ||
             s_flare_color_slots[1].hist_tex[0] != nullptr)) {
+        if (logMem04) {
+            ++s_ctx_mem04_releases;
+            s_ctx_mem04_freed_bytes += estimateTexture2DBytes(s_flare_curr_tex.Get());
+            for (const auto& slot : s_flare_color_slots) {
+                for (const auto& ht : slot.hist_tex) {
+                    s_ctx_mem04_freed_bytes += estimateTexture2DBytes(ht.Get());
+                }
+            }
+        }
         s_flare_curr_tex.Reset();
         s_flare_curr_rtv.Reset();
         s_flare_curr_srv.Reset();
@@ -5919,6 +6071,11 @@ static void tickContextIdleVramResources(ID3D11DeviceContext* context) {
     }
     if (s_bloom_stab_idle_slot.tickAndShouldRelease(
             s_bloom_stab_ring_tex != nullptr || s_bloom_stab_tex != nullptr)) {
+        if (logMem04) {
+            ++s_ctx_mem04_releases;
+            s_ctx_mem04_freed_bytes += estimateTexture2DBytes(s_bloom_stab_ring_tex.Get());
+            s_ctx_mem04_freed_bytes += estimateTexture2DBytes(s_bloom_stab_tex.Get());
+        }
         s_bloom_stab_ring_tex.Reset();
         s_bloom_stab_ring_srv.Reset();
         s_bloom_stab_tex.Reset();
@@ -5937,12 +6094,19 @@ static void tickContextIdleVramResources(ID3D11DeviceContext* context) {
         s_bloom_stab_has_prev_cam = false;
     }
     if (s_far_linear_depth_idle_slot.tickAndShouldRelease(s_far_linear_depth_texture != nullptr)) {
+        if (logMem04) {
+            ++s_ctx_mem04_releases;
+            s_ctx_mem04_freed_bytes += estimateTexture2DBytes(s_far_linear_depth_texture.Get());
+        }
         s_far_linear_depth_texture.Reset();
         s_far_linear_depth_rtv.Reset();
         s_far_linear_depth_srv.Reset();
         s_far_linear_depth_cleared = false;
     }
     if (s_visor_idle_slot.tickAndShouldRelease(hasVisorScratchAllocated())) {
+        if (logMem04) {
+            ++s_ctx_mem04_releases;
+        }
         resetVisorJitterAlign();
     }
 }
@@ -8428,7 +8592,13 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
                 if (isPrimaryCtx && s_primary_shadow_state.omValid &&
                     s_dsv_res_memo.matches(depthEpoch, curDsv.Get())) {
                     dsvIsSceneDepth = s_dsv_res_memo.isSceneDepth;
+                    if (s_state_bind_stats_active.load(std::memory_order_relaxed)) {
+                        ++s_dsv_memo_hits;
+                    }
                 } else {
+                    if (s_state_bind_stats_active.load(std::memory_order_relaxed)) {
+                        ++s_dsv_memo_misses;
+                    }
                     Microsoft::WRL::ComPtr<ID3D11Resource> dsvRes;
                     curDsv->GetResource(&dsvRes);
                     dsvIsSceneDepth = (dsvRes && dsvRes.Get() == static_cast<ID3D11Resource*>(scene_depth_source.Get()));
@@ -21837,13 +22007,15 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             (isLoadingHolo ? 4u : 0u);
         s_pacing_state_bits.store(bits, std::memory_order_release);
         const bool wantReconNow = edpe::UpscalerManager::instance().isReconstructionActive();
+        const bool prevSdActive = s_structural_standdown_active.load(std::memory_order_relaxed);
+        bool nextSdActive = false;
         if (!wantReconNow) {
             s_structural_standdown.reset();
             s_structural_standdown_active.store(false, std::memory_order_release);
             s_structural_refusal_observed_this_frame = false;
         } else {
             const uint64_t nowMs = GetTickCount64();
-            const bool wasActiveOrProbing = !s_structural_standdown_active.load(std::memory_order_relaxed);
+            const bool wasActiveOrProbing = !prevSdActive;
             if (wasActiveOrProbing) {
                 const auto prevState = s_structural_standdown.state();
                 if (s_upscale_evaluated_this_frame) {
@@ -21861,8 +22033,17 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                 }
             }
             const bool allowNext = s_structural_standdown.shouldAllowInspection(nowMs);
-            s_structural_standdown_active.store(!allowNext, std::memory_order_release);
+            nextSdActive = !allowNext;
+            s_structural_standdown_active.store(nextSdActive, std::memory_order_release);
             s_structural_refusal_observed_this_frame = false;
+        }
+        if (s_state_bind_stats_active.load(std::memory_order_relaxed)) {
+            if (nextSdActive) {
+                ++s_cpu02_sd_frames;
+            }
+            if (nextSdActive != prevSdActive) {
+                ++s_cpu02_sd_transitions;
+            }
         }
         updateActiveDrawFeatureMask();
         last_present_frame.store(frame, std::memory_order_relaxed);
@@ -22044,6 +22225,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         s_primary_shadow_state.invalidate();
         const bool bindStatsActive = edpe::Config::instance().isDevModeEnabled() || edpe::Profiler::instance().isEnabled();
         s_state_bind_stats_active.store(bindStatsActive, std::memory_order_relaxed);
+        edpe::CbUploadGlobalStats::instance().setEnabled(bindStatsActive);
         bool stateFilterActive = edpe::Config::instance().stateFilterEnabled;
         if (stateFilterActive && detectThirdPartyD3d11Overlay()) {
             stateFilterActive = false;
@@ -22068,8 +22250,33 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
         s_state_filter_srv_active.store(sfSrvActive, std::memory_order_relaxed);
         s_state_filter_null_trim_active.store(sfNullTrimActive, std::memory_order_relaxed);
         if (bindStatsActive) {
+            if (!s_opt_baselines_init) {
+                const auto poolSnap = edpe::TransientSurfacePool::instance().stats();
+                const auto cbSnap = edpe::CbUploadGlobalStats::instance().snapshot();
+                (void)edpe::UiLayer::instance().takeIdleVramStats();
+                uint32_t db = 0u, dp = 0u, dr = 0u, dd = 0u;
+                s_gpu_disjoint_domain.takeWindowStats(db, dp, dr, dd);
+                s_ctx_mem04_releases = 0u;
+                s_ctx_mem04_freed_bytes = 0u;
+                s_dsv_memo_hits = 0u;
+                s_dsv_memo_misses = 0u;
+                s_cpu02_sd_frames = 0u;
+                s_cpu02_sd_transitions = 0u;
+                s_ui_scissor_frames = 0u;
+                s_prev_pool_hits = poolSnap.hits;
+                s_prev_pool_misses = poolSnap.misses;
+                s_prev_pool_evictions = poolSnap.evictions;
+                s_prev_cb_uploads = cbSnap.uploads;
+                s_prev_cb_skips = cbSnap.skips;
+                s_prev_space_dust_skips = s_space_dust_skipped_draws.load(std::memory_order_relaxed);
+                s_opt_baselines_init = true;
+            }
+            if (edpe::UiLayer::instance().lastCompositeUsedLocalizedScissor()) {
+                ++s_ui_scissor_frames;
+            }
             ++s_state_bind_stats_frames;
             if (s_state_bind_stats_frames >= 300u) {
+                const uint32_t winFrames = s_state_bind_stats_frames;
                 const auto bs = s_primary_shadow_state.takeBindStats();
                 s_state_bind_stats_frames = 0u;
                 wchar_t bindMsg[352];
@@ -22096,10 +22303,69 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                     static_cast<unsigned long long>(bs.srvNullTrimCalls),
                     static_cast<unsigned long long>(bs.srvNullTrimSlotsSaved));
                 EdpeLog(cpu04Msg);
+
+                const auto uiIdle = edpe::UiLayer::instance().takeIdleVramStats();
+                const auto poolNow = edpe::TransientSurfacePool::instance().stats();
+                const auto cbNow = edpe::CbUploadGlobalStats::instance().snapshot();
+                const uint64_t dustNow = s_space_dust_skipped_draws.load(std::memory_order_relaxed);
+                const uint64_t cbDeltaUploads = edpe::safeDeltaU64(cbNow.uploads, s_prev_cb_uploads);
+                const uint64_t cbDeltaSkips = edpe::safeDeltaU64(cbNow.skips, s_prev_cb_skips);
+
+                edpe::AbOptWindowReport optRep{};
+                optRep.windowFrames = winFrames;
+                optRep.mem04Releases = s_ctx_mem04_releases + uiIdle.idleReleases;
+                optRep.mem04Reallocs = uiIdle.idleReallocs;
+                optRep.mem04FreedBytes = s_ctx_mem04_freed_bytes + uiIdle.freedBytes;
+                optRep.poolHits = edpe::safeDeltaU64(poolNow.hits, s_prev_pool_hits);
+                optRep.poolMisses = edpe::safeDeltaU64(poolNow.misses, s_prev_pool_misses);
+                optRep.poolEvictions = edpe::safeDeltaU64(poolNow.evictions, s_prev_pool_evictions);
+                optRep.poolCurrentSlots = poolNow.pooledCount;
+                optRep.cbSkips = cbDeltaSkips;
+                optRep.cbTotal = cbDeltaUploads + cbDeltaSkips;
+                optRep.uiScissorFrames = s_ui_scissor_frames;
+                optRep.spaceDustSkippedDraws = edpe::safeDeltaU64(dustNow, s_prev_space_dust_skips);
+                optRep.standDownFrames = s_cpu02_sd_frames;
+                optRep.standDownTransitions = s_cpu02_sd_transitions;
+                optRep.dsvMemoHits = s_dsv_memo_hits;
+                optRep.dsvMemoMisses = s_dsv_memo_misses;
+                s_gpu_disjoint_domain.takeWindowStats(
+                    optRep.disjointBegins, optRep.disjointPolls,
+                    optRep.disjointResolved, optRep.disjointDropped);
+
+                char optLine[512]{};
+                edpe::formatAbOptSubLogLine(optLine, sizeof(optLine), frame, optRep);
+                wchar_t optWLine[512]{};
+                edpe::widenAsciiLine(optLine, optWLine, sizeof(optWLine) / sizeof(optWLine[0]));
+                EdpeLog(optWLine);
+
+                s_ctx_mem04_releases = 0u;
+                s_ctx_mem04_freed_bytes = 0u;
+                s_dsv_memo_hits = 0u;
+                s_dsv_memo_misses = 0u;
+                s_cpu02_sd_frames = 0u;
+                s_cpu02_sd_transitions = 0u;
+                s_ui_scissor_frames = 0u;
+                s_prev_pool_hits = poolNow.hits;
+                s_prev_pool_misses = poolNow.misses;
+                s_prev_pool_evictions = poolNow.evictions;
+                s_prev_cb_uploads = cbNow.uploads;
+                s_prev_cb_skips = cbNow.skips;
+                s_prev_space_dust_skips = dustNow;
             }
-        } else if (s_state_bind_stats_frames > 0u) {
+        } else if (s_state_bind_stats_frames > 0u || s_opt_baselines_init) {
             s_state_bind_stats_frames = 0u;
             (void)s_primary_shadow_state.takeBindStats();
+            (void)edpe::UiLayer::instance().takeIdleVramStats();
+            uint32_t db = 0u, dp = 0u, dr = 0u, dd = 0u;
+            s_gpu_disjoint_domain.takeWindowStats(db, dp, dr, dd);
+            s_ctx_mem04_releases = 0u;
+            s_ctx_mem04_freed_bytes = 0u;
+            s_dsv_memo_hits = 0u;
+            s_dsv_memo_misses = 0u;
+            s_cpu02_sd_frames = 0u;
+            s_cpu02_sd_transitions = 0u;
+            s_ui_scissor_frames = 0u;
+            s_opt_baselines_init = false;
         }
         if (edpe::Config::instance().isDevModeEnabled()) {
             mem01OnPresent(frame);
@@ -23683,6 +23949,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     s_primary_shadow_state.invalidate();
     s_dsv_res_memo.invalidate();
     s_state_bind_stats_active.store(false, std::memory_order_release);
+    edpe::CbUploadGlobalStats::instance().setEnabled(false);
     s_state_filter_active.store(false, std::memory_order_release);
     s_state_filter_sampler_active.store(false, std::memory_order_release);
     s_state_filter_cb_active.store(false, std::memory_order_release);
@@ -23691,6 +23958,19 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     s_state_filter_overlay_warned.store(false, std::memory_order_release);
     s_state_bind_stats_frames = 0u;
     (void)s_primary_shadow_state.takeBindStats();
+    (void)edpe::UiLayer::instance().takeIdleVramStats();
+    {
+        uint32_t db = 0u, dp = 0u, dr = 0u, dd = 0u;
+        s_gpu_disjoint_domain.takeWindowStats(db, dp, dr, dd);
+    }
+    s_ctx_mem04_releases = 0u;
+    s_ctx_mem04_freed_bytes = 0u;
+    s_dsv_memo_hits = 0u;
+    s_dsv_memo_misses = 0u;
+    s_cpu02_sd_frames = 0u;
+    s_cpu02_sd_transitions = 0u;
+    s_ui_scissor_frames = 0u;
+    s_opt_baselines_init = false;
     s_primary_ctx_data.store(nullptr, std::memory_order_release);
     s_any_pipeline_sample_active.store(false, std::memory_order_release);
     s_structural_standdown.reset();

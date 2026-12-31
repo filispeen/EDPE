@@ -891,6 +891,14 @@ void UiLayer::shutdown() {
     holoRemapCb_.Reset();
     isHoloRemapped_ = false;
     holoRemapCbCache_.invalidate();
+    hdrIdleReleased_ = false;
+    ldrIdleReleased_ = false;
+    multIdleReleased_ = false;
+    weaponsHdrIdleReleased_ = false;
+    weaponsLdrIdleReleased_ = false;
+    mem04IdleReleases_ = 0u;
+    mem04IdleReallocs_ = 0u;
+    mem04FreedBytes_ = 0u;
 
     savedBarsGs_.Reset();
     savedBarsGsCb0_.Reset();
@@ -1062,6 +1070,10 @@ bool UiLayer::ensureHdrLayer(ID3D11DeviceContext* context) {
         hdrLayerCleared_ = true;
     }
     hdrLayerIdleSlot_.reset();
+    if (hdrIdleReleased_) {
+        hdrIdleReleased_ = false;
+        ++mem04IdleReallocs_;
+    }
     compositeCbCache_.invalidate();
     return true;
 }
@@ -1105,6 +1117,10 @@ bool UiLayer::ensureLdrLayer(ID3D11DeviceContext* context) {
         context->ClearRenderTargetView(ldrLayerRtv_.Get(), clearTransparent);
     }
     ldrLayerIdleSlot_.reset();
+    if (ldrIdleReleased_) {
+        ldrIdleReleased_ = false;
+        ++mem04IdleReallocs_;
+    }
     compositeCbCache_.invalidate();
     return true;
 }
@@ -1149,6 +1165,10 @@ bool UiLayer::ensureMultLayer(ID3D11DeviceContext* context) {
         multLayerCleared_ = true;
     }
     multLayerIdleSlot_.reset();
+    if (multIdleReleased_) {
+        multIdleReleased_ = false;
+        ++mem04IdleReallocs_;
+    }
     compositeCbCache_.invalidate();
     return true;
 }
@@ -1187,6 +1207,10 @@ bool UiLayer::ensureWeaponsHdrLayer() {
         return false;
     }
     weaponsHdrIdleSlot_.reset();
+    if (weaponsHdrIdleReleased_) {
+        weaponsHdrIdleReleased_ = false;
+        ++mem04IdleReallocs_;
+    }
     compositeCbCache_.invalidate();
     return true;
 }
@@ -1225,6 +1249,10 @@ bool UiLayer::ensureWeaponsLdrLayer() {
         return false;
     }
     weaponsLdrIdleSlot_.reset();
+    if (weaponsLdrIdleReleased_) {
+        weaponsLdrIdleReleased_ = false;
+        ++mem04IdleReallocs_;
+    }
     compositeCbCache_.invalidate();
     return true;
 }
@@ -1245,6 +1273,11 @@ void UiLayer::resize(ID3D11Device* device, UINT width, UINT height) {
     releaseMultLayer();
     releaseWeaponsHdrLayer();
     releaseWeaponsLdrLayer();
+    hdrIdleReleased_ = false;
+    ldrIdleReleased_ = false;
+    multIdleReleased_ = false;
+    weaponsHdrIdleReleased_ = false;
+    weaponsLdrIdleReleased_ = false;
     compositeCbCache_.invalidate();
     holoRemapCbCache_.invalidate();
     supercruiseBarsCbCache_.invalidate();
@@ -1294,20 +1327,36 @@ void UiLayer::beginFrame(ID3D11DeviceContext* context) {
     TransientSurfacePool::instance().tickFrame();
 
     // MEM-04: release idle auxiliary UI surfaces strictly on the immediate D3D11 context thread.
+    const uint64_t pxCount = static_cast<uint64_t>(width_) * static_cast<uint64_t>(height_);
     if (hdrLayerIdleSlot_.tickAndShouldRelease(hdrLayerTex_ != nullptr)) {
         releaseHdrLayer();
+        hdrIdleReleased_ = true;
+        ++mem04IdleReleases_;
+        mem04FreedBytes_ += pxCount * 8u; // R16G16B16A16_FLOAT
     }
     if (ldrLayerIdleSlot_.tickAndShouldRelease(ldrLayerTex_ != nullptr)) {
         releaseLdrLayer();
+        ldrIdleReleased_ = true;
+        ++mem04IdleReleases_;
+        mem04FreedBytes_ += pxCount * 4u; // R8G8B8A8_UNORM
     }
     if (multLayerIdleSlot_.tickAndShouldRelease(multLayerTex_ != nullptr)) {
         releaseMultLayer();
+        multIdleReleased_ = true;
+        ++mem04IdleReleases_;
+        mem04FreedBytes_ += pxCount * 4u; // R8G8B8A8_UNORM
     }
     if (weaponsHdrIdleSlot_.tickAndShouldRelease(weaponsHdrTex_ != nullptr)) {
         releaseWeaponsHdrLayer();
+        weaponsHdrIdleReleased_ = true;
+        ++mem04IdleReleases_;
+        mem04FreedBytes_ += pxCount * 8u; // R16G16B16A16_FLOAT
     }
     if (weaponsLdrIdleSlot_.tickAndShouldRelease(weaponsLdrTex_ != nullptr)) {
         releaseWeaponsLdrLayer();
+        weaponsLdrIdleReleased_ = true;
+        ++mem04IdleReleases_;
+        mem04FreedBytes_ += pxCount * 4u; // R8G8B8A8_UNORM
     }
 
     EvaluatingUpscalerGuard guard;

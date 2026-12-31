@@ -270,6 +270,19 @@ public:
     const UiDirtyRect& dirtyRect() const noexcept { return dirtyRect_; }
     bool lastCompositeUsedLocalizedScissor() const noexcept { return lastCompositeUsedLocalizedScissor_; }
 
+    struct UiLayerIdleVramStats {
+        uint32_t idleReleases = 0u;
+        uint32_t idleReallocs = 0u;
+        uint64_t freedBytes = 0u;
+    };
+    UiLayerIdleVramStats takeIdleVramStats() noexcept {
+        const UiLayerIdleVramStats out{mem04IdleReleases_, mem04IdleReallocs_, mem04FreedBytes_};
+        mem04IdleReleases_ = 0u;
+        mem04IdleReallocs_ = 0u;
+        mem04FreedBytes_ = 0u;
+        return out;
+    }
+
     struct TonemapTuning {
         float uiBrightness = 1.0f;
         float uiGamma = 1.0f;
@@ -537,6 +550,14 @@ private:
     TonemapTuning tonemapTuning_{};
     UiDirtyRect dirtyRect_{};
     bool lastCompositeUsedLocalizedScissor_ = false;
+    bool hdrIdleReleased_ = false;
+    bool ldrIdleReleased_ = false;
+    bool multIdleReleased_ = false;
+    bool weaponsHdrIdleReleased_ = false;
+    bool weaponsLdrIdleReleased_ = false;
+    uint32_t mem04IdleReleases_ = 0u;
+    uint32_t mem04IdleReallocs_ = 0u;
+    uint64_t mem04FreedBytes_ = 0u;
 };
 
 #endif // _WIN32

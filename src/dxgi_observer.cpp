@@ -17,6 +17,7 @@
 #include "fg_integration.h"
 #include "frame_limiter.h"
 #include "latency_manager.h"
+#include "ab_perf_telemetry.h"
 #include "perf_overlay.h"
 #include "thread_affinity.h"
 #include "transient_surface_pool.h"
@@ -849,6 +850,45 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
     edpe::PerfTracker::instance().onPresentStart(swap_chain);
     edpe::ThreadAffinityController::instance().onPresent(swap_chain);
     ContextCensusOnPresent(swap_chain, frame, flags);
+    if (!(flags & DXGI_PRESENT_TEST) && edpe::isRunningInEliteProcess()) {
+        static IDXGISwapChain* s_ab_last_sc = nullptr;
+        static uint32_t s_ab_frame_log_counter = 0u;
+        if (swap_chain != s_ab_last_sc) {
+            s_ab_last_sc = swap_chain;
+            s_ab_frame_log_counter = 0u;
+            edpe::PerfTracker::instance().resetAbFrameWindow();
+        }
+        const bool abLogActive = edpe::Config::instance().isDevModeEnabled() || edpe::Config::instance().isProfilerEnabled();
+        if (abLogActive) {
+            ++s_ab_frame_log_counter;
+            if (s_ab_frame_log_counter >= 300u) {
+                s_ab_frame_log_counter = 0u;
+                auto& pt = edpe::PerfTracker::instance();
+                const auto fw = pt.takeAbFrameWindowSummary();
+                if (fw.valid) {
+                    pt.refreshVramSnapshot(swap_chain);
+                    const auto& tel = pt.getTelemetry();
+                    edpe::AbVramSnapshot vram{};
+                    vram.localUsedBytes = tel.vramUsedBytes;
+                    vram.localBudgetBytes = tel.vramBudgetBytes;
+                    vram.localBudgetAvailable = tel.vramBudgetAvailable;
+                    vram.sharedUsedBytes = tel.sharedVramUsedBytes;
+                    vram.sharedAvailable = tel.sharedVramAvailable;
+                    const auto affStatus = edpe::ThreadAffinityController::instance().status();
+                    char line[512]{};
+                    edpe::formatAbFrameLogLine(
+                        line, sizeof(line), frame, fw, vram,
+                        edpe::threadAffinityOutcomeName(affStatus.plan.outcome));
+                    wchar_t wline[512]{};
+                    edpe::widenAsciiLine(line, wline, sizeof(wline) / sizeof(wline[0]));
+                    EdpeLog(wline);
+                }
+            }
+        } else if (s_ab_frame_log_counter > 0u) {
+            s_ab_frame_log_counter = 0u;
+            edpe::PerfTracker::instance().resetAbFrameWindow();
+        }
+    }
     if (frame == 1) {
         edpe::mod_compat::scanRuntimeEcosystem(edpe::isRunningUnderWine());
         const auto& cfgForCompat = edpe::Config::instance();

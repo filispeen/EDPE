@@ -59,6 +59,7 @@ void PerfTracker::shutdown() {
     nvmlDevice_ = nullptr;
     nvmlGetUtil_ = nullptr;
     nvmlGetMem_ = nullptr;
+    abFrameWindow_.reset();
     resetAdapterCache();
 }
 
@@ -66,10 +67,13 @@ void PerfTracker::resetAdapterCache() {
     cachedAdapter3_.Reset();
     cachedSwapChain_ = nullptr;
     adapter3Unavailable_ = false;
+    nonLocalUnavailable_ = false;
     gpuInfoCached_ = false;
     telemetry_.vramUsedBytes = 0;
     telemetry_.vramBudgetBytes = 0;
     telemetry_.vramBudgetAvailable = false;
+    telemetry_.sharedVramUsedBytes = 0;
+    telemetry_.sharedVramAvailable = false;
 }
 
 void PerfTracker::initNvml() {
@@ -117,6 +121,12 @@ void PerfTracker::onPresentStart(IDXGISwapChain* swapChain) {
             if (deltaMs < 1000.0) {
                 telemetry_.totalFrametimeMs = static_cast<float>(deltaMs);
                 pacingRing_.push(telemetry_.totalFrametimeMs);
+                const auto& abCfg = Config::instance();
+                if (abCfg.isDevModeEnabled() || abCfg.isProfilerEnabled()) {
+                    abFrameWindow_.push(telemetry_.totalFrametimeMs);
+                } else if (abFrameWindow_.count() > 0u) {
+                    abFrameWindow_.reset();
+                }
                 smoothedFrametimeMs_ = (smoothedFrametimeMs_ > 0.0f)
                     ? (smoothedFrametimeMs_ * 0.90f + telemetry_.totalFrametimeMs * 0.10f)
                     : telemetry_.totalFrametimeMs;
@@ -211,6 +221,31 @@ void PerfTracker::onPresentStart(IDXGISwapChain* swapChain) {
 
 void PerfTracker::onPresentEnd() {
     QueryPerformanceCounter(&lastPresentEnd_);
+}
+
+FrameWindowSummary PerfTracker::takeAbFrameWindowSummary() noexcept {
+    return abFrameWindow_.computeAndReset();
+}
+
+void PerfTracker::resetAbFrameWindow() noexcept {
+    abFrameWindow_.reset();
+}
+
+void PerfTracker::refreshVramSnapshot(IDXGISwapChain* swapChain) {
+    if (!swapChain) return;
+    if (perfFreq_.QuadPart <= 0) {
+        QueryPerformanceFrequency(&perfFreq_);
+    }
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const double elapsedMs = (perfFreq_.QuadPart > 0)
+        ? (static_cast<double>(now.QuadPart - lastTelemetryUpdate_.QuadPart) * 1000.0 /
+           static_cast<double>(perfFreq_.QuadPart))
+        : 1000.0;
+    if (swapChain != cachedSwapChain_ || lastTelemetryUpdate_.QuadPart == 0 || elapsedMs >= 250.0) {
+        updateTelemetry(swapChain);
+        lastTelemetryUpdate_ = now;
+    }
 }
 
 float PerfTracker::calculateOnePercentLow() const {
@@ -745,6 +780,23 @@ void PerfTracker::updateTelemetry(IDXGISwapChain* swapChain) {
                 telemetry_.vramBudgetBytes = memInfo.Budget;
                 telemetry_.vramBudgetAvailable = true;
             }
+            if (!nonLocalUnavailable_) {
+                DXGI_QUERY_VIDEO_MEMORY_INFO nonLocalInfo{};
+                HRESULT nonLocalHr = E_FAIL;
+                {
+                    edpe::ScopedInternalVramQueryGuard internalVramGuard;
+                    nonLocalHr = cachedAdapter3_->QueryVideoMemoryInfo(
+                        0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocalInfo);
+                }
+                if (SUCCEEDED(nonLocalHr)) {
+                    telemetry_.sharedVramUsedBytes = nonLocalInfo.CurrentUsage;
+                    telemetry_.sharedVramAvailable = true;
+                } else {
+                    nonLocalUnavailable_ = true;
+                    telemetry_.sharedVramUsedBytes = 0;
+                    telemetry_.sharedVramAvailable = false;
+                }
+            }
         } else {
             // Latch unavailability so older DXVK/Wine builds do not re-query every tick.
             cachedAdapter3_.Reset();
@@ -752,6 +804,8 @@ void PerfTracker::updateTelemetry(IDXGISwapChain* swapChain) {
             telemetry_.vramUsedBytes = 0;
             telemetry_.vramBudgetBytes = 0;
             telemetry_.vramBudgetAvailable = false;
+            telemetry_.sharedVramUsedBytes = 0;
+            telemetry_.sharedVramAvailable = false;
         }
     }
 

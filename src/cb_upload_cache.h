@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -11,6 +12,60 @@
 #endif
 
 namespace edpe {
+
+struct CbUploadGlobalCounters {
+    uint64_t uploads = 0u;
+    uint64_t skips = 0u;
+    uint64_t mapFailures = 0u;
+};
+
+// Lightweight global atomic counters across all CbUploadCache<T> instances (zero contention).
+class CbUploadGlobalStats {
+public:
+    static CbUploadGlobalStats& instance() noexcept {
+        static CbUploadGlobalStats s_inst;
+        return s_inst;
+    }
+
+    void setEnabled(bool enabled) noexcept { enabled_.store(enabled, std::memory_order_relaxed); }
+    bool isEnabled() const noexcept { return enabled_.load(std::memory_order_relaxed); }
+
+    void recordUpload() noexcept {
+        if (enabled_.load(std::memory_order_relaxed)) {
+            uploads_.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+    void recordSkip() noexcept {
+        if (enabled_.load(std::memory_order_relaxed)) {
+            skips_.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+    void recordMapFailure() noexcept {
+        if (enabled_.load(std::memory_order_relaxed)) {
+            mapFailures_.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+
+    CbUploadGlobalCounters snapshot() const noexcept {
+        return CbUploadGlobalCounters{
+            uploads_.load(std::memory_order_relaxed),
+            skips_.load(std::memory_order_relaxed),
+            mapFailures_.load(std::memory_order_relaxed),
+        };
+    }
+
+    void reset() noexcept {
+        uploads_.store(0u, std::memory_order_relaxed);
+        skips_.store(0u, std::memory_order_relaxed);
+        mapFailures_.store(0u, std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<bool> enabled_{false};
+    std::atomic<uint64_t> uploads_{0u};
+    std::atomic<uint64_t> skips_{0u};
+    std::atomic<uint64_t> mapFailures_{0u};
+};
 
 #ifdef _WIN32
 
@@ -33,6 +88,7 @@ public:
         if (enableCache && valid_ && buffer == lastBuffer_.Get() &&
             std::memcmp(lastBytes_, &data, sizeof(T)) == 0) {
             ++skips_;
+            CbUploadGlobalStats::instance().recordSkip();
             return true;
         }
 
@@ -42,12 +98,14 @@ public:
             lastBuffer_.Reset();
             lastDevice_.Reset();
             ++mapFailures_;
+            CbUploadGlobalStats::instance().recordMapFailure();
             return false;
         }
 
         std::memcpy(mapped.pData, &data, sizeof(T));
         context->Unmap(buffer, 0);
         ++uploads_;
+        CbUploadGlobalStats::instance().recordUpload();
 
         if (enableCache) {
             std::memcpy(lastBytes_, &data, sizeof(T));

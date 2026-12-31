@@ -683,6 +683,10 @@ add_executable(thread_affinity_test tests/thread_affinity_test.cpp)
 target_link_libraries(thread_affinity_test PRIVATE EDPE_CORE)
 add_test(NAME thread_affinity COMMAND thread_affinity_test)
 
+add_executable(ab_perf_telemetry_test tests/ab_perf_telemetry_test.cpp)
+target_link_libraries(ab_perf_telemetry_test PRIVATE EDPE_CORE)
+add_test(NAME ab_perf_telemetry COMMAND ab_perf_telemetry_test)
+
 add_executable(max_frame_latency_test tests/max_frame_latency_test.cpp)
 target_link_libraries(max_frame_latency_test PRIVATE EDPE_CORE d3d11 dxgi)
 add_test(NAME max_frame_latency COMMAND max_frame_latency_test)

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <imgui.h>
+#include "ab_perf_telemetry.h"
 #include "pacing_metrics.h"
 #include "ui_theme.h"
 
@@ -106,6 +107,8 @@ struct PerfTelemetry {
     uint64_t vramTotalBytes = 0;
     uint64_t vramBudgetBytes = 0;
     bool vramBudgetAvailable = false;
+    uint64_t sharedVramUsedBytes = 0;
+    bool sharedVramAvailable = false;
 
     uint32_t cpuUsagePct = 0;
     bool cpuLoadAvailable = false;
@@ -143,6 +146,9 @@ public:
     void refreshCachedStats() { updateCachedStats(); }
     void invalidateResolution() { cachedOutputWidth_ = 0; cachedOutputHeight_ = 0; }
     void requestReanchor() { reanchorFrames_ = 4; }
+    FrameWindowSummary takeAbFrameWindowSummary() noexcept;
+    void resetAbFrameWindow() noexcept;
+    void refreshVramSnapshot(IDXGISwapChain* swapChain);
 
 private:
     PerfTracker();
@@ -216,6 +222,7 @@ private:
     IDXGISwapChain* cachedSwapChain_ = nullptr;
     Microsoft::WRL::ComPtr<IDXGIAdapter3> cachedAdapter3_;
     bool adapter3Unavailable_ = false;
+    bool nonLocalUnavailable_ = false;
     HMODULE nvmlModule_ = nullptr;
     void* nvmlDevice_ = nullptr;
     bool nvmlAvailable_ = false;
@@ -252,6 +259,7 @@ private:
     float lastWinMin_[2]{};
     float lastWinMax_[2]{};
     bool hasLastWinRect_ = false;
+    FrameWindowAccumulator abFrameWindow_{};
 };
 
 } // namespace edpe
