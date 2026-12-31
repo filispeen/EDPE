@@ -4796,12 +4796,37 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             ImGui::Indent(14.0f * uiScale);
 
                             bool stateFilter = cfg.stateFilterEnabled;
-                            if (toggleSwitch("Redundant Sampler State Filter", &stateFilter, mStyle.useSwitches, mStyle, uiScale)) {
+                            if (toggleSwitch("Redundant D3D11 State Filter", &stateFilter, mStyle.useSwitches, mStyle, uiScale)) {
                                 cfg.stateFilterEnabled = stateFilter;
                                 cfg.save();
                             }
                             setItemTooltipAllowDisabled(
-                                "Filters redundant D3D11 PSSetSamplers binds on the immediate context (auto-disabled when a chained DXGI proxy is detected).");
+                                "Filters redundant D3D11 VS/PS/CS Sampler, Constant Buffer, and SRV binds and trims oversized null-SRV clear storms on the immediate context (auto-disabled when a chained DXGI proxy or ReShade is detected).");
+                            if (cfg.stateFilterEnabled) {
+                                ImGui::Indent(14.0f * uiScale);
+                                bool sfCb = cfg.stateFilterCbEnabled;
+                                if (toggleSwitch("Filter Constant Buffers (VS/PS/CS)", &sfCb, mStyle.useSwitches, mStyle, uiScale)) {
+                                    cfg.stateFilterCbEnabled = sfCb;
+                                    cfg.save();
+                                }
+                                setItemTooltipAllowDisabled(
+                                    "Skips redundant VS/PS/CS constant buffer binds on the primary immediate context (auto-disabled if CreateBuffer/CreateTexture2D hook is unavailable).");
+                                bool sfSrv = cfg.stateFilterSrvEnabled;
+                                if (toggleSwitch("Filter Shader Resources (VS/PS/CS)", &sfSrv, mStyle.useSwitches, mStyle, uiScale)) {
+                                    cfg.stateFilterSrvEnabled = sfSrv;
+                                    cfg.save();
+                                }
+                                setItemTooltipAllowDisabled(
+                                    "Skips redundant VS/PS/CS shader resource view binds while invalidating non-null SRVs on RTV/DSV/UAV binds (auto-disabled if CreateShaderResourceView hook is unavailable).");
+                                bool sfNullTrim = cfg.stateFilterNullSrvTrimEnabled;
+                                if (toggleSwitch("Trim Null-SRV Clear Storms", &sfNullTrim, mStyle.useSwitches, mStyle, uiScale)) {
+                                    cfg.stateFilterNullSrvTrimEnabled = sfNullTrim;
+                                    cfg.save();
+                                }
+                                setItemTooltipAllowDisabled(
+                                    "Clamps oversized all-null SRV unbind ranges down to the span of slots not already known-null, skipping redundant clear calls completely.");
+                                ImGui::Unindent(14.0f * uiScale);
+                            }
 
                             auto syncShaderOpt = [&]() {
                                 edpe::shader_opt::setEnabled(

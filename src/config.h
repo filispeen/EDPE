@@ -263,6 +263,9 @@ public:
         optimizedStationsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStations", 1, path.c_str()) != 0;
         optimizedStationSunShadowsEnabled = GetPrivateProfileIntW(L"Optimizations", L"OptimizedStationSunShadows", 1, path.c_str()) != 0;
         stateFilterEnabled = GetPrivateProfileIntW(L"Optimizations", L"StateFilter", 1, path.c_str()) != 0;
+        stateFilterCbEnabled = GetPrivateProfileIntW(L"Optimizations", L"StateFilterCb", 1, path.c_str()) != 0;
+        stateFilterSrvEnabled = GetPrivateProfileIntW(L"Optimizations", L"StateFilterSrv", 1, path.c_str()) != 0;
+        stateFilterNullSrvTrimEnabled = GetPrivateProfileIntW(L"Optimizations", L"StateFilterNullSrvTrim", 1, path.c_str()) != 0;
         deferredLightCullingEnabled = GetPrivateProfileIntW(L"Optimizations", L"DeferredLightCulling", 1, path.c_str()) != 0;
         fastVolumetricSpotsEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastVolumetricSpots", 1, path.c_str()) != 0;
         fastSsaoEnabled = GetPrivateProfileIntW(L"Optimizations", L"FastSsao", 1, path.c_str()) != 0;
@@ -738,6 +741,9 @@ public:
         appendBool("OptimizedStations", optimizedStationsEnabled);
         appendBool("OptimizedStationSunShadows", optimizedStationSunShadowsEnabled);
         appendBool("StateFilter", stateFilterEnabled);
+        appendBool("StateFilterCb", stateFilterCbEnabled);
+        appendBool("StateFilterSrv", stateFilterSrvEnabled);
+        appendBool("StateFilterNullSrvTrim", stateFilterNullSrvTrimEnabled);
         appendBool("DeferredLightCulling", deferredLightCullingEnabled);
         appendBool("FastVolumetricSpots", fastVolumetricSpotsEnabled);
         appendBool("FastSsao", fastSsaoEnabled);
@@ -1390,6 +1396,9 @@ public:
     bool optimizedStationsEnabled = true;
     bool optimizedStationSunShadowsEnabled = true;
     bool stateFilterEnabled = true;
+    bool stateFilterCbEnabled = true;
+    bool stateFilterSrvEnabled = true;
+    bool stateFilterNullSrvTrimEnabled = true;
     bool deferredLightCullingEnabled = true;
     bool fastVolumetricSpotsEnabled = true;
     bool fastSsaoEnabled = true;

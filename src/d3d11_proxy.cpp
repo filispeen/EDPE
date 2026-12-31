@@ -276,11 +276,17 @@ HRESULT STDMETHODCALLTYPE observedCreateShaderResourceView(ID3D11Device* device,
                         static_cast<unsigned>(hr));
                     EdpeLog(msg);
                 }
+            } else if (ppSRView && *ppSRView) {
+                ContextCensusOnShaderResourceViewCreated();
             }
             return hr;
         }
     }
-    return forward(device, pResource, pDesc, ppSRView);
+    const HRESULT hr = forward(device, pResource, pDesc, ppSRView);
+    if (SUCCEEDED(hr) && ppSRView && *ppSRView) {
+        ContextCensusOnShaderResourceViewCreated();
+    }
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE observedCreateDepthStencilView(ID3D11Device* device,
@@ -1054,6 +1060,7 @@ void hookShaderCreation(ID3D11Device* device) {
             ? L"EDPE: vertex/pixel shader signatures available"
             : L"EDPE: vertex shader signatures available; pixel shader hook unavailable");
         ContextCensusSetResourceCreateHooksActive(buffer_hooked && tex2d_hooked);
+        ContextCensusSetStateFilterCreateHooksActive(sampler_hooked, srv_hooked);
         EdpeLog(sampler_hooked
             ? L"EDPE: sampler state hook available"
             : L"EDPE: sampler state hook unavailable");

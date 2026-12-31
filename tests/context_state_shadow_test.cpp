@@ -335,16 +335,17 @@ int main() {
         // Redundant same VS b1 bind does not increment.
         ep.onVSSetConstantBuffers(1u, 1u, &cb1A);
         EXPECT_TRUE(ep.cb1Epoch == 2u);
-        // Slot 0/2 bind does not touch cb1Epoch.
+        // Slot 0/2 bind does not touch cb1Epoch (CPU-04 shadows slot 0, bumping auxStageEpoch).
         ep.onVSSetConstantBuffers(0u, 1u, &cb1B);
         EXPECT_TRUE(ep.cb1Epoch == 2u);
+        EXPECT_TRUE(ep.auxStageEpoch == 2u);
 
         // First OM bind increments both omDepthEpoch and omOutputEpoch.
         ep.onOMSetRenderTargets(true, dsvA, rtvA);
         EXPECT_TRUE(ep.omDepthEpoch == 2u);
         EXPECT_TRUE(ep.omOutputEpoch == 2u);
         EXPECT_TRUE(ep.cb1Epoch == 2u);
-        EXPECT_TRUE(ep.auxStageEpoch == 1u);
+        EXPECT_TRUE(ep.auxStageEpoch == 2u);
 
         // Redundant OM bind increments nothing.
         ep.onOMSetRenderTargets(true, dsvA, rtvA);
@@ -439,6 +440,187 @@ int main() {
         }
         const auto empty = edpe::computePercentilesNthElement(nullptr, 0u);
         EXPECT_FALSE(empty.valid);
+    }
+
+    // 15. CPU-04: Extended StateFilter (VS/PS/CS CB, Sampler, SRV dedup & null-SRV clear-storm trim).
+    {
+        edpe::ContextShadowState sf{};
+        auto* cb0 = reinterpret_cast<ID3D11Buffer*>(0x60000000ull);
+        auto* cb1 = reinterpret_cast<ID3D11Buffer*>(0x60000010ull);
+        auto* cb2 = reinterpret_cast<ID3D11Buffer*>(0x60000020ull);
+        auto* smpA = reinterpret_cast<ID3D11SamplerState*>(0x70000000ull);
+        auto* smpB = reinterpret_cast<ID3D11SamplerState*>(0x70000010ull);
+        auto* srvA = reinterpret_cast<ID3D11ShaderResourceView*>(0x80000000ull);
+        auto* srvB = reinterpret_cast<ID3D11ShaderResourceView*>(0x80000010ull);
+        auto* srvC = reinterpret_cast<ID3D11ShaderResourceView*>(0x80000020ull);
+
+        // 15a. VS CB dedup + cb1Epoch isolation (slot 0/2 MUST NOT bump cb1Epoch).
+        const uint64_t cb1Ep0 = sf.cb1Epoch;
+        const uint64_t auxEp0 = sf.auxStageEpoch;
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(0u, 1u, &cb0, true));
+        EXPECT_TRUE(sf.cb1Epoch == cb1Ep0);
+        EXPECT_TRUE(sf.auxStageEpoch == auxEp0 + 1u);
+        EXPECT_TRUE(sf.onVSSetConstantBuffers(0u, 1u, &cb0, true));
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(2u, 1u, &cb2, true));
+        EXPECT_TRUE(sf.cb1Epoch == cb1Ep0);
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(1u, 1u, &cb1, true));
+        EXPECT_TRUE(sf.cb1Epoch == cb1Ep0 + 1u);
+        EXPECT_TRUE(sf.onVSSetConstantBuffers(1u, 1u, &cb1, true));
+        EXPECT_TRUE(sf.cb1Epoch == cb1Ep0 + 1u);
+        // Overlapping range {cb0, cb1, cb2} matches completely.
+        ID3D11Buffer* cbTri[3] = {cb0, cb1, cb2};
+        EXPECT_TRUE(sf.onVSSetConstantBuffers(0u, 3u, cbTri, true));
+        // Overflow / out-of-bounds must never skip.
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(13u, 2u, cbTri, true));
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(14u, 1u, &cb0, true));
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(0xFFFFFFFEu, 10u, &cb0, true));
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(0u, 0u, &cb0, true));
+
+        // 15b. PS/CS CB dedup and invalidateCbs().
+        EXPECT_FALSE(sf.onStageSetConstantBuffers(edpe::ShaderStage::kPS, 0u, 2u, cbTri, true));
+        EXPECT_TRUE(sf.onStageSetConstantBuffers(edpe::ShaderStage::kPS, 0u, 2u, cbTri, true));
+        EXPECT_FALSE(sf.onStageSetConstantBuffers(edpe::ShaderStage::kCS, 3u, 1u, &cb2, true));
+        EXPECT_TRUE(sf.onStageSetConstantBuffers(edpe::ShaderStage::kCS, 3u, 1u, &cb2, true));
+        sf.invalidateStageCbs(edpe::ShaderStage::kPS);
+        EXPECT_FALSE(sf.onStageSetConstantBuffers(edpe::ShaderStage::kPS, 0u, 2u, cbTri, true));
+        EXPECT_TRUE(sf.onStageSetConstantBuffers(edpe::ShaderStage::kCS, 3u, 1u, &cb2, true));
+        const uint64_t cb1EpBeforeInv = sf.cb1Epoch;
+        sf.invalidateCbs();
+        EXPECT_TRUE(sf.cb1Epoch > cb1EpBeforeInv);
+        EXPECT_FALSE(sf.onStageSetConstantBuffers(edpe::ShaderStage::kCS, 3u, 1u, &cb2, true));
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(1u, 1u, &cb1, true));
+
+        // 15c. VS/CS Sampler dedup & invalidateSamplers().
+        ID3D11SamplerState* smps[2] = {smpA, smpB};
+        EXPECT_FALSE(sf.onStageSetSamplers(edpe::ShaderStage::kVS, 0u, 2u, smps, true));
+        EXPECT_TRUE(sf.onStageSetSamplers(edpe::ShaderStage::kVS, 0u, 2u, smps, true));
+        EXPECT_FALSE(sf.onStageSetSamplers(edpe::ShaderStage::kCS, 4u, 1u, &smpA, true));
+        EXPECT_TRUE(sf.onStageSetSamplers(edpe::ShaderStage::kCS, 4u, 1u, &smpA, true));
+        EXPECT_FALSE(sf.onStageSetSamplers(edpe::ShaderStage::kCS, 15u, 2u, smps, true)); // OOB
+        sf.invalidateStageSamplers(edpe::ShaderStage::kVS);
+        EXPECT_FALSE(sf.onStageSetSamplers(edpe::ShaderStage::kVS, 0u, 2u, smps, true));
+        EXPECT_TRUE(sf.onStageSetSamplers(edpe::ShaderStage::kCS, 4u, 1u, &smpA, true));
+        sf.invalidateSamplers();
+        EXPECT_FALSE(sf.onStageSetSamplers(edpe::ShaderStage::kCS, 4u, 1u, &smpA, true));
+        EXPECT_FALSE(sf.onStageSetSamplers(edpe::ShaderStage::kPS, 0u, 1u, &smpA, true));
+
+        // 15d. SRV dedup across low (0..63) and high (64..127) words, nullptr-array & OOB safety.
+        sf.invalidate();
+        ID3D11ShaderResourceView* null128[128]{};
+        // nullptr array invalidates [startSlot, startSlot + numViews) and forwards.
+        ID3D11ShaderResourceView* srvs6[6] = {srvA, srvB, srvC, srvA, srvB, srvC};
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 0u, 4u, srvs6, true, true, true).action == edpe::SrvBindAction::kForward);
+        auto pNullArr = sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 1u, 2u, nullptr, true, true, true);
+        EXPECT_TRUE(pNullArr.action == edpe::SrvBindAction::kForward && pNullArr.numViews == 2u);
+        // Rebinding slots 1..2 MUST forward after nullptr-array invalidation, while slot 0 stays shadowed.
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 0u, 1u, srvs6, true, true, true).action == edpe::SrvBindAction::kSkip);
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 1u, 2u, &srvs6[1], true, true, true).action == edpe::SrvBindAction::kForward);
+        // Partial OOB invalidates [startSlot, kMaxSrvs) and forwards.
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 127u, 1u, &srvA, true, true, true).action == edpe::SrvBindAction::kForward);
+        auto pOob = sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 127u, 2u, null128, true, true, true);
+        EXPECT_TRUE(pOob.action == edpe::SrvBindAction::kForward);
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 127u, 1u, &srvA, true, true, true).action == edpe::SrvBindAction::kForward);
+        auto pOverflow = sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 10u, 0xFFFFFFF8u, null128, true, true, true);
+        EXPECT_TRUE(pOverflow.action == edpe::SrvBindAction::kForward);
+        // Partial OOB on CB and Sampler invalidates [startSlot, max) without recording incoming pointers.
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(13u, 1u, &cb0, true));
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(13u, 2u, cbTri, true));
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(13u, 1u, &cb0, true));
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(1u, 1u, &cb1, true));
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(1u, 1u, nullptr, false));
+        EXPECT_FALSE(sf.onVSSetConstantBuffers(1u, 1u, &cb1, true));
+        EXPECT_FALSE(sf.onStageSetSamplers(edpe::ShaderStage::kCS, 15u, 1u, &smpA, true));
+        EXPECT_FALSE(sf.onStageSetSamplers(edpe::ShaderStage::kCS, 15u, 2u, smps, true));
+        EXPECT_FALSE(sf.onStageSetSamplers(edpe::ShaderStage::kCS, 15u, 1u, &smpA, true));
+        EXPECT_FALSE(sf.onStageSetSamplers(edpe::ShaderStage::kCS, 15u, 1u, nullptr, false));
+        EXPECT_FALSE(sf.onStageSetSamplers(edpe::ShaderStage::kCS, 15u, 1u, &smpA, true));
+
+        // Reset before clear-storm trimming assertions.
+        sf.invalidate();
+        (void)sf.takeBindStats();
+
+        // Cold-start 128-slot null clear MUST forward all 128 slots.
+        auto pCold = sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 0u, 128u, null128, true, true, true);
+        EXPECT_TRUE(pCold.action == edpe::SrvBindAction::kForward && pCold.startSlot == 0u && pCold.numViews == 128u);
+
+        // Immediate second 128-slot null clear MUST be skipped completely (128 saved).
+        auto pSkip = sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 0u, 128u, null128, true, true, true);
+        EXPECT_TRUE(pSkip.action == edpe::SrvBindAction::kSkip && pSkip.numViews == 0u && pSkip.slotsSaved == 128u);
+
+        // Bind slots 0..5, then 128-slot null clear -> trim to [0, 6) (122 saved).
+        auto pBind6 = sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 0u, 6u, srvs6, true, true, true);
+        EXPECT_TRUE(pBind6.action == edpe::SrvBindAction::kForward);
+        auto pBind6Dup = sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 0u, 6u, srvs6, true, true, true);
+        EXPECT_TRUE(pBind6Dup.action == edpe::SrvBindAction::kSkip);
+        auto pTrim6 = sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 0u, 128u, null128, true, true, true);
+        EXPECT_TRUE(pTrim6.action == edpe::SrvBindAction::kTrimmed &&
+                    pTrim6.startSlot == 0u && pTrim6.numViews == 6u && pTrim6.slotsSaved == 122u);
+
+        // Single high slot 33 (low word).
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 33u, 1u, &srvA, true, true, true).action == edpe::SrvBindAction::kForward);
+        auto pTrim33 = sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 0u, 128u, null128, true, true, true);
+        EXPECT_TRUE(pTrim33.action == edpe::SrvBindAction::kTrimmed &&
+                    pTrim33.startSlot == 33u && pTrim33.numViews == 1u && pTrim33.slotsSaved == 127u);
+
+        // Single high slot 70 (high word).
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 70u, 1u, &srvB, true, true, true).action == edpe::SrvBindAction::kForward);
+        auto pTrim70 = sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 0u, 128u, null128, true, true, true);
+        EXPECT_TRUE(pTrim70.action == edpe::SrvBindAction::kTrimmed &&
+                    pTrim70.startSlot == 70u && pTrim70.numViews == 1u && pTrim70.slotsSaved == 127u);
+
+        // Span crossing 64-bit boundary: slots 2 and 90 -> trimmed to [2, 89) (39 saved).
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 2u, 1u, &srvA, true, true, true).action == edpe::SrvBindAction::kForward);
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 90u, 1u, &srvC, true, true, true).action == edpe::SrvBindAction::kForward);
+        auto pTrimSpan = sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 0u, 128u, null128, true, true, true);
+        EXPECT_TRUE(pTrimSpan.action == edpe::SrvBindAction::kTrimmed &&
+                    pTrimSpan.startSlot == 2u && pTrimSpan.numViews == 89u && pTrimSpan.slotsSaved == 39u);
+
+        // Slot 127 boundary check.
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kCS, 0u, 128u, null128, true, true, true).action == edpe::SrvBindAction::kForward);
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kCS, 127u, 1u, &srvA, true, true, true).action == edpe::SrvBindAction::kForward);
+        auto pTrim127 = sf.onStageSetShaderResources(edpe::ShaderStage::kCS, 64u, 64u, null128, true, true, true);
+        EXPECT_TRUE(pTrim127.action == edpe::SrvBindAction::kTrimmed &&
+                    pTrim127.startSlot == 127u && pTrim127.numViews == 1u && pTrim127.slotsSaved == 63u);
+
+        // 15e. Output hazard: bound 0..5, known-null 6..127 -> after onOutputHazard(),
+        //      re-binding old SRV at slot 2 MUST forward, and 0..128 null clear MUST trim to [0, 6).
+        const uint64_t omDepthBefore = sf.omDepthEpoch;
+        const uint64_t omOutBefore = sf.omOutputEpoch;
+        const uint64_t cb1Before = sf.cb1Epoch;
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 0u, 6u, srvs6, true, true, true).action == edpe::SrvBindAction::kForward);
+        sf.onOutputHazard();
+        EXPECT_TRUE(sf.omDepthEpoch == omDepthBefore);
+        EXPECT_TRUE(sf.omOutputEpoch == omOutBefore);
+        EXPECT_TRUE(sf.cb1Epoch == cb1Before);
+        auto pTrimAfterHaz = sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 0u, 128u, null128, true, true, true);
+        EXPECT_TRUE(pTrimAfterHaz.action == edpe::SrvBindAction::kTrimmed &&
+                    pTrimAfterHaz.startSlot == 0u && pTrimAfterHaz.numViews == 6u && pTrimAfterHaz.slotsSaved == 122u);
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 0u, 6u, srvs6, true, true, true).action == edpe::SrvBindAction::kForward);
+        sf.onOutputHazard();
+        // Re-binding identical SRV at slot 2 after hazard MUST forward (never stale-skip!).
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kPS, 2u, 1u, &srvC, true, true, true).action == edpe::SrvBindAction::kForward);
+
+        // 15f. Independent sub-flags: allowDedup vs allowNullTrim.
+        sf.invalidate();
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kVS, 0u, 128u, null128, false, true, true).action == edpe::SrvBindAction::kForward);
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kVS, 0u, 4u, srvs6, false, true, true).action == edpe::SrvBindAction::kForward);
+        // allowDedup=false MUST forward identical non-null bind.
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kVS, 0u, 4u, srvs6, false, true, true).action == edpe::SrvBindAction::kForward);
+        // allowNullTrim=false MUST forward full 128-slot dirty null clear.
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kVS, 0u, 128u, null128, true, false, true).action == edpe::SrvBindAction::kForward);
+        const auto trimStatsBefore = sf.takeBindStats();
+        // allowNullTrim=false with allowDedup=true skips already-null without bumping srvNullTrimCalls.
+        EXPECT_TRUE(sf.onStageSetShaderResources(edpe::ShaderStage::kVS, 0u, 128u, null128, true, false, true).action == edpe::SrvBindAction::kSkip);
+        const auto trimStatsAfter = sf.takeBindStats();
+        EXPECT_TRUE(trimStatsAfter.srvNullTrimCalls == 0u && trimStatsAfter.srvNullTrimSlotsSaved == 0u);
+        EXPECT_TRUE(trimStatsAfter.vsSrvs.redundant == 1u);
+
+        EXPECT_TRUE(trimStatsBefore.psSrvs.redundant > 0u);
+        EXPECT_TRUE(trimStatsBefore.srvNullTrimCalls >= 6u);
+        EXPECT_TRUE(trimStatsBefore.srvNullTrimSlotsSaved >= (128u + 122u + 127u + 127u + 39u + 63u + 122u));
+        const auto sfCleared = sf.takeBindStats();
+        EXPECT_TRUE(sfCleared.srvNullTrimCalls == 0u && sfCleared.srvNullTrimSlotsSaved == 0u &&
+                    sfCleared.psSrvs.total == 0u && sfCleared.vsCbs.total == 0u);
     }
 
     std::cout << "All context_state_shadow checks passed successfully\n";
