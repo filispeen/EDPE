@@ -2280,7 +2280,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             // TAB 1: UPSCALING & FPS
             // =========================================================================
             if ((isDrawer || ui.active_tab == 0)) {
-                const bool showUpCard = matchesFilter("upscaler dlss dlaa fsr xess intel dittosr taa sharpening mip native ui cockpit");
+                const bool showUpCard = matchesFilter("upscaler dlss dlaa fsr xess intel dittosr taa sharpening mip native ui cockpit specular aa");
                 const bool showFgCard = matchesFilter("frame generation fg dlss-g fsr reflex mfg");
                 const bool showLimCard = matchesFilter("fps limiter cap async timer presets latency reflex antilag flip vrr frame");
                 drawDrawerSection("UPSCALING & FPS", showUpCard || showFgCard || showLimCard);
@@ -3015,6 +3015,19 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             cfg.save();
                         }
                         TextDisabledWrapped("Applies temporal TPDF dither before 8-bit output to remove dark bloom banding");
+
+                        if (toggleSwitch("Geometric Specular AA (Pre-Lighting)", &cfg.gbufferSpecularAaEnabled, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                        }
+                        TextDisabledWrapped("Filters high-frequency normal variance into G-Buffer roughness before Pass 23 deferred lighting to reduce metallic specular shimmering");
+                        ImGui::Indent(14.0f * uiScale);
+                        if (!cfg.gbufferSpecularAaEnabled) ImGui::BeginDisabled();
+                        if (sliderFloat("Specular AA Strength", &cfg.gbufferSpecularAaStrength, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
+                            cfg.gbufferSpecularAaStrength = std::clamp(cfg.gbufferSpecularAaStrength, 0.0f, 1.0f);
+                        }
+                        if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                        if (!cfg.gbufferSpecularAaEnabled) ImGui::EndDisabled();
+                        ImGui::Unindent(14.0f * uiScale);
                     }
                     endCard(mStyle, uiScale);
                 };

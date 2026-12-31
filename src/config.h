@@ -254,6 +254,12 @@ public:
             shadowAtlasPrecisionActive = shadowAtlasPrecision;
             shadowAtlasPrecisionActiveLocked = true;
         }
+        gbufferSpecularAaEnabled = GetPrivateProfileIntW(L"GBuffer", L"GeometricSpecularAA", 0, path.c_str()) != 0;
+        GetPrivateProfileStringW(L"GBuffer", L"SpecularAaStrength", L"0.16", buf, 64, path.c_str());
+        gbufferSpecularAaStrength = static_cast<float>(_wtof(buf));
+        if (!std::isfinite(gbufferSpecularAaStrength) || gbufferSpecularAaStrength < 0.0f || gbufferSpecularAaStrength > 1.0f) {
+            gbufferSpecularAaStrength = 0.16f;
+        }
         emissiveReactiveEnabled = GetPrivateProfileIntW(L"Motion", L"EmissiveReactive", 1, path.c_str()) != 0;
         GetPrivateProfileStringW(L"Motion", L"EmissiveReactiveScale", L"0.85", buf, 64, path.c_str());
         emissiveReactiveScale = static_cast<float>(_wtof(buf));
@@ -600,6 +606,10 @@ public:
 
         appendSection("Quality");
         appendInt("ShadowAtlasPrecision", std::clamp(shadowAtlasPrecision, 0, 2));
+
+        appendSection("GBuffer");
+        appendBool("GeometricSpecularAA", gbufferSpecularAaEnabled);
+        appendFloat("SpecularAaStrength", "%.2f", gbufferSpecularAaStrength);
 
         appendSection("Overlay");
         appendBool("ShowPerfOverlay", showPerfOverlay);
@@ -1241,6 +1251,8 @@ public:
     int shadowAtlasPrecision = 2;
     int shadowAtlasPrecisionActive = 2;
     bool shadowAtlasPrecisionActiveLocked = false;
+    bool gbufferSpecularAaEnabled = false;
+    float gbufferSpecularAaStrength = 0.16f;
     bool emissiveReactiveEnabled = true;
     float emissiveReactiveScale = 0.85f;
 

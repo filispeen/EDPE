@@ -196,6 +196,7 @@ add_library(EDPE_CORE STATIC
     src/fg_integration.cpp
     src/fg_ui_pack_pass.cpp
     src/frame_limiter.cpp
+    src/gbuffer_tracker.cpp
     src/hud_debug_pass.cpp
     src/intel_xess_engine.cpp
     src/keybinds.cpp
@@ -216,6 +217,7 @@ add_library(EDPE_CORE STATIC
     src/shader_opt.cpp
     src/sharpen_pass.cpp
     src/skinned_motion_tracker.cpp
+    src/specular_aa_pass.cpp
     src/station_opt.cpp
     src/station_opt_hooks.cpp
     src/system_info.cpp
@@ -572,6 +574,18 @@ target_compile_features(stutter_probe_test PRIVATE cxx_std_20)
 target_compile_definitions(stutter_probe_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(stutter_probe_test PRIVATE src)
 add_test(NAME stutter_probe COMMAND stutter_probe_test)
+
+add_executable(gbuffer_inputs_test tests/gbuffer_inputs_test.cpp)
+target_compile_features(gbuffer_inputs_test PRIVATE cxx_std_20)
+target_compile_definitions(gbuffer_inputs_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(gbuffer_inputs_test PRIVATE src)
+add_test(NAME gbuffer_inputs COMMAND gbuffer_inputs_test)
+
+add_executable(specular_aa_pass_test tests/specular_aa_pass_test.cpp)
+target_compile_features(specular_aa_pass_test PRIVATE cxx_std_20)
+target_compile_definitions(specular_aa_pass_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(specular_aa_pass_test PRIVATE src)
+add_test(NAME specular_aa_pass COMMAND specular_aa_pass_test)
 
 add_executable(shadow_atlas_upgrade_test tests/shadow_atlas_upgrade_test.cpp)
 target_compile_features(shadow_atlas_upgrade_test PRIVATE cxx_std_20)
