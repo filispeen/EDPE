@@ -8,6 +8,7 @@
 #include "log.h"
 #include "station_opt.h"
 #include "system_info.h"
+#include "thread_affinity.h"
 #include "update_checker.h"
 #include <windows.h>
 
@@ -31,10 +32,12 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved) {
             edpe::dxgi_vendor_fix::disableOnProcessExit();
             edpe::FgRuntime::instance().onProcessExit();
             edpe::LatencyManager::instance().onProcessExit();
+            edpe::ThreadAffinityController::instance().onProcessExit();
         } else {
             edpe::dxgi_vendor_fix::shutdown();
             edpe::FgRuntime::instance().shutdown();
             edpe::LatencyManager::instance().shutdown();
+            edpe::ThreadAffinityController::instance().shutdown();
         }
         edpe::FrameLimiter::instance().shutdown();
         EdpeLogShutdown(lpvReserved == nullptr);

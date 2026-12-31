@@ -539,6 +539,9 @@ public:
         wchar_t vramResBuf[64]{};
         GetPrivateProfileStringW(L"Memory", L"VramReserveMB", L"Auto", vramResBuf, 64, path.c_str());
         vramReserveMB = edpe::vram_cap::parseVramReserveMB(vramResBuf);
+        engineThreadAffinity = std::clamp(
+            static_cast<int>(GetPrivateProfileIntW(L"Engine", L"ThreadAffinity", 1, path.c_str())),
+            0, 2);
         int nexusVal = GetPrivateProfileIntW(L"Update", L"Nexus", -1, path.c_str());
         if (nexusVal < 0) {
             nexusVal = GetPrivateProfileIntW(L"General", L"Nexus", 0, path.c_str());
@@ -875,6 +878,9 @@ public:
         } else {
             appendUInt("VramReserveMB", vramReserveMB);
         }
+
+        appendSection("Engine");
+        appendInt("ThreadAffinity", std::clamp(engineThreadAffinity, 0, 2));
 
         appendSection("Update");
         appendBool("CheckForUpdates", checkForUpdates);
@@ -1573,6 +1579,7 @@ public:
     bool amdVendorFix = true;
     bool gameVramCap = true;
     uint32_t vramReserveMB = 0u; // 0 = Auto, >0 = manual MB (forces cap on >= 16 GiB)
+    int engineThreadAffinity = 1; // 0 = Off, 1 = Auto (Hybrid/X3D), 2 = Prefer Single CCD
     bool checkForUpdates = true;
     bool distributionNexus = false;
 };

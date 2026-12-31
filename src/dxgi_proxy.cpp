@@ -11,6 +11,7 @@
 #include "system_dll.h"
 #include "input_hook.h"
 #include "station_opt.h"
+#include "thread_affinity.h"
 #include "update_checker.h"
 
 #include <dxgi1_3.h>
@@ -126,6 +127,9 @@ void syncConfigOnce() {
             edpe::UpdateChecker::instance().start();
             edpe::installInputHooks();
             edpe::station_opt::initialize(cfg.optimizedStationsEnabled, cfg.optimizedStationSunShadowsEnabled);
+            edpe::ThreadAffinityController::instance().initialize(
+                edpe::sanitizeThreadAffinityMode(cfg.engineThreadAffinity),
+                edpe::isRunningUnderWine());
         }
         edpe::installD3D11Hooks();
         edpe::mod_compat::scanRuntimeEcosystem(edpe::isRunningUnderWine());

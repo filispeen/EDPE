@@ -45,9 +45,9 @@ Only open items appear here. Shipped subsystems and resolved gates (`ENG-01`, `G
 | `MEM-03` | Cross-platform `IDXGIAdapter::GetDesc` `DedicatedVideoMemory` budget cap | VRAM / Memory | `D3D11/DXGI` | Tier 1 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
 | `MEM-04` | Idle VRAM release for auxiliary `UiLayer`, map-AA, and diagnostic surfaces | VRAM / Memory | `D3D11` | Tier 1 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
 | `ENG-03` | Hardware-tiered `StreamLoad` / `fRes` pool boost and refresh-aware completion pump | Engine / Streaming | `Cobra` | Tier 1 | Win + Proton | `READY_FOR_PROFILING` |
-| `CPU-04` | Extended `StateFilter` (`VS`/`PS`/`CS` CB/SRV/Sampler dedup) and 384-slot null-SRV clear-storm trimming (`0x00510C30`, `0x00511240`) | CPU / D3D11 Overhead | `D3D11` / `Cobra` | Tier 1 | Win + Proton | `CANDIDATE` |
+| `CPU-04` | Extended `StateFilter` (`VS`/`PS`/`CS` CB/SRV/Sampler dedup) and 384-slot null-SRV clear-storm trimming (`0x00510C30`, `0x00511240`) | CPU / D3D11 Overhead | `D3D11` / `Cobra` | Tier 1 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
 | `ENG-04` | Time-budgeted `PrePresent` texture mip-streaming upload pump (`0x00513B90` -> `0x005107A0`/`0x00511F80`) and empty `ClearState()` skip | Engine / Streaming | `Cobra` | Tier 1 | Win + Proton | `READY_FOR_PROFILING` |
-| `ENG-05` | Native Cobra `JobSystem` optimization: Main/Render P-core/CCD placement (Phase 1), lifting `<= 8` core / `<= 6` worker clamp & `SRWLOCK`/`CV` wakeup tuning (Phase 2) | Engine / Threading | `Cobra` | Tier 1 | Win + Proton | `READY_FOR_PROFILING` |
+| `ENG-05` | Native Cobra `JobSystem` optimization: Main/Render P-core/CCD placement (Phase 1 `IMPLEMENTED (pending live A/B)`), lifting `<= 8` core / `<= 6` worker clamp & `SRWLOCK`/`CV` wakeup tuning (Phase 2 `READY_FOR_PROFILING`) | Engine / Threading | `Cobra` | Tier 1 | Win + Proton | `IMPLEMENTED` (P1, pending live A/B) / `READY_FOR_PROFILING` (P2) |
 | `CPU-02` | Single-load `Draw*` fast path and structural refusal stand-down | CPU / Hook Overhead | `D3D11` | Tier 2 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
 | `CPU-03` | Split atomic epochs in `ContextShadowState` and DSV-generation memoization | CPU / Hook Overhead | `D3D11` | Tier 2 | Win + Proton | `IMPLEMENTED (pending live A/B)` |
 | `CPU-05` | Per-draw `f3dxEffect::UploadConstantBuffers` (`0x005027B0`) single-thread lock elision and `f3dDescriptorSet::Prepare` (`0x0050EBA0`) active-count zeroing | CPU / Engine Overhead | `Cobra` | Tier 2 | Win + Proton | `RESEARCH_GATE` |
@@ -117,7 +117,9 @@ Only open items appear here. Shipped subsystems and resolved gates (`ENG-01`, `G
 
 #### `CPU-04`: Extended `StateFilter` (`VS`/`PS`/`CS` CB/SRV/Sampler dedup) and null-SRV clear-storm trimming
 
-- Layer: `D3D11` / `Cobra` | Platform: Windows + Linux/Proton | Status: `CANDIDATE` (static `zword` audit closed on build `337764`).
+- Layer: `D3D11` / `Cobra` | Platform: Windows + Linux/Proton | Status: `IMPLEMENTED (pending live A/B)` (static `zword` audit closed on build `337764`).
+- Implementation: [src/context_state_shadow.h](../src/context_state_shadow.h), [src/context_census.h](../src/context_census.h), [src/context_census.cpp](../src/context_census.cpp), [src/d3d11_proxy.cpp](../src/d3d11_proxy.cpp), [src/config.h](../src/config.h), [src/ui.cpp](../src/ui.cpp), [edpe.ini](../edpe.ini), [tests/context_state_shadow_test.cpp](../tests/context_state_shadow_test.cpp), [tests/state_filter_warp_test.cpp](../tests/state_filter_warp_test.cpp).
+- Sub-flags (`[Optimizations]`): `StateFilter=1` (master), `StateFilterCb=1`, `StateFilterSrv=1`, `StateFilterNullSrvTrim=1` (each fail-open on missing `Create*` hooks, ReShade/chained DXGI proxies, or internal EDPE passes).
 - Note on closed `NO-GO` boundary: does **not** reopen `PS`/`RS`/`BS` state filtering (`GPU-02` proved Cobra already caches Shaders, BS, DS/RS, IL/VB, IB in `0x00511240` with `0.0%` redundant binds). Targets **only** descriptor-set binds (`CB`/`SRV`/`Sampler` across `VS`/`PS`/`CS`) and oversized null-SRV clears, which have zero software shadow filtering inside Cobra.
 - Static `zword` findings (`[VERIFIED: zword]`, `EliteDangerous64.exe` build `337764`):
   - **`f3dDescriptorSet_DX11::Apply` (`RVA=0x00510C30..0x00511238`, `0x608` B):** dispatches via 3 jump tables (`CB_JT 0x005111F0`, `SRV_JT 0x00511208`, `SAMP_JT 0x00511220`) to all 18 D3D11 stage-bind calls (`VS/PS/CS/GS/HS/DS` CB `+0x38/+0x80/+0x238/+0xB0/+0x1F0/+0x210`, SRV `+0xC8/+0x40/+0x218/+0xF8/+0x1D8/+0x1F8`, Sampler `+0xD0/+0x50/+0x230/+0x100/+0x1E8/+0x208`) plus `CSSetUnorderedAccessViews` (`+0x220`). Tracks only the SRV high-water count at `cmdList+0x3F0`; performs **zero** redundancy comparison against currently bound pointers.
@@ -148,7 +150,8 @@ Only open items appear here. Shipped subsystems and resolved gates (`ENG-01`, `G
 
 #### `ENG-05`: Native Cobra `JobSystem` optimization (affinity, `<= 8` core clamp, and wakeup tuning)
 
-- Layer: `Cobra` | Platform: Windows + Linux/Proton | Status: `READY_FOR_PROFILING` (static `zword` audit closed on build `337764`).
+- Layer: `Cobra` | Platform: Windows + Linux/Proton | Status: **Phase 1 `IMPLEMENTED (pending live A/B)`** / **Phase 2 `READY_FOR_PROFILING`** (static `zword` audit closed on build `337764`).
+- Phase 1 implementation: [src/thread_affinity.h](../src/thread_affinity.h), [src/config.h](../src/config.h), [edpe.ini](../edpe.ini), [src/dxgi_proxy.cpp](../src/dxgi_proxy.cpp), [src/dxgi_observer.cpp](../src/dxgi_observer.cpp), [src/dllmain.cpp](../src/dllmain.cpp), [src/ui.cpp](../src/ui.cpp), [tests/thread_affinity_test.cpp](../tests/thread_affinity_test.cpp) (`[Engine] ThreadAffinity=1`: `0=Off`, `1=Auto` for hybrid P/E & asymmetric V-Cache CCDs only and no-op on symmetric CPUs & Wine/Proton, `2=PreferSingleCcd`).
 - Static `zword` findings (`[VERIFIED: zword]`, `EliteDangerous64.exe` build `337764`):
   - **Hard `<= 8` core / `<= 6` worker clamp:** `JobSystem` ctor (`0x005D5740`, `0x1F4` B), init (`0x005D9CD0`, `0xE5` B), topology builder (`0x005D7150`, `0x2B5` B), and worker spawner (`0x005D74D0`, `0x13D` B) query `GetNativeSystemInfo().dwNumberOfProcessors` and **hard-clamp `if (v8 > 8) v8 = 8`**. The engine allocates 8-entry arrays, initializes 8 bitmasks (`0x01..0x80`), hardcodes an 8-slot search order `{0, 2, 4, 6, 1, 3, 5, 7}`, and only defines 8 stack names `"Worker 1".."Worker 8"` (actual count stored in `g_145FF04E0`). Subtracting Main + Render leaves **`<= 6` workers maximum** on all 12/16/24/32-thread CPUs. Note: `<Threads>` XML (`0x007F6D60`) parses `NumWorkerThreads` clamped `<= 10`, which exceeds `JobSystem`'s `<= 8` array bound.
   - **No `SetThreadAffinityMask`:** `0x00557000` only stores `rcx[0x11]` in memory; Cobra never pins Main, Render, or worker threads to P-cores or a single V-Cache CCD on hybrid Intel (12th-14th gen / Core Ultra) or AMD X3D CPUs.
@@ -199,7 +202,7 @@ Only open items appear here. Shipped subsystems and resolved gates (`ENG-01`, `G
 
 #### `CULL-01`: `edpe::station_opt` `GuiFocus` System/Galaxy Map bypass (Phase 1A) and Concourse/interior culling (Phase 1B)
 
-- Layer: `Cobra` | Platform: Windows + Linux/Proton (identical PE32+ image under Wine `[VERIFIED: docs/runtime_rva_resolver_design.md §6]`) | Status: **Phase 1A `CANDIDATE`** / **Phase 1B `NO-GO`** (static REA gate closed on build `337764`, `TimeDateStamp=0x6B2311B2`, `SizeOfImage=0x064DC000`, `.pdata=256,286` entries).
+- Layer: `Cobra` | Platform: Windows + Linux/Proton (identical PE32+ image under Wine `[VERIFIED: docs/runtime_rva_resolver_design.md §6]`) | Status: **Phase 1A `IMPLEMENTED (pending live A/B)`** / **Phase 1B `NO-GO`** (static REA gate closed on build `337764`, `TimeDateStamp=0x6B2311B2`, `SizeOfImage=0x064DC000`, `.pdata=256,286` entries).
 - Verified baseline (`[VERIFIED: src/station_opt.cpp, src/station_opt_core.h, src/station_opt_hooks.h]`): 8 Cobra hooks plus `KeepWhy::kReach`, `kRearm`, `ReleaseReason::kPadMissing`, `kOriginShift`, and `bumpRigEpoch()` run stably in sealed hangars on builds `337337/337574/337764`; on-foot D16 sun-shadow skip and read-only `ConcourseDiagState` / `ConcoursePrefixCensus` already run in sun-off Concourse.
 - Static REA findings (`[STATIC-REA]`, `EliteDangerous64.exe` build `337764`):
   - **`AdmissionStore` (`RVA=0x0439FEA0`) & per-view culler (`RVA=0x0439CE60`) & submitter (`RVA=0x043AE210`):**
@@ -322,7 +325,7 @@ Maps every ID from the `2026-11-15` draft and [elite\_dangerous\_optimization\_r
 | Shader hash replacement and simplification | `2026-11-15` doc | `GPU-01`, `GPU-06`, `VIS-03` | `IMPLEMENTED` / `NO-GO` (`VIS-03`) |
 | D3D11 state caching and redundant call filtering | `2026-11-15` doc | `GPU-02` (`PSSetSamplers` only) + Section 5 (`Clear*` rejected) | `IMPLEMENTED` / `REJECTED` |
 | Resource and streaming optimization (`Create*` / `UpdateSubresource` / `Map`) | `2026-11-15` doc | Section 5 (`MEM-01` / `GPU-04` and `MEM-02`); `MEM-03..05` & `ENG-03` open in Section 2 | `NO-GO` / `CANDIDATE` |
-| Geometry and draw call reduction | `2026-11-15` doc | `station_opt`, `GPU-05`, `CULL-01`, `CULL-02` + Section 5 | `IMPLEMENTED` / `CANDIDATE` (`CULL-01` 1A) / `NO-GO` (`CULL-01` 1B, `CULL-02`) |
+| Geometry and draw call reduction | `2026-11-15` doc | `station_opt`, `GPU-05`, `CULL-01`, `CULL-02` + Section 5 | `IMPLEMENTED` (`CULL-01` 1A pending live A/B) / `NO-GO` (`CULL-01` 1B, `CULL-02`) |
 | `PRES-01`, `PRES-02`, `PLAT-03` | Roadmap | Section 3.1 (Phase 17.1-17.5) | `IMPLEMENTED` |
 | `PRES-03` | Roadmap | Section 5 (`NO-GO` / low-ROI) | `NO-GO` |
 | `VIS-03` | Roadmap | Section 2.4 (Tier 3) + Section 5 | `NO-GO` |

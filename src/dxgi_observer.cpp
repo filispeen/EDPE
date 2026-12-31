@@ -18,6 +18,7 @@
 #include "frame_limiter.h"
 #include "latency_manager.h"
 #include "perf_overlay.h"
+#include "thread_affinity.h"
 #include "transient_surface_pool.h"
 #include "upscaler_backend.h"
 #include "vtable_hook.h"
@@ -846,6 +847,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         logContextDispatch(swap_chain, frame);
     }
     edpe::PerfTracker::instance().onPresentStart(swap_chain);
+    edpe::ThreadAffinityController::instance().onPresent(swap_chain);
     ContextCensusOnPresent(swap_chain, frame, flags);
     if (frame == 1) {
         edpe::mod_compat::scanRuntimeEcosystem(edpe::isRunningUnderWine());

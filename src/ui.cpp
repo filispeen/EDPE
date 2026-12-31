@@ -38,6 +38,7 @@
 #include "ui_theme.h"
 #include "ui_blur_pass.h"
 #include "mod_compat.h"
+#include "thread_affinity.h"
 
 
 #include <d3d11_1.h>
@@ -4826,6 +4827,41 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 setItemTooltipAllowDisabled(
                                     "Clamps oversized all-null SRV unbind ranges down to the span of slots not already known-null, skipping redundant clear calls completely.");
                                 ImGui::Unindent(14.0f * uiScale);
+                            }
+
+                            {
+                                static const char* kAffinityItems[] = {
+                                    "Off",
+                                    "Auto (Hybrid / X3D)",
+                                    "Prefer Single CCD",
+                                };
+                                int affMode = std::clamp(cfg.engineThreadAffinity, 0, 2);
+                                if (ImGui::Combo("CPU Thread Affinity (ENG-05)", &affMode, kAffinityItems, 3)) {
+                                    cfg.engineThreadAffinity = affMode;
+                                    edpe::ThreadAffinityController::instance().setMode(
+                                        edpe::sanitizeThreadAffinityMode(affMode));
+                                    cfg.save();
+                                }
+                                setItemTooltipAllowDisabled(
+                                    "Places Main and Render threads onto distinct physical P-cores (hybrid Intel) or the V-Cache CCD (AMD X3D). Auto is a no-op on symmetric CPUs and Wine/Proton.");
+                                const auto affStatus = edpe::ThreadAffinityController::instance().status();
+                                if (affStatus.applied) {
+                                    ImGui::TextDisabled(
+                                        "  Affinity: %s | %s | mask=0x%llX | render=%lu(c%u) main=%lu(c%u)",
+                                        edpe::topologyKindName(affStatus.plan.topology),
+                                        edpe::threadAffinityOutcomeName(affStatus.plan.outcome),
+                                        static_cast<unsigned long long>(affStatus.plan.preferredAffinityMask),
+                                        static_cast<unsigned long>(affStatus.renderTid),
+                                        static_cast<unsigned>(affStatus.plan.renderIdealCpu),
+                                        static_cast<unsigned long>(affStatus.mainTid),
+                                        static_cast<unsigned>(affStatus.plan.mainIdealCpu));
+                                } else {
+                                    ImGui::TextDisabled(
+                                        "  Affinity: %s | %s | mask=0x%llX",
+                                        edpe::topologyKindName(affStatus.plan.topology),
+                                        edpe::threadAffinityOutcomeName(affStatus.plan.outcome),
+                                        static_cast<unsigned long long>(affStatus.plan.preferredAffinityMask));
+                                }
                             }
 
                             auto syncShaderOpt = [&]() {
