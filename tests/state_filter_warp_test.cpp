@@ -60,6 +60,10 @@ void verifyD3d11SrvParity(ID3D11DeviceContext* ctx,
                           edpe::ShaderStage stage,
                           UINT slotCount,
                           ID3D11ShaderResourceView* const* expected) {
+    CHECK(slotCount <= 128u);
+    if (slotCount > 128u) {
+        return;
+    }
     ID3D11ShaderResourceView* actual[128]{};
     switch (stage) {
     case edpe::ShaderStage::kVS:
@@ -339,7 +343,7 @@ void testConfigRoundTrip() {
     cfg.stateFilterCbEnabled = false;
     cfg.stateFilterSrvEnabled = true;
     cfg.stateFilterNullSrvTrimEnabled = false;
-    cfg.saveTo(tmpPath.wstring());
+    CHECK(cfg.saveTo(tmpPath.wstring()));
     cfg.stateFilterEnabled = false;
     cfg.stateFilterCbEnabled = true;
     cfg.stateFilterSrvEnabled = false;
